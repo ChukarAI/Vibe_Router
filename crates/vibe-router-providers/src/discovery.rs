@@ -154,6 +154,7 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
                 context: None,
                 max_output: None,
                 capabilities: Vec::new(),
+                effort_levels: None,
             })
             .collect();
         nodes.push(DiscoveredNode {

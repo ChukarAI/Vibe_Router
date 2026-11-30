@@ -35,6 +35,7 @@ fn provider(id: &str, url: &str) -> ProviderConfig {
             name: None,
             context: None,
             max_output: None,
+            effort_levels: None,
         }],
         passthrough: false,
     }
@@ -1181,6 +1182,7 @@ async fn provider_key_pool_rotates_and_survives_429() {
             name: None,
             context: None,
             max_output: None,
+            effort_levels: None,
         }],
         passthrough: false,
     }];
@@ -1388,6 +1390,7 @@ async fn provider_api_exposes_key_counts() {
             name: None,
             context: None,
             max_output: None,
+            effort_levels: None,
         }],
         passthrough: false,
     }];
@@ -2579,6 +2582,7 @@ fn pooled_cfg(url: &str, keys: Vec<&str>) -> AppConfig {
             name: None,
             context: None,
             max_output: None,
+            effort_levels: None,
         }],
         passthrough: false,
     }];

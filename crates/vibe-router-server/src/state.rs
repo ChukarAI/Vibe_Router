@@ -369,6 +369,7 @@ pub fn provider_from_runtime(
                 name: m.name.clone(),
                 context: m.context,
                 max_output: m.max_output,
+                effort_levels: None,
             })
             .collect(),
         passthrough: rp.passthrough,
@@ -589,6 +590,7 @@ mod tests {
                 name: None,
                 context: None,
                 max_output: None,
+                effort_levels: None,
             }],
             passthrough: false,
         }];

@@ -83,6 +83,11 @@ pub struct CatalogModel {
     pub context: Option<u32>,
     #[serde(default)]
     pub max_output: Option<u32>,
+    /// Reasoning-effort levels the model accepts (see
+    /// [`ModelSpec::effort_levels`] for the semantics). Absent in older
+    /// feeds, which keeps them parsing unchanged as "unknown".
+    #[serde(default)]
+    pub effort_levels: Option<Vec<String>>,
 }
 
 impl CatalogModel {
@@ -93,6 +98,12 @@ impl CatalogModel {
             context: self.context,
             max_output: self.max_output,
             capabilities: Vec::new(),
+            // Unknown level strings are dropped fail-closed: the router
+            // never advertises a level it cannot order on the ladder.
+            effort_levels: self
+                .effort_levels
+                .as_ref()
+                .map(|l| vibe_router_core::sanitize_effort_levels(l)),
         }
     }
 }
@@ -113,6 +124,10 @@ pub struct RadarProviderModel {
     pub supports_tools: Option<bool>,
     #[serde(default)]
     pub claim_url: Option<String>,
+    /// Reasoning-effort levels the model accepts (see
+    /// [`ModelSpec::effort_levels`] for the semantics).
+    #[serde(default)]
+    pub effort_levels: Option<Vec<String>>,
 }
 
 impl RadarProviderModel {
@@ -123,6 +138,10 @@ impl RadarProviderModel {
             context: self.context_length.and_then(|c| u32::try_from(c).ok()),
             max_output: None,
             capabilities: Vec::new(),
+            effort_levels: self
+                .effort_levels
+                .as_ref()
+                .map(|l| vibe_router_core::sanitize_effort_levels(l)),
         }
     }
 }
@@ -276,6 +295,7 @@ pub async fn sync_remote_catalog(
                 context: None,
                 max_output: None,
                 capabilities: Vec::new(),
+                effort_levels: None,
             })
             .collect();
         registry.set_runtime_provider(ConfigProvider {

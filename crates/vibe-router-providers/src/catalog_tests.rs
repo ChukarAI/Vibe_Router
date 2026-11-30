@@ -33,6 +33,7 @@ fn file_provider(id: &str, base_url: &str, secret: &str, models: Vec<&str>) -> P
                 name: None,
                 context: None,
                 max_output: None,
+                effort_levels: None,
             })
             .collect(),
         passthrough: false,
@@ -707,5 +708,146 @@ async fn mixed_catalog_sources_dedupe_candidates_in_order() {
             "openrouter/vendor/tool:free",
             "radar-free-api/free-model",
         ]
+    );
+}
+
+#[tokio::test]
+async fn catalog_effort_levels_are_ingested_and_sanitized() {
+    // Unknown level strings are dropped fail-closed and the rest are
+    // normalized into ladder order; a model without the field stays
+    // "unknown" (None) and an explicit empty list stays "known: none".
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+             "models":[
+                {"id":"reasoner","effort_levels":["high","low","turbo","low"]},
+                {"id":"plain"},
+                {"id":"no-effort","effort_levels":[]}
+             ]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+
+    let p = registry.provider("catpub").expect("registered");
+    let levels = |id: &str| {
+        p.models
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.effort_levels.clone())
+    };
+    assert_eq!(
+        levels("reasoner"),
+        Some(vec!["low".to_string(), "high".to_string()])
+    );
+    assert_eq!(levels("plain"), None);
+    assert_eq!(levels("no-effort"), Some(Vec::<String>::new()));
+}
+
+#[tokio::test]
+async fn radar_effort_levels_reach_the_openrouter_overlay() {
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["base-model"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let feed = serde_json::json!({
+        "generated_at": 1795505461,
+        "provider_models": [
+            {"id":"vendor/deep:free","supports_tools":true,
+             "effort_levels":["medium","xhigh"]}
+        ],
+        "keyless_endpoints": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = HashSet::new();
+
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+
+    let p = registry.provider("openrouter").expect("still present");
+    let spec = p
+        .models
+        .iter()
+        .find(|m| m.id == "vendor/deep:free")
+        .expect("radar model overlaid");
+    assert_eq!(
+        spec.effort_levels,
+        Some(vec!["medium".to_string(), "xhigh".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn config_effort_levels_win_over_catalog_for_declared_models() {
+    // Precedence: a model declared in the config file keeps the config's
+    // capability; the catalog value only fills in models the config does
+    // not declare.
+    let mut declared = file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["existing-model"],
+    );
+    declared.models[0].effort_levels = Some(vec!["low".to_string()]);
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![declared];
+    let registry = Registry::from_config(&cfg);
+
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"openrouter","base_url":"https://openrouter.ai/api/v1/chat/completions",
+             "models":[
+                {"id":"existing-model","effort_levels":["high"]},
+                {"id":"new-model","effort_levels":["medium","high"]}
+             ]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = HashSet::new();
+
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+
+    let p = registry.provider("openrouter").expect("still present");
+    let levels = |id: &str| {
+        p.models
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.effort_levels.clone())
+    };
+    assert_eq!(levels("existing-model"), Some(vec!["low".to_string()]));
+    assert_eq!(
+        levels("new-model"),
+        Some(vec!["medium".to_string(), "high".to_string()])
     );
 }

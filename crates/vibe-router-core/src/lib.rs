@@ -24,7 +24,7 @@ pub use classify::{ErrorClassifier, RetryHint};
 pub use combo::{Combo, ComboStrategy};
 pub use error::{Fallback, Outcome, RouterError, RouterResult};
 pub use format::WireFormat;
-pub use model::{Capability, Model, ModelSpec};
+pub use model::{effort_rank, sanitize_effort_levels, Capability, Model, ModelSpec, EFFORT_LADDER};
 pub use provider::{
     Auth, HeaderScheme, KeyPool, KeySelectionStrategy, Provider, ProviderKind, SecretRef, Transport,
 };

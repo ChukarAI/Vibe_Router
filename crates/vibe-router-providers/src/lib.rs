@@ -392,6 +392,14 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
                 context: m.context,
                 max_output: m.max_output,
                 capabilities: Vec::new(),
+                // The config file is authoritative for declared models:
+                // a catalog overlay never replaces a config-declared
+                // model (see `apply_catalog_overlays`), so this value
+                // wins over any catalog-advertised one.
+                effort_levels: m
+                    .effort_levels
+                    .as_ref()
+                    .map(|l| vibe_router_core::sanitize_effort_levels(l)),
             })
             .collect(),
         passthrough: p.passthrough,
@@ -459,6 +467,8 @@ impl ModelRegistry for Registry {
                 out.push(ModelInfo {
                     id: format!("{}/{}", p.id, m.id),
                     owned_by: p.id.clone(),
+                    effort_levels: m.effort_levels.clone(),
+                    models: None,
                 });
             }
         }
@@ -467,6 +477,8 @@ impl ModelRegistry for Registry {
             out.push(ModelInfo {
                 id: c.name.clone(),
                 owned_by: "combo".to_string(),
+                effort_levels: None,
+                models: Some(c.models.clone()),
             });
         }
         // Virtual model aliases
@@ -474,6 +486,8 @@ impl ModelRegistry for Registry {
             out.push(ModelInfo {
                 id: alias.clone(),
                 owned_by: "alias".to_string(),
+                effort_levels: None,
+                models: None,
             });
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -507,6 +521,7 @@ mod tests {
                     name: None,
                     context: None,
                     max_output: None,
+                    effort_levels: None,
                 })
                 .collect(),
             passthrough,
@@ -762,5 +777,29 @@ mod tests {
         assert!(list
             .iter()
             .any(|m| m.id == "flagship" && m.owned_by == "alias"));
+    }
+
+    #[test]
+    fn list_carries_effort_levels_and_combo_members() {
+        let mut p = provider("openai", vec!["gpt-x"], false);
+        p.models[0].effort_levels = Some(vec!["low".into(), "high".into()]);
+        let r = Registry::from_config(&cfg(
+            vec![p],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec!["openai/gpt-x".into()],
+            }],
+        ));
+        let list = r.list();
+        let model = list.iter().find(|m| m.id == "openai/gpt-x").unwrap();
+        assert_eq!(
+            model.effort_levels,
+            Some(vec!["low".to_string(), "high".to_string()])
+        );
+        assert_eq!(model.models, None);
+        let combo = list.iter().find(|m| m.id == "chain").unwrap();
+        assert_eq!(combo.models, Some(vec!["openai/gpt-x".to_string()]));
+        assert_eq!(combo.effort_levels, None);
     }
 }

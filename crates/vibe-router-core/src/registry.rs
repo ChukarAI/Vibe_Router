@@ -12,6 +12,12 @@ pub struct ModelInfo {
     pub id: String,
     /// Which provider serves it (for `owned_by`).
     pub owned_by: String,
+    /// Reasoning-effort capability of a concrete model, when known
+    /// (see [`crate::ModelSpec::effort_levels`]). `None` for combos,
+    /// aliases, and models whose capability is unknown.
+    pub effort_levels: Option<Vec<String>>,
+    /// Ordered member ids when this entry is a combo; `None` otherwise.
+    pub models: Option<Vec<String>>,
 }
 
 /// Resolves client model strings to ordered candidate chains.

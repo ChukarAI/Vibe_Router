@@ -113,6 +113,23 @@ impl RouterConfig {
                     p.id
                 )));
             }
+            // Effort capability declarations name ladder levels only; a
+            // typo here is a config error, not something to silently drop
+            // (contrast the remote catalog, which sanitizes fail-closed).
+            for m in &p.models {
+                if let Some(levels) = &m.effort_levels {
+                    for level in levels {
+                        if vibe_router_core::effort_rank(level).is_none() {
+                            return Err(ConfigError::invalid(format!(
+                                "provider `{}` model `{}` declares unknown effort level `{level}` (expected one of: {})",
+                                p.id,
+                                m.id,
+                                vibe_router_core::EFFORT_LADDER.join(", ")
+                            )));
+                        }
+                    }
+                }
+            }
         }
         // Combo model strings must resolve to a known provider/model,
         // otherwise a typo only surfaces at request time. Providers that
@@ -665,6 +682,14 @@ pub struct ModelConfig {
     pub context: Option<u32>,
     #[serde(default)]
     pub max_output: Option<u32>,
+    /// Per-model override of the reasoning-effort capability the remote
+    /// catalog advertises (see `vibe_router_core::ModelSpec::effort_levels`
+    /// for the semantics: `None` = unknown, `Some(vec![])` = accepts no
+    /// explicit `reasoning_effort`). The config file wins over the
+    /// catalog: registry overlays never replace a config-declared model,
+    /// so this value is the effective one whenever both exist.
+    #[serde(default)]
+    pub effort_levels: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -790,6 +815,10 @@ impl ProviderConfig {
                 context: m.context,
                 max_output: m.max_output,
                 capabilities: Vec::new(),
+                effort_levels: m
+                    .effort_levels
+                    .as_ref()
+                    .map(|l| vibe_router_core::sanitize_effort_levels(l)),
             })
             .collect()
     }
@@ -831,3 +860,67 @@ pub struct RoleConfig {
 }
 
 use crate::error::{ConfigError, ConfigResult};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WITH_EFFORT: &str = r#"
+[[providers]]
+id = "openai"
+base_url = "https://api.openai.com/v1/chat/completions"
+[[providers.models]]
+id = "gpt-x"
+effort_levels = ["low", "high"]
+[[providers.models]]
+id = "gpt-plain"
+"#;
+
+    #[test]
+    fn effort_levels_parse_and_reach_model_specs() {
+        let cfg = RouterConfig::parse_str(WITH_EFFORT).expect("valid config");
+        let specs = cfg.providers[0].model_specs();
+        assert_eq!(
+            specs[0].effort_levels,
+            Some(vec!["low".to_string(), "high".to_string()])
+        );
+        // Absent in TOML stays "unknown".
+        assert_eq!(specs[1].effort_levels, None);
+    }
+
+    #[test]
+    fn effort_levels_are_normalized_to_ladder_order() {
+        let toml = WITH_EFFORT.replace(
+            "effort_levels = [\"low\", \"high\"]",
+            "effort_levels = [\"high\", \"low\", \"high\"]",
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(
+            cfg.providers[0].model_specs()[0].effort_levels,
+            Some(vec!["low".to_string(), "high".to_string()])
+        );
+    }
+
+    #[test]
+    fn unknown_effort_level_is_a_config_error() {
+        let toml = WITH_EFFORT.replace(
+            "effort_levels = [\"low\", \"high\"]",
+            "effort_levels = [\"turbo\"]",
+        );
+        let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+        assert!(
+            err.to_string().contains("unknown effort level `turbo`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_effort_levels_mean_known_to_accept_none() {
+        let toml = WITH_EFFORT.replace("effort_levels = [\"low\", \"high\"]", "effort_levels = []");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(
+            cfg.providers[0].model_specs()[0].effort_levels,
+            Some(Vec::<String>::new())
+        );
+    }
+}

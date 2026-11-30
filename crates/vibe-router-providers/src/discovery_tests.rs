@@ -160,6 +160,7 @@ async fn reconcile_registers_passthrough_openai_provider() {
             context: None,
             max_output: None,
             capabilities: Vec::new(),
+            effort_levels: None,
         }],
     };
     let mut tracked = HashSet::new();
