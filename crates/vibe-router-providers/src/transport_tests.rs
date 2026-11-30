@@ -32,6 +32,7 @@ fn provider(id: &str, base_url: &str, secret: &str) -> ProviderConfig {
             name: None,
             context: None,
             max_output: None,
+            effort_levels: None,
         }],
         passthrough: false,
     }
@@ -59,6 +60,7 @@ fn pooled_provider(id: &str, base_url: &str, keys: Vec<&str>) -> ProviderConfig 
             name: None,
             context: None,
             max_output: None,
+            effort_levels: None,
         }],
         passthrough: false,
     }
@@ -665,4 +667,72 @@ async fn auth_fault_key_gets_long_cooldown() {
     // Successful use clears it.
     prov.key_pool.mark_success(0);
     assert_eq!(prov.key_pool.healthy_keys(), 2);
+}
+
+/// A provider whose single model declares the given effort capability.
+fn provider_with_effort(
+    id: &str,
+    base_url: &str,
+    effort_levels: Option<Vec<String>>,
+) -> ProviderConfig {
+    let mut p = provider(id, base_url, "");
+    p.models[0].effort_levels = effort_levels;
+    p
+}
+
+/// The JSON body the mock upstream actually received on its first request.
+async fn sent_body(mock: &mut MockUpstream) -> serde_json::Value {
+    let text = mock.request_text(0).await;
+    let body = text.split("\r\n\r\n").nth(1).expect("request has a body");
+    serde_json::from_str(body).expect("request body was JSON")
+}
+
+fn effort_req() -> UpstreamRequest {
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.body = serde_json::json!({
+        "model": "m1",
+        "messages": [{"role": "user", "content": "x"}],
+        "reasoning_effort": "xhigh"
+    });
+    r
+}
+
+#[tokio::test]
+async fn reasoning_effort_is_clamped_to_the_models_declared_levels() {
+    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let p = provider_with_effort(
+        "mock",
+        &mock.url(),
+        Some(vec!["low".into(), "medium".into(), "high".into()]),
+    );
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(effort_req())
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let sent = sent_body(&mut mock).await;
+    assert_eq!(sent["reasoning_effort"], "high");
+}
+
+#[tokio::test]
+async fn reasoning_effort_is_stripped_when_the_model_accepts_none() {
+    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let p = provider_with_effort("mock", &mock.url(), Some(vec![]));
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(effort_req())
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let sent = sent_body(&mut mock).await;
+    assert!(sent.get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn reasoning_effort_passes_through_when_capability_is_unknown() {
+    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let p = provider_with_effort("mock", &mock.url(), None);
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(effort_req())
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let sent = sent_body(&mut mock).await;
+    assert_eq!(sent["reasoning_effort"], "xhigh");
 }

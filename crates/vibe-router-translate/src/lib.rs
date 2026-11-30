@@ -17,6 +17,7 @@
 pub mod anthropic;
 pub mod anthropic_upstream;
 mod chat;
+pub mod effort;
 mod sse;
 
 pub use anthropic::{
@@ -27,4 +28,5 @@ pub use anthropic_upstream::{
     anthropic_to_openai_response, openai_to_anthropic_request, AnthropicToOpenAiStream,
 };
 pub use chat::{translate_request, translator_for, Translator, OPENAI_IDENTITY};
+pub use effort::{clamp_reasoning_effort, coerce_reasoning_effort};
 pub use sse::{encode_frame, SseDecoder, SseEvent, UsageAccumulator, DONE_TOKEN};

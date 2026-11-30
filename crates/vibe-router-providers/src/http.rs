@@ -437,14 +437,32 @@ impl UpstreamClient for HttpUpstream {
         };
         let format = provider.transport.format;
 
+        // Defense in depth on reasoning effort: when the concrete target
+        // model's supported levels are known, clamp or strip an explicit
+        // `reasoning_effort` the model is known to reject (a combo may
+        // have landed on a member weaker than the one the client aimed
+        // at). Unknown capability — undeclared model, or no declaration —
+        // passes the client's field through untouched. Applied to the
+        // OpenAI-shaped body before format conversion; the Anthropic
+        // converter drops the field for its own wire format anyway.
+        let mut request_body = req.body.clone();
+        if let Some(levels) = provider
+            .models
+            .iter()
+            .find(|m| m.id == req.model)
+            .and_then(|m| m.effort_levels.as_ref())
+        {
+            vibe_router_translate::coerce_reasoning_effort(&mut request_body, levels);
+        }
+
         // Shape the outgoing body for the provider's wire format.
         let mut body = if format == WireFormat::Anthropic {
-            vibe_router_translate::openai_to_anthropic_request(&req.body)
+            vibe_router_translate::openai_to_anthropic_request(&request_body)
         } else {
             vibe_router_translate::translate_request(
                 WireFormat::OpenAi,
                 WireFormat::OpenAi,
-                req.body.clone(),
+                request_body,
                 req.stream,
             )
         };

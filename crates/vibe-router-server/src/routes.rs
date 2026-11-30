@@ -688,7 +688,18 @@ pub async fn models(
     let list = router_registry(&state).list();
     let data: Vec<Value> = list
         .into_iter()
-        .map(|m| json!({"id": m.id, "object": "model", "owned_by": m.owned_by}))
+        .map(|m| {
+            let mut entry = json!({"id": m.id, "object": "model", "owned_by": m.owned_by});
+            // Additive capability metadata, present only when known so
+            // older clients see exactly the payload they always saw.
+            if let Some(levels) = &m.effort_levels {
+                entry["effort_levels"] = json!(levels);
+            }
+            if let Some(members) = &m.models {
+                entry["models"] = json!(members);
+            }
+            entry
+        })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
 }
