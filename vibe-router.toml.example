@@ -28,6 +28,9 @@ auto_discover_local = false
 # Models overlay existing providers without changing configured credentials;
 # public keyless endpoints register as radar-* providers. Builds "daily-free"
 # (alias "free") from all resolvable candidates. Disabled by default.
+# Catalog models may also carry "effort_levels" (same ladder as the
+# per-model override below); unknown level strings are dropped fail-closed,
+# and a config declaration for the same model wins over the catalog value.
 # remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
 # Refresh interval in seconds (clamped to a 30s floor). Default 900 (15 min).
 # remote_catalog_interval_secs = 900
@@ -79,6 +82,18 @@ auth = { scheme = "Bearer", secret = "env:OPENAI_API_KEY" }
 models = [
     { id = "gpt-4o", context = 128000 },
     { id = "gpt-4o-mini", context = 128000 }
+    # Reasoning-effort capability, per model (optional). Values come from
+    # the ladder: minimal < low < medium < high < xhigh.
+    #   effort_levels = ["low", "medium", "high"]  # accepts these levels
+    #   effort_levels = []                          # accepts NO explicit
+    #                                               # reasoning_effort
+    # Omitted entirely = unknown: the router passes reasoning_effort
+    # through untouched and clients (e.g. Vibe Assembly) fall back to
+    # their own heuristics. When declared, the router clamps or strips
+    # an unsupported reasoning_effort before forwarding, and the levels
+    # are advertised on GET /v1/models. A declaration here wins over the
+    # remote catalog's value for the same model.
+    # { id = "o-series-reasoner", context = 200000, effort_levels = ["low", "medium", "high"] },
 ]
 
 [[providers]]

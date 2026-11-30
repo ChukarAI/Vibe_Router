@@ -212,6 +212,36 @@ auth dance) becomes a small crate that implements `Provider` and registers
 itself. That is the escape hatch — used rarely, since ~90% of the long tail is
 "OpenAI-shaped HTTP with a different base URL and header."
 
+### Model reasoning capability (effort levels)
+
+A model may declare which explicit `reasoning_effort` values it accepts, as
+`ModelSpec::effort_levels`. The ladder is fixed —
+`minimal < low < medium < high < xhigh` (`vibe-router-core::EFFORT_LADDER`) —
+and the field has three states:
+
+| Value | Meaning | Router behaviour |
+|---|---|---|
+| absent (`None`) | unknown | `reasoning_effort` passes through untouched |
+| `[]` | known to accept none | the field is stripped before forwarding |
+| `["low", …]` | supported subset | advertised on `GET /v1/models`; requests are clamped to the highest supported level at or below the requested one, or stripped when none qualifies (never upgraded) |
+
+Declarations come from two sources with a strict precedence: **the config
+file wins**. A `[[providers.models]] effort_levels` entry in
+`vibe-router.toml` is validated at load (an unknown level name is a config
+error); the remote catalog may carry the same field on its models, where
+unknown names are instead dropped fail-closed during ingest. Registry
+overlays never replace a config-declared model, so the config value is the
+effective one whenever both exist; the catalog value fills in models the
+config does not declare.
+
+`GET /v1/models` advertises the result additively: model entries gain
+`effort_levels` when known, and combo entries gain `models` (their ordered
+member ids) so a client such as Vibe Assembly can intersect member ladders
+for a combo. Coercion itself is a pure function in `vibe-router-translate`
+(`coerce_reasoning_effort`), applied by the HTTP transport against the
+concrete target model of each attempt — including a combo's selected
+member — so an upstream never receives a level it is known to reject.
+
 ### Web UI
 
 A single static HTML/CSS/JS bundle embedded with `rust-embed`, served from the
