@@ -86,6 +86,14 @@ const RESPONSE_SHAPING_FIELDS: &[&str] = &[
     "presence_penalty",
     "frequency_penalty",
     "logit_bias",
+    // Reasoning effort changes the response itself: a cached low-effort
+    // answer must never be served to a high-effort request (and vice
+    // versa). Same for logprobs/top_logprobs and parallel_tool_calls,
+    // which change the response payload / tool-calling behavior.
+    "reasoning_effort",
+    "logprobs",
+    "top_logprobs",
+    "parallel_tool_calls",
 ];
 
 /// Canonical cache key over the full response-shaping surface of a request
@@ -507,6 +515,37 @@ mod tests {
         assert_eq!(
             compute_request_cache_key("m", &a),
             compute_request_cache_key("m", &b)
+        );
+    }
+
+    #[test]
+    fn request_key_distinguishes_reasoning_effort_and_output_options() {
+        // Regression: reasoning_effort was not a response-shaping field,
+        // so a cached low-effort answer was served to a high-effort
+        // request (and vice versa) — the same collision for logprobs /
+        // parallel_tool_calls, which also change the response.
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let low = serde_json::json!({"messages": msgs, "reasoning_effort": "low"});
+        let high = serde_json::json!({"messages": msgs, "reasoning_effort": "high"});
+        assert_ne!(
+            compute_request_cache_key("m", &low),
+            compute_request_cache_key("m", &high),
+            "reasoning_effort must affect the cache key"
+        );
+        let plain = serde_json::json!({"messages": msgs});
+        let with_logprobs =
+            serde_json::json!({"messages": msgs, "logprobs": true, "top_logprobs": 3});
+        assert_ne!(
+            compute_request_cache_key("m", &plain),
+            compute_request_cache_key("m", &with_logprobs),
+            "logprobs must affect the cache key"
+        );
+        let serial = serde_json::json!({"messages": msgs, "parallel_tool_calls": true});
+        let parallel = serde_json::json!({"messages": msgs, "parallel_tool_calls": false});
+        assert_ne!(
+            compute_request_cache_key("m", &serial),
+            compute_request_cache_key("m", &parallel),
+            "parallel_tool_calls must affect the cache key"
         );
     }
 

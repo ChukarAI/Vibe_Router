@@ -1052,6 +1052,48 @@ async fn different_prompt_misses_cache() {
 }
 
 #[tokio::test]
+async fn cache_key_distinguishes_reasoning_effort_e2e() {
+    // Regression: reasoning_effort was not part of the cache key, so a
+    // cached low-effort answer was served to a high-effort request.
+    // Same prompt, different effort -> both must MISS and reach upstream.
+    let low_body = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"low answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":5}}"#;
+    let high_body = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"high answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":5}}"#;
+    let mock = MockUpstream::sequence(vec![
+        Reply::Json(200, low_body.into()),
+        Reply::Json(200, high_body.into()),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+
+    for (effort, expected) in [("low", "low answer"), ("high", "high answer")] {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "cache me"}],
+                "temperature": 0.0,
+                "reasoning_effort": effort
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            r.headers().get("x-vr-cache").unwrap(),
+            "MISS",
+            "effort={effort} must not hit the other effort's entry"
+        );
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["content"], expected,
+            "effort={effort} must get its own upstream answer"
+        );
+    }
+    assert_eq!(mock.wait_for_requests(2).await, 2);
+}
+
+#[tokio::test]
 async fn streaming_requests_bypass_the_cache() {
     let mock = MockUpstream::sse(sse_chunks()).await;
     let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
@@ -1292,6 +1334,75 @@ async fn server_guided_429_cooldown_e2e() {
         .observed_limit("good/m")
         .expect("429 headers must be recorded");
     assert_eq!(observed.retry_after_ms, Some(120_000));
+}
+
+#[tokio::test]
+async fn single_key_observed_pacing_survives_success_e2e() {
+    // Regression: a single-key provider whose 200 says `remaining == 0`
+    // (reset in 1s) must actually be paced — the pacing window used to
+    // be erased by the driver's Success record the moment the first
+    // response returned, so the next request hit the upstream immediately
+    // and ate the guaranteed 429. Now /api/health shows the model
+    // cooling after request 1, and request 2 waits out the reset
+    // (router wait-and-retry) instead of colliding with it.
+    let mock = MockUpstream::sequence(vec![
+        Reply::JsonWithHeaders(
+            200,
+            OK_BODY.into(),
+            vec![
+                ("x-ratelimit-remaining-requests".into(), "0".into()),
+                ("x-ratelimit-reset-requests".into(), "1s".into()),
+            ],
+        ),
+        Reply::Json(200, OK_BODY.into()),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&pooled_cfg(&mock.url(), vec!["sk-only-key"])).await;
+    let c = client();
+
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // The pacing window must still be in force after the success.
+    let health: serde_json::Value = c
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = health["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "good/m")
+        .expect("good/m health entry");
+    assert_eq!(
+        entry["cooling"], true,
+        "single-key pacing must survive the success record: {entry}"
+    );
+
+    // Request 2 waits out the ~1s reset instead of firing immediately.
+    let t0 = std::time::Instant::now();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "paced retry must still succeed");
+    let waited = t0.elapsed();
+    assert!(
+        waited >= Duration::from_millis(800),
+        "request 2 must wait for the observed reset, waited only {waited:?}"
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2);
 }
 
 #[tokio::test]

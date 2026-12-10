@@ -131,10 +131,31 @@ pub struct CircuitSnapshot {
 #[derive(Debug, Clone, Default)]
 struct Entry {
     cooldown_until: Option<Instant>,
+    /// Pacing window from an upstream rate-limit observation
+    /// (`remaining == 0` + reset hint). Kept separate from
+    /// `cooldown_until` on purpose: a failure-driven cooldown is
+    /// *cleared* by a later success, but an observed pacing window is
+    /// information about the provider's window, not a failure — a
+    /// success must not erase it, or single-key providers would never
+    /// actually be paced (the driver records Success right after the
+    /// transport applies the pacing).
+    observed_cooldown_until: Option<Instant>,
     backoff_level: u32,
     last_error: Option<LastError>,
     rpm: FixedWindowRpm,
     observed_limit: Option<ObservedLimit>,
+}
+
+impl Entry {
+    /// The later of the two active cooldowns, if either is still in
+    /// effect. Expired entries are cleared lazily by the caller.
+    fn active_cooldown(&self, now: Instant) -> Option<Instant> {
+        [self.cooldown_until, self.observed_cooldown_until]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > now)
+            .max()
+    }
 }
 
 #[derive(Clone)]
@@ -226,12 +247,12 @@ impl HealthState {
 
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
-        if let Some(until) = e.cooldown_until {
-            if until > Instant::now() {
-                return Usability::Cooldown(until);
-            }
-            e.cooldown_until = None;
+        let now = Instant::now();
+        if let Some(until) = e.active_cooldown(now) {
+            return Usability::Cooldown(until);
         }
+        e.cooldown_until = e.cooldown_until.filter(|t| *t > now);
+        e.observed_cooldown_until = e.observed_cooldown_until.filter(|t| *t > now);
         let usability = e.rpm.reserve();
         drop(g);
 
@@ -265,7 +286,7 @@ impl HealthState {
         let Some(e) = g.get(model) else {
             return Usability::Ready;
         };
-        if let Some(until) = e.cooldown_until.filter(|t| *t > now) {
+        if let Some(until) = e.active_cooldown(now) {
             return Usability::Cooldown(until);
         }
         e.rpm.peek()
@@ -339,6 +360,9 @@ impl HealthState {
     /// or backoff state. Used for proactive pacing: the upstream said its
     /// window is exhausted and named the reset, so waiting is information,
     /// not failure. A shorter existing cooldown is extended, never shrunk.
+    /// Recorded on the *observed* cooldown slot, so a later
+    /// `Outcome::Success` — which clears failure cooldowns — does not
+    /// erase the pacing window.
     pub fn apply_observed_cooldown(&self, model: &str, duration: Duration) {
         if duration.is_zero() {
             return;
@@ -346,8 +370,8 @@ impl HealthState {
         let until = Instant::now() + duration;
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
-        if e.cooldown_until.is_none_or(|t| t < until) {
-            e.cooldown_until = Some(until);
+        if e.observed_cooldown_until.is_none_or(|t| t < until) {
+            e.observed_cooldown_until = Some(until);
         }
     }
 
@@ -409,11 +433,14 @@ impl HealthState {
             .collect()
     }
 
-    /// Clear a model's cooldown (used by `providers test` and the UI).
+    /// Clear a model's cooldowns (used by `providers test` and the UI).
+    /// An explicit manual reset clears both the failure cooldown and the
+    /// observed pacing window.
     pub fn clear(&self, model: &str) {
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
             e.cooldown_until = None;
+            e.observed_cooldown_until = None;
             e.backoff_level = 0;
         }
     }
@@ -425,7 +452,7 @@ impl HealthState {
         g.iter()
             .map(|(model, e)| ModelHealth {
                 model: model.clone(),
-                cooling_until: e.cooldown_until.filter(|t| *t > now),
+                cooling_until: e.active_cooldown(now),
                 backoff_level: e.backoff_level,
                 rpm_used: e.rpm.used(),
                 rpm_limit: e.rpm.limit(),
@@ -711,6 +738,28 @@ mod tests {
         // Zero duration is a no-op.
         h.apply_observed_cooldown("p/m", Duration::ZERO);
         assert!(h.reserve("p/m").is_ready());
+    }
+
+    #[test]
+    fn observed_cooldown_survives_success_record() {
+        // Regression: an observed pacing window (upstream said the window
+        // is exhausted until its reset) was applied via
+        // apply_observed_cooldown, then immediately erased by the
+        // driver's Outcome::Success record — so single-key providers were
+        // never actually paced. Pacing is information, not failure, and
+        // must survive a success.
+        let h = HealthState::new(Duration::from_secs(10), Duration::from_secs(60));
+        h.apply_observed_cooldown("p/m", Duration::from_secs(30));
+        assert!(matches!(h.reserve("p/m"), Usability::Cooldown(_)));
+        h.record("p/m", Outcome::Success);
+        assert!(
+            matches!(h.reserve("p/m"), Usability::Cooldown(_)),
+            "observed pacing must survive a Success record"
+        );
+        assert!(h
+            .snapshot()
+            .iter()
+            .any(|s| s.model == "p/m" && s.is_cooling()));
     }
 
     #[test]
