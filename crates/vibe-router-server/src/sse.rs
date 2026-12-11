@@ -34,17 +34,25 @@ pub struct StreamOutcome {
     pub recorded_frames: Vec<Vec<u8>>,
 }
 
+/// Cap on recorded stream-cache frames (32 MiB, matching the inbound body
+/// limit). Recording is for the stream cache only; a multi-hour stream must
+/// not grow the relay's memory without bound when nobody will cache it.
+const MAX_RECORDED_BYTES: usize = 32 * 1024 * 1024;
+
 /// Stream `response` into `out`, then report the outcome.
 ///
 /// `out` carries encoded SSE frames (`data: …\n\n`). A send error means the
 /// receiver is gone — the client disconnected — and stops the relay.
 /// `requested_model` is the client's original model string, echoed into every
-/// chunk.
+/// chunk. `record` selects whether frames are accumulated for the stream
+/// cache at all: when no cache key exists there is nothing to record, and
+/// accumulating anyway would pin the whole stream in memory for no reason.
 pub async fn relay(
     candidate: &Candidate,
     response: UpstreamResponse,
     requested_model: &str,
     out: tokio::sync::mpsc::Sender<Vec<u8>>,
+    record: bool,
 ) -> StreamOutcome {
     let UpstreamResponse::Stream { mut events, .. } = response else {
         // Callers only invoke this for streams; anything else is a bug.
@@ -64,6 +72,8 @@ pub async fn relay(
         recorded_frames: Vec::new(),
     };
     let mut acc = UsageAccumulator::new();
+    let mut recording = record;
+    let mut recorded_bytes = 0usize;
 
     while let Some(event) = events.recv().await {
         match event {
@@ -71,7 +81,7 @@ pub async fn relay(
                 if data.trim() == DONE_TOKEN {
                     // Terminate: pass [DONE] through untouched.
                     let frame = encode_frame(DONE_TOKEN);
-                    outcome.recorded_frames.push(frame.clone());
+                    push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
                     if out.send(frame).await.is_ok() {
                         outcome.completed = true;
                     }
@@ -81,7 +91,7 @@ pub async fn relay(
                 outcome.events_sent += 1;
                 let payload = rewrite_model(&data, requested_model);
                 let frame = encode_frame(&payload);
-                outcome.recorded_frames.push(frame.clone());
+                push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
                 if out.send(frame).await.is_err() {
                     // Client gone: stop relaying. Dropping `events` tears the
                     // upstream connection down via the pump task.
@@ -93,7 +103,7 @@ pub async fn relay(
                 // Upstream closed without [DONE]: synthesize it so the
                 // client's parser sees a well-formed stream end.
                 let frame = encode_frame(DONE_TOKEN);
-                outcome.recorded_frames.push(frame.clone());
+                push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
                 if out.send(frame).await.is_ok() {
                     outcome.completed = true;
                 }
@@ -110,7 +120,30 @@ pub async fn relay(
     outcome
 }
 
-/// Rewrite a chunk's `model` field to the client's requested string.
+/// Record one frame for the stream cache when recording is on, stopping
+/// (not failing) once the byte cap is hit. The client still receives the
+/// frame either way — recording is a cache concern, never a relay concern.
+fn push_recorded(
+    outcome: &mut StreamOutcome,
+    recording: &mut bool,
+    recorded_bytes: &mut usize,
+    frame: &[u8],
+) {
+    if !*recording {
+        return;
+    }
+    if *recorded_bytes + frame.len() > MAX_RECORDED_BYTES {
+        *recording = false;
+        return;
+    }
+    *recorded_bytes += frame.len();
+    outcome.recorded_frames.push(frame.to_vec());
+}
+
+/// Rewrite a chunk's `model` field to the client's requested string, and
+/// synthesize `created` when the upstream omitted it (OpenAI clients expect
+/// the field on every chunk; the old relay passed chunks through without
+/// it). An upstream-provided value is never overwritten.
 ///
 /// Chunks that fail to parse pass through untouched: dropping a chunk over a
 /// cosmetic rewrite would corrupt the client's view of the conversation far
@@ -119,6 +152,13 @@ fn rewrite_model(data: &str, requested_model: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(data) {
         Ok(mut v) if v.is_object() => {
             v["model"] = serde_json::Value::String(requested_model.to_string());
+            if v.get("created").is_none() {
+                let created = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                v["created"] = serde_json::Value::from(created);
+            }
             v.to_string()
         }
         _ => data.to_string(),
@@ -157,7 +197,7 @@ mod tests {
             }
             frames
         });
-        let outcome = relay(&Candidate::direct("a/x"), resp, requested_model, tx).await;
+        let outcome = relay(&Candidate::direct("a/x"), resp, requested_model, tx, true).await;
         // rx is drained by the collector; give it a moment to finish.
         let frames = tokio::time::timeout(Duration::from_secs(5), collector)
             .await
@@ -236,7 +276,7 @@ mod tests {
         };
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
         drop(rx); // client is already gone
-        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx).await;
+        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, true).await;
         assert!(!outcome.completed);
         // The very first send fails; at most the buffered first chunk counts.
         assert!(outcome.events_sent <= 1, "{}", outcome.events_sent);
@@ -266,5 +306,104 @@ mod tests {
         assert_eq!(outcome.events_sent, 0);
         assert!(frames.is_empty());
         assert!(outcome.usage.is_zero());
+    }
+
+    #[tokio::test]
+    async fn chunks_carry_created_when_upstream_omits_it() {
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(outcome.completed);
+        assert!(frames[0].contains("\"created\":"), "{}", frames[0]);
+    }
+
+    #[tokio::test]
+    async fn no_recording_without_a_stream_cache_key() {
+        // With no cache key there is nothing to record: the relay must not
+        // pin the whole stream in memory for no reason.
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+        for e in [
+            StreamEvent::Chunk(chunk("a")),
+            StreamEvent::Chunk(chunk("b")),
+        ] {
+            etx.send(e).await.unwrap();
+        }
+        etx.send(StreamEvent::Chunk(DONE_TOKEN.into()))
+            .await
+            .unwrap();
+        drop(etx);
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(bytes) = rx.recv().await {
+                frames.push(String::from_utf8_lossy(&bytes).trim().to_string());
+            }
+            frames
+        });
+        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, false).await;
+        assert!(outcome.completed);
+        assert!(outcome.recorded_frames.is_empty());
+        let frames = tokio::time::timeout(Duration::from_secs(5), collector)
+            .await
+            .expect("collector finished")
+            .expect("collector ok");
+        assert_eq!(
+            frames.len(),
+            3,
+            "client still receives everything: {frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recorded_frames_stop_at_the_byte_cap() {
+        // 33 one-megabyte chunks: recording must stop at 32 MiB while the
+        // client keeps receiving every frame.
+        let big = "y".repeat(1024 * 1024);
+        let mut events: Vec<StreamEvent> =
+            (0..33).map(|_| StreamEvent::Chunk(chunk(&big))).collect();
+        events.push(StreamEvent::Chunk(DONE_TOKEN.into()));
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
+        for e in events {
+            etx.send(e).await.unwrap();
+        }
+        drop(etx);
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let collector = tokio::spawn(async move {
+            let mut n = 0;
+            while rx.recv().await.is_some() {
+                n += 1;
+            }
+            n
+        });
+        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, true).await;
+        assert!(outcome.completed);
+        assert_eq!(outcome.events_sent, 33);
+        let recorded: usize = outcome.recorded_frames.iter().map(|f| f.len()).sum();
+        assert!(
+            recorded <= MAX_RECORDED_BYTES,
+            "recorded {recorded} bytes, cap is {MAX_RECORDED_BYTES}"
+        );
+        assert!(
+            !outcome.recorded_frames.is_empty(),
+            "frames below the cap must still be recorded"
+        );
+        let sent = tokio::time::timeout(Duration::from_secs(5), collector)
+            .await
+            .expect("collector finished")
+            .expect("collector ok");
+        assert_eq!(sent, 34, "all frames + [DONE] reach the client");
     }
 }

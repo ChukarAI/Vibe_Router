@@ -338,3 +338,86 @@ async fn timed_out_candidate_falls_over_and_times_out_chain() {
     let err = r.route(body).await.unwrap_err();
     assert_eq!(err.status(), 504);
 }
+
+/// Classifier that retries a 503 once after a long delay — longer than the
+/// test's request budget — so the delay-past-deadline path is exercised.
+struct SlowRetryClassifier;
+
+impl ErrorClassifier for SlowRetryClassifier {
+    fn classify(&self, status: u16, _body: &str, _prev: u32) -> Outcome {
+        match status {
+            400 | 404 => Outcome::ClientError { status },
+            _ => Outcome::fallback(status),
+        }
+    }
+    fn retry_for(&self, status: u16) -> Option<RetryHint> {
+        if status == 503 {
+            Some(RetryHint {
+                attempts: 1,
+                delay: Duration::from_millis(500),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[tokio::test]
+async fn retry_delay_past_deadline_keeps_original_status() {
+    // A 503 whose retry delay (500 ms) overruns the 50 ms budget used to be
+    // misreported as a 504 Timeout; the 503 that actually happened must
+    // survive.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![Script::Json(503, err_body("overloaded"))],
+    );
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(SlowRetryClassifier),
+        upstream,
+        Policy {
+            request_budget: Duration::from_millis(50),
+            ..Policy::default()
+        },
+    );
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 503, "got {}: {}", err.status(), err.message());
+    assert!(err.message().contains("overloaded"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn transport_failure_detail_has_no_fabricated_upstream_status() {
+    // A connect failure produces no upstream HTTP status, so the detail
+    // must not invent "(upstream 502)" for a response that never existed.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![Script::Transport {
+            timeout: false,
+            msg: "connection refused".into(),
+        }],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 503);
+    assert!(
+        !err.message().contains("(upstream"),
+        "fabricated status in detail: {}",
+        err.message()
+    );
+    assert!(
+        err.message().contains("connection refused"),
+        "{}",
+        err.message()
+    );
+}

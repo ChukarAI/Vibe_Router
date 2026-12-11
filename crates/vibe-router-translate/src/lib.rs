@@ -21,8 +21,8 @@ pub mod effort;
 mod sse;
 
 pub use anthropic::{
-    anthropic_to_openai_request, openai_chunk_to_anthropic_events, openai_to_anthropic_response,
-    AnthropicStreamState,
+    anthropic_stream_error_events, anthropic_to_openai_request, openai_chunk_to_anthropic_events,
+    openai_to_anthropic_response, AnthropicStreamState,
 };
 pub use anthropic_upstream::{
     anthropic_to_openai_response, openai_to_anthropic_request, AnthropicToOpenAiStream,

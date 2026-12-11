@@ -279,6 +279,10 @@ where
         let mut status;
         let mut detail;
         let mut timed_out;
+        // Whether the last failure produced no upstream HTTP status at
+        // all (connect/DNS/read error): the Fallback detail must not then
+        // fabricate an "(upstream N)" for a response that never existed.
+        let mut transport_failure = false;
 
         loop {
             if Instant::now() >= deadline {
@@ -295,7 +299,15 @@ where
                         UpstreamResponse::Json { usage, .. } => *usage,
                         _ => None,
                     };
-                    self.health.record(cand, Outcome::Success);
+                    // Streams are judged by the pump when they end, not
+                    // at open: recording Success here would mark the
+                    // provider healthy before a single byte arrived (and
+                    // erase a single-key ObservedLimit pacing cooldown
+                    // applied at open). JSON responses are complete, so
+                    // they still book immediately.
+                    if !matches!(response, UpstreamResponse::Stream { .. }) {
+                        self.health.record(cand, Outcome::Success);
+                    }
                     return Ok(Routed {
                         candidate: cand.clone(),
                         provider: provider.to_string(),
@@ -308,11 +320,13 @@ where
                     status = s;
                     detail = m;
                     timed_out = false;
+                    transport_failure = false;
                 }
                 ResponseClass::Transport { timeout, message } => {
                     status = if timeout { 504 } else { 502 };
                     detail = message;
                     timed_out = timeout;
+                    transport_failure = true;
                 }
             }
 
@@ -322,7 +336,10 @@ where
                 if failures <= hint.attempts {
                     let delay = hint.delay;
                     if Instant::now() + delay >= deadline {
-                        timed_out = true;
+                        // The retry would overrun the budget, so stop
+                        // retrying — but this is not a timeout of the last
+                        // attempt: the 503 (say) that triggered the retry
+                        // stays a 503 instead of being misreported as 504.
                         break;
                     }
                     tracing::debug!(
@@ -366,12 +383,16 @@ where
                 status: f.status,
                 err: RouterError::BadGateway {
                     provider: provider.to_string(),
-                    detail: format!(
-                        "{} (upstream {}): {}",
-                        cand.model,
-                        f.status,
-                        truncate(&detail)
-                    ),
+                    detail: if transport_failure {
+                        format!("{}: {}", cand.model, truncate(&detail))
+                    } else {
+                        format!(
+                            "{} (upstream {}): {}",
+                            cand.model,
+                            f.status,
+                            truncate(&detail)
+                        )
+                    },
                 },
             }),
             Outcome::Success => unreachable!("a success returns before classification"),

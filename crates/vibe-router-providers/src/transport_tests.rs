@@ -116,7 +116,8 @@ async fn non_stream_success_carries_reported_usage() {
 
 #[tokio::test]
 async fn bearer_and_custom_headers_reach_the_wire() {
-    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
     std::env::set_var("VIBE_ROUTER_TEST_KEY_B", "sk-secret");
     let p = provider("mock", &mock.url(), "env:VIBE_ROUTER_TEST_KEY_B");
     let _ = HttpUpstream::new(registry_for(p))
@@ -161,7 +162,8 @@ async fn file_secret_is_resolved() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("key");
     std::fs::write(&path, "sk-from-file\n").unwrap();
-    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
     let p = provider("mock", &mock.url(), &format!("file:{}", path.display()));
     let _ = HttpUpstream::new(registry_for(p))
         .execute(req("mock", false, Duration::from_secs(5)))
@@ -173,7 +175,8 @@ async fn file_secret_is_resolved() {
 
 #[tokio::test]
 async fn auth_none_sends_no_authorization_header() {
-    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
     let p = provider("mock", &mock.url(), ""); // empty secret -> Auth::None
     let resp = HttpUpstream::new(registry_for(p))
         .execute(req("mock", false, Duration::from_secs(5)))
@@ -344,7 +347,8 @@ async fn stream_error_status_becomes_json_for_failover() {
 
 #[tokio::test]
 async fn streaming_requests_get_include_usage_added() {
-    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
     let resp = upstream_for(&mock)
         .execute(req("mock", true, Duration::from_secs(5)))
         .await;
@@ -388,7 +392,8 @@ async fn secret_ref_round_trips_through_registry() {
 
 #[tokio::test]
 async fn pool_rotates_keys_round_robin_across_requests() {
-    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
     let p = pooled_provider("mock", &mock.url(), vec!["sk-one", "sk-two"]);
     let upstream = HttpUpstream::new(registry_for(p));
 
@@ -413,7 +418,7 @@ async fn pool_cools_429_key_and_retries_with_next_key_transparently() {
     // First request 429s, second succeeds — the client sees only the success.
     let mut mock = MockUpstream::sequence(vec![
         crate::mock::Reply::Json(429, r#"{"error":{"message":"rate limit"}}"#.into()),
-        crate::mock::Reply::Json(200, r#"{"ok":true}"#.into()),
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
     ])
     .await;
     let p = pooled_provider("mock", &mock.url(), vec!["sk-cooling", "sk-healthy"]);
@@ -464,9 +469,9 @@ async fn pool_fails_closed_only_when_every_key_is_cooling() {
 async fn cooling_key_is_skipped_on_subsequent_requests() {
     let mut mock = MockUpstream::sequence(vec![
         crate::mock::Reply::Json(429, r#"{"error":{"message":"rate limit"}}"#.into()),
-        crate::mock::Reply::Json(200, r#"{"ok":true}"#.into()),
-        crate::mock::Reply::Json(200, r#"{"ok":true}"#.into()),
-        crate::mock::Reply::Json(200, r#"{"ok":true}"#.into()),
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
     ])
     .await;
     let p = pooled_provider("mock", &mock.url(), vec!["sk-first", "sk-second"]);
@@ -699,7 +704,8 @@ fn effort_req() -> UpstreamRequest {
 
 #[tokio::test]
 async fn reasoning_effort_is_clamped_to_the_models_declared_levels() {
-    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
     let p = provider_with_effort(
         "mock",
         &mock.url(),
@@ -715,7 +721,8 @@ async fn reasoning_effort_is_clamped_to_the_models_declared_levels() {
 
 #[tokio::test]
 async fn reasoning_effort_is_stripped_when_the_model_accepts_none() {
-    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
     let p = provider_with_effort("mock", &mock.url(), Some(vec![]));
     let resp = HttpUpstream::new(registry_for(p))
         .execute(effort_req())
@@ -727,7 +734,8 @@ async fn reasoning_effort_is_stripped_when_the_model_accepts_none() {
 
 #[tokio::test]
 async fn reasoning_effort_passes_through_when_capability_is_unknown() {
-    let mut mock = MockUpstream::json(200, "OK", r#"{"ok":true}"#).await;
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
     let p = provider_with_effort("mock", &mock.url(), None);
     let resp = HttpUpstream::new(registry_for(p))
         .execute(effort_req())
@@ -735,4 +743,281 @@ async fn reasoning_effort_passes_through_when_capability_is_unknown() {
     assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
     let sent = sent_body(&mut mock).await;
     assert_eq!(sent["reasoning_effort"], "xhigh");
+}
+
+#[tokio::test]
+async fn unparseable_2xx_body_is_a_502_not_a_success() {
+    // A 200 that is not JSON used to be delivered as a 200 (and, for
+    // Anthropic providers, fabricated into an empty completion).
+    let mock = MockUpstream::json(200, "OK", "this is not json at all").await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Json { status, .. } => assert_eq!(status, 502),
+        other => panic!("expected Json 502, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn empty_choices_2xx_is_a_502() {
+    let mock = MockUpstream::json(200, "OK", r#"{"id":"c1","choices":[]}"#).await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Json { status, .. } => assert_eq!(status, 502),
+        other => panic!("expected Json 502, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn partial_usage_is_kept_and_cache_tokens_pass_through() {
+    let body = r#"{"id":"c1","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":7,"prompt_tokens_details":{"cached_tokens":5}}}"#;
+    let mock = MockUpstream::json(200, "OK", body).await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Json { usage, .. } => {
+            assert_eq!(usage, Some(Usage::reported_with_cache(7, 0, 0, 5)));
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn huge_usage_values_saturate_instead_of_wrapping() {
+    let body = r#"{"id":"c1","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":5000000000,"completion_tokens":3}}"#;
+    let mock = MockUpstream::json(200, "OK", body).await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Json { usage, .. } => {
+            assert_eq!(usage, Some(Usage::reported(u32::MAX, 3)));
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn oversized_error_body_is_rejected() {
+    let big = "x".repeat(100 * 1024);
+    let mock = MockUpstream::json(500, "Internal Server Error", &big).await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::Connect);
+            assert!(e.message.contains("size cap"), "{}", e.message);
+        }
+        other => panic!("expected Transport, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn oversized_success_body_is_rejected() {
+    let big = format!("\"{}\"", "x".repeat(33 * 1024 * 1024));
+    let mock = MockUpstream::json(200, "OK", &big).await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::Connect);
+            assert!(e.message.contains("size cap"), "{}", e.message);
+        }
+        other => panic!("expected Transport, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_failure_cools_the_key() {
+    // One key, one chunk, then silence: the pump stalls, and the key must
+    // cool for the default window. Before the fix the stream was booked as
+    // a success at open, so the key stayed healthy and the next request
+    // sailed through.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Sse {
+            chunks: vec!["data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into()],
+            silence: Some(Duration::from_secs(30)),
+        },
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1"]));
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_millis(300)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(_)) => {}
+            Some(StreamEvent::Error(_)) => break,
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+    // The pump reports the outcome on its own task after sending the
+    // error; poll briefly for the cooldown to land.
+    let mut healthy = 99;
+    for _ in 0..200 {
+        healthy = registry
+            .provider("mock")
+            .expect("provider")
+            .key_pool
+            .healthy_keys();
+        if healthy == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(healthy, 0, "key must be cooling after a mid-stream failure");
+    let second = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match second {
+        UpstreamResponse::Transport(e) => assert_eq!(e.kind, TransportErrorKind::NoCredential),
+        other => panic!("expected NoCredential transport, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn completed_stream_records_health_success_at_done() {
+    use vibe_router_health::HealthState;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ])
+    .await;
+    let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(_)) => {}
+            Some(StreamEvent::Done) => break,
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+    // The pump records Success after sending Done; poll for the entry.
+    let mut found = false;
+    for _ in 0..200 {
+        if health.snapshot().iter().any(|m| m.model == "mock/m1") {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        found,
+        "health must record the stream success at Done, not at open"
+    );
+}
+
+#[tokio::test]
+async fn runtime_provider_targeting_loopback_is_blocked_at_request_time() {
+    // A runtime-authored provider pointing at loopback must fail closed
+    // before any connection is attempted — even when the literal guard was
+    // bypassed at creation. The mock must see zero requests.
+    let mock = MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    registry.set_runtime_provider(crate::build_provider(&provider("rt", &mock.url(), "")));
+    let resp = HttpUpstream::new(registry)
+        .execute(req("rt", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::Connect);
+            assert!(
+                e.message.contains("local-network safety check"),
+                "{}",
+                e.message
+            );
+        }
+        other => panic!("expected Transport, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0);
+}
+
+#[tokio::test]
+async fn runtime_provider_loopback_is_allowed_with_the_flag() {
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    registry.set_runtime_provider(crate::build_provider(&provider("rt", &mock.url(), "")));
+    let resp = HttpUpstream::new(registry)
+        .with_allow_local_upstreams(true)
+        .execute(req("rt", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    assert_eq!(mock.request_count(), 1);
+    let _ = mock.request_text(0).await;
+}
+
+#[tokio::test]
+async fn anthropic_event_mentioning_message_stop_does_not_end_the_stream() {
+    // The old pump substring-matched `"message_stop"` in the event data,
+    // so a non-terminal event that merely *mentions* it ended the stream
+    // early (a [DONE] mid-stream). The event type is what matters. (A text
+    // delta cannot trigger this — its quotes are JSON-escaped — but a
+    // tool_use block's `input` object carries unescaped string values, so
+    // one naming "message_stop" does.)
+    let mock = MockUpstream::sse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"f\",\"input\":{\"note\":\"message_stop\"}}}\n\n".into(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\": 1}\"}}\n\n".into(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n".into(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+    ])
+    .await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let mut datas = Vec::new();
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(d)) => datas.push(d),
+            Some(StreamEvent::Done) => break,
+            Some(StreamEvent::Error(e)) => panic!("unexpected stream error: {e}"),
+            None => panic!("stream ended without Done"),
+        }
+    }
+    assert!(
+        datas.iter().any(|d| d.contains("tool_calls")),
+        "tool_use block was lost: {datas:?}"
+    );
+    assert!(
+        datas
+            .iter()
+            .any(|d| d.contains("finish_reason\":\"tool_calls\"")),
+        "stream ended early after the substring match: {datas:?}"
+    );
+    let done_pos = datas.iter().position(|d| d == "[DONE]").expect("[DONE]");
+    assert_eq!(
+        done_pos,
+        datas.len() - 1,
+        "[DONE] must be terminal: {datas:?}"
+    );
 }

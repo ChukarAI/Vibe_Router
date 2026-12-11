@@ -47,6 +47,11 @@ pub struct AppState {
     pub sqlite: Arc<SqliteStore>,
     /// Auth may be re-resolved from a reloaded config.
     pub auth: Mutex<Auth>,
+    /// Admin key set for `/api/*` (`server.admin_keys` /
+    /// `server.admin_key_env`). `None` means no admin keys are configured
+    /// and admin routes fall back to the inference keys (with a startup
+    /// warning), preserving the single-key dashboard setup.
+    pub admin_auth: Mutex<Option<Auth>>,
     /// `host:port` the server is (or will be) bound to, for display.
     pub bind_addr: String,
     pub config_path: Option<String>,
@@ -105,6 +110,36 @@ impl Auth {
         })
     }
 
+    /// Resolve the admin key set (`server.admin_keys` /
+    /// `server.admin_key_env`). Returns `None` when no admin keys are
+    /// configured: admin routes then fall back to the inference keys (with
+    /// a startup warning), preserving the single-key dashboard setup.
+    pub fn from_admin_config(cfg: &AppConfig) -> Result<Option<Self>, String> {
+        let mut keys: Vec<String> = cfg
+            .server
+            .admin_keys
+            .iter()
+            .filter(|k| !k.trim().is_empty())
+            .cloned()
+            .collect();
+        for name in &cfg.server.admin_key_env {
+            match std::env::var(name) {
+                Ok(v) if !v.trim().is_empty() => keys.push(v),
+                Ok(_) => return Err(format!("`{name}` is set but empty")),
+                Err(_) => {
+                    return Err(format!(
+                        "`server.admin_key_env` names `{name}`, which is not set"
+                    ))
+                }
+            }
+        }
+        Ok(if keys.is_empty() {
+            None
+        } else {
+            Some(Auth::Keys(keys))
+        })
+    }
+
     pub fn enabled(&self) -> bool {
         matches!(self, Auth::Keys(_))
     }
@@ -150,6 +185,12 @@ impl AppState {
         profile_override: Option<RuntimeProfile>,
     ) -> Result<Self, String> {
         let auth = Auth::from_config(cfg)?;
+        let admin_auth = Auth::from_admin_config(cfg)?;
+        if admin_auth.is_none() && auth.enabled() {
+            tracing::warn!(
+                "no server.admin_keys configured: /api/* admin routes accept the inference keys — set admin_keys to separate them"
+            );
+        }
         let hardware_profile = HardwareProfile::detect(profile_override);
         let health = Arc::new(HealthState::new(
             Duration::from_millis(cfg.limits.cooldown.transient_ms),
@@ -215,6 +256,7 @@ impl AppState {
             backend,
             sqlite,
             auth: Mutex::new(auth),
+            admin_auth: Mutex::new(admin_auth),
             bind_addr: cfg.bind_addr(),
             config_path: None,
             roles: RwLock::new(cfg.roles.clone()),
@@ -251,6 +293,7 @@ impl AppState {
     /// budgets take effect. Health and storage are deliberately untouched.
     pub fn swap_config(&self, cfg: &AppConfig) -> Result<(), String> {
         *self.auth.lock() = Auth::from_config(cfg)?;
+        *self.admin_auth.lock() = Auth::from_admin_config(cfg)?;
         apply_rate_limits(&self.health, cfg);
         *self.roles.write() = cfg.roles.clone();
         self.allow_local_upstreams
@@ -312,7 +355,11 @@ fn build_router(cfg: &AppConfig, registry: Arc<Registry>, health: Arc<HealthStat
     // The transport records upstream rate-limit observations into the same
     // health tracker the router consults, and paces single-key providers
     // through it.
-    let upstream = Arc::new(HttpUpstream::new(registry.clone()).with_health(health.clone()));
+    let upstream = Arc::new(
+        HttpUpstream::new(registry.clone())
+            .with_health(health.clone())
+            .with_allow_local_upstreams(cfg.server.allow_local_upstreams),
+    );
     Router::new(
         registry,
         health,
@@ -544,6 +591,35 @@ mod tests {
         c.server.api_keys = vec!["".into(), "   ".into()];
         let auth = Auth::from_config(&c).unwrap();
         assert!(!auth.enabled());
+    }
+
+    #[test]
+    fn admin_keys_are_separate_from_inference_keys() {
+        let mut c = cfg();
+        c.server.api_keys = vec!["sk-infer".into()];
+        c.server.admin_keys = vec!["sk-admin".into()];
+        let admin = Auth::from_admin_config(&c).unwrap().expect("admin keys");
+        assert!(admin.verify(Some("sk-admin")));
+        assert!(!admin.verify(Some("sk-infer")));
+        let infer = Auth::from_config(&c).unwrap();
+        assert!(infer.verify(Some("sk-infer")));
+        assert!(!infer.verify(Some("sk-admin")));
+    }
+
+    #[test]
+    fn no_admin_keys_means_no_admin_auth() {
+        let mut c = cfg();
+        c.server.api_keys = vec!["sk-infer".into()];
+        assert!(Auth::from_admin_config(&c).unwrap().is_none());
+    }
+
+    #[test]
+    fn admin_key_env_named_but_unset_is_a_startup_error() {
+        std::env::remove_var("VIBE_ROUTER_TEST_NO_SUCH_ADMIN_KEY");
+        let mut c = cfg();
+        c.server.admin_key_env = vec!["VIBE_ROUTER_TEST_NO_SUCH_ADMIN_KEY".into()];
+        let err = Auth::from_admin_config(&c).unwrap_err();
+        assert!(err.contains("VIBE_ROUTER_TEST_NO_SUCH_ADMIN_KEY"), "{err}");
     }
 
     #[test]

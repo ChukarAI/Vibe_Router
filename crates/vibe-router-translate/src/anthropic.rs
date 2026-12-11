@@ -25,6 +25,12 @@ pub struct AnthropicStreamState {
     pub output_tokens: u32,
     /// Provider-reported output tokens, if a usage chunk arrives.
     pub reported_output_tokens: Option<u32>,
+    /// Provider-reported input tokens, if a usage chunk arrives.
+    pub reported_input_tokens: Option<u32>,
+    /// Provider-reported cache-read input tokens, if a usage chunk carries them.
+    pub reported_cache_read: u32,
+    /// Provider-reported cache-creation input tokens, if a usage chunk carries them.
+    pub reported_cache_creation: u32,
     /// OpenAI tool_call index -> Anthropic content block index.
     tool_blocks: HashMap<u64, usize>,
     next_block_index: usize,
@@ -55,6 +61,9 @@ impl AnthropicStreamState {
             finished: false,
             output_tokens: 0,
             reported_output_tokens: None,
+            reported_input_tokens: None,
+            reported_cache_read: 0,
+            reported_cache_creation: 0,
             tool_blocks: HashMap::new(),
             next_block_index: 0,
             current_open_block: None,
@@ -352,16 +361,38 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
         }
     };
 
-    let prompt_tokens = openai
-        .get("usage")
+    let usage_src = openai.get("usage");
+    let prompt_tokens = usage_src
         .and_then(|u| u.get("prompt_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let completion_tokens = openai
-        .get("usage")
+    let completion_tokens = usage_src
         .and_then(|u| u.get("completion_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Cache tokens pass through (Anthropic names, or OpenAI's
+    // `prompt_tokens_details.cached_tokens`): the old code dropped them.
+    let mut usage = json!({"input_tokens": prompt_tokens, "output_tokens": completion_tokens});
+    let read = usage_src
+        .and_then(|u| u.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .max(
+            usage_src
+                .and_then(|u| u.get("prompt_tokens_details"))
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+    if read > 0 {
+        usage["cache_read_input_tokens"] = json!(read);
+    }
+    if let Some(v) = usage_src
+        .and_then(|u| u.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+    {
+        usage["cache_creation_input_tokens"] = json!(v);
+    }
 
     json!({
         "id": format!("msg_{id}"),
@@ -371,7 +402,7 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
         "model": model_name,
         "stop_reason": stop_reason,
         "stop_sequence": null,
-        "usage": {"input_tokens": prompt_tokens, "output_tokens": completion_tokens}
+        "usage": usage
     })
 }
 
@@ -407,9 +438,31 @@ pub fn openai_chunk_to_anthropic_events(
     ensure_started(state, &mut out);
 
     // Capture provider-reported usage when present (final usage chunk).
+    // The old code kept only `completion_tokens` and silently dropped the
+    // input side, so the client never learned its prompt cost.
     if let Some(u) = parsed.get("usage") {
+        let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        if let Some(p) = u.get("prompt_tokens").and_then(Value::as_u64) {
+            state.reported_input_tokens = Some(sat(p));
+        }
         if let Some(c) = u.get("completion_tokens").and_then(Value::as_u64) {
-            state.reported_output_tokens = Some(c as u32);
+            state.reported_output_tokens = Some(sat(c));
+        }
+        let read = u
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(
+                u.get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+        if read > 0 {
+            state.reported_cache_read = sat(read);
+        }
+        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+            state.reported_cache_creation = sat(v);
         }
     }
 
@@ -420,7 +473,14 @@ pub fn openai_chunk_to_anthropic_events(
     if let Some(text) = delta.and_then(|d| d.get("content")).and_then(Value::as_str) {
         if !text.is_empty() {
             let idx = ensure_text_block(state, &mut out);
-            state.output_tokens += 1;
+            // Estimate output tokens at ~4 chars/token (the same rule the
+            // SSE accumulator uses): counting one token per chunk
+            // understated a long reply by orders of magnitude.
+            state.output_tokens = state.output_tokens.saturating_add(
+                u32::try_from(text.chars().count() / 4)
+                    .unwrap_or(u32::MAX)
+                    .max(1),
+            );
             out.push(frame(
                 "content_block_delta",
                 json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": text}}),
@@ -470,7 +530,11 @@ pub fn openai_chunk_to_anthropic_events(
                 .and_then(Value::as_str)
             {
                 if !args.is_empty() {
-                    state.output_tokens += 1;
+                    state.output_tokens = state.output_tokens.saturating_add(
+                        u32::try_from(args.chars().count() / 4)
+                            .unwrap_or(u32::MAX)
+                            .max(1),
+                    );
                     out.push(frame(
                         "content_block_delta",
                         json!({"type": "content_block_delta", "index": block_idx, "delta": {"type": "input_json_delta", "partial_json": args}}),
@@ -506,6 +570,10 @@ fn ensure_started(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
         return;
     }
     state.started = true;
+    // No `usage` here: input tokens are not known until the provider's
+    // final usage chunk arrives, and the old code fabricated
+    // `input_tokens: 0` — a client that trusted it under-billed the
+    // prompt by the full amount. Real usage is reported in `message_delta`.
     out.push(frame(
         "message_start",
         json!({
@@ -517,8 +585,7 @@ fn ensure_started(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
                 "content": [],
                 "model": state.model,
                 "stop_reason": null,
-                "stop_sequence": null,
-                "usage": {"input_tokens": 0, "output_tokens": 0}
+                "stop_sequence": null
             }
         }),
     ));
@@ -549,6 +616,25 @@ fn close_open_block(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     }
 }
 
+/// Events for a mid-stream failure: `message_start` if the stream never
+/// opened, then an `error` event and `message_stop`, so the client learns
+/// the stream died instead of hanging on a silent truncation. No usage is
+/// fabricated here — the error carries none.
+pub fn anthropic_stream_error_events(
+    state: &mut AnthropicStreamState,
+    message: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    ensure_started(state, &mut out);
+    out.push(frame(
+        "error",
+        json!({"type": "error", "error": {"type": "api_error", "message": message}}),
+    ));
+    state.finished = true;
+    out.push(frame("message_stop", json!({"type": "message_stop"})));
+    out
+}
+
 fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     state.finished = true;
     close_open_block(state, out);
@@ -557,12 +643,25 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     } else {
         state.stop_reason.as_str()
     };
+    // Real usage, when the provider reported it: input tokens (dropped
+    // by the old code), cache tokens, and output tokens — reported if
+    // present, estimated (~4 chars/token) otherwise.
+    let mut usage = json!({"output_tokens": state.final_output_tokens()});
+    if let Some(input) = state.reported_input_tokens {
+        usage["input_tokens"] = json!(input);
+    }
+    if state.reported_cache_read > 0 {
+        usage["cache_read_input_tokens"] = json!(state.reported_cache_read);
+    }
+    if state.reported_cache_creation > 0 {
+        usage["cache_creation_input_tokens"] = json!(state.reported_cache_creation);
+    }
     out.push(frame(
         "message_delta",
         json!({
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-            "usage": {"output_tokens": state.final_output_tokens()}
+            "usage": usage
         }),
     ));
     out.push(frame("message_stop", json!({"type": "message_stop"})));
@@ -732,5 +831,95 @@ mod tests {
             "message_start must precede stop"
         );
         assert!(evs.iter().any(|e| e.contains("message_delta")));
+    }
+
+    #[test]
+    fn message_start_does_not_fabricate_input_tokens() {
+        let mut state = AnthropicStreamState::new("m");
+        let c1 =
+            json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": null}]}).to_string();
+        let evs = openai_chunk_to_anthropic_events(&c1, &mut state);
+        let start = evs
+            .iter()
+            .find(|e| e.contains("message_start"))
+            .expect("message_start");
+        assert!(
+            !start.contains("input_tokens"),
+            "message_start must not invent usage before the provider reports it: {start}"
+        );
+    }
+
+    #[test]
+    fn usage_chunk_reports_prompt_and_cache_tokens() {
+        let mut state = AnthropicStreamState::new("m");
+        let usage = json!({
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 3}
+            }
+        })
+        .to_string();
+        let evs = openai_chunk_to_anthropic_events(&usage, &mut state);
+        let delta = evs
+            .iter()
+            .find(|e| e.contains("message_delta"))
+            .expect("message_delta");
+        assert!(delta.contains("\"input_tokens\":10"), "{delta}");
+        assert!(delta.contains("\"output_tokens\":5"), "{delta}");
+        assert!(delta.contains("\"cache_read_input_tokens\":3"), "{delta}");
+    }
+
+    #[test]
+    fn output_estimate_uses_chars_per_token_not_one_per_chunk() {
+        let mut state = AnthropicStreamState::new("m");
+        let text = "x".repeat(400);
+        let c1 =
+            json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]}).to_string();
+        openai_chunk_to_anthropic_events(&c1, &mut state);
+        let evs = openai_chunk_to_anthropic_events("[DONE]", &mut state);
+        let delta = evs
+            .iter()
+            .find(|e| e.contains("message_delta"))
+            .expect("message_delta");
+        // 400 chars at ~4 chars/token ≈ 100, not 1.
+        assert!(delta.contains("\"output_tokens\":100"), "{delta}");
+    }
+
+    #[test]
+    fn openai_response_passes_cache_tokens_through() {
+        let openai = json!({
+            "id": "cmpl-1",
+            "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 7}
+            }
+        });
+        let out = openai_to_anthropic_response(&openai, "m");
+        assert_eq!(out["usage"]["input_tokens"], 12);
+        assert_eq!(out["usage"]["cache_read_input_tokens"], 7);
+    }
+
+    #[test]
+    fn stream_error_events_open_and_close_the_message() {
+        let mut state = AnthropicStreamState::new("m");
+        let evs = anthropic_stream_error_events(&mut state, "upstream exploded");
+        assert!(
+            evs.iter().any(|e| e.contains("message_start")),
+            "error must open the message first: {evs:?}"
+        );
+        let err = evs
+            .iter()
+            .find(|e| e.contains("\"error\""))
+            .expect("error event");
+        assert!(err.contains("upstream exploded"), "{err}");
+        assert!(evs.iter().any(|e| e.contains("message_stop")), "{evs:?}");
+        assert!(
+            !evs.iter().any(|e| e.contains("input_tokens")),
+            "no usage is fabricated on the error path: {evs:?}"
+        );
     }
 }

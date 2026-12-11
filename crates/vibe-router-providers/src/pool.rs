@@ -108,6 +108,11 @@ impl ProviderKeyPool {
         self
     }
 
+    /// The pool's default cooldown window (used for stream-failure pacing).
+    pub fn default_cooldown(&self) -> Duration {
+        self.default_cooldown
+    }
+
     pub fn empty() -> Self {
         Self::new(Vec::new(), KeySelectionStrategy::RoundRobin)
     }
@@ -217,7 +222,7 @@ impl ProviderKeyPool {
             slot.consecutive_429s = slot.consecutive_429s.saturating_add(1);
             let shift = (slot.consecutive_429s.saturating_sub(1)).min(6);
             let factor = 1u32 << shift;
-            let exp_dur = (base * factor).min(Duration::from_secs(900));
+            let exp_dur = base.saturating_mul(factor).min(Duration::from_secs(900));
             slot.cooldown_until = Some(Instant::now() + exp_dur);
             slot.total_429s += 1;
         }
@@ -242,7 +247,7 @@ impl ProviderKeyPool {
             let shift = (slot.consecutive_429s.saturating_sub(1)).min(6);
             let factor = 1u32 << shift;
             let cap = Duration::from_millis(vibe_router_health::MAX_OBSERVED_COOLDOWN_MS);
-            let exp_dur = (base * factor).min(cap);
+            let exp_dur = base.saturating_mul(factor).min(cap);
             slot.cooldown_until = Some(Instant::now() + exp_dur);
             slot.total_429s += 1;
         }

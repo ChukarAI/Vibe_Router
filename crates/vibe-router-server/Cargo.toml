@@ -26,6 +26,9 @@ tokio = { version = "1", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
+# Already in the tree via axum (which defines FromRequest with it); listed
+# directly so the custom Json extractors can carry the same attribute.
+async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false }
 parking_lot = "0.12"
 tracing = "0.1"

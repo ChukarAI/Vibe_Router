@@ -55,7 +55,13 @@ pub async fn admin_auth(State(state): State<Arc<AppState>>, req: Request, next: 
                 .map(str::trim)
         });
 
-    if !state.auth.lock().verify(presented) {
+    // Admin keys (`server.admin_keys`) when configured; otherwise the
+    // inference keys, so the single-key dashboard keeps working.
+    let authorized = match &*state.admin_auth.lock() {
+        Some(admin) => admin.verify(presented),
+        None => state.auth.lock().verify(presented),
+    };
+    if !authorized {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -111,7 +117,14 @@ pub fn is_forbidden_runtime_secret(s: &str) -> bool {
 }
 
 /// Validate a runtime-authored upstream/proxy URL against the SSRF policy.
-pub fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), String> {
+///
+/// Async: after the literal check, the hostname is resolved and every
+/// resolved address is checked too. The literal check alone cannot see DNS
+/// rebinding — a hostname that resolves publicly today may resolve to a
+/// private address tomorrow — so creation-time validation resolves it now
+/// (the transport re-checks on every request, immediately before connect).
+/// An unresolvable host or a slow resolver fails closed.
+pub async fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), String> {
     let u = url::Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
     match u.scheme() {
         "http" | "https" => {}
@@ -131,6 +144,43 @@ pub fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), String>
              set server.allow_local_upstreams = true to permit trusted local upstreams"
         ));
     }
+    let port = u.port_or_known_default().unwrap_or(443);
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await;
+    match lookup {
+        Ok(Ok(addrs)) => {
+            if addrs.into_iter().any(|a| {
+                let ip = a.ip();
+                match ip {
+                    IpAddr::V4(v4) => is_blocked_v4(v4),
+                    IpAddr::V6(v6) => {
+                        let seg = v6.segments();
+                        v6.is_loopback()
+                            || v6.is_unspecified()
+                            || (seg[0] & 0xffc0) == 0xfe80
+                            || (seg[0] & 0xfe00) == 0xfc00
+                            || v6
+                                .to_ipv4_mapped()
+                                .or_else(|| v6.to_ipv4())
+                                .is_some_and(is_blocked_v4)
+                    }
+                }
+            }) {
+                return Err(format!(
+                    "host `{host}` resolves to a loopback, link-local, or private address; \
+                     set server.allow_local_upstreams = true to permit trusted local upstreams"
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "host `{host}` could not be resolved; refusing to trust an unverifiable upstream"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -138,29 +188,45 @@ fn host_is_blocked(host: &str) -> bool {
     let h = host
         .trim_start_matches('[')
         .trim_end_matches(']')
+        // A trailing dot is insignificant in DNS: `localhost.` still
+        // resolves to loopback, so strip it before matching.
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if h == "localhost" || h.ends_with(".localhost") {
         return true;
     }
     if let Ok(ip) = h.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_private()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-            }
+            IpAddr::V4(v4) => is_blocked_v4(v4),
             IpAddr::V6(v6) => {
                 let seg = v6.segments();
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
                     || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                    // IPv4-mapped (::ffff:127.0.0.1) and IPv4-compatible
+                    // (::127.0.0.1) addresses connect to the embedded IPv4
+                    // host on any dual-stack resolver; judge the IPv4
+                    // inside. (Checked after the v6 loopback test above so
+                    // `::1` is still caught by it, not unwrapped to
+                    // 0.0.0.1.)
+                    || v6
+                        .to_ipv4_mapped()
+                        .or_else(|| v6.to_ipv4())
+                        .is_some_and(is_blocked_v4)
             }
         };
     }
     false
+}
+
+fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_private()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.octets()[0] == 0 // 0.0.0.0/8 "this network": not routable
 }
 
 #[cfg(test)]
@@ -175,34 +241,56 @@ mod tests {
         assert_eq!(bearer_token("Basic abc"), None);
     }
 
-    #[test]
-    fn ssrf_blocks_local_and_private_targets() {
+    #[tokio::test]
+    async fn ssrf_blocks_local_and_private_targets() {
         for bad in [
             "http://127.0.0.1:11434/v1",
             "http://localhost/v1",
+            // A trailing dot is insignificant in DNS: still localhost.
+            "http://localhost./v1",
+            "http://LOCALHOST./v1",
+            "http://foo.localhost./v1",
             "http://169.254.169.254/latest/meta-data",
             "http://10.0.0.5/v1",
             "http://192.168.1.10/v1",
             "http://172.16.0.1/v1",
             "http://[::1]/v1",
             "http://[fe80::1]/v1",
+            // IPv4-mapped / IPv4-compatible IPv6: the embedded IPv4 host
+            // is what a dual-stack resolver connects to.
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://[::ffff:7f00:1]/v1",
+            "http://[0:0:0:0:0:ffff:10.0.0.5]/v1",
+            "http://[::127.0.0.1]/v1",
+            "http://[::ffff:0a00:0001]/v1",
+            // Integer / hex / octal / short IPv4 forms: the `url` crate
+            // normalizes these to dotted-quad before the check runs.
+            "http://2130706433/v1",
+            "http://0x7f000001/v1",
+            "http://0177.0.0.1/v1",
+            "http://127.1/v1",
+            "http://3232235521/v1",
         ] {
             assert!(
-                validate_upstream_url(bad, false).is_err(),
+                validate_upstream_url(bad, false).await.is_err(),
                 "{bad} must be blocked"
             );
             assert!(
-                validate_upstream_url(bad, true).is_ok(),
+                validate_upstream_url(bad, true).await.is_ok(),
                 "{bad} allowed with flag"
             );
         }
     }
 
-    #[test]
-    fn ssrf_allows_public_targets_and_rejects_bad_schemes() {
-        assert!(validate_upstream_url("https://api.openai.com/v1", false).is_ok());
-        assert!(validate_upstream_url("ftp://example.com/x", false).is_err());
-        assert!(validate_upstream_url("not a url", false).is_err());
+    #[tokio::test]
+    async fn ssrf_allows_public_targets_and_rejects_bad_schemes() {
+        assert!(validate_upstream_url("https://api.openai.com/v1", false)
+            .await
+            .is_ok());
+        assert!(validate_upstream_url("ftp://example.com/x", false)
+            .await
+            .is_err());
+        assert!(validate_upstream_url("not a url", false).await.is_err());
     }
 
     #[test]

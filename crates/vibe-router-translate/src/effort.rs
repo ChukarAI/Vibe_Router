@@ -25,7 +25,13 @@ use vibe_router_core::effort_rank;
 /// when supported, else the highest supported level at or below it,
 /// else `None` (strip the field).
 pub fn clamp_reasoning_effort(requested: &str, supported: &[String]) -> Option<String> {
-    let requested_rank = effort_rank(requested)?;
+    // Client-sent levels are normalized (trim + ASCII-lowercase) before
+    // ranking: `"High"` / `" high"` name the same ladder level as `"high"`,
+    // and silently stripping them as "unknown" changed the request's
+    // behavior with no signal. Supported levels are already canonical
+    // (config validates them, the catalog sanitizes them).
+    let normalized = requested.trim().to_ascii_lowercase();
+    let requested_rank = effort_rank(&normalized)?;
     supported
         .iter()
         .filter_map(|l| effort_rank(l).map(|r| (r, l)))
@@ -91,6 +97,25 @@ mod tests {
             clamp_reasoning_effort("medium", &sparse).as_deref(),
             Some("minimal")
         );
+    }
+
+    #[test]
+    fn requested_levels_are_normalized_before_ranking() {
+        let supported = levels(&["low", "medium", "high"]);
+        assert_eq!(
+            clamp_reasoning_effort("High", &supported).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            clamp_reasoning_effort(" high", &supported).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            clamp_reasoning_effort("MEDIUM ", &supported).as_deref(),
+            Some("medium")
+        );
+        // Genuinely unknown values still strip.
+        assert_eq!(clamp_reasoning_effort("turbo", &supported), None);
     }
 
     #[test]

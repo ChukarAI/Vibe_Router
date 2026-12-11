@@ -50,14 +50,18 @@ impl ObservedLimit {
     ) -> Option<Self> {
         let mut limit_requests = None;
         let mut remaining_requests = None;
-        let mut reset_raw: Option<&str> = None;
-        let mut retry_raw: Option<&str> = None;
+        // Reset / retry-after values are parsed eagerly and the first value
+        // that *parses* wins: a garbage first header must not poison a valid
+        // duplicate or generic fallback that follows it (the numeric slots
+        // already behaved this way; the raw-string slots did not).
+        let mut reset_ms: Option<u64> = None;
+        let mut reset_generic_ms: Option<u64> = None;
+        let mut retry_ms: Option<u64> = None;
 
         // Dialect-specific slots first, generic fallbacks second: iterate
         // once, filling the most specific empty slot for each quantity.
         let mut limit_generic = None;
         let mut remaining_generic = None;
-        let mut reset_generic = None;
 
         for (name, value) in headers {
             let value = value.trim();
@@ -66,33 +70,25 @@ impl ObservedLimit {
             }
             match name.to_ascii_lowercase().as_str() {
                 "x-ratelimit-limit-requests" | "anthropic-ratelimit-requests-limit" => {
-                    if limit_requests.is_none() {
-                        limit_requests = value.parse::<u64>().ok();
-                    }
+                    limit_requests = limit_requests.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-limit" => {
-                    if limit_generic.is_none() {
-                        limit_generic = value.parse::<u64>().ok();
-                    }
+                    limit_generic = limit_generic.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-remaining-requests" | "anthropic-ratelimit-requests-remaining" => {
-                    if remaining_requests.is_none() {
-                        remaining_requests = value.parse::<u64>().ok();
-                    }
+                    remaining_requests = remaining_requests.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-remaining" => {
-                    if remaining_generic.is_none() {
-                        remaining_generic = value.parse::<u64>().ok();
-                    }
+                    remaining_generic = remaining_generic.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-reset-requests" | "anthropic-ratelimit-requests-reset" => {
-                    reset_raw.get_or_insert(value);
+                    reset_ms = reset_ms.or_else(|| parse_reset_ms(value, now_ms));
                 }
                 "x-ratelimit-reset" => {
-                    reset_generic.get_or_insert(value);
+                    reset_generic_ms = reset_generic_ms.or_else(|| parse_reset_ms(value, now_ms));
                 }
                 "retry-after" => {
-                    retry_raw.get_or_insert(value);
+                    retry_ms = retry_ms.or_else(|| value.parse::<u64>().ok());
                 }
                 _ => {}
             }
@@ -100,13 +96,11 @@ impl ObservedLimit {
 
         let limit_requests = limit_requests.or(limit_generic);
         let remaining_requests = remaining_requests.or(remaining_generic);
-        let reset_after_ms = reset_raw
-            .or(reset_generic)
-            .and_then(|v| parse_reset_ms(v, now_ms))
+        let reset_after_ms = reset_ms
+            .or(reset_generic_ms)
             .map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
-        let retry_after_ms = retry_raw
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|secs| secs.saturating_mul(1000).min(MAX_OBSERVED_COOLDOWN_MS));
+        let retry_after_ms =
+            retry_ms.map(|secs| secs.saturating_mul(1000).min(MAX_OBSERVED_COOLDOWN_MS));
 
         if limit_requests.is_none()
             && remaining_requests.is_none()
@@ -236,8 +230,24 @@ fn parse_rfc3339_ms(v: &str) -> Option<u64> {
     }
     let minute = num(14, 2)?;
     let second = num(17, 2)?;
+    // The day must exist in the month (leap years included): `days_from_civil`
+    // would otherwise silently roll e.g. Feb 31 into Mar 3 and accept it.
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || day < 1
+        || day > days_in_month
         || hour > 23
         || minute > 59
         || second > 60
@@ -276,6 +286,9 @@ fn parse_rfc3339_ms(v: &str) -> Option<u64> {
                 return None;
             }
             let om = num(idx + 4, 2)?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
             idx += 6;
             let mag = (oh * 3600 + om * 60) * 1000;
             if *sign == b'+' {
@@ -446,6 +459,48 @@ mod tests {
             "2026-13-40T99:99:99Z"
         )])
         .is_none());
+    }
+
+    #[test]
+    fn duplicate_headers_fall_back_when_first_value_is_garbage() {
+        // A garbage specific reset must not poison the valid generic one.
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "soon"),
+            ("x-ratelimit-reset", "30"),
+        ])
+        .unwrap();
+        assert_eq!(o.reset_after_ms, Some(30_000));
+        // Same for Retry-After: an HTTP-date first value is ignored, the
+        // numeric duplicate wins.
+        let o = parse(vec![
+            ("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("retry-after", "45"),
+        ])
+        .unwrap();
+        assert_eq!(o.retry_after_ms, Some(45_000));
+    }
+
+    #[test]
+    fn rfc3339_rejects_impossible_dates_and_offsets() {
+        for bad in [
+            "2027-02-31T12:00:00Z",
+            "2027-04-31T12:00:00Z",
+            "2027-02-29T12:00:00Z", // 2027 is not a leap year
+            "2026-11-27T12:01:05+25:00",
+            "2026-11-27T12:01:05+01:99",
+        ] {
+            assert!(
+                parse(vec![("anthropic-ratelimit-requests-reset", bad)]).is_none(),
+                "{bad} must not parse"
+            );
+        }
+        // Leap day in a leap year is still fine.
+        let o = parse(vec![(
+            "anthropic-ratelimit-requests-reset",
+            "2028-02-29T12:00:00Z",
+        )])
+        .unwrap();
+        assert!(o.reset_after_ms.is_some());
     }
 
     #[test]

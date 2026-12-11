@@ -226,43 +226,49 @@ impl HealthState {
     /// Checks provider Circuit Breaker first; if OPEN, trips to Cooldown.
     pub fn reserve(&self, model: &str) -> Usability {
         let provider = provider_of(model);
-        let half_open;
-        {
-            let mut cg = self.circuits.write();
-            let cb = cg.entry(provider.to_string()).or_insert_with(|| {
-                CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown)
-            });
-            match cb.current_state() {
-                CircuitState::Open => {
-                    return Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now));
-                }
-                CircuitState::HalfOpen if cb.half_open_probe => {
-                    // A canary is already probing; step aside until it records.
-                    return Usability::Cooldown(Instant::now());
-                }
-                _ => {}
+        // The circuits lock is held across the whole reservation (check,
+        // canary claim, RPM reserve). The claim used to happen in a second,
+        // separate critical section after the RPM reserve, so two threads
+        // whose checks landed in the window between them could both see
+        // `half_open_probe == false` and both be admitted as "the" single
+        // canary. Holding one lock across both steps closes that window;
+        // the lock order (circuits before inner) matches every other
+        // method, so no cycle is introduced. The claim is released again
+        // below whenever no slot was actually consumed, so a failed
+        // reservation never strands the probe.
+        let mut cg = self.circuits.write();
+        let cb = cg
+            .entry(provider.to_string())
+            .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
+        match cb.current_state() {
+            CircuitState::Open => {
+                return Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now));
             }
-            half_open = cb.state == CircuitState::HalfOpen;
+            CircuitState::HalfOpen if cb.half_open_probe => {
+                // A canary is already probing; step aside until it records.
+                return Usability::Cooldown(Instant::now());
+            }
+            _ => {}
+        }
+        let half_open = cb.state == CircuitState::HalfOpen;
+        if half_open {
+            cb.half_open_probe = true;
         }
 
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
         let now = Instant::now();
         if let Some(until) = e.active_cooldown(now) {
+            if half_open {
+                cb.half_open_probe = false;
+            }
             return Usability::Cooldown(until);
         }
         e.cooldown_until = e.cooldown_until.filter(|t| *t > now);
         e.observed_cooldown_until = e.observed_cooldown_until.filter(|t| *t > now);
         let usability = e.rpm.reserve();
-        drop(g);
-
-        // Admit exactly one HALF_OPEN canary: mark the probe in flight only
-        // when the slot was actually consumed.
-        if matches!(usability, Usability::Ready) && half_open {
-            let mut cg = self.circuits.write();
-            if let Some(cb) = cg.get_mut(provider) {
-                cb.half_open_probe = true;
-            }
+        if half_open && !matches!(usability, Usability::Ready) {
+            cb.half_open_probe = false;
         }
         usability
     }
@@ -631,6 +637,52 @@ mod tests {
         h.record("p/m", Outcome::Success);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
         assert!(h.reserve("p/m").is_ready());
+    }
+
+    #[test]
+    fn half_open_canary_survives_concurrent_reserves() {
+        // The canary claim used to be split across two lock releases, so
+        // two threads reserving at once could both be admitted. Hammer it
+        // from a barrier: exactly one Ready per trial.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        for _ in 0..50 {
+            let h = Arc::new(HealthState::with_circuit_breaker(
+                Duration::from_millis(20),
+                Duration::from_secs(60),
+                2,
+                Duration::from_millis(40),
+            ));
+            h.record("p/m", Outcome::fallback(500));
+            h.record("p/m", Outcome::fallback(500));
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
+
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let admitted = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let h = Arc::clone(&h);
+                let barrier = Arc::clone(&barrier);
+                let admitted = Arc::clone(&admitted);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    if h.reserve("p/m").is_ready() {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            assert_eq!(
+                admitted.load(Ordering::SeqCst),
+                1,
+                "exactly one canary may be admitted"
+            );
+            // Release the probe so the next trial starts clean.
+            h.record("p/m", Outcome::Success);
+        }
     }
 
     #[test]

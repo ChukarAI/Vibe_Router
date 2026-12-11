@@ -31,6 +31,27 @@ impl SseEvent {
     }
 }
 
+/// Why an SSE stream failed: the buffer cap was exceeded, or a line was
+/// not valid UTF-8. The two used to be conflated (both reported as
+/// "exceeded the buffer cap"), which misdiagnosed a single bad byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseFailure {
+    /// Buffered bytes (incomplete line + assembled `data:` lines) passed
+    /// the configured cap.
+    Overflow,
+    /// A complete line was not valid UTF-8 and cannot be repaired.
+    InvalidUtf8,
+}
+
+impl SseFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            SseFailure::Overflow => "upstream SSE stream exceeded the buffer cap",
+            SseFailure::InvalidUtf8 => "upstream SSE stream contained invalid UTF-8",
+        }
+    }
+}
+
 /// Incremental SSE decoder.
 #[derive(Debug)]
 pub struct SseDecoder {
@@ -40,6 +61,7 @@ pub struct SseDecoder {
     data_lines: Vec<String>,
     max_buffer: usize,
     overflow: bool,
+    failure: Option<SseFailure>,
 }
 
 impl Default for SseDecoder {
@@ -58,6 +80,7 @@ impl SseDecoder {
             data_lines: Vec::new(),
             max_buffer,
             overflow: false,
+            failure: None,
         }
     }
 
@@ -66,14 +89,33 @@ impl SseDecoder {
         self.overflow
     }
 
+    /// Why the stream failed, if it did.
+    pub fn failure(&self) -> Option<SseFailure> {
+        self.failure
+    }
+
+    /// Bytes currently buffered (incomplete line + assembled `data:` lines
+    /// awaiting a blank-line dispatch). The cap applies to this total, not
+    /// just the raw buffer: `data:` lines are drained out of `buf` into
+    /// `data_lines`, so capping `buf` alone let a no-blank-line stream grow
+    /// without bound.
+    fn buffered_bytes(&self) -> usize {
+        self.buf.len() + self.data_lines.iter().map(String::len).sum::<usize>()
+    }
+
+    fn fail(&mut self, kind: SseFailure) {
+        self.overflow = true;
+        self.failure = Some(kind);
+        self.buf.clear();
+    }
+
     /// Feed bytes; return every event completed by this chunk.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
         if self.overflow {
             return Vec::new();
         }
         if self.buf.len() + bytes.len() > self.max_buffer {
-            self.overflow = true;
-            self.buf.clear();
+            self.fail(SseFailure::Overflow);
             return Vec::new();
         }
         self.buf.extend_from_slice(bytes);
@@ -84,8 +126,12 @@ impl SseDecoder {
         while let Some((line_len, consumed)) = find_line_end(&self.buf) {
             let line = self.buf[..line_len].to_vec();
             self.buf.drain(..consumed);
-            if self.consume_line(&line, &mut out).is_err() {
-                self.overflow = true;
+            if let Err(kind) = self.consume_line(&line, &mut out) {
+                self.fail(kind);
+                break;
+            }
+            if self.buffered_bytes() > self.max_buffer {
+                self.fail(SseFailure::Overflow);
                 break;
             }
         }
@@ -106,7 +152,7 @@ impl SseDecoder {
         out
     }
 
-    fn consume_line(&mut self, line: &[u8], out: &mut Vec<SseEvent>) -> Result<(), ()> {
+    fn consume_line(&mut self, line: &[u8], out: &mut Vec<SseEvent>) -> Result<(), SseFailure> {
         // A blank line dispatches the buffered event.
         if line.is_empty() || line == b"\r" {
             if let Some(ev) = self.take_event() {
@@ -118,7 +164,7 @@ impl SseDecoder {
             Ok(t) => t,
             // Invalid UTF-8 mid-line: we cannot repair it, so fail the stream
             // rather than emit mojibake to the client.
-            Err(_) => return Err(()),
+            Err(_) => return Err(SseFailure::InvalidUtf8),
         };
         let text = text.trim_end_matches('\r');
         if text.starts_with(':') {
@@ -204,23 +250,32 @@ impl UsageAccumulator {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return;
         };
-        if let Some(choice) = value.get("choices").and_then(|c| c.get(0)) {
-            if let Some(text) = choice.pointer("/delta/content").and_then(|t| t.as_str()) {
-                self.content_chars += text.chars().count();
-            }
-            // Reasoning summaries are billed as output on several providers.
-            for path in ["/delta/reasoning_content", "/delta/reasoning"] {
-                if let Some(text) = choice.pointer(path).and_then(|t| t.as_str()) {
-                    self.reasoning_chars += text.chars().count();
+        // All choices count: a multi-choice stream (`n > 1`) used to be
+        // estimated from `choices[0]` alone.
+        if let Some(choices) = value.get("choices").and_then(|c| c.as_array()) {
+            for choice in choices {
+                if let Some(text) = choice.pointer("/delta/content").and_then(|t| t.as_str()) {
+                    self.content_chars += text.chars().count();
+                }
+                // Reasoning summaries are billed as output on several providers.
+                for path in ["/delta/reasoning_content", "/delta/reasoning"] {
+                    if let Some(text) = choice.pointer(path).and_then(|t| t.as_str()) {
+                        self.reasoning_chars += text.chars().count();
+                    }
                 }
             }
         }
         if let Some(u) = value.get("usage") {
-            let p = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let p = u
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                .unwrap_or(0);
             let c = u
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
-                .unwrap_or(0) as u32;
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                .unwrap_or(0);
             // Last non-zero wins; some providers report 0 on early chunks.
             if p > 0 {
                 self.prompt = p;
@@ -319,8 +374,39 @@ mod tests {
         let out = d.push(&[b'x'; 40]);
         assert!(out.is_empty());
         assert!(d.overflowed());
+        assert_eq!(d.failure(), Some(SseFailure::Overflow));
         // Still safe to feed afterwards.
         assert!(d.push(b"data: y\n\n").is_empty());
+    }
+
+    #[test]
+    fn data_lines_without_blank_line_are_capped_too() {
+        // 2,000 × ~4 KiB `data:` lines and no blank line: the old code
+        // drained every line out of the capped buffer into the uncapped
+        // `data_lines` vec and never tripped the cap.
+        let mut d = SseDecoder::default(); // 4 MiB cap
+        let line = format!("data: {}\n", "x".repeat(4090));
+        let mut tripped = false;
+        for _ in 0..2000 {
+            d.push(line.as_bytes());
+            if d.overflowed() {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped, "cap must trip well before 8 MiB of data lines");
+        assert_eq!(d.failure(), Some(SseFailure::Overflow));
+    }
+
+    #[test]
+    fn invalid_utf8_is_not_reported_as_overflow() {
+        let mut d = SseDecoder::default();
+        let out = d.push(b"data: ok\n\n");
+        assert_eq!(out.len(), 1);
+        let out = d.push(b"data: \xff\xfe\n\n");
+        assert!(out.is_empty());
+        assert!(d.overflowed());
+        assert_eq!(d.failure(), Some(SseFailure::InvalidUtf8));
     }
 
     #[test]

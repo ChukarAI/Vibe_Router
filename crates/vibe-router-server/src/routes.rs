@@ -8,9 +8,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{middleware, Json, Router};
@@ -27,13 +29,110 @@ fn bearer(auth: &str) -> Option<&str> {
     bearer_token(auth)
 }
 
+/// OpenAI-shaped error body.
+fn openai_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": {"message": message, "type": "invalid_request_error"}})),
+    )
+        .into_response()
+}
+
+/// Anthropic-shaped error body: Claude Code parses `error.type` /
+/// `error.message`, not the OpenAI envelope.
+fn anthropic_error(status: StatusCode, err_type: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"type": "error", "error": {"type": err_type, "message": message}})),
+    )
+        .into_response()
+}
+
+/// Map an axum JSON rejection onto the client's envelope: a body that is
+/// not JSON, has the wrong content type, or exceeds the 32 MiB limit gets a
+/// proper status (400/415/413) in the envelope the client parses, instead
+/// of axum's default plain-text 400.
+fn json_rejection_response(rej: JsonRejection, anthropic: bool) -> Response {
+    let (status, message) = match &rej {
+        JsonRejection::MissingJsonContentType(_) => (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "requests must carry Content-Type: application/json".to_string(),
+        ),
+        JsonRejection::BytesRejection(_) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds the 32 MiB limit".to_string(),
+        ),
+        _ => (StatusCode::BAD_REQUEST, format!("invalid JSON body: {rej}")),
+    };
+    if anthropic {
+        anthropic_error(status, "invalid_request_error", &message)
+    } else {
+        openai_error(status, &message)
+    }
+}
+
+/// JSON body extractor for `/v1/chat/completions` (OpenAI envelope on
+/// parse failure).
+pub struct OpenAiJson(pub Value);
+
+#[async_trait]
+impl<S> FromRequest<S> for OpenAiJson
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match axum::Json::<Value>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(OpenAiJson(v)),
+            Err(rej) => Err(json_rejection_response(rej, false)),
+        }
+    }
+}
+
+/// JSON body extractor for `/v1/messages` (Anthropic envelope on parse
+/// failure).
+pub struct AnthropicJson(pub Value);
+
+#[async_trait]
+impl<S> FromRequest<S> for AnthropicJson
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match axum::Json::<Value>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(AnthropicJson(v)),
+            Err(rej) => Err(json_rejection_response(rej, true)),
+        }
+    }
+}
+
+/// Unix seconds, for synthesizing the `created` field OpenAI clients expect
+/// on chat completions, chunks, and model-list entries when the upstream
+/// omitted it. Never overwrites an upstream-provided value.
+fn now_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Fill in `created` on an OpenAI-shaped object that lacks it.
+fn ensure_created(body: &mut Value) {
+    if body.is_object() && body.get("created").is_none() {
+        body["created"] = Value::from(now_unix_seconds());
+    }
+}
+
 // ---------------------------------------------------------------- /v1
 
 /// `POST /v1/chat/completions` — the entire product, one endpoint.
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
+    OpenAiJson(body): OpenAiJson,
 ) -> Response {
     let started = Instant::now();
     let requested_model = body
@@ -159,7 +258,13 @@ pub async fn chat_completions(
                 if resp_body.is_object() {
                     resp_body["model"] = Value::String(requested_model.clone());
                 }
-                let usage = routed.usage.unwrap_or_default();
+                ensure_created(&mut resp_body);
+                // No usage from the upstream is an *estimated* zero, not a
+                // reported zero: the old default recorded it as reported
+                // 0/0, understating cost and hiding the gap.
+                let usage = routed
+                    .usage
+                    .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
                 // Store in cache before returning (post model-echo, so a hit
                 // replays exactly what the first caller saw).
                 if let Some(key) = &cache_key {
@@ -196,7 +301,12 @@ pub async fn chat_completions(
             // Streaming: pump upstream chunks into the client connection.
             let combo = candidate.combo.clone();
             let served_model = candidate.model.clone();
-            let (body, outcome_rx) = stream_body(routed.response, candidate, &requested_model);
+            let (body, outcome_rx) = stream_body(
+                routed.response,
+                candidate,
+                &requested_model,
+                stream_cache_key.is_some(),
+            );
             let provider_echo = provider.clone();
             let state2 = state.clone();
             let started2 = started;
@@ -271,11 +381,13 @@ pub async fn chat_completions(
 pub async fn anthropic_messages(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
+    AnthropicJson(body): AnthropicJson,
 ) -> Response {
     let started = Instant::now();
 
-    if let Some(err) = check_auth(&state, &headers) {
+    // Anthropic envelope on auth failure: the OpenAI envelope used to leak
+    // here, and Claude Code could not parse it.
+    if let Some(err) = check_auth_anthropic(&state, &headers) {
         return err;
     }
 
@@ -285,33 +397,17 @@ pub async fn anthropic_messages(
         .unwrap_or_default()
         .to_string();
     if requested_model.is_empty() {
-        return (
+        return anthropic_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "type": "error",
-                "error": {
-                    "type": "invalid_request_error",
-                    "message": "missing `model` field"
-                }
-            })),
-        )
-            .into_response();
+            "invalid_request_error",
+            "missing `model` field",
+        );
     }
 
     let openai_body = match vibe_router_translate::anthropic_to_openai_request(&body) {
         Ok(v) => v,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "type": "error",
-                    "error": {
-                        "type": "invalid_request_error",
-                        "message": e
-                    }
-                })),
-            )
-                .into_response();
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &e);
         }
     };
 
@@ -380,7 +476,9 @@ pub async fn anthropic_messages(
                     if final_openai.is_object() {
                         final_openai["model"] = Value::String(requested_model.clone());
                     }
-                    let usage = routed.usage.unwrap_or_default();
+                    let usage = routed
+                        .usage
+                        .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
                     if let Some(key) = &cache_key {
                         state
                             .cache
@@ -469,6 +567,18 @@ pub async fn anthropic_messages(
                                 }
                                 vibe_router_core::StreamEvent::Error(err) => {
                                     tracing::warn!("anthropic stream error: {err}");
+                                    // The client must learn the stream died:
+                                    // an `error` event followed by
+                                    // `message_stop`, instead of a silent
+                                    // hang with no terminal event.
+                                    for ev in vibe_router_translate::anthropic_stream_error_events(
+                                        &mut stream_state,
+                                        &err,
+                                    ) {
+                                        if tx.send(ev.into_bytes()).await.is_err() {
+                                            break 'stream;
+                                        }
+                                    }
                                     break;
                                 }
                             }
@@ -506,30 +616,24 @@ pub async fn anthropic_messages(
                     attach_telemetry_headers(&mut resp, 0, latency_ms, false, &provider);
                     resp
                 }
-                UpstreamResponse::Transport(e) => error_response(&RouterError::Internal(format!(
-                    "upstream transport error: {e:?}"
-                ))),
+                UpstreamResponse::Transport(e) => anthropic_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    &format!("upstream transport error: {}", e.message),
+                ),
             }
         }
-        Err(err) => (
+        Err(err) => anthropic_error(
             StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(json!({
-                "type": "error",
-                "error": {
-                    "type": "api_error",
-                    "message": err.message()
-                }
-            })),
-        )
-            .into_response(),
+            "api_error",
+            &err.message(),
+        ),
     }
 }
 
-pub(crate) fn check_auth(
-    state: &Arc<AppState>,
-    headers: &axum::http::HeaderMap,
-) -> Option<Response> {
-    let presented = headers
+/// The presented API key, from `Authorization: Bearer …` or `X-API-Key`.
+fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(bearer)
@@ -538,13 +642,38 @@ pub(crate) fn check_auth(
                 .get("x-api-key")
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
-        });
+        })
+}
+
+pub(crate) fn check_auth(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    let presented = presented_key(headers);
     if state.auth.lock().verify(presented) {
         None
     } else {
         Some(error_response(&RouterError::Unauthorized(
             "Missing or invalid API key".into(),
         )))
+    }
+}
+
+/// Same check as [`check_auth`], but the failure is an Anthropic envelope
+/// for `/v1/messages` clients.
+pub(crate) fn check_auth_anthropic(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    let presented = presented_key(headers);
+    if state.auth.lock().verify(presented) {
+        None
+    } else {
+        Some(anthropic_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Missing or invalid API key",
+        ))
     }
 }
 
@@ -654,13 +783,14 @@ fn stream_body(
     response: UpstreamResponse,
     candidate: Candidate,
     requested_model: &str,
+    record: bool,
 ) -> (Body, tokio::sync::oneshot::Receiver<sse::StreamOutcome>) {
     const CHANNEL_CAPACITY: usize = 64;
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
     let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
     let model = requested_model.to_string();
     tokio::spawn(async move {
-        let outcome = sse::relay(&candidate, response, &model, tx).await;
+        let outcome = sse::relay(&candidate, response, &model, tx, record).await;
         let _ = outcome_tx.send(outcome);
     });
     let stream = tokio_stream_from_receiver(rx);
@@ -686,10 +816,16 @@ pub async fn models(
         return err;
     }
     let list = router_registry(&state).list();
+    let created = now_unix_seconds();
     let data: Vec<Value> = list
         .into_iter()
         .map(|m| {
-            let mut entry = json!({"id": m.id, "object": "model", "owned_by": m.owned_by});
+            let mut entry = json!({
+                "id": m.id,
+                "object": "model",
+                "created": created,
+                "owned_by": m.owned_by,
+            });
             // Additive capability metadata, present only when known so
             // older clients see exactly the payload they always saw.
             if let Some(levels) = &m.effort_levels {
@@ -928,7 +1064,7 @@ pub async fn api_provider_create(
     }
 
     // SSRF guard on the upstream target.
-    if let Err(e) = validate_upstream_url(&base_url, state.allow_local_upstreams()) {
+    if let Err(e) = validate_upstream_url(&base_url, state.allow_local_upstreams()).await {
         return bad_request(&e);
     }
 
@@ -1321,7 +1457,7 @@ pub async fn api_proxy_create(
     if id.is_empty() {
         return bad_request("proxy id is required");
     }
-    if let Err(e) = validate_upstream_url(&url, state.allow_local_upstreams()) {
+    if let Err(e) = validate_upstream_url(&url, state.allow_local_upstreams()).await {
         return bad_request(&e);
     }
     let proxy = vibe_router_providers::ProxyEntry {
@@ -1428,10 +1564,49 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/models", get(models))
         .route("/v1/assignment", get(get_assignment))
+        // A GET on a POST-only inference endpoint used to answer with
+        // axum's empty 405; clients that probe the endpoint get a JSON
+        // error in their own envelope instead.
+        .route(
+            "/v1/chat/completions",
+            get(|| async {
+                openai_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method not allowed: use POST /v1/chat/completions",
+                )
+            }),
+        )
+        .route(
+            "/v1/messages",
+            get(|| async {
+                anthropic_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "invalid_request_error",
+                    "method not allowed: use POST /v1/messages",
+                )
+            }),
+        )
         .nest("/api", api)
         .route("/", get(dashboard))
         .route("/*path", get(asset))
+        .fallback(v1_fallback)
         // Vision payloads (base64 images) need headroom above axum's 2MB default.
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state)
+}
+
+/// Unknown paths: an OpenAI 404 envelope under `/v1/*` (the old code
+/// answered axum's empty 404/405, which API clients cannot parse), a plain
+/// JSON 404 everywhere else.
+async fn v1_fallback(uri: Uri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/v1/") {
+        openai_error(StatusCode::NOT_FOUND, &format!("no such endpoint: {path}"))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": format!("no such endpoint: {path}"), "type": "not_found_error"}})),
+        )
+            .into_response()
+    }
 }

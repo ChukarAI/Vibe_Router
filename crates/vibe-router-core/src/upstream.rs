@@ -45,6 +45,15 @@ pub struct Usage {
     /// the provider. Prompt tokens are almost always 0 when estimated — we
     /// only see the outgoing body, not the provider's tokenization.
     pub estimated: bool,
+    /// Prompt tokens served from a prompt cache, when the provider reports
+    /// them (Anthropic `cache_read_input_tokens`, OpenAI
+    /// `prompt_tokens_details.cached_tokens`). Zero when unreported — never
+    /// estimated. These used to be dropped in both translation directions,
+    /// silently understating cached input for clients that do cost math.
+    pub cache_read_input_tokens: u32,
+    /// Prompt tokens spent writing to a prompt cache, when reported
+    /// (Anthropic `cache_creation_input_tokens`).
+    pub cache_creation_input_tokens: u32,
 }
 
 impl Usage {
@@ -58,6 +67,24 @@ impl Usage {
             prompt_tokens,
             completion_tokens,
             estimated: false,
+            ..Default::default()
+        }
+    }
+
+    /// Usage exactly as the provider reported it, including prompt-cache
+    /// accounting when the provider reports it.
+    pub fn reported_with_cache(
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        cache_creation_input_tokens: u32,
+        cache_read_input_tokens: u32,
+    ) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            estimated: false,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
         }
     }
 
@@ -67,6 +94,7 @@ impl Usage {
             prompt_tokens,
             completion_tokens,
             estimated: true,
+            ..Default::default()
         }
     }
 }

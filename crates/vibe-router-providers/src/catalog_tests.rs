@@ -217,6 +217,11 @@ async fn ssrf_rejects_private_and_non_http_base_urls() {
             {"id":"metadata","base_url":"http://169.254.169.254/latest/","models":[]},
             {"id":"v6loop","base_url":"http://[::1]/v1/chat/completions","models":[]},
             {"id":"localhost","base_url":"http://localhost:8080/v1","models":[]},
+            {"id":"localhost-dot","base_url":"http://localhost.:8080/v1","models":[]},
+            {"id":"mapped-v4","base_url":"http://[::ffff:127.0.0.1]/v1","models":[]},
+            {"id":"mapped-private","base_url":"http://[::ffff:10.0.0.5]/v1","models":[]},
+            {"id":"compat-v4","base_url":"http://[::127.0.0.1]/v1","models":[]},
+            {"id":"int-ip","base_url":"http://2130706433/v1","models":[]},
             {"id":"ftp","base_url":"ftp://example.com/v1","models":[]}
         ],
         "daily_free_chain": []
@@ -241,10 +246,148 @@ async fn ssrf_rejects_private_and_non_http_base_urls() {
         "metadata",
         "v6loop",
         "localhost",
+        "localhost-dot",
+        "mapped-v4",
+        "mapped-private",
+        "compat-v4",
+        "int-ip",
         "ftp",
     ] {
         assert!(registry.provider(id).is_none(), "{id} must be rejected");
     }
+}
+
+#[tokio::test]
+async fn empty_feed_without_collections_leaves_snapshot_untouched() {
+    // `{}` carries no collections: it must be a no-op, not a wipe of every
+    // catalog provider and combo (the old code could not tell `{}` from an
+    // intentionally empty feed). An *explicit* empty list still wipes —
+    // see stale_providers_and_empty_chain_are_removed.
+    let first = serde_json::json!({
+        "providers": [
+            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ],
+        "daily_free_chain": ["catpub/m1"]
+    })
+    .to_string();
+    let mock = MockUpstream::sequence(vec![
+        Reply::Json(200, first),
+        Reply::Json(200, "{}".to_string()),
+    ])
+    .await;
+    let registry = empty_registry();
+    let client = reqwest::Client::new();
+    let mut tracked = HashSet::new();
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("first sync");
+    assert!(registry.provider("catpub").is_some());
+    let n = sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("empty feed must not error");
+    assert_eq!(n, 0);
+    assert!(
+        registry.provider("catpub").is_some(),
+        "an empty feed must not wipe catalog providers"
+    );
+    assert!(registry.combo("daily-free").is_some());
+}
+
+#[tokio::test]
+async fn one_malformed_entry_does_not_poison_the_sync() {
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"bad","models":[]},
+            {"id":"good","base_url":"https://api.good.example/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ],
+        "daily_free_chain": ["good/m1"]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+    assert!(
+        registry.provider("good").is_some(),
+        "the good entry must still register"
+    );
+    assert!(registry.provider("bad").is_none());
+}
+
+#[tokio::test]
+async fn duplicate_models_and_providers_are_deduped() {
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"dup","base_url":"https://api.dup.example/v1/chat/completions",
+             "models":[{"id":"m"},{"id":"m"},{"id":"n"}]},
+            {"id":"dup","base_url":"https://api.dup.example/v1/chat/completions",
+             "models":[{"id":"other"}]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+    let p = registry.provider("dup").expect("dup registered");
+    let ids: Vec<&str> = p.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["m", "n"], "duplicate model ids must collapse");
+}
+
+#[tokio::test]
+async fn keyless_slug_collision_keeps_both_endpoints() {
+    let feed = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":"https://foo.example/v1","models":["a"]},
+            {"name":"Foo-Bar","base_url":"https://bar.example/v1","models":["b"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+    assert!(
+        registry.provider("radar-foo-bar").is_some(),
+        "first endpoint keeps the plain slug"
+    );
+    assert!(
+        registry.provider("radar-foo-bar-2").is_some(),
+        "colliding endpoint is suffixed instead of overwriting"
+    );
+    let models = |id: &str| {
+        registry
+            .provider(id)
+            .map(|p| p.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    assert!(models("radar-foo-bar").contains(&"a".to_string()));
+    assert!(models("radar-foo-bar-2").contains(&"b".to_string()));
 }
 
 #[tokio::test]

@@ -363,7 +363,9 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
     let key_pool = match auth.key_pool() {
         Some(kp) => {
             let mut pool = ProviderKeyPool::new(kp.keys.clone(), kp.strategy);
-            if let Some(ms) = p.auth.auth_cooldown_ms {
+            // A 0 ms auth cooldown would retire a dead key for no time at
+            // all (a typo for "use the default"); treat it as unset.
+            if let Some(ms) = p.auth.auth_cooldown_ms.filter(|ms| *ms > 0) {
                 pool = pool.with_auth_cooldown(std::time::Duration::from_millis(ms));
             }
             pool

@@ -38,6 +38,9 @@ pub const DEFAULT_UDP_PORT: u16 = 20131;
 pub const DEFAULT_HTTP_PORT: u16 = 20129;
 /// Environment variable holding the shared local-node token, when set.
 pub const TOKEN_ENV: &str = "VIBE_LOCAL_TOKEN";
+/// Cap on a node's `/v1/models` body (2 MiB): a model list is small, and a
+/// compromised or broken node must not OOM the router with one response.
+const MAX_NODE_MODELS_BYTES: usize = 2 * 1024 * 1024;
 
 /// Where and how to probe. Defaults target the real local/LAN surfaces; tests
 /// override the targets to keep discovery off the network.
@@ -139,7 +142,16 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(json) = resp.json::<serde_json::Value>().await else {
+        // A node is LAN-trusted, not memory-trusted: cap the model list at
+        // 2 MiB (mirroring the catalog fetch) instead of reading an
+        // unbounded body into memory.
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if bytes.len() > MAX_NODE_MODELS_BYTES {
+            continue;
+        }
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             continue;
         };
         let Some(arr) = json.get("data").and_then(|d| d.as_array()) else {

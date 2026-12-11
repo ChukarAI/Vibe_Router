@@ -384,7 +384,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 .with_config_path(config_path.clone()),
         );
 
-        let bound = vibe_router_server::serve(state.clone(), &bind_addr)
+        let (bound, server_handle) = vibe_router_server::serve(state.clone(), &bind_addr)
             .await
             .map_err(|e| anyhow::anyhow!("Server failed to bind to {bind_addr}: {e}"))?;
 
@@ -550,9 +550,18 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             });
         }
 
-        // Wait for SIGINT (Ctrl-C) or SIGTERM, then drain and flush.
+        // Wait for SIGINT (Ctrl-C) or SIGTERM, then drain and flush. The
+        // server task is awaited with a bounded drain instead of the old
+        // detached spawn + fixed 500 ms sleep: the sleep neither waited
+        // for in-flight requests nor flushed anything, so a shutdown
+        // could lose queued usage rows.
         shutdown_signal().await;
         tracing::info!("Shutdown signal received, draining in-flight requests...");
+        match tokio::time::timeout(std::time::Duration::from_secs(10), server_handle).await {
+            Ok(Ok(())) => tracing::info!("server drained cleanly"),
+            Ok(Err(e)) => tracing::warn!("server task ended with error: {e}"),
+            Err(_) => tracing::warn!("server drain timed out after 10s; exiting anyway"),
+        }
 
         if portable {
             tracing::info!("Syncing in-memory SQLite state to disk...");
@@ -560,8 +569,9 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 tracing::warn!("Failed to flush final snapshot to disk: {e}");
             }
         }
-
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Flush queued usage rows unconditionally, not only in portable
+        // mode: the writer queue can hold rows on a disk-backed store too.
+        state.sqlite.flush().await;
 
         Ok::<(), anyhow::Error>(())
     })

@@ -28,10 +28,27 @@ pub use state::{AppRouter, Auth};
 /// The returned `SocketAddr` is live before the first accept: callers can
 /// point clients at it immediately. Shutdown is Ctrl-C / SIGTERM; in-flight
 /// requests finish first (axum drains open connections on graceful shutdown).
+/// The server task's `JoinHandle` is returned alongside so the caller can
+/// await a bounded drain before exiting instead of abandoning in-flight
+/// requests (the old code spawned the server detached and never awaited it).
 pub async fn serve(
     state: Arc<AppState>,
     bind: &str,
-) -> Result<std::net::SocketAddr, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    (std::net::SocketAddr, tokio::task::JoinHandle<()>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    if !state.auth.lock().enabled() {
+        // Open mode on anything but loopback is a live footgun: anyone on
+        // the network can spend inference quota. Say so loudly at startup.
+        let host = bind.split(':').next().unwrap_or("");
+        if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+            tracing::warn!(
+                "server is open (no API keys configured) on non-loopback address {bind}: \
+                 anyone on the network can use it — set server.api_keys"
+            );
+        }
+    }
     let app = routes::router(state.clone());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
@@ -57,10 +74,10 @@ pub async fn serve(
     };
 
     let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         if let Err(e) = server.await {
             tracing::error!("server error: {e}");
         }
     });
-    Ok(addr)
+    Ok((addr, handle))
 }

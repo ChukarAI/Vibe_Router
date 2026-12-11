@@ -16,25 +16,39 @@
 //!     `chunk_stall_timeout` the gap between subsequent chunks.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_core::{
-    Auth, HeaderScheme, SecretRef, StreamEvent, TransportError, TransportErrorKind, UpstreamClient,
-    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    Auth, Fallback, HeaderScheme, Outcome, SecretRef, StreamEvent, TransportError,
+    TransportErrorKind, UpstreamClient, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
 use vibe_router_translate::SseDecoder;
 
+use crate::pool::ProviderKeyPool;
 use crate::proxy::{ProxyEntry, ProxyTag};
 use crate::Registry;
 
 /// How many buffered chunks a slow client may lag behind the upstream before
 /// backpressure pauses the read.
 const STREAM_BUFFER: usize = 32;
+
+/// Hard cap on a single upstream JSON body (32 MiB, matching the inbound
+/// client body limit). The old code read the whole body with
+/// `response.text()`: a malicious or broken upstream could OOM the router
+/// with one response.
+const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
+/// Error bodies need far less: 64 KiB is ample for any error message.
+const MAX_UPSTREAM_ERROR_BYTES: usize = 64 * 1024;
+/// Budget for the pre-request DNS safety check (S-G2); a slow resolver must
+/// not stall the request indefinitely.
+const DNS_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct HttpUpstream {
     client: reqwest::Client,
@@ -45,6 +59,9 @@ pub struct HttpUpstream {
     /// (`ObservedLimit`) and proactive pacing cooldowns. Optional so the
     /// transport stays usable standalone (tests, tooling).
     health: Option<Arc<HealthState>>,
+    /// When true, runtime-authored providers may target loopback/link-local/
+    /// private networks (operator opt-in for trusted local upstreams).
+    allow_local_upstreams: bool,
 }
 
 impl HttpUpstream {
@@ -58,6 +75,7 @@ impl HttpUpstream {
             registry,
             proxy_clients: Mutex::new(HashMap::new()),
             health: None,
+            allow_local_upstreams: false,
         }
     }
 
@@ -65,6 +83,13 @@ impl HttpUpstream {
     /// recorded into it, and single-key providers are paced through it.
     pub fn with_health(mut self, health: Arc<HealthState>) -> Self {
         self.health = Some(health);
+        self
+    }
+
+    /// Allow runtime-authored providers to target loopback/link-local/
+    /// private networks (mirrors `server.allow_local_upstreams`).
+    pub fn with_allow_local_upstreams(mut self, allow: bool) -> Self {
+        self.allow_local_upstreams = allow;
         self
     }
 
@@ -91,6 +116,35 @@ impl HttpUpstream {
             );
         }
         Some(observed)
+    }
+
+    /// Request-time SSRF check for a runtime-authored (non-file) provider:
+    /// resolve the base URL's host and reject when any resolved address is
+    /// loopback, link-local, private, or unspecified. The literal check at
+    /// creation time cannot see DNS rebinding — a hostname that resolved
+    /// publicly when the provider was added may later resolve privately —
+    /// so this runs on every request, milliseconds before connect. File
+    /// providers are trusted by the operator (local Ollama / Vibe Local are
+    /// the primary use case) and are exempt; so are deployments that opted
+    /// into `allow_local_upstreams`. An unresolvable host or a slow
+    /// resolver fails closed.
+    async fn runtime_target_is_blocked(&self, provider_id: &str, base_url: &str) -> bool {
+        if self.allow_local_upstreams || self.registry.is_file_provider(provider_id) {
+            return false;
+        }
+        let Ok(url) = url::Url::parse(base_url) else {
+            return true;
+        };
+        let Some(host) = url.host_str() else {
+            return true;
+        };
+        let port = url.port_or_known_default().unwrap_or(443);
+        let lookup =
+            tokio::time::timeout(DNS_CHECK_TIMEOUT, tokio::net::lookup_host((host, port))).await;
+        match lookup {
+            Ok(Ok(addrs)) => addrs.into_iter().any(|a| is_blocked_ip(&a.ip())),
+            _ => true,
+        }
     }
 
     /// A client bound to a forward proxy, cached per URL. Falls back to the
@@ -247,7 +301,15 @@ impl HttpUpstream {
         // Rate-limit headers ride on 2xx and 429 alike; capture them before
         // the body is consumed.
         let observed = self.observe_headers(req, response.headers());
-        let text = match tokio::time::timeout(req.connect_timeout, response.text()).await {
+        let is_success = (200..300).contains(&status);
+        let cap = if is_success {
+            MAX_UPSTREAM_JSON_BYTES
+        } else {
+            MAX_UPSTREAM_ERROR_BYTES
+        };
+        let text = match tokio::time::timeout(req.connect_timeout, read_capped_text(response, cap))
+            .await
+        {
             Err(_) => {
                 return (
                     UpstreamResponse::Transport(transport(
@@ -257,7 +319,18 @@ impl HttpUpstream {
                     observed,
                 )
             }
-            Ok(Err(e)) => return (UpstreamResponse::Transport(map_reqwest_error(&e)), observed),
+            Ok(Err(ReadBodyError::OverCap)) => {
+                return (
+                    UpstreamResponse::Transport(transport(
+                        TransportErrorKind::Connect,
+                        "upstream response body exceeded the size cap",
+                    )),
+                    observed,
+                )
+            }
+            Ok(Err(ReadBodyError::Io(e))) => {
+                return (UpstreamResponse::Transport(map_reqwest_error(&e)), observed)
+            }
             Ok(Ok(t)) => t,
         };
         let body: serde_json::Value = match serde_json::from_str(&text) {
@@ -265,9 +338,37 @@ impl HttpUpstream {
             Err(_) => serde_json::Value::String(truncate_text(&text)),
         };
 
+        if is_success {
+            // A 2xx that is not a usable completion is a broken upstream,
+            // not a success: the old code delivered an unparseable body as
+            // a 200 (and, for Anthropic providers, fabricated an empty
+            // completion out of garbage) — and the server even cached it.
+            // Surfacing a 502 instead lets the driver fail over.
+            let shape_ok = if format == WireFormat::Anthropic {
+                body.is_object()
+            } else {
+                body.get("choices")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|a| !a.is_empty())
+            };
+            if !shape_ok {
+                return (
+                    UpstreamResponse::Json {
+                        status: 502,
+                        body: serde_json::json!({"error": {
+                            "message": "upstream returned a 2xx response without a usable chat completion",
+                            "type": "upstream_error",
+                        }}),
+                        usage: None,
+                    },
+                    observed,
+                );
+            }
+        }
+
         // A successful Anthropic response is converted to OpenAI shape so the
         // router's usage extraction and classification stay format-agnostic.
-        if (200..300).contains(&status) && format == WireFormat::Anthropic {
+        if is_success && format == WireFormat::Anthropic {
             let converted = vibe_router_translate::anthropic_to_openai_response(&body, &req.model);
             let usage = extract_usage(&converted);
             return (
@@ -291,6 +392,7 @@ impl HttpUpstream {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_stream(
         &self,
         client: &reqwest::Client,
@@ -299,6 +401,7 @@ impl HttpUpstream {
         url: &str,
         relay_target: Option<&str>,
         format: WireFormat,
+        completion: Option<Arc<StreamCompletion>>,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         let builder = match self.build_request(client, req, key, url, relay_target) {
             Ok(b) => b,
@@ -323,7 +426,12 @@ impl HttpUpstream {
         let observed = self.observe_headers(req, response.headers());
         if !(200..300).contains(&status) {
             // An error before the first byte: bound the body read, then classify.
-            let text = match tokio::time::timeout(req.connect_timeout, response.text()).await {
+            let text = match tokio::time::timeout(
+                req.connect_timeout,
+                read_capped_text(response, MAX_UPSTREAM_ERROR_BYTES),
+            )
+            .await
+            {
                 Ok(Ok(t)) => t,
                 _ => String::new(),
             };
@@ -349,6 +457,7 @@ impl HttpUpstream {
             req.chunk_stall_timeout,
             format,
             req.model.clone(),
+            completion,
         ));
         (UpstreamResponse::Stream { status, events: rx }, observed)
     }
@@ -437,6 +546,19 @@ impl UpstreamClient for HttpUpstream {
         };
         let format = provider.transport.format;
 
+        // Request-time SSRF check (DNS rebinding): a runtime-authored
+        // provider's hostname is re-resolved immediately before connect.
+        // File providers are operator-trusted and exempt.
+        if self
+            .runtime_target_is_blocked(&provider.id, &provider.transport.base_url)
+            .await
+        {
+            return UpstreamResponse::Transport(transport(
+                TransportErrorKind::Connect,
+                "upstream target failed the local-network safety check",
+            ));
+        }
+
         // Defense in depth on reasoning effort: when the concrete target
         // model's supported levels are known, clamp or strip an explicit
         // `reasoning_effort` the model is known to reject (a combo may
@@ -477,8 +599,28 @@ impl UpstreamClient for HttpUpstream {
         if provider.key_pool.is_empty() {
             let proxy = self.registry.proxies().select_sticky(&provider.id, None);
             let (client, url, relay) = self.route_for(proxy.as_ref(), &base_url);
+            // No key slot to own, but the stream's terminal outcome still
+            // belongs in health (it used to be booked as a success at open).
+            let completion = if req.stream {
+                Some(Arc::new(StreamCompletion {
+                    pool: None,
+                    health: self.health.clone(),
+                    model: format!("{}/{}", req.provider_id, req.model),
+                    failure_cooldown: Duration::from_secs(60),
+                }))
+            } else {
+                None
+            };
             let (resp, observed) = self
-                .run_once(&client, &req, None, &url, relay.as_deref(), format)
+                .run_once(
+                    &client,
+                    &req,
+                    None,
+                    &url,
+                    relay.as_deref(),
+                    format,
+                    completion,
+                )
                 .await;
             // Single-key pacing: there is no other key to rotate to, so an
             // exhausted window paces the *model* through health instead —
@@ -516,6 +658,19 @@ impl UpstreamClient for HttpUpstream {
                 .proxies()
                 .select_sticky(&secret_identifier(&secret_ref), None);
             let (client, url, relay) = self.route_for(proxy.as_ref(), &base_url);
+            // For streams the outcome is reported by the pump when the
+            // stream ends, not at open — and the pump owns the in-flight
+            // slot until then, so LeastLoaded sees live streams.
+            let completion = if req.stream {
+                Some(Arc::new(StreamCompletion {
+                    pool: Some((Arc::clone(&provider.key_pool), idx)),
+                    health: self.health.clone(),
+                    model: format!("{}/{}", req.provider_id, req.model),
+                    failure_cooldown: provider.key_pool.default_cooldown(),
+                }))
+            } else {
+                None
+            };
             let (resp, observed) = self
                 .run_once(
                     &client,
@@ -524,9 +679,12 @@ impl UpstreamClient for HttpUpstream {
                     &url,
                     relay.as_deref(),
                     format,
+                    completion,
                 )
                 .await;
-            provider.key_pool.release_in_flight(idx);
+            if !req.stream {
+                provider.key_pool.release_in_flight(idx);
+            }
 
             if is_rate_limited(&resp) {
                 // Server-guided cooldown: when the 429 carries a valid
@@ -561,9 +719,14 @@ impl UpstreamClient for HttpUpstream {
             }
 
             // Only a 2xx resets the key's cooldown/backoff; a 5xx or a
-            // request-scoped 4xx must not clear it.
+            // request-scoped 4xx must not clear it. For streams the
+            // success is recorded by the pump when the stream ends, not
+            // at open — booking it here would clear the cooldown before
+            // a single byte arrived.
             if is_success(&resp) {
-                provider.key_pool.mark_success(idx);
+                if !req.stream {
+                    provider.key_pool.mark_success(idx);
+                }
                 // Proactive exhaustion rotation: the response succeeded
                 // but its headers say this key's window is now empty until
                 // the reset. Cool *this key* so the next request rotates
@@ -598,6 +761,7 @@ impl HttpUpstream {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_once(
         &self,
         client: &reqwest::Client,
@@ -606,9 +770,10 @@ impl HttpUpstream {
         url: &str,
         relay_target: Option<&str>,
         format: WireFormat,
+        completion: Option<Arc<StreamCompletion>>,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         if req.stream {
-            self.execute_stream(client, req, key, url, relay_target, format)
+            self.execute_stream(client, req, key, url, relay_target, format, completion)
                 .await
         } else {
             self.execute_json(client, req, key, url, relay_target, format)
@@ -619,14 +784,45 @@ impl HttpUpstream {
 
 /// Copy bytes off the upstream, decode SSE, forward payloads (converting
 /// Anthropic events to OpenAI chunks when the upstream speaks Anthropic).
+/// The wrapper reports the stream's terminal outcome (success, failure, or
+/// client disconnect) through `completion` and releases the key's in-flight
+/// slot on every exit path.
 async fn pump_stream(
+    response: reqwest::Response,
+    tx: mpsc::Sender<StreamEvent>,
+    first_chunk_timeout: Duration,
+    stall_timeout: Duration,
+    format: WireFormat,
+    model: String,
+    completion: Option<Arc<StreamCompletion>>,
+) {
+    let outcome = pump_stream_inner(
+        response,
+        tx,
+        first_chunk_timeout,
+        stall_timeout,
+        format,
+        model,
+    )
+    .await;
+    if let Some(c) = &completion {
+        match outcome {
+            PumpOutcome::Done => c.success(),
+            PumpOutcome::Failed { timeout } => c.failure(timeout),
+            PumpOutcome::Abandoned => {}
+        }
+        c.release();
+    }
+}
+
+async fn pump_stream_inner(
     mut response: reqwest::Response,
     tx: mpsc::Sender<StreamEvent>,
     first_chunk_timeout: Duration,
     stall_timeout: Duration,
     format: WireFormat,
     model: String,
-) {
+) -> PumpOutcome {
     let mut decoder = SseDecoder::default();
     let mut anth_stream = vibe_router_translate::AnthropicToOpenAiStream::new(model);
     let mut first = true;
@@ -646,13 +842,13 @@ async fn pump_stream(
                         "upstream stream stalled past the chunk timeout".to_string()
                     }))
                     .await;
-                return;
+                return PumpOutcome::Failed { timeout: true };
             }
             Ok(Err(e)) => {
                 let _ = tx
                     .send(StreamEvent::Error(format!("upstream read failed: {e}")))
                     .await;
-                return;
+                return PumpOutcome::Failed { timeout: false };
             }
             Ok(Ok(None)) => break,
             Ok(Ok(Some(bytes))) => bytes,
@@ -660,17 +856,27 @@ async fn pump_stream(
         first = false;
         for ev in decoder.push(&chunk) {
             if format == WireFormat::Anthropic {
-                let is_stop = ev.data.contains("\"message_stop\"");
+                // The event type is parsed from the SSE `event:` field,
+                // not substring-matched: a `message_stop` inside a text
+                // delta must not end the stream early.
+                let is_stop = ev.event.as_deref() == Some("message_stop");
                 for openai_chunk in anth_stream.push(&ev.data) {
                     if forward(&tx, openai_chunk).await.is_err() {
-                        return;
+                        return PumpOutcome::Abandoned;
                     }
                 }
-                if is_stop && forward(&tx, "[DONE]".to_string()).await.is_err() {
-                    return;
+                if is_stop {
+                    // `message_stop` is terminal in Anthropic's protocol:
+                    // the stream is complete now, even if the upstream
+                    // keeps the connection open afterwards.
+                    if forward(&tx, "[DONE]".to_string()).await.is_err() {
+                        return PumpOutcome::Abandoned;
+                    }
+                    let _ = tx.send(StreamEvent::Done).await;
+                    return PumpOutcome::Done;
                 }
             } else if forward(&tx, ev.data).await.is_err() {
-                return;
+                return PumpOutcome::Abandoned;
             }
         }
         if decoder.overflowed() {
@@ -679,21 +885,32 @@ async fn pump_stream(
                     "upstream SSE stream exceeded the buffer cap".to_string(),
                 ))
                 .await;
-            return;
+            return PumpOutcome::Failed { timeout: false };
         }
     }
     for ev in decoder.finish() {
         if format == WireFormat::Anthropic {
             for openai_chunk in anth_stream.push(&ev.data) {
                 if forward(&tx, openai_chunk).await.is_err() {
-                    return;
+                    return PumpOutcome::Abandoned;
                 }
             }
         } else if forward(&tx, ev.data).await.is_err() {
-            return;
+            return PumpOutcome::Abandoned;
+        }
+    }
+    if format == WireFormat::Anthropic {
+        // The terminal usage chunk is normally emitted on `message_stop`;
+        // when the upstream closes without one, emit it here so the usage
+        // is not silently lost.
+        for openai_chunk in anth_stream.finish() {
+            if forward(&tx, openai_chunk).await.is_err() {
+                return PumpOutcome::Abandoned;
+            }
         }
     }
     let _ = tx.send(StreamEvent::Done).await;
+    PumpOutcome::Done
 }
 
 async fn forward(tx: &mpsc::Sender<StreamEvent>, data: String) -> Result<(), ()> {
@@ -726,18 +943,178 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
 
 fn extract_usage(body: &serde_json::Value) -> Option<Usage> {
     let u = body.get("usage")?;
+    // Partial usage is real usage: the old code required *both* token
+    // fields and dropped the whole object when one was missing, and it
+    // truncated u64 values into u32 with `as` (a >4B-token response
+    // wrapped to a small number).
     let p = u.get("prompt_tokens").and_then(serde_json::Value::as_u64);
     let c = u
         .get("completion_tokens")
         .and_then(serde_json::Value::as_u64);
-    match (p, c) {
-        (Some(p), Some(c)) => Some(Usage::reported(p as u32, c as u32)),
-        _ => None,
+    let creation = u
+        .get("cache_creation_input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let read_anthropic = u
+        .get("cache_read_input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let read_openai = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if p.is_none() && c.is_none() && creation == 0 && read_anthropic == 0 && read_openai == 0 {
+        return None;
+    }
+    let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    Some(Usage::reported_with_cache(
+        sat(p.unwrap_or(0)),
+        sat(c.unwrap_or(0)),
+        sat(creation),
+        sat(read_anthropic.max(read_openai)),
+    ))
+}
+
+/// The IP half of the SSRF guard, shared by the literal checks and the
+/// request-time DNS check: loopback, link-local (cloud metadata), RFC1918
+/// private, unspecified, broadcast, and the 0.0.0.0/8 "this network" range.
+fn is_blocked_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xfe00) == 0xfc00
+                || v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|v4| is_blocked_ip(&IpAddr::V4(v4)))
+        }
     }
 }
 
+/// What a stream's pump reports when it terminates.
+enum PumpOutcome {
+    /// Upstream closed cleanly (EOF or a terminal `[DONE]` / `message_stop`).
+    Done,
+    /// Mid-stream failure: first-chunk timeout, stall, read error, or SSE
+    /// overflow. `timeout` distinguishes a stall from other failures.
+    Failed { timeout: bool },
+    /// The client went away mid-stream (a send failed). Not the upstream's
+    /// fault: no health verdict is recorded.
+    Abandoned,
+}
+
+/// Reports a stream's terminal outcome back into health and the key pool,
+/// and owns the key's `in_flight` slot until the stream ends.
+///
+/// Streams used to be booked as successes the moment they *opened* — the
+/// driver recorded `Success` and the pool cleared the key's cooldown before
+/// a single byte arrived — so a provider that died mid-stream never cooled
+/// down, never tripped the breaker, and looked healthy while storage
+/// recorded a 502. The pump now owns the verdict instead: `Done` reports
+/// success, `Failed` reports a transient failure (timeout, or a 502
+/// fallback), and `Abandoned` reports nothing. The slot is released on
+/// every exit path, so LeastLoaded finally sees live streams.
+struct StreamCompletion {
+    pool: Option<(Arc<ProviderKeyPool>, usize)>,
+    health: Option<Arc<HealthState>>,
+    model: String,
+    failure_cooldown: Duration,
+}
+
+impl StreamCompletion {
+    fn success(&self) {
+        if let Some(health) = &self.health {
+            health.record(&self.model, Outcome::Success);
+        }
+        if let Some((pool, idx)) = &self.pool {
+            pool.mark_success(*idx);
+        }
+    }
+
+    fn failure(&self, timeout: bool) {
+        if let Some(health) = &self.health {
+            health.record(
+                &self.model,
+                if timeout {
+                    Outcome::TimedOut
+                } else {
+                    Outcome::Fallback(Fallback::new(502))
+                },
+            );
+        }
+        if let Some((pool, idx)) = &self.pool {
+            // Pace, don't punish: the key cools for the default window
+            // without counting as a 429.
+            pool.mark_proactive_cooldown(*idx, self.failure_cooldown);
+        }
+    }
+
+    fn release(&self) {
+        if let Some((pool, idx)) = &self.pool {
+            pool.release_in_flight(*idx);
+        }
+    }
+}
+
+/// Why a capped body read failed.
+enum ReadBodyError {
+    /// The body crossed the byte cap; the rest was never materialised.
+    OverCap,
+    Io(reqwest::Error),
+}
+
+/// Read a response body as text with a byte cap, mirroring the catalog
+/// fetch pattern: the counter is checked per chunk, so a huge body is cut
+/// off early instead of being read whole and then discarded.
+async fn read_capped_text(
+    response: reqwest::Response,
+    cap: usize,
+) -> Result<String, ReadBodyError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(ReadBodyError::Io)?;
+        if buf.len() + chunk.len() > cap {
+            return Err(ReadBodyError::OverCap);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn map_reqwest_error(e: &reqwest::Error) -> TransportError {
-    transport(TransportErrorKind::Connect, e.to_string())
+    // reqwest's Display embeds the full request URL, which used to leak the
+    // upstream host, port, and path into client-facing errors. The client
+    // gets the failure kind only; the full error is logged server-side by
+    // the callers that have it.
+    let message = if e.is_connect() {
+        "failed to connect to upstream".to_string()
+    } else if e.is_timeout() {
+        "upstream timed out".to_string()
+    } else if e.is_body() || e.is_decode() {
+        "failed to read upstream response".to_string()
+    } else if e.is_redirect() {
+        "upstream redirected too many times".to_string()
+    } else {
+        let mut s = e.to_string();
+        if let Some(url) = e.url() {
+            s = s.replace(url.as_str(), "<upstream>");
+        }
+        s
+    };
+    transport(TransportErrorKind::Connect, message)
 }
 
 fn transport(kind: TransportErrorKind, message: impl Into<String>) -> TransportError {

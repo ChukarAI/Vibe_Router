@@ -26,8 +26,20 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Value {
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
             match role {
                 "system" => {
+                    // A system message may carry a string or an array of
+                    // content parts; the old code dropped array parts
+                    // entirely, silently losing the system prompt.
                     if let Some(t) = msg.get("content").and_then(Value::as_str) {
                         system_parts.push(t.to_string());
+                    } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                        let joined = arr
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !joined.is_empty() {
+                            system_parts.push(joined);
+                        }
                     }
                 }
                 "tool" => {
@@ -101,8 +113,21 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Value {
     if let Some(s) = openai.get("stream").and_then(Value::as_bool) {
         req["stream"] = json!(s);
     }
+    // Anthropic takes an array of strings: a bare string must be wrapped
+    // (the old code forwarded it verbatim and the upstream rejected the
+    // request), and array members that are not strings are dropped.
     if let Some(stop) = openai.get("stop") {
-        req["stop_sequences"] = stop.clone();
+        let seqs: Vec<Value> = match stop {
+            Value::String(s) => vec![json!(s)],
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| json!(s)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !seqs.is_empty() {
+            req["stop_sequences"] = json!(seqs);
+        }
     }
 
     if let Some(tools) = openai.get("tools").and_then(Value::as_array) {
@@ -240,24 +265,46 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
         message["tool_calls"] = json!(tool_calls);
     }
 
-    let input_tokens = anthropic
-        .get("usage")
+    let usage_src = anthropic.get("usage");
+    let input_tokens = usage_src
         .and_then(|u| u.get("input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let output_tokens = anthropic
-        .get("usage")
+    let output_tokens = usage_src
         .and_then(|u| u.get("output_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Cache tokens pass through: the old code dropped them, so a client
+    // could not tell a cache hit from a full-price prompt.
+    let mut usage = json!({"prompt_tokens": input_tokens, "completion_tokens": output_tokens, "total_tokens": input_tokens.saturating_add(output_tokens)});
+    if let Some(v) = usage_src
+        .and_then(|u| u.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+    {
+        usage["cache_read_input_tokens"] = json!(v);
+    }
+    if let Some(v) = usage_src
+        .and_then(|u| u.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+    {
+        usage["cache_creation_input_tokens"] = json!(v);
+    }
 
     json!({
         "id": id,
         "object": "chat.completion",
         "model": model,
+        "created": now_unix_seconds(),
         "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
-        "usage": {"prompt_tokens": input_tokens, "completion_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
+        "usage": usage
     })
+}
+
+fn now_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// State for converting an Anthropic SSE event stream into OpenAI chunks.
@@ -273,6 +320,8 @@ pub struct AnthropicToOpenAiStream {
     finish_reason: String,
     input_tokens: u64,
     output_tokens: u64,
+    cache_read: u64,
+    cache_creation: u64,
 }
 
 impl AnthropicToOpenAiStream {
@@ -296,9 +345,52 @@ impl AnthropicToOpenAiStream {
             "id": self.id,
             "object": "chat.completion.chunk",
             "model": self.model,
+            "created": now_unix_seconds(),
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
         })
         .to_string()
+    }
+
+    /// The terminal usage chunk: prompt/completion totals plus cache
+    /// tokens when any were reported.
+    fn usage_chunk(&self) -> String {
+        let mut usage = json!({"prompt_tokens": self.input_tokens, "completion_tokens": self.output_tokens, "total_tokens": self.input_tokens.saturating_add(self.output_tokens)});
+        if self.cache_read > 0 {
+            usage["cache_read_input_tokens"] = json!(self.cache_read);
+        }
+        if self.cache_creation > 0 {
+            usage["cache_creation_input_tokens"] = json!(self.cache_creation);
+        }
+        json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "model": self.model,
+            "created": now_unix_seconds(),
+            "choices": [],
+            "usage": usage
+        })
+        .to_string()
+    }
+
+    /// Emit the terminal chunks when the upstream closes without
+    /// `message_stop`: the finish-reason chunk and, when any usage was
+    /// seen, the usage chunk — otherwise the client's usage (and the
+    /// router's own usage accounting) silently loses the whole stream.
+    /// Idempotent: a no-op once `message_stop` already arrived.
+    pub fn finish(&mut self) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut out = vec![self.chunk(json!({}), Some(&self.finish_reason))];
+        if self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read > 0
+            || self.cache_creation > 0
+        {
+            out.push(self.usage_chunk());
+        }
+        out
     }
 
     /// Convert one Anthropic SSE `data:` payload into zero or more OpenAI chunk
@@ -319,12 +411,20 @@ impl AnthropicToOpenAiStream {
                         if let Some(id) = m.get("id").and_then(Value::as_str) {
                             self.id = id.to_string();
                         }
-                        if let Some(it) = m
-                            .get("usage")
-                            .and_then(|u| u.get("input_tokens"))
-                            .and_then(Value::as_u64)
-                        {
-                            self.input_tokens = it;
+                        if let Some(u) = m.get("usage") {
+                            if let Some(it) = u.get("input_tokens").and_then(Value::as_u64) {
+                                self.input_tokens = it;
+                            }
+                            if let Some(v) =
+                                u.get("cache_read_input_tokens").and_then(Value::as_u64)
+                            {
+                                self.cache_read = v;
+                            }
+                            if let Some(v) =
+                                u.get("cache_creation_input_tokens").and_then(Value::as_u64)
+                            {
+                                self.cache_creation = v;
+                            }
                         }
                     }
                     out.push(self.chunk(json!({"role": "assistant", "content": ""}), None));
@@ -386,27 +486,22 @@ impl AnthropicToOpenAiStream {
                         _ => "stop".to_string(),
                     };
                 }
-                if let Some(ot) = ev
-                    .get("usage")
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    self.output_tokens = ot;
+                if let Some(u) = ev.get("usage") {
+                    if let Some(ot) = u.get("output_tokens").and_then(Value::as_u64) {
+                        self.output_tokens = ot;
+                    }
+                    if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                        self.cache_read = v;
+                    }
+                    if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                        self.cache_creation = v;
+                    }
                 }
             }
             "message_stop" if !self.finished => {
                 self.finished = true;
                 out.push(self.chunk(json!({}), Some(&self.finish_reason)));
-                out.push(
-                    json!({
-                        "id": self.id,
-                        "object": "chat.completion.chunk",
-                        "model": self.model,
-                        "choices": [],
-                        "usage": {"prompt_tokens": self.input_tokens, "completion_tokens": self.output_tokens, "total_tokens": self.input_tokens + self.output_tokens}
-                    })
-                    .to_string(),
-                );
+                out.push(self.usage_chunk());
             }
             _ => {}
         }
@@ -507,5 +602,104 @@ mod tests {
         assert!(usage.contains("\"prompt_tokens\":7"), "{usage}");
         assert!(usage.contains("\"completion_tokens\":9"), "{usage}");
         assert!(usage.contains("\"total_tokens\":16"), "{usage}");
+    }
+
+    #[test]
+    fn stop_string_is_wrapped_in_an_array() {
+        let req = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": "END"
+        });
+        let out = openai_to_anthropic_request(&req);
+        assert_eq!(out["stop_sequences"], json!(["END"]));
+    }
+
+    #[test]
+    fn stop_array_passes_through_and_drops_non_strings() {
+        let req = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["END", 42, "STOP"]
+        });
+        let out = openai_to_anthropic_request(&req);
+        assert_eq!(out["stop_sequences"], json!(["END", "STOP"]));
+    }
+
+    #[test]
+    fn system_array_parts_are_joined_not_dropped() {
+        let req = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "You are helpful."}, {"type": "text", "text": "Be brief."}]},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let out = openai_to_anthropic_request(&req);
+        assert_eq!(out["system"], "You are helpful.\nBe brief.");
+    }
+
+    #[test]
+    fn finish_emits_usage_chunk_without_message_stop() {
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let start = json!({
+            "type": "message_start",
+            "message": {"id": "msg_1", "usage": {"input_tokens": 7, "cache_read_input_tokens": 4, "output_tokens": 0}}
+        })
+        .to_string();
+        s.push(&start);
+        let md = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}}).to_string();
+        s.push(&md);
+        // Upstream closes without message_stop: finish() must still emit
+        // the terminal chunks, including cache tokens.
+        let chunks = s.finish();
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.contains("\"finish_reason\":\"stop\"")),
+            "{chunks:?}"
+        );
+        let usage = chunks
+            .iter()
+            .find(|c| c.contains("\"usage\""))
+            .expect("usage chunk");
+        assert!(usage.contains("\"prompt_tokens\":7"), "{usage}");
+        assert!(usage.contains("\"completion_tokens\":9"), "{usage}");
+        assert!(usage.contains("\"cache_read_input_tokens\":4"), "{usage}");
+        // Idempotent: a second finish (or a late message_stop) emits nothing.
+        assert!(s.finish().is_empty());
+    }
+
+    #[test]
+    fn response_passes_cache_tokens_and_created_through() {
+        let anthropic = json!({
+            "id": "msg_1",
+            "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 6,
+                "cache_creation_input_tokens": 1
+            }
+        });
+        let out = anthropic_to_openai_response(&anthropic, "m");
+        assert_eq!(out["usage"]["prompt_tokens"], 10);
+        assert_eq!(out["usage"]["cache_read_input_tokens"], 6);
+        assert_eq!(out["usage"]["cache_creation_input_tokens"], 1);
+        assert!(out.get("created").is_some(), "{out}");
+    }
+
+    #[test]
+    fn chunks_carry_created() {
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let start = json!({
+            "type": "message_start",
+            "message": {"id": "msg_1", "usage": {"input_tokens": 1, "output_tokens": 0}}
+        })
+        .to_string();
+        let chunks = s.push(&start);
+        assert!(!chunks.is_empty());
+        assert!(chunks[0].contains("\"created\":"), "{}", chunks[0]);
     }
 }

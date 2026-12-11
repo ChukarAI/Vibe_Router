@@ -12,6 +12,7 @@ use vibe_router_core::WireFormat;
 
 /// Root of the TOML file.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouterConfig {
     #[serde(default)]
     pub server: ServerConfig,
@@ -107,11 +108,38 @@ impl RouterConfig {
             if p.id.trim().is_empty() {
                 return Err(ConfigError::invalid("a provider has an empty id"));
             }
+            // The id is the namespace in `provider/model` strings: a `/`
+            // inside it breaks the split, and surrounding whitespace makes
+            // two ids that look identical resolve differently.
+            if p.id != p.id.trim() || p.id.contains('/') {
+                return Err(ConfigError::invalid(format!(
+                    "provider id `{}` must not contain `/` or surrounding whitespace",
+                    p.id
+                )));
+            }
             if !seen.insert(p.id.clone()) {
                 return Err(ConfigError::invalid(format!(
                     "duplicate provider id: `{}`",
                     p.id
                 )));
+            }
+            // A duplicated model id inside one provider makes the second
+            // declaration silently shadow the first (effort levels,
+            // context, pricing) — reject it instead.
+            let mut seen_models = std::collections::HashSet::new();
+            for m in &p.models {
+                if m.id.trim().is_empty() {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` has a model with an empty id",
+                        p.id
+                    )));
+                }
+                if !seen_models.insert(m.id.clone()) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` declares model `{}` twice",
+                        p.id, m.id
+                    )));
+                }
             }
             // Effort capability declarations name ladder levels only; a
             // typo here is a config error, not something to silently drop
@@ -131,6 +159,44 @@ impl RouterConfig {
                 }
             }
         }
+        // A zero timeout, budget, cooldown, or limit is never a sane
+        // explicit value: budget 0 would 504 every request, limit 0 would
+        // silently become 1 RPM via `max(1)`. Reject at startup instead of
+        // failing mysteriously at request time.
+        let s = &self.strategy;
+        for (name, v) in [
+            ("strategy.request_budget_ms", s.request_budget_ms),
+            ("strategy.connect_timeout_ms", s.connect_timeout_ms),
+            ("strategy.first_chunk_timeout_ms", s.first_chunk_timeout_ms),
+            ("strategy.stall_timeout_ms", s.stall_timeout_ms),
+        ] {
+            if v == 0 {
+                return Err(ConfigError::invalid(format!("{name} must be > 0")));
+            }
+        }
+        let l = &self.limits;
+        for (name, v) in [
+            ("limits.cooldown.transient_ms", l.cooldown.transient_ms),
+            ("limits.cooldown.max_ms", l.cooldown.max_ms),
+            ("limits.backoff.base_ms", l.backoff.base_ms),
+            ("limits.backoff.max_ms", l.backoff.max_ms),
+        ] {
+            if v == 0 {
+                return Err(ConfigError::invalid(format!("{name} must be > 0")));
+            }
+        }
+        if l.backoff.max_levels == 0 {
+            return Err(ConfigError::invalid(
+                "limits.backoff.max_levels must be > 0",
+            ));
+        }
+        for (model, rl) in &l.rate_limits {
+            if rl.limit == 0 {
+                return Err(ConfigError::invalid(format!(
+                    "rate limit for `{model}` must be > 0"
+                )));
+            }
+        }
         // Combo model strings must resolve to a known provider/model,
         // otherwise a typo only surfaces at request time. Providers that
         // declare no model list are gateways: any model passes validation.
@@ -139,9 +205,16 @@ impl RouterConfig {
             .iter()
             .flat_map(|p| p.models.iter().map(move |m| format!("{}/{}", p.id, m.id)))
             .collect();
+        let mut seen_combos = std::collections::HashSet::new();
         for c in &self.combos {
             if c.name.trim().is_empty() {
                 return Err(ConfigError::invalid("a combo has an empty name"));
+            }
+            if !seen_combos.insert(c.name.clone()) {
+                return Err(ConfigError::invalid(format!(
+                    "duplicate combo name: `{}`",
+                    c.name
+                )));
             }
             if c.models.is_empty() {
                 return Err(ConfigError::invalid(format!(
@@ -149,7 +222,14 @@ impl RouterConfig {
                     c.name
                 )));
             }
+            let mut seen_members = std::collections::HashSet::new();
             for m in &c.models {
+                if !seen_members.insert(m.clone()) {
+                    return Err(ConfigError::invalid(format!(
+                        "combo `{}` lists model `{m}` twice",
+                        c.name
+                    )));
+                }
                 if self.model_known(m, &known).is_none() {
                     return Err(ConfigError::unknown_model(&c.name, m));
                 }
@@ -292,6 +372,7 @@ fn default_error_rules() -> Vec<ErrorRule> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     #[serde(default = "default_host")]
     pub host: String,
@@ -305,6 +386,15 @@ pub struct ServerConfig {
     /// Where to look for keys if not listed above (env var names).
     #[serde(default)]
     pub api_key_env: Vec<String>,
+    /// Optional API keys accepted on the `/api/*` admin surface only. When
+    /// empty, admin routes fall back to the inference keys above (with a
+    /// startup warning) so the single-key dashboard keeps working; set
+    /// these to give the dashboard a key that cannot spend inference quota.
+    #[serde(default)]
+    pub admin_keys: Vec<String>,
+    /// Where to look for admin keys if not listed above (env var names).
+    #[serde(default)]
+    pub admin_key_env: Vec<String>,
     #[serde(default = "default_log_dir")]
     pub log_dir: String,
     /// When true, runtime-authored providers and proxies may target loopback,
@@ -355,6 +445,8 @@ impl Default for ServerConfig {
             port: default_port(),
             api_keys: Vec::new(),
             api_key_env: Vec::new(),
+            admin_keys: Vec::new(),
+            admin_key_env: Vec::new(),
             log_dir: default_log_dir(),
             allow_local_upstreams: false,
             auto_discover_proxies: true,
@@ -366,6 +458,7 @@ impl Default for ServerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     /// SQLite path for usage rows and runtime state. Empty disables persistence.
     #[serde(default = "default_db_path")]
@@ -389,6 +482,7 @@ impl Default for StorageConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -423,6 +517,7 @@ impl Default for CacheConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     #[serde(default)]
     pub cooldown: CooldownConfig,
@@ -436,6 +531,7 @@ pub struct LimitsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CooldownConfig {
     /// Cooldown applied to a candidate that failed without a rule-specific one.
     #[serde(default = "default_transient_ms")]
@@ -462,6 +558,7 @@ impl Default for CooldownConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackoffConfig {
     /// Base delay for the first exponential backoff step.
     #[serde(default = "default_backoff_base")]
@@ -513,6 +610,7 @@ pub enum RateLimitScope {
 /// tokens, provider-reported vs configured) without any of them existing yet —
 /// v0.1 fills in only `scope` + `limit` + `safety_margin`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
     pub scope: RateLimitScope,
     /// The raw limit before the safety margin is applied.
@@ -539,6 +637,7 @@ impl RateLimitConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StrategyConfig {
     /// Default retry attempts per candidate, keyed by status code.
     #[serde(default)]
@@ -585,6 +684,7 @@ impl Default for StrategyConfig {
 /// Per-status retry attempts and delay. Separated from failover: retry asks
 /// "try this candidate again", failover asks "try the next one".
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetryConfig {
     /// `{ status: { attempts, delay_ms } }`. Absent status = no retry.
     #[serde(default)]
@@ -592,6 +692,7 @@ pub struct RetryConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetryEntry {
     pub attempts: u32,
     pub delay_ms: u64,
@@ -603,6 +704,7 @@ pub struct RetryEntry {
 
 /// One rule in the ordered classification table.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorRule {
     #[serde(rename = "match")]
     pub match_: ErrorRuleMatch,
@@ -634,6 +736,7 @@ pub enum ErrorRuleMatch {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     /// Unique kebab-case id used in `provider/model` strings.
     pub id: String,
@@ -674,6 +777,7 @@ impl From<WireFormatSerde> for WireFormat {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     pub id: String,
     #[serde(default)]
@@ -693,6 +797,7 @@ pub struct ModelConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// `bearer` (default) or a custom header name.
     #[serde(default)]
@@ -829,6 +934,7 @@ impl ProviderConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComboConfig {
     pub name: String,
     #[serde(default)]
@@ -841,6 +947,7 @@ pub struct ComboConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RolesConfig {
     pub boss: Option<RoleConfig>,
     pub code: Option<RoleConfig>,
@@ -849,6 +956,7 @@ pub struct RolesConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RoleConfig {
     pub model: String,
     #[serde(default)]
@@ -921,6 +1029,103 @@ id = "gpt-plain"
         assert_eq!(
             cfg.providers[0].model_specs()[0].effort_levels,
             Some(Vec::<String>::new())
+        );
+    }
+
+    const MINIMAL_PROVIDER: &str = r#"
+[[providers]]
+id = "openai"
+base_url = "https://api.openai.com/v1/chat/completions"
+[[providers.models]]
+id = "gpt-x"
+"#;
+
+    #[test]
+    fn duplicate_model_ids_are_rejected() {
+        let toml = format!("{MINIMAL_PROVIDER}[[providers.models]]\nid = \"gpt-x\"\n");
+        let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+        assert!(
+            err.to_string().contains("declares model `gpt-x` twice"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_combo_names_are_rejected() {
+        let toml = format!(
+            "{MINIMAL_PROVIDER}[[combos]]\nname = \"fast\"\nmodels = [\"openai/gpt-x\"]\n[[combos]]\nname = \"fast\"\nmodels = [\"openai/gpt-x\"]\n"
+        );
+        let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+        assert!(err.to_string().contains("duplicate combo name"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_combo_members_are_rejected() {
+        let toml = format!(
+            "{MINIMAL_PROVIDER}[[combos]]\nname = \"fast\"\nmodels = [\"openai/gpt-x\", \"openai/gpt-x\"]\n"
+        );
+        let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+        assert!(
+            err.to_string().contains("lists model `openai/gpt-x` twice"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn provider_id_with_slash_or_whitespace_is_rejected() {
+        for bad in ["open/ai", " openai", "openai "] {
+            let toml = MINIMAL_PROVIDER.replace("id = \"openai\"", &format!("id = \"{bad}\""));
+            let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+            assert!(
+                err.to_string().contains("must not contain `/`"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_timeouts_budgets_and_limits_are_rejected() {
+        for (key, toml) in [
+            (
+                "strategy.request_budget_ms",
+                "[strategy]\nrequest_budget_ms = 0\n",
+            ),
+            (
+                "strategy.connect_timeout_ms",
+                "[strategy]\nconnect_timeout_ms = 0\n",
+            ),
+            (
+                "limits.cooldown.transient_ms",
+                "[limits.cooldown]\ntransient_ms = 0\n",
+            ),
+            (
+                "limits.backoff.max_levels",
+                "[limits.backoff]\nmax_levels = 0\n",
+            ),
+        ] {
+            let err = RouterConfig::parse_str(toml).expect_err("must reject {key}");
+            assert!(err.to_string().contains("must be > 0"), "{key}: {err}");
+        }
+        let toml = "[limits.rate_limits]\n[limits.rate_limits.\"openai/gpt-x\"]\nscope = \"RequestsPerMinute\"\nlimit = 0\n";
+        let err = RouterConfig::parse_str(toml).expect_err("must reject zero limit");
+        assert!(err.to_string().contains("must be > 0"), "{err}");
+    }
+
+    #[test]
+    fn unknown_toml_keys_are_rejected() {
+        let toml = "[server]\nport = 20128\ntypo_key = true\n";
+        let err = RouterConfig::parse_str(toml).expect_err("must reject");
+        assert!(err.to_string().contains("typo_key"), "{err}");
+    }
+
+    #[test]
+    fn admin_keys_parse() {
+        let toml = "[server]\napi_keys = [\"sk-infer\"]\nadmin_keys = [\"sk-admin\"]\nadmin_key_env = [\"VIBE_ROUTER_ADMIN_KEY\"]\n";
+        let cfg = RouterConfig::parse_str(toml).expect("valid config");
+        assert_eq!(cfg.server.admin_keys, vec!["sk-admin".to_string()]);
+        assert_eq!(
+            cfg.server.admin_key_env,
+            vec!["VIBE_ROUTER_ADMIN_KEY".to_string()]
         );
     }
 }

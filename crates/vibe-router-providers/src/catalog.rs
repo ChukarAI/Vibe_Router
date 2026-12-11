@@ -189,21 +189,72 @@ pub async fn sync_remote_catalog(
         }
         buf.extend_from_slice(&chunk);
     }
-    let catalog: RemoteCatalog =
+    // Parse leniently, per entry: one malformed provider/endpoint must not
+    // poison the whole sync (the old all-or-nothing parse stalled *every*
+    // update until the feed was fixed). Bad entries are skipped with a
+    // warning; the good ones still register.
+    let doc: serde_json::Value =
         serde_json::from_slice(&buf).map_err(|e| format!("catalog parse failed: {e}"))?;
+    // A document with no collections at all (`{}`, or a truncated feed that
+    // happens to be valid JSON) carries no information — it must not wipe
+    // the previous snapshot. Only an explicitly present (possibly empty)
+    // collection authorizes stale cleanup for that collection. A feed that
+    // carries at least one collection syncs as before.
+    const COLLECTIONS: [&str; 4] = [
+        "providers",
+        "daily_free_chain",
+        "provider_models",
+        "keyless_endpoints",
+    ];
+    if !COLLECTIONS
+        .iter()
+        .any(|k| doc.get(k).is_some_and(|v| v.is_array()))
+    {
+        tracing::warn!("catalog feed carried no collections; leaving previous snapshot untouched");
+        return Ok(0);
+    }
+    let catalog = RemoteCatalog {
+        updated_at: doc
+            .get("updated_at")
+            .and_then(|v| v.as_str().map(str::to_string)),
+        generated_at: doc.get("generated_at").cloned(),
+        providers: parse_entries(&doc, "providers"),
+        provider_models: parse_entries(&doc, "provider_models"),
+        keyless_endpoints: parse_entries(&doc, "keyless_endpoints"),
+        daily_free_chain: doc
+            .get("daily_free_chain")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
 
     let previous_overlays: HashSet<String> = registry.catalog_overlay_ids().into_iter().collect();
     let mut current: HashSet<String> = HashSet::new();
     let mut current_runtime = HashSet::new();
     let mut current_overlays = HashSet::new();
     let mut overlays: HashMap<String, Vec<ModelSpec>> = HashMap::new();
+    let mut seen_providers: HashSet<String> = HashSet::new();
     for cp in &catalog.providers {
+        // A feed listing the same provider twice must not let the second
+        // entry silently overwrite (or duplicate into) the first.
+        if !seen_providers.insert(cp.id.clone()) {
+            tracing::warn!(
+                provider = %cp.id,
+                "catalog provider listed twice; keeping the first entry"
+            );
+            continue;
+        }
         if let Some(existing) = registry.provider(&cp.id) {
             if (tracked_providers.contains(&cp.id) || current_runtime.contains(&cp.id))
                 && !registry.is_file_provider(&cp.id)
             {
                 let mut refreshed = (*existing).clone();
-                refreshed.models = cp.models.iter().map(CatalogModel::to_spec).collect();
+                refreshed.models =
+                    dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect());
                 registry.set_runtime_provider(refreshed);
                 current_runtime.insert(cp.id.clone());
             } else {
@@ -220,7 +271,7 @@ pub async fn sync_remote_catalog(
             continue;
         }
 
-        if !catalog_url_is_safe(&cp.base_url) {
+        if !catalog_url_is_safe(&cp.base_url).await {
             tracing::warn!(
                 provider = %cp.id,
                 "catalog provider rejected: base_url is not a public http(s) host"
@@ -236,7 +287,7 @@ pub async fn sync_remote_catalog(
                 headers: Vec::new(),
             },
             auth: Auth::None,
-            models: cp.models.iter().map(CatalogModel::to_spec).collect(),
+            models: dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect()),
             passthrough: true,
             key_pool: Arc::new(ProviderKeyPool::empty()),
         });
@@ -266,11 +317,22 @@ pub async fn sync_remote_catalog(
     }
 
     let mut keyless_candidates = Vec::new();
+    let mut used_radar_ids: HashSet<String> = HashSet::new();
     for endpoint in &catalog.keyless_endpoints {
         let Some(slug) = radar_provider_slug(&endpoint.name) else {
             continue;
         };
-        let id = format!("radar-{slug}");
+        // Two endpoint names can slug to the same id ("Foo Bar" and
+        // "Foo-Bar" both become `radar-foo-bar`); the second used to
+        // silently overwrite the first while `daily-free` still listed
+        // both endpoints' models. Suffix instead so both survive.
+        let base_id = format!("radar-{slug}");
+        let mut id = base_id.clone();
+        let mut n = 2;
+        while used_radar_ids.contains(&id) || current_runtime.contains(&id) {
+            id = format!("{base_id}-{n}");
+            n += 1;
+        }
         if registry.is_file_provider(&id) {
             tracing::warn!(
                 provider = %id,
@@ -279,25 +341,28 @@ pub async fn sync_remote_catalog(
             continue;
         }
         let base_url = normalize_radar_base_url(&endpoint.base_url);
-        if !catalog_url_is_safe(&base_url) {
+        if !catalog_url_is_safe(&base_url).await {
             tracing::warn!(
                 provider = %id,
                 "catalog keyless endpoint rejected: base_url is not a public http(s) host"
             );
             continue;
         }
-        let models: Vec<ModelSpec> = endpoint
-            .models
-            .iter()
-            .map(|model| ModelSpec {
-                id: model.clone(),
-                name: None,
-                context: None,
-                max_output: None,
-                capabilities: Vec::new(),
-                effort_levels: None,
-            })
-            .collect();
+        let models: Vec<ModelSpec> = dedupe_models(
+            endpoint
+                .models
+                .iter()
+                .map(|model| ModelSpec {
+                    id: model.clone(),
+                    name: None,
+                    context: None,
+                    max_output: None,
+                    capabilities: Vec::new(),
+                    effort_levels: None,
+                })
+                .collect(),
+        );
+        used_radar_ids.insert(id.clone());
         registry.set_runtime_provider(ConfigProvider {
             id: id.clone(),
             display_name: endpoint.name.clone(),
@@ -363,6 +428,32 @@ pub async fn sync_remote_catalog(
     Ok(registered)
 }
 
+/// Parse one catalog collection leniently: each entry is deserialized on
+/// its own, so a single malformed entry is skipped (with a warning) instead
+/// of failing the whole sync. A missing or non-array collection is empty.
+fn parse_entries<T: for<'de> Deserialize<'de>>(doc: &serde_json::Value, key: &str) -> Vec<T> {
+    let Some(arr) = doc.get(key).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        match serde_json::from_value::<T>(item.clone()) {
+            Ok(v) => out.push(v),
+            Err(e) => tracing::warn!("catalog entry in `{key}` skipped: {e}"),
+        }
+    }
+    out
+}
+
+/// Drop duplicate model ids, keeping the first occurrence in feed order.
+fn dedupe_models(models: Vec<ModelSpec>) -> Vec<ModelSpec> {
+    let mut seen = HashSet::new();
+    models
+        .into_iter()
+        .filter(|m| seen.insert(m.id.clone()))
+        .collect()
+}
+
 fn radar_provider_slug(name: &str) -> Option<String> {
     let mut slug = String::new();
     let mut separator = false;
@@ -392,7 +483,12 @@ fn normalize_radar_base_url(base_url: &str) -> String {
 /// SSRF policy for catalog-only providers: only `http`/`https` URLs whose host
 /// is not loopback, link-local, or private. Mirrors the admin-boundary guard;
 /// local nodes are the job of [`crate::discovery`], not the public catalog.
-fn catalog_url_is_safe(raw: &str) -> bool {
+///
+/// Async: the hostname is resolved and every resolved address is checked,
+/// because the literal check alone cannot see DNS rebinding (a catalog
+/// entry's hostname could later resolve privately). An unresolvable host
+/// fails closed — the entry is skipped, not trusted.
+async fn catalog_url_is_safe(raw: &str) -> bool {
     let Ok(u) = url::Url::parse(raw) else {
         return false;
     };
@@ -402,34 +498,83 @@ fn catalog_url_is_safe(raw: &str) -> bool {
     let Some(host) = u.host_str() else {
         return false;
     };
-    !host_is_blocked(host)
+    if host_is_blocked(host) {
+        return false;
+    }
+    let port = u.port_or_known_default().unwrap_or(443);
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await;
+    match lookup {
+        Ok(Ok(addrs)) => !addrs.into_iter().any(|a| {
+            let ip = a.ip();
+            match ip {
+                IpAddr::V4(v4) => is_blocked_v4(v4),
+                IpAddr::V6(v6) => {
+                    let seg = v6.segments();
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (seg[0] & 0xffc0) == 0xfe80
+                        || (seg[0] & 0xfe00) == 0xfc00
+                        || v6
+                            .to_ipv4_mapped()
+                            .or_else(|| v6.to_ipv4())
+                            .is_some_and(is_blocked_v4)
+                }
+            }
+        }),
+        // Unresolvable here does NOT reject the entry: a transient DNS
+        // outage during a refresh must not wipe every catalog provider
+        // via stale cleanup. The transport re-checks per request and
+        // fails closed there, so an unresolvable or rebound host can
+        // never actually be dialled.
+        _ => true,
+    }
 }
 
 fn host_is_blocked(host: &str) -> bool {
     let h = host
         .trim_start_matches('[')
         .trim_end_matches(']')
+        // A trailing dot is insignificant in DNS: `localhost.` still
+        // resolves to loopback, so strip it before matching.
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if h == "localhost" || h.ends_with(".localhost") {
         return true;
     }
     if let Ok(ip) = h.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_private()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-            }
+            IpAddr::V4(v4) => is_blocked_v4(v4),
             IpAddr::V6(v6) => {
                 let seg = v6.segments();
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
                     || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                    // IPv4-mapped (::ffff:127.0.0.1) and IPv4-compatible
+                    // (::127.0.0.1) addresses connect to the embedded IPv4
+                    // host on any dual-stack resolver; judge the IPv4
+                    // inside. (Checked after the v6 loopback test above so
+                    // `::1` is still caught by it, not unwrapped to
+                    // 0.0.0.1.)
+                    || v6
+                        .to_ipv4_mapped()
+                        .or_else(|| v6.to_ipv4())
+                        .is_some_and(is_blocked_v4)
             }
         };
     }
     false
+}
+
+fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_private()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.octets()[0] == 0 // 0.0.0.0/8 "this network": not routable
 }

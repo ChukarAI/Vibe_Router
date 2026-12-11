@@ -2065,9 +2065,20 @@ async fn anthropic_mid_stream_failure_records_502_usage_row() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let stream_text = resp.text().await.unwrap();
+    // The client must learn the stream died: an `error` event followed by
+    // `message_stop` — not a silent truncation, and not a clean termination
+    // (no `message_delta` with a stop reason).
     assert!(
-        !stream_text.contains("event: message_stop"),
-        "a failed stream must not terminate cleanly: {stream_text}"
+        stream_text.contains("event: error"),
+        "a failed stream must surface an error event: {stream_text}"
+    );
+    assert!(
+        stream_text.contains("event: message_stop"),
+        "the error must be followed by message_stop: {stream_text}"
+    );
+    assert!(
+        !stream_text.contains("event: message_delta"),
+        "a failed stream must not report a clean stop: {stream_text}"
     );
 
     // Usage is recorded by the relay task when the stream ends; poll briefly.
