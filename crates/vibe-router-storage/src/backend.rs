@@ -5,11 +5,13 @@
 //! adding a backend is a new module rather than a change to any caller.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::types::{
-    Combo, CostBreakdown, Provider, ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
+    Combo, CostBreakdown, ModelUsageAggregate, Provider, ProxyRecord, Rates, UsageMetricsSummary,
+    UsageRecord,
 };
 
 /// Storage failures, surfaced to callers with enough context to act on.
@@ -74,6 +76,14 @@ pub trait StorageBackend: Send + Sync {
     async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64>;
     async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary>;
 
+    /// Per-model measured aggregates over the trailing `window` of
+    /// recorded usage, keyed by addressable id. Only models with at
+    /// least one non-cached recorded outcome in the window appear.
+    async fn get_model_usage_aggregates(
+        &self,
+        window: Duration,
+    ) -> BackendResult<HashMap<String, ModelUsageAggregate>>;
+
     // -- cost --------------------------------------------------------------
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown>;
 
@@ -83,6 +93,13 @@ pub trait StorageBackend: Send + Sync {
     /// only meaningful if the rate that produced it is persisted next to the
     /// rows, so historical spend stays reproducible after a price edit.
     async fn set_rate(&self, model: &str, rates: Rates) -> BackendResult<()>;
+
+    /// Explicitly persisted rates only, keyed as stored
+    /// (`provider/model` or a bare upstream model id). Embedded default
+    /// rates used for cost estimation are deliberately excluded: a
+    /// default is not a stated price for the provider actually serving
+    /// a model, so it must not be advertised as one.
+    async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>>;
 
     /// Sync in-memory state to disk (for RAM-first zero-wear portable mode).
     async fn sync_to_disk(&self, _path: &str) -> BackendResult<()> {

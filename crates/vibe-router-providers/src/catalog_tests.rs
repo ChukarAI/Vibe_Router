@@ -34,6 +34,9 @@ fn file_provider(id: &str, base_url: &str, secret: &str, models: Vec<&str>) -> P
                 context: None,
                 max_output: None,
                 effort_levels: None,
+                supports_tools: None,
+                free: None,
+                price_micros: None,
             })
             .collect(),
         passthrough: false,
@@ -993,4 +996,83 @@ async fn config_effort_levels_win_over_catalog_for_declared_models() {
         levels("new-model"),
         Some(vec!["medium".to_string(), "high".to_string()])
     );
+}
+
+#[tokio::test]
+async fn catalog_metadata_fills_unknown_declared_fields_without_overwriting() {
+    // Declared model: config states context only. Catalog states the
+    // rest plus a conflicting context — config context wins, unknown
+    // fields fill from the feed, and the ladder reaches the registry.
+    let mut declared = file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["vendor/model:free", "vendor/suffix-only:free"],
+    );
+    declared.models[0].context = Some(111_000);
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![declared];
+    let registry = Registry::from_config(&cfg);
+    let feed = serde_json::json!({
+        "generated_at": 1795505461,
+        "provider_models": [
+            {"id":"vendor/model:free","deal_type":"free","context_length":222000,
+             "max_output":8192,"supports_tools":true,
+             "effort_levels":["low","high"],
+             "price_micros":{"prompt":0,"completion":0}},
+            {"id":"vendor/suffix-only:free","supports_tools":false}
+        ],
+        "keyless_endpoints": [
+            {"name":"Keyless One","base_url":"https://keyless.example/v1",
+             "models":["keyless-model"]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = HashSet::new();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+
+    use vibe_router_core::ModelRegistry;
+    let list = registry.list();
+    let model = list
+        .iter()
+        .find(|m| m.id == "openrouter/vendor/model:free")
+        .expect("declared model listed");
+    assert_eq!(model.context_length, Some(111_000), "config wins");
+    assert_eq!(model.max_output, Some(8192));
+    assert_eq!(model.supports_tools, Some(true));
+    assert_eq!(model.free, Some(true), "deal_type/price state free");
+    assert_eq!(
+        model.price_micros,
+        Some(vibe_router_core::PriceMicros {
+            prompt: 0,
+            completion: 0
+        })
+    );
+    assert_eq!(
+        model.effort_levels,
+        Some(vec!["low".to_string(), "high".to_string()])
+    );
+
+    let suffix = list
+        .iter()
+        .find(|m| m.id == "openrouter/vendor/suffix-only:free")
+        .expect("suffix model listed");
+    assert_eq!(suffix.supports_tools, Some(false));
+    assert_eq!(suffix.free, None, "suffix alone is not a free statement");
+    assert_eq!(suffix.price_micros, None);
+
+    let keyless = list
+        .iter()
+        .find(|m| m.id == "radar-keyless-one/keyless-model")
+        .expect("keyless model listed");
+    assert_eq!(keyless.free, Some(true), "keyless is stated free");
+    assert_eq!(keyless.price_micros, None, "but price is not fabricated");
 }

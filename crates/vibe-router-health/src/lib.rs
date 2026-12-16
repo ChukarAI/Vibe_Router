@@ -461,7 +461,12 @@ impl HealthState {
                 cooling_until: e.active_cooldown(now),
                 backoff_level: e.backoff_level,
                 rpm_used: e.rpm.used(),
-                rpm_limit: e.rpm.limit(),
+                // The tracker's unbounded sentinel is not a stated
+                // limit; snapshot reports 0 = "no configured limit".
+                rpm_limit: match e.rpm.limit() {
+                    u32::MAX => 0,
+                    limit => limit,
+                },
                 last_error: e.last_error.clone(),
                 observed_limit: e.observed_limit.clone(),
             })
@@ -770,6 +775,9 @@ mod tests {
             .find(|s| s.model == "p/other")
             .unwrap();
         assert!(other.observed_limit.is_none());
+        // No configured RPM limit reports the 0 sentinel, never the
+        // tracker's internal unbounded value.
+        assert_eq!(other.rpm_limit, 0);
     }
 
     #[test]

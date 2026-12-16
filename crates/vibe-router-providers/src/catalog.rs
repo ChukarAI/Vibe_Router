@@ -30,7 +30,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use vibe_router_core::{Auth, Combo, ModelRegistry, ModelSpec, Transport, WireFormat};
+use vibe_router_core::{
+    Auth, Capability, Combo, ModelRegistry, ModelSpec, PriceMicros, Transport, WireFormat,
+};
 
 use crate::pool::ProviderKeyPool;
 use crate::{ConfigProvider, Registry};
@@ -88,6 +90,14 @@ pub struct CatalogModel {
     /// feeds, which keeps them parsing unchanged as "unknown".
     #[serde(default)]
     pub effort_levels: Option<Vec<String>>,
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    /// Explicit free statement from the feed. Absent = unknown; the id
+    /// suffix is never promoted to a pricing claim.
+    #[serde(default)]
+    pub free: Option<bool>,
+    #[serde(default)]
+    pub price_micros: Option<PriceMicros>,
 }
 
 impl CatalogModel {
@@ -97,13 +107,20 @@ impl CatalogModel {
             name: self.name.clone(),
             context: self.context,
             max_output: self.max_output,
-            capabilities: Vec::new(),
+            capabilities: if self.supports_tools == Some(true) {
+                vec![Capability::Tools]
+            } else {
+                Vec::new()
+            },
             // Unknown level strings are dropped fail-closed: the router
             // never advertises a level it cannot order on the ladder.
             effort_levels: self
                 .effort_levels
                 .as_ref()
                 .map(|l| vibe_router_core::sanitize_effort_levels(l)),
+            supports_tools: self.supports_tools,
+            free: self.free,
+            price_micros: self.price_micros,
         }
     }
 }
@@ -128,6 +145,14 @@ pub struct RadarProviderModel {
     /// [`ModelSpec::effort_levels`] for the semantics).
     #[serde(default)]
     pub effort_levels: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_output: Option<u32>,
+    /// Explicit free statement. `deal_type: "free"` is also a stated
+    /// free claim; a `:free` id suffix by itself is not.
+    #[serde(default)]
+    pub free: Option<bool>,
+    #[serde(default)]
+    pub price_micros: Option<PriceMicros>,
 }
 
 impl RadarProviderModel {
@@ -136,12 +161,24 @@ impl RadarProviderModel {
             id: self.id.clone(),
             name: None,
             context: self.context_length.and_then(|c| u32::try_from(c).ok()),
-            max_output: None,
-            capabilities: Vec::new(),
+            max_output: self.max_output,
+            capabilities: if self.supports_tools == Some(true) {
+                vec![Capability::Tools]
+            } else {
+                Vec::new()
+            },
             effort_levels: self
                 .effort_levels
                 .as_ref()
                 .map(|l| vibe_router_core::sanitize_effort_levels(l)),
+            supports_tools: self.supports_tools,
+            free: self.free.or_else(|| {
+                self.deal_type
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("free"))
+                    .then_some(true)
+            }),
+            price_micros: self.price_micros,
         }
     }
 }
@@ -359,6 +396,12 @@ pub async fn sync_remote_catalog(
                     max_output: None,
                     capabilities: Vec::new(),
                     effort_levels: None,
+                    supports_tools: None,
+                    // The feed explicitly classifies these endpoints as
+                    // keyless; that is a stated free claim, unlike an id
+                    // suffix. Price stays unknown unless stated.
+                    free: Some(true),
+                    price_micros: None,
                 })
                 .collect(),
         );

@@ -3,7 +3,7 @@
 //! The registry is a trait so `vibe-router-routing` never imports `vibe-router-providers` or
 //! config; the server wires concrete implementations in at startup.
 
-use crate::{Candidate, Resolution, RouterError};
+use crate::{Candidate, PriceMicros, Resolution, RouterError};
 
 /// One model as advertised by `GET /v1/models`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,46 @@ pub struct ModelInfo {
     pub effort_levels: Option<Vec<String>>,
     /// Ordered member ids when this entry is a combo; `None` otherwise.
     pub models: Option<Vec<String>>,
+    /// Advertised context window in tokens. For a combo this is the
+    /// minimum over members, present only when every member is known:
+    /// failover may land on any member, so a larger member's window would
+    /// overstate what the combo can guarantee.
+    pub context_length: Option<u32>,
+    /// Advertised maximum output tokens. Combo semantics mirror
+    /// `context_length`: minimum over members, all members known.
+    pub max_output: Option<u32>,
+    /// Tool support when stated. For a combo: `Some(true)` only when all
+    /// members support tools, `Some(false)` when any member is known not
+    /// to (the combo cannot guarantee a tool-capable landing), otherwise
+    /// `None`.
+    pub supports_tools: Option<bool>,
+    /// Free/paid state when stated or priced. For a combo: `Some(true)`
+    /// only when every member is known-free, `Some(false)` when any
+    /// member is known-paid, otherwise `None`.
+    pub free: Option<bool>,
+    /// Stated per-million-token price. For a combo this is present only
+    /// when every member has the identical known price; differing member
+    /// prices have no honest single value.
+    pub price_micros: Option<PriceMicros>,
+}
+
+impl ModelInfo {
+    /// An entry with no advertised metadata beyond identity. Every
+    /// optional field starts unknown (`None`) and is filled only from a
+    /// stated source.
+    pub fn unknown(id: impl Into<String>, owned_by: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            owned_by: owned_by.into(),
+            effort_levels: None,
+            models: None,
+            context_length: None,
+            max_output: None,
+            supports_tools: None,
+            free: None,
+            price_micros: None,
+        }
+    }
 }
 
 /// Resolves client model strings to ordered candidate chains.

@@ -416,7 +416,16 @@ pub fn provider_from_runtime(
                 name: m.name.clone(),
                 context: m.context,
                 max_output: m.max_output,
-                effort_levels: None,
+                // Carry the persisted declaration through: dropping the
+                // ladder here is what made catalog/runtime models lose
+                // their advertised effort levels after a restart.
+                effort_levels: m.effort_levels.clone(),
+                supports_tools: m.supports_tools,
+                free: m.free,
+                price_micros: m.price_micros.map(|p| vibe_router_core::PriceMicros {
+                    prompt: p.prompt,
+                    completion: p.completion,
+                }),
             })
             .collect(),
         passthrough: rp.passthrough,
@@ -453,6 +462,13 @@ pub fn runtime_from_provider_config(
                 name: m.name.clone(),
                 context: m.context,
                 max_output: m.max_output,
+                effort_levels: m.effort_levels.clone(),
+                supports_tools: m.supports_tools,
+                free: m.free,
+                price_micros: m.price_micros.map(|p| vibe_router_storage::PriceMicros {
+                    prompt: p.prompt,
+                    completion: p.completion,
+                }),
             })
             .collect(),
         passthrough: p.passthrough,
@@ -632,6 +648,48 @@ mod tests {
         std::env::remove_var("VIBE_ROUTER_TOKEN");
     }
 
+    #[test]
+    fn runtime_model_metadata_survives_storage_conversions() {
+        let rp = vibe_router_storage::RuntimeProvider {
+            id: "custom".into(),
+            display_name: None,
+            base_url: "https://custom.example/v1".into(),
+            format: Some("openai".into()),
+            auth_scheme: Some("Bearer".into()),
+            auth_secret: None,
+            api_keys: vec![],
+            key_strategy: None,
+            headers: vec![],
+            models: vec![vibe_router_storage::RuntimeModel {
+                id: "m".into(),
+                name: None,
+                context: Some(64_000),
+                max_output: Some(4_096),
+                effort_levels: Some(vec!["low".into(), "high".into()]),
+                supports_tools: Some(true),
+                free: Some(true),
+                price_micros: Some(vibe_router_storage::PriceMicros {
+                    prompt: 0,
+                    completion: 0,
+                }),
+            }],
+            passthrough: false,
+        };
+        let cfg = provider_from_runtime(&rp);
+        let built = vibe_router_providers::build_provider(&cfg);
+        assert_eq!(
+            built.models[0].effort_levels,
+            Some(vec!["low".to_string(), "high".to_string()])
+        );
+        assert_eq!(built.models[0].effective_supports_tools(), Some(true));
+        assert_eq!(built.models[0].effective_free(), Some(true));
+
+        let back = runtime_from_provider_config(&cfg);
+        assert_eq!(back.models[0].effort_levels, rp.models[0].effort_levels);
+        assert_eq!(back.models[0].supports_tools, Some(true));
+        assert_eq!(back.models[0].price_micros, rp.models[0].price_micros);
+    }
+
     #[tokio::test]
     async fn build_restores_persisted_runtime_combos() {
         // Seed a combo through the unified store, then build state on the same
@@ -667,6 +725,9 @@ mod tests {
                 context: None,
                 max_output: None,
                 effort_levels: None,
+                supports_tools: None,
+                free: None,
+                price_micros: None,
             }],
             passthrough: false,
         }];

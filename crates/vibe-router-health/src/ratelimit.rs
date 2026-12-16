@@ -119,7 +119,13 @@ impl RateLimiter for FixedWindowRpm {
     }
 
     fn used(&self) -> u32 {
-        self.count
+        // A snapshot after the window elapsed must not report last
+        // minute's count as current usage.
+        if Instant::now().duration_since(self.window_start) >= WINDOW {
+            0
+        } else {
+            self.count
+        }
     }
 
     fn limit(&self) -> u32 {
@@ -172,6 +178,15 @@ mod tests {
         assert!(r.reserve().is_ready());
         assert!(!r.reserve().is_ready());
         assert!(!r.peek().is_ready());
+    }
+
+    #[test]
+    fn used_rolls_over_after_the_window() {
+        let mut r = FixedWindowRpm::with_margin(10, 100);
+        assert!(r.reserve().is_ready());
+        assert_eq!(r.used(), 1);
+        r.window_start = Instant::now() - WINDOW;
+        assert_eq!(r.used(), 0);
     }
 
     #[test]

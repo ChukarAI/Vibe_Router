@@ -242,6 +242,27 @@ for a combo. Coercion itself is a pure function in `vibe-router-translate`
 concrete target model of each attempt — including a combo's selected
 member — so an upstream never receives a level it is known to reject.
 
+### Model-intelligence advertising
+
+The same endpoint states what the router knows about each model, so
+clients do not have to guess quality/capability from an id. Every field
+below is present on every entry and `null` when unknown — never a
+guessed value:
+
+| Field | Source / semantics |
+|---|---|
+| `context_length`, `max_output` | Config/catalog/storage declaration. Combo = minimum over members, only when all members are known. |
+| `supports_tools` | Stated tri-state (config/catalog/storage/discovery). Combo = true only when all members support tools, false when any is known not to. |
+| `free` | Explicit free/keyless statement, or derived from a known price (both sides zero). A `:free` id suffix alone is not a pricing claim. Combo = true only when all members are known-free, false when any is known-paid. |
+| `price_micros {prompt, completion}` | Per million tokens. Explicitly persisted rate wins, then catalog/config/storage declaration. Embedded default rates are cost-estimation fallbacks and are never advertised. Combo = the shared price only when all members agree. |
+| `latency_p50_ms`, `success_rate`, `samples` | Measured over the trailing 24h of recorded usage (non-cached final outcomes; p50 over successes). All null with no samples. Combo/alias aggregates describe requests addressed to that id. |
+| `rpm_used`, `rpm_limit`, `observed_limit` | Live health state on the client surface. `rpm_limit` null = no configured limit; combo entries are null because member quotas are separate. |
+
+Catalog overlays fill only fields a declared model left unknown; a
+stated config/runtime value always wins. Runtime model declarations
+persist the same metadata (including `effort_levels`) through storage,
+with older stored payloads reading back as unknown.
+
 ### Web UI
 
 A single static HTML/CSS/JS bundle embedded with `rust-embed`, served from the

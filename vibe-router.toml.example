@@ -94,6 +94,14 @@ models = [
     # are advertised on GET /v1/models. A declaration here wins over the
     # remote catalog's value for the same model.
     # { id = "o-series-reasoner", context = 200000, effort_levels = ["low", "medium", "high"] },
+    # Stated model metadata (optional, advertised on GET /v1/models;
+    # omitted = unknown/null, never guessed from the id):
+    #   max_output = 16384
+    #   supports_tools = true
+    #   free = false
+    #   price_micros = { prompt = 2500000, completion = 10000000 }
+    # price_micros is micro-dollars per million tokens. An explicitly
+    # persisted rate-table entry overrides this declaration.
 ]
 
 [[providers]]

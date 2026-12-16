@@ -5,8 +5,9 @@
 //! Every policy decision — failover, cooldowns, rate limits — happens in the
 //! layers below; nothing here re-implements any of it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -17,7 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{middleware, Json, Router};
 use serde_json::{json, Value};
-use vibe_router_core::{Candidate, ModelRegistry, RouterError, UpstreamResponse};
+use vibe_router_core::{
+    Candidate, ModelInfo, ModelRegistry, PriceMicros, RouterError, UpstreamResponse,
+};
 
 use crate::assignment::get_assignment;
 use crate::guard::{self, bearer_token, is_forbidden_runtime_secret, validate_upstream_url, CSP};
@@ -806,8 +809,24 @@ fn tokio_stream_from_receiver(
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx).map(|opt| opt.map(Ok)))
 }
 
+/// Trailing window for the measured aggregates advertised on
+/// `GET /v1/models` (`latency_p50_ms`, `success_rate`, `samples`).
+/// 24h is long enough to smooth a handful of calls and short enough
+/// that a model which degraded today stops looking healthy tomorrow.
+const MODEL_AGGREGATE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// `GET /v1/models` — every addressable id: concrete provider/model entries
 /// plus combo names, exactly what resolution accepts.
+///
+/// Beyond the OpenAI shape, each entry carries additive model-intelligence
+/// fields. Every one is present and `null` when unknown — never a guessed
+/// value: `context_length`, `max_output`, `supports_tools`, `free`,
+/// `price_micros {prompt, completion}` (per million tokens),
+/// `latency_p50_ms` / `success_rate` / `samples` (measured over the
+/// trailing 24h of recorded usage; all null with no samples), and
+/// `rpm_used` / `rpm_limit` / `observed_limit` (live rate-limit state,
+/// previously admin-only). `effort_levels` and combo `models` keep their
+/// established present-when-known shape.
 pub async fn models(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -815,19 +834,127 @@ pub async fn models(
     if let Some(err) = check_auth(&state, &headers) {
         return err;
     }
-    let list = router_registry(&state).list();
+    let registry = router_registry(&state);
+    let mut list = registry.list();
+
+    // Explicitly persisted rates are the operator's current stated price
+    // and win over a catalog/config declaration. Embedded default rates
+    // are excluded by `get_rates`: they estimate cost, they do not state
+    // what this provider charges.
+    let rates = state.backend.get_rates().await.unwrap_or_default();
+    for info in list
+        .iter_mut()
+        .filter(|m| m.owned_by != "combo" && m.owned_by != "alias")
+    {
+        let upstream_id = info.id.split_once('/').map(|(_, m)| m);
+        let rate = rates
+            .get(&info.id)
+            .or_else(|| upstream_id.and_then(|m| rates.get(m)));
+        if let Some(rate) = rate {
+            info.price_micros = Some(PriceMicros {
+                prompt: rate.prompt_micros,
+                completion: rate.completion_micros,
+            });
+            info.free = Some(rate.prompt_micros == 0 && rate.completion_micros == 0);
+        }
+    }
+
+    // Re-aggregate combo price/free from the final member values, so a
+    // persisted rate cannot leave a combo claiming a stale price.
+    let by_id: HashMap<String, ModelInfo> =
+        list.iter().map(|m| (m.id.clone(), m.clone())).collect();
+    for info in list.iter_mut().filter(|m| m.owned_by == "combo") {
+        let members: Vec<Option<&ModelInfo>> = info
+            .models
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| by_id.get(m))
+            .collect();
+        info.free = combo_all_bool(members.iter().map(|m| m.and_then(|i| i.free)));
+        let mut prices = members.iter().map(|m| m.and_then(|i| i.price_micros));
+        info.price_micros = match prices.next() {
+            Some(Some(first)) if prices.all(|p| p == Some(first)) => Some(first),
+            _ => None,
+        };
+    }
+
+    // Aliases advertise their resolved target's metadata: an alias is the
+    // same addressable model under a shorter name.
+    let by_id: HashMap<String, ModelInfo> =
+        list.iter().map(|m| (m.id.clone(), m.clone())).collect();
+    let mut alias_targets: HashMap<String, String> = HashMap::new();
+    for info in list.iter_mut().filter(|m| m.owned_by == "alias") {
+        let target = registry.resolve_alias(&info.id);
+        if target != info.id {
+            if let Some(t) = by_id.get(&target) {
+                info.effort_levels = t.effort_levels.clone();
+                info.models = t.models.clone();
+                info.context_length = t.context_length;
+                info.max_output = t.max_output;
+                info.supports_tools = t.supports_tools;
+                info.free = t.free;
+                info.price_micros = t.price_micros;
+            }
+            alias_targets.insert(info.id.clone(), target);
+        }
+    }
+
+    let aggregates = state
+        .backend
+        .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
+        .await
+        .unwrap_or_default();
+    let health: HashMap<String, vibe_router_health::ModelHealth> = state
+        .health
+        .snapshot()
+        .into_iter()
+        .map(|h| (h.model.clone(), h))
+        .collect();
+
     let created = now_unix_seconds();
     let data: Vec<Value> = list
         .into_iter()
         .map(|m| {
+            let aggregate = aggregates
+                .get(&m.id)
+                .or_else(|| alias_targets.get(&m.id).and_then(|t| aggregates.get(t)));
+            // Rate-limit state is per concrete model. Combos advertise
+            // null here — member quotas are separate and a summed figure
+            // would promise capacity failover cannot guarantee; members
+            // carry their own values. Aliases read their target's state.
+            let health_key = if m.owned_by == "alias" {
+                alias_targets.get(&m.id).map(String::as_str)
+            } else if m.owned_by == "combo" {
+                None
+            } else {
+                Some(m.id.as_str())
+            };
+            let model_health = health_key.and_then(|k| health.get(k));
             let mut entry = json!({
                 "id": m.id,
                 "object": "model",
                 "created": created,
                 "owned_by": m.owned_by,
+                "context_length": m.context_length,
+                "max_output": m.max_output,
+                "supports_tools": m.supports_tools,
+                "free": m.free,
+                "price_micros": m.price_micros.map(|p| json!({
+                    "prompt": p.prompt,
+                    "completion": p.completion,
+                })),
+                "latency_p50_ms": aggregate.and_then(|a| a.latency_p50_ms),
+                "success_rate": aggregate.map(|a| a.success_rate),
+                "samples": aggregate.map(|a| a.samples),
+                "rpm_used": model_health.map(|h| h.rpm_used),
+                // 0 in the tracker means "no configured limit": unknown
+                // on the wire, not a limit of zero.
+                "rpm_limit": model_health.map(|h| h.rpm_limit).filter(|l| *l > 0),
+                "observed_limit": model_health
+                    .and_then(|h| h.observed_limit.as_ref())
+                    .and_then(|o| serde_json::to_value(o).ok()),
             });
-            // Additive capability metadata, present only when known so
-            // older clients see exactly the payload they always saw.
             if let Some(levels) = &m.effort_levels {
                 entry["effort_levels"] = json!(levels);
             }
@@ -838,6 +965,22 @@ pub async fn models(
         })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// Tri-state combo aggregation: true only when all members are
+/// known-true, false when any is known-false, otherwise unknown.
+fn combo_all_bool(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut all_known_true = true;
+    let mut any = false;
+    for value in values {
+        any = true;
+        match value {
+            Some(true) => {}
+            Some(false) => return Some(false),
+            None => all_known_true = false,
+        }
+    }
+    (any && all_known_true).then_some(true)
 }
 
 fn router_registry(state: &Arc<AppState>) -> Arc<vibe_router_providers::Registry> {
@@ -1004,6 +1147,14 @@ pub struct RuntimeModelInput {
     pub context: Option<u32>,
     #[serde(default)]
     pub max_output: Option<u32>,
+    #[serde(default)]
+    pub effort_levels: Option<Vec<String>>,
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    #[serde(default)]
+    pub free: Option<bool>,
+    #[serde(default)]
+    pub price_micros: Option<vibe_router_storage::PriceMicros>,
 }
 
 /// `POST /api/providers` — add or update a runtime provider.
@@ -1086,6 +1237,10 @@ pub async fn api_provider_create(
                 name: m.name,
                 context: m.context,
                 max_output: m.max_output,
+                effort_levels: m.effort_levels,
+                supports_tools: m.supports_tools,
+                free: m.free,
+                price_micros: m.price_micros,
             })
             .collect(),
         passthrough: input.passthrough,

@@ -25,7 +25,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::backend::{BackendError, BackendResult, StorageBackend};
 use crate::types::{
-    Combo, CostBreakdown, CostLine, Provider, ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
+    Combo, CostBreakdown, CostLine, ModelUsageAggregate, Provider, ProxyRecord, Rates,
+    UsageMetricsSummary, UsageRecord,
 };
 use crate::{
     ComboStore, ProviderStore, RuntimeCombo, RuntimeProvider, StorageError, StorageResult,
@@ -245,10 +246,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Per-million-token rates: embedded defaults overlaid with persisted edits.
-    /// Rates are written synchronously under the connection lock, so this read
-    /// needs no writer barrier — keeping it off the hot path.
-    async fn rates(&self) -> BackendResult<HashMap<String, Rates>> {
+    /// Explicitly persisted rates only. This is the advertising source:
+    /// embedded defaults are cost-estimation fallbacks, not stated
+    /// prices for whichever provider happens to serve a model.
+    async fn persisted_rates(&self) -> BackendResult<HashMap<String, Rates>> {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare("SELECT model, prompt_micros, completion_micros FROM rates")
@@ -262,7 +263,7 @@ impl SqliteStore {
                 ))
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut out: HashMap<String, Rates> = Rates::default_frontier_rates().into_iter().collect();
+        let mut out = HashMap::new();
         for row in rows {
             let (model, p, c) = row.map_err(|e| BackendError::Query(e.to_string()))?;
             out.insert(
@@ -274,6 +275,98 @@ impl SqliteStore {
             );
         }
         Ok(out)
+    }
+
+    /// Per-million-token rates for cost estimation: embedded defaults
+    /// overlaid with persisted edits. Rates are written synchronously
+    /// under the connection lock, so this read needs no writer barrier —
+    /// keeping it off the hot path.
+    async fn rates(&self) -> BackendResult<HashMap<String, Rates>> {
+        let mut out: HashMap<String, Rates> = Rates::default_frontier_rates().into_iter().collect();
+        out.extend(self.persisted_rates().await?);
+        Ok(out)
+    }
+
+    /// Measured aggregates over the trailing window. Rows are final
+    /// recorded outcomes; cache hits are excluded because they measure
+    /// the cache, not the model. Each row contributes to its served
+    /// `provider/model` key and, when the client addressed something
+    /// else (a combo or alias), to that requested id as well — the
+    /// combo aggregate is then the measured outcome of combo-addressed
+    /// requests, including failover latency.
+    async fn model_usage_aggregates(
+        &self,
+        window: Duration,
+    ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
+        let cutoff = now_secs().saturating_sub(window.as_secs() as i64);
+        let rows: Vec<(String, String, String, i64, i64)> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT requested_model, served_model, provider, status, latency_ms
+                     FROM usage
+                     WHERE ts >= ?1 AND cached = 0",
+                )
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let mapped = stmt
+                .query_map([cutoff], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
+            }
+            out
+        };
+
+        #[derive(Default)]
+        struct Acc {
+            samples: u64,
+            successes: u64,
+            success_latencies: Vec<u64>,
+        }
+        let mut accs: HashMap<String, Acc> = HashMap::new();
+        for (requested, served, provider, status, latency_ms) in rows {
+            let served_key = if provider.is_empty() || served.starts_with(&format!("{provider}/")) {
+                served
+            } else {
+                format!("{provider}/{served}")
+            };
+            let mut keys = vec![served_key];
+            if !requested.is_empty() && requested != keys[0] {
+                keys.push(requested);
+            }
+            for key in keys {
+                let acc = accs.entry(key).or_default();
+                acc.samples += 1;
+                if (200..300).contains(&status) {
+                    acc.successes += 1;
+                    acc.success_latencies.push(latency_ms.max(0) as u64);
+                }
+            }
+        }
+
+        Ok(accs
+            .into_iter()
+            .map(|(model, mut acc)| {
+                acc.success_latencies.sort_unstable();
+                let aggregate = ModelUsageAggregate {
+                    model: model.clone(),
+                    latency_p50_ms: (!acc.success_latencies.is_empty())
+                        .then(|| percentile(&acc.success_latencies, 0.50)),
+                    success_rate: acc.successes as f64 / acc.samples as f64,
+                    samples: acc.samples,
+                };
+                (model, aggregate)
+            })
+            .collect())
     }
 
     /// Compute the cost of a record from the rate table, marking it unpriced
@@ -851,6 +944,16 @@ impl StorageBackend for SqliteStore {
         self.usage_metrics().await
     }
 
+    async fn get_model_usage_aggregates(
+        &self,
+        window: Duration,
+    ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
+        // Flush first so a just-served request is already measured when a
+        // client immediately re-reads the model list.
+        self.flush().await;
+        self.model_usage_aggregates(window).await
+    }
+
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown> {
         self.flush().await;
         self.cost_breakdown().await
@@ -872,6 +975,10 @@ impl StorageBackend for SqliteStore {
         drop(conn);
         self.mark_dirty();
         Ok(())
+    }
+
+    async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
+        self.persisted_rates().await
     }
 
     async fn sync_to_disk(&self, path: &str) -> BackendResult<()> {
@@ -1208,6 +1315,13 @@ mod tests {
                 name: Some("Model 1".into()),
                 context: Some(32768),
                 max_output: Some(4096),
+                effort_levels: Some(vec!["low".into(), "high".into()]),
+                supports_tools: Some(true),
+                free: Some(false),
+                price_micros: Some(crate::PriceMicros {
+                    prompt: 100,
+                    completion: 200,
+                }),
             }],
             passthrough: true,
         };
@@ -1217,6 +1331,20 @@ mod tests {
         assert_eq!(listed[0].id, "custom-llm");
         assert_eq!(listed[0].models.len(), 1);
         assert_eq!(listed[0].models[0].id, "model-1");
+        assert_eq!(
+            listed[0].models[0].effort_levels,
+            Some(vec!["low".to_string(), "high".to_string()]),
+            "effort ladder must survive the storage round-trip"
+        );
+        assert_eq!(listed[0].models[0].supports_tools, Some(true));
+        assert_eq!(listed[0].models[0].free, Some(false));
+        assert_eq!(
+            listed[0].models[0].price_micros,
+            Some(crate::PriceMicros {
+                prompt: 100,
+                completion: 200
+            })
+        );
         assert_eq!(listed[0].api_keys, vec!["sk-key-1", "sk-key-2"]);
         assert_eq!(listed[0].key_strategy.as_deref(), Some("least-loaded"));
 

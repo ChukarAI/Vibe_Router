@@ -794,6 +794,18 @@ pub struct ModelConfig {
     /// so this value is the effective one whenever both exist.
     #[serde(default)]
     pub effort_levels: Option<Vec<String>>,
+    /// Stated tool/function-call support. Omitted = unknown, never
+    /// inferred from the model id.
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    /// Explicit free/keyless statement. Omitted = unknown; a `:free` id
+    /// suffix alone is not promoted to a pricing claim.
+    #[serde(default)]
+    pub free: Option<bool>,
+    /// Stated per-million-token price in micro-dollars:
+    /// `price_micros = { prompt = 0, completion = 0 }`.
+    #[serde(default)]
+    pub price_micros: Option<vibe_router_core::PriceMicros>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -919,11 +931,18 @@ impl ProviderConfig {
                 name: m.name.clone(),
                 context: m.context,
                 max_output: m.max_output,
-                capabilities: Vec::new(),
+                capabilities: if m.supports_tools == Some(true) {
+                    vec![vibe_router_core::Capability::Tools]
+                } else {
+                    Vec::new()
+                },
                 effort_levels: m
                     .effort_levels
                     .as_ref()
                     .map(|l| vibe_router_core::sanitize_effort_levels(l)),
+                supports_tools: m.supports_tools,
+                free: m.free,
+                price_micros: m.price_micros,
             })
             .collect()
     }
@@ -1030,6 +1049,41 @@ id = "gpt-plain"
             cfg.providers[0].model_specs()[0].effort_levels,
             Some(Vec::<String>::new())
         );
+    }
+
+    #[test]
+    fn stated_model_metadata_parses_and_reaches_specs() {
+        let toml = r#"
+[[providers]]
+id = "openai"
+base_url = "https://api.openai.com/v1/chat/completions"
+[[providers.models]]
+id = "gpt-x"
+context = 128000
+max_output = 16384
+supports_tools = true
+free = false
+price_micros = { prompt = 100, completion = 200 }
+[[providers.models]]
+id = "gpt-plain:free"
+"#;
+        let cfg = RouterConfig::parse_str(toml).expect("valid config");
+        let specs = cfg.providers[0].model_specs();
+        assert_eq!(specs[0].context, Some(128000));
+        assert_eq!(specs[0].max_output, Some(16384));
+        assert_eq!(specs[0].effective_supports_tools(), Some(true));
+        assert_eq!(specs[0].effective_free(), Some(false));
+        assert_eq!(
+            specs[0].price_micros,
+            Some(vibe_router_core::PriceMicros {
+                prompt: 100,
+                completion: 200
+            })
+        );
+        // Omitted metadata stays unknown even with a `:free` suffix.
+        assert_eq!(specs[1].effective_supports_tools(), None);
+        assert_eq!(specs[1].effective_free(), None);
+        assert_eq!(specs[1].price_micros, None);
     }
 
     const MINIMAL_PROVIDER: &str = r#"

@@ -267,7 +267,15 @@ impl Registry {
             };
             let mut merged = (**existing).clone();
             for m in extra {
-                if !merged.models.iter().any(|x| x.id == m.id) {
+                if let Some(declared) = merged.models.iter_mut().find(|x| x.id == m.id) {
+                    // Config/runtime declarations win field-by-field; the
+                    // catalog only fills fields the declaration left
+                    // unknown. (Previously an overlay for a declared model
+                    // was dropped wholesale, so e.g. Radar's
+                    // supports_tools/effort for a config-listed OpenRouter
+                    // model never reached the client surface.)
+                    fill_unknown_metadata(declared, m);
+                } else {
                     merged.models.push(m.clone());
                 }
             }
@@ -358,6 +366,69 @@ fn merge_combos(
     file
 }
 
+/// Fill only the unknown (`None`) metadata fields of a declared model
+/// from a catalog-advertised spec for the same model. A stated value —
+/// including `effort_levels: Some([])`, "known to accept none" — is
+/// never overwritten by the feed.
+fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
+    if declared.name.is_none() {
+        declared.name = catalog.name.clone();
+    }
+    if declared.context.is_none() {
+        declared.context = catalog.context;
+    }
+    if declared.max_output.is_none() {
+        declared.max_output = catalog.max_output;
+    }
+    if declared.effort_levels.is_none() {
+        declared.effort_levels = catalog.effort_levels.clone();
+    }
+    if declared.supports_tools.is_none() {
+        declared.supports_tools = catalog.supports_tools;
+    }
+    if declared.free.is_none() {
+        declared.free = catalog.free;
+    }
+    if declared.price_micros.is_none() {
+        declared.price_micros = catalog.price_micros;
+    }
+    for capability in &catalog.capabilities {
+        if !declared.capabilities.contains(capability) {
+            declared.capabilities.push(*capability);
+        }
+    }
+}
+
+/// Minimum over members, present only when every member is known.
+/// Used for combo context/output: failover may land on any member, so
+/// the combo can only guarantee the smallest member's limit.
+fn combo_min(values: impl Iterator<Item = Option<u32>>) -> Option<u32> {
+    let mut min: Option<u32> = None;
+    for value in values {
+        let value = value?;
+        min = Some(min.map_or(value, |m| m.min(value)));
+    }
+    min
+}
+
+/// Tri-state combo aggregation for guarantee-style booleans
+/// (supports_tools, free): true only when all members are known-true,
+/// false when any member is known-false (the combo cannot guarantee
+/// the property), otherwise unknown.
+fn combo_all(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut all_known_true = true;
+    let mut any = false;
+    for value in values {
+        any = true;
+        match value {
+            Some(true) => {}
+            Some(false) => return Some(false),
+            None => all_known_true = false,
+        }
+    }
+    (any && all_known_true).then_some(true)
+}
+
 pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
     let auth = p.auth();
     let key_pool = match auth.key_pool() {
@@ -385,25 +456,9 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
             headers: p.headers.clone(),
         },
         auth,
-        models: p
-            .models
-            .iter()
-            .map(|m| ModelSpec {
-                id: m.id.clone(),
-                name: m.name.clone(),
-                context: m.context,
-                max_output: m.max_output,
-                capabilities: Vec::new(),
-                // The config file is authoritative for declared models:
-                // a catalog overlay never replaces a config-declared
-                // model (see `apply_catalog_overlays`), so this value
-                // wins over any catalog-advertised one.
-                effort_levels: m
-                    .effort_levels
-                    .as_ref()
-                    .map(|l| vibe_router_core::sanitize_effort_levels(l)),
-            })
-            .collect(),
+        // One conversion path for declared models, so metadata fields
+        // cannot drift between config's view and the registry's.
+        models: p.model_specs(),
         passthrough: p.passthrough,
         key_pool: Arc::new(key_pool),
     }
@@ -463,34 +518,59 @@ impl ModelRegistry for Registry {
     fn list(&self) -> Vec<ModelInfo> {
         let data = self.inner.read();
         let mut out = Vec::new();
+        let mut concrete: HashMap<String, ModelInfo> = HashMap::new();
         // Declared models of every provider.
         for p in data.providers.values() {
             for m in &p.models {
-                out.push(ModelInfo {
+                let info = ModelInfo {
                     id: format!("{}/{}", p.id, m.id),
                     owned_by: p.id.clone(),
                     effort_levels: m.effort_levels.clone(),
                     models: None,
-                });
+                    context_length: m.context,
+                    max_output: m.max_output,
+                    supports_tools: m.effective_supports_tools(),
+                    free: m.effective_free(),
+                    price_micros: m.price_micros,
+                };
+                concrete.insert(info.id.clone(), info.clone());
+                out.push(info);
             }
         }
-        // Combos appear as virtual models — that is how clients address them.
+        // Combos appear as virtual models — that is how clients address
+        // them. Aggregated fields use guarantee semantics (see
+        // `ModelInfo`): a combo advertises only what every member it
+        // might land on can honour. A member missing from the declared
+        // set (passthrough) makes the aggregate unknown, not guessed.
+        // Effort levels stay unadvertised for combos: members advertise
+        // their own ladders and clients intersect them.
         for c in data.combos.values() {
+            let members: Vec<Option<&ModelInfo>> =
+                c.models.iter().map(|m| concrete.get(m)).collect();
+            let price_micros = {
+                let mut prices = members.iter().map(|m| m.and_then(|i| i.price_micros));
+                match prices.next() {
+                    Some(Some(first)) if prices.all(|p| p == Some(first)) => Some(first),
+                    _ => None,
+                }
+            };
             out.push(ModelInfo {
                 id: c.name.clone(),
                 owned_by: "combo".to_string(),
                 effort_levels: None,
                 models: Some(c.models.clone()),
+                context_length: combo_min(members.iter().map(|m| m.and_then(|i| i.context_length))),
+                max_output: combo_min(members.iter().map(|m| m.and_then(|i| i.max_output))),
+                supports_tools: combo_all(members.iter().map(|m| m.and_then(|i| i.supports_tools))),
+                free: combo_all(members.iter().map(|m| m.and_then(|i| i.free))),
+                price_micros,
             });
         }
-        // Virtual model aliases
+        // Virtual model aliases. Metadata is copied from the resolved
+        // target at the HTTP layer, where rates/aggregates are also
+        // known; the registry entry itself stays identity-only.
         for alias in self.aliases.read().keys() {
-            out.push(ModelInfo {
-                id: alias.clone(),
-                owned_by: "alias".to_string(),
-                effort_levels: None,
-                models: None,
-            });
+            out.push(ModelInfo::unknown(alias.clone(), "alias"));
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
@@ -524,6 +604,9 @@ mod tests {
                     context: None,
                     max_output: None,
                     effort_levels: None,
+                    supports_tools: None,
+                    free: None,
+                    price_micros: None,
                 })
                 .collect(),
             passthrough,
@@ -803,5 +886,73 @@ mod tests {
         let combo = list.iter().find(|m| m.id == "chain").unwrap();
         assert_eq!(combo.models, Some(vec!["openai/gpt-x".to_string()]));
         assert_eq!(combo.effort_levels, None);
+    }
+
+    #[test]
+    fn list_advertises_metadata_and_combo_guarantees() {
+        let mut a = provider("a", vec!["big"], false);
+        a.models[0].context = Some(200_000);
+        a.models[0].max_output = Some(16_384);
+        a.models[0].supports_tools = Some(true);
+        a.models[0].free = Some(true);
+        a.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+            prompt: 0,
+            completion: 0,
+        });
+        let mut b = provider("b", vec!["small:free"], false);
+        b.models[0].context = Some(64_000);
+        b.models[0].max_output = Some(4_096);
+        b.models[0].supports_tools = Some(false);
+        // No free/price statement: the `:free` suffix must not become one.
+        let r = Registry::from_config(&cfg(
+            vec![a, b],
+            vec![
+                ComboConfig {
+                    name: "both".into(),
+                    description: None,
+                    models: vec!["a/big".into(), "b/small:free".into()],
+                },
+                ComboConfig {
+                    name: "only-a".into(),
+                    description: None,
+                    models: vec!["a/big".into()],
+                },
+            ],
+        ));
+        let list = r.list();
+        let big = list.iter().find(|m| m.id == "a/big").unwrap();
+        assert_eq!(big.context_length, Some(200_000));
+        assert_eq!(big.max_output, Some(16_384));
+        assert_eq!(big.supports_tools, Some(true));
+        assert_eq!(big.free, Some(true));
+        assert_eq!(
+            big.price_micros,
+            Some(vibe_router_core::PriceMicros {
+                prompt: 0,
+                completion: 0
+            })
+        );
+        let small = list.iter().find(|m| m.id == "b/small:free").unwrap();
+        assert_eq!(small.free, None);
+        assert_eq!(small.price_micros, None);
+
+        let both = list.iter().find(|m| m.id == "both").unwrap();
+        assert_eq!(both.context_length, Some(64_000), "combo guarantees min");
+        assert_eq!(both.max_output, Some(4_096));
+        assert_eq!(both.supports_tools, Some(false));
+        assert_eq!(both.free, None, "one unknown member: not known-free");
+        assert_eq!(both.price_micros, None, "differing/unknown prices");
+
+        let only_a = list.iter().find(|m| m.id == "only-a").unwrap();
+        assert_eq!(only_a.context_length, Some(200_000));
+        assert_eq!(only_a.supports_tools, Some(true));
+        assert_eq!(only_a.free, Some(true));
+        assert_eq!(
+            only_a.price_micros,
+            Some(vibe_router_core::PriceMicros {
+                prompt: 0,
+                completion: 0
+            })
+        );
     }
 }

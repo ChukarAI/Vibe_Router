@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use vibe_router_core::{
-    Auth, KeyPool, KeySelectionStrategy, ModelSpec, SecretRef, Transport, WireFormat,
+    Auth, Capability, KeyPool, KeySelectionStrategy, ModelSpec, PriceMicros, SecretRef, Transport,
+    WireFormat,
 };
 
 use crate::pool::ProviderKeyPool;
@@ -157,18 +158,7 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
         let Some(arr) = json.get("data").and_then(|d| d.as_array()) else {
             continue;
         };
-        let models: Vec<ModelSpec> = arr
-            .iter()
-            .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
-            .map(|id| ModelSpec {
-                id: id.to_string(),
-                name: None,
-                context: None,
-                max_output: None,
-                capabilities: Vec::new(),
-                effort_levels: None,
-            })
-            .collect();
+        let models: Vec<ModelSpec> = arr.iter().filter_map(model_spec_from_entry).collect();
         nodes.push(DiscoveredNode {
             provider_id: provider_id_for(&base),
             base_url: base,
@@ -176,6 +166,48 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
         });
     }
     nodes
+}
+
+/// Parse one `/v1/models` entry from a discovered node. Advertised
+/// metadata is carried through only when it has the exact stated type;
+/// malformed or absent fields stay unknown (`None`), never coerced.
+fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
+    let id = entry.get("id")?.as_str()?;
+    let u32_field = |name: &str| {
+        entry
+            .get(name)
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    let bool_field = |name: &str| entry.get(name).and_then(|v| v.as_bool());
+    let supports_tools = bool_field("supports_tools");
+    Some(ModelSpec {
+        id: id.to_string(),
+        name: None,
+        context: u32_field("context_length"),
+        max_output: u32_field("max_output"),
+        capabilities: if supports_tools == Some(true) {
+            vec![Capability::Tools]
+        } else {
+            Vec::new()
+        },
+        effort_levels: entry.get("effort_levels").and_then(|v| {
+            let levels: Option<Vec<String>> = v
+                .as_array()?
+                .iter()
+                .map(|l| l.as_str().map(str::to_string))
+                .collect();
+            levels.map(|l| vibe_router_core::sanitize_effort_levels(&l))
+        }),
+        supports_tools,
+        free: bool_field("free"),
+        price_micros: entry.get("price_micros").and_then(|p| {
+            Some(PriceMicros {
+                prompt: p.get("prompt")?.as_u64()?,
+                completion: p.get("completion")?.as_u64()?,
+            })
+        }),
+    })
 }
 
 /// Register discovered nodes as passthrough OpenAI runtime providers and remove

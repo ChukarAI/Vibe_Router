@@ -32,8 +32,8 @@ pub use sqlite::SqliteStore;
 /// same single owner ([`SqliteStore`]).
 pub use sqlite::SqliteStore as SqliteAsyncBackend;
 pub use types::{
-    Combo, CostBreakdown, CostLine, ModelRecord, Provider, ProxyRecord, Rates, UsageMetricsSummary,
-    UsageRecord,
+    Combo, CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros, Provider,
+    ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
 };
 
 use std::path::Path;
@@ -82,6 +82,16 @@ pub struct RuntimeModel {
     pub context: Option<u32>,
     #[serde(default)]
     pub max_output: Option<u32>,
+    /// Reasoning-effort ladder declaration; absent in older stored JSON
+    /// reads back as unknown.
+    #[serde(default)]
+    pub effort_levels: Option<Vec<String>>,
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    #[serde(default)]
+    pub free: Option<bool>,
+    #[serde(default)]
+    pub price_micros: Option<PriceMicros>,
 }
 
 /// A combo authored at runtime, keyed by name.
@@ -117,6 +127,10 @@ impl From<RuntimeProvider> for types::Provider {
                     name: m.name,
                     context: m.context,
                     max_output: m.max_output,
+                    effort_levels: m.effort_levels,
+                    supports_tools: m.supports_tools,
+                    free: m.free,
+                    price_micros: m.price_micros,
                 })
                 .collect(),
             passthrough: rp.passthrough,
@@ -146,6 +160,10 @@ impl From<types::Provider> for RuntimeProvider {
                     name: m.name,
                     context: m.context,
                     max_output: m.max_output,
+                    effort_levels: m.effort_levels,
+                    supports_tools: m.supports_tools,
+                    free: m.free,
+                    price_micros: m.price_micros,
                 })
                 .collect(),
             passthrough: p.passthrough,

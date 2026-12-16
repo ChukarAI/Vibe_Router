@@ -1,5 +1,25 @@
 //! Model identity and static metadata.
 
+/// Stated per-million-token price, in micro-dollars.
+///
+/// This is an advertised fact, not an estimate: it is present only when a
+/// config/catalog/storage declaration or an explicitly persisted rate says
+/// so. `None` at the use site means "price unknown", never "free".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PriceMicros {
+    /// Micro-dollars per 1M prompt tokens.
+    pub prompt: u64,
+    /// Micro-dollars per 1M completion tokens.
+    pub completion: u64,
+}
+
+impl PriceMicros {
+    /// True only when both sides are explicitly priced at zero.
+    pub fn is_zero(&self) -> bool {
+        self.prompt == 0 && self.completion == 0
+    }
+}
+
 /// A model as declared by a provider in configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -21,6 +41,37 @@ pub struct ModelSpec {
     /// the router strips the field before forwarding. Any other `Some`
     /// is the supported subset, in ladder order.
     pub effort_levels: Option<Vec<String>>,
+    /// Whether the model accepts tool/function calls, when a source states
+    /// it. `None` is unknown; absence from [`Self::capabilities`] alone is
+    /// also unknown, because older declarations never recorded a negative.
+    pub supports_tools: Option<bool>,
+    /// Whether a source explicitly states the model is free/keyless.
+    /// `None` is unknown. A `:free` id suffix is deliberately not promoted
+    /// to this field: identity text is not a pricing statement.
+    pub free: Option<bool>,
+    /// Stated per-million-token price, when known.
+    pub price_micros: Option<PriceMicros>,
+}
+
+impl ModelSpec {
+    /// Effective tool support: an explicit tri-state declaration wins;
+    /// otherwise a recorded [`Capability::Tools`] is positive evidence.
+    /// No evidence remains `None`, not `Some(false)`.
+    pub fn effective_supports_tools(&self) -> Option<bool> {
+        self.supports_tools.or_else(|| {
+            self.capabilities
+                .contains(&Capability::Tools)
+                .then_some(true)
+        })
+    }
+
+    /// Effective free/paid state. A known price is the most concrete
+    /// statement and therefore wins over a separate free flag if sources
+    /// conflict; with no known price, only an explicit free statement is
+    /// advertised.
+    pub fn effective_free(&self) -> Option<bool> {
+        self.price_micros.map(|p| p.is_zero()).or(self.free)
+    }
 }
 
 /// The reasoning-effort ladder, lowest to highest. These are the only
@@ -55,6 +106,7 @@ pub fn sanitize_effort_levels(levels: &[String]) -> Vec<String> {
 /// A capability a model may advertise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
+    Tools,
     Vision,
     AudioInput,
     VideoInput,
@@ -116,6 +168,41 @@ mod tests {
         );
         assert!(sanitize_effort_levels(&levels(&["turbo"])).is_empty());
         assert!(sanitize_effort_levels(&[]).is_empty());
+    }
+
+    #[test]
+    fn effective_metadata_never_guesses() {
+        let mut spec = ModelSpec {
+            id: "vendor/model:free".into(),
+            name: None,
+            context: None,
+            max_output: None,
+            capabilities: Vec::new(),
+            effort_levels: None,
+            supports_tools: None,
+            free: None,
+            price_micros: None,
+        };
+        // A `:free` suffix and missing capability are not evidence.
+        assert_eq!(spec.effective_supports_tools(), None);
+        assert_eq!(spec.effective_free(), None);
+
+        spec.capabilities.push(Capability::Tools);
+        assert_eq!(spec.effective_supports_tools(), Some(true));
+        spec.supports_tools = Some(false);
+        assert_eq!(spec.effective_supports_tools(), Some(false));
+
+        spec.free = Some(true);
+        spec.price_micros = Some(PriceMicros {
+            prompt: 1,
+            completion: 0,
+        });
+        assert_eq!(spec.effective_free(), Some(false), "known price wins");
+        spec.price_micros = Some(PriceMicros {
+            prompt: 0,
+            completion: 0,
+        });
+        assert_eq!(spec.effective_free(), Some(true));
     }
 
     #[test]

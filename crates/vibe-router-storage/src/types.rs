@@ -92,6 +92,15 @@ impl Provider {
     }
 }
 
+/// Stated per-million-token price in micro-dollars, persisted with a
+/// runtime model declaration. Storage keeps its own shape rather than
+/// borrowing the core vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceMicros {
+    pub prompt: u64,
+    pub completion: u64,
+}
+
 /// A model declared by a provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRecord {
@@ -102,6 +111,17 @@ pub struct ModelRecord {
     pub context: Option<u32>,
     #[serde(default)]
     pub max_output: Option<u32>,
+    /// Reasoning-effort ladder declaration. `#[serde(default)]` keeps
+    /// provider payloads written before this field existed readable as
+    /// "unknown" instead of failing the whole row.
+    #[serde(default)]
+    pub effort_levels: Option<Vec<String>>,
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    #[serde(default)]
+    pub free: Option<bool>,
+    #[serde(default)]
+    pub price_micros: Option<PriceMicros>,
 }
 
 impl ModelRecord {
@@ -111,6 +131,10 @@ impl ModelRecord {
             name: None,
             context: None,
             max_output: None,
+            effort_levels: None,
+            supports_tools: None,
+            free: None,
+            price_micros: None,
         }
     }
 }
@@ -283,6 +307,26 @@ impl UsageMetricsSummary {
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens + self.completion_tokens
     }
+}
+
+/// Measured per-model aggregates over a stated trailing window of
+/// recorded usage rows. Present only for models with at least one
+/// non-cached recorded outcome in the window; absence means "no
+/// samples", never a fabricated zero.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsageAggregate {
+    /// Addressable id the aggregate describes (`provider/model`, a combo
+    /// name for requests addressed to the combo, or an alias).
+    pub model: String,
+    /// Median latency of successful (2xx) recorded outcomes, nearest-rank.
+    /// `None` when the window contains samples but no success.
+    pub latency_p50_ms: Option<u64>,
+    /// Successful recorded outcomes / all recorded outcomes in window.
+    /// These are final request outcomes, not per-attempt results: a
+    /// combo member that failed before a fallback succeeded has no row.
+    pub success_rate: f64,
+    /// Non-cached recorded outcomes in the window.
+    pub samples: u64,
 }
 
 /// Cost for one dimension of a breakdown.
@@ -485,6 +529,19 @@ mod tests {
         // A legacy secret already present in the pool is not duplicated.
         p.auth_secret = Some("k1".into());
         assert_eq!(p.all_keys(), vec!["k1", "k2"]);
+    }
+
+    #[test]
+    fn model_record_without_metadata_fields_still_deserializes() {
+        // Provider payloads persisted before effort/metadata existed must
+        // read back as unknown, not corrupt the row.
+        let record: ModelRecord =
+            serde_json::from_str(r#"{"id":"m","context":64000}"#).expect("old payload parses");
+        assert_eq!(record.context, Some(64000));
+        assert_eq!(record.effort_levels, None);
+        assert_eq!(record.supports_tools, None);
+        assert_eq!(record.free, None);
+        assert_eq!(record.price_micros, None);
     }
 
     #[test]

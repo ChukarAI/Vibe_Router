@@ -957,6 +957,13 @@ fn runtime_provider_from_config(
                 name: m.name.clone(),
                 context: m.context,
                 max_output: m.max_output,
+                effort_levels: m.effort_levels.clone(),
+                supports_tools: m.supports_tools,
+                free: m.free,
+                price_micros: m.price_micros.map(|p| vibe_router_storage::PriceMicros {
+                    prompt: p.prompt,
+                    completion: p.completion,
+                }),
             })
             .collect(),
         passthrough: p.passthrough,

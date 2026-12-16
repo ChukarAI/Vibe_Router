@@ -36,6 +36,9 @@ fn provider(id: &str, url: &str) -> ProviderConfig {
             context: None,
             max_output: None,
             effort_levels: None,
+            supports_tools: None,
+            free: None,
+            price_micros: None,
         }],
         passthrough: false,
     }
@@ -158,6 +161,199 @@ async fn models_list_is_openai_shaped() {
     assert!(ids.contains(&"bad/m"), "{ids:?}");
     // Combos are addressable — they appear in the list.
     assert!(ids.contains(&"resilient"), "{ids:?}");
+}
+
+fn model_entry<'a>(v: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == id)
+        .unwrap_or_else(|| panic!("model {id} missing from {v}"))
+}
+
+#[tokio::test]
+async fn models_advertise_intelligence_fields_known_and_null_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    // bad/m: partly known, price/free unknown.
+    cfg.providers[0].models[0].context = Some(64_000);
+    cfg.providers[0].models[0].max_output = Some(4_096);
+    cfg.providers[0].models[0].supports_tools = Some(false);
+    // good/m: fully stated.
+    cfg.providers[1].models[0].context = Some(200_000);
+    cfg.providers[1].models[0].max_output = Some(16_384);
+    cfg.providers[1].models[0].supports_tools = Some(true);
+    cfg.providers[1].models[0].free = Some(false);
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 100,
+        completion: 200,
+    });
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    // A persisted rate is the operator's current stated price for bad/m.
+    state
+        .backend
+        .set_rate(
+            "bad/m",
+            vibe_router_storage::Rates {
+                prompt_micros: 300,
+                completion_micros: 400,
+            },
+        )
+        .await
+        .unwrap();
+    state.registry.set_alias("fast", "good/m");
+
+    let v: serde_json::Value = client()
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let good = model_entry(&v, "good/m");
+    assert_eq!(good["context_length"], 200_000);
+    assert_eq!(good["max_output"], 16_384);
+    assert_eq!(good["supports_tools"], true);
+    assert_eq!(good["free"], false);
+    assert_eq!(good["price_micros"]["prompt"], 100);
+    assert_eq!(good["price_micros"]["completion"], 200);
+    // No samples / no rate-limit observation yet: null, never guessed.
+    for field in [
+        "latency_p50_ms",
+        "success_rate",
+        "samples",
+        "rpm_used",
+        "rpm_limit",
+        "observed_limit",
+    ] {
+        assert!(good[field].is_null(), "{field} must be null: {good}");
+    }
+
+    let bad = model_entry(&v, "bad/m");
+    assert_eq!(bad["price_micros"]["prompt"], 300);
+    assert_eq!(bad["free"], false, "non-zero persisted rate means paid");
+
+    let combo = model_entry(&v, "resilient");
+    assert_eq!(combo["context_length"], 64_000);
+    assert_eq!(combo["max_output"], 4_096);
+    assert_eq!(combo["supports_tools"], false);
+    assert_eq!(combo["free"], false);
+    assert!(combo["price_micros"].is_null(), "member prices differ");
+    assert!(combo["rpm_used"].is_null(), "combo quotas are per-member");
+
+    let alias = model_entry(&v, "fast");
+    assert_eq!(alias["owned_by"], "alias");
+    assert_eq!(alias["context_length"], 200_000);
+    assert_eq!(alias["supports_tools"], true);
+    assert_eq!(alias["price_micros"]["prompt"], 100);
+}
+
+#[tokio::test]
+async fn models_measured_aggregates_and_rate_limit_state_e2e() {
+    let mock = MockUpstream::json_with_headers(
+        200,
+        OK_BODY,
+        vec![
+            ("x-ratelimit-limit-requests".into(), "10".into()),
+            ("x-ratelimit-remaining-requests".into(), "9".into()),
+            ("x-ratelimit-reset-requests".into(), "45s".into()),
+        ],
+    )
+    .await;
+    let mut cfg = pooled_cfg(&mock.url(), vec!["sk-key-1"]);
+    cfg.limits.rate_limits.insert(
+        "good/m".into(),
+        vibe_router_config::RateLimitConfig {
+            scope: vibe_router_config::RateLimitScope::RequestsPerMinute,
+            limit: 10,
+            safety_margin_pct: 100,
+        },
+    );
+    cfg.router.limits = cfg.limits.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = model_entry(&v, "good/m");
+    assert_eq!(entry["samples"], 1);
+    assert_eq!(entry["success_rate"], 1.0);
+    assert!(entry["latency_p50_ms"].is_number(), "{entry}");
+    assert_eq!(entry["rpm_used"], 1);
+    assert_eq!(entry["rpm_limit"], 10);
+    assert_eq!(entry["observed_limit"]["limit_requests"], 10);
+    assert_eq!(entry["observed_limit"]["remaining_requests"], 9);
+    assert_eq!(entry["observed_limit"]["reset_after_ms"], 45_000);
+}
+
+#[tokio::test]
+async fn catalog_fed_model_effort_and_metadata_reach_models_e2e() {
+    let upstream = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    let mut openrouter = provider("openrouter", &upstream.url());
+    openrouter.models[0].id = "base-model".into();
+    cfg.providers = vec![openrouter];
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+
+    let feed = serde_json::json!({
+        "generated_at": 1795505461,
+        "provider_models": [
+            {"id":"vendor/deep:free","deal_type":"free","context_length":131072,
+             "max_output":8192,"supports_tools":true,
+             "effort_levels":["medium","xhigh"]}
+        ],
+        "keyless_endpoints": []
+    })
+    .to_string();
+    let catalog = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = std::collections::HashSet::new();
+    vibe_router_providers::sync_remote_catalog(
+        &reqwest::Client::new(),
+        state.registry.as_ref(),
+        &catalog.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("catalog sync ok");
+
+    let v: serde_json::Value = client()
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = model_entry(&v, "openrouter/vendor/deep:free");
+    assert_eq!(
+        entry["effort_levels"],
+        serde_json::json!(["medium", "xhigh"])
+    );
+    assert_eq!(entry["context_length"], 131_072);
+    assert_eq!(entry["max_output"], 8_192);
+    assert_eq!(entry["supports_tools"], true);
+    assert_eq!(entry["free"], true);
+    assert!(entry["price_micros"].is_null());
 }
 
 #[tokio::test]
@@ -1225,6 +1421,9 @@ async fn provider_key_pool_rotates_and_survives_429() {
             context: None,
             max_output: None,
             effort_levels: None,
+            supports_tools: None,
+            free: None,
+            price_micros: None,
         }],
         passthrough: false,
     }];
@@ -1502,6 +1701,9 @@ async fn provider_api_exposes_key_counts() {
             context: None,
             max_output: None,
             effort_levels: None,
+            supports_tools: None,
+            free: None,
+            price_micros: None,
         }],
         passthrough: false,
     }];
@@ -2705,6 +2907,9 @@ fn pooled_cfg(url: &str, keys: Vec<&str>) -> AppConfig {
             context: None,
             max_output: None,
             effort_levels: None,
+            supports_tools: None,
+            free: None,
+            price_micros: None,
         }],
         passthrough: false,
     }];

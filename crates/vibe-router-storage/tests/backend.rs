@@ -243,3 +243,81 @@ async fn corrupt_row_is_an_error_not_a_silent_empty_result() {
     );
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[tokio::test]
+async fn model_aggregates_use_trailing_window_and_exclude_cache() {
+    let b = vibe_router_storage::SqliteAsyncBackend::open_in_memory()
+        .await
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let row = |requested: &str, status: u16, latency_ms: u64, ts: i64, cached: bool| UsageRecord {
+        requested_model: requested.into(),
+        served_model: "m1".into(),
+        provider: "alpha".into(),
+        status,
+        latency: std::time::Duration::from_millis(latency_ms),
+        ts,
+        cached,
+        ..Default::default()
+    };
+    // Three successes (two addressed via a combo), one failure.
+    b.record_usage(&row("chain", 200, 100, now, false))
+        .await
+        .unwrap();
+    b.record_usage(&row("chain", 200, 300, now, false))
+        .await
+        .unwrap();
+    b.record_usage(&row("alpha/m1", 200, 200, now, false))
+        .await
+        .unwrap();
+    b.record_usage(&row("alpha/m1", 502, 900, now, false))
+        .await
+        .unwrap();
+    // Outside the 24h window and a cache hit: both excluded.
+    b.record_usage(&row("alpha/m1", 200, 1, now - 25 * 60 * 60, false))
+        .await
+        .unwrap();
+    b.record_usage(&row("alpha/m1", 200, 1, now, true))
+        .await
+        .unwrap();
+
+    let aggregates = b
+        .get_model_usage_aggregates(std::time::Duration::from_secs(24 * 60 * 60))
+        .await
+        .unwrap();
+    let model = &aggregates["alpha/m1"];
+    assert_eq!(model.samples, 4);
+    assert_eq!(model.success_rate, 0.75);
+    assert_eq!(model.latency_p50_ms, Some(200), "p50 over successes");
+    let combo = &aggregates["chain"];
+    assert_eq!(combo.samples, 2);
+    assert_eq!(combo.success_rate, 1.0);
+    assert_eq!(combo.latency_p50_ms, Some(300), "nearest-rank upper median");
+    assert!(!aggregates.contains_key("cache"));
+}
+
+#[tokio::test]
+async fn get_rates_returns_only_persisted_rates() {
+    let b = vibe_router_storage::SqliteAsyncBackend::open_in_memory()
+        .await
+        .unwrap();
+    assert!(b.get_rates().await.unwrap().is_empty());
+    b.set_rate(
+        "alpha/m1",
+        Rates {
+            prompt_micros: 0,
+            completion_micros: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let rates = b.get_rates().await.unwrap();
+    assert_eq!(rates.len(), 1);
+    assert_eq!(rates["alpha/m1"].prompt_micros, 0);
+    // Embedded frontier defaults estimate cost; they are not stated
+    // prices and must not be advertised.
+    assert!(!rates.contains_key("gpt-4o"));
+}
