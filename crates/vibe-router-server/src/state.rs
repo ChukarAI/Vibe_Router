@@ -426,6 +426,9 @@ pub fn provider_from_runtime(
                     prompt: p.prompt,
                     completion: p.completion,
                 }),
+                tier: m.tier.clone(),
+                quality_score: m.quality_score,
+                quality_source: m.quality_source.clone(),
             })
             .collect(),
         passthrough: rp.passthrough,
@@ -469,6 +472,9 @@ pub fn runtime_from_provider_config(
                     prompt: p.prompt,
                     completion: p.completion,
                 }),
+                tier: m.tier.clone(),
+                quality_score: m.quality_score,
+                quality_source: m.quality_source.clone(),
             })
             .collect(),
         passthrough: p.passthrough,
@@ -672,6 +678,9 @@ mod tests {
                     prompt: 0,
                     completion: 0,
                 }),
+                tier: Some("strong".into()),
+                quality_score: Some(0.9),
+                quality_source: Some("benchmark:test".into()),
             }],
             passthrough: false,
         };
@@ -683,11 +692,18 @@ mod tests {
         );
         assert_eq!(built.models[0].effective_supports_tools(), Some(true));
         assert_eq!(built.models[0].effective_free(), Some(true));
+        let quality = built.models[0].quality.as_ref().expect("stated quality");
+        assert_eq!(quality.tier, Some(vibe_router_core::QualityTier::Strong));
+        assert_eq!(quality.score_milli, Some(900));
+        assert_eq!(quality.source.as_deref(), Some("benchmark:test"));
 
         let back = runtime_from_provider_config(&cfg);
         assert_eq!(back.models[0].effort_levels, rp.models[0].effort_levels);
         assert_eq!(back.models[0].supports_tools, Some(true));
         assert_eq!(back.models[0].price_micros, rp.models[0].price_micros);
+        assert_eq!(back.models[0].tier, rp.models[0].tier);
+        assert_eq!(back.models[0].quality_score, rp.models[0].quality_score);
+        assert_eq!(back.models[0].quality_source, rp.models[0].quality_source);
     }
 
     #[tokio::test]
@@ -728,6 +744,9 @@ mod tests {
                 supports_tools: None,
                 free: None,
                 price_micros: None,
+                tier: None,
+                quality_score: None,
+                quality_source: None,
             }],
             passthrough: false,
         }];

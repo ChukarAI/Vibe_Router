@@ -423,6 +423,15 @@ pub struct ServerConfig {
     /// floor by the serve loop. Default 900 (15 minutes).
     #[serde(default = "default_remote_catalog_interval")]
     pub remote_catalog_interval_secs: u64,
+    /// Generate same-model auto-combos: one combo per canonical model
+    /// identity served by ≥2 providers (e.g. `deepseek-chat` grouping
+    /// every provider's DeepSeek Chat), plus an `others` combo for
+    /// identity-unclear free entries. Default ON — automatic grouping
+    /// is the point; set `false` to keep only config/runtime combos
+    /// (and `daily-free`). A generated name never shadows a config or
+    /// runtime combo: on collision the auto-combo is skipped.
+    #[serde(default = "default_true")]
+    pub auto_combos: bool,
 }
 
 fn default_host() -> String {
@@ -453,6 +462,7 @@ impl Default for ServerConfig {
             auto_discover_local: true,
             remote_catalog_url: None,
             remote_catalog_interval_secs: default_remote_catalog_interval(),
+            auto_combos: true,
         }
     }
 }
@@ -806,6 +816,16 @@ pub struct ModelConfig {
     /// `price_micros = { prompt = 0, completion = 0 }`.
     #[serde(default)]
     pub price_micros: Option<vibe_router_core::PriceMicros>,
+    /// Stated quality tier: `"weak"`, `"standard"`, or `"strong"`.
+    /// Omitted or unrecognized = unknown; never derived from the id.
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Stated quality score, 0.0..=1.0 (clamped). Omitted = unknown.
+    #[serde(default)]
+    pub quality_score: Option<f64>,
+    /// Source of the tier/score statement, advertised verbatim.
+    #[serde(default)]
+    pub quality_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -943,6 +963,13 @@ impl ProviderConfig {
                 supports_tools: m.supports_tools,
                 free: m.free,
                 price_micros: m.price_micros,
+                quality: vibe_router_core::QualitySignal::stated(
+                    m.tier
+                        .as_deref()
+                        .and_then(vibe_router_core::QualityTier::parse),
+                    m.quality_score,
+                    m.quality_source.clone(),
+                ),
             })
             .collect()
     }
@@ -1064,6 +1091,9 @@ max_output = 16384
 supports_tools = true
 free = false
 price_micros = { prompt = 100, completion = 200 }
+tier = "strong"
+quality_score = 0.9
+quality_source = "benchmark:coding"
 [[providers.models]]
 id = "gpt-plain:free"
 "#;
@@ -1080,10 +1110,24 @@ id = "gpt-plain:free"
                 completion: 200
             })
         );
+        let quality = specs[0].quality.as_ref().expect("stated quality");
+        assert_eq!(quality.tier, Some(vibe_router_core::QualityTier::Strong));
+        assert_eq!(quality.score_milli, Some(900));
+        assert_eq!(quality.source.as_deref(), Some("benchmark:coding"));
         // Omitted metadata stays unknown even with a `:free` suffix.
         assert_eq!(specs[1].effective_supports_tools(), None);
         assert_eq!(specs[1].effective_free(), None);
         assert_eq!(specs[1].price_micros, None);
+        assert_eq!(specs[1].quality, None);
+    }
+
+    #[test]
+    fn auto_combos_default_on_and_opt_out_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(cfg.server.auto_combos, "automatic grouping is the default");
+        let toml = format!("[server]\nauto_combos = false\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert!(!cfg.server.auto_combos);
     }
 
     const MINIMAL_PROVIDER: &str = r#"

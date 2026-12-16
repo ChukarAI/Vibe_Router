@@ -3,7 +3,22 @@
 //! The registry is a trait so `vibe-router-routing` never imports `vibe-router-providers` or
 //! config; the server wires concrete implementations in at startup.
 
-use crate::{Candidate, PriceMicros, Resolution, RouterError};
+use crate::{Candidate, PriceMicros, QualityTier, Resolution, RouterError};
+
+/// Measured serving quality for one `provider/model`, aggregated from
+/// recorded usage over a trailing window. Fed to the registry by the
+/// server so auto-combo member ordering can prefer members that have
+/// actually been succeeding; absent entries mean "no samples", never
+/// "bad".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasuredStats {
+    /// Fraction of sampled requests that succeeded, 0.0..=1.0.
+    pub success_rate: f64,
+    /// Median observed latency in milliseconds, when sampled.
+    pub latency_p50_ms: Option<u64>,
+    /// Number of sampled requests behind the figures above.
+    pub samples: u64,
+}
 
 /// One model as advertised by `GET /v1/models`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +54,16 @@ pub struct ModelInfo {
     /// when every member has the identical known price; differing member
     /// prices have no honest single value.
     pub price_micros: Option<PriceMicros>,
+    /// Stated quality tier. For a combo: the weakest member tier,
+    /// present only when every member's tier is known — failover may
+    /// land on any member, so the combo guarantees no more.
+    pub tier: Option<QualityTier>,
+    /// Stated quality score in thousandths (0..=1000). Combo semantics
+    /// mirror `tier`: minimum over members, all members known.
+    pub quality_score_milli: Option<u32>,
+    /// Source that stated the tier/score. `None` for combos (members
+    /// may cite different sources) and when unstated.
+    pub quality_source: Option<String>,
 }
 
 impl ModelInfo {
@@ -56,6 +81,9 @@ impl ModelInfo {
             supports_tools: None,
             free: None,
             price_micros: None,
+            tier: None,
+            quality_score_milli: None,
+            quality_source: None,
         }
     }
 }

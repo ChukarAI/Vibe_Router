@@ -36,6 +36,9 @@ fn provider(id: &str, base_url: &str, secret: &str) -> ProviderConfig {
             supports_tools: None,
             free: None,
             price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
         }],
         passthrough: false,
     }
@@ -67,6 +70,9 @@ fn pooled_provider(id: &str, base_url: &str, keys: Vec<&str>) -> ProviderConfig 
             supports_tools: None,
             free: None,
             price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
         }],
         passthrough: false,
     }

@@ -20,6 +20,98 @@ impl PriceMicros {
     }
 }
 
+/// Stated quality tier of a model, as declared by a catalog/config
+/// source (Vibe Radar benchmark/coding signals, operator declaration).
+///
+/// This is evidence, not inference: the router never derives a tier
+/// from parameter counts or name heuristics. Absence (`None` at the
+/// use site) means "no source has stated a tier", and ordering treats
+/// unknown as after every known tier.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum QualityTier {
+    Weak,
+    Standard,
+    Strong,
+}
+
+impl QualityTier {
+    /// Parse a stated tier string, case-insensitively. Unknown values
+    /// are `None` (fail-closed: never advertise a tier the router
+    /// cannot order).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "weak" => Some(Self::Weak),
+            "standard" => Some(Self::Standard),
+            "strong" => Some(Self::Strong),
+            _ => None,
+        }
+    }
+
+    /// Wire name (`weak` / `standard` / `strong`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Weak => "weak",
+            Self::Standard => "standard",
+            Self::Strong => "strong",
+        }
+    }
+
+    /// Ordering rank: higher is stronger.
+    pub fn rank(&self) -> u8 {
+        match self {
+            Self::Weak => 0,
+            Self::Standard => 1,
+            Self::Strong => 2,
+        }
+    }
+}
+
+/// A stated quality signal: tier and/or numeric score, with the source
+/// that stated it. Every field is optional and independently absent;
+/// a signal with all fields absent is not constructed (callers store
+/// `None` instead).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualitySignal {
+    pub tier: Option<QualityTier>,
+    /// Numeric score in thousandths, 0..=1000 (wire: `quality_score`
+    /// as a 0.0..=1.0 float). Integer storage keeps `ModelSpec: Eq`
+    /// and ordering exact.
+    pub score_milli: Option<u32>,
+    /// Who stated this (`benchmark:<name>`, `radar`, `config`, …),
+    /// verbatim from the feed when present.
+    pub source: Option<String>,
+}
+
+impl QualitySignal {
+    /// Build from stated parts, clamping the score into range.
+    /// Returns `None` when nothing was actually stated.
+    pub fn stated(
+        tier: Option<QualityTier>,
+        score: Option<f64>,
+        source: Option<String>,
+    ) -> Option<Self> {
+        let score_milli = score
+            .filter(|s| s.is_finite())
+            .map(|s| (s.clamp(0.0, 1.0) * 1000.0).round() as u32);
+        if tier.is_none() && score_milli.is_none() {
+            return None;
+        }
+        Some(Self {
+            tier,
+            score_milli,
+            source: source.filter(|s| !s.trim().is_empty()),
+        })
+    }
+
+    /// Score as the wire float (0.0..=1.0), when stated.
+    pub fn score(&self) -> Option<f64> {
+        self.score_milli.map(|m| f64::from(m) / 1000.0)
+    }
+}
+
 /// A model as declared by a provider in configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -51,6 +143,9 @@ pub struct ModelSpec {
     pub free: Option<bool>,
     /// Stated per-million-token price, when known.
     pub price_micros: Option<PriceMicros>,
+    /// Stated quality signal (tier/score/source), when a catalog or
+    /// config declaration provides one. Never derived from the id.
+    pub quality: Option<QualitySignal>,
 }
 
 impl ModelSpec {
@@ -182,6 +277,7 @@ mod tests {
             supports_tools: None,
             free: None,
             price_micros: None,
+            quality: None,
         };
         // A `:free` suffix and missing capability are not evidence.
         assert_eq!(spec.effective_supports_tools(), None);

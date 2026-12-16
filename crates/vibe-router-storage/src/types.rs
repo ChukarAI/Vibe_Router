@@ -122,6 +122,14 @@ pub struct ModelRecord {
     pub free: Option<bool>,
     #[serde(default)]
     pub price_micros: Option<PriceMicros>,
+    /// Stated quality tier/score/source; absent in older stored
+    /// JSON reads back as unknown.
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f64>,
+    #[serde(default)]
+    pub quality_source: Option<String>,
 }
 
 impl ModelRecord {
@@ -135,6 +143,9 @@ impl ModelRecord {
             supports_tools: None,
             free: None,
             price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
         }
     }
 }

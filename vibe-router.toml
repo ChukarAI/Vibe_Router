@@ -31,6 +31,11 @@ auto_discover_local = false
 # remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
 # Refresh interval in seconds (clamped to a 30s floor). Default 900 (15 min).
 # remote_catalog_interval_secs = 900
+# Same-model auto-combos: one generated combo per model served by >=2
+# providers (e.g. "deepseek-chat" grouping every provider's DeepSeek Chat),
+# plus an "others" combo for identity-unclear free entries. Default true;
+# a generated name never shadows a config/runtime combo or alias.
+# auto_combos = true
 
 [storage]
 # SQLite database for usage metrics and runtime-authored state.

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use vibe_router_config::schema::{AuthConfig, ModelConfig, ProviderConfig};
 use vibe_router_config::AppConfig;
-use vibe_router_core::{Auth, SecretRef, WireFormat};
+use vibe_router_core::{Auth, ModelRegistry, SecretRef, WireFormat};
 
 use crate::catalog::sync_remote_catalog;
 use crate::mock::{MockUpstream, Reply};
@@ -37,6 +37,9 @@ fn file_provider(id: &str, base_url: &str, secret: &str, models: Vec<&str>) -> P
                 supports_tools: None,
                 free: None,
                 price_micros: None,
+                tier: None,
+                quality_score: None,
+                quality_source: None,
             })
             .collect(),
         passthrough: false,
@@ -611,13 +614,16 @@ async fn radar_models_overlay_openrouter_and_prioritize_tools() {
         None,
         "u64 context lengths above u32::MAX must be ignored"
     );
+    // No tier data: ordering degenerates to tools evidence
+    // (known-tools, then unknown, then known-no-tools), feed order
+    // inside each class.
     assert_eq!(
         registry.combo("daily-free").unwrap().models,
         vec![
             "openrouter/vendor/tool-a:free",
             "openrouter/vendor/tool-b:free",
-            "openrouter/vendor/plain:free",
             "openrouter/vendor/unknown:free",
+            "openrouter/vendor/plain:free",
         ]
     );
     assert!(
@@ -846,13 +852,17 @@ async fn mixed_catalog_sources_dedupe_candidates_in_order() {
     )
     .await
     .expect("mixed sync ok");
+    // Tier-ranked across all sources (no tiers stated here, so tools
+    // evidence then feed order): the tool-capable model leads even
+    // though the legacy chain listed others first; duplicates across
+    // sources still collapse to one entry.
     assert_eq!(
         registry.combo("daily-free").unwrap().models,
         vec![
-            "legacy/legacy-model",
-            "openrouter/vendor/plain:free",
             "openrouter/vendor/tool:free",
+            "legacy/legacy-model",
             "radar-free-api/free-model",
+            "openrouter/vendor/plain:free",
         ]
     );
 }
@@ -1075,4 +1085,143 @@ async fn catalog_metadata_fills_unknown_declared_fields_without_overwriting() {
         .expect("keyless model listed");
     assert_eq!(keyless.free, Some(true), "keyless is stated free");
     assert_eq!(keyless.price_micros, None, "but price is not fabricated");
+}
+
+#[tokio::test]
+async fn catalog_tier_ingestion_and_daily_free_tier_ranking() {
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["base-model"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    // Feed order is weak → unknown → strong on purpose: the chain must
+    // come back tier-ranked, unknown after known, regardless of order.
+    let feed = serde_json::json!({
+        "generated_at": 1795505461,
+        "provider_models": [
+            {"id":"vendor/weak-one:free","deal_type":"free","tier":"weak",
+             "quality_score":0.3,"quality_source":"benchmark:coding"},
+            {"id":"vendor/mystery:free","deal_type":"free"},
+            {"id":"vendor/strong-one:free","deal_type":"free","tier":"STRONG",
+             "quality_score":0.92,"quality_source":"benchmark:coding"},
+            {"id":"vendor/standard-one:free","deal_type":"free","tier":"standard",
+             "quality_score":1.7},
+            {"id":"vendor/bogus-tier:free","deal_type":"free","tier":"legendary"}
+        ],
+        "keyless_endpoints": [
+            {"name":"Keyless One","base_url":"https://keyless.example/v1",
+             "models":[{"id":"keyless-strong","tier":"strong","quality_score":0.8,
+                        "quality_source":"radar"},
+                       "keyless-plain"]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = HashSet::new();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+
+    assert_eq!(
+        registry.combo("daily-free").unwrap().models,
+        vec![
+            "openrouter/vendor/strong-one:free", // strong, score .92
+            "radar-keyless-one/keyless-strong",  // strong, score .80
+            "openrouter/vendor/standard-one:free",
+            "openrouter/vendor/weak-one:free",
+            // Unknown tier after every known tier, feed order inside:
+            "openrouter/vendor/mystery:free",
+            "openrouter/vendor/bogus-tier:free", // unrecognized tier = unknown
+            "radar-keyless-one/keyless-plain",
+        ]
+    );
+
+    let list = registry.list();
+    let strong = list
+        .iter()
+        .find(|m| m.id == "openrouter/vendor/strong-one:free")
+        .unwrap();
+    assert_eq!(strong.tier, Some(vibe_router_core::QualityTier::Strong));
+    assert_eq!(strong.quality_score_milli, Some(920));
+    assert_eq!(strong.quality_source.as_deref(), Some("benchmark:coding"));
+    let standard = list
+        .iter()
+        .find(|m| m.id == "openrouter/vendor/standard-one:free")
+        .unwrap();
+    assert_eq!(
+        standard.quality_score_milli,
+        Some(1000),
+        "out-of-range score clamps to 1.0"
+    );
+    let mystery = list
+        .iter()
+        .find(|m| m.id == "openrouter/vendor/mystery:free")
+        .unwrap();
+    assert_eq!(mystery.tier, None, "absent tier stays unknown");
+    assert_eq!(mystery.quality_score_milli, None);
+    let bogus = list
+        .iter()
+        .find(|m| m.id == "openrouter/vendor/bogus-tier:free")
+        .unwrap();
+    assert_eq!(bogus.tier, None, "unrecognized tier is fail-closed unknown");
+}
+
+#[tokio::test]
+async fn catalog_same_model_across_sources_forms_auto_combo() {
+    // DeepSeek free on OpenRouter (provider_models) + DeepSeek on a
+    // legacy catalog provider + an identity-unclear free entry: one
+    // same-model auto-combo and the others bucket, from feed data
+    // alone.
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["base-model"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"deepseek","base_url":"https://api.deepseek.example/v1/chat/completions",
+             "models":[{"id":"deepseek-chat","tier":"strong"}]}
+        ],
+        "daily_free_chain": [],
+        "provider_models": [
+            {"id":"deepseek/deepseek-chat:free","deal_type":"free","tier":"strong"},
+            {"id":"free","deal_type":"free"}
+        ],
+        "keyless_endpoints": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = HashSet::new();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+
+    assert_eq!(registry.auto_combo_names(), vec!["deepseek-chat", "others"]);
+    assert_eq!(
+        registry.combo("deepseek-chat").unwrap().models,
+        vec![
+            "openrouter/deepseek/deepseek-chat:free", // known-free first
+            "deepseek/deepseek-chat",
+        ]
+    );
+    assert_eq!(
+        registry.combo("others").unwrap().models,
+        vec!["openrouter/free"]
+    );
 }

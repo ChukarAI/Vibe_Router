@@ -1322,6 +1322,9 @@ mod tests {
                     prompt: 100,
                     completion: 200,
                 }),
+                tier: Some("strong".into()),
+                quality_score: Some(0.9),
+                quality_source: Some("benchmark:test".into()),
             }],
             passthrough: true,
         };
@@ -1338,6 +1341,12 @@ mod tests {
         );
         assert_eq!(listed[0].models[0].supports_tools, Some(true));
         assert_eq!(listed[0].models[0].free, Some(false));
+        assert_eq!(listed[0].models[0].tier.as_deref(), Some("strong"));
+        assert_eq!(listed[0].models[0].quality_score, Some(0.9));
+        assert_eq!(
+            listed[0].models[0].quality_source.as_deref(),
+            Some("benchmark:test")
+        );
         assert_eq!(
             listed[0].models[0].price_micros,
             Some(crate::PriceMicros {

@@ -207,6 +207,16 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
                 completion: p.get("completion")?.as_u64()?,
             })
         }),
+        quality: vibe_router_core::QualitySignal::stated(
+            entry
+                .get("tier")
+                .and_then(|v| v.as_str())
+                .and_then(vibe_router_core::QualityTier::parse),
+            entry.get("quality_score").and_then(|v| v.as_f64()),
+            entry
+                .get("quality_source")
+                .and_then(|v| v.as_str().map(str::to_string)),
+        ),
     })
 }
 

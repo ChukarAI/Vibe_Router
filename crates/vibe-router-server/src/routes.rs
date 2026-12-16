@@ -822,6 +822,7 @@ const MODEL_AGGREGATE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// fields. Every one is present and `null` when unknown — never a guessed
 /// value: `context_length`, `max_output`, `supports_tools`, `free`,
 /// `price_micros {prompt, completion}` (per million tokens),
+/// `tier` / `quality_score` / `quality_source` (stated quality only),
 /// `latency_p50_ms` / `success_rate` / `samples` (measured over the
 /// trailing 24h of recorded usage; all null with no samples), and
 /// `rpm_used` / `rpm_limit` / `observed_limit` (live rate-limit state,
@@ -895,6 +896,9 @@ pub async fn models(
                 info.supports_tools = t.supports_tools;
                 info.free = t.free;
                 info.price_micros = t.price_micros;
+                info.tier = t.tier;
+                info.quality_score_milli = t.quality_score_milli;
+                info.quality_source = t.quality_source.clone();
             }
             alias_targets.insert(info.id.clone(), target);
         }
@@ -905,6 +909,24 @@ pub async fn models(
         .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
         .await
         .unwrap_or_default();
+    // Offer the measured aggregates to the registry for auto-combo
+    // member ordering (throttled inside; ordering only, never a
+    // routing gate).
+    registry.refresh_measured_stats(
+        aggregates
+            .iter()
+            .map(|(id, a)| {
+                (
+                    id.clone(),
+                    vibe_router_core::MeasuredStats {
+                        success_rate: a.success_rate,
+                        latency_p50_ms: a.latency_p50_ms,
+                        samples: a.samples,
+                    },
+                )
+            })
+            .collect(),
+    );
     let health: HashMap<String, vibe_router_health::ModelHealth> = state
         .health
         .snapshot()
@@ -944,6 +966,12 @@ pub async fn models(
                     "prompt": p.prompt,
                     "completion": p.completion,
                 })),
+                // Stated quality only (catalog/config declaration);
+                // null when no source has stated one. Never derived
+                // from the model id or parameter count.
+                "tier": m.tier.map(|t| t.as_str()),
+                "quality_score": m.quality_score_milli.map(|s| f64::from(s) / 1000.0),
+                "quality_source": m.quality_source,
                 "latency_p50_ms": aggregate.and_then(|a| a.latency_p50_ms),
                 "success_rate": aggregate.map(|a| a.success_rate),
                 "samples": aggregate.map(|a| a.samples),
@@ -1155,6 +1183,12 @@ pub struct RuntimeModelInput {
     pub free: Option<bool>,
     #[serde(default)]
     pub price_micros: Option<vibe_router_storage::PriceMicros>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f64>,
+    #[serde(default)]
+    pub quality_source: Option<String>,
 }
 
 /// `POST /api/providers` — add or update a runtime provider.
@@ -1241,6 +1275,9 @@ pub async fn api_provider_create(
                 supports_tools: m.supports_tools,
                 free: m.free,
                 price_micros: m.price_micros,
+                tier: m.tier,
+                quality_score: m.quality_score,
+                quality_source: m.quality_source,
             })
             .collect(),
         passthrough: input.passthrough,

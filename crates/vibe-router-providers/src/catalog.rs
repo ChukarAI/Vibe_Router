@@ -98,6 +98,17 @@ pub struct CatalogModel {
     pub free: Option<bool>,
     #[serde(default)]
     pub price_micros: Option<PriceMicros>,
+    /// Stated quality tier (`weak`/`standard`/`strong`) from Radar's
+    /// benchmark/coding signals. Absent/unrecognized = unknown; the
+    /// router never derives a tier from the id or parameter count.
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Stated quality score, 0.0..=1.0 (clamped on ingest).
+    #[serde(default)]
+    pub quality_score: Option<f64>,
+    /// Source of the tier/score statement, advertised verbatim.
+    #[serde(default)]
+    pub quality_source: Option<String>,
 }
 
 impl CatalogModel {
@@ -121,8 +132,25 @@ impl CatalogModel {
             supports_tools: self.supports_tools,
             free: self.free,
             price_micros: self.price_micros,
+            quality: stated_quality(&self.tier, self.quality_score, &self.quality_source),
         }
     }
+}
+
+/// Build a quality signal from stated feed fields. Tolerant: an
+/// unrecognized tier string is unknown, an out-of-range score clamps,
+/// and nothing stated means `None` — never a guess.
+fn stated_quality(
+    tier: &Option<String>,
+    score: Option<f64>,
+    source: &Option<String>,
+) -> Option<vibe_router_core::QualitySignal> {
+    vibe_router_core::QualitySignal::stated(
+        tier.as_deref()
+            .and_then(vibe_router_core::QualityTier::parse),
+        score,
+        source.clone(),
+    )
 }
 
 /// An OpenRouter `:free` model advertised by Vibe Radar.
@@ -153,6 +181,16 @@ pub struct RadarProviderModel {
     pub free: Option<bool>,
     #[serde(default)]
     pub price_micros: Option<PriceMicros>,
+    /// Stated quality tier (`weak`/`standard`/`strong`). See
+    /// [`CatalogModel::tier`].
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Stated quality score, 0.0..=1.0 (clamped on ingest).
+    #[serde(default)]
+    pub quality_score: Option<f64>,
+    /// Source of the tier/score statement, advertised verbatim.
+    #[serde(default)]
+    pub quality_source: Option<String>,
 }
 
 impl RadarProviderModel {
@@ -179,6 +217,7 @@ impl RadarProviderModel {
                     .then_some(true)
             }),
             price_micros: self.price_micros,
+            quality: stated_quality(&self.tier, self.quality_score, &self.quality_source),
         }
     }
 }
@@ -188,7 +227,88 @@ impl RadarProviderModel {
 pub struct RadarKeylessEndpoint {
     pub name: String,
     pub base_url: String,
-    pub models: Vec<String>,
+    pub models: Vec<KeylessModel>,
+}
+
+/// One keyless-endpoint model: a bare id string (the original feed
+/// shape), or an object carrying stated metadata. Both parse; the
+/// object form is how Radar states a tier for a keyless model.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum KeylessModel {
+    Id(String),
+    Detailed {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        tier: Option<String>,
+        #[serde(default)]
+        quality_score: Option<f64>,
+        #[serde(default)]
+        quality_source: Option<String>,
+        #[serde(default)]
+        supports_tools: Option<bool>,
+        #[serde(default)]
+        context: Option<u32>,
+        #[serde(default)]
+        max_output: Option<u32>,
+    },
+}
+
+impl KeylessModel {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Id(id) => id,
+            Self::Detailed { id, .. } => id,
+        }
+    }
+
+    fn to_spec(&self) -> ModelSpec {
+        // The feed explicitly classifies these endpoints as keyless;
+        // that is a stated free claim, unlike an id suffix. Price
+        // stays unknown unless stated (the keyless shape has no price
+        // field today).
+        match self {
+            Self::Id(id) => ModelSpec {
+                id: id.clone(),
+                name: None,
+                context: None,
+                max_output: None,
+                capabilities: Vec::new(),
+                effort_levels: None,
+                supports_tools: None,
+                free: Some(true),
+                price_micros: None,
+                quality: None,
+            },
+            Self::Detailed {
+                id,
+                name,
+                tier,
+                quality_score,
+                quality_source,
+                supports_tools,
+                context,
+                max_output,
+            } => ModelSpec {
+                id: id.clone(),
+                name: name.clone(),
+                context: *context,
+                max_output: *max_output,
+                capabilities: if *supports_tools == Some(true) {
+                    vec![Capability::Tools]
+                } else {
+                    Vec::new()
+                },
+                effort_levels: None,
+                supports_tools: *supports_tools,
+                free: Some(true),
+                price_micros: None,
+                quality: stated_quality(tier, *quality_score, quality_source),
+            },
+        }
+    }
 }
 
 /// Fetch the catalog at `url` and reconcile it into `registry`. Returns the
@@ -385,26 +505,8 @@ pub async fn sync_remote_catalog(
             );
             continue;
         }
-        let models: Vec<ModelSpec> = dedupe_models(
-            endpoint
-                .models
-                .iter()
-                .map(|model| ModelSpec {
-                    id: model.clone(),
-                    name: None,
-                    context: None,
-                    max_output: None,
-                    capabilities: Vec::new(),
-                    effort_levels: None,
-                    supports_tools: None,
-                    // The feed explicitly classifies these endpoints as
-                    // keyless; that is a stated free claim, unlike an id
-                    // suffix. Price stays unknown unless stated.
-                    free: Some(true),
-                    price_micros: None,
-                })
-                .collect(),
-        );
+        let models: Vec<ModelSpec> =
+            dedupe_models(endpoint.models.iter().map(KeylessModel::to_spec).collect());
         used_radar_ids.insert(id.clone());
         registry.set_runtime_provider(ConfigProvider {
             id: id.clone(),
@@ -421,7 +523,12 @@ pub async fn sync_remote_catalog(
         });
         current.insert(id.clone());
         current_runtime.insert(id.clone());
-        keyless_candidates.extend(endpoint.models.iter().map(|model| format!("{id}/{model}")));
+        keyless_candidates.extend(
+            endpoint
+                .models
+                .iter()
+                .map(|model| format!("{id}/{}", model.id())),
+        );
     }
 
     for id in previous_overlays.difference(&current_overlays) {
@@ -433,27 +540,61 @@ pub async fn sync_remote_catalog(
     let registered = current.len();
     *tracked_providers = current_runtime;
 
-    // Auto-combo from the resolvable free-tier chain. Radar tool-capable models
-    // lead the OpenRouter group while preserving feed order inside each group.
-    let mut candidates = catalog.daily_free_chain.clone();
-    for tool_capable in [true, false] {
-        candidates.extend(
-            catalog
-                .provider_models
-                .iter()
-                .filter(|entry| match tool_capable {
-                    true => entry.supports_tools == Some(true),
-                    false => entry.supports_tools != Some(true),
-                })
-                .map(|entry| format!("openrouter/{}", entry.id)),
-        );
-    }
+    // Auto-combo from the resolvable free-tier chain, ranked by stated
+    // quality: tier first (strong → weak, unknown after every known
+    // tier), then stated score, then tool support, then feed order.
+    // With no tier data anywhere (today's feeds) this degenerates to
+    // tools-first + feed order, deterministically. Tier/score are
+    // stated evidence only — never derived from ids or sizes.
+    // (tier, score_milli, supports_tools) per advertised model id.
+    type AdvertisedQuality = (
+        Option<vibe_router_core::QualityTier>,
+        Option<u32>,
+        Option<bool>,
+    );
+    let advertised: HashMap<String, AdvertisedQuality> = registry
+        .list()
+        .into_iter()
+        .map(|info| {
+            (
+                info.id,
+                (info.tier, info.quality_score_milli, info.supports_tools),
+            )
+        })
+        .collect();
+    let mut candidates: Vec<String> = catalog.daily_free_chain.clone();
+    candidates.extend(
+        catalog
+            .provider_models
+            .iter()
+            .map(|entry| format!("openrouter/{}", entry.id)),
+    );
     candidates.extend(keyless_candidates);
     let mut seen = HashSet::new();
-    let chain: Vec<String> = candidates
+    let mut chain: Vec<(usize, String)> = candidates
         .into_iter()
-        .filter(|entry| seen.insert(entry.clone()) && registry.resolve(entry).is_ok())
+        .enumerate()
+        .filter(|(_, entry)| seen.insert(entry.clone()) && registry.resolve(entry).is_ok())
         .collect();
+    chain.sort_by(|(ia, a), (ib, b)| {
+        let key = |entry: &str| {
+            let (tier, score, tools) = advertised.get(entry).copied().unwrap_or((None, None, None));
+            (
+                // Strong first; unknown tier after every known tier.
+                tier.map_or(3, |t| 2 - t.rank()),
+                // Higher score first; unknown after known.
+                score.map_or((1, 0), |s| (0, u32::MAX - s)),
+                // Tool-capable first, then unknown, then known-not.
+                match tools {
+                    Some(true) => 0,
+                    None => 1,
+                    Some(false) => 2,
+                },
+            )
+        };
+        key(a).cmp(&key(b)).then_with(|| ia.cmp(ib))
+    });
+    let chain: Vec<String> = chain.into_iter().map(|(_, entry)| entry).collect();
     if chain.is_empty() {
         registry.remove_runtime_combo(DAILY_FREE_COMBO);
     } else {

@@ -13,13 +13,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use vibe_router_config::{AppConfig, ProviderConfig};
 use vibe_router_core::{
-    Candidate, Combo, ModelInfo, ModelRegistry, ModelSpec, Resolution, RouterError, Transport,
+    Candidate, Combo, MeasuredStats, ModelInfo, ModelRegistry, ModelSpec, Resolution, RouterError,
+    Transport,
 };
+
+pub mod auto;
+pub use auto::{generate_auto_combos, AutoMember, OTHERS_COMBO};
 
 mod http;
 pub use http::HttpUpstream;
@@ -37,8 +43,8 @@ pub use discovery::{discover, reconcile, scan_and_reconcile, DiscoveredNode, Dis
 
 pub mod catalog;
 pub use catalog::{
-    sync_remote_catalog, CatalogModel, CatalogProvider, RadarKeylessEndpoint, RadarProviderModel,
-    RemoteCatalog,
+    sync_remote_catalog, CatalogModel, CatalogProvider, KeylessModel, RadarKeylessEndpoint,
+    RadarProviderModel, RemoteCatalog,
 };
 
 #[cfg(any(test, feature = "test-mock"))]
@@ -90,6 +96,17 @@ pub struct Registry {
     catalog_models: Arc<RwLock<HashMap<String, Vec<ModelSpec>>>>,
     aliases: Arc<RwLock<HashMap<String, String>>>,
     proxies: Arc<proxy::ProxyPool>,
+    /// Same-model auto-combo generation switch (`server.auto_combos`,
+    /// default on). Read on every rebuild; set from config on load.
+    auto_combos_enabled: Arc<AtomicBool>,
+    /// Latest measured serving stats per `provider/model`, fed by the
+    /// server for auto-combo member ordering. Empty = no samples.
+    measured: Arc<RwLock<HashMap<String, MeasuredStats>>>,
+    /// Last measured-stats refresh, for throttling regeneration.
+    measured_refreshed: Arc<RwLock<Option<Instant>>>,
+    /// Auto-combo names already logged as skipped on collision, so a
+    /// persistent collision logs once, not on every rebuild.
+    logged_collisions: Arc<RwLock<HashSet<String>>>,
 }
 
 struct RegistryData {
@@ -102,6 +119,10 @@ struct RegistryData {
     /// cannot answer "what did the file say?" once a runtime combo shadows
     /// one by name — and deleting a runtime combo must reveal it again.
     file_combos: HashMap<String, Combo>,
+    /// Generated same-model auto-combos, unmerged. Lowest precedence:
+    /// a file or runtime combo of the same name replaces (in fact,
+    /// prevents) the generated one.
+    auto_combos: HashMap<String, Combo>,
     /// Set of `provider/model` strings declared by providers with model lists.
     known: HashSet<String>,
 }
@@ -114,6 +135,7 @@ impl Registry {
                 file_providers: HashMap::new(),
                 combos: HashMap::new(),
                 file_combos: HashMap::new(),
+                auto_combos: HashMap::new(),
                 known: HashSet::new(),
             })),
             runtime: Arc::new(RwLock::new(HashMap::new())),
@@ -121,6 +143,10 @@ impl Registry {
             catalog_models: Arc::new(RwLock::new(HashMap::new())),
             aliases: Arc::new(RwLock::new(HashMap::new())),
             proxies: Arc::new(proxy::ProxyPool::new()),
+            auto_combos_enabled: Arc::new(AtomicBool::new(true)),
+            measured: Arc::new(RwLock::new(HashMap::new())),
+            measured_refreshed: Arc::new(RwLock::new(None)),
+            logged_collisions: Arc::new(RwLock::new(HashSet::new())),
         };
         this.load(cfg);
         this
@@ -147,9 +173,26 @@ impl Registry {
                 )
             })
             .collect();
+        self.auto_combos_enabled
+            .store(cfg.server.auto_combos, Ordering::Relaxed);
+        self.rebuild(file_providers, file_combos);
+    }
+
+    /// Rebuild the merged registry view from the file half plus every
+    /// runtime layer (runtime providers/combos, catalog overlays,
+    /// aliases, measured stats) and regenerate same-model auto-combos.
+    /// Precedence, lowest first: auto-combos < file combos < runtime
+    /// combos. Auto-combo generation additionally skips any name a
+    /// file/runtime combo, alias, or provider already owns.
+    fn rebuild(
+        &self,
+        file_providers: HashMap<String, Arc<ConfigProvider>>,
+        file_combos: HashMap<String, Combo>,
+    ) {
         let runtime_combos = self.runtime.read().clone();
-        let combos = merge_combos(file_combos.clone(), &runtime_combos);
         let runtime_provs = self.runtime_providers.read().clone();
+        let alias_names: HashSet<String> = self.aliases.read().keys().cloned().collect();
+        let measured = self.measured.read().clone();
         let mut providers = file_providers.clone();
         for (id, p) in runtime_provs {
             providers.insert(id, p);
@@ -161,13 +204,51 @@ impl Registry {
                 known.insert(format!("{}/{}", p.id, m.id));
             }
         }
+        let (auto_combos, skipped) = if self.auto_combos_enabled.load(Ordering::Relaxed) {
+            let mut reserved: HashSet<String> = file_combos.keys().cloned().collect();
+            reserved.extend(runtime_combos.keys().cloned());
+            reserved.extend(alias_names);
+            reserved.extend(providers.keys().cloned());
+            reserved.insert(crate::catalog::DAILY_FREE_COMBO.to_string());
+            reserved.insert(crate::catalog::FREE_ALIAS.to_string());
+            let members: Vec<AutoMember> = providers
+                .values()
+                .flat_map(|p| p.models.iter().map(|m| AutoMember::from_spec(&p.id, m)))
+                .collect();
+            let (combos, skipped) = generate_auto_combos(&members, &reserved, &measured);
+            (
+                combos.into_iter().map(|c| (c.name.clone(), c)).collect(),
+                skipped,
+            )
+        } else {
+            (HashMap::new(), Vec::new())
+        };
+        let mut combos = auto_combos.clone();
+        for (name, combo) in &file_combos {
+            combos.insert(name.clone(), combo.clone());
+        }
+        for (name, combo) in &runtime_combos {
+            combos.insert(name.clone(), combo.clone());
+        }
         *self.inner.write() = RegistryData {
             providers,
             file_providers,
             combos,
             file_combos,
+            auto_combos,
             known,
         };
+        // Log each persistent collision once, not on every rebuild.
+        let mut logged = self.logged_collisions.write();
+        logged.retain(|name| skipped.contains(name));
+        for name in &skipped {
+            if logged.insert(name.clone()) {
+                tracing::info!(
+                    combo = %name,
+                    "auto-combo skipped: name already owned by a config/runtime combo, alias, or provider"
+                );
+            }
+        }
     }
 
     /// Replace the config-derived half of the registry, keeping runtime combos and providers.
@@ -218,23 +299,35 @@ impl Registry {
     }
 
     fn remerge(&self) {
-        let runtime_combos = self.runtime.read().clone();
-        let runtime_provs = self.runtime_providers.read().clone();
-        let mut data = self.inner.write();
-        data.combos = merge_combos(data.file_combos.clone(), &runtime_combos);
-        let mut providers = data.file_providers.clone();
-        for (id, p) in runtime_provs {
-            providers.insert(id, p);
-        }
-        self.apply_catalog_overlays(&mut providers);
-        let mut known = HashSet::new();
-        for p in providers.values() {
-            for m in &p.models {
-                known.insert(format!("{}/{}", p.id, m.id));
+        let (file_providers, file_combos) = {
+            let data = self.inner.read();
+            (data.file_providers.clone(), data.file_combos.clone())
+        };
+        self.rebuild(file_providers, file_combos);
+    }
+
+    /// Generated same-model auto-combo names currently live.
+    pub fn auto_combo_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.inner.read().auto_combos.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Feed measured serving stats (trailing-window aggregates keyed by
+    /// `provider/model`) for auto-combo member ordering. Regeneration
+    /// is throttled to once a minute: ordering is a preference, not a
+    /// correctness input, and callers may offer fresh aggregates on
+    /// every models listing.
+    pub fn refresh_measured_stats(&self, stats: HashMap<String, MeasuredStats>) {
+        {
+            let mut refreshed = self.measured_refreshed.write();
+            if refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                return;
             }
+            *refreshed = Some(Instant::now());
         }
-        data.providers = providers;
-        data.known = known;
+        *self.measured.write() = stats;
+        self.remerge();
     }
 
     /// Overlay catalog-advertised models onto an existing provider WITHOUT
@@ -318,11 +411,18 @@ impl Registry {
     /// Register a virtual model alias (e.g. `gpt-4o -> openai/gpt-4o` or `claude -> anthropic-combo`).
     pub fn set_alias(&self, alias: impl Into<String>, target: impl Into<String>) {
         self.aliases.write().insert(alias.into(), target.into());
+        // An alias name is reserved: regenerate so an auto-combo of
+        // the same name yields instead of shadowing/duplicating it.
+        self.remerge();
     }
 
     /// Remove a virtual model alias.
     pub fn remove_alias(&self, alias: &str) -> bool {
-        self.aliases.write().remove(alias).is_some()
+        let removed = self.aliases.write().remove(alias).is_some();
+        if removed {
+            self.remerge();
+        }
+        removed
     }
 
     /// Look up the immediate target of an alias.
@@ -355,17 +455,6 @@ impl Registry {
     }
 }
 
-/// File combos with runtime combos layered on top, runtime winning by name.
-fn merge_combos(
-    mut file: HashMap<String, Combo>,
-    runtime: &HashMap<String, Combo>,
-) -> HashMap<String, Combo> {
-    for (name, combo) in runtime {
-        file.insert(name.clone(), combo.clone());
-    }
-    file
-}
-
 /// Fill only the unknown (`None`) metadata fields of a declared model
 /// from a catalog-advertised spec for the same model. A stated value —
 /// including `effort_levels: Some([])`, "known to accept none" — is
@@ -392,6 +481,9 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
     if declared.price_micros.is_none() {
         declared.price_micros = catalog.price_micros;
     }
+    if declared.quality.is_none() {
+        declared.quality = catalog.quality.clone();
+    }
     for capability in &catalog.capabilities {
         if !declared.capabilities.contains(capability) {
             declared.capabilities.push(*capability);
@@ -404,6 +496,19 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
 /// the combo can only guarantee the smallest member's limit.
 fn combo_min(values: impl Iterator<Item = Option<u32>>) -> Option<u32> {
     let mut min: Option<u32> = None;
+    for value in values {
+        let value = value?;
+        min = Some(min.map_or(value, |m| m.min(value)));
+    }
+    min
+}
+
+/// Weakest member tier, present only when every member's tier is
+/// known. Mirrors [`combo_min`] for the ordered tier enum.
+fn combo_min_tier(
+    values: impl Iterator<Item = Option<vibe_router_core::QualityTier>>,
+) -> Option<vibe_router_core::QualityTier> {
+    let mut min: Option<vibe_router_core::QualityTier> = None;
     for value in values {
         let value = value?;
         min = Some(min.map_or(value, |m| m.min(value)));
@@ -532,6 +637,9 @@ impl ModelRegistry for Registry {
                     supports_tools: m.effective_supports_tools(),
                     free: m.effective_free(),
                     price_micros: m.price_micros,
+                    tier: m.quality.as_ref().and_then(|q| q.tier),
+                    quality_score_milli: m.quality.as_ref().and_then(|q| q.score_milli),
+                    quality_source: m.quality.as_ref().and_then(|q| q.source.clone()),
                 };
                 concrete.insert(info.id.clone(), info.clone());
                 out.push(info);
@@ -564,6 +672,16 @@ impl ModelRegistry for Registry {
                 supports_tools: combo_all(members.iter().map(|m| m.and_then(|i| i.supports_tools))),
                 free: combo_all(members.iter().map(|m| m.and_then(|i| i.free))),
                 price_micros,
+                // Weakest member, all members known (guarantee
+                // semantics, like context): a same-model auto-combo
+                // whose members share a stated tier advertises it.
+                tier: combo_min_tier(members.iter().map(|m| m.and_then(|i| i.tier))),
+                quality_score_milli: combo_min(
+                    members
+                        .iter()
+                        .map(|m| m.and_then(|i| i.quality_score_milli)),
+                ),
+                quality_source: None,
             });
         }
         // Virtual model aliases. Metadata is copied from the resolved
@@ -607,6 +725,9 @@ mod tests {
                     supports_tools: None,
                     free: None,
                     price_micros: None,
+                    tier: None,
+                    quality_score: None,
+                    quality_source: None,
                 })
                 .collect(),
             passthrough,
@@ -954,5 +1075,132 @@ mod tests {
                 completion: 0
             })
         );
+    }
+
+    #[test]
+    fn auto_combos_group_same_model_and_advertise() {
+        let mut or = provider("openrouter", vec!["deepseek/deepseek-chat:free"], false);
+        or.models[0].free = Some(true);
+        or.models[0].tier = Some("strong".into());
+        or.models[0].quality_score = Some(0.9);
+        or.models[0].quality_source = Some("benchmark:test".into());
+        let mut ds = provider("deepseek", vec!["deepseek-chat"], false);
+        ds.models[0].tier = Some("strong".into());
+        ds.models[0].quality_score = Some(0.85);
+        let r = Registry::from_config(&cfg(vec![or, ds], vec![]));
+
+        assert_eq!(r.auto_combo_names(), vec!["deepseek-chat"]);
+        let combo = r.combo("deepseek-chat").expect("auto-combo resolves");
+        assert_eq!(
+            combo.models,
+            vec![
+                "openrouter/deepseek/deepseek-chat:free",
+                "deepseek/deepseek-chat"
+            ],
+            "known-free member first"
+        );
+        assert!(r.resolve("deepseek-chat").is_ok());
+
+        let list = r.list();
+        let entry = list.iter().find(|m| m.id == "deepseek-chat").unwrap();
+        assert_eq!(entry.owned_by, "combo");
+        assert_eq!(
+            entry.models.as_deref(),
+            Some(combo.models.as_slice()),
+            "members advertised like any combo"
+        );
+        assert_eq!(entry.tier, Some(vibe_router_core::QualityTier::Strong));
+        assert_eq!(entry.quality_score_milli, Some(850), "weakest member");
+        assert_eq!(entry.free, None, "one member not known-free");
+        let concrete = list
+            .iter()
+            .find(|m| m.id == "openrouter/deepseek/deepseek-chat:free")
+            .unwrap();
+        assert_eq!(concrete.tier, Some(vibe_router_core::QualityTier::Strong));
+        assert_eq!(concrete.quality_score_milli, Some(900));
+        assert_eq!(concrete.quality_source.as_deref(), Some("benchmark:test"));
+    }
+
+    #[test]
+    fn auto_combo_never_shadows_config_combo_or_alias() {
+        let providers = vec![
+            provider("openrouter", vec!["deepseek/deepseek-chat"], false),
+            provider("deepseek", vec!["deepseek-chat"], false),
+        ];
+        // Config combo owns the name.
+        let r = Registry::from_config(&cfg(
+            providers.clone(),
+            vec![ComboConfig {
+                name: "deepseek-chat".into(),
+                description: None,
+                models: vec!["deepseek/deepseek-chat".into()],
+            }],
+        ));
+        assert!(r.auto_combo_names().is_empty());
+        assert_eq!(
+            r.combo("deepseek-chat").unwrap().models,
+            vec!["deepseek/deepseek-chat"],
+            "config combo untouched"
+        );
+        // Alias owns the name.
+        let r = Registry::from_config(&cfg(providers, vec![]));
+        assert_eq!(r.auto_combo_names(), vec!["deepseek-chat"]);
+        r.set_alias("deepseek-chat", "deepseek/deepseek-chat");
+        assert!(
+            r.auto_combo_names().is_empty(),
+            "alias reservation regenerates the auto-combo away"
+        );
+    }
+
+    #[test]
+    fn auto_combos_opt_out_switch() {
+        let mut c = cfg(
+            vec![
+                provider("openrouter", vec!["deepseek/deepseek-chat"], false),
+                provider("deepseek", vec!["deepseek-chat"], false),
+            ],
+            vec![],
+        );
+        c.server.auto_combos = false;
+        let r = Registry::from_config(&c);
+        assert!(r.auto_combo_names().is_empty());
+        assert!(r.resolve("deepseek-chat").is_err(), "no generated combo");
+        assert!(
+            r.resolve("deepseek/deepseek-chat").is_ok(),
+            "concrete models unaffected"
+        );
+    }
+
+    #[test]
+    fn others_bucket_for_unclear_free_entries() {
+        let mut or = provider("openrouter", vec!["free"], false);
+        or.models[0].free = Some(true);
+        let mut gw = provider("gateway", vec!["model"], false);
+        gw.models[0].free = Some(true);
+        let paid = provider("openai", vec!["gpt-4o"], false);
+        let r = Registry::from_config(&cfg(vec![or, gw, paid], vec![]));
+        assert_eq!(r.auto_combo_names(), vec!["others"]);
+        assert_eq!(
+            r.combo("others").unwrap().models,
+            vec!["gateway/model", "openrouter/free"]
+        );
+    }
+
+    #[test]
+    fn no_tier_data_anywhere_is_null_safe() {
+        // Today's catalogs/configs state no tier: everything unknown,
+        // grouping and ordering still deterministic.
+        let r = Registry::from_config(&cfg(
+            vec![
+                provider("openrouter", vec!["qwen/qwen3-32b"], false),
+                provider("groq", vec!["qwen3-32b"], false),
+            ],
+            vec![],
+        ));
+        let list = r.list();
+        assert!(list.iter().all(|m| m.tier.is_none()
+            && m.quality_score_milli.is_none()
+            && m.quality_source.is_none()));
+        assert_eq!(r.auto_combo_names(), vec!["qwen-3-32b"]);
     }
 }

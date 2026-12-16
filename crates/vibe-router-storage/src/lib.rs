@@ -46,7 +46,7 @@ use thiserror::Error;
 /// This is the *legacy* shape kept for the synchronous request-path traits.
 /// It is intentionally a near-subset of [`Provider`]; new code should use the
 /// async [`StorageBackend`] and [`Provider`] instead.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeProvider {
     pub id: String,
     #[serde(default)]
@@ -72,8 +72,9 @@ pub struct RuntimeProvider {
     pub passthrough: bool,
 }
 
-/// A model declared inside a runtime provider.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A model declared inside a runtime provider. (No `Eq`: the stated
+/// quality score is a float, as on the wire.)
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeModel {
     pub id: String,
     #[serde(default)]
@@ -92,6 +93,14 @@ pub struct RuntimeModel {
     pub free: Option<bool>,
     #[serde(default)]
     pub price_micros: Option<PriceMicros>,
+    /// Stated quality tier/score/source; absent in older stored
+    /// JSON reads back as unknown.
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f64>,
+    #[serde(default)]
+    pub quality_source: Option<String>,
 }
 
 /// A combo authored at runtime, keyed by name.
@@ -131,6 +140,9 @@ impl From<RuntimeProvider> for types::Provider {
                     supports_tools: m.supports_tools,
                     free: m.free,
                     price_micros: m.price_micros,
+                    tier: m.tier,
+                    quality_score: m.quality_score,
+                    quality_source: m.quality_source,
                 })
                 .collect(),
             passthrough: rp.passthrough,
@@ -164,6 +176,9 @@ impl From<types::Provider> for RuntimeProvider {
                     supports_tools: m.supports_tools,
                     free: m.free,
                     price_micros: m.price_micros,
+                    tier: m.tier,
+                    quality_score: m.quality_score,
+                    quality_source: m.quality_source,
                 })
                 .collect(),
             passthrough: p.passthrough,

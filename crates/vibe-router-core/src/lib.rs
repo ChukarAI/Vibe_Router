@@ -13,6 +13,7 @@ pub mod classify;
 pub mod combo;
 pub mod error;
 pub mod format;
+pub mod identity;
 pub mod model;
 pub mod provider;
 pub mod registry;
@@ -24,13 +25,15 @@ pub use classify::{ErrorClassifier, RetryHint};
 pub use combo::{Combo, ComboStrategy};
 pub use error::{Fallback, Outcome, RouterError, RouterResult};
 pub use format::WireFormat;
+pub use identity::canonical_model_identity;
 pub use model::{
-    effort_rank, sanitize_effort_levels, Capability, Model, ModelSpec, PriceMicros, EFFORT_LADDER,
+    effort_rank, sanitize_effort_levels, Capability, Model, ModelSpec, PriceMicros, QualitySignal,
+    QualityTier, EFFORT_LADDER,
 };
 pub use provider::{
     Auth, HeaderScheme, KeyPool, KeySelectionStrategy, Provider, ProviderKind, SecretRef, Transport,
 };
-pub use registry::{ModelInfo, ModelRegistry};
+pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
 pub use runtime::{
     expand_portable_path, normalize_to_portable, setup_portable_temp, HardwareProfile,
     RuntimeProfile,

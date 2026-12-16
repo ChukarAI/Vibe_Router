@@ -39,6 +39,9 @@ fn provider(id: &str, url: &str) -> ProviderConfig {
             supports_tools: None,
             free: None,
             price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
         }],
         passthrough: false,
     }
@@ -1424,6 +1427,9 @@ async fn provider_key_pool_rotates_and_survives_429() {
             supports_tools: None,
             free: None,
             price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
         }],
         passthrough: false,
     }];
@@ -1704,6 +1710,9 @@ async fn provider_api_exposes_key_counts() {
             supports_tools: None,
             free: None,
             price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
         }],
         passthrough: false,
     }];
@@ -2910,6 +2919,9 @@ fn pooled_cfg(url: &str, keys: Vec<&str>) -> AppConfig {
             supports_tools: None,
             free: None,
             price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
         }],
         passthrough: false,
     }];
@@ -2995,4 +3007,71 @@ async fn pool_request_error_fails_fast_e2e() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400, "request-scoped errors fail fast");
+}
+
+#[tokio::test]
+async fn auto_combo_advertised_with_tier_and_routable_e2e() {
+    // Same model on two providers, no config combo: the registry
+    // generates `deepseek-chat`, /v1/models advertises it with members
+    // and stated tier, and a request to it fails over across providers.
+    let failing = MockUpstream::json(
+        500,
+        "Internal Server Error",
+        r#"{"error":{"message":"boom"}}"#,
+    )
+    .await;
+    let healthy = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    let mut free_side = provider("orx", &failing.url());
+    free_side.models[0].id = "deepseek/deepseek-chat:free".into();
+    free_side.models[0].free = Some(true);
+    free_side.models[0].tier = Some("strong".into());
+    free_side.models[0].quality_score = Some(0.9);
+    free_side.models[0].quality_source = Some("benchmark:coding".into());
+    let mut vendor_side = provider("deepseek", &healthy.url());
+    vendor_side.models[0].id = "deepseek-chat".into();
+    vendor_side.models[0].tier = Some("strong".into());
+    vendor_side.models[0].quality_score = Some(0.85);
+    cfg.providers = vec![free_side, vendor_side];
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let combo = model_entry(&v, "deepseek-chat");
+    assert_eq!(combo["owned_by"], "combo");
+    assert_eq!(
+        combo["models"],
+        serde_json::json!(["orx/deepseek/deepseek-chat:free", "deepseek/deepseek-chat"]),
+        "known-free member first"
+    );
+    assert_eq!(combo["tier"], "strong");
+    assert_eq!(combo["quality_score"], 0.85);
+    let concrete = model_entry(&v, "orx/deepseek/deepseek-chat:free");
+    assert_eq!(concrete["tier"], "strong");
+    assert_eq!(concrete["quality_score"], 0.9);
+    assert_eq!(concrete["quality_source"], "benchmark:coding");
+    let vendor = model_entry(&v, "deepseek/deepseek-chat");
+    assert!(
+        vendor["quality_source"].is_null(),
+        "unstated source is null"
+    );
+
+    // Routable like any combo: free member 500s, vendor member serves.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "deepseek-chat", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
 }

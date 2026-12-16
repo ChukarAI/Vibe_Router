@@ -964,6 +964,9 @@ fn runtime_provider_from_config(
                     prompt: p.prompt,
                     completion: p.completion,
                 }),
+                tier: m.tier.clone(),
+                quality_score: m.quality_score,
+                quality_source: m.quality_source.clone(),
             })
             .collect(),
         passthrough: p.passthrough,

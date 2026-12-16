@@ -241,6 +241,11 @@ auto_discover_local = true
 # Disabled by default; both legacy and Radar-native feed shapes are accepted.
 # remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
 remote_catalog_interval_secs = 900   # 15 minutes; clamped to a 30s floor
+
+# Same-model auto-combos (default true): one generated combo per model
+# served by >=2 providers, plus an "others" combo for identity-unclear
+# free entries. Never shadows a config/runtime combo or alias.
+# auto_combos = true
 ```
 
 - **`VIBE_LOCAL_TOKEN`** (environment variable): when set, discovery attaches it as
