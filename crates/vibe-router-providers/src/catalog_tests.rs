@@ -1447,3 +1447,112 @@ async fn providers_catalog_malformed_entry_is_skipped_sync_survives() {
         "one bad entry never poisons the sync"
     );
 }
+
+#[tokio::test]
+async fn providers_catalog_qualifying_overlay_does_not_state_free_on_configured_provider() {
+    // Regression: a qualifying (keyless + truly_free) entry overlaid
+    // onto a configured provider used to fill its declared
+    // `free: None` with `Some(true)`, so the budget gate treated the
+    // operator's possibly-paid route as known-free. The qualifying
+    // terms describe Radar's anonymous route, not this one.
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "groq",
+        "https://api.groq.example/openai/v1/chat/completions",
+        "env:GROQ_API_KEY",
+        vec!["model-a", "other-model"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("groq", "truly_free", false, "openai_compat")
+            ]
+        }),
+    )
+    .await;
+
+    let p = registry.provider("groq").expect("file provider stays");
+    assert!(!matches!(p.auth, Auth::None), "configured auth preserved");
+    let info = registry
+        .list()
+        .into_iter()
+        .find(|m| m.id == "groq/model-a")
+        .expect("advertised");
+    assert_eq!(
+        info.context_length,
+        Some(128000),
+        "overlay still fills metadata"
+    );
+    assert_eq!(
+        info.free, None,
+        "overlay must not state free on a configured provider"
+    );
+    // The budget gate reads candidate.free: unknown is not free.
+    let resolution = registry.resolve("groq/model-a").expect("resolves");
+    let candidates = resolution.into_candidates();
+    assert_eq!(candidates[0].free, None);
+    assert!(tracked.is_empty(), "overlay is not a runtime registration");
+}
+
+#[tokio::test]
+async fn providers_catalog_overlay_added_model_does_not_state_free() {
+    // Same leak through the other overlay shape: the entry's model
+    // is not declared by the configured provider, so the overlay
+    // spec is pushed as a new declared model.
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "groq",
+        "https://api.groq.example/openai/v1/chat/completions",
+        "env:GROQ_API_KEY",
+        vec!["other-model"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("groq", "truly_free", false, "openai_compat")
+            ]
+        }),
+    )
+    .await;
+
+    let info = registry
+        .list()
+        .into_iter()
+        .find(|m| m.id == "groq/model-a")
+        .expect("overlay model advertised");
+    assert_eq!(info.free, None, "overlay-added model stays unknown-free");
+}
+
+#[tokio::test]
+async fn providers_catalog_auto_registered_refresh_keeps_stating_free() {
+    // The anonymous registration itself (and its catalog-owned
+    // refresh) is the one place free=true is stated.
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    for _ in 0..2 {
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({
+                "providers_catalog": [
+                    catalog_entry("freeprov", "truly_free", false, "openai_compat")
+                ]
+            }),
+        )
+        .await;
+        let info = registry
+            .list()
+            .into_iter()
+            .find(|m| m.id == "freeprov/model-a")
+            .expect("advertised");
+        assert_eq!(info.free, Some(true), "anonymous registration states free");
+    }
+}

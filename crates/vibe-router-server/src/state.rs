@@ -16,17 +16,18 @@
 //! windows) and the usage store survive reloads — they are facts about the
 //! world, not about the config file.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use vibe_router_config::{AppConfig, ConfigClassifier};
-use vibe_router_core::{HardwareProfile, RuntimeProfile};
+use vibe_router_core::{HardwareProfile, ModelRegistry, RuntimeProfile};
 use vibe_router_health::HealthState;
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyTag, Registry};
 use vibe_router_routing::{BudgetGate, Policy, Router};
-use vibe_router_storage::{ProxyRecord, SqliteStore, StorageBackend, Store, UsageRecord};
+use vibe_router_storage::{ProxyRecord, Rates, SqliteStore, StorageBackend, Store, UsageRecord};
 
 /// The monomorphized router for this binary.
 pub type AppRouter = Router<Registry, HealthState, ConfigClassifier, HttpUpstream>;
@@ -80,11 +81,32 @@ pub struct AppState {
 /// comes from this cache; [`DailyBudget::refresh`] re-reads recorded
 /// spend from storage at most every 30 seconds (and immediately on
 /// UTC day rollover), keeping the DB off the per-request path.
+/// Between refreshes, [`DailyBudget::note_spend`] folds each priced
+/// record into the cached total so the gate trips on the request
+/// after the cap is crossed, not up to 30 seconds later.
 pub struct DailyBudget {
     cap_micros: Mutex<Option<u64>>,
-    cached: Mutex<Option<CachedSpend>>,
+    inner: Mutex<BudgetInner>,
 }
 
+#[derive(Default)]
+struct BudgetInner {
+    cached: Option<CachedSpend>,
+    /// Single-flight claim: exactly one refresher queries storage;
+    /// concurrent callers return immediately on the last known total
+    /// instead of queueing a flush+SUM burst behind it.
+    refreshing: bool,
+    /// Set when the cap transitions disabled → enabled: spend may
+    /// have accrued while the gate was off, so the next refresh must
+    /// not trust a still-fresh cached total.
+    force_refresh: bool,
+    /// Consecutive storage errors, for refresh backoff.
+    consecutive_failures: u32,
+    /// Earliest next refresh attempt after a storage error.
+    next_retry_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
 struct CachedSpend {
     /// UTC day start (unix seconds) the total belongs to.
     day_start: i64,
@@ -94,51 +116,151 @@ struct CachedSpend {
 
 /// How long a cached spend total may answer before a refresh.
 const BUDGET_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// First storage-error backoff; doubles per consecutive failure.
+const BUDGET_ERROR_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Storage-error backoff ceiling: a broken store is retried at most
+/// once a minute, never per request.
+const BUDGET_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+fn budget_error_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(5);
+    (BUDGET_ERROR_BACKOFF_BASE * (1u32 << shift)).min(BUDGET_ERROR_BACKOFF_MAX)
+}
+
+/// Clears the single-flight claim if the refreshing future is
+/// dropped (client disconnect, task abort) before it completes, so
+/// one cancelled refresh cannot wedge the gate open forever.
+struct RefreshGuard<'a> {
+    budget: &'a DailyBudget,
+    armed: bool,
+}
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.budget.inner.lock().refreshing = false;
+        }
+    }
+}
 
 impl DailyBudget {
     pub fn new(cap_micros: Option<u64>) -> Self {
         Self {
             cap_micros: Mutex::new(cap_micros),
-            cached: Mutex::new(None),
+            inner: Mutex::new(BudgetInner::default()),
         }
     }
 
-    /// Update the cap from a reloaded config.
+    /// Update the cap from a reloaded config. Enabling the gate
+    /// forces a refresh on the next request; changing or lowering
+    /// an enabled cap applies immediately against the cached total.
     pub fn set_cap(&self, cap_micros: Option<u64>) {
-        *self.cap_micros.lock() = cap_micros;
+        let mut cap = self.cap_micros.lock();
+        let was_disabled = cap.is_none();
+        *cap = cap_micros;
+        drop(cap);
+        if was_disabled && cap_micros.is_some() {
+            self.inner.lock().force_refresh = true;
+        }
+    }
+
+    /// Fold one priced record into the cached total. Only an
+    /// existing same-day cache is incremented: with no cache (never
+    /// refreshed, storage error, day just rolled over) the next
+    /// refresh fills the authoritative total rather than this
+    /// partial sum suppressing it. A record landing while a refresh
+    /// query is in flight can be counted by both the query and this
+    /// increment; that overcount is bounded by in-flight records
+    /// during one refresh and errs toward tripping the gate early,
+    /// never late.
+    pub fn note_spend(&self, cost_micros: u64) {
+        if cost_micros == 0 || self.cap_micros.lock().is_none() {
+            return;
+        }
+        let day_start = utc_day_start(now_unix_secs());
+        let mut inner = self.inner.lock();
+        if let Some(cached) = inner.cached.as_mut() {
+            if cached.day_start == day_start {
+                cached.spend_micros = cached.spend_micros.saturating_add(cost_micros);
+            }
+        }
     }
 
     /// Re-read today's recorded spend when the cache is stale
     /// (older than the refresh interval, from a previous UTC day,
-    /// or never filled). No-op while the cap is disabled. A storage
-    /// error keeps the last known total and logs — the gate fails
-    /// open on a storage hiccup rather than bricking routing, and
-    /// the next refresh retries.
+    /// never filled, or forced by enabling the cap). No-op while
+    /// the cap is disabled.
+    ///
+    /// Single-flight: the caller that claims the refresh awaits the
+    /// storage query (as every caller did before); concurrent
+    /// callers return immediately and route on the last known total.
+    /// Within a UTC day the cached total never regresses — spend is
+    /// monotonic, so a slower query returning an older total must
+    /// not re-stamp it as fresh. Day rollover resets the total. A
+    /// storage error keeps the last known total, logs, and backs
+    /// off exponentially — the gate fails open on a storage hiccup
+    /// rather than bricking routing, without hammering a broken
+    /// store on every request.
     pub async fn refresh(&self, backend: &Arc<dyn StorageBackend>) {
         if self.cap_micros.lock().is_none() {
             return;
         }
         let day_start = utc_day_start(now_unix_secs());
         {
-            let cached = self.cached.lock();
-            if let Some(c) = cached.as_ref() {
-                if c.day_start == day_start && c.refreshed_at.elapsed() < BUDGET_REFRESH_INTERVAL {
+            let mut inner = self.inner.lock();
+            if inner.refreshing {
+                return;
+            }
+            if let Some(next_retry_at) = inner.next_retry_at {
+                if Instant::now() < next_retry_at {
                     return;
                 }
             }
+            let fresh = !inner.force_refresh
+                && matches!(
+                    inner.cached,
+                    Some(c) if c.day_start == day_start
+                        && c.refreshed_at.elapsed() < BUDGET_REFRESH_INTERVAL
+                );
+            if fresh {
+                return;
+            }
+            inner.refreshing = true;
         }
+        let mut guard = RefreshGuard {
+            budget: self,
+            armed: true,
+        };
         match backend.get_spend_micros_since(day_start).await {
             Ok(spend_micros) => {
-                *self.cached.lock() = Some(CachedSpend {
+                let mut inner = self.inner.lock();
+                // Monotonic within the day: keep whichever total is
+                // larger, the query's or the locally accumulated
+                // one. A previous day's total never carries over.
+                let spend_micros = match inner.cached {
+                    Some(c) if c.day_start == day_start => c.spend_micros.max(spend_micros),
+                    _ => spend_micros,
+                };
+                inner.cached = Some(CachedSpend {
                     day_start,
                     refreshed_at: Instant::now(),
                     spend_micros,
                 });
+                inner.consecutive_failures = 0;
+                inner.next_retry_at = None;
+                inner.force_refresh = false;
+                inner.refreshing = false;
             }
             Err(e) => {
                 tracing::warn!("daily-budget spend refresh failed, keeping last known total: {e}");
+                let mut inner = self.inner.lock();
+                inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+                inner.next_retry_at =
+                    Some(Instant::now() + budget_error_backoff(inner.consecutive_failures));
+                inner.refreshing = false;
             }
         }
+        guard.armed = false;
     }
 }
 
@@ -147,8 +269,8 @@ impl BudgetGate for DailyBudget {
         let Some(cap) = *self.cap_micros.lock() else {
             return false;
         };
-        let cached = self.cached.lock();
-        match cached.as_ref() {
+        let inner = self.inner.lock();
+        match inner.cached {
             // A total from a previous UTC day says nothing about
             // today; the pre-route refresh replaces it. Never-yet-
             // refreshed likewise answers open — routes refresh
@@ -355,7 +477,7 @@ impl AppState {
             Duration::from_secs(cfg.cache.ttl_seconds),
         ));
 
-        Ok(Self {
+        let state = Self {
             router: RwLock::new(router),
             registry,
             health,
@@ -373,7 +495,12 @@ impl AppState {
             hardware_profile,
             allow_local_upstreams: AtomicBool::new(cfg.server.allow_local_upstreams),
             budget,
-        })
+        };
+        // Stated prices must price usage from the first request:
+        // config and restored runtime declarations are already in
+        // the registry at this point.
+        state.refresh_declared_rates();
+        Ok(state)
     }
 
     pub fn with_config_path(mut self, path: Option<String>) -> Self {
@@ -396,10 +523,39 @@ impl AppState {
         self.budget.refresh(&self.backend).await;
     }
 
+    /// Push the registry's stated `price_micros` (concrete models
+    /// only — combos and aliases price through their members) into
+    /// the storage owner's declared-rates map, so a price the
+    /// operator stated in config, the catalog, or a runtime provider
+    /// actually prices recorded usage and feeds the daily budget.
+    /// Called on build, on config reload, after a catalog sync or
+    /// discovery reconcile, and after runtime provider edits.
+    pub fn refresh_declared_rates(&self) {
+        let mut declared: HashMap<String, Rates> = HashMap::new();
+        for info in self.registry.list() {
+            if info.owned_by == "combo" || info.owned_by == "alias" {
+                continue;
+            }
+            if let Some(price) = info.price_micros {
+                // First declaration wins on a duplicate id, matching
+                // declared-spec resolution.
+                declared.entry(info.id).or_insert(Rates {
+                    prompt_micros: price.prompt,
+                    completion_micros: price.completion,
+                });
+            }
+        }
+        self.sqlite.set_declared_rates(declared);
+    }
+
     /// Record one request exactly once, priced by the storage owner. Returns
-    /// the stored cost in micro-dollars for telemetry headers.
+    /// the stored cost in micro-dollars for telemetry headers. The
+    /// priced cost is folded into the daily-budget cache so the gate
+    /// sees this spend on the next request, not at the next refresh.
     pub async fn record_usage(&self, rec: UsageRecord) -> u64 {
-        self.backend.record_usage(&rec).await.unwrap_or(0)
+        let cost = self.backend.record_usage(&rec).await.unwrap_or(0);
+        self.budget.note_spend(cost);
+        cost
     }
 
     /// Rebuild from fresh config: auth re-resolved, rate limits re-applied,
@@ -415,6 +571,7 @@ impl AppState {
             .store(cfg.server.allow_local_upstreams, Ordering::Relaxed);
         self.budget.set_cap(cfg.limits.daily_budget_micros);
         self.registry.reload(cfg);
+        self.refresh_declared_rates();
         let router = Arc::new(build_router(
             cfg,
             self.registry.clone(),
@@ -884,5 +1041,304 @@ mod tests {
         use vibe_router_core::ModelRegistry;
         assert!(state.registry.resolve("restored").is_ok());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    // -- DailyBudget: single-flight, monotonic, backoff -------------
+
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    use vibe_router_storage::{BackendError, BackendResult};
+
+    /// Spend-only stub backend: queued results, call count, delay.
+    struct StubBackend {
+        queue: Mutex<VecDeque<Result<u64, ()>>>,
+        calls: AtomicUsize,
+        delay: Mutex<Duration>,
+        entered: AtomicBool,
+    }
+
+    impl StubBackend {
+        fn new(results: Vec<Result<u64, ()>>) -> Arc<Self> {
+            Arc::new(Self {
+                queue: Mutex::new(results.into()),
+                calls: AtomicUsize::new(0),
+                delay: Mutex::new(Duration::ZERO),
+                entered: AtomicBool::new(false),
+            })
+        }
+
+        fn as_backend(self: &Arc<Self>) -> Arc<dyn StorageBackend> {
+            self.clone()
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for StubBackend {
+        async fn get_spend_micros_since(&self, _since: i64) -> BackendResult<u64> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.entered.store(true, Ordering::Relaxed);
+            let delay = *self.delay.lock();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            match self.queue.lock().pop_front() {
+                Some(Ok(spend)) => Ok(spend),
+                Some(Err(())) => Err(BackendError::Unavailable("stub storage error".into())),
+                None => Ok(0),
+            }
+        }
+
+        async fn get_providers(&self) -> BackendResult<Vec<vibe_router_storage::Provider>> {
+            unimplemented!()
+        }
+        async fn save_provider(
+            &self,
+            _provider: &vibe_router_storage::Provider,
+        ) -> BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_provider(&self, _id: &str) -> BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_combos(&self) -> BackendResult<Vec<vibe_router_storage::Combo>> {
+            unimplemented!()
+        }
+        async fn save_combo(&self, _combo: &vibe_router_storage::Combo) -> BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_combo(&self, _id: &str) -> BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_aliases(&self) -> BackendResult<HashMap<String, String>> {
+            unimplemented!()
+        }
+        async fn save_alias(&self, _alias: &str, _target: &str) -> BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_alias(&self, _alias: &str) -> BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn get_proxies(&self) -> BackendResult<Vec<ProxyRecord>> {
+            unimplemented!()
+        }
+        async fn save_proxy(&self, _proxy: &ProxyRecord) -> BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_proxy(&self, _id: &str) -> BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn record_usage(&self, _stat: &UsageRecord) -> BackendResult<u64> {
+            unimplemented!()
+        }
+        async fn get_usage_metrics(
+            &self,
+        ) -> BackendResult<vibe_router_storage::UsageMetricsSummary> {
+            unimplemented!()
+        }
+        async fn get_model_usage_aggregates(
+            &self,
+            _window: Duration,
+        ) -> BackendResult<HashMap<String, vibe_router_storage::ModelUsageAggregate>> {
+            unimplemented!()
+        }
+        async fn get_cost_breakdown(&self) -> BackendResult<vibe_router_storage::CostBreakdown> {
+            unimplemented!()
+        }
+        async fn set_rate(&self, _model: &str, _rates: Rates) -> BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
+            unimplemented!()
+        }
+    }
+
+    fn cached_spend(budget: &DailyBudget) -> Option<u64> {
+        budget.inner.lock().cached.map(|c| c.spend_micros)
+    }
+
+    #[tokio::test]
+    async fn budget_refresh_is_single_flight_and_followers_do_not_wait() {
+        let stub = StubBackend::new(vec![Ok(50)]);
+        *stub.delay.lock() = Duration::from_millis(500);
+        let backend = stub.as_backend();
+        let budget = Arc::new(DailyBudget::new(Some(100)));
+
+        let leader = {
+            let budget = budget.clone();
+            let backend = backend.clone();
+            tokio::spawn(async move { budget.refresh(&backend).await })
+        };
+        // Wait until the leader is inside the storage query.
+        for _ in 0..200 {
+            if stub.entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(stub.entered.load(Ordering::Relaxed), "leader entered query");
+
+        // Followers return immediately on the last known total
+        // instead of queueing their own flush+SUM behind the leader.
+        tokio::time::timeout(Duration::from_millis(100), budget.refresh(&backend))
+            .await
+            .expect("follower must not wait for the refresh");
+        assert_eq!(stub.calls(), 1, "exactly one storage query");
+
+        leader.await.unwrap();
+        assert_eq!(stub.calls(), 1);
+        assert_eq!(cached_spend(&budget), Some(50));
+    }
+
+    #[tokio::test]
+    async fn budget_cached_total_never_regresses_within_a_day() {
+        // A slower query returning an older total must not re-stamp
+        // it as fresh and reopen the gate.
+        let stub = StubBackend::new(vec![Ok(150), Ok(100)]);
+        let backend = stub.as_backend();
+        let budget = DailyBudget::new(Some(120));
+
+        budget.refresh(&backend).await;
+        assert!(budget.over_budget());
+        budget.inner.lock().force_refresh = true;
+        budget.refresh(&backend).await;
+        assert_eq!(cached_spend(&budget), Some(150), "total is monotonic");
+        assert!(budget.over_budget(), "gate stays tripped");
+    }
+
+    #[tokio::test]
+    async fn budget_day_rollover_resets_cached_total() {
+        let stub = StubBackend::new(vec![Ok(5)]);
+        let backend = stub.as_backend();
+        let budget = DailyBudget::new(Some(100));
+        let today = utc_day_start(now_unix_secs());
+        budget.inner.lock().cached = Some(CachedSpend {
+            day_start: today - 86_400,
+            refreshed_at: Instant::now(),
+            spend_micros: 999,
+        });
+
+        budget.refresh(&backend).await;
+        assert_eq!(
+            cached_spend(&budget),
+            Some(5),
+            "yesterday never carries over"
+        );
+        assert!(!budget.over_budget());
+    }
+
+    #[tokio::test]
+    async fn budget_storage_error_backs_off_and_recovers() {
+        let stub = StubBackend::new(vec![Err(()), Err(()), Ok(10)]);
+        let backend = stub.as_backend();
+        let budget = DailyBudget::new(Some(100));
+
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 1);
+        assert_eq!(cached_spend(&budget), None, "fail-open: no total invented");
+
+        // Immediate retries are suppressed by backoff, not per-request.
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 1, "broken store is not hammered");
+
+        budget.inner.lock().next_retry_at = None;
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 2);
+        assert_eq!(budget.inner.lock().consecutive_failures, 2);
+        assert!(budget.inner.lock().next_retry_at.is_some());
+
+        budget.inner.lock().next_retry_at = None;
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 3);
+        assert_eq!(cached_spend(&budget), Some(10));
+        assert_eq!(
+            budget.inner.lock().consecutive_failures,
+            0,
+            "success resets backoff"
+        );
+        assert!(budget.inner.lock().next_retry_at.is_none());
+    }
+
+    #[test]
+    fn budget_error_backoff_doubles_to_a_ceiling() {
+        assert_eq!(budget_error_backoff(1), Duration::from_secs(2));
+        assert_eq!(budget_error_backoff(2), Duration::from_secs(4));
+        assert_eq!(budget_error_backoff(3), Duration::from_secs(8));
+        assert_eq!(budget_error_backoff(10), BUDGET_ERROR_BACKOFF_MAX);
+    }
+
+    #[tokio::test]
+    async fn budget_note_spend_trips_gate_on_next_request() {
+        let stub = StubBackend::new(vec![Ok(10)]);
+        let backend = stub.as_backend();
+        let budget = DailyBudget::new(Some(15));
+
+        // No cache yet: a partial local sum must not suppress the
+        // authoritative first fill.
+        budget.note_spend(100);
+        assert_eq!(cached_spend(&budget), None);
+        assert!(!budget.over_budget());
+
+        budget.refresh(&backend).await;
+        assert!(!budget.over_budget());
+        budget.note_spend(5);
+        assert_eq!(cached_spend(&budget), Some(15));
+        assert!(budget.over_budget(), "crossing spend trips immediately");
+    }
+
+    #[tokio::test]
+    async fn budget_enabling_cap_forces_refresh() {
+        let stub = StubBackend::new(vec![Ok(50), Ok(60)]);
+        let backend = stub.as_backend();
+        let budget = DailyBudget::new(None);
+
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 0, "disabled gate never queries");
+
+        budget.set_cap(Some(100));
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 1);
+        assert_eq!(cached_spend(&budget), Some(50));
+
+        // Disable + re-enable within the fresh window: spend may
+        // have accrued while off, so the cached total is not trusted.
+        budget.set_cap(None);
+        budget.set_cap(Some(100));
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 2);
+        assert_eq!(cached_spend(&budget), Some(60));
+    }
+
+    #[tokio::test]
+    async fn budget_cancelled_refresh_releases_single_flight() {
+        let stub = StubBackend::new(vec![Ok(50)]);
+        *stub.delay.lock() = Duration::from_millis(500);
+        let backend = stub.as_backend();
+        let budget = Arc::new(DailyBudget::new(Some(100)));
+
+        let leader = {
+            let budget = budget.clone();
+            let backend = backend.clone();
+            tokio::spawn(async move { budget.refresh(&backend).await })
+        };
+        for _ in 0..200 {
+            if stub.entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(stub.entered.load(Ordering::Relaxed));
+        leader.abort();
+        let _ = leader.await;
+
+        // The claim was released on drop: a later refresh runs.
+        *stub.delay.lock() = Duration::ZERO;
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 2);
+        assert_eq!(cached_spend(&budget), Some(50));
     }
 }

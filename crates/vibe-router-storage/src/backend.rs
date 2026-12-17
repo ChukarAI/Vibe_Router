@@ -71,7 +71,9 @@ pub trait StorageBackend: Send + Sync {
 
     // -- usage -------------------------------------------------------------
     /// Record one request exactly once, priced against the persisted rate
-    /// table. Returns the cost in micro-dollars that was stored, so the caller
+    /// table (and, where the backend supports it, declared
+    /// `price_micros` pushed in by the server, then embedded defaults).
+    /// Returns the cost in micro-dollars that was stored, so the caller
     /// can echo the same figure in telemetry headers.
     async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64>;
     async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary>;

@@ -148,8 +148,11 @@ pub struct RadarCatalogModel {
 }
 
 impl RadarCatalogModel {
-    /// `free` is stated by the caller only under the qualifying
-    /// truly-free condition; otherwise it stays unknown.
+    /// `free` is stated by the caller only for the auto-registered
+    /// anonymous registration under the qualifying truly-free
+    /// condition; overlay specs always pass `None` (the qualifying
+    /// terms describe Radar's anonymous route, not an operator's
+    /// configured one).
     fn to_spec(&self, free: Option<bool>) -> ModelSpec {
         ModelSpec {
             id: self.id.clone(),
@@ -619,9 +622,18 @@ pub async fn sync_remote_catalog(
             continue;
         }
         let qualifies = entry.qualifies_anonymous();
-        // Free is stated only under the full qualifying condition.
-        let free = qualifies.then_some(true);
-        let specs = dedupe_models(entry.models.iter().map(|m| m.to_spec(free)).collect());
+        // Free is stated only on the auto-registered anonymous
+        // registration itself. The qualifying condition describes
+        // Radar's anonymous terms, not the operator's configured
+        // route: overlaying `free: Some(true)` onto a file/runtime
+        // provider would fill its declared `free: None` and make the
+        // budget gate treat a possibly-paid configured route as
+        // known-free. Overlay specs therefore always carry
+        // `free: None` (unknown), whatever the entry states.
+        let auto_specs =
+            || dedupe_models(entry.models.iter().map(|m| m.to_spec(Some(true))).collect());
+        let overlay_specs =
+            || dedupe_models(entry.models.iter().map(|m| m.to_spec(None)).collect());
         let existing = registry.provider(&id);
         let catalog_owned = tracked_providers.contains(&id) && !registry.is_file_provider(&id);
 
@@ -629,7 +641,10 @@ pub async fn sync_remote_catalog(
             // Already handled this sync (legacy `providers` or the
             // OpenRouter overlay): metadata overlay only, so the two
             // collections cannot fight over one registration.
-            overlays.entry(id.clone()).or_default().extend(specs);
+            overlays
+                .entry(id.clone())
+                .or_default()
+                .extend(overlay_specs());
             current_overlays.insert(id);
             continue;
         }
@@ -650,7 +665,7 @@ pub async fn sync_remote_catalog(
                 if let Some(name) = &entry.name {
                     refreshed.display_name = name.clone();
                 }
-                refreshed.models = specs;
+                refreshed.models = auto_specs();
                 registry.set_runtime_provider(refreshed);
                 current.insert(id.clone());
                 current_runtime.insert(id);
@@ -669,7 +684,10 @@ pub async fn sync_remote_catalog(
                 // File or externally authored runtime provider:
                 // overlay metadata only (fill-unknown), configured
                 // transport/auth stay authoritative.
-                overlays.entry(id.clone()).or_default().extend(specs);
+                overlays
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(overlay_specs());
                 current.insert(id.clone());
                 current_overlays.insert(id);
             }
@@ -691,7 +709,7 @@ pub async fn sync_remote_catalog(
                         headers: Vec::new(),
                     },
                     auth: Auth::None,
-                    models: specs,
+                    models: auto_specs(),
                     passthrough: true,
                     key_pool: Arc::new(ProviderKeyPool::empty()),
                 });

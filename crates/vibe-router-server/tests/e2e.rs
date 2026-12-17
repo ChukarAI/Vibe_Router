@@ -1189,7 +1189,9 @@ async fn daily_budget_cap_fails_over_to_known_free_e2e() {
         .backend
         .record_usage(&vibe_router_storage::UsageRecord {
             requested_model: "paid/m".into(),
-            served_model: "m".into(),
+            // Real routing records the qualified id; seeding the bare
+            // shape here masked the pricing-key mismatch.
+            served_model: "paid/m".into(),
             provider: "paid".into(),
             status: 200,
             prompt_tokens: 1000,
@@ -1225,6 +1227,142 @@ async fn daily_budget_cap_fails_over_to_known_free_e2e() {
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["error"]["code"], "daily_budget_exceeded");
     assert_eq!(paid_mock.request_count(), 0, "still no paid spend");
+}
+
+#[tokio::test]
+async fn daily_budget_declared_price_real_first_request_trips_gate_e2e() {
+    // The shape real routing produces: spend accrues through an
+    // actual first request to the paid mock, priced only by the
+    // operator's declared `price_micros` (no persisted rate), with
+    // the qualified served_model routing records. The second
+    // request must fail over to known-free, and a direct paid
+    // request must 429. Before the fix this spend priced at 0 and
+    // the gate never tripped.
+    let paid_mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let free_mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    cfg.limits.daily_budget_micros = Some(1);
+    cfg.router.limits.daily_budget_micros = Some(1);
+    let mut paid = provider("paid", &paid_mock.url());
+    // $1 per million tokens on both sides; OK_BODY reports
+    // 7 prompt + 5 completion tokens, so one request costs
+    // exactly 12 micro-dollars.
+    paid.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    let mut free = provider("freeprov", &free_mock.url());
+    free.models[0].free = Some(true);
+    cfg.providers = vec![paid, free];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = vec![ComboConfig {
+        name: "chain".into(),
+        description: None,
+        models: vec!["paid/m".into(), "freeprov/m".into()],
+    }];
+    cfg.router.combos = cfg.combos.clone();
+
+    let (base, state) = spawn_server(&cfg).await;
+    // No persisted rate is seeded: declared price alone must price.
+    assert!(state.backend.get_rates().await.unwrap().is_empty());
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("x-vibe-router-cost-micros")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "12",
+        "declared price prices the response and its telemetry header"
+    );
+    assert_eq!(paid_mock.request_count(), 1, "paid member served first");
+    assert_eq!(free_mock.request_count(), 0);
+
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), 1, "exactly one usage row");
+    assert_eq!(rows[0].record.served_model, "paid/m");
+    assert_eq!(rows[0].record.provider, "paid");
+    assert_eq!(rows[0].record.cost_micros, 12, "stored cost matches header");
+
+    // Spend (12) exceeds the cap (1): the combo now fails over to
+    // the known-free member without touching the paid upstream.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hi again"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        paid_mock.request_count(),
+        1,
+        "paid upstream not called again"
+    );
+    assert_eq!(free_mock.request_count(), 1, "known-free member served");
+
+    // A direct paid request is refused by the gate.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "paid/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "daily_budget_exceeded");
+    assert_eq!(paid_mock.request_count(), 1, "still no paid spend");
+}
+
+#[tokio::test]
+async fn anthropic_routing_error_records_usage_row_e2e() {
+    // The Anthropic error branch used to record nothing while the
+    // OpenAI path recorded a zero-usage row; both surfaces must
+    // account identically (status, requested model, role).
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-role", "boss")
+        .json(&serde_json::json!({
+            "model": "ghost/m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), 1, "exactly one usage row for the error");
+    let rec = &rows[0].record;
+    assert_eq!(rec.status, 404);
+    assert_eq!(rec.requested_model, "ghost/m");
+    assert_eq!(rec.served_model, "ghost/m");
+    assert_eq!(rec.provider, "");
+    assert_eq!((rec.prompt_tokens, rec.completion_tokens), (0, 0));
+    assert_eq!(rec.cost_micros, 0);
+    assert_eq!(rec.role.as_deref(), Some("boss"));
+    assert!(!rec.streamed);
 }
 
 #[tokio::test]

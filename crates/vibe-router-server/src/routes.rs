@@ -632,11 +632,30 @@ pub async fn anthropic_messages(
                 ),
             }
         }
-        Err(err) => anthropic_error(
-            StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            "api_error",
-            &err.message(),
-        ),
+        Err(err) => {
+            // Record identically to the OpenAI error path: a routed
+            // failure is a usage row (status, requested model, zero
+            // usage, role) on both surfaces, or dashboards and
+            // aggregates silently undercount Anthropic traffic.
+            state
+                .record_usage(record_for(
+                    &requested_model,
+                    &Candidate::direct(&requested_model),
+                    "",
+                    err.status(),
+                    false,
+                    &vibe_router_core::Usage::default(),
+                    started,
+                    0,
+                    role,
+                ))
+                .await;
+            anthropic_error(
+                StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                "api_error",
+                &err.message(),
+            )
+        }
     }
 }
 
@@ -1303,6 +1322,8 @@ pub async fn api_provider_create(
     let p_cfg = crate::state::provider_from_runtime(&rp);
     let config_provider = vibe_router_providers::build_provider(&p_cfg);
     state.registry.set_runtime_provider(config_provider);
+    // Runtime declarations may state prices; pricing must see them.
+    state.refresh_declared_rates();
     state.cache.purge();
     tracing::info!(provider = %id, "runtime provider saved");
     (
@@ -1332,6 +1353,8 @@ pub async fn api_provider_delete(
         ));
     }
     state.registry.remove_runtime_provider(&id);
+    // A removed provider's declared prices stop pricing with it.
+    state.refresh_declared_rates();
     let _ = state.store.delete_provider(&id);
     // Routing changed: a cached answer for a now-removed model must not
     // survive.

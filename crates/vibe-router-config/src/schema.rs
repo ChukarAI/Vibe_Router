@@ -555,7 +555,11 @@ pub struct LimitsConfig {
     #[serde(default)]
     pub rate_limits: HashMap<String, RateLimitConfig>,
     /// Daily spend cap in micro-dollars (1_000_000 = $1), over the UTC
-    /// day, priced from recorded usage. Absent/`None` = disabled.
+    /// day, priced from recorded usage. Usage is priced from a
+    /// persisted operator rate when one exists, else the model's
+    /// declared `price_micros` (config/catalog/runtime), else an
+    /// embedded frontier default; a model with no stated price is
+    /// unpriced and accrues no spend. Absent/`None` = disabled.
     /// Once today's recorded spend reaches the cap, routing restricts
     /// candidates to known-free models (stated free only — unknown is
     /// not free); with no known-free candidate the request fails with

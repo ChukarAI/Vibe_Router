@@ -498,6 +498,9 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     &mut tracked,
                 )
                 .await;
+                // Discovered declarations may state prices; pricing
+                // must see them.
+                disc_state.refresh_declared_rates();
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -507,6 +510,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                         &mut tracked,
                     )
                     .await;
+                    disc_state.refresh_declared_rates();
                 }
             });
         }
@@ -528,7 +532,12 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 )
                 .await
                 {
-                    Ok(n) => tracing::info!("remote catalog synced: {n} providers"),
+                    Ok(n) => {
+                        // Catalog declarations may state prices;
+                        // pricing must see them.
+                        cat_state.refresh_declared_rates();
+                        tracing::info!("remote catalog synced: {n} providers");
+                    }
                     Err(e) => tracing::warn!("initial remote catalog sync failed: {e}"),
                 }
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
@@ -543,7 +552,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     )
                     .await
                     {
-                        Ok(n) => tracing::debug!("remote catalog refreshed: {n} providers"),
+                        Ok(n) => {
+                            cat_state.refresh_declared_rates();
+                            tracing::debug!("remote catalog refreshed: {n} providers");
+                        }
                         Err(e) => tracing::warn!("remote catalog sync failed: {e}"),
                     }
                 }

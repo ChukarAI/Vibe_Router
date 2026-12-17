@@ -6,7 +6,9 @@
 //! binary shares one owner of `providers`, `combos`, `aliases`, `proxies`,
 //! `rates`, and `usage`. There is exactly one usage write per request: the
 //! request path calls [`StorageBackend::record_usage`], which prices the row
-//! against the persisted rate table and enqueues it once.
+//! from in-memory rate snapshots (persisted operator rates, then declared
+//! `price_micros` pushed in via [`SqliteStore::set_declared_rates`], then
+//! embedded frontier defaults) and enqueues it once.
 //!
 //! Disk-backed stores run in WAL mode with a 5s busy timeout. RAM-first
 //! portable mode opens `:memory:`, hydrates once from disk, and snapshots back
@@ -20,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::backend::{BackendError, BackendResult, StorageBackend};
@@ -101,6 +103,20 @@ pub struct SqliteStore {
     /// flush can otherwise race on the same `tmp.<pid>` path; holding this lock
     /// for the backup+rename keeps each snapshot atomic and intact.
     snapshot_lock: Arc<Mutex<()>>,
+    /// Persisted operator rates, cached in memory (loaded at open,
+    /// write-through on `set_rate`) so pricing a response never scans
+    /// the rates table under the connection mutex. Another process
+    /// editing the table directly is picked up only on restart — the
+    /// store is single-owner, so that trade is deliberate.
+    persisted_rates: RwLock<Arc<HashMap<String, Rates>>>,
+    /// Declared `price_micros` per concrete `provider/model`, pushed
+    /// in by the server from the live registry (config / catalog /
+    /// runtime declarations). In-memory only: never seeded into the
+    /// rates table, so a stale declaration can never overwrite an
+    /// operator's persisted rate. Pricing precedence is persisted
+    /// operator rate, then declared price, then the embedded
+    /// frontier default.
+    declared_rates: RwLock<Arc<HashMap<String, Rates>>>,
     path: String,
 }
 
@@ -140,6 +156,7 @@ impl SqliteStore {
             [],
         );
 
+        let persisted_rates = load_persisted_rates(&conn)?;
         let conn = Arc::new(Mutex::new(conn));
         let (tx, rx) = mpsc::channel::<Message>(WRITER_CAPACITY);
         spawn_writer(conn.clone(), rx);
@@ -150,6 +167,8 @@ impl SqliteStore {
             unpriced: Arc::new(AtomicU64::new(0)),
             dirty: Arc::new(AtomicBool::new(false)),
             snapshot_lock: Arc::new(Mutex::new(())),
+            persisted_rates: RwLock::new(Arc::new(persisted_rates)),
+            declared_rates: RwLock::new(Arc::new(HashMap::new())),
             path: path_str,
         })
     }
@@ -173,11 +192,27 @@ impl SqliteStore {
             let disk_conn = rusqlite::Connection::open(disk_path)
                 .map_err(|e| BackendError::Io(format!("{}: {e}", disk_path.display())))?;
             let mut mem_conn = mem.conn.lock();
-            let backup = rusqlite::backup::Backup::new(&disk_conn, &mut mem_conn)
-                .map_err(|e| BackendError::Query(format!("hydration backup init: {e}")))?;
-            backup
-                .run_to_completion(100, Duration::from_millis(1), None)
-                .map_err(|e| BackendError::Query(format!("hydration failed: {e}")))?;
+            {
+                let backup = rusqlite::backup::Backup::new(&disk_conn, &mut mem_conn)
+                    .map_err(|e| BackendError::Query(format!("hydration backup init: {e}")))?;
+                backup
+                    .run_to_completion(100, Duration::from_millis(1), None)
+                    .map_err(|e| BackendError::Query(format!("hydration failed: {e}")))?;
+            }
+            // Hydration replaced the whole image, schema included: an
+            // older disk image may lack newer tables/columns, and the
+            // rates cache was loaded from the empty pre-hydration
+            // store. Re-apply the additive schema and reload the
+            // cache from the hydrated rows.
+            mem_conn
+                .execute_batch(SCHEMA)
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let _ = mem_conn.execute(
+                "ALTER TABLE usage ADD COLUMN cached INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+            let rates = load_persisted_rates(&mem_conn)?;
+            *mem.persisted_rates.write() = Arc::new(rates);
         }
         Ok(mem)
     }
@@ -246,45 +281,24 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Explicitly persisted rates only. This is the advertising source:
-    /// embedded defaults are cost-estimation fallbacks, not stated
-    /// prices for whichever provider happens to serve a model.
-    async fn persisted_rates(&self) -> BackendResult<HashMap<String, Rates>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT model, prompt_micros, completion_micros FROM rates")
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, i64>(2)? as u64,
-                ))
-            })
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (model, p, c) = row.map_err(|e| BackendError::Query(e.to_string()))?;
-            out.insert(
-                model,
-                Rates {
-                    prompt_micros: p,
-                    completion_micros: c,
-                },
-            );
-        }
-        Ok(out)
+    /// Replace the declared-price map (stated `price_micros` per
+    /// concrete `provider/model`, from config / catalog / runtime
+    /// declarations). The server pushes a fresh map on build, on
+    /// config reload, and after a catalog sync; pricing picks it up
+    /// immediately. Declared prices are never persisted — a removed
+    /// declaration simply stops pricing, instead of leaving a stale
+    /// seed behind in the rates table.
+    pub fn set_declared_rates(&self, rates: HashMap<String, Rates>) {
+        *self.declared_rates.write() = Arc::new(rates);
     }
 
-    /// Per-million-token rates for cost estimation: embedded defaults
-    /// overlaid with persisted edits. Rates are written synchronously
-    /// under the connection lock, so this read needs no writer barrier —
-    /// keeping it off the hot path.
-    async fn rates(&self) -> BackendResult<HashMap<String, Rates>> {
-        let mut out: HashMap<String, Rates> = Rates::default_frontier_rates().into_iter().collect();
-        out.extend(self.persisted_rates().await?);
-        Ok(out)
+    /// Explicitly persisted rates only, from the in-memory cache.
+    /// This is the advertising source: declared prices already ride
+    /// the registry listing, and embedded defaults are
+    /// cost-estimation fallbacks, not stated prices for whichever
+    /// provider happens to serve a model.
+    fn persisted_rates_snapshot(&self) -> Arc<HashMap<String, Rates>> {
+        self.persisted_rates.read().clone()
     }
 
     /// Measured aggregates over the trailing window. Rows are final
@@ -369,23 +383,27 @@ impl SqliteStore {
             .collect())
     }
 
-    /// Compute the cost of a record from the rate table, marking it unpriced
-    /// when no rate exists. An unknown price is never reported as zero.
-    fn price(record: &UsageRecord, rates: &HashMap<String, Rates>, unpriced: &AtomicU64) -> u64 {
+    /// Compute the cost of a record, marking it unpriced when no rate
+    /// exists. An unknown price is never reported as zero-cost-by-
+    /// statement: it stores 0 and counts as unpriced.
+    ///
+    /// Precedence is by source, most authoritative first: a persisted
+    /// operator rate beats a declared `price_micros`, which beats the
+    /// embedded frontier default. Within a source, keys are tried
+    /// most-specific first (see [`price_keys`]).
+    fn price(
+        record: &UsageRecord,
+        persisted: &HashMap<String, Rates>,
+        declared: &HashMap<String, Rates>,
+        unpriced: &AtomicU64,
+    ) -> u64 {
         if record.cached {
             return 0;
         }
-        let key = if record.provider.is_empty() {
-            record.served_model.clone()
-        } else {
-            format!("{}/{}", record.provider, record.served_model)
-        };
-        let rate = rates.get(&key).or_else(|| {
-            record
-                .served_model
-                .rsplit_once('/')
-                .and_then(|(_, m)| rates.get(m))
-        });
+        let keys = price_keys(record);
+        let rate = [persisted, declared, frontier_rates()]
+            .into_iter()
+            .find_map(|tier| keys.iter().find_map(|key| tier.get(key)));
         match rate {
             Some(r) => r.cost_micros(record.prompt_tokens, record.completion_tokens),
             None => {
@@ -925,10 +943,16 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64> {
-        // Price before enqueueing so the stored cost matches the rate table at
+        // Price before enqueueing so the stored cost matches the rates at
         // the moment of the request, not whenever the writer gets to it.
-        let rates = self.rates().await?;
-        let cost = Self::price(stat, &rates, &self.unpriced);
+        // Both rate maps are in-memory snapshots: pricing never takes
+        // the connection mutex, so a dashboard scan or a writer insert
+        // cannot stall a response behind it. The only wait left is
+        // writer-queue backpressure, which is deliberate — blocking
+        // briefly beats silently dropping a billing row.
+        let persisted = self.persisted_rates_snapshot();
+        let declared = self.declared_rates.read().clone();
+        let cost = Self::price(stat, &persisted, &declared, &self.unpriced);
         let mut record = stat.clone();
         record.cost_micros = cost;
         self.mark_dirty();
@@ -975,25 +999,35 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn set_rate(&self, model: &str, rates: Rates) -> BackendResult<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO rates (model, prompt_micros, completion_micros) VALUES (?1, ?2, ?3)
-             ON CONFLICT(model) DO UPDATE SET
-                prompt_micros = ?2, completion_micros = ?3",
-            rusqlite::params![
-                model,
-                rates.prompt_micros as i64,
-                rates.completion_micros as i64
-            ],
-        )
-        .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
+        // Write-through: the cache lock is held across the DB write so
+        // concurrent `set_rate` calls cannot leave the cache holding
+        // the loser's value for a key. `set_rate` is an operator
+        // action, not a hot path; pricing only clones the Arc.
+        let mut cache = self.persisted_rates.write();
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "INSERT INTO rates (model, prompt_micros, completion_micros) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(model) DO UPDATE SET
+                    prompt_micros = ?2, completion_micros = ?3",
+                rusqlite::params![
+                    model,
+                    rates.prompt_micros as i64,
+                    rates.completion_micros as i64
+                ],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        }
+        let mut map = (**cache).clone();
+        map.insert(model.to_string(), rates);
+        *cache = Arc::new(map);
+        drop(cache);
         self.mark_dirty();
         Ok(())
     }
 
     async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
-        self.persisted_rates().await
+        Ok((*self.persisted_rates_snapshot()).clone())
     }
 
     async fn sync_to_disk(&self, path: &str) -> BackendResult<()> {
@@ -1003,6 +1037,94 @@ impl StorageBackend for SqliteStore {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// Rate-table keys for a usage record, most specific first:
+/// the exact qualified `provider/model` id, then `provider/<upstream
+/// id>`, then the upstream id itself, then the bare last segment.
+///
+/// Real traffic records `served_model` already qualified (`paid/m`,
+/// or `openrouter/vendor/model` when the upstream id contains a
+/// slash) with `provider` as its first segment — the same guard
+/// `model_usage_aggregates` applies. Prefixing the provider again
+/// (`paid/paid/m`) was the bug that left persisted `paid/m` rates
+/// unmatched and daily spend at zero. Bare served ids (older rows,
+/// direct seeding) qualify through the provider instead.
+fn price_keys(record: &UsageRecord) -> Vec<String> {
+    let served = record.served_model.as_str();
+    let provider = record.provider.as_str();
+    // The upstream model id: served with its provider prefix stripped
+    // when present, else with any leading segment stripped, else the
+    // bare id itself.
+    let upstream = if !provider.is_empty() {
+        served
+            .strip_prefix(provider)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or_else(|| served.split_once('/').map_or(served, |(_, m)| m))
+    } else {
+        served.split_once('/').map_or(served, |(_, m)| m)
+    };
+    let bare = served.rsplit_once('/').map_or(served, |(_, m)| m);
+
+    let mut keys: Vec<String> = Vec::with_capacity(4);
+    let mut push = |key: String| {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+    // Exact qualified id as recorded (or qualified through the
+    // provider when the served id is bare).
+    if served.contains('/') {
+        push(served.to_string());
+    } else if !provider.is_empty() {
+        push(format!("{provider}/{served}"));
+    } else {
+        push(served.to_string());
+    }
+    if !provider.is_empty() {
+        push(format!("{provider}/{upstream}"));
+    }
+    push(upstream.to_string());
+    push(bare.to_string());
+    keys
+}
+
+/// Embedded frontier defaults, built once. Bare-name keys only; they
+/// estimate cost when nothing was stated, and lose to any stated
+/// price (persisted or declared).
+fn frontier_rates() -> &'static HashMap<String, Rates> {
+    static FRONTIER: std::sync::OnceLock<HashMap<String, Rates>> = std::sync::OnceLock::new();
+    FRONTIER.get_or_init(|| Rates::default_frontier_rates().into_iter().collect())
+}
+
+/// Read the persisted rates table. Called at open (and after portable
+/// hydration) to fill the in-memory cache; the response path never
+/// scans the table.
+fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<String, Rates>> {
+    let mut stmt = conn
+        .prepare("SELECT model, prompt_micros, completion_micros FROM rates")
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        })
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (model, p, c) = row.map_err(|e| BackendError::Query(e.to_string()))?;
+        out.insert(
+            model,
+            Rates {
+                prompt_micros: p,
+                completion_micros: c,
+            },
+        );
+    }
+    Ok(out)
+}
 
 fn accumulate(
     map: &mut BTreeMap<String, CostLine>,
@@ -1407,5 +1529,252 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.list_providers().unwrap().len(), 1);
+    }
+
+    // -- pricing: key shapes, declared prices, rates cache -------------
+
+    fn priced_record(provider: &str, served: &str) -> UsageRecord {
+        UsageRecord {
+            requested_model: served.into(),
+            served_model: served.into(),
+            provider: provider.into(),
+            status: 200,
+            prompt_tokens: 1_000_000,
+            completion_tokens: 0,
+            ..UsageRecord::default()
+        }
+    }
+
+    fn rate(prompt_micros: u64) -> Rates {
+        Rates {
+            prompt_micros,
+            completion_micros: 0,
+        }
+    }
+
+    #[test]
+    fn price_keys_cover_every_served_shape_most_specific_first() {
+        // Real traffic: served already qualified, provider is its
+        // first segment. The old lookup prefixed again (`paid/paid/m`)
+        // and never matched a persisted `paid/m` rate.
+        assert_eq!(
+            price_keys(&priced_record("paid", "paid/m")),
+            vec!["paid/m", "m"]
+        );
+        // Bare served id qualifies through the provider.
+        assert_eq!(price_keys(&priced_record("paid", "m")), vec!["paid/m", "m"]);
+        // Upstream id containing a slash: exact, provider/upstream,
+        // upstream, bare last segment.
+        assert_eq!(
+            price_keys(&priced_record("openrouter", "openrouter/vendor/model")),
+            vec!["openrouter/vendor/model", "vendor/model", "model"]
+        );
+        // Provider prefix mismatch: exact recorded id first, then the
+        // serving provider's qualified form, then bare.
+        assert_eq!(
+            price_keys(&priced_record("paid", "other/m")),
+            vec!["other/m", "paid/m", "m"]
+        );
+        // No provider (error rows): qualified id, upstream, bare.
+        assert_eq!(
+            price_keys(&priced_record("", "paid/m")),
+            vec!["paid/m", "m"]
+        );
+    }
+
+    #[tokio::test]
+    async fn qualified_served_model_matches_persisted_rate() {
+        // Regression: spend stayed 0 (and the daily budget never
+        // tripped) because pricing looked up `paid/paid/m`.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+        let cost = store
+            .record_usage(&priced_record("paid", "paid/m"))
+            .await
+            .unwrap();
+        assert_eq!(cost, 1_000_000);
+        store.flush().await;
+        assert_eq!(
+            store.get_spend_micros_since(0).await.unwrap(),
+            1_000_000,
+            "recorded spend must accrue for the budget gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn price_lookup_order_exact_then_provider_then_bare() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.set_rate("m", rate(3_000_000)).await.unwrap();
+        store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+        // Exact qualified beats the bare-name rate.
+        assert_eq!(
+            store
+                .record_usage(&priced_record("paid", "paid/m"))
+                .await
+                .unwrap(),
+            1_000_000
+        );
+        // Bare served id resolves provider/bare before bare.
+        assert_eq!(
+            store
+                .record_usage(&priced_record("paid", "m"))
+                .await
+                .unwrap(),
+            1_000_000
+        );
+        // A different provider falls back to the bare-name rate.
+        assert_eq!(
+            store
+                .record_usage(&priced_record("other", "other/m"))
+                .await
+                .unwrap(),
+            3_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn declared_price_micros_prices_usage_without_persisting() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.set_declared_rates(HashMap::from([("paid/m".to_string(), rate(2_000_000))]));
+        assert_eq!(
+            store
+                .record_usage(&priced_record("paid", "paid/m"))
+                .await
+                .unwrap(),
+            2_000_000,
+            "a stated price must price usage even with no persisted rate"
+        );
+        // Declared prices are not seeded into the rates table and are
+        // not advertised as persisted operator rates.
+        assert!(store.get_rates().await.unwrap().is_empty());
+        // Replacing the declared map removes the price again.
+        store.set_declared_rates(HashMap::new());
+        assert_eq!(
+            store
+                .record_usage(&priced_record("paid", "paid/m"))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(store.unpriced.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn pricing_precedence_persisted_then_declared_then_frontier() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        // Declared price for a frontier-named model beats the
+        // embedded default (gpt-4o frontier prompt is 2_500_000).
+        store.set_declared_rates(HashMap::from([(
+            "openai/gpt-4o".to_string(),
+            rate(100_000),
+        )]));
+        assert_eq!(
+            store
+                .record_usage(&priced_record("openai", "openai/gpt-4o"))
+                .await
+                .unwrap(),
+            100_000
+        );
+        // A persisted operator rate beats the declared price.
+        store
+            .set_rate("openai/gpt-4o", rate(200_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .record_usage(&priced_record("openai", "openai/gpt-4o"))
+                .await
+                .unwrap(),
+            200_000
+        );
+        // With neither stated, the frontier default still estimates.
+        let fresh = SqliteStore::open_in_memory().await.unwrap();
+        assert_eq!(
+            fresh
+                .record_usage(&priced_record("openai", "openai/gpt-4o"))
+                .await
+                .unwrap(),
+            2_500_000
+        );
+    }
+
+    #[tokio::test]
+    async fn declared_zero_price_is_priced_free_not_unpriced() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.set_declared_rates(HashMap::from([("freeprov/m".to_string(), rate(0))]));
+        assert_eq!(
+            store
+                .record_usage(&priced_record("freeprov", "freeprov/m"))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store.unpriced.load(Ordering::Relaxed),
+            0,
+            "a stated zero price is known-free, not unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_rate_write_through_and_cache_loads_at_open() {
+        let (path, dir) = temp_db("rates-cache");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+            // Write-through: the very next record prices at the new
+            // rate without a restart.
+            assert_eq!(
+                store
+                    .record_usage(&priced_record("paid", "paid/m"))
+                    .await
+                    .unwrap(),
+                1_000_000
+            );
+            store.set_rate("paid/m", rate(4_000_000)).await.unwrap();
+            assert_eq!(
+                store
+                    .record_usage(&priced_record("paid", "paid/m"))
+                    .await
+                    .unwrap(),
+                4_000_000
+            );
+            store.flush().await;
+        }
+        // Reopen: the cache loads persisted rates at open.
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(
+            reopened
+                .record_usage(&priced_record("paid", "paid/m"))
+                .await
+                .unwrap(),
+            4_000_000
+        );
+        assert_eq!(
+            reopened.get_rates().await.unwrap()["paid/m"],
+            rate(4_000_000)
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn portable_hydration_reloads_rates_cache() {
+        let (path, dir) = temp_db("rates-portable");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+            store.flush().await;
+        }
+        // Hydration replaces the in-memory image; pricing must see
+        // the hydrated rates, not the empty pre-hydration cache.
+        let portable = SqliteStore::open_portable(&path).unwrap();
+        assert_eq!(
+            portable
+                .record_usage(&priced_record("paid", "paid/m"))
+                .await
+                .unwrap(),
+            1_000_000
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }
