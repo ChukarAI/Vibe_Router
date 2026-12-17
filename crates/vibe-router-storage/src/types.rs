@@ -350,6 +350,13 @@ pub struct ModelUsageAggregate {
     pub success_rate: f64,
     /// Non-cached recorded outcomes in the window.
     pub samples: u64,
+    /// Recorded outcomes in the window that succeeded (2xx) — the
+    /// denominator behind `latency_p50_ms`. Latency evidence floors
+    /// count this, not `samples`. `#[serde(default)]` keeps
+    /// aggregates serialized before this field existed readable
+    /// (as zero successes: no latency evidence, never invented).
+    #[serde(default)]
+    pub success_samples: u64,
 }
 
 /// Cost for one dimension of a breakdown.

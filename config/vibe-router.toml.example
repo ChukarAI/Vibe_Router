@@ -10,8 +10,10 @@ api_keys = []
 # Or read acceptable keys from environment variable names:
 # api_key_env = ["VIBE_ROUTER_API_KEY"]
 log_dir = "logs"
-# Order combo candidates by measured latency (p50, >=5 samples; unmeasured
-# candidates keep their relative order). Opt-in; default false.
+# Order combo candidates by measured latency (p50 over trailing 24h,
+# >=5 success samples; unmeasured candidates keep their relative order).
+# Stats refresh every 60s in the background while this or auto_combos is
+# on; stats older than 2h are treated as absent. Opt-in; default false.
 # combo_latency_ordering = false
 
 [storage]
@@ -34,6 +36,11 @@ connect_timeout_ms = 60000
 first_chunk_timeout_ms = 180000
 # Allowed idle time between subsequent streaming chunks before aborting (ms).
 stall_timeout_ms = 300000
+# Opt-in cap on one stream's total lifetime from open (ms). Omit = no cap:
+# a trickling stream inside the stall timeout may run indefinitely. When set,
+# a stream still open at the deadline is cut with an error event (no [DONE]).
+# Distinct from request_budget_ms, which never kills an opened stream.
+# stream_total_timeout_ms = 600000
 
 # Same-candidate automatic retries before falling over to the next provider.
 [strategy.retry.by_status.502]

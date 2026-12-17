@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -236,7 +236,7 @@ pub async fn chat_completions(
     if let Some(key) = &cache_key {
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "cache HIT");
-            record_cache_hit(&state, &requested_model, false, hit.usage, role.clone()).await;
+            record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
             let mut resp = (StatusCode::OK, Json(hit.body)).into_response();
             attach_telemetry_headers(&mut resp, 0, 0, true, "cache");
             return resp;
@@ -246,7 +246,7 @@ pub async fn chat_completions(
     if let Some(key) = &stream_cache_key {
         if let Some(hit) = state.cache.get_stream(key) {
             tracing::info!(model = %requested_model, "stream cache HIT");
-            record_cache_hit(&state, &requested_model, true, hit.usage, role.clone()).await;
+            record_cache_hit(&state, &requested_model, true, hit.usage, role.clone());
             let stream = futures_util::stream::iter(
                 hit.frames
                     .into_iter()
@@ -407,7 +407,9 @@ pub async fn chat_completions(
             // aggregates can exclude non-upstream evidence
             // (daily-budget 429s) instead of demoting the model.
             rec.error_code = Some(err.code().to_string());
-            state.record_usage(rec).await;
+            // Deferred: the error response carries no priced cost
+            // header, so it must not wait on storage.
+            state.record_usage_deferred(rec);
             error_response(&err)
         }
     }
@@ -487,7 +489,7 @@ pub async fn anthropic_messages(
     if let Some(key) = &cache_key {
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "Anthropic cache HIT");
-            record_cache_hit(&state, &requested_model, false, hit.usage, role.clone()).await;
+            record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
             let anthropic_resp =
                 vibe_router_translate::openai_to_anthropic_response(&hit.body, &requested_model);
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
@@ -679,7 +681,7 @@ pub async fn anthropic_messages(
                 role,
             );
             rec.error_code = Some(err.code().to_string());
-            state.record_usage(rec).await;
+            state.record_usage_deferred(rec);
             anthropic_error_for(&err)
         }
     }
@@ -733,8 +735,11 @@ pub(crate) fn check_auth_anthropic(
 
 /// Record a cache hit as a zero-cost usage row so dashboards and totals reflect
 /// cached traffic. `cached = true` keeps it distinct from a reported upstream
-/// response, and pricing forces cost to zero.
-async fn record_cache_hit(
+/// response, and pricing forces cost to zero. Deferred (bounded
+/// spawn): the response's cost header is hardcoded 0, so awaiting
+/// storage would only put store latency on the cache-hit path —
+/// the fastest path there is.
+fn record_cache_hit(
     state: &Arc<AppState>,
     requested: &str,
     streamed: bool,
@@ -755,7 +760,7 @@ async fn record_cache_hit(
         role,
         ..vibe_router_storage::UsageRecord::default()
     };
-    let _ = state.record_usage(rec).await;
+    state.record_usage_deferred(rec);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -860,11 +865,7 @@ fn tokio_stream_from_receiver(
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx).map(|opt| opt.map(Ok)))
 }
 
-/// Trailing window for the measured aggregates advertised on
-/// `GET /v1/models` (`latency_p50_ms`, `success_rate`, `samples`).
-/// 24h is long enough to smooth a handful of calls and short enough
-/// that a model which degraded today stops looking healthy tomorrow.
-pub(crate) const MODEL_AGGREGATE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) use crate::state::MODEL_AGGREGATE_WINDOW;
 
 /// `GET /v1/models` — every addressable id: concrete provider/model entries
 /// plus combo names, exactly what resolution accepts.
@@ -874,7 +875,8 @@ pub(crate) const MODEL_AGGREGATE_WINDOW: Duration = Duration::from_secs(24 * 60 
 /// value: `context_length`, `max_output`, `supports_tools`, `free`,
 /// `price_micros {prompt, completion}` (per million tokens),
 /// `tier` / `quality_score` / `quality_source` (stated quality only),
-/// `latency_p50_ms` / `success_rate` / `samples` (measured over the
+/// `latency_p50_ms` / `success_rate` / `samples` / `success_samples`
+/// (measured over the
 /// trailing 24h of recorded usage; all null with no samples), and
 /// `rpm_used` / `rpm_limit` / `observed_limit` (live rate-limit state,
 /// previously admin-only). `effort_levels` and combo `models` keep their
@@ -962,23 +964,9 @@ pub async fn models(
         .await
         .unwrap_or_default();
     // Offer the measured aggregates to the registry for auto-combo
-    // member ordering (throttled inside; ordering only, never a
-    // routing gate).
-    registry.refresh_measured_stats(
-        aggregates
-            .iter()
-            .map(|(id, a)| {
-                (
-                    id.clone(),
-                    vibe_router_core::MeasuredStats {
-                        success_rate: a.success_rate,
-                        latency_p50_ms: a.latency_p50_ms,
-                        samples: a.samples,
-                    },
-                )
-            })
-            .collect(),
-    );
+    // member ordering and combo latency ordering (throttled
+    // inside; ordering only, never a routing gate).
+    state.feed_measured_stats(&aggregates);
     let health: HashMap<String, vibe_router_health::ModelHealth> = state
         .health
         .snapshot()
@@ -1028,6 +1016,11 @@ pub async fn models(
                 "latency_p50_ms": aggregate.and_then(|a| a.latency_p50_ms),
                 "success_rate": aggregate.map(|a| a.success_rate),
                 "samples": aggregate.map(|a| a.samples),
+                // Additive: successes behind latency_p50_ms, so a
+                // client can apply the same evidence floor the
+                // router does. `samples`/`success_rate` semantics
+                // are unchanged.
+                "success_samples": aggregate.map(|a| a.success_samples),
                 "rpm_used": model_health.map(|h| h.rpm_used),
                 // 0 in the tracker means "no configured limit": unknown
                 // on the wire, not a limit of zero.

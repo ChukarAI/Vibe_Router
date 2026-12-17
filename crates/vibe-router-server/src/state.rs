@@ -17,7 +17,7 @@
 //! world, not about the config file.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,7 +27,9 @@ use vibe_router_core::{HardwareProfile, ModelRegistry, RuntimeProfile};
 use vibe_router_health::HealthState;
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyTag, Registry};
 use vibe_router_routing::{BudgetGate, Policy, Router};
-use vibe_router_storage::{ProxyRecord, Rates, SqliteStore, StorageBackend, Store, UsageRecord};
+use vibe_router_storage::{
+    ModelUsageAggregate, ProxyRecord, Rates, SqliteStore, StorageBackend, Store, UsageRecord,
+};
 
 /// The monomorphized router for this binary.
 pub type AppRouter = Router<Registry, HealthState, ConfigClassifier, HttpUpstream>;
@@ -73,7 +75,37 @@ pub struct AppState {
     /// router rebuilds so a config reload updates the cap in place
     /// and the spend cache survives.
     pub budget: Arc<DailyBudget>,
+    /// Whether the periodic measured-stats feed should run:
+    /// `server.combo_latency_ordering` or `server.auto_combos`
+    /// (both order by measured stats; with both off the feed is
+    /// pure waste). Updated on config reload so toggling either
+    /// switch takes effect without a restart.
+    measured_stats_feed_enabled: AtomicBool,
+    /// Bound on in-flight deferred usage records (cache-hit and
+    /// error paths; see [`AppState::record_usage_deferred`]).
+    deferred_records: Arc<tokio::sync::Semaphore>,
+    /// Deferred records dropped because the bound above was full.
+    deferred_records_dropped: AtomicU64,
 }
+
+/// Trailing window for the measured aggregates advertised on
+/// `GET /v1/models` and fed to the registry for ordering
+/// (`latency_p50_ms`, `success_rate`, `samples`). 24h is long
+/// enough to smooth a handful of calls and short enough that a
+/// model which degraded today stops looking healthy tomorrow.
+pub(crate) const MODEL_AGGREGATE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Maximum deferred usage records in flight at once. The cache-hit
+/// and error paths spawn their record instead of awaiting storage
+/// (their cost header is hardcoded 0 / absent, so nothing on the
+/// response needs the write); without a bound, a wedged store
+/// would accumulate one parked task per request forever. At the
+/// bound, further deferred records are dropped with a (throttled)
+/// warning — losing a zero-cost cache row or an error row under
+/// storage failure beats unbounded task growth. Completed spawns
+/// record exactly once; the shutdown writer-queue flush covers
+/// rows that reached storage.
+const MAX_DEFERRED_RECORDS: usize = 256;
 
 /// The daily-budget gate: operator cap plus a cached spend total.
 ///
@@ -499,6 +531,11 @@ impl AppState {
             hardware_profile,
             allow_local_upstreams: AtomicBool::new(cfg.server.allow_local_upstreams),
             budget,
+            measured_stats_feed_enabled: AtomicBool::new(
+                cfg.server.combo_latency_ordering || cfg.server.auto_combos,
+            ),
+            deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
+            deferred_records_dropped: AtomicU64::new(0),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -562,6 +599,95 @@ impl AppState {
         cost
     }
 
+    /// Record a usage row off the response path, bounded.
+    ///
+    /// For records whose response carries no priced cost — cache
+    /// hits (cost header hardcoded 0) and routed errors (no cost
+    /// header) — awaiting storage only adds store latency (or a
+    /// wedged store's hang) to a response that is already fully
+    /// determined. The record spawns instead; at most
+    /// [`MAX_DEFERRED_RECORDS`] may be in flight, beyond which
+    /// the record is dropped with a throttled warning rather
+    /// than queueing tasks without bound under storage failure.
+    /// A spawned record runs exactly once, priced and folded
+    /// into the budget cache exactly like an awaited one.
+    /// Non-streaming success keeps the awaited
+    /// [`AppState::record_usage`]: its cost header needs the
+    /// priced figure. Must be called from within the tokio
+    /// runtime (it spawns); both call sites are request handlers.
+    pub fn record_usage_deferred(self: &Arc<Self>, rec: UsageRecord) {
+        let permit = match self.deferred_records.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let dropped = self
+                    .deferred_records_dropped
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                if dropped == 1 || dropped % 100 == 0 {
+                    tracing::warn!(
+                        dropped,
+                        bound = MAX_DEFERRED_RECORDS,
+                        "deferred usage records at bound (storage slow or wedged?); dropping cache-hit/error rows"
+                    );
+                }
+                return;
+            }
+        };
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            state.record_usage(rec).await;
+        });
+    }
+
+    /// Offer measured aggregates to the registry for auto-combo
+    /// member ordering and combo latency ordering. One conversion
+    /// shared by every feed (`GET /v1/models`,
+    /// `GET /v1/assignment`, the periodic background refresh) so
+    /// the surfaces cannot drift. Throttled inside the registry.
+    pub fn feed_measured_stats(&self, aggregates: &HashMap<String, ModelUsageAggregate>) {
+        self.registry.refresh_measured_stats(
+            aggregates
+                .iter()
+                .map(|(id, a)| {
+                    (
+                        id.clone(),
+                        vibe_router_core::MeasuredStats {
+                            success_rate: a.success_rate,
+                            latency_p50_ms: a.latency_p50_ms,
+                            samples: a.samples,
+                            success_samples: a.success_samples,
+                        },
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    /// Periodic measured-stats refresh for the serve loop.
+    /// Without it, enabling `combo_latency_ordering` (or relying
+    /// on auto-combo member ordering) in a deployment where
+    /// nobody lists `/v1/models` or reads `/v1/assignment` was a
+    /// permanent no-op: the stats were only ever fed as a side
+    /// effect of those reads. No-op unless ordering or
+    /// auto-combos is enabled; a storage error is non-fatal
+    /// (logged, previous stats stand until they expire).
+    pub async fn refresh_measured_stats(&self) {
+        if !self.measured_stats_feed_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        match self
+            .backend
+            .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
+            .await
+        {
+            Ok(aggregates) => self.feed_measured_stats(&aggregates),
+            Err(e) => {
+                tracing::warn!("measured-stats refresh failed, keeping previous stats: {e}")
+            }
+        }
+    }
+
     /// Rebuild from fresh config: auth re-resolved, rate limits re-applied,
     /// registry reloaded in place (the transport and router both point at
     /// that one Arc), then the router swapped so classifier rules and policy
@@ -573,6 +699,10 @@ impl AppState {
         *self.roles.write() = cfg.roles.clone();
         self.allow_local_upstreams
             .store(cfg.server.allow_local_upstreams, Ordering::Relaxed);
+        self.measured_stats_feed_enabled.store(
+            cfg.server.combo_latency_ordering || cfg.server.auto_combos,
+            Ordering::Relaxed,
+        );
         self.budget.set_cap(cfg.limits.daily_budget_micros);
         self.registry.reload(cfg);
         self.refresh_declared_rates();
@@ -667,6 +797,10 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
         chunk_stall_timeout: Duration::from_millis(cfg.strategy.stall_timeout_ms),
         default_retry_delay: DEFAULT_RETRY_DELAY,
         combo_latency_ordering: cfg.server.combo_latency_ordering,
+        stream_total_timeout: cfg
+            .strategy
+            .stream_total_timeout_ms
+            .map(Duration::from_millis),
     }
 }
 
@@ -1060,12 +1194,19 @@ mod tests {
 
     use vibe_router_storage::{BackendError, BackendResult};
 
-    /// Spend-only stub backend: queued results, call count, delay.
+    /// Stub backend: queued spend results, call count, delay, a
+    /// gateable usage recorder, and canned aggregates.
     struct StubBackend {
         queue: Mutex<VecDeque<Result<u64, ()>>>,
         calls: AtomicUsize,
         delay: Mutex<Duration>,
         entered: AtomicBool,
+        /// Usage records that completed `record_usage`.
+        recorded: Mutex<Vec<UsageRecord>>,
+        /// While false, `record_usage` blocks (a wedged store).
+        record_released: AtomicBool,
+        record_entered: AtomicBool,
+        aggregates: Mutex<HashMap<String, ModelUsageAggregate>>,
     }
 
     impl StubBackend {
@@ -1075,6 +1216,10 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 delay: Mutex::new(Duration::ZERO),
                 entered: AtomicBool::new(false),
+                recorded: Mutex::new(Vec::new()),
+                record_released: AtomicBool::new(true),
+                record_entered: AtomicBool::new(false),
+                aggregates: Mutex::new(HashMap::new()),
             })
         }
 
@@ -1142,8 +1287,13 @@ mod tests {
         async fn delete_proxy(&self, _id: &str) -> BackendResult<bool> {
             unimplemented!()
         }
-        async fn record_usage(&self, _stat: &UsageRecord) -> BackendResult<u64> {
-            unimplemented!()
+        async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64> {
+            self.record_entered.store(true, Ordering::Relaxed);
+            while !self.record_released.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.recorded.lock().push(stat.clone());
+            Ok(0)
         }
         async fn get_usage_metrics(
             &self,
@@ -1154,7 +1304,7 @@ mod tests {
             &self,
             _window: Duration,
         ) -> BackendResult<HashMap<String, vibe_router_storage::ModelUsageAggregate>> {
-            unimplemented!()
+            Ok(self.aggregates.lock().clone())
         }
         async fn get_cost_breakdown(&self) -> BackendResult<vibe_router_storage::CostBreakdown> {
             unimplemented!()
@@ -1350,5 +1500,125 @@ mod tests {
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 2);
         assert_eq!(cached_spend(&budget), Some(50));
+    }
+
+    /// AppState over a stub backend (in-memory storage path,
+    /// no discovery), for deferred-record and stats-feed tests.
+    async fn state_with_stub(stub: &Arc<StubBackend>) -> Arc<AppState> {
+        let mut cfg = AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        state.backend = stub.as_backend();
+        Arc::new(state)
+    }
+
+    #[tokio::test]
+    async fn deferred_record_does_not_wait_on_blocked_store_and_lands_once() {
+        // Cache-hit/error records spawn instead of awaiting
+        // storage: the call returns while the store is wedged,
+        // and the record still lands exactly once when it frees.
+        let stub = StubBackend::new(vec![]);
+        stub.record_released.store(false, Ordering::Relaxed);
+        let state = state_with_stub(&stub).await;
+        let rec = UsageRecord {
+            requested_model: "good/m".into(),
+            served_model: "cache".into(),
+            provider: "cache".into(),
+            cached: true,
+            ..Default::default()
+        };
+        // Synchronous spawn: returns despite the blocked store.
+        state.record_usage_deferred(rec);
+        for _ in 0..100 {
+            if stub.record_entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(stub.record_entered.load(Ordering::Relaxed));
+        assert!(stub.recorded.lock().is_empty(), "still blocked in store");
+        stub.record_released.store(true, Ordering::Relaxed);
+        for _ in 0..100 {
+            if !stub.recorded.lock().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let recorded = stub.recorded.lock();
+        assert_eq!(recorded.len(), 1, "exactly once");
+        assert!(recorded[0].cached);
+    }
+
+    #[tokio::test]
+    async fn deferred_record_drops_at_bound_instead_of_queueing() {
+        // At the in-flight bound, further deferred records drop
+        // (counted) rather than accumulating parked tasks behind
+        // a wedged store.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let _permits = state
+            .deferred_records
+            .clone()
+            .acquire_many_owned(MAX_DEFERRED_RECORDS as u32)
+            .await
+            .unwrap();
+        state.record_usage_deferred(UsageRecord::default());
+        assert_eq!(state.deferred_records_dropped.load(Ordering::Relaxed), 1);
+        assert!(
+            !stub.record_entered.load(Ordering::Relaxed),
+            "dropped record never reaches storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_measured_stats_feeds_only_when_enabled() {
+        use vibe_router_core::ModelRegistry as _;
+        let stub = StubBackend::new(vec![]);
+        stub.aggregates.lock().insert(
+            "good/m".to_string(),
+            ModelUsageAggregate {
+                model: "good/m".into(),
+                latency_p50_ms: Some(90),
+                success_rate: 0.8,
+                samples: 10,
+                success_samples: 8,
+            },
+        );
+        let state = state_with_stub(&stub).await;
+        // Minimal config: auto_combos defaults on, so the feed is
+        // enabled and the periodic refresh populates the registry
+        // with no /v1/models or /v1/assignment read involved.
+        state.refresh_measured_stats().await;
+        let stats = state
+            .registry
+            .measured_stats("good/m")
+            .expect("background refresh fed the registry");
+        assert_eq!(stats.success_samples, 8);
+        assert_eq!(stats.latency_p50_ms, Some(90));
+
+        // Both switches off: the refresh is a no-op and does not
+        // clear or replace existing stats.
+        let stub2 = StubBackend::new(vec![]);
+        let state2 = state_with_stub(&stub2).await;
+        state2
+            .measured_stats_feed_enabled
+            .store(false, Ordering::Relaxed);
+        stub2.aggregates.lock().insert(
+            "good/m".to_string(),
+            ModelUsageAggregate {
+                model: "good/m".into(),
+                latency_p50_ms: Some(90),
+                success_rate: 1.0,
+                samples: 5,
+                success_samples: 5,
+            },
+        );
+        state2.refresh_measured_stats().await;
+        assert!(
+            state2.registry.measured_stats("good/m").is_none(),
+            "disabled feed must not populate stats"
+        );
     }
 }

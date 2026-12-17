@@ -252,7 +252,7 @@ where
         }
 
         // Latency ordering (opt-in): combo chains only, measured
-        // candidates (≥5 samples with a p50) first by ascending p50,
+        // candidates (≥5 success samples with a p50) first by ascending p50,
         // unmeasured candidates keep their relative order after them.
         // Ordering never drops a candidate.
         if self.policy.combo_latency_ordering && is_chain && candidates.len() > 1 {
@@ -528,6 +528,7 @@ where
             first_chunk_timeout: self.policy.first_chunk_timeout,
             chunk_stall_timeout: self.policy.chunk_stall_timeout,
             deadline: Some(deadline),
+            stream_total_timeout: self.policy.stream_total_timeout,
         };
 
         let mut failures = 0u32;
@@ -728,13 +729,17 @@ fn request_has_image(body: &serde_json::Value) -> bool {
     })
 }
 
-/// Minimum measured samples before a candidate's p50 may move it.
-/// Below this the figure is anecdote, not evidence.
-const LATENCY_ORDER_MIN_SAMPLES: u64 = 5;
+/// Minimum measured *success* samples before a candidate's p50
+/// may move it. The p50 is computed over successes only, so the
+/// floor counts successes: four failures plus one fast success is
+/// one latency sample, not five, and must not order first. Below
+/// this the figure is anecdote, not evidence.
+const LATENCY_ORDER_MIN_SUCCESS_SAMPLES: u64 = 5;
 
-/// Stable latency ordering: measured candidates (enough samples and
-/// a p50) first by ascending p50 — equal p50s keep declared order —
-/// then every unmeasured candidate in its original relative order.
+/// Stable latency ordering: measured candidates (enough success
+/// samples and a p50) first by ascending p50 — equal p50s keep
+/// declared order — then every unmeasured candidate in its
+/// original relative order.
 fn order_by_measured_latency(
     candidates: Vec<Candidate>,
     stats: impl Fn(&str) -> Option<vibe_router_core::MeasuredStats>,
@@ -743,10 +748,12 @@ fn order_by_measured_latency(
     let mut unmeasured: Vec<Candidate> = Vec::new();
     for cand in candidates {
         match stats(&cand.model) {
-            Some(s) if s.samples >= LATENCY_ORDER_MIN_SAMPLES => match s.latency_p50_ms {
-                Some(p50) => measured.push((p50, cand)),
-                None => unmeasured.push(cand),
-            },
+            Some(s) if s.success_samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES => {
+                match s.latency_p50_ms {
+                    Some(p50) => measured.push((p50, cand)),
+                    None => unmeasured.push(cand),
+                }
+            }
             _ => unmeasured.push(cand),
         }
     }

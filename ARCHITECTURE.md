@@ -256,7 +256,7 @@ guessed value:
 | `supports_vision` | Stated tri-state, same discipline as `supports_tools`. Only an explicit `false` is evidence of absence; the capability filter skips stated-incapable candidates for tool/image requests and never skips an unknown (with a safety valve: filtering that would empty the chain keeps the original list). |
 | `free` | Explicit free/keyless statement, or derived from a known price (both sides zero). A `:free` id suffix alone is not a pricing claim. Combo = true only when all members are known-free, false when any is known-paid. |
 | `price_micros {prompt, completion}` | Per million tokens. Explicitly persisted rate wins, then catalog/config/storage declaration. Embedded default rates are cost-estimation fallbacks and are never advertised. Combo = the shared price only when all members agree. |
-| `latency_p50_ms`, `success_rate`, `samples` | Measured over the trailing 24h of recorded usage (final outcomes; p50 over successes). Cache hits and daily-budget-exceeded rows are excluded — neither contacted the model, so neither is upstream evidence. All null with no samples. Combo/alias aggregates describe requests addressed to that id. |
+| `latency_p50_ms`, `success_rate`, `samples`, `success_samples` | Measured over the trailing 24h of recorded usage (final outcomes; p50 over successes, `success_samples` is the count behind it — latency evidence floors count successes, not total samples). Cache hits and daily-budget-exceeded rows are excluded — neither contacted the model, so neither is upstream evidence. All null with no samples. Combo/alias aggregates describe requests addressed to that id. |
 | `rpm_used`, `rpm_limit`, `observed_limit` | Live health state on the client surface. `rpm_limit` null = no configured limit; combo entries are null because member quotas are separate. |
 
 Catalog overlays fill only fields a declared model left unknown; a
@@ -277,9 +277,13 @@ and a setup with no usable metadata falls back to it entirely, so
 metadata-free deployments behave exactly as before.
 
 Measured evidence has a sample floor: an aggregate with fewer than
-5 samples is treated as unknown in ranking (the same floor the
-latency ordering uses), so a single lucky success cannot outrank a
-flagship and a single failure cannot activate ranking on its own.
+5 samples is treated as unknown in ranking, and latency evidence
+needs 5 *success* samples (the p50 is computed over successes, so
+four failures plus one fast success is not a fast model) — the same
+floor the latency ordering uses. A single lucky success cannot
+outrank a flagship and a single failure cannot activate ranking on
+its own. An assignment read also feeds its aggregates to the
+registry's measured-stats ordering, like a models listing does.
 Roles are ranked independently with no exclusion — boss and debug
 use identical keys and normally pick the same model, and other
 roles can collide too. That is known and parked as a product
@@ -441,7 +445,7 @@ noted as such; the rest remain future work.
 | Anthropic `/v1/messages` (in **and** out) | **Implemented.** Full bidirectional tool use, streaming tool calls, and vision; native Anthropic upstreams via configured `format`. |
 | Gemini, Responses-API formats | Later. Translation surface is large; the converter-pair seam is ready. |
 | Key-pool strategies (`round-robin` / `least-loaded` / `weighted`) | **Implemented.** Per-provider multi-key pools with 429 backoff and 401/403 auth-fault retirement. |
-| Combo-level `round-robin` / `sticky` / `fusion` strategies | Later. `fallback` covers the value proposition. Opt-in measured-latency ordering (`server.combo_latency_ordering`, default off; ≥5 samples, unmeasured keep relative order, never drops) is implemented as ordering only, not a strategy. |
+| Combo-level `round-robin` / `sticky` / `fusion` strategies | Later. `fallback` covers the value proposition. Opt-in measured-latency ordering (`server.combo_latency_ordering`, default off; ≥5 success samples, unmeasured keep relative order, never drops; stats fed every 60s in the background while ordering or auto-combos is enabled and expire after 2h unrefreshed) is implemented as ordering only, not a strategy. |
 | Multi-account pools per provider | **Implemented.** See key-pool strategies above. |
 | Cost tracking (micro-dollar pricing) | **Implemented.** Per-request cost from a persisted rate table; cost breakdowns and p50/p95/p99 latency. |
 | Quota tracking / budget enforcement | **Implemented** as a daily spend cap: `limits.daily_budget_micros` (absent = disabled, zero is a config error). At/over the cap (UTC day, recorded spend cached ≤30s) routing restricts to known-free candidates; none available → 429 `daily_budget_exceeded`. Per-key/per-model quotas remain future work. |

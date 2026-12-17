@@ -172,6 +172,17 @@ pub async fn get_assignment(
     } else {
         HashMap::new()
     };
+    // The aggregates just fetched are also the registry's measured
+    // stats feed (auto-combo member ordering + combo latency
+    // ordering): an assignment read must not leave ordering
+    // starved until someone lists /v1/models. Throttled inside
+    // the registry, so this is cheap on repeat reads. Only fed
+    // when actually fetched — a fully configured assignment did
+    // not query storage and must not clear the stats with an
+    // empty map.
+    if any_unconfigured {
+        state.feed_measured_stats(&aggregates);
+    }
     let ready = |id: &str| get_model_status(id, &state) == "ready";
 
     // 1. Boss role (flagship)
@@ -348,7 +359,10 @@ enum Role {
 /// ([`MIN_EVIDENCE_SAMPLES`], the same 5 the latency ordering
 /// uses): below it an aggregate is anecdote, treated as unknown
 /// — one lucky success must not outrank a flagship, and one
-/// failure must not activate ranking on its own.
+/// failure must not activate ranking on its own. Success-rate
+/// evidence counts total samples; *latency* evidence counts
+/// success samples (the p50 is computed over successes only), so
+/// four failures plus one fast success is not a fast model.
 ///
 /// Roles are ranked independently with no exclusion, so boss and
 /// debug (identical keys) normally pick the same model, and code
@@ -357,9 +371,9 @@ enum Role {
 /// strong model is a defensible assignment, and de-duplicating
 /// would force a weaker pick for one role. Do not "fix" the
 /// collision without that decision.
-/// Minimum aggregate samples before success-rate/latency count
-/// as evidence in ranking (matches the driver's latency-ordering
-/// floor).
+/// Minimum aggregate samples before success rate counts as
+/// evidence in ranking, and minimum *success* samples before
+/// latency does (matches the driver's latency-ordering floor).
 const MIN_EVIDENCE_SAMPLES: u64 = 5;
 
 fn ranked_pick(
@@ -382,6 +396,16 @@ fn ranked_pick(
             .get(&m.id)
             .filter(|a| a.samples >= MIN_EVIDENCE_SAMPLES)
     };
+    // Latency evidence is stricter: the p50 rests on successes
+    // only, so it needs the floor in success samples. An
+    // aggregate can be success-rate evidence (≥5 total) without
+    // being latency evidence (e.g. 4 failures + 1 fast success).
+    let latency_evidence = |m: &ModelInfo| {
+        aggregates
+            .get(&m.id)
+            .filter(|a| a.success_samples >= MIN_EVIDENCE_SAMPLES)
+            .and_then(|a| a.latency_p50_ms)
+    };
     let has_quality_evidence = candidates
         .iter()
         .any(|m| m.tier.is_some() || m.quality_score_milli.is_some() || evidence(m).is_some());
@@ -392,7 +416,7 @@ fn ranked_pick(
         }
         Role::Chat => candidates
             .iter()
-            .any(|m| m.tier.is_some() || evidence(m).is_some_and(|a| a.latency_p50_ms.is_some())),
+            .any(|m| m.tier.is_some() || latency_evidence(m).is_some()),
     };
     if !usable {
         return None;
@@ -454,7 +478,7 @@ fn ranked_pick(
                     Some(a) if a.success_rate < 0.5 => 1,
                     _ => 0,
                 };
-                let latency_asc = match agg.and_then(|a| a.latency_p50_ms) {
+                let latency_asc = match latency_evidence(m) {
                     Some(p50) => p50 as i64,
                     None => i64::MAX / 2,
                 };
@@ -600,6 +624,7 @@ mod tests {
             latency_p50_ms: p50,
             success_rate,
             samples: 10,
+            success_samples: 10,
         }
     }
 
@@ -714,6 +739,7 @@ mod tests {
                 latency_p50_ms: Some(10),
                 success_rate: 1.0,
                 samples: 1,
+                success_samples: 1,
             },
         );
         for role in [Role::Boss, Role::Debug, Role::Chat] {
@@ -737,10 +763,75 @@ mod tests {
         );
         // At the floor, the same success rate is evidence and wins.
         aggregates.get_mut("vendor/lucky").unwrap().samples = MIN_EVIDENCE_SAMPLES;
+        aggregates.get_mut("vendor/lucky").unwrap().success_samples = MIN_EVIDENCE_SAMPLES;
         assert_eq!(
             ranked_pick(Role::Boss, &infos, &aggregates, &|_| true, "openai/gpt-4o").as_deref(),
             Some("vendor/lucky")
         );
+    }
+
+    #[test]
+    fn chat_latency_evidence_counts_success_samples_not_total() {
+        // vendor/lucky-fast: 5 samples, 1 success at 10ms. The
+        // p50 rests on that single success, so Chat must not rank
+        // it as the fast model ahead of a candidate whose p50
+        // rests on 5 successes — the old total-samples floor did.
+        let infos = vec![info("vendor/steady"), info("vendor/lucky-fast")];
+        let mut aggregates = HashMap::new();
+        aggregates.insert("vendor/steady".to_string(), agg(Some(200), 1.0));
+        aggregates.insert(
+            "vendor/lucky-fast".to_string(),
+            ModelUsageAggregate {
+                model: "vendor/lucky-fast".into(),
+                latency_p50_ms: Some(10),
+                success_rate: 0.2,
+                samples: 5,
+                success_samples: 1,
+            },
+        );
+        // Tier evidence activates ranking for both equally; only
+        // latency separates them. (success_rate 0.2 also demotes
+        // lucky-fast via success_ok — set it aside by checking
+        // the pure-latency case below too.)
+        let pick = ranked_pick(Role::Chat, &infos, &aggregates, &|_| true, "vendor/steady");
+        assert_eq!(pick.as_deref(), Some("vendor/steady"));
+
+        // Pure latency: success rate decent (3/5) but only 3
+        // success samples behind a 10ms p50 — still not latency
+        // evidence, so steady (5 successes, 200ms) wins.
+        aggregates
+            .get_mut("vendor/lucky-fast")
+            .unwrap()
+            .success_rate = 0.6;
+        aggregates
+            .get_mut("vendor/lucky-fast")
+            .unwrap()
+            .success_samples = 3;
+        let pick = ranked_pick(
+            Role::Chat,
+            &infos,
+            &aggregates,
+            &|_| true,
+            "vendor/lucky-fast",
+        );
+        assert_eq!(
+            pick.as_deref(),
+            Some("vendor/steady"),
+            "3 success samples is not latency evidence"
+        );
+
+        // At 5 success samples the fast p50 is evidence and wins.
+        aggregates.get_mut("vendor/lucky-fast").unwrap().samples = 5;
+        aggregates
+            .get_mut("vendor/lucky-fast")
+            .unwrap()
+            .success_samples = 5;
+        aggregates
+            .get_mut("vendor/lucky-fast")
+            .unwrap()
+            .success_rate = 1.0;
+        let pick = ranked_pick(Role::Chat, &infos, &aggregates, &|_| true, "vendor/steady");
+        assert_eq!(pick.as_deref(), Some("vendor/lucky-fast"));
     }
 
     #[test]

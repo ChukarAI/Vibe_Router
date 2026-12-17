@@ -21,7 +21,14 @@
 //!   * when the request carries a deadline (the client request
 //!     budget), every phase above and every key-rotation attempt is
 //!     additionally capped at the time remaining until it, so one
-//!     `execute` cannot overrun the budget by keys × timeouts.
+//!     `execute` cannot overrun the budget by keys × timeouts. The
+//!     request budget never kills an opened stream;
+//!   * the opt-in total stream timeout
+//!     (`strategy.stream_total_timeout_ms`, absent = disabled) is
+//!     the separate cap that does: measured from stream open, it
+//!     bounds every chunk wait and every forward to the client,
+//!     so a trickling stream — or a slow client backing the pump
+//!     up — cannot hold the stream (and its key slot) past it.
 //!
 //! Redirects are never followed (see `default_client`): a 3xx
 //! surfaces as an ordinary upstream response for the classifier to
@@ -583,10 +590,19 @@ impl HttpUpstream {
         tokio::spawn(pump_stream(
             response,
             tx,
-            first_chunk_budget,
-            req.chunk_stall_timeout,
-            format,
-            req.model.clone(),
+            PumpParams {
+                first_chunk_timeout: first_chunk_budget,
+                stall_timeout: req.chunk_stall_timeout,
+                // The total cap runs from stream open (headers just
+                // received), not from request start: header wait is
+                // already bounded by connect/first-chunk/request
+                // budgets, and charging it here would shorten the
+                // generation allowance by however slow the provider
+                // was to answer.
+                deadline: StreamDeadline::from_timeout(req.stream_total_timeout),
+                format,
+                model: req.model.clone(),
+            },
             completion,
         ));
         (UpstreamResponse::Stream { status, events: rx }, observed)
@@ -975,24 +991,22 @@ impl HttpUpstream {
 /// The wrapper reports the stream's terminal outcome (success, failure, or
 /// client disconnect) through `completion` and releases the key's in-flight
 /// slot on every exit path.
+/// Pump budgets and shape for one opened stream.
+struct PumpParams {
+    first_chunk_timeout: Duration,
+    stall_timeout: Duration,
+    deadline: StreamDeadline,
+    format: WireFormat,
+    model: String,
+}
+
 async fn pump_stream(
     response: reqwest::Response,
     tx: mpsc::Sender<StreamEvent>,
-    first_chunk_timeout: Duration,
-    stall_timeout: Duration,
-    format: WireFormat,
-    model: String,
+    params: PumpParams,
     completion: Option<Arc<StreamCompletion>>,
 ) {
-    let outcome = pump_stream_inner(
-        response,
-        tx,
-        first_chunk_timeout,
-        stall_timeout,
-        format,
-        model,
-    )
-    .await;
+    let outcome = pump_stream_inner(response, tx, params).await;
     if let Some(c) = &completion {
         match outcome {
             PumpOutcome::Done => c.success(),
@@ -1077,37 +1091,53 @@ fn is_error_payload(data: &str) -> bool {
 async fn pump_stream_inner(
     mut response: reqwest::Response,
     tx: mpsc::Sender<StreamEvent>,
-    first_chunk_timeout: Duration,
-    stall_timeout: Duration,
-    format: WireFormat,
-    model: String,
+    params: PumpParams,
 ) -> PumpOutcome {
+    let PumpParams {
+        first_chunk_timeout,
+        stall_timeout,
+        deadline,
+        format,
+        model,
+    } = params;
     let mut decoder = SseDecoder::default();
     let mut anth_stream = vibe_router_translate::AnthropicToOpenAiStream::new(model);
     let mut verdict = StreamVerdict::default();
     let mut first = true;
     loop {
-        let budget = if first {
+        // Per-chunk wait is the phase timeout capped at the
+        // total deadline's remainder: a trickling stream that
+        // never stalls still dies at the cap.
+        let budget = deadline.cap(if first {
             first_chunk_timeout
         } else {
             stall_timeout
-        };
+        });
         let next = tokio::time::timeout(budget, response.chunk()).await;
         let chunk = match next {
             Err(_) => {
-                let _ = tx
-                    .send(StreamEvent::Error(if first {
+                if deadline.expired() {
+                    return total_timeout_kill(&tx, deadline).await;
+                }
+                send_terminal(
+                    &tx,
+                    StreamEvent::Error(if first {
                         "upstream sent no data before the first-chunk timeout".to_string()
                     } else {
                         "upstream stream stalled past the chunk timeout".to_string()
-                    }))
-                    .await;
+                    }),
+                    deadline,
+                )
+                .await;
                 return PumpOutcome::Failed { timeout: true };
             }
             Ok(Err(e)) => {
-                let _ = tx
-                    .send(StreamEvent::Error(format!("upstream read failed: {e}")))
-                    .await;
+                send_terminal(
+                    &tx,
+                    StreamEvent::Error(format!("upstream read failed: {e}")),
+                    deadline,
+                )
+                .await;
                 return PumpOutcome::Failed { timeout: false };
             }
             Ok(Ok(None)) => break,
@@ -1122,18 +1152,26 @@ async fn pump_stream_inner(
                 // delta must not end the stream early.
                 let is_stop = ev.event.as_deref() == Some("message_stop");
                 for openai_chunk in anth_stream.push(&ev.data) {
-                    if forward(&tx, openai_chunk).await.is_err() {
-                        return PumpOutcome::Abandoned;
+                    match forward(&tx, openai_chunk, deadline).await {
+                        Ok(()) => {}
+                        Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                        Err(ForwardError::TotalTimeout) => {
+                            return total_timeout_kill(&tx, deadline).await;
+                        }
                     }
                 }
                 if is_stop {
                     // `message_stop` is terminal in Anthropic's protocol:
                     // the stream is complete now, even if the upstream
                     // keeps the connection open afterwards.
-                    if forward(&tx, "[DONE]".to_string()).await.is_err() {
-                        return PumpOutcome::Abandoned;
+                    match forward(&tx, "[DONE]".to_string(), deadline).await {
+                        Ok(()) => {}
+                        Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                        Err(ForwardError::TotalTimeout) => {
+                            return total_timeout_kill(&tx, deadline).await;
+                        }
                     }
-                    let _ = tx.send(StreamEvent::Done).await;
+                    send_terminal(&tx, StreamEvent::Done, deadline).await;
                     // Terminal marker, but an error event earlier in
                     // the stream still makes the verdict a failure.
                     return if verdict.saw_error {
@@ -1142,16 +1180,23 @@ async fn pump_stream_inner(
                         PumpOutcome::Done
                     };
                 }
-            } else if forward(&tx, ev.data).await.is_err() {
-                return PumpOutcome::Abandoned;
+            } else {
+                match forward(&tx, ev.data, deadline).await {
+                    Ok(()) => {}
+                    Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                    Err(ForwardError::TotalTimeout) => {
+                        return total_timeout_kill(&tx, deadline).await;
+                    }
+                }
             }
         }
         if decoder.overflowed() {
-            let _ = tx
-                .send(StreamEvent::Error(
-                    "upstream SSE stream exceeded the buffer cap".to_string(),
-                ))
-                .await;
+            send_terminal(
+                &tx,
+                StreamEvent::Error("upstream SSE stream exceeded the buffer cap".to_string()),
+                deadline,
+            )
+            .await;
             return PumpOutcome::Failed { timeout: false };
         }
     }
@@ -1159,12 +1204,22 @@ async fn pump_stream_inner(
         verdict.observe(format, ev.event.as_deref(), &ev.data);
         if format == WireFormat::Anthropic {
             for openai_chunk in anth_stream.push(&ev.data) {
-                if forward(&tx, openai_chunk).await.is_err() {
-                    return PumpOutcome::Abandoned;
+                match forward(&tx, openai_chunk, deadline).await {
+                    Ok(()) => {}
+                    Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                    Err(ForwardError::TotalTimeout) => {
+                        return total_timeout_kill(&tx, deadline).await;
+                    }
                 }
             }
-        } else if forward(&tx, ev.data).await.is_err() {
-            return PumpOutcome::Abandoned;
+        } else {
+            match forward(&tx, ev.data, deadline).await {
+                Ok(()) => {}
+                Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                Err(ForwardError::TotalTimeout) => {
+                    return total_timeout_kill(&tx, deadline).await;
+                }
+            }
         }
     }
     if format == WireFormat::Anthropic && verdict.content_chunks > 0 {
@@ -1173,8 +1228,12 @@ async fn pump_stream_inner(
         // is not silently lost. Skipped for an empty stream: there is
         // no completion to attach usage to.
         for openai_chunk in anth_stream.finish() {
-            if forward(&tx, openai_chunk).await.is_err() {
-                return PumpOutcome::Abandoned;
+            match forward(&tx, openai_chunk, deadline).await {
+                Ok(()) => {}
+                Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                Err(ForwardError::TotalTimeout) => {
+                    return total_timeout_kill(&tx, deadline).await;
+                }
             }
         }
     }
@@ -1185,22 +1244,131 @@ async fn pump_stream_inner(
             // event was forwarded verbatim, the client already has
             // the provider's own error payload; only the health
             // verdict changes.)
-            let _ = tx
-                .send(StreamEvent::Error(
-                    "upstream stream ended without any content".to_string(),
-                ))
-                .await;
+            send_terminal(
+                &tx,
+                StreamEvent::Error("upstream stream ended without any content".to_string()),
+                deadline,
+            )
+            .await;
         } else {
-            let _ = tx.send(StreamEvent::Done).await;
+            send_terminal(&tx, StreamEvent::Done, deadline).await;
         }
         return PumpOutcome::Failed { timeout: false };
     }
-    let _ = tx.send(StreamEvent::Done).await;
+    send_terminal(&tx, StreamEvent::Done, deadline).await;
     PumpOutcome::Done
 }
 
-async fn forward(tx: &mpsc::Sender<StreamEvent>, data: String) -> Result<(), ()> {
-    tx.send(StreamEvent::Chunk(data)).await.map_err(|_| ())
+/// The opt-in total stream deadline (see
+/// `UpstreamRequest::stream_total_timeout`). `None` inside =
+/// disabled, and every operation below is then exactly the
+/// pre-existing unbounded behaviour.
+#[derive(Debug, Clone, Copy)]
+struct StreamDeadline(Option<Instant>);
+
+impl StreamDeadline {
+    fn from_timeout(timeout: Option<Duration>) -> Self {
+        // A cap beyond Instant's range is indistinguishable from
+        // no cap; checked_add keeps an absurd config value from
+        // panicking the pump spawn.
+        Self(timeout.and_then(|t| Instant::now().checked_add(t)))
+    }
+
+    fn remaining(self) -> Option<Duration> {
+        self.0.map(|d| d.saturating_duration_since(Instant::now()))
+    }
+
+    fn expired(self) -> bool {
+        self.0.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// A phase timeout capped at the time left until the deadline.
+    fn cap(self, phase: Duration) -> Duration {
+        match self.remaining() {
+            Some(remaining) => phase.min(remaining),
+            None => phase,
+        }
+    }
+}
+
+/// Why a forward to the client did not complete.
+enum ForwardError {
+    /// The receiver is gone: client disconnect, no health verdict.
+    Abandoned,
+    /// The total stream deadline passed first (slow client or a
+    /// chunk arriving after the cap): a timeout verdict.
+    TotalTimeout,
+}
+
+/// Forward one chunk, bounded by the total deadline: a slow
+/// client must not block the pump (and its key slot) past the
+/// cap, and a chunk that only becomes forwardable after the cap
+/// is not delivered — the stream is cut instead.
+async fn forward(
+    tx: &mpsc::Sender<StreamEvent>,
+    data: String,
+    deadline: StreamDeadline,
+) -> Result<(), ForwardError> {
+    if deadline.expired() {
+        return Err(ForwardError::TotalTimeout);
+    }
+    match deadline.remaining() {
+        None => tx
+            .send(StreamEvent::Chunk(data))
+            .await
+            .map_err(|_| ForwardError::Abandoned),
+        Some(remaining) => {
+            match tokio::time::timeout(remaining, tx.send(StreamEvent::Chunk(data))).await {
+                Err(_) => Err(ForwardError::TotalTimeout),
+                Ok(Err(_)) => Err(ForwardError::Abandoned),
+                Ok(Ok(())) => Ok(()),
+            }
+        }
+    }
+}
+
+/// Send a terminal event (`Done`/`Error`), bounded by the total
+/// deadline. At/past the deadline this degrades to `try_send`:
+/// delivered when the channel has room, dropped when a slow
+/// client has it full — in which case the channel closing after
+/// the buffered partial stream (no `[DONE]`) is the truncation
+/// signal, and the pump still exits on time. Delivery past a
+/// full buffer and a hard deadline cannot both be honoured; the
+/// deadline wins, which is what the operator opted into.
+async fn send_terminal(
+    tx: &mpsc::Sender<StreamEvent>,
+    event: StreamEvent,
+    deadline: StreamDeadline,
+) {
+    match deadline.remaining() {
+        None => {
+            let _ = tx.send(event).await;
+        }
+        Some(remaining) if remaining.is_zero() => {
+            let _ = tx.try_send(event);
+        }
+        Some(remaining) => {
+            let _ = tokio::time::timeout(remaining, tx.send(event)).await;
+        }
+    }
+}
+
+/// Cut the stream at the total deadline: partial content already
+/// forwarded stands, the client gets a terminal error instead of
+/// `[DONE]`, and the verdict is a timeout (health `TimedOut`,
+/// breaker counts it) — the existing incomplete-stream paths
+/// record the usage row once as 502 partial.
+async fn total_timeout_kill(
+    tx: &mpsc::Sender<StreamEvent>,
+    deadline: StreamDeadline,
+) -> PumpOutcome {
+    send_terminal(
+        tx,
+        StreamEvent::Error("upstream stream exceeded the total stream timeout".to_string()),
+        deadline,
+    )
+    .await;
+    PumpOutcome::Failed { timeout: true }
 }
 
 /// Set a header fallibly. `RequestBuilder::header` panics on an
@@ -1528,4 +1696,54 @@ pub fn default_client() -> reqwest::Client {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forward_to_slow_client_is_bounded_by_total_deadline() {
+        // Channel capacity 1, already full, receiver never reads:
+        // the forward must give up at the deadline as a
+        // TotalTimeout, not block the pump indefinitely.
+        let (tx, _rx) = mpsc::channel::<StreamEvent>(1);
+        tx.try_send(StreamEvent::Chunk("filler".into())).unwrap();
+        let deadline = StreamDeadline::from_timeout(Some(Duration::from_millis(120)));
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            forward(&tx, "chunk".into(), deadline),
+        )
+        .await
+        .expect("forward must not block past the deadline");
+        assert!(matches!(result, Err(ForwardError::TotalTimeout)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn forward_after_deadline_does_not_deliver() {
+        // Even with channel room, a chunk that becomes forwardable
+        // only after the cap is cut, not delivered.
+        let (tx, mut rx) = mpsc::channel::<StreamEvent>(4);
+        let deadline = StreamDeadline::from_timeout(Some(Duration::from_millis(1)));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let result = forward(&tx, "late".into(), deadline).await;
+        assert!(matches!(result, Err(ForwardError::TotalTimeout)));
+        assert!(rx.try_recv().is_err(), "late chunk must not be delivered");
+    }
+
+    #[tokio::test]
+    async fn forward_without_deadline_keeps_unbounded_behaviour() {
+        let (tx, mut rx) = mpsc::channel::<StreamEvent>(1);
+        let deadline = StreamDeadline::from_timeout(None);
+        assert!(forward(&tx, "chunk".into(), deadline).await.is_ok());
+        assert!(matches!(rx.recv().await, Some(StreamEvent::Chunk(_))));
+        // Receiver gone is Abandoned, never a timeout verdict.
+        drop(rx);
+        assert!(matches!(
+            forward(&tx, "chunk".into(), deadline).await,
+            Err(ForwardError::Abandoned)
+        ));
+    }
 }

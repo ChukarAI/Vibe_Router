@@ -96,6 +96,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         first_chunk_timeout: timeout,
         chunk_stall_timeout: timeout,
         deadline: None,
+        stream_total_timeout: None,
     }
 }
 
@@ -336,6 +337,119 @@ async fn stream_mid_flight_stall_yields_error_event() {
     assert!(matches!(events.recv().await, Some(StreamEvent::Chunk(_))));
     // ...then the stall surfaces as an Error, not a silent hang.
     assert!(matches!(events.recv().await, Some(StreamEvent::Error(_))));
+}
+
+#[tokio::test]
+async fn trickling_stream_is_cut_at_total_timeout_with_timeout_verdict() {
+    // Chunks every 50ms: never stalls (stall budget 5s), never
+    // finishes. Without a total cap this stream lives forever;
+    // with a 220ms cap it is cut mid-flight — partial chunks, a
+    // terminal Error (no [DONE], no Done), and a TimedOut health
+    // verdict (504 last-error + cooldown; a generic failure
+    // would record 502).
+    let chunks: Vec<String> = (0..100)
+        .map(|i| format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{i}\"}}}}]}}\n\n"))
+        .collect();
+    let mock = MockUpstream::sse_trickle(chunks, Duration::from_millis(50)).await;
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    let upstream = upstream_for(&mock).with_health(health.clone());
+    let mut r = req("mock", true, Duration::from_secs(5));
+    r.stream_total_timeout = Some(Duration::from_millis(220));
+    let started = std::time::Instant::now();
+    let resp = upstream.execute(r).await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let mut datas = Vec::new();
+    let error = loop {
+        match tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+            Ok(Some(StreamEvent::Chunk(d))) => datas.push(d),
+            Ok(Some(StreamEvent::Error(e))) => break e,
+            Ok(Some(StreamEvent::Done)) => panic!("cut stream must not report Done"),
+            Ok(None) => panic!("channel closed without a terminal Error"),
+            Err(_) => panic!("stream was not cut at the total timeout"),
+        }
+    };
+    assert!(
+        error.contains("total stream timeout"),
+        "terminal error names the cap: {error}"
+    );
+    assert!(!datas.is_empty(), "partial content was forwarded");
+    assert!(
+        datas.iter().all(|d| d.trim() != "[DONE]"),
+        "no [DONE] on a cut stream: {datas:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cut near the 220ms cap, not at the 5s stall budget: {:?}",
+        started.elapsed()
+    );
+    // Health verdict lands with the pump's exit; poll briefly.
+    let mut verdict = None;
+    for _ in 0..100 {
+        if let Some(h) = health.snapshot().into_iter().find(|h| h.model == "mock/m1") {
+            if h.last_error.is_some() {
+                verdict = Some(h);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let verdict = verdict.expect("health verdict recorded");
+    assert_eq!(
+        verdict.last_error.as_ref().map(|e| e.status),
+        Some(504),
+        "TimedOut verdict, not a generic 502 failure"
+    );
+    assert!(verdict.is_cooling(), "timeout verdict cools the model");
+}
+
+#[tokio::test]
+async fn trickling_stream_without_total_timeout_is_not_cut() {
+    // Disabled (the default): the same trickle keeps flowing past
+    // where a cap would have cut it. We read several chunks over
+    // ~400ms and then abandon by dropping the receiver.
+    let chunks: Vec<String> = (0..100)
+        .map(|i| format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{i}\"}}}}]}}\n\n"))
+        .collect();
+    let mock = MockUpstream::sse_trickle(chunks, Duration::from_millis(50)).await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let mut received = 0;
+    while received < 6 {
+        match tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+            Ok(Some(StreamEvent::Chunk(_))) => received += 1,
+            other => panic!("trickle must keep flowing uncapped, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn fast_stream_under_total_timeout_completes_normally() {
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ])
+    .await;
+    let mut r = req("mock", true, Duration::from_secs(5));
+    r.stream_total_timeout = Some(Duration::from_secs(30));
+    let resp = upstream_for(&mock).execute(r).await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let mut datas = Vec::new();
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(d)) => datas.push(d),
+            Some(StreamEvent::Done) => break,
+            other => panic!("fast stream must complete, got {other:?}"),
+        }
+    }
+    assert_eq!(datas.last().map(String::as_str), Some("[DONE]"));
 }
 
 #[tokio::test]

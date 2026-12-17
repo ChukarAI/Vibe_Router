@@ -486,6 +486,29 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             });
         }
 
+        // Measured-stats feed: refresh trailing-window aggregates
+        // into the registry every 60s so combo latency ordering
+        // and auto-combo member ordering work without anyone
+        // listing /v1/models or reading /v1/assignment (the reads
+        // also feed, opportunistically). The refresh itself is a
+        // no-op unless combo_latency_ordering or auto_combos is
+        // enabled — checked per tick, so a config reload toggling
+        // either switch takes effect without a restart — and a
+        // storage error is non-fatal (previous stats stand until
+        // they expire at 2h). First tick is immediate: ordering
+        // should not wait a minute after startup for its feed.
+        {
+            let stats_state = state.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    stats_state.refresh_measured_stats().await;
+                }
+            });
+        }
+
         // Vibe Local node discovery: an initial pass on startup, then a periodic
         // rescan alongside the health loop so LAN pocket workers that come online
         // (or thermal-pause and drop off) are reflected in the registry.

@@ -18,6 +18,11 @@ pub struct MeasuredStats {
     pub latency_p50_ms: Option<u64>,
     /// Number of sampled requests behind the figures above.
     pub samples: u64,
+    /// Sampled requests that succeeded (2xx). The latency figure is
+    /// computed over successes only, so latency evidence floors
+    /// count this, not `samples`: four failures plus one fast
+    /// success is one latency sample, not five.
+    pub success_samples: u64,
 }
 
 /// One model as advertised by `GET /v1/models`.

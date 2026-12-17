@@ -228,6 +228,11 @@ impl RouterConfig {
                 )));
             }
         }
+        if s.stream_total_timeout_ms == Some(0) {
+            return Err(ConfigError::invalid(
+                "strategy.stream_total_timeout_ms must be > 0 when set (omit it to disable the cap)",
+            ));
+        }
         if l.daily_budget_micros == Some(0) {
             return Err(ConfigError::invalid(
                 "limits.daily_budget_micros must be > 0 when set (omit it to disable the cap)",
@@ -514,13 +519,20 @@ pub struct ServerConfig {
     #[serde(default = "default_true")]
     pub auto_combos: bool,
     /// Order combo candidates by measured latency (`latency_p50_ms`
-    /// over the trailing window, candidates with ≥5 samples only;
-    /// unmeasured candidates keep their relative order after the
-    /// measured ones). Default OFF — opt-in, because measured order
-    /// can oscillate as samples age; the declared combo order stays
-    /// authoritative until the operator asks otherwise. Never drops
-    /// a candidate and never reorders a direct `provider/model`
-    /// request.
+    /// over the trailing 24h window, candidates with ≥5 *success*
+    /// samples only; unmeasured candidates keep their relative
+    /// order after the measured ones). Default OFF — opt-in,
+    /// because measured order can oscillate as samples age; the
+    /// declared combo order stays authoritative until the operator
+    /// asks otherwise. Never drops a candidate and never reorders
+    /// a direct `provider/model` request.
+    ///
+    /// Feed: while this or `auto_combos` is enabled, the server
+    /// refreshes the measured aggregates into the registry every
+    /// 60s in the background (and on `GET /v1/models` /
+    /// `GET /v1/assignment` reads), so ordering works without
+    /// anyone listing models. Stats not refreshed for over 2h are
+    /// treated as absent and declared order stands.
     #[serde(default)]
     pub combo_latency_ordering: bool,
 }
@@ -770,6 +782,18 @@ pub struct StrategyConfig {
     /// Once tokens are flowing, how long a stall is tolerated.
     #[serde(default = "default_stall_timeout_ms")]
     pub stall_timeout_ms: u64,
+    /// Opt-in cap on a single stream's total lifetime, from when
+    /// the stream opens (headers received) until it ends. Absent
+    /// (the default) = no total cap: a stream that keeps
+    /// trickling inside `stall_timeout_ms` may run indefinitely.
+    /// When set, a stream still open at the deadline is cut —
+    /// partial content, an error event instead of `[DONE]`, a
+    /// timeout verdict in health, and a 502 partial usage row.
+    /// This is distinct from `request_budget_ms`, which bounds
+    /// getting to first byte and deliberately never kills an
+    /// opened stream. `0` is a config error (omit to disable).
+    #[serde(default)]
+    pub stream_total_timeout_ms: Option<u64>,
 }
 
 fn default_request_budget_ms() -> u64 {
@@ -793,6 +817,7 @@ impl Default for StrategyConfig {
             connect_timeout_ms: default_connect_timeout_ms(),
             first_chunk_timeout_ms: default_first_chunk_timeout_ms(),
             stall_timeout_ms: default_stall_timeout_ms(),
+            stream_total_timeout_ms: None,
         }
     }
 }
@@ -1298,6 +1323,29 @@ id = "gpt-plain:free"
         let toml = format!("[server]\ncombo_latency_ordering = true\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(cfg.server.combo_latency_ordering);
+    }
+
+    #[test]
+    fn stream_total_timeout_defaults_disabled_and_opt_in_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(
+            cfg.strategy.stream_total_timeout_ms, None,
+            "absent = no total stream cap"
+        );
+        let toml = format!("[strategy]\nstream_total_timeout_ms = 600000\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(cfg.strategy.stream_total_timeout_ms, Some(600_000));
+    }
+
+    #[test]
+    fn zero_stream_total_timeout_is_rejected() {
+        let toml = format!("[strategy]\nstream_total_timeout_ms = 0\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("zero cap is a typo, not a policy");
+        assert!(
+            err.to_string()
+                .contains("stream_total_timeout_ms must be > 0"),
+            "{err}"
+        );
     }
 
     #[test]

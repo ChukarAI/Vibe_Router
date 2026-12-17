@@ -15,11 +15,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use vibe_router_core::{Candidate, Outcome};
 
@@ -78,6 +79,12 @@ pub struct CircuitBreaker {
     /// canary (bounded by the request budget) is never pre-empted in
     /// normal operation, short enough that a stranded claim heals.
     pub probe_lease: Duration,
+    /// Last time the request path used this breaker (an outcome
+    /// recorded, or a half-open probe claimed). Read-only peeks do
+    /// not touch it. Lets pruning evict breakers for providers
+    /// nothing has used recently (client-minted passthrough
+    /// provider names mint these too).
+    pub last_touched: Instant,
 }
 
 impl CircuitBreaker {
@@ -93,6 +100,7 @@ impl CircuitBreaker {
             half_open_probe: false,
             half_open_probe_since: None,
             probe_lease: recovery_cooldown.max(Duration::from_secs(60)),
+            last_touched: Instant::now(),
         }
     }
 
@@ -100,6 +108,7 @@ impl CircuitBreaker {
     fn claim_probe(&mut self) {
         self.half_open_probe = true;
         self.half_open_probe_since = Some(Instant::now());
+        self.last_touched = Instant::now();
     }
 
     /// Release the canary claim without a verdict.
@@ -145,6 +154,7 @@ impl CircuitBreaker {
     }
 
     pub fn record_success(&mut self, latency_ms: Option<u64>) {
+        self.last_touched = Instant::now();
         self.consecutive_failures = 0;
         self.state = CircuitState::Closed;
         self.tripped_until = None;
@@ -167,6 +177,7 @@ impl CircuitBreaker {
     /// closes instead of serialising the provider one probe at a
     /// time until a success or 5xx happens by.
     pub fn record_liveness(&mut self) {
+        self.last_touched = Instant::now();
         self.consecutive_failures = 0;
         if self.state == CircuitState::HalfOpen {
             self.state = CircuitState::Closed;
@@ -177,6 +188,7 @@ impl CircuitBreaker {
     }
 
     pub fn record_failure(&mut self, is_5xx_or_timeout: bool) {
+        self.last_touched = Instant::now();
         if !is_5xx_or_timeout {
             self.record_liveness();
             return;
@@ -234,10 +246,9 @@ struct Entry {
     observed_limit: Option<ObservedLimit>,
     /// Last time this entry was used by the request path
     /// (reserve / record / observed-limit or pacing record).
-    /// Read-only peeks do not touch it. Recorded now so a later
-    /// pruning pass can evict entries for client-minted
-    /// passthrough model names that nothing has used recently;
-    /// nothing prunes yet.
+    /// Read-only peeks do not touch it. Pruning evicts entries
+    /// for client-minted passthrough model names that nothing
+    /// has used recently (see [`HealthState::prune`]).
     last_touched: Instant,
 }
 
@@ -271,23 +282,54 @@ impl Entry {
 
 #[derive(Clone)]
 pub struct HealthState {
-    inner: Arc<RwLock<HashMap<String, Entry>>>,
-    circuits: Arc<RwLock<HashMap<String, CircuitBreaker>>>,
+    // BTreeMaps, not HashMaps: the amortized prune sweep walks a
+    // bounded slice per call from a rotating key cursor
+    // (`range(cursor..)`), which a hash map cannot do without a
+    // full scan. Snapshot order becomes sorted-by-model as a
+    // side effect — deterministic, and no consumer depended on
+    // hash order.
+    inner: Arc<RwLock<BTreeMap<String, Entry>>>,
+    circuits: Arc<RwLock<BTreeMap<String, CircuitBreaker>>>,
     circuit_threshold: u32,
     circuit_cooldown: Duration,
     transient: Duration,
     max_cooldown: Duration,
+    /// Rotating prune-sweep cursors (last examined key per map).
+    prune_cursors: Arc<Mutex<PruneCursors>>,
 }
+
+/// Sweep position for the amortized prune: the last key examined
+/// in each map, so consecutive sweeps walk the whole map in
+/// bounded slices instead of rescanning the head.
+#[derive(Default)]
+struct PruneCursors {
+    entries: Option<String>,
+    circuits: Option<String>,
+}
+
+/// Map size above which reserve/record run an amortized prune
+/// sweep. Below it the maps are small enough that stale entries
+/// cost nothing worth a request-path scan; above it, growth is
+/// presumably client-minted names and must be reaped.
+const PRUNE_MAP_THRESHOLD: usize = 4096;
+/// Entries (and circuits) examined per amortized sweep. Bounded
+/// work per request: at most this many predicate checks per map,
+/// however large the map grew.
+const PRUNE_SLICE: usize = 256;
+/// Floor for the prune age: an entry untouched for less than
+/// this is never pruned, however small the configured cooldowns.
+const PRUNE_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 impl Default for HealthState {
     fn default() -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
-            circuits: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(BTreeMap::new())),
+            circuits: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: 3,
             circuit_cooldown: Duration::from_secs(30),
             transient: Duration::from_secs(30),
             max_cooldown: Duration::from_secs(30 * 60),
+            prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
         }
     }
 }
@@ -300,12 +342,13 @@ impl HealthState {
     /// Build with tunables (plain durations, so this crate does not depend on `vibe-router-config`).
     pub fn new(transient: Duration, max_cooldown: Duration) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
-            circuits: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(BTreeMap::new())),
+            circuits: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: 3,
             circuit_cooldown: Duration::from_secs(30),
             transient,
             max_cooldown: max_cooldown.max(Duration::from_millis(1)),
+            prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
         }
     }
 
@@ -317,12 +360,13 @@ impl HealthState {
         recovery_cooldown: Duration,
     ) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
-            circuits: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(BTreeMap::new())),
+            circuits: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: failure_threshold.max(1),
             circuit_cooldown: recovery_cooldown,
             transient,
             max_cooldown: max_cooldown.max(Duration::from_millis(1)),
+            prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
         }
     }
 
@@ -359,7 +403,7 @@ impl HealthState {
 
     /// When the entry for `model` was last used by the request
     /// path (reserve/record/observed), if an entry exists.
-    /// Peeks do not count. For a future pruning pass.
+    /// Peeks do not count. This is the age pruning measures.
     pub fn last_touched(&self, model: &str) -> Option<Instant> {
         self.inner.read().get(model).map(|e| e.last_touched)
     }
@@ -367,6 +411,7 @@ impl HealthState {
     /// Ask whether the model may serve a request now, and if so, consume one slot.
     /// Checks provider Circuit Breaker first; if OPEN, trips to Cooldown.
     pub fn reserve(&self, model: &str) -> Usability {
+        self.maybe_prune();
         let provider = provider_of(model);
         // The circuits lock is held across the whole reservation (check,
         // canary claim, RPM reserve). The claim used to happen in a second,
@@ -482,6 +527,7 @@ impl HealthState {
     /// behaviour for callers with no attempt start (tests, manual
     /// records).
     pub fn record_since(&self, model: &str, outcome: Outcome, started: Option<Instant>) {
+        self.maybe_prune();
         let provider = provider_of(model);
         {
             let mut cg = self.circuits.write();
@@ -638,6 +684,7 @@ impl HealthState {
             .entry(provider.to_string())
             .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
         cb.last_latency_ms = Some(latency_ms);
+        cb.last_touched = Instant::now();
     }
 
     /// Current circuit breaker state for a provider.
@@ -659,6 +706,7 @@ impl HealthState {
         cb.consecutive_failures = cb.failure_threshold;
         cb.tripped_at = Some(Instant::now());
         cb.tripped_until = Some(Instant::now() + dur);
+        cb.last_touched = Instant::now();
     }
 
     /// Reset a provider's circuit breaker to CLOSED.
@@ -733,6 +781,150 @@ impl HealthState {
             .map(|e| e.backoff_level)
             .unwrap_or(0)
     }
+
+    /// Age after which an untouched entry/circuit may be pruned:
+    /// `max(2 * max_cooldown, 1h)`. Twice the longest cooldown
+    /// means anything a cooldown could still be protecting has
+    /// long expired; the 1h floor keeps small-cooldown configs
+    /// from churning entries that are merely between requests.
+    fn prune_age(&self) -> Duration {
+        self.max_cooldown
+            .checked_mul(2)
+            .unwrap_or(Duration::MAX)
+            .max(PRUNE_MIN_AGE)
+    }
+
+    /// Evict stale, stateless entries and circuits; returns how
+    /// many were removed across both maps.
+    ///
+    /// Passthrough model names are client-minted: every distinct
+    /// `provider/anything` a client sends creates a health entry
+    /// (and every distinct provider a circuit), and without
+    /// pruning both maps grow for the life of the process.
+    ///
+    /// An entry is prunable only when *all* of these hold:
+    /// untouched for [`Self::prune_age`], no active cooldown on
+    /// either slot, no configured RPM limit (pinned — pruning
+    /// must never delete config; `replace_rate_limits` re-applies
+    /// limits by iterating entries, so a pruned pinned entry
+    /// would silently lose its limit), and `backoff_level == 0`
+    /// (a backed-off model that returns must resume its level,
+    /// not restart from zero). A stale observed limit goes with
+    /// its entry: it is that old, it is not information anymore.
+    ///
+    /// A circuit is prunable only when Closed, with zero
+    /// consecutive failures, no probe in flight, and untouched
+    /// for the same age. Recreating a pruned circuit is harmless
+    /// (threshold/cooldown come from this state, not the entry);
+    /// pruning an Open/HalfOpen or failure-carrying one would
+    /// forgive a provider the breaker is actively protecting
+    /// against.
+    ///
+    /// This is the full-scan form. The request path uses the
+    /// amortized sweep ([`Self::maybe_prune`]); this form exists
+    /// for tests and any future maintenance caller. Snapshot and
+    /// health-API shapes are unchanged — pruned models simply
+    /// stop appearing, exactly like never-seen ones.
+    pub fn prune(&self) -> usize {
+        let now = Instant::now();
+        let age = self.prune_age();
+        // Lock order circuits-before-inner, as everywhere.
+        let mut cg = self.circuits.write();
+        let circuits_before = cg.len();
+        cg.retain(|_, cb| !circuit_prunable(cb, now, age));
+        let mut g = self.inner.write();
+        let entries_before = g.len();
+        g.retain(|_, e| !entry_prunable(e, now, age));
+        (circuits_before - cg.len()) + (entries_before - g.len())
+    }
+
+    /// Amortized prune for the request path: when either map
+    /// exceeds [`PRUNE_MAP_THRESHOLD`], examine a bounded slice
+    /// ([`PRUNE_SLICE`] keys per map) starting after the last
+    /// sweep's cursor and remove the prunable ones. Work per
+    /// reserve/record is bounded however large the maps grew —
+    /// no full scan per request — and the rotating cursor
+    /// guarantees every key is eventually examined, including
+    /// past a head of pinned/fresh entries. Below the threshold
+    /// this is two length reads and nothing else.
+    fn maybe_prune(&self) {
+        if self.inner.read().len() <= PRUNE_MAP_THRESHOLD
+            && self.circuits.read().len() <= PRUNE_MAP_THRESHOLD
+        {
+            return;
+        }
+        let now = Instant::now();
+        let age = self.prune_age();
+        let mut cursors = self.prune_cursors.lock();
+        // Lock order circuits-before-inner, as everywhere. The
+        // cursor lock is only ever taken here, before both.
+        let mut cg = self.circuits.write();
+        prune_slice(&mut cg, &mut cursors.circuits, |cb| {
+            circuit_prunable(cb, now, age)
+        });
+        drop(cg);
+        let mut g = self.inner.write();
+        prune_slice(&mut g, &mut cursors.entries, |e| {
+            entry_prunable(e, now, age)
+        });
+    }
+}
+
+/// Entry prune predicate (see [`HealthState::prune`]).
+fn entry_prunable(e: &Entry, now: Instant, age: Duration) -> bool {
+    e.rpm_config.is_none()
+        && e.backoff_level == 0
+        && e.active_cooldown(now).is_none()
+        && now
+            .checked_duration_since(e.last_touched)
+            .is_some_and(|idle| idle >= age)
+}
+
+/// Circuit prune predicate (see [`HealthState::prune`]).
+fn circuit_prunable(cb: &CircuitBreaker, now: Instant, age: Duration) -> bool {
+    cb.state == CircuitState::Closed
+        && cb.consecutive_failures == 0
+        && !cb.half_open_probe
+        && cb.tripped_until.is_none_or(|t| t <= now)
+        && now
+            .checked_duration_since(cb.last_touched)
+            .is_some_and(|idle| idle >= age)
+}
+
+/// Examine at most [`PRUNE_SLICE`] keys after `cursor`, remove
+/// the prunable ones, and advance the cursor past the examined
+/// slice (wrapping to the start when the slice reached the end
+/// of the map). Returns how many were removed.
+fn prune_slice<V>(
+    map: &mut BTreeMap<String, V>,
+    cursor: &mut Option<String>,
+    prunable: impl Fn(&V) -> bool,
+) -> usize {
+    let examined: Vec<(String, bool)> = match cursor {
+        Some(after) => map
+            .range::<str, _>((Bound::Excluded(after.as_str()), Bound::Unbounded))
+            .take(PRUNE_SLICE)
+            .map(|(k, v)| (k.clone(), prunable(v)))
+            .collect(),
+        None => map
+            .iter()
+            .take(PRUNE_SLICE)
+            .map(|(k, v)| (k.clone(), prunable(v)))
+            .collect(),
+    };
+    *cursor = if examined.len() == PRUNE_SLICE {
+        examined.last().map(|(k, _)| k.clone())
+    } else {
+        // Reached the end of the map: next sweep starts over.
+        None
+    };
+    let mut removed = 0;
+    for (key, is_prunable) in examined {
+        if is_prunable && map.remove(&key).is_some() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Set `cooldown_until` to the later of existing and `until`:
@@ -747,7 +939,7 @@ fn extend_cooldown(e: &mut Entry, until: Instant, now: Instant) {
 }
 
 /// Shared body of `set_rpm` / `replace_rate_limits` under one lock.
-fn apply_rpm(g: &mut HashMap<String, Entry>, model: &str, limit: u32, safety_margin_pct: u32) {
+fn apply_rpm(g: &mut BTreeMap<String, Entry>, model: &str, limit: u32, safety_margin_pct: u32) {
     let e = g.entry(model.to_string()).or_default();
     match e.rpm_config {
         Some((l, m)) if l == limit && m == safety_margin_pct => {
@@ -856,6 +1048,7 @@ impl HealthView for NoopHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vibe_router_core::Fallback;
 
     #[test]
     fn circuit_breaker_trips_to_open_after_threshold_5xx() {
@@ -1405,5 +1598,160 @@ mod tests {
         assert!(h.reserve("p/m").is_ready());
         assert!(!h.reserve("p/m").is_ready());
         assert!(matches!(h.peek("p/m"), Usability::RateLimited(_)));
+    }
+
+    // -- pruning ---------------------------------------------------
+
+    /// Health with a 1h prune age (2*60s max cooldown, floored).
+    fn prune_health() -> HealthState {
+        HealthState::new(Duration::from_secs(30), Duration::from_secs(60))
+    }
+
+    fn backdate_entry(h: &HealthState, model: &str, idle: Duration) {
+        h.inner.write().get_mut(model).unwrap().last_touched = Instant::now() - idle;
+    }
+
+    fn backdate_circuit(h: &HealthState, provider: &str, idle: Duration) {
+        h.circuits.write().get_mut(provider).unwrap().last_touched = Instant::now() - idle;
+    }
+
+    #[test]
+    fn prune_removes_stale_idle_entry_and_keeps_fresh() {
+        let h = prune_health();
+        h.record("old/m", Outcome::Success);
+        h.record("fresh/m", Outcome::Success);
+        backdate_entry(&h, "old/m", Duration::from_secs(2 * 60 * 60));
+        assert_eq!(h.prune(), 1, "only the stale entry goes");
+        assert!(h.last_touched("old/m").is_none());
+        assert!(h.last_touched("fresh/m").is_some(), "fresh entry kept");
+        // A pruned model is simply never-seen again: reservable.
+        assert!(h.reserve("old/m").is_ready());
+    }
+
+    #[test]
+    fn prune_keeps_active_cooldown_rpm_pinned_and_backoff_entries() {
+        let h = prune_health();
+        // Active cooldown (either slot protects): failure cooldown
+        // capped at max_cooldown=60s, still active at prune time.
+        h.record(
+            "cooling/m",
+            Outcome::Fallback(Fallback::new(503).with_cooldown(Duration::from_secs(60))),
+        );
+        // Observed pacing cooldown slot.
+        h.apply_observed_cooldown("paced/m", Duration::from_secs(60));
+        // Configured RPM limit: pinned, pruning must not delete config.
+        h.set_rpm("pinned/m", 100, 90);
+        h.record("pinned/m", Outcome::Success);
+        // Backoff level recorded (cooldown already expired via a
+        // zero-length fallback cooldown is not possible — record
+        // then clear only the cooldown slot by hand to isolate
+        // the backoff predicate).
+        h.record(
+            "backoff/m",
+            Outcome::Fallback(Fallback::new(429).with_backoff(3)),
+        );
+        h.inner.write().get_mut("backoff/m").unwrap().cooldown_until = None;
+        for m in ["cooling/m", "paced/m", "pinned/m", "backoff/m"] {
+            backdate_entry(&h, m, Duration::from_secs(2 * 60 * 60));
+        }
+        assert_eq!(h.prune(), 0, "protected entries all survive");
+        for m in ["cooling/m", "paced/m", "pinned/m", "backoff/m"] {
+            assert!(h.last_touched(m).is_some(), "{m} kept");
+        }
+        assert_eq!(h.backoff_level("backoff/m"), 3);
+        // The pinned limit still enforces after the prune pass.
+        let snap = h.snapshot();
+        let pinned = snap.iter().find(|e| e.model == "pinned/m").unwrap();
+        assert_eq!(pinned.rpm_limit, 90, "90% of configured 100");
+    }
+
+    #[test]
+    fn prune_circuit_rules() {
+        let h = prune_health();
+        // Closed, zero failures, stale: pruned.
+        h.record("gone/m", Outcome::Success);
+        // Closed but carrying consecutive failures: kept.
+        h.record("failing/m", Outcome::fallback(503));
+        // Open: kept however stale.
+        h.trip_circuit("open", Some(Duration::from_secs(3600)));
+        // HalfOpen with a probe in flight: kept.
+        h.record("probing/m", Outcome::Success);
+        {
+            let mut cg = h.circuits.write();
+            let cb = cg.get_mut("probing").unwrap();
+            cb.state = CircuitState::HalfOpen;
+            cb.claim_probe();
+        }
+        // Fresh closed circuit: kept.
+        h.record("fresh/m", Outcome::Success);
+        for provider in ["gone", "failing", "open", "probing"] {
+            backdate_circuit(&h, provider, Duration::from_secs(2 * 60 * 60));
+        }
+        h.prune();
+        let providers: Vec<String> = h
+            .circuit_snapshots()
+            .into_iter()
+            .map(|c| c.provider)
+            .collect();
+        assert!(
+            !providers.contains(&"gone".to_string()),
+            "stale closed circuit pruned: {providers:?}"
+        );
+        for kept in ["failing", "open", "probing", "fresh"] {
+            assert!(
+                providers.contains(&kept.to_string()),
+                "{kept} kept: {providers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn amortized_sweep_only_over_threshold_and_bounded() {
+        let h = prune_health();
+        // Below the threshold, stale entries are left alone by the
+        // request path (no scan per request for a small map).
+        h.record("stale/m", Outcome::Success);
+        backdate_entry(&h, "stale/m", Duration::from_secs(2 * 60 * 60));
+        assert!(h.reserve("other/m").is_ready());
+        assert!(
+            h.last_touched("stale/m").is_some(),
+            "no sweep below the threshold"
+        );
+
+        // Grow past the threshold with stale entries (minted
+        // directly, as passthrough names would), then one reserve
+        // sweeps a bounded slice — some pruned, not all: the work
+        // per request is capped at PRUNE_SLICE examinations.
+        {
+            let mut g = h.inner.write();
+            for i in 0..(PRUNE_MAP_THRESHOLD + 100) {
+                let e = Entry {
+                    last_touched: Instant::now() - Duration::from_secs(2 * 60 * 60),
+                    ..Entry::default()
+                };
+                g.insert(format!("minted/m{i:05}"), e);
+            }
+        }
+        let before = h.inner.read().len();
+        assert!(h.reserve("trigger/m").is_ready());
+        let after = h.inner.read().len();
+        let removed = before + 1 - after; // +1: trigger/m itself
+        assert!(removed > 0, "sweep pruned stale entries over threshold");
+        assert!(
+            removed <= PRUNE_SLICE,
+            "sweep is bounded: removed {removed} > slice {PRUNE_SLICE}"
+        );
+        // Repeated request-path calls keep walking the map via the
+        // cursor until the stale bulk is gone.
+        for _ in 0..64 {
+            if h.inner.read().len() <= PRUNE_MAP_THRESHOLD {
+                break;
+            }
+            h.record("trigger/m", Outcome::Success);
+        }
+        assert!(
+            h.inner.read().len() <= PRUNE_MAP_THRESHOLD,
+            "cursor sweeps eventually reap the stale bulk"
+        );
     }
 }

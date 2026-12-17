@@ -385,6 +385,7 @@ impl SqliteStore {
                         .then(|| percentile(&acc.success_latencies, 0.50)),
                     success_rate: acc.successes as f64 / acc.samples as f64,
                     samples: acc.samples,
+                    success_samples: acc.successes,
                 };
                 (model, aggregate)
             })

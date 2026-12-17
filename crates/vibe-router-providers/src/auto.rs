@@ -320,6 +320,7 @@ mod tests {
                     success_rate: 0.9,
                     latency_p50_ms: Some(100),
                     samples: 10,
+                    success_samples: 10,
                 },
             ),
             (
@@ -328,6 +329,7 @@ mod tests {
                     success_rate: 0.99,
                     latency_p50_ms: Some(900),
                     samples: 10,
+                    success_samples: 10,
                 },
             ),
             (
@@ -336,6 +338,7 @@ mod tests {
                     success_rate: 0.9,
                     latency_p50_ms: Some(50),
                     samples: 10,
+                    success_samples: 10,
                 },
             ),
         ]

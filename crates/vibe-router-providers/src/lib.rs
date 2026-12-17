@@ -95,6 +95,16 @@ pub struct ConfigProvider {
 /// kept, not deleted: removing the file provider (hot reload) reveals
 /// it again, and deleting the runtime provider while the file one
 /// exists still removes the shadowed registration.
+/// How long fed measured stats stay usable for ordering. The
+/// aggregates behind them span a trailing 24h window and the
+/// server refreshes the feed every 60s while ordering or
+/// auto-combos is enabled (plus on `/v1/models` and
+/// `/v1/assignment` reads), so 2h of silence means the feed is
+/// broken or off — at that point the stats describe a window
+/// that has substantially rolled over and ordering falls back to
+/// declared order instead of acting on stale evidence.
+const MEASURED_STATS_MAX_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+
 #[derive(Clone)]
 pub struct Registry {
     inner: Arc<RwLock<RegistryData>>,
@@ -111,9 +121,14 @@ pub struct Registry {
     /// default on). Read on every rebuild; set from config on load.
     auto_combos_enabled: Arc<AtomicBool>,
     /// Latest measured serving stats per `provider/model`, fed by the
-    /// server for auto-combo member ordering. Empty = no samples.
+    /// server for auto-combo member ordering and combo latency
+    /// ordering. Empty = no samples.
     measured: Arc<RwLock<HashMap<String, MeasuredStats>>>,
-    /// Last measured-stats refresh, for throttling regeneration.
+    /// When `measured` was last refreshed: throttles regeneration
+    /// and stamps the stats for expiry — stats older than
+    /// [`MEASURED_STATS_MAX_AGE`] are treated as absent by both
+    /// ordering consumers, so a feed that stops (storage down,
+    /// feature toggled) cannot pin yesterday's ordering forever.
     measured_refreshed: Arc<RwLock<Option<Instant>>>,
     /// Auto-combo names already logged as skipped on collision, so a
     /// persistent collision logs once, not on every rebuild.
@@ -302,7 +317,13 @@ impl Registry {
         let runtime_combos = self.runtime.read().clone();
         let runtime_provs = self.runtime_providers.read().clone();
         let alias_names: HashSet<String> = self.aliases.read().keys().cloned().collect();
-        let measured = self.measured.read().clone();
+        // Expired stats are absent stats: auto-combo member
+        // ordering must not keep acting on a feed that stopped.
+        let measured = if self.measured_stats_fresh() {
+            self.measured.read().clone()
+        } else {
+            HashMap::new()
+        };
         // File providers win over runtime providers of the same id:
         // insert runtime first, then let the file half overwrite.
         // (Runtime combos keep the opposite precedence below.)
@@ -464,10 +485,12 @@ impl Registry {
     }
 
     /// Feed measured serving stats (trailing-window aggregates keyed by
-    /// `provider/model`) for auto-combo member ordering. Regeneration
-    /// is throttled to once a minute: ordering is a preference, not a
-    /// correctness input, and callers may offer fresh aggregates on
-    /// every models listing.
+    /// `provider/model`) for auto-combo member ordering and combo
+    /// latency ordering. Regeneration is throttled to once a minute:
+    /// ordering is a preference, not a correctness input, and callers
+    /// may offer fresh aggregates on every models listing. Each
+    /// accepted feed re-stamps the stats; ordering treats stats
+    /// older than [`MEASURED_STATS_MAX_AGE`] as absent.
     pub fn refresh_measured_stats(&self, stats: HashMap<String, MeasuredStats>) {
         {
             let mut refreshed = self.measured_refreshed.write();
@@ -478,6 +501,15 @@ impl Registry {
         }
         *self.measured.write() = stats;
         self.remerge();
+    }
+
+    /// True when stats have been fed and are within
+    /// [`MEASURED_STATS_MAX_AGE`]. Never-fed and expired both read
+    /// as "no samples", never as "bad".
+    fn measured_stats_fresh(&self) -> bool {
+        self.measured_refreshed
+            .read()
+            .is_some_and(|t| t.elapsed() <= MEASURED_STATS_MAX_AGE)
     }
 
     /// Overlay catalog-advertised models onto an existing provider WITHOUT
@@ -1087,6 +1119,12 @@ impl ModelRegistry for Registry {
     }
 
     fn measured_stats(&self, model: &str) -> Option<MeasuredStats> {
+        // Expired stats are absent stats (see
+        // MEASURED_STATS_MAX_AGE): latency ordering falls back to
+        // declared order rather than a stale feed's verdict.
+        if !self.measured_stats_fresh() {
+            return None;
+        }
         self.measured.read().get(model).copied()
     }
 }
@@ -1846,6 +1884,56 @@ mod tests {
         deduped.dedup();
         assert_eq!(ids, deduped, "list() never emits duplicate ids: {ids:?}");
         assert_eq!(ids.iter().filter(|id| *id == "good").count(), 1);
+    }
+
+    #[test]
+    fn measured_stats_expire_after_max_age() {
+        // Same model on two providers: the auto-combo orders by
+        // measured success while the feed is fresh, and both
+        // ordering consumers treat the stats as absent once the
+        // feed is older than MEASURED_STATS_MAX_AGE — a stopped
+        // feed must not pin the ordering forever.
+        let r = Registry::from_config(&cfg(
+            vec![
+                provider("a", vec!["deepseek-chat"], false),
+                provider("b", vec!["deepseek-chat"], false),
+            ],
+            vec![],
+        ));
+        let stats: HashMap<String, MeasuredStats> = [(
+            "b/deepseek-chat".to_string(),
+            MeasuredStats {
+                success_rate: 0.99,
+                latency_p50_ms: Some(50),
+                samples: 10,
+                success_samples: 10,
+            },
+        )]
+        .into();
+        r.refresh_measured_stats(stats);
+        assert!(
+            r.measured_stats("b/deepseek-chat").is_some(),
+            "fresh stats are served to latency ordering"
+        );
+        assert_eq!(
+            r.combo("deepseek-chat").unwrap().models,
+            vec!["b/deepseek-chat", "a/deepseek-chat"],
+            "fresh stats order auto-combo members"
+        );
+
+        // Backdate the feed past the expiry and rebuild.
+        *r.measured_refreshed.write() =
+            Some(Instant::now() - MEASURED_STATS_MAX_AGE - Duration::from_secs(1));
+        assert!(
+            r.measured_stats("b/deepseek-chat").is_none(),
+            "stale stats are absent for latency ordering"
+        );
+        r.remerge();
+        assert_eq!(
+            r.combo("deepseek-chat").unwrap().models,
+            vec!["a/deepseek-chat", "b/deepseek-chat"],
+            "stale stats no longer order auto-combo members"
+        );
     }
 
     #[test]

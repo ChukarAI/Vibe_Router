@@ -24,6 +24,12 @@ pub struct Policy {
     /// only within the combo chain — a direct request is never
     /// reordered and no candidate is ever dropped by ordering.
     pub combo_latency_ordering: bool,
+    /// Opt-in cap on one stream's total lifetime from open
+    /// (`strategy.stream_total_timeout_ms`). `None` = disabled:
+    /// opened streams are bounded only by the stall timeout.
+    /// Separate from `request_budget`, which never kills an
+    /// opened stream.
+    pub stream_total_timeout: Option<Duration>,
 }
 
 impl Default for Policy {
@@ -35,6 +41,7 @@ impl Default for Policy {
             chunk_stall_timeout: Duration::from_secs(360),
             default_retry_delay: Duration::from_millis(500),
             combo_latency_ordering: false,
+            stream_total_timeout: None,
         }
     }
 }

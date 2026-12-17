@@ -40,6 +40,18 @@ pub struct UpstreamRequest {
     /// deadline bounds getting to first byte, not generation time
     /// (the stall timeout governs that).
     pub deadline: Option<Instant>,
+    /// Opt-in cap on the stream's total lifetime, measured from
+    /// when the stream opens (2xx headers received). `None` (the
+    /// default) = no total cap: a stream trickling inside
+    /// `chunk_stall_timeout` may run indefinitely. When set, the
+    /// transport cuts a stream still open at the cap — partial
+    /// content, a terminal [`StreamEvent::Error`] instead of
+    /// `[DONE]`/`Done`. Distinct from `deadline`: the request
+    /// budget bounds getting to first byte and never kills an
+    /// opened stream; this cap exists precisely to bound
+    /// generation time when the operator asks for it. Ignored
+    /// for non-streaming requests.
+    pub stream_total_timeout: Option<Duration>,
 }
 
 /// Token accounting extracted from a completed response.

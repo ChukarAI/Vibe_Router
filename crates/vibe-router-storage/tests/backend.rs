@@ -296,10 +296,12 @@ async fn model_aggregates_use_trailing_window_and_exclude_cache() {
         .unwrap();
     let model = &aggregates["alpha/m1"];
     assert_eq!(model.samples, 4);
+    assert_eq!(model.success_samples, 3, "successes behind the p50");
     assert_eq!(model.success_rate, 0.75);
     assert_eq!(model.latency_p50_ms, Some(200), "p50 over successes");
     let combo = &aggregates["chain"];
     assert_eq!(combo.samples, 2);
+    assert_eq!(combo.success_samples, 2);
     assert_eq!(combo.success_rate, 1.0);
     assert_eq!(combo.latency_p50_ms, Some(300), "nearest-rank upper median");
     assert!(!aggregates.contains_key("cache"));

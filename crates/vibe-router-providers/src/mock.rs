@@ -33,6 +33,10 @@ pub enum Reply {
         chunks: Vec<String>,
         silence: Option<Duration>,
     },
+    /// SSE stream that trickles: one chunk per `gap`, then hangs
+    /// instead of closing. Never stalls past a generous stall
+    /// timeout and never finishes — total-deadline territory.
+    SseTrickle { chunks: Vec<String>, gap: Duration },
     /// SSE stream carrying extra response headers (e.g. an exhausted
     /// rate-limit window on a streaming 200).
     SseWithHeaders {
@@ -135,6 +139,11 @@ impl MockUpstream {
         .await
     }
 
+    /// An SSE stream trickling `chunks` one per `gap`, then hanging.
+    pub async fn sse_trickle(chunks: Vec<String>, gap: Duration) -> Self {
+        Self::once(Reply::SseTrickle { chunks, gap }).await
+    }
+
     /// Accept, read, then hang without ever responding.
     pub async fn blackhole() -> Self {
         Self::once(Reply::Hang).await
@@ -226,6 +235,22 @@ async fn run_one(mut sock: tokio::net::TcpStream, reply: Reply) -> Vec<u8> {
                 } else {
                     let _ = sock.write_all(b"0\r\n\r\n").await;
                 }
+            }
+        }
+        Reply::SseTrickle { chunks, gap } => {
+            let header = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n";
+            if sock.write_all(header).await.is_ok() {
+                for c in &chunks {
+                    let frame = format!("{:x}\r\n{}\r\n", c.len(), c);
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(gap).await;
+                }
+                // Hang: the stream neither finishes nor stalls
+                // briefly — the client's total cap must cut it.
+                tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         }
         Reply::SseWithHeaders { chunks, headers } => {

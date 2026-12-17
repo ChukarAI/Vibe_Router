@@ -645,6 +645,7 @@ fn measured(p50: u64, samples: u64) -> MeasuredStats {
         success_rate: 1.0,
         latency_p50_ms: Some(p50),
         samples,
+        success_samples: samples,
     }
 }
 
@@ -708,11 +709,47 @@ async fn latency_ordering_ignores_insufficient_samples() {
     stats.insert("b/y".to_string(), measured(100, 3)); // anecdote, not evidence
     let r = latency_router(&["a/x", "b/y"], stats, true);
     let body = serde_json::json!({"model": "chain", "messages": []});
-    let routed = r.route(body).await.unwrap();
+    let routed = r.route(body.clone()).await.unwrap();
     assert_eq!(
         routed.provider, "a",
         "b/y is unmeasured at 3 samples and keeps its place after measured a/x"
     );
+}
+
+#[tokio::test]
+async fn latency_ordering_counts_success_samples_not_total_samples() {
+    // b/y: 5 samples but only 1 success (4 failures + 1 fast
+    // success). Its p50 rests on that single success, so it is
+    // unmeasured for ordering and must not jump ahead of a/x,
+    // whose p50 rests on 5 successes — the old total-samples
+    // floor ordered b/y first.
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 5));
+    stats.insert(
+        "b/y".to_string(),
+        MeasuredStats {
+            success_rate: 0.2,
+            latency_p50_ms: Some(10),
+            samples: 5,
+            success_samples: 1,
+        },
+    );
+    let r = latency_router(&["a/x", "b/y"], stats, true);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body.clone()).await.unwrap();
+    assert_eq!(
+        routed.provider, "a",
+        "1 success sample is not latency evidence, however fast"
+    );
+
+    // At 5 success samples the same fast candidate is measured
+    // and does order first.
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 5));
+    stats.insert("b/y".to_string(), measured(10, 5));
+    let r = latency_router(&["a/x", "b/y"], stats, true);
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b", "5 success samples is evidence");
 }
 
 #[tokio::test]

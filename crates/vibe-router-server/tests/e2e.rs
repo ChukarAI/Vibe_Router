@@ -3335,3 +3335,174 @@ async fn auto_combo_advertised_with_tier_and_routable_e2e() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 }
+
+#[tokio::test]
+async fn assignment_read_feeds_measured_stats_and_models_advertises_success_samples() {
+    // Measured stats used to be fed only as a side effect of
+    // GET /v1/models: enabling combo latency ordering (or relying
+    // on auto-combo ordering) without listings was a permanent
+    // no-op. An assignment read fetches the same aggregates, so
+    // it must feed the registry too.
+    use vibe_router_core::ModelRegistry as _;
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    for _ in 0..6 {
+        state
+            .backend
+            .record_usage(&vibe_router_storage::UsageRecord {
+                requested_model: "good/m".into(),
+                served_model: "good/m".into(),
+                provider: "good".into(),
+                status: 200,
+                latency: Duration::from_millis(120),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    assert!(
+        state.registry.measured_stats("good/m").is_none(),
+        "nothing fed before any read"
+    );
+    let resp = client()
+        .get(format!("{base}/v1/assignment"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let stats = state
+        .registry
+        .measured_stats("good/m")
+        .expect("assignment read fed the registry");
+    assert_eq!(stats.samples, 6);
+    assert_eq!(stats.success_samples, 6);
+    assert_eq!(stats.latency_p50_ms, Some(120));
+
+    // /v1/models carries success_samples additively; samples and
+    // success_rate keep their established semantics.
+    let resp = client()
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let entry = model_entry(&v, "good/m");
+    assert_eq!(entry["samples"], 6);
+    assert_eq!(entry["success_samples"], 6);
+    assert_eq!(entry["success_rate"], 1.0);
+    assert_eq!(entry["latency_p50_ms"], 120);
+}
+
+#[tokio::test]
+async fn stream_total_timeout_cuts_trickling_stream_and_records_one_502_row() {
+    // Opt-in total cap: chunks every 50ms never trip the stall
+    // timeout, so without the cap this stream runs until the
+    // client gives up. With a 250ms cap the client gets partial
+    // content and a truncated stream (no [DONE]), and exactly
+    // one incomplete (502) usage row is recorded.
+    let chunks: Vec<String> = (0..100)
+        .map(|i| {
+            format!(
+                "data: {{\"id\":\"s{i}\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"x\"}},\"finish_reason\":null}}]}}\n\n"
+            )
+        })
+        .collect();
+    let mock = MockUpstream::sse_trickle(chunks, Duration::from_millis(50)).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.strategy.stream_total_timeout_ms = Some(250);
+    cfg.router.strategy.stream_total_timeout_ms = Some(250);
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "trickle"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(5), resp.text())
+        .await
+        .expect("stream must be cut at the total cap, not trickle on")
+        .unwrap();
+    assert!(
+        text.contains("\"content\":\"x\""),
+        "partial content: {text}"
+    );
+    assert!(!text.contains("[DONE]"), "cut stream has no [DONE]: {text}");
+
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = state.store.recent(10).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), 1, "exactly one usage row");
+    assert_eq!(rows[0].record.status, 502, "incomplete stream records 502");
+    assert!(rows[0].record.streamed);
+}
+
+#[tokio::test]
+async fn cache_hit_and_error_rows_land_via_deferred_record() {
+    // Cache-hit and routed-error usage rows are recorded off the
+    // response path (bounded spawn): responses return without
+    // waiting on storage, and both rows still land exactly once.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "cache me"}],
+        "temperature": 0.0
+    });
+    for expected in ["MISS", "HIT"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.headers().get("x-vr-cache").unwrap(), expected);
+        let _ = resp.text().await.unwrap();
+    }
+    // Routed error: unknown model.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "nope/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = state.store.recent(10).unwrap();
+        if rows.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rows.len(),
+        3,
+        "miss + cache hit + error, each once: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter().filter(|r| r.record.cached).count(),
+        1,
+        "one cache-hit row"
+    );
+    assert_eq!(
+        rows.iter().filter(|r| r.record.status != 200).count(),
+        1,
+        "one error row"
+    );
+}
