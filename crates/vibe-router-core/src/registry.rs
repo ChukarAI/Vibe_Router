@@ -46,6 +46,9 @@ pub struct ModelInfo {
     /// to (the combo cannot guarantee a tool-capable landing), otherwise
     /// `None`.
     pub supports_tools: Option<bool>,
+    /// Vision (image input) support when stated. Combo semantics mirror
+    /// `supports_tools`.
+    pub supports_vision: Option<bool>,
     /// Free/paid state when stated or priced. For a combo: `Some(true)`
     /// only when every member is known-free, `Some(false)` when any
     /// member is known-paid, otherwise `None`.
@@ -79,6 +82,7 @@ impl ModelInfo {
             context_length: None,
             max_output: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             tier: None,
@@ -98,6 +102,14 @@ pub trait ModelRegistry: Send + Sync {
     /// All addressable models (every concrete `provider/model` plus every
     /// combo name), for `GET /v1/models`.
     fn list(&self) -> Vec<ModelInfo>;
+
+    /// Measured serving stats for one `provider/model`, when the
+    /// registry has been fed any. `None` means "no samples", never
+    /// "bad" — latency ordering treats it as unmeasured and leaves
+    /// the candidate's relative position alone.
+    fn measured_stats(&self, _model: &str) -> Option<MeasuredStats> {
+        None
+    }
 
     /// The provider id serving a candidate, parsed from `provider/model`.
     fn provider_of(&self, candidate: &Candidate) -> Option<String> {

@@ -144,6 +144,7 @@ mod tests {
                 max_levels: 15,
             },
             rate_limits: Default::default(),
+            daily_budget_micros: None,
         }
     }
 

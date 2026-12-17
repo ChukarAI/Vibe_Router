@@ -118,6 +118,9 @@ pub struct ModelRecord {
     pub effort_levels: Option<Vec<String>>,
     #[serde(default)]
     pub supports_tools: Option<bool>,
+    /// Stated vision (image input) support. Absent = unknown.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
     #[serde(default)]
     pub free: Option<bool>,
     #[serde(default)]
@@ -141,6 +144,7 @@ impl ModelRecord {
             max_output: None,
             effort_levels: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             tier: None,

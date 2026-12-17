@@ -19,6 +19,11 @@ pub struct Policy {
     /// gives no delay. Not used in v0.1's default table (retry delays come
     /// from config), kept as the floor for a zero-config retry.
     pub default_retry_delay: Duration,
+    /// Order combo candidates by measured latency (opt-in, default
+    /// off). Only candidates with enough measured samples move, and
+    /// only within the combo chain — a direct request is never
+    /// reordered and no candidate is ever dropped by ordering.
+    pub combo_latency_ordering: bool,
 }
 
 impl Default for Policy {
@@ -29,6 +34,7 @@ impl Default for Policy {
             first_chunk_timeout: Duration::from_secs(200),
             chunk_stall_timeout: Duration::from_secs(360),
             default_retry_delay: Duration::from_millis(500),
+            combo_latency_ordering: false,
         }
     }
 }

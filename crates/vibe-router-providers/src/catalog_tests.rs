@@ -35,6 +35,7 @@ fn file_provider(id: &str, base_url: &str, secret: &str, models: Vec<&str>) -> P
                 max_output: None,
                 effort_levels: None,
                 supports_tools: None,
+                supports_vision: None,
                 free: None,
                 price_micros: None,
                 tier: None,
@@ -1223,5 +1224,226 @@ async fn catalog_same_model_across_sources_forms_auto_combo() {
     assert_eq!(
         registry.combo("others").unwrap().models,
         vec!["openrouter/free"]
+    );
+}
+
+// -- providers_catalog consumption -------------------------------------------
+
+async fn sync_feed(registry: &Registry, tracked: &mut HashSet<String>, feed: serde_json::Value) {
+    let mock = MockUpstream::json(200, "OK", &feed.to_string()).await;
+    sync_remote_catalog(&reqwest::Client::new(), registry, &mock.url(), tracked)
+        .await
+        .expect("sync ok");
+}
+
+fn catalog_entry(id: &str, access: &str, requires_key: bool, wire: &str) -> serde_json::Value {
+    serde_json::json!({
+        "provider_id": id,
+        "name": id,
+        "base_url": format!("https://api.{id}.example/v1"),
+        "trust_tier": "A",
+        "access_section": access,
+        "requires_key": requires_key,
+        "claim_url": format!("https://{id}.example/claim"),
+        "wire_format": wire,
+        "verification_status": "live_probed",
+        "models": [
+            {"id": "model-a", "context_length": 128000, "supports_tools": true,
+             "role_hint": "coder", "category": "chat"}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn providers_catalog_truly_free_keyless_openai_registers_and_resolves() {
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")]
+        }),
+    )
+    .await;
+
+    let p = registry.provider("freeprov").expect("auto-registered");
+    assert_eq!(
+        p.transport.base_url, "https://api.freeprov.example/v1/chat/completions",
+        "/v1 base normalized like keyless endpoints"
+    );
+    assert!(matches!(p.auth, Auth::None), "anonymous registration");
+    assert!(registry.resolve("freeprov/model-a").is_ok());
+    let info = registry
+        .list()
+        .into_iter()
+        .find(|m| m.id == "freeprov/model-a")
+        .expect("advertised");
+    assert_eq!(info.context_length, Some(128000));
+    assert_eq!(info.supports_tools, Some(true));
+    assert_eq!(
+        info.free,
+        Some(true),
+        "free stated under the qualifying truly-free condition"
+    );
+    assert!(tracked.contains("freeprov"), "tracked for stale cleanup");
+}
+
+#[tokio::test]
+async fn providers_catalog_card_or_deposit_never_registers_anonymously() {
+    // The cerebras shape: requires_key=false but a card/deposit gate.
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("cerebras", "card_or_deposit", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert!(registry.provider("cerebras").is_none());
+    assert!(registry.resolve("cerebras/model-a").is_err());
+    assert!(tracked.is_empty());
+}
+
+#[tokio::test]
+async fn providers_catalog_non_openai_wire_never_registers_anonymously() {
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("cfai", "truly_free", false, "cloudflare_workers_ai")
+            ]
+        }),
+    )
+    .await;
+    assert!(registry.provider("cfai").is_none());
+}
+
+#[tokio::test]
+async fn providers_catalog_requires_key_overlays_existing_provider_only() {
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "groq",
+        "https://api.groq.example/openai/v1/chat/completions",
+        "env:GROQ_API_KEY",
+        vec!["model-a"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("groq", "truly_free", true, "openai_compat"),
+                catalog_entry("absentprov", "truly_free", true, "openai_compat")
+            ]
+        }),
+    )
+    .await;
+
+    // Existing provider: metadata overlaid, transport/auth untouched.
+    let p = registry.provider("groq").expect("file provider stays");
+    assert_eq!(
+        p.transport.base_url, "https://api.groq.example/openai/v1/chat/completions",
+        "configured transport never shadowed by the catalog"
+    );
+    assert!(!matches!(p.auth, Auth::None), "configured auth preserved");
+    let info = registry
+        .list()
+        .into_iter()
+        .find(|m| m.id == "groq/model-a")
+        .expect("advertised");
+    assert_eq!(info.context_length, Some(128000), "overlay filled context");
+    assert_eq!(info.supports_tools, Some(true));
+    assert_eq!(
+        info.free, None,
+        "free is stated only under the full qualifying condition"
+    );
+    // Absent provider with a key requirement: never registered.
+    assert!(registry.provider("absentprov").is_none());
+    assert!(tracked.is_empty(), "overlays are not runtime registrations");
+}
+
+#[tokio::test]
+async fn providers_catalog_stale_entry_is_removed() {
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert!(registry.provider("freeprov").is_some());
+
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers_catalog": [] }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_none(),
+        "leaving the feed deregisters the auto-registered provider"
+    );
+    assert!(tracked.is_empty());
+}
+
+#[tokio::test]
+async fn providers_catalog_entry_that_stops_qualifying_is_deregistered() {
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert!(registry.provider("freeprov").is_some());
+
+    // Terms change: now behind a card/deposit gate.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("freeprov", "card_or_deposit", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_none(),
+        "no longer truly free: anonymous registration removed"
+    );
+}
+
+#[tokio::test]
+async fn providers_catalog_malformed_entry_is_skipped_sync_survives() {
+    let registry = empty_registry();
+    let mut tracked = HashSet::new();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                {"provider_id": 42, "base_url": "https://x.example/v1"},
+                {"name": "no id at all"},
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "one bad entry never poisons the sync"
     );
 }

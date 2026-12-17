@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use vibe_router_core::{
-    Candidate, ErrorClassifier, ModelInfo, ModelRegistry, Outcome, Resolution, RetryHint,
-    RouterError, TransportError, TransportErrorKind, UpstreamClient, UpstreamRequest,
+    Candidate, ErrorClassifier, MeasuredStats, ModelInfo, ModelRegistry, Outcome, Resolution,
+    RetryHint, RouterError, TransportError, TransportErrorKind, UpstreamClient, UpstreamRequest,
     UpstreamResponse, Usage,
 };
+
+use crate::budget::BudgetGate;
 use vibe_router_health::NoopHealth;
 
 use super::{Routed, Router};
@@ -22,13 +24,40 @@ use crate::policy::Policy;
 
 // -- mock registry ---------------------------------------------------------
 
+/// Stated (supports_tools, supports_vision, free) for one model.
+type StatedMetadata = (Option<bool>, Option<bool>, Option<bool>);
+
 pub struct MapRegistry {
     chains: HashMap<String, Vec<String>>,
+    /// Stated (supports_tools, supports_vision, free) per `provider/model`.
+    metadata: HashMap<String, StatedMetadata>,
+    measured: HashMap<String, MeasuredStats>,
 }
 
 impl MapRegistry {
     pub fn new(chains: HashMap<String, Vec<String>>) -> Self {
-        Self { chains }
+        Self {
+            chains,
+            metadata: HashMap::new(),
+            measured: HashMap::new(),
+        }
+    }
+
+    pub fn with_metadata(mut self, metadata: HashMap<String, StatedMetadata>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    pub fn with_measured(mut self, measured: HashMap<String, MeasuredStats>) -> Self {
+        self.measured = measured;
+        self
+    }
+
+    fn annotate(&self, cand: Candidate) -> Candidate {
+        match self.metadata.get(&cand.model) {
+            Some(&(tools, vision, free)) => cand.with_stated_metadata(tools, vision, free),
+            None => cand,
+        }
     }
 }
 
@@ -38,12 +67,12 @@ impl ModelRegistry for MapRegistry {
             let cands: Vec<Candidate> = chain
                 .iter()
                 .enumerate()
-                .map(|(i, m)| Candidate::combo(model, m).with_index(i))
+                .map(|(i, m)| self.annotate(Candidate::combo(model, m).with_index(i)))
                 .collect();
             return Ok(Resolution::Chain(cands));
         }
         if model.contains('/') {
-            return Ok(Resolution::Single(Candidate::direct(model)));
+            return Ok(Resolution::Single(self.annotate(Candidate::direct(model))));
         }
         Err(RouterError::ModelNotFound {
             requested: model.to_string(),
@@ -53,6 +82,10 @@ impl ModelRegistry for MapRegistry {
 
     fn list(&self) -> Vec<ModelInfo> {
         Vec::new()
+    }
+
+    fn measured_stats(&self, model: &str) -> Option<MeasuredStats> {
+        self.measured.get(model).copied()
     }
 }
 
@@ -420,4 +453,326 @@ async fn transport_failure_detail_has_no_fabricated_upstream_status() {
         "{}",
         err.message()
     );
+}
+
+// -- capability filter / budget gate / latency ordering ---------------------
+
+fn chain_router(
+    members: &[&str],
+    metadata: HashMap<String, StatedMetadata>,
+    policy: Policy,
+) -> (
+    Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream>,
+    Arc<ScriptedUpstream>,
+) {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        members.iter().map(|m| m.to_string()).collect(),
+    );
+    let mut scripts = HashMap::new();
+    for m in members {
+        let upstream = m.split_once('/').unwrap().1;
+        scripts.insert(
+            upstream.to_string(),
+            vec![Script::Json(200, ok_body(upstream))],
+        );
+    }
+    let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let router = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        policy,
+    );
+    (router, upstream)
+}
+
+fn tools_body() -> serde_json::Value {
+    serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    })
+}
+
+fn image_body() -> serde_json::Value {
+    serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ]}],
+    })
+}
+
+#[tokio::test]
+async fn tools_request_skips_stated_tool_incapable_candidate() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let (r, upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let routed = r.route(tools_body()).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "a/x never attempted"
+    );
+}
+
+#[tokio::test]
+async fn tools_request_never_skips_unknown_tool_support() {
+    // a/x has no stated metadata at all: unknown is not incapable.
+    let mut metadata = HashMap::new();
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let routed = r.route(tools_body()).await.unwrap();
+    assert_eq!(routed.provider, "a");
+}
+
+#[tokio::test]
+async fn capability_filter_emptying_the_list_keeps_the_original() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(false), None, None));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let routed = r.route(tools_body()).await.unwrap();
+    assert_eq!(
+        routed.provider, "a",
+        "all stated-incapable: original list stands, first candidate serves"
+    );
+}
+
+#[tokio::test]
+async fn image_request_skips_stated_vision_incapable_candidate() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, Some(false), None));
+    // b/y vision unknown: never skipped.
+    let (r, upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let routed = r.route(image_body()).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn image_filter_emptying_the_list_keeps_the_original() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, Some(false), None));
+    metadata.insert("b/y".to_string(), (None, Some(false), None));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let routed = r.route(image_body()).await.unwrap();
+    assert_eq!(routed.provider, "a");
+}
+
+#[tokio::test]
+async fn plain_request_ignores_capability_metadata() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), Some(false), None));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a", "no tools, no image: no filtering");
+}
+
+struct FixedBudget(bool);
+
+impl BudgetGate for FixedBudget {
+    fn over_budget(&self) -> bool {
+        self.0
+    }
+}
+
+fn budget_metadata() -> HashMap<String, StatedMetadata> {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(false)));
+    metadata.insert("c/z".to_string(), (None, None, None)); // unknown-free
+    metadata.insert("b/y".to_string(), (None, None, Some(true)));
+    metadata
+}
+
+#[tokio::test]
+async fn under_budget_routes_normally() {
+    let (r, _upstream) = chain_router(&["a/x", "c/z", "b/y"], budget_metadata(), quick_policy());
+    let r = r.with_budget_gate(Arc::new(FixedBudget(false)));
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.provider, "a",
+        "paid first candidate serves under cap"
+    );
+}
+
+#[tokio::test]
+async fn over_budget_attempts_only_known_free_candidates() {
+    let (r, upstream) = chain_router(&["a/x", "c/z", "b/y"], budget_metadata(), quick_policy());
+    let r = r.with_budget_gate(Arc::new(FixedBudget(true)));
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.provider, "b",
+        "known-paid and unknown-free both skipped"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn over_budget_with_no_known_free_candidate_is_a_budget_error() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(false)));
+    metadata.insert("c/z".to_string(), (None, None, None));
+    let (r, upstream) = chain_router(&["a/x", "c/z"], metadata, quick_policy());
+    let r = r.with_budget_gate(Arc::new(FixedBudget(true)));
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 429);
+    assert_eq!(err.code(), "daily_budget_exceeded");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        0,
+        "no upstream call may spend past the cap"
+    );
+}
+
+fn measured(p50: u64, samples: u64) -> MeasuredStats {
+    MeasuredStats {
+        success_rate: 1.0,
+        latency_p50_ms: Some(p50),
+        samples,
+    }
+}
+
+fn latency_router(
+    members: &[&str],
+    stats: HashMap<String, MeasuredStats>,
+    ordering: bool,
+) -> Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream> {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        members.iter().map(|m| m.to_string()).collect(),
+    );
+    let mut scripts = HashMap::new();
+    for m in members {
+        let upstream = m.split_once('/').unwrap().1;
+        scripts.insert(
+            upstream.to_string(),
+            vec![Script::Json(200, ok_body(upstream))],
+        );
+    }
+    let registry = Arc::new(MapRegistry::new(chains).with_measured(stats));
+    Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        Policy {
+            combo_latency_ordering: ordering,
+            ..quick_policy()
+        },
+    )
+}
+
+#[tokio::test]
+async fn latency_ordering_disabled_keeps_declared_order() {
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert("b/y".to_string(), measured(100, 10));
+    let r = latency_router(&["a/x", "b/y"], stats, false);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a", "opt-in off: declared order stands");
+}
+
+#[tokio::test]
+async fn latency_ordering_puts_fastest_measured_first() {
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert("b/y".to_string(), measured(100, 10));
+    let r = latency_router(&["a/x", "b/y"], stats, true);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b");
+}
+
+#[tokio::test]
+async fn latency_ordering_ignores_insufficient_samples() {
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert("b/y".to_string(), measured(100, 3)); // anecdote, not evidence
+    let r = latency_router(&["a/x", "b/y"], stats, true);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.provider, "a",
+        "b/y is unmeasured at 3 samples and keeps its place after measured a/x"
+    );
+}
+
+#[tokio::test]
+async fn latency_ordering_keeps_unmeasured_relative_order_after_measured() {
+    // Declared: a (unmeasured), b (p50 500), c (p50 100), d (unmeasured).
+    // Ordered: c, b, a, d. c and b fail, so a must serve third.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "a/x".to_string(),
+            "b/y".to_string(),
+            "c/z".to_string(),
+            "d/w".to_string(),
+        ],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(503, err_body("overloaded"))],
+    );
+    scripts.insert(
+        "z".to_string(),
+        vec![Script::Json(503, err_body("overloaded"))],
+    );
+    scripts.insert("w".to_string(), vec![Script::Json(200, ok_body("w"))]);
+    let mut stats = HashMap::new();
+    stats.insert("b/y".to_string(), measured(500, 10));
+    stats.insert("c/z".to_string(), measured(100, 10));
+    let registry = Arc::new(MapRegistry::new(chains).with_measured(stats));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        Policy {
+            combo_latency_ordering: true,
+            ..quick_policy()
+        },
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(routed.fell_back_past, 2, "c then b attempted before a");
+}
+
+#[tokio::test]
+async fn latency_ordering_never_reorders_a_direct_request() {
+    let mut stats = HashMap::new();
+    stats.insert("p/m".to_string(), measured(900, 10));
+    let registry = Arc::new(MapRegistry::new(HashMap::new()).with_measured(stats));
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::Json(200, ok_body("m"))]);
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        Policy {
+            combo_latency_ordering: true,
+            ..quick_policy()
+        },
+    );
+    let routed = route_ok(&r).await;
+    assert_eq!(routed.provider, "p");
 }

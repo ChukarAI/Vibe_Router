@@ -137,6 +137,11 @@ pub struct ModelSpec {
     /// it. `None` is unknown; absence from [`Self::capabilities`] alone is
     /// also unknown, because older declarations never recorded a negative.
     pub supports_tools: Option<bool>,
+    /// Whether the model accepts image input, when a source states it.
+    /// Same tri-state discipline as [`Self::supports_tools`]: `None` is
+    /// unknown, and only an explicit `Some(false)` is positive evidence
+    /// of absence — the capability filter never skips an unknown.
+    pub supports_vision: Option<bool>,
     /// Whether a source explicitly states the model is free/keyless.
     /// `None` is unknown. A `:free` id suffix is deliberately not promoted
     /// to this field: identity text is not a pricing statement.
@@ -156,6 +161,17 @@ impl ModelSpec {
         self.supports_tools.or_else(|| {
             self.capabilities
                 .contains(&Capability::Tools)
+                .then_some(true)
+        })
+    }
+
+    /// Effective vision support: an explicit tri-state declaration wins;
+    /// otherwise a recorded [`Capability::Vision`] is positive evidence.
+    /// No evidence remains `None`, not `Some(false)`.
+    pub fn effective_supports_vision(&self) -> Option<bool> {
+        self.supports_vision.or_else(|| {
+            self.capabilities
+                .contains(&Capability::Vision)
                 .then_some(true)
         })
     }
@@ -275,13 +291,26 @@ mod tests {
             capabilities: Vec::new(),
             effort_levels: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             quality: None,
         };
         // A `:free` suffix and missing capability are not evidence.
         assert_eq!(spec.effective_supports_tools(), None);
+        assert_eq!(spec.effective_supports_vision(), None);
         assert_eq!(spec.effective_free(), None);
+
+        spec.capabilities.push(Capability::Vision);
+        assert_eq!(spec.effective_supports_vision(), Some(true));
+        spec.supports_vision = Some(false);
+        assert_eq!(
+            spec.effective_supports_vision(),
+            Some(false),
+            "explicit stated negative wins over the capability list"
+        );
+        spec.supports_vision = None;
+        spec.capabilities.clear();
 
         spec.capabilities.push(Capability::Tools);
         assert_eq!(spec.effective_supports_tools(), Some(true));

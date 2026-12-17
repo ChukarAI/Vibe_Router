@@ -84,6 +84,13 @@ pub trait StorageBackend: Send + Sync {
         window: Duration,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>>;
 
+    /// Recorded spend in micro-dollars since `since_unix_secs`
+    /// (inclusive), summed over stored usage rows. This is priced
+    /// spend only: rows with no matching rate stored cost 0 and are
+    /// genuinely unpriced, not free — the daily-budget gate reads
+    /// exactly this figure and nothing is fabricated to fill the gap.
+    async fn get_spend_micros_since(&self, since_unix_secs: i64) -> BackendResult<u64>;
+
     // -- cost --------------------------------------------------------------
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown>;
 

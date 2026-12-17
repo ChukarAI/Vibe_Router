@@ -181,15 +181,21 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
     };
     let bool_field = |name: &str| entry.get(name).and_then(|v| v.as_bool());
     let supports_tools = bool_field("supports_tools");
+    let supports_vision = bool_field("supports_vision");
     Some(ModelSpec {
         id: id.to_string(),
         name: None,
         context: u32_field("context_length"),
         max_output: u32_field("max_output"),
-        capabilities: if supports_tools == Some(true) {
-            vec![Capability::Tools]
-        } else {
-            Vec::new()
+        capabilities: {
+            let mut caps = Vec::new();
+            if supports_tools == Some(true) {
+                caps.push(Capability::Tools);
+            }
+            if supports_vision == Some(true) {
+                caps.push(Capability::Vision);
+            }
+            caps
         },
         effort_levels: entry.get("effort_levels").and_then(|v| {
             let levels: Option<Vec<String>> = v
@@ -200,6 +206,7 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
             levels.map(|l| vibe_router_core::sanitize_effort_levels(&l))
         }),
         supports_tools,
+        supports_vision,
         free: bool_field("free"),
         price_micros: entry.get("price_micros").and_then(|p| {
             Some(PriceMicros {

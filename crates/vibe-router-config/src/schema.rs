@@ -197,6 +197,11 @@ impl RouterConfig {
                 )));
             }
         }
+        if l.daily_budget_micros == Some(0) {
+            return Err(ConfigError::invalid(
+                "limits.daily_budget_micros must be > 0 when set (omit it to disable the cap)",
+            ));
+        }
         // Combo model strings must resolve to a known provider/model,
         // otherwise a typo only surfaces at request time. Providers that
         // declare no model list are gateways: any model passes validation.
@@ -432,6 +437,16 @@ pub struct ServerConfig {
     /// runtime combo: on collision the auto-combo is skipped.
     #[serde(default = "default_true")]
     pub auto_combos: bool,
+    /// Order combo candidates by measured latency (`latency_p50_ms`
+    /// over the trailing window, candidates with ≥5 samples only;
+    /// unmeasured candidates keep their relative order after the
+    /// measured ones). Default OFF — opt-in, because measured order
+    /// can oscillate as samples age; the declared combo order stays
+    /// authoritative until the operator asks otherwise. Never drops
+    /// a candidate and never reorders a direct `provider/model`
+    /// request.
+    #[serde(default)]
+    pub combo_latency_ordering: bool,
 }
 
 fn default_host() -> String {
@@ -463,6 +478,7 @@ impl Default for ServerConfig {
             remote_catalog_url: None,
             remote_catalog_interval_secs: default_remote_catalog_interval(),
             auto_combos: true,
+            combo_latency_ordering: false,
         }
     }
 }
@@ -538,6 +554,16 @@ pub struct LimitsConfig {
     /// limit for one model and a TPM limit for another.
     #[serde(default)]
     pub rate_limits: HashMap<String, RateLimitConfig>,
+    /// Daily spend cap in micro-dollars (1_000_000 = $1), over the UTC
+    /// day, priced from recorded usage. Absent/`None` = disabled.
+    /// Once today's recorded spend reaches the cap, routing restricts
+    /// candidates to known-free models (stated free only — unknown is
+    /// not free); with no known-free candidate the request fails with
+    /// a 429 budget error instead of silently spending. Zero is a
+    /// config error (a typo, not "spend nothing ever" — that is what
+    /// removing paid providers is for).
+    #[serde(default)]
+    pub daily_budget_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -808,6 +834,11 @@ pub struct ModelConfig {
     /// inferred from the model id.
     #[serde(default)]
     pub supports_tools: Option<bool>,
+    /// Stated vision (image input) support. Omitted = unknown; only
+    /// an explicit `false` lets the capability filter skip this model
+    /// for image requests.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
     /// Explicit free/keyless statement. Omitted = unknown; a `:free` id
     /// suffix alone is not promoted to a pricing claim.
     #[serde(default)]
@@ -951,16 +982,22 @@ impl ProviderConfig {
                 name: m.name.clone(),
                 context: m.context,
                 max_output: m.max_output,
-                capabilities: if m.supports_tools == Some(true) {
-                    vec![vibe_router_core::Capability::Tools]
-                } else {
-                    Vec::new()
+                capabilities: {
+                    let mut caps = Vec::new();
+                    if m.supports_tools == Some(true) {
+                        caps.push(vibe_router_core::Capability::Tools);
+                    }
+                    if m.supports_vision == Some(true) {
+                        caps.push(vibe_router_core::Capability::Vision);
+                    }
+                    caps
                 },
                 effort_levels: m
                     .effort_levels
                     .as_ref()
                     .map(|l| vibe_router_core::sanitize_effort_levels(l)),
                 supports_tools: m.supports_tools,
+                supports_vision: m.supports_vision,
                 free: m.free,
                 price_micros: m.price_micros,
                 quality: vibe_router_core::QualitySignal::stated(
@@ -1128,6 +1165,37 @@ id = "gpt-plain:free"
         let toml = format!("[server]\nauto_combos = false\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(!cfg.server.auto_combos);
+    }
+
+    #[test]
+    fn combo_latency_ordering_defaults_off_and_opt_in_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(
+            !cfg.server.combo_latency_ordering,
+            "latency ordering is opt-in"
+        );
+        let toml = format!("[server]\ncombo_latency_ordering = true\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert!(cfg.server.combo_latency_ordering);
+    }
+
+    #[test]
+    fn daily_budget_defaults_disabled_and_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(cfg.limits.daily_budget_micros, None, "absent = disabled");
+        let toml = format!("[limits]\ndaily_budget_micros = 5000000\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(cfg.limits.daily_budget_micros, Some(5_000_000));
+    }
+
+    #[test]
+    fn zero_daily_budget_is_rejected() {
+        let toml = format!("[limits]\ndaily_budget_micros = 0\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("zero cap is a typo, not a policy");
+        assert!(
+            err.to_string().contains("daily_budget_micros must be > 0"),
+            "{err}"
+        );
     }
 
     const MINIMAL_PROVIDER: &str = r#"

@@ -196,6 +196,7 @@ mod tests {
             capabilities: Vec::new(),
             effort_levels: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             quality: None,

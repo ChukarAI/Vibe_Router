@@ -25,6 +25,11 @@ pub enum RouterError {
         retry_after_secs: Option<u32>,
         detail: String,
     },
+    /// 429 — the configured daily spend cap is reached and no
+    /// known-free candidate can serve the request. Distinct from
+    /// [`Self::RateLimited`]: waiting seconds will not help, the
+    /// budget resets at the UTC day boundary (or the cap is raised).
+    BudgetExceeded { requested: String, detail: String },
     /// 502 — an upstream returned something we could not parse.
     BadGateway { provider: String, detail: String },
     /// 503 — all candidates failed and none is a client error.
@@ -48,6 +53,7 @@ impl RouterError {
             RouterError::Forbidden(_) => 403,
             RouterError::ModelNotFound { .. } => 404,
             RouterError::RateLimited { .. } => 429,
+            RouterError::BudgetExceeded { .. } => 429,
             RouterError::BadGateway { .. } => 502,
             RouterError::AllUnavailable { .. } => 503,
             RouterError::Timeout { .. } => 504,
@@ -64,6 +70,7 @@ impl RouterError {
             RouterError::Forbidden(_) => "permission_error",
             RouterError::ModelNotFound { .. } => "invalid_request_error",
             RouterError::RateLimited { .. } => "rate_limit_error",
+            RouterError::BudgetExceeded { .. } => "rate_limit_error",
             RouterError::BadGateway { .. } => "server_error",
             RouterError::AllUnavailable { .. } => "server_error",
             RouterError::Timeout { .. } => "server_error",
@@ -86,6 +93,7 @@ impl RouterError {
             RouterError::Forbidden(_) => "insufficient_quota",
             RouterError::ModelNotFound { .. } => "model_not_found",
             RouterError::RateLimited { .. } => "rate_limit_exceeded",
+            RouterError::BudgetExceeded { .. } => "daily_budget_exceeded",
             RouterError::BadGateway { .. } => "bad_gateway",
             RouterError::AllUnavailable { .. } => "service_unavailable",
             RouterError::Timeout { .. } => "gateway_timeout",
@@ -106,6 +114,9 @@ impl RouterError {
             RouterError::RateLimited {
                 requested, detail, ..
             } => format!("Model `{requested}` is rate-limited: {detail}"),
+            RouterError::BudgetExceeded { requested, detail } => {
+                format!("Daily budget exceeded for `{requested}`: {detail}")
+            }
             RouterError::BadGateway { provider, detail } => {
                 format!("Upstream provider `{provider}` returned an invalid response: {detail}")
             }

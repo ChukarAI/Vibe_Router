@@ -89,6 +89,9 @@ pub struct RuntimeModel {
     pub effort_levels: Option<Vec<String>>,
     #[serde(default)]
     pub supports_tools: Option<bool>,
+    /// Stated vision (image input) support. Absent = unknown.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
     #[serde(default)]
     pub free: Option<bool>,
     #[serde(default)]
@@ -138,6 +141,7 @@ impl From<RuntimeProvider> for types::Provider {
                     max_output: m.max_output,
                     effort_levels: m.effort_levels,
                     supports_tools: m.supports_tools,
+                    supports_vision: m.supports_vision,
                     free: m.free,
                     price_micros: m.price_micros,
                     tier: m.tier,
@@ -174,6 +178,7 @@ impl From<types::Provider> for RuntimeProvider {
                     max_output: m.max_output,
                     effort_levels: m.effort_levels,
                     supports_tools: m.supports_tools,
+                    supports_vision: m.supports_vision,
                     free: m.free,
                     price_micros: m.price_micros,
                     tier: m.tier,

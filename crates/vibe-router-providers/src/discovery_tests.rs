@@ -162,6 +162,7 @@ async fn reconcile_registers_passthrough_openai_provider() {
             capabilities: Vec::new(),
             effort_levels: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             quality: None,

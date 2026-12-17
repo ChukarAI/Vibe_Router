@@ -253,6 +253,7 @@ guessed value:
 |---|---|
 | `context_length`, `max_output` | Config/catalog/storage declaration. Combo = minimum over members, only when all members are known. |
 | `supports_tools` | Stated tri-state (config/catalog/storage/discovery). Combo = true only when all members support tools, false when any is known not to. |
+| `supports_vision` | Stated tri-state, same discipline as `supports_tools`. Only an explicit `false` is evidence of absence; the capability filter skips stated-incapable candidates for tool/image requests and never skips an unknown (with a safety valve: filtering that would empty the chain keeps the original list). |
 | `free` | Explicit free/keyless statement, or derived from a known price (both sides zero). A `:free` id suffix alone is not a pricing claim. Combo = true only when all members are known-free, false when any is known-paid. |
 | `price_micros {prompt, completion}` | Per million tokens. Explicitly persisted rate wins, then catalog/config/storage declaration. Embedded default rates are cost-estimation fallbacks and are never advertised. Combo = the shared price only when all members agree. |
 | `latency_p50_ms`, `success_rate`, `samples` | Measured over the trailing 24h of recorded usage (non-cached final outcomes; p50 over successes). All null with no samples. Combo/alias aggregates describe requests addressed to that id. |
@@ -262,6 +263,18 @@ Catalog overlays fill only fields a declared model left unknown; a
 stated config/runtime value always wins. Runtime model declarations
 persist the same metadata (including `effort_levels`) through storage,
 with older stored payloads reading back as unknown.
+
+### Role assignment ranking
+
+`GET /v1/assignment` keeps its exact response shape. Configured roles
+(`[roles]`) always win. For an unconfigured role, candidates are
+ranked from the same stated metadata plus measured aggregates and
+live health — boss/debug by tier then score then success rate, code
+with stated tool support first, chat preferring standard tier then
+lowest measured p50 — with ready candidates preferred within a rank
+class. The old name heuristic remains only as the final tiebreak,
+and a setup with no usable metadata falls back to it entirely, so
+metadata-free deployments behave exactly as before.
 
 ### Web UI
 
@@ -415,12 +428,12 @@ noted as such; the rest remain future work.
 | Anthropic `/v1/messages` (in **and** out) | **Implemented.** Full bidirectional tool use, streaming tool calls, and vision; native Anthropic upstreams via configured `format`. |
 | Gemini, Responses-API formats | Later. Translation surface is large; the converter-pair seam is ready. |
 | Key-pool strategies (`round-robin` / `least-loaded` / `weighted`) | **Implemented.** Per-provider multi-key pools with 429 backoff and 401/403 auth-fault retirement. |
-| Combo-level `round-robin` / `sticky` / `fusion` strategies | Later. `fallback` covers the value proposition; a `SelectionPolicy` swap once the interface exists. |
+| Combo-level `round-robin` / `sticky` / `fusion` strategies | Later. `fallback` covers the value proposition. Opt-in measured-latency ordering (`server.combo_latency_ordering`, default off; ≥5 samples, unmeasured keep relative order, never drops) is implemented as ordering only, not a strategy. |
 | Multi-account pools per provider | **Implemented.** See key-pool strategies above. |
 | Cost tracking (micro-dollar pricing) | **Implemented.** Per-request cost from a persisted rate table; cost breakdowns and p50/p95/p99 latency. |
-| Quota tracking / budget enforcement | Later. Builds on the usage accounting that now exists. |
-| Capability auto-switch (vision/pdf reordering) | Needs a capability catalog first. |
-| Model catalog sync (e.g. models.dev) | **Implemented.** `RemoteCatalog` (`Vibe_Radar`) sync in `vr-providers::catalog`; credential-preserving merge, SSRF-guarded new providers, `daily-free` auto-combo. See Part 6. |
+| Quota tracking / budget enforcement | **Implemented** as a daily spend cap: `limits.daily_budget_micros` (absent = disabled, zero is a config error). At/over the cap (UTC day, recorded spend cached ≤30s) routing restricts to known-free candidates; none available → 429 `daily_budget_exceeded`. Per-key/per-model quotas remain future work. |
+| Capability auto-switch (vision/pdf reordering) | **Implemented** as capability *filtering* for tools and vision: candidates stated incapable (`supports_tools`/`supports_vision` = false) are skipped for requests that need them; unknowns are never skipped and an all-incapable chain keeps its original list. PDF/audio/video filtering remains future work. |
+| Model catalog sync (e.g. models.dev) | **Implemented.** `RemoteCatalog` (`Vibe_Radar`) sync in `vr-providers::catalog`; credential-preserving merge, SSRF-guarded new providers, `daily-free` auto-combo. `providers_catalog[]` is consumed narrowly: auto-register only stated keyless + `truly_free` + `openai_compat`; other entries overlay metadata on configured providers only. See Part 6. |
 | Provider auto-discovery | **Implemented.** `Vibe Local` UDP + HTTP discovery in `vr-providers::discovery` (`server.auto_discover_local`). |
 | Automatic combo generation | **Implemented.** The catalog's `daily_free_chain` builds the `daily-free` runtime combo (alias `free`). |
 | OAuth / device-code provider flows | Highest complexity, lowest value for a single-user VPS router. API keys first. |

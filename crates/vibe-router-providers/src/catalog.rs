@@ -13,6 +13,11 @@
 //!     / `https://` hosts are accepted — and registered as anonymous,
 //!     passthrough OpenAI providers.
 //!   * **Stale entries are removed** when they disappear from the feed.
+//!   * **`providers_catalog[]`** (Radar's discovered-provider list) is
+//!     consumed narrowly: an entry auto-registers anonymously only when
+//!     it states keyless + `truly_free` + `openai_compat`; every other
+//!     entry overlays model metadata onto an already-configured
+//!     provider and never registers or shadows credentials.
 //!   * **`daily-free`** is upserted as a runtime combo from the resolvable
 //!     legacy chain, OpenRouter free models, and keyless endpoints, with a
 //!     `free` alias when unset.
@@ -62,6 +67,104 @@ pub struct RemoteCatalog {
     pub provider_models: Vec<RadarProviderModel>,
     #[serde(default)]
     pub keyless_endpoints: Vec<RadarKeylessEndpoint>,
+    /// Radar's multi-provider catalog (Round A): every discovered
+    /// provider, free or not. Consumed under the careful policy in
+    /// [`sync_remote_catalog`] — most entries overlay metadata only.
+    #[serde(default)]
+    pub providers_catalog: Vec<RadarCatalogProvider>,
+}
+
+/// One `providers_catalog[]` entry: a provider Radar discovered,
+/// with its access terms stated. `requires_key == false` alone does
+/// NOT mean usable (a card/deposit gate can still apply), which is
+/// why `access_section` and `wire_format` gate auto-registration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RadarCatalogProvider {
+    pub provider_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub trust_tier: Option<String>,
+    /// `truly_free` | `card_or_deposit` | `credits_only` (stated).
+    #[serde(default)]
+    pub access_section: Option<String>,
+    /// Stated key requirement. Absent = unknown, and unknown never
+    /// auto-registers.
+    #[serde(default)]
+    pub requires_key: Option<bool>,
+    #[serde(default)]
+    pub claim_url: Option<String>,
+    /// `openai_compat` | `cloudflare_workers_ai` | … (stated).
+    #[serde(default)]
+    pub wire_format: Option<String>,
+    #[serde(default)]
+    pub verification_status: Option<String>,
+    #[serde(default)]
+    pub models: Vec<RadarCatalogModel>,
+}
+
+impl RadarCatalogProvider {
+    /// The only entries safe to register anonymously: stated
+    /// keyless, stated truly free (no card/deposit/credits gate),
+    /// and speaking the OpenAI wire format the transport serves.
+    fn qualifies_anonymous(&self) -> bool {
+        self.requires_key == Some(false)
+            && self
+                .access_section
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("truly_free"))
+            && self
+                .wire_format
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case("openai_compat"))
+            && self
+                .base_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+    }
+}
+
+/// One model inside a `providers_catalog[]` entry. Extra feed fields
+/// (`role_hint`, `billing`, `limits`, …) are ignored tolerantly.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RadarCatalogModel {
+    pub id: String,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    #[serde(default)]
+    pub max_output: Option<u32>,
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f64>,
+    #[serde(default)]
+    pub quality_source: Option<String>,
+}
+
+impl RadarCatalogModel {
+    /// `free` is stated by the caller only under the qualifying
+    /// truly-free condition; otherwise it stays unknown.
+    fn to_spec(&self, free: Option<bool>) -> ModelSpec {
+        ModelSpec {
+            id: self.id.clone(),
+            name: None,
+            context: self.context_length.and_then(|c| u32::try_from(c).ok()),
+            max_output: self.max_output,
+            capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
+            effort_levels: None,
+            supports_tools: self.supports_tools,
+            supports_vision: self.supports_vision,
+            free,
+            price_micros: None,
+            quality: stated_quality(&self.tier, self.quality_score, &self.quality_source),
+        }
+    }
 }
 
 /// A provider advertised by the catalog.
@@ -92,6 +195,9 @@ pub struct CatalogModel {
     pub effort_levels: Option<Vec<String>>,
     #[serde(default)]
     pub supports_tools: Option<bool>,
+    /// Stated vision (image input) support. Absent = unknown.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
     /// Explicit free statement from the feed. Absent = unknown; the id
     /// suffix is never promoted to a pricing claim.
     #[serde(default)]
@@ -118,11 +224,7 @@ impl CatalogModel {
             name: self.name.clone(),
             context: self.context,
             max_output: self.max_output,
-            capabilities: if self.supports_tools == Some(true) {
-                vec![Capability::Tools]
-            } else {
-                Vec::new()
-            },
+            capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
             // Unknown level strings are dropped fail-closed: the router
             // never advertises a level it cannot order on the ladder.
             effort_levels: self
@@ -130,6 +232,7 @@ impl CatalogModel {
                 .as_ref()
                 .map(|l| vibe_router_core::sanitize_effort_levels(l)),
             supports_tools: self.supports_tools,
+            supports_vision: self.supports_vision,
             free: self.free,
             price_micros: self.price_micros,
             quality: stated_quality(&self.tier, self.quality_score, &self.quality_source),
@@ -153,6 +256,23 @@ fn stated_quality(
     )
 }
 
+/// Positive capability evidence from stated tri-states. A stated
+/// `false` records nothing here — the tri-state fields on the spec
+/// carry the negative; this list is positive evidence only.
+fn stated_capabilities(
+    supports_tools: Option<bool>,
+    supports_vision: Option<bool>,
+) -> Vec<Capability> {
+    let mut caps = Vec::new();
+    if supports_tools == Some(true) {
+        caps.push(Capability::Tools);
+    }
+    if supports_vision == Some(true) {
+        caps.push(Capability::Vision);
+    }
+    caps
+}
+
 /// An OpenRouter `:free` model advertised by Vibe Radar.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RadarProviderModel {
@@ -167,6 +287,9 @@ pub struct RadarProviderModel {
     pub context_length: Option<u64>,
     #[serde(default)]
     pub supports_tools: Option<bool>,
+    /// Stated vision (image input) support. Absent = unknown.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
     #[serde(default)]
     pub claim_url: Option<String>,
     /// Reasoning-effort levels the model accepts (see
@@ -200,16 +323,13 @@ impl RadarProviderModel {
             name: None,
             context: self.context_length.and_then(|c| u32::try_from(c).ok()),
             max_output: self.max_output,
-            capabilities: if self.supports_tools == Some(true) {
-                vec![Capability::Tools]
-            } else {
-                Vec::new()
-            },
+            capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
             effort_levels: self
                 .effort_levels
                 .as_ref()
                 .map(|l| vibe_router_core::sanitize_effort_levels(l)),
             supports_tools: self.supports_tools,
+            supports_vision: self.supports_vision,
             free: self.free.or_else(|| {
                 self.deal_type
                     .as_deref()
@@ -250,6 +370,8 @@ pub enum KeylessModel {
         #[serde(default)]
         supports_tools: Option<bool>,
         #[serde(default)]
+        supports_vision: Option<bool>,
+        #[serde(default)]
         context: Option<u32>,
         #[serde(default)]
         max_output: Option<u32>,
@@ -278,6 +400,7 @@ impl KeylessModel {
                 capabilities: Vec::new(),
                 effort_levels: None,
                 supports_tools: None,
+                supports_vision: None,
                 free: Some(true),
                 price_micros: None,
                 quality: None,
@@ -289,6 +412,7 @@ impl KeylessModel {
                 quality_score,
                 quality_source,
                 supports_tools,
+                supports_vision,
                 context,
                 max_output,
             } => ModelSpec {
@@ -296,13 +420,10 @@ impl KeylessModel {
                 name: name.clone(),
                 context: *context,
                 max_output: *max_output,
-                capabilities: if *supports_tools == Some(true) {
-                    vec![Capability::Tools]
-                } else {
-                    Vec::new()
-                },
+                capabilities: stated_capabilities(*supports_tools, *supports_vision),
                 effort_levels: None,
                 supports_tools: *supports_tools,
+                supports_vision: *supports_vision,
                 free: Some(true),
                 price_micros: None,
                 quality: stated_quality(tier, *quality_score, quality_source),
@@ -357,11 +478,12 @@ pub async fn sync_remote_catalog(
     // the previous snapshot. Only an explicitly present (possibly empty)
     // collection authorizes stale cleanup for that collection. A feed that
     // carries at least one collection syncs as before.
-    const COLLECTIONS: [&str; 4] = [
+    const COLLECTIONS: [&str; 5] = [
         "providers",
         "daily_free_chain",
         "provider_models",
         "keyless_endpoints",
+        "providers_catalog",
     ];
     if !COLLECTIONS
         .iter()
@@ -378,6 +500,7 @@ pub async fn sync_remote_catalog(
         providers: parse_entries(&doc, "providers"),
         provider_models: parse_entries(&doc, "provider_models"),
         keyless_endpoints: parse_entries(&doc, "keyless_endpoints"),
+        providers_catalog: parse_entries(&doc, "providers_catalog"),
         daily_free_chain: doc
             .get("daily_free_chain")
             .and_then(|v| v.as_array())
@@ -469,6 +592,121 @@ pub async fn sync_remote_catalog(
         current.insert("openrouter".to_string());
         current_overlays.insert("openrouter".to_string());
     }
+    // `providers_catalog[]`: Radar's full discovered-provider list.
+    // Registration policy is deliberately narrow — auto-register
+    // anonymously ONLY when the entry states keyless + truly_free +
+    // openai_compat (a `requires_key: false` entry behind a
+    // card/deposit gate is not usable, and a non-OpenAI wire format
+    // is not servable by the generic transport). Every other entry
+    // may only overlay model metadata onto a provider that already
+    // exists; it never registers and never shadows configured
+    // transport/auth.
+    let mut seen_catalog_ids: HashSet<String> = HashSet::new();
+    for entry in &catalog.providers_catalog {
+        let id = entry.provider_id.clone();
+        if id.trim().is_empty() || id != id.trim() || id.contains('/') {
+            tracing::warn!(
+                provider = %id,
+                "providers_catalog entry skipped: unusable provider id"
+            );
+            continue;
+        }
+        if !seen_catalog_ids.insert(id.clone()) {
+            tracing::warn!(
+                provider = %id,
+                "providers_catalog provider listed twice; keeping the first entry"
+            );
+            continue;
+        }
+        let qualifies = entry.qualifies_anonymous();
+        // Free is stated only under the full qualifying condition.
+        let free = qualifies.then_some(true);
+        let specs = dedupe_models(entry.models.iter().map(|m| m.to_spec(free)).collect());
+        let existing = registry.provider(&id);
+        let catalog_owned = tracked_providers.contains(&id) && !registry.is_file_provider(&id);
+
+        if current.contains(&id) {
+            // Already handled this sync (legacy `providers` or the
+            // OpenRouter overlay): metadata overlay only, so the two
+            // collections cannot fight over one registration.
+            overlays.entry(id.clone()).or_default().extend(specs);
+            current_overlays.insert(id);
+            continue;
+        }
+        match existing {
+            Some(existing) if catalog_owned && qualifies => {
+                // Refresh the catalog-owned registration, including a
+                // moved base_url — SSRF-guarded like a fresh entry.
+                let base_url = normalize_radar_base_url(entry.base_url.as_deref().unwrap_or(""));
+                if !catalog_url_is_safe(&base_url).await {
+                    tracing::warn!(
+                        provider = %id,
+                        "providers_catalog refresh rejected: base_url is not a public http(s) host"
+                    );
+                    continue;
+                }
+                let mut refreshed = (*existing).clone();
+                refreshed.transport.base_url = base_url;
+                if let Some(name) = &entry.name {
+                    refreshed.display_name = name.clone();
+                }
+                refreshed.models = specs;
+                registry.set_runtime_provider(refreshed);
+                current.insert(id.clone());
+                current_runtime.insert(id);
+            }
+            Some(_) if catalog_owned => {
+                // Was auto-registered when it qualified; it no longer
+                // does (terms changed). Do not keep serving it
+                // anonymously — leaving it out of `current_runtime`
+                // lets stale cleanup remove it below.
+                tracing::info!(
+                    provider = %id,
+                    "providers_catalog entry no longer qualifies as truly free; deregistering"
+                );
+            }
+            Some(_) => {
+                // File or externally authored runtime provider:
+                // overlay metadata only (fill-unknown), configured
+                // transport/auth stay authoritative.
+                overlays.entry(id.clone()).or_default().extend(specs);
+                current.insert(id.clone());
+                current_overlays.insert(id);
+            }
+            None if qualifies => {
+                let base_url = normalize_radar_base_url(entry.base_url.as_deref().unwrap_or(""));
+                if !catalog_url_is_safe(&base_url).await {
+                    tracing::warn!(
+                        provider = %id,
+                        "providers_catalog provider rejected: base_url is not a public http(s) host"
+                    );
+                    continue;
+                }
+                registry.set_runtime_provider(ConfigProvider {
+                    id: id.clone(),
+                    display_name: entry.name.clone().unwrap_or_else(|| id.clone()),
+                    transport: Transport {
+                        base_url,
+                        format: WireFormat::OpenAi,
+                        headers: Vec::new(),
+                    },
+                    auth: Auth::None,
+                    models: specs,
+                    passthrough: true,
+                    key_pool: Arc::new(ProviderKeyPool::empty()),
+                });
+                current.insert(id.clone());
+                current_runtime.insert(id);
+            }
+            None => {
+                // Not qualifying and not configured: never register
+                // anonymously. The operator can add it to the config
+                // file with credentials, after which this entry will
+                // overlay its metadata.
+            }
+        }
+    }
+
     for (id, models) in overlays {
         registry.set_catalog_models(&id, models);
     }

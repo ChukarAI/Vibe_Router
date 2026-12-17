@@ -37,6 +37,7 @@ fn provider(id: &str, url: &str) -> ProviderConfig {
             max_output: None,
             effort_levels: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             tier: None,
@@ -1109,6 +1110,124 @@ async fn assignment_endpoint_honors_explicit_roles_config() {
 }
 
 #[tokio::test]
+async fn assignment_ranks_by_stated_tier_over_name_heuristic() {
+    // The name heuristic would crown `openai/gpt-4o` boss; the stated
+    // strong tier (and tool support) on the plainly-named model must
+    // win both boss and code. Response shape is unchanged.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    let mut flagship = provider("openai", &mock.url());
+    flagship.models[0].id = "gpt-4o".into();
+    flagship.models[0].tier = Some("standard".into());
+    let mut plain = provider("vendor", &mock.url());
+    plain.models[0].id = "plain-model".into();
+    plain.models[0].tier = Some("strong".into());
+    plain.models[0].quality_score = Some(0.9);
+    plain.models[0].supports_tools = Some(true);
+    cfg.providers = vec![flagship, plain];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = vec![];
+    cfg.router.combos = vec![];
+
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .get(format!("{base}/v1/assignment"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["roles"]["boss"]["model"], "vendor/plain-model");
+    assert_eq!(v["roles"]["code"]["model"], "vendor/plain-model");
+    assert_eq!(v["roles"]["boss"]["class"], "flagship");
+    assert_eq!(v["roles"]["boss"]["status"], "ready");
+    assert!(v["roles"]["code"]["recommended_ticket_size"].is_string());
+    assert!(v.get("refreshed_at").is_some());
+    assert_eq!(v["offline_fallback_recommended"], false);
+}
+
+#[tokio::test]
+async fn daily_budget_cap_fails_over_to_known_free_e2e() {
+    // Cap of 1 micro-dollar; pre-recorded spend already exceeds it,
+    // so the combo must skip the known-paid member and serve from
+    // the known-free one, and a direct paid request must 429.
+    let paid_mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let free_mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    cfg.limits.daily_budget_micros = Some(1);
+    cfg.router.limits.daily_budget_micros = Some(1);
+    let mut paid = provider("paid", &paid_mock.url());
+    paid.models[0].free = Some(false);
+    let mut free = provider("freeprov", &free_mock.url());
+    free.models[0].free = Some(true);
+    cfg.providers = vec![paid, free];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = vec![ComboConfig {
+        name: "chain".into(),
+        description: None,
+        models: vec!["paid/m".into(), "freeprov/m".into()],
+    }];
+    cfg.router.combos = cfg.combos.clone();
+
+    let (base, state) = spawn_server(&cfg).await;
+    state
+        .backend
+        .set_rate(
+            "paid/m",
+            vibe_router_storage::Rates {
+                prompt_micros: 1_000_000,
+                completion_micros: 1_000_000,
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .backend
+        .record_usage(&vibe_router_storage::UsageRecord {
+            requested_model: "paid/m".into(),
+            served_model: "m".into(),
+            provider: "paid".into(),
+            status: 200,
+            prompt_tokens: 1000,
+            completion_tokens: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(paid_mock.request_count(), 0, "paid upstream never called");
+    assert_eq!(free_mock.request_count(), 1, "known-free member served");
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "paid/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "daily_budget_exceeded");
+    assert_eq!(paid_mock.request_count(), 0, "still no paid spend");
+}
+
+#[tokio::test]
 async fn assignment_reflects_cooldown_and_offline_fallback() {
     let good = MockUpstream::json(200, "OK", OK_BODY).await;
     let bad = MockUpstream::json(
@@ -1425,6 +1544,7 @@ async fn provider_key_pool_rotates_and_survives_429() {
             max_output: None,
             effort_levels: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             tier: None,
@@ -1708,6 +1828,7 @@ async fn provider_api_exposes_key_counts() {
             max_output: None,
             effort_levels: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             tier: None,
@@ -2917,6 +3038,7 @@ fn pooled_cfg(url: &str, keys: Vec<&str>) -> AppConfig {
             max_output: None,
             effort_levels: None,
             supports_tools: None,
+            supports_vision: None,
             free: None,
             price_micros: None,
             tier: None,

@@ -4,6 +4,7 @@
 //! role assignments (`boss`, `code`, `debug`, `chat`), their capability class,
 //! context window, ticket size, and real-time availability/health status.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,10 +13,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
-use vibe_router_core::ModelRegistry;
+use vibe_router_core::{ModelInfo, ModelRegistry, QualityTier};
 use vibe_router_health::Usability;
+use vibe_router_storage::ModelUsageAggregate;
 
-use crate::routes::check_auth;
+use crate::routes::{check_auth, MODEL_AGGREGATE_WINDOW};
 use crate::state::AppState;
 
 /// Format a [`SystemTime`] as an ISO-8601 UTC string (e.g. `2026-10-05T12:00:00Z`)
@@ -148,12 +150,33 @@ pub async fn get_assignment(
     let models_list = state.registry.list();
     let all_ids: Vec<&str> = models_list.iter().map(|m| m.id.as_str()).collect();
 
+    // Measured aggregates feed the ranked picks below. Fetched only
+    // when some role is unconfigured — a fully configured assignment
+    // keeps its exact previous behaviour and cost.
+    let any_unconfigured = roles_cfg.as_ref().is_none_or(|r| {
+        r.boss.is_none() || r.code.is_none() || r.debug.is_none() || r.chat.is_none()
+    });
+    let aggregates: HashMap<String, ModelUsageAggregate> = if any_unconfigured {
+        state
+            .backend
+            .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    let ready = |id: &str| get_model_status(id, &state) == "ready";
+
     // 1. Boss role (flagship)
     let boss_cfg = roles_cfg.as_ref().and_then(|r| r.boss.clone());
     let boss_model = boss_cfg
         .as_ref()
         .map(|c| c.model.clone())
-        .unwrap_or_else(|| pick_boss_model(&all_ids, &state));
+        .unwrap_or_else(|| {
+            let heuristic = pick_boss_model(&all_ids, &state);
+            ranked_pick(Role::Boss, &models_list, &aggregates, &ready, &heuristic)
+                .unwrap_or(heuristic)
+        });
     let boss_class = boss_cfg
         .as_ref()
         .and_then(|c| c.class.clone())
@@ -170,7 +193,11 @@ pub async fn get_assignment(
     let code_model = code_cfg
         .as_ref()
         .map(|c| c.model.clone())
-        .unwrap_or_else(|| pick_code_model(&all_ids, &boss_model, &state));
+        .unwrap_or_else(|| {
+            let heuristic = pick_code_model(&all_ids, &boss_model, &state);
+            ranked_pick(Role::Code, &models_list, &aggregates, &ready, &heuristic)
+                .unwrap_or(heuristic)
+        });
     let code_class = code_cfg
         .as_ref()
         .and_then(|c| c.class.clone())
@@ -191,7 +218,11 @@ pub async fn get_assignment(
     let debug_model = debug_cfg
         .as_ref()
         .map(|c| c.model.clone())
-        .unwrap_or_else(|| pick_debug_model(&all_ids, &boss_model, &state));
+        .unwrap_or_else(|| {
+            let heuristic = pick_debug_model(&all_ids, &boss_model, &state);
+            ranked_pick(Role::Debug, &models_list, &aggregates, &ready, &heuristic)
+                .unwrap_or(heuristic)
+        });
     let debug_class = debug_cfg
         .as_ref()
         .and_then(|c| c.class.clone())
@@ -203,7 +234,11 @@ pub async fn get_assignment(
     let chat_model = chat_cfg
         .as_ref()
         .map(|c| c.model.clone())
-        .unwrap_or_else(|| pick_chat_model(&all_ids, &boss_model, &state));
+        .unwrap_or_else(|| {
+            let heuristic = pick_chat_model(&all_ids, &boss_model, &state);
+            ranked_pick(Role::Chat, &models_list, &aggregates, &ready, &heuristic)
+                .unwrap_or(heuristic)
+        });
     let chat_class = chat_cfg
         .as_ref()
         .and_then(|c| c.class.clone())
@@ -268,6 +303,135 @@ pub async fn get_assignment(
     });
 
     (StatusCode::OK, Json(payload)).into_response()
+}
+
+/// The four assignment roles, for ranked picking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Boss,
+    Code,
+    Debug,
+    Chat,
+}
+
+/// Rank candidates for an unconfigured role from stated metadata and
+/// measured aggregates, instead of name heuristics.
+///
+/// Evidence discipline mirrors the rest of the router: tier/score are
+/// stated only, unknown ranks after every known value, and nothing
+/// is derived from the model id. The name heuristic survives only as
+/// the final tiebreak, and when a role has no usable metadata at all
+/// this returns `None` so the caller keeps the heuristic pick —
+/// metadata-free setups behave exactly as before.
+///
+/// Ranking (best first; ready candidates preferred within a rank
+/// class, i.e. after the tier/tool class keys):
+/// * Boss/Debug: tier, ready, quality score, measured success rate.
+/// * Code: tool support class (stated-true, unknown, stated-false),
+///   then as Boss.
+/// * Chat: standard tier first (then weak, strong, unknown), ready,
+///   decent measured success, lowest measured p50 latency.
+fn ranked_pick(
+    role: Role,
+    infos: &[ModelInfo],
+    aggregates: &HashMap<String, ModelUsageAggregate>,
+    ready: &dyn Fn(&str) -> bool,
+    heuristic: &str,
+) -> Option<String> {
+    // Aliases carry no metadata of their own in the registry list;
+    // ranking them would be ranking a name. Combos stay: their
+    // advertised metadata is the members' guarantee.
+    let candidates: Vec<&ModelInfo> = infos.iter().filter(|m| m.owned_by != "alias").collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let has_quality_evidence = candidates.iter().any(|m| {
+        m.tier.is_some() || m.quality_score_milli.is_some() || aggregates.contains_key(&m.id)
+    });
+    let usable = match role {
+        Role::Boss | Role::Debug => has_quality_evidence,
+        Role::Code => {
+            has_quality_evidence || candidates.iter().any(|m| m.supports_tools == Some(true))
+        }
+        Role::Chat => candidates.iter().any(|m| {
+            m.tier.is_some()
+                || aggregates
+                    .get(&m.id)
+                    .is_some_and(|a| a.latency_p50_ms.is_some())
+        }),
+    };
+    if !usable {
+        return None;
+    }
+
+    let key = |m: &ModelInfo| -> Vec<i64> {
+        let agg = aggregates.get(&m.id);
+        // Higher tier first; unknown after every known tier.
+        let tier_desc = match m.tier {
+            Some(t) => -(i64::from(t.rank())),
+            None => 1,
+        };
+        let ready_key = i64::from(!ready(&m.id));
+        let score_desc = match m.quality_score_milli {
+            Some(s) => -(i64::from(s)),
+            None => 1,
+        };
+        let success_desc = match agg {
+            Some(a) => -((a.success_rate.clamp(0.0, 1.0) * 1000.0).round() as i64),
+            None => 1,
+        };
+        let heuristic_key = i64::from(m.id != heuristic);
+        match role {
+            Role::Boss | Role::Debug => {
+                vec![
+                    tier_desc,
+                    ready_key,
+                    score_desc,
+                    success_desc,
+                    heuristic_key,
+                ]
+            }
+            Role::Code => {
+                let tools_class = match m.supports_tools {
+                    Some(true) => 0,
+                    None => 1,
+                    Some(false) => 2,
+                };
+                vec![
+                    tools_class,
+                    tier_desc,
+                    ready_key,
+                    score_desc,
+                    success_desc,
+                    heuristic_key,
+                ]
+            }
+            Role::Chat => {
+                let tier_pref = match m.tier {
+                    Some(QualityTier::Standard) => 0,
+                    Some(QualityTier::Weak) => 1,
+                    Some(QualityTier::Strong) => 2,
+                    None => 3,
+                };
+                // Known-bad success demotes; unknown is not bad.
+                let success_ok = match agg {
+                    Some(a) if a.success_rate < 0.5 => 1,
+                    _ => 0,
+                };
+                let latency_asc = match agg.and_then(|a| a.latency_p50_ms) {
+                    Some(p50) => p50 as i64,
+                    None => i64::MAX / 2,
+                };
+                vec![tier_pref, ready_key, success_ok, latency_asc, heuristic_key]
+            }
+        }
+    };
+
+    candidates
+        .into_iter()
+        .min_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.id.cmp(&b.id)))
+        .map(|m| m.id.clone())
 }
 
 fn pick_boss_model(all_ids: &[&str], state: &AppState) -> String {
@@ -389,6 +553,116 @@ mod tests {
         assert!(formatted.ends_with('Z'));
         assert_eq!(formatted.len(), 20); // YYYY-MM-DDTHH:MM:SSZ
         assert_eq!(&formatted[10..11], "T");
+    }
+
+    fn info(id: &str) -> ModelInfo {
+        ModelInfo::unknown(id, "provider")
+    }
+
+    fn agg(p50: Option<u64>, success_rate: f64) -> ModelUsageAggregate {
+        ModelUsageAggregate {
+            model: String::new(),
+            latency_p50_ms: p50,
+            success_rate,
+            samples: 10,
+        }
+    }
+
+    #[test]
+    fn ranked_boss_prefers_stated_tier_over_name_heuristic() {
+        // The heuristic would pick the flagship-named model; the
+        // stated strong tier on the plainly-named one must win.
+        let mut flagship = info("openai/gpt-4o");
+        flagship.tier = Some(QualityTier::Standard);
+        let mut plain = info("vendor/plain-model");
+        plain.tier = Some(QualityTier::Strong);
+        plain.quality_score_milli = Some(900);
+        let infos = vec![flagship, plain];
+        let pick = ranked_pick(
+            Role::Boss,
+            &infos,
+            &HashMap::new(),
+            &|_| true,
+            "openai/gpt-4o",
+        );
+        assert_eq!(pick.as_deref(), Some("vendor/plain-model"));
+    }
+
+    #[test]
+    fn ranked_pick_without_metadata_falls_back_to_heuristic() {
+        let infos = vec![info("a/x"), info("b/y")];
+        for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
+            assert_eq!(
+                ranked_pick(role, &infos, &HashMap::new(), &|_| true, "a/x"),
+                None,
+                "{role:?} with no metadata must not rank"
+            );
+        }
+    }
+
+    #[test]
+    fn ranked_code_prefers_stated_tool_support() {
+        let mut strong_no_tools = info("vendor/strong");
+        strong_no_tools.tier = Some(QualityTier::Strong);
+        strong_no_tools.supports_tools = Some(false);
+        let mut standard_tools = info("vendor/coder");
+        standard_tools.tier = Some(QualityTier::Standard);
+        standard_tools.supports_tools = Some(true);
+        let infos = vec![strong_no_tools, standard_tools];
+        let pick = ranked_pick(
+            Role::Code,
+            &infos,
+            &HashMap::new(),
+            &|_| true,
+            "vendor/strong",
+        );
+        assert_eq!(pick.as_deref(), Some("vendor/coder"));
+    }
+
+    #[test]
+    fn ranked_pick_prefers_ready_within_the_same_tier() {
+        let mut cooling = info("vendor/cooling");
+        cooling.tier = Some(QualityTier::Strong);
+        cooling.quality_score_milli = Some(950);
+        let mut ready_model = info("vendor/ready");
+        ready_model.tier = Some(QualityTier::Strong);
+        ready_model.quality_score_milli = Some(800);
+        let infos = vec![cooling, ready_model];
+        let pick = ranked_pick(
+            Role::Boss,
+            &infos,
+            &HashMap::new(),
+            &|id| id == "vendor/ready",
+            "vendor/cooling",
+        );
+        assert_eq!(
+            pick.as_deref(),
+            Some("vendor/ready"),
+            "ready beats a higher score inside the same tier class"
+        );
+    }
+
+    #[test]
+    fn ranked_chat_prefers_standard_tier_then_lowest_latency() {
+        let mut strong_fast = info("vendor/strong-fast");
+        strong_fast.tier = Some(QualityTier::Strong);
+        let mut standard_slow = info("vendor/standard-slow");
+        standard_slow.tier = Some(QualityTier::Standard);
+        let mut standard_fast = info("vendor/standard-fast");
+        standard_fast.tier = Some(QualityTier::Standard);
+        let infos = vec![strong_fast, standard_slow, standard_fast];
+        let mut aggregates = HashMap::new();
+        aggregates.insert("vendor/strong-fast".to_string(), agg(Some(50), 1.0));
+        aggregates.insert("vendor/standard-slow".to_string(), agg(Some(900), 1.0));
+        aggregates.insert("vendor/standard-fast".to_string(), agg(Some(200), 1.0));
+        let pick = ranked_pick(
+            Role::Chat,
+            &infos,
+            &aggregates,
+            &|_| true,
+            "vendor/strong-fast",
+        );
+        assert_eq!(pick.as_deref(), Some("vendor/standard-fast"));
     }
 
     #[test]

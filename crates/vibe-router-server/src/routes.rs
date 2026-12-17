@@ -237,6 +237,9 @@ pub async fn chat_completions(
         }
     }
 
+    // Refresh the cached daily-spend total (throttled) so the
+    // budget gate answers from current recorded spend.
+    state.refresh_budget().await;
     let routed = router.route(routed_body).await;
 
     match routed {
@@ -463,6 +466,9 @@ pub async fn anthropic_messages(
         }
     }
 
+    // Refresh the cached daily-spend total (throttled) so the
+    // budget gate answers from current recorded spend.
+    state.refresh_budget().await;
     let routed = router.route(routed_body).await;
 
     match routed {
@@ -813,7 +819,7 @@ fn tokio_stream_from_receiver(
 /// `GET /v1/models` (`latency_p50_ms`, `success_rate`, `samples`).
 /// 24h is long enough to smooth a handful of calls and short enough
 /// that a model which degraded today stops looking healthy tomorrow.
-const MODEL_AGGREGATE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const MODEL_AGGREGATE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// `GET /v1/models` — every addressable id: concrete provider/model entries
 /// plus combo names, exactly what resolution accepts.
@@ -894,6 +900,7 @@ pub async fn models(
                 info.context_length = t.context_length;
                 info.max_output = t.max_output;
                 info.supports_tools = t.supports_tools;
+                info.supports_vision = t.supports_vision;
                 info.free = t.free;
                 info.price_micros = t.price_micros;
                 info.tier = t.tier;
@@ -961,6 +968,7 @@ pub async fn models(
                 "context_length": m.context_length,
                 "max_output": m.max_output,
                 "supports_tools": m.supports_tools,
+                "supports_vision": m.supports_vision,
                 "free": m.free,
                 "price_micros": m.price_micros.map(|p| json!({
                     "prompt": p.prompt,
@@ -1179,6 +1187,9 @@ pub struct RuntimeModelInput {
     pub effort_levels: Option<Vec<String>>,
     #[serde(default)]
     pub supports_tools: Option<bool>,
+    /// Stated vision (image input) support. Absent = unknown.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
     #[serde(default)]
     pub free: Option<bool>,
     #[serde(default)]
@@ -1273,6 +1284,7 @@ pub async fn api_provider_create(
                 max_output: m.max_output,
                 effort_levels: m.effort_levels,
                 supports_tools: m.supports_tools,
+                supports_vision: m.supports_vision,
                 free: m.free,
                 price_micros: m.price_micros,
                 tier: m.tier,

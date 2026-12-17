@@ -18,6 +18,17 @@ pub struct Candidate {
     /// "served on attempt 3 of 5" without re-deriving the chain.
     pub index: usize,
     pub strategy: ComboStrategy,
+    /// Stated tool support of the concrete model, copied from its
+    /// declaration at resolve time. `None` = unknown; the capability
+    /// filter skips only `Some(false)`, never an unknown.
+    pub supports_tools: Option<bool>,
+    /// Stated vision (image input) support; same tri-state discipline
+    /// as [`Self::supports_tools`].
+    pub supports_vision: Option<bool>,
+    /// Stated free/paid state of the concrete model (effective value:
+    /// a known price wins over a free flag). `Some(true)` is the only
+    /// value the daily-budget gate treats as free; unknown is not free.
+    pub free: Option<bool>,
 }
 
 impl Candidate {
@@ -27,6 +38,9 @@ impl Candidate {
             combo: None,
             index: 0,
             strategy: ComboStrategy::Fallback,
+            supports_tools: None,
+            supports_vision: None,
+            free: None,
         }
     }
 
@@ -36,7 +50,25 @@ impl Candidate {
             combo: Some(name.to_string()),
             index: 0,
             strategy: ComboStrategy::Fallback,
+            supports_tools: None,
+            supports_vision: None,
+            free: None,
         }
+    }
+
+    /// Attach the concrete model's stated metadata, as declared.
+    /// Resolve-time population is what lets the routing core filter on
+    /// capability and budget without naming a provider or a catalog.
+    pub fn with_stated_metadata(
+        mut self,
+        supports_tools: Option<bool>,
+        supports_vision: Option<bool>,
+        free: Option<bool>,
+    ) -> Self {
+        self.supports_tools = supports_tools;
+        self.supports_vision = supports_vision;
+        self.free = free;
+        self
     }
 
     pub fn with_index(mut self, index: usize) -> Self {

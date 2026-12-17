@@ -24,7 +24,9 @@ auto_discover_proxies = false
 # VIBE_LOCAL_TOKEN in the environment to authenticate against secured nodes.
 auto_discover_local = false
 # Remote model catalog (Vibe_Radar docs/catalog.json). Accepts legacy
-# providers + daily_free_chain and native provider_models + keyless_endpoints.
+# providers + daily_free_chain, native provider_models + keyless_endpoints,
+# and providers_catalog (auto-registers only stated keyless + truly_free +
+# openai_compat entries; the rest overlay metadata on configured providers).
 # Models overlay existing providers without changing configured credentials;
 # public keyless endpoints register as radar-* providers. Builds "daily-free"
 # (alias "free") from all resolvable candidates. Disabled by default.
@@ -34,6 +36,9 @@ auto_discover_local = false
 # remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
 # Refresh interval in seconds (clamped to a 30s floor). Default 900 (15 min).
 # remote_catalog_interval_secs = 900
+# Order combo candidates by measured latency (p50, >=5 samples; unmeasured
+# candidates keep their relative order). Opt-in; default false.
+# combo_latency_ordering = false
 
 [storage]
 # SQLite database for usage metrics and runtime-authored state.
@@ -46,6 +51,12 @@ enabled = true
 max_memory_mb = 32
 ttl_seconds = 1800
 stream_cache = false
+
+[limits]
+# Daily spend cap in micro-dollars (1000000 = $1), UTC day, from recorded
+# usage. Once reached, routing restricts to known-free models; with none
+# available the request fails 429 daily_budget_exceeded. Omit = disabled.
+# daily_budget_micros = 5000000
 
 [strategy]
 request_budget_ms = 180000

@@ -959,6 +959,7 @@ fn runtime_provider_from_config(
                 max_output: m.max_output,
                 effort_levels: m.effort_levels.clone(),
                 supports_tools: m.supports_tools,
+                supports_vision: m.supports_vision,
                 free: m.free,
                 price_micros: m.price_micros.map(|p| vibe_router_storage::PriceMicros {
                     prompt: p.prompt,

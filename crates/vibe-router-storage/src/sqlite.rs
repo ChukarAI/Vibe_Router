@@ -954,6 +954,21 @@ impl StorageBackend for SqliteStore {
         self.model_usage_aggregates(window).await
     }
 
+    async fn get_spend_micros_since(&self, since_unix_secs: i64) -> BackendResult<u64> {
+        // Flush first: the budget gate must see spend that was just
+        // recorded, not spend still sitting in the writer queue.
+        self.flush().await;
+        let conn = self.conn.lock();
+        let total: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(cost_micros), 0) FROM usage WHERE ts >= ?1",
+                [since_unix_secs],
+                |r| r.get(0),
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        Ok(total.max(0) as u64)
+    }
+
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown> {
         self.flush().await;
         self.cost_breakdown().await
@@ -1317,6 +1332,7 @@ mod tests {
                 max_output: Some(4096),
                 effort_levels: Some(vec!["low".into(), "high".into()]),
                 supports_tools: Some(true),
+                supports_vision: None,
                 free: Some(false),
                 price_micros: Some(crate::PriceMicros {
                     prompt: 100,

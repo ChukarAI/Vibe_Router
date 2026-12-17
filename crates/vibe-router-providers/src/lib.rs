@@ -43,8 +43,8 @@ pub use discovery::{discover, reconcile, scan_and_reconcile, DiscoveredNode, Dis
 
 pub mod catalog;
 pub use catalog::{
-    sync_remote_catalog, CatalogModel, CatalogProvider, KeylessModel, RadarKeylessEndpoint,
-    RadarProviderModel, RemoteCatalog,
+    sync_remote_catalog, CatalogModel, CatalogProvider, KeylessModel, RadarCatalogModel,
+    RadarCatalogProvider, RadarKeylessEndpoint, RadarProviderModel, RemoteCatalog,
 };
 
 #[cfg(any(test, feature = "test-mock"))]
@@ -475,6 +475,9 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
     if declared.supports_tools.is_none() {
         declared.supports_tools = catalog.supports_tools;
     }
+    if declared.supports_vision.is_none() {
+        declared.supports_vision = catalog.supports_vision;
+    }
     if declared.free.is_none() {
         declared.free = catalog.free;
     }
@@ -569,6 +572,18 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
     }
 }
 
+/// The declared spec for a `provider/model` string, when the provider
+/// declares that model. `None` for passthrough/undeclared members —
+/// their metadata is unknown, not absent-by-default.
+fn declared_spec<'a>(data: &'a RegistryData, qualified: &str) -> Option<&'a ModelSpec> {
+    let (provider_id, model_id) = qualified.split_once('/')?;
+    data.providers
+        .get(provider_id)?
+        .models
+        .iter()
+        .find(|m| m.id == model_id)
+}
+
 impl ModelRegistry for Registry {
     fn resolve(&self, model: &str) -> Result<Resolution, RouterError> {
         let effective = self.resolve_alias(model);
@@ -591,7 +606,19 @@ impl ModelRegistry for Registry {
                 .models
                 .iter()
                 .enumerate()
-                .map(|(i, m)| Candidate::combo(&combo.name, m).with_index(i))
+                .map(|(i, m)| {
+                    let cand = Candidate::combo(&combo.name, m).with_index(i);
+                    match declared_spec(&data, m) {
+                        Some(spec) => cand.with_stated_metadata(
+                            spec.effective_supports_tools(),
+                            spec.effective_supports_vision(),
+                            spec.effective_free(),
+                        ),
+                        // Passthrough/undeclared member: metadata stays
+                        // unknown, never guessed from the id.
+                        None => cand,
+                    }
+                })
                 .collect();
             return Ok(Resolution::Chain(cands));
         }
@@ -612,7 +639,16 @@ impl ModelRegistry for Registry {
                     detail: format!("provider `{provider_id}` does not declare model `{model_id}`"),
                 });
             }
-            return Ok(Resolution::Single(Candidate::direct(target)));
+            let cand = Candidate::direct(target);
+            let cand = match p.models.iter().find(|m| m.id == model_id) {
+                Some(spec) => cand.with_stated_metadata(
+                    spec.effective_supports_tools(),
+                    spec.effective_supports_vision(),
+                    spec.effective_free(),
+                ),
+                None => cand,
+            };
+            return Ok(Resolution::Single(cand));
         }
         Err(RouterError::ModelNotFound {
             requested: model.to_string(),
@@ -635,6 +671,7 @@ impl ModelRegistry for Registry {
                     context_length: m.context,
                     max_output: m.max_output,
                     supports_tools: m.effective_supports_tools(),
+                    supports_vision: m.effective_supports_vision(),
                     free: m.effective_free(),
                     price_micros: m.price_micros,
                     tier: m.quality.as_ref().and_then(|q| q.tier),
@@ -670,6 +707,9 @@ impl ModelRegistry for Registry {
                 context_length: combo_min(members.iter().map(|m| m.and_then(|i| i.context_length))),
                 max_output: combo_min(members.iter().map(|m| m.and_then(|i| i.max_output))),
                 supports_tools: combo_all(members.iter().map(|m| m.and_then(|i| i.supports_tools))),
+                supports_vision: combo_all(
+                    members.iter().map(|m| m.and_then(|i| i.supports_vision)),
+                ),
                 free: combo_all(members.iter().map(|m| m.and_then(|i| i.free))),
                 price_micros,
                 // Weakest member, all members known (guarantee
@@ -692,6 +732,10 @@ impl ModelRegistry for Registry {
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
+    }
+
+    fn measured_stats(&self, model: &str) -> Option<MeasuredStats> {
+        self.measured.read().get(model).copied()
     }
 }
 
@@ -723,6 +767,7 @@ mod tests {
                     max_output: None,
                     effort_levels: None,
                     supports_tools: None,
+                    supports_vision: None,
                     free: None,
                     price_micros: None,
                     tier: None,

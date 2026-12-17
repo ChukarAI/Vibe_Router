@@ -18,14 +18,14 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use vibe_router_config::{AppConfig, ConfigClassifier};
 use vibe_router_core::{HardwareProfile, RuntimeProfile};
 use vibe_router_health::HealthState;
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyTag, Registry};
-use vibe_router_routing::{Policy, Router};
+use vibe_router_routing::{BudgetGate, Policy, Router};
 use vibe_router_storage::{ProxyRecord, SqliteStore, StorageBackend, Store, UsageRecord};
 
 /// The monomorphized router for this binary.
@@ -68,6 +68,107 @@ pub struct AppState {
     /// When false (default), runtime-authored providers/proxies may not target
     /// loopback, link-local, or private networks (SSRF guard).
     pub allow_local_upstreams: AtomicBool,
+    /// Daily spend cap + cached recorded-spend total. Shared across
+    /// router rebuilds so a config reload updates the cap in place
+    /// and the spend cache survives.
+    pub budget: Arc<DailyBudget>,
+}
+
+/// The daily-budget gate: operator cap plus a cached spend total.
+///
+/// The driver asks synchronously on every request, so the answer
+/// comes from this cache; [`DailyBudget::refresh`] re-reads recorded
+/// spend from storage at most every 30 seconds (and immediately on
+/// UTC day rollover), keeping the DB off the per-request path.
+pub struct DailyBudget {
+    cap_micros: Mutex<Option<u64>>,
+    cached: Mutex<Option<CachedSpend>>,
+}
+
+struct CachedSpend {
+    /// UTC day start (unix seconds) the total belongs to.
+    day_start: i64,
+    refreshed_at: Instant,
+    spend_micros: u64,
+}
+
+/// How long a cached spend total may answer before a refresh.
+const BUDGET_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+impl DailyBudget {
+    pub fn new(cap_micros: Option<u64>) -> Self {
+        Self {
+            cap_micros: Mutex::new(cap_micros),
+            cached: Mutex::new(None),
+        }
+    }
+
+    /// Update the cap from a reloaded config.
+    pub fn set_cap(&self, cap_micros: Option<u64>) {
+        *self.cap_micros.lock() = cap_micros;
+    }
+
+    /// Re-read today's recorded spend when the cache is stale
+    /// (older than the refresh interval, from a previous UTC day,
+    /// or never filled). No-op while the cap is disabled. A storage
+    /// error keeps the last known total and logs — the gate fails
+    /// open on a storage hiccup rather than bricking routing, and
+    /// the next refresh retries.
+    pub async fn refresh(&self, backend: &Arc<dyn StorageBackend>) {
+        if self.cap_micros.lock().is_none() {
+            return;
+        }
+        let day_start = utc_day_start(now_unix_secs());
+        {
+            let cached = self.cached.lock();
+            if let Some(c) = cached.as_ref() {
+                if c.day_start == day_start && c.refreshed_at.elapsed() < BUDGET_REFRESH_INTERVAL {
+                    return;
+                }
+            }
+        }
+        match backend.get_spend_micros_since(day_start).await {
+            Ok(spend_micros) => {
+                *self.cached.lock() = Some(CachedSpend {
+                    day_start,
+                    refreshed_at: Instant::now(),
+                    spend_micros,
+                });
+            }
+            Err(e) => {
+                tracing::warn!("daily-budget spend refresh failed, keeping last known total: {e}");
+            }
+        }
+    }
+}
+
+impl BudgetGate for DailyBudget {
+    fn over_budget(&self) -> bool {
+        let Some(cap) = *self.cap_micros.lock() else {
+            return false;
+        };
+        let cached = self.cached.lock();
+        match cached.as_ref() {
+            // A total from a previous UTC day says nothing about
+            // today; the pre-route refresh replaces it. Never-yet-
+            // refreshed likewise answers open — routes refresh
+            // before routing whenever a cap is configured.
+            Some(c) if c.day_start == utc_day_start(now_unix_secs()) => c.spend_micros >= cap,
+            _ => false,
+        }
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Start of the UTC day containing `unix_secs`.
+fn utc_day_start(unix_secs: i64) -> i64 {
+    unix_secs - unix_secs.rem_euclid(86_400)
 }
 
 /// Client-facing API key checking.
@@ -235,7 +336,13 @@ impl AppState {
             registry.proxies().auto_discover_local_proxies();
         }
 
-        let router = Arc::new(build_router(cfg, registry.clone(), health.clone()));
+        let budget = Arc::new(DailyBudget::new(cfg.limits.daily_budget_micros));
+        let router = Arc::new(build_router(
+            cfg,
+            registry.clone(),
+            health.clone(),
+            budget.clone(),
+        ));
 
         // An explicit `cache.max_memory_mb` always wins; `None` defers to
         // the hardware profile (e.g. 4 MB on VPS, 256 MB on workstation).
@@ -265,6 +372,7 @@ impl AppState {
             stream_cache_enabled: cfg.cache.stream_cache,
             hardware_profile,
             allow_local_upstreams: AtomicBool::new(cfg.server.allow_local_upstreams),
+            budget,
         })
     }
 
@@ -279,6 +387,13 @@ impl AppState {
 
     pub fn allow_local_upstreams(&self) -> bool {
         self.allow_local_upstreams.load(Ordering::Relaxed)
+    }
+
+    /// Refresh the cached daily-spend total if stale. Called before
+    /// routing so the budget gate answers from current recorded
+    /// spend; throttled inside to one storage read per interval.
+    pub async fn refresh_budget(&self) {
+        self.budget.refresh(&self.backend).await;
     }
 
     /// Record one request exactly once, priced by the storage owner. Returns
@@ -298,11 +413,13 @@ impl AppState {
         *self.roles.write() = cfg.roles.clone();
         self.allow_local_upstreams
             .store(cfg.server.allow_local_upstreams, Ordering::Relaxed);
+        self.budget.set_cap(cfg.limits.daily_budget_micros);
         self.registry.reload(cfg);
         let router = Arc::new(build_router(
             cfg,
             self.registry.clone(),
             self.health.clone(),
+            self.budget.clone(),
         ));
         *self.router.write() = router;
         Ok(())
@@ -346,7 +463,12 @@ fn apply_rate_limits(health: &HealthState, cfg: &AppConfig) {
     }
 }
 
-fn build_router(cfg: &AppConfig, registry: Arc<Registry>, health: Arc<HealthState>) -> AppRouter {
+fn build_router(
+    cfg: &AppConfig,
+    registry: Arc<Registry>,
+    health: Arc<HealthState>,
+    budget: Arc<DailyBudget>,
+) -> AppRouter {
     let classifier = Arc::new(ConfigClassifier::new(
         &cfg.limits,
         &cfg.strategy,
@@ -367,6 +489,7 @@ fn build_router(cfg: &AppConfig, registry: Arc<Registry>, health: Arc<HealthStat
         upstream,
         policy_from_config(cfg),
     )
+    .with_budget_gate(budget)
 }
 
 fn policy_from_config(cfg: &AppConfig) -> Policy {
@@ -376,6 +499,7 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
         first_chunk_timeout: Duration::from_millis(cfg.strategy.first_chunk_timeout_ms),
         chunk_stall_timeout: Duration::from_millis(cfg.strategy.stall_timeout_ms),
         default_retry_delay: DEFAULT_RETRY_DELAY,
+        combo_latency_ordering: cfg.server.combo_latency_ordering,
     }
 }
 
@@ -421,6 +545,7 @@ pub fn provider_from_runtime(
                 // their advertised effort levels after a restart.
                 effort_levels: m.effort_levels.clone(),
                 supports_tools: m.supports_tools,
+                supports_vision: m.supports_vision,
                 free: m.free,
                 price_micros: m.price_micros.map(|p| vibe_router_core::PriceMicros {
                     prompt: p.prompt,
@@ -467,6 +592,7 @@ pub fn runtime_from_provider_config(
                 max_output: m.max_output,
                 effort_levels: m.effort_levels.clone(),
                 supports_tools: m.supports_tools,
+                supports_vision: m.supports_vision,
                 free: m.free,
                 price_micros: m.price_micros.map(|p| vibe_router_storage::PriceMicros {
                     prompt: p.prompt,
@@ -673,6 +799,7 @@ mod tests {
                 max_output: Some(4_096),
                 effort_levels: Some(vec!["low".into(), "high".into()]),
                 supports_tools: Some(true),
+                supports_vision: None,
                 free: Some(true),
                 price_micros: Some(vibe_router_storage::PriceMicros {
                     prompt: 0,
@@ -742,6 +869,7 @@ mod tests {
                 max_output: None,
                 effort_levels: None,
                 supports_tools: None,
+                supports_vision: None,
                 free: None,
                 price_micros: None,
                 tier: None,

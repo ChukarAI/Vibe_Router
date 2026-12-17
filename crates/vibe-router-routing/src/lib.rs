@@ -18,8 +18,10 @@
 
 #![forbid(unsafe_code)]
 
+mod budget;
 mod driver;
 mod policy;
 
+pub use budget::{BudgetGate, NoBudget};
 pub use driver::{Routed, Router};
 pub use policy::Policy;
