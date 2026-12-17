@@ -200,6 +200,7 @@ mod tests {
             free: None,
             price_micros: None,
             quality: None,
+            stated_latency: None,
         };
         AutoMember::from_spec(provider, &spec)
     }

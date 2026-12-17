@@ -72,6 +72,20 @@ pub struct ModelInfo {
     /// Source that stated the tier/score. `None` for combos (members
     /// may cite different sources) and when unstated.
     pub quality_source: Option<String>,
+    /// Catalog-stated median latency in milliseconds. Advertised on
+    /// `GET /v1/models` only when the router has no measured samples
+    /// for the entry; measured aggregates always win. For a combo:
+    /// the slowest member, present only when every member is known
+    /// — failover may land on any member, so the combo can only
+    /// guarantee the worst member's latency.
+    pub stated_latency_p50_ms: Option<u64>,
+    /// Catalog-stated success fraction in thousandths (0..=1000).
+    /// Combo semantics: minimum over members, all members known.
+    pub stated_success_rate_milli: Option<u32>,
+    /// Samples behind the stated figures. Combo semantics: minimum
+    /// over members, all members known (the weakest evidence base
+    /// is what the combo can claim).
+    pub stated_samples: Option<u64>,
 }
 
 impl ModelInfo {
@@ -93,6 +107,9 @@ impl ModelInfo {
             tier: None,
             quality_score_milli: None,
             quality_source: None,
+            stated_latency_p50_ms: None,
+            stated_success_rate_milli: None,
+            stated_samples: None,
         }
     }
 }

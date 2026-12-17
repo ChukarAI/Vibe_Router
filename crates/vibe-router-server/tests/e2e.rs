@@ -361,6 +361,88 @@ async fn catalog_fed_model_effort_and_metadata_reach_models_e2e() {
 }
 
 #[tokio::test]
+async fn models_stated_latency_advertised_until_measured_wins_e2e() {
+    // Catalog states integer price 0 + latency figures. Before any
+    // local traffic the stated figures are advertised; after one
+    // measured request the measured block wins whole — stated
+    // success_rate/samples must not leak beside measured latency.
+    let upstream = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    let mut openrouter = provider("openrouter", &upstream.url());
+    openrouter.models[0].id = "vendor/deep:free".into();
+    cfg.providers = vec![openrouter];
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+
+    let feed = serde_json::json!({
+        "generated_at": 1795505461,
+        "provider_models": [
+            {"id":"vendor/deep:free","deal_type":"free","price_micros":0,
+             "latency_ms":900,"latency_p50_ms":450,"samples":40,"success_rate":0.975}
+        ],
+        "keyless_endpoints": []
+    })
+    .to_string();
+    let catalog = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = vibe_router_providers::CatalogTracked::default();
+    vibe_router_providers::sync_remote_catalog(
+        &reqwest::Client::new(),
+        state.registry.as_ref(),
+        &catalog.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("catalog sync ok");
+
+    let c = client();
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = model_entry(&v, "openrouter/vendor/deep:free");
+    assert_eq!(entry["price_micros"]["prompt"], 0);
+    assert_eq!(entry["price_micros"]["completion"], 0);
+    assert_eq!(entry["latency_p50_ms"], 450, "stated p50 advertised");
+    assert_eq!(entry["success_rate"], 0.975);
+    assert_eq!(entry["samples"], 40);
+    assert!(
+        entry["success_samples"].is_null(),
+        "never derived from a stated rate: {entry}"
+    );
+
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "openrouter/vendor/deep:free", "messages": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = model_entry(&v, "openrouter/vendor/deep:free");
+    assert_eq!(entry["samples"], 1, "measured block wins");
+    assert_eq!(entry["success_rate"], 1.0);
+    assert_eq!(entry["success_samples"], 1);
+    assert!(entry["latency_p50_ms"].is_number(), "{entry}");
+    assert_ne!(entry["latency_p50_ms"], 450, "not the stated figure");
+}
+
+#[tokio::test]
 async fn unknown_model_is_openai_shaped_not_found() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;

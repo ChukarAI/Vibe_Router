@@ -778,6 +778,9 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
     if declared.quality.is_none() {
         declared.quality = catalog.quality.clone();
     }
+    if declared.stated_latency.is_none() {
+        declared.stated_latency = catalog.stated_latency;
+    }
     for capability in &catalog.capabilities {
         if !declared.capabilities.contains(capability) {
             declared.capabilities.push(*capability);
@@ -795,6 +798,29 @@ fn combo_min(values: impl Iterator<Item = Option<u32>>) -> Option<u32> {
         min = Some(min.map_or(value, |m| m.min(value)));
     }
     min
+}
+
+/// Minimum over members, present only when every member is known
+/// (`u64` twin of [`combo_min`], for stated sample counts).
+fn combo_min_u64(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    let mut min: Option<u64> = None;
+    for value in values {
+        let value = value?;
+        min = Some(min.map_or(value, |m| m.min(value)));
+    }
+    min
+}
+
+/// Maximum over members, present only when every member is known.
+/// Used for combo stated latency: failover may land on the slowest
+/// member, so that is the latency the combo can guarantee.
+fn combo_max_u64(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    let mut max: Option<u64> = None;
+    for value in values {
+        let value = value?;
+        max = Some(max.map_or(value, |m| m.max(value)));
+    }
+    max
 }
 
 /// Weakest member tier, present only when every member's tier is
@@ -1054,6 +1080,9 @@ impl ModelRegistry for Registry {
                     tier: m.quality.as_ref().and_then(|q| q.tier),
                     quality_score_milli: m.quality.as_ref().and_then(|q| q.score_milli),
                     quality_source: m.quality.as_ref().and_then(|q| q.source.clone()),
+                    stated_latency_p50_ms: m.stated_latency.and_then(|s| s.p50_ms),
+                    stated_success_rate_milli: m.stated_latency.and_then(|s| s.success_rate_milli),
+                    stated_samples: m.stated_latency.and_then(|s| s.samples),
                 };
                 concrete.insert(info.id.clone(), info.clone());
                 out.push(info);
@@ -1099,6 +1128,22 @@ impl ModelRegistry for Registry {
                         .map(|m| m.and_then(|i| i.quality_score_milli)),
                 ),
                 quality_source: None,
+                // Stated-latency guarantee semantics: slowest member
+                // latency, weakest member success rate and evidence
+                // base, each present only when every member is known.
+                stated_latency_p50_ms: combo_max_u64(
+                    members
+                        .iter()
+                        .map(|m| m.and_then(|i| i.stated_latency_p50_ms)),
+                ),
+                stated_success_rate_milli: combo_min(
+                    members
+                        .iter()
+                        .map(|m| m.and_then(|i| i.stated_success_rate_milli)),
+                ),
+                stated_samples: combo_min_u64(
+                    members.iter().map(|m| m.and_then(|i| i.stated_samples)),
+                ),
             });
         }
         // Virtual model aliases. Metadata is copied from the resolved
@@ -1637,6 +1682,41 @@ mod tests {
             && m.quality_score_milli.is_none()
             && m.quality_source.is_none()));
         assert_eq!(r.auto_combo_names(), vec!["qwen-3-32b"]);
+    }
+
+    #[test]
+    fn combo_stated_latency_uses_guarantee_semantics() {
+        // Slowest member latency, weakest success rate and evidence
+        // base; one unknown member makes the aggregate unknown.
+        let r = Registry::from_config(&cfg(vec![], vec![]));
+        let mut fast = build_provider(&provider("fast", vec!["m"], false));
+        fast.models[0].stated_latency =
+            vibe_router_core::StatedLatency::stated(Some(100), Some(0.99), Some(50));
+        let mut slow = build_provider(&provider("slow", vec!["m"], false));
+        slow.models[0].stated_latency =
+            vibe_router_core::StatedLatency::stated(Some(800), Some(0.80), Some(10));
+        let unknown = build_provider(&provider("unknown", vec!["m"], false));
+        r.set_runtime_provider(fast);
+        r.set_runtime_provider(slow);
+        r.set_runtime_provider(unknown);
+        r.set_runtime_combo(Combo::new(
+            "known-pair",
+            vec!["fast/m".into(), "slow/m".into()],
+        ));
+        r.set_runtime_combo(Combo::new(
+            "with-unknown",
+            vec!["fast/m".into(), "unknown/m".into()],
+        ));
+
+        let list = r.list();
+        let pair = list.iter().find(|m| m.id == "known-pair").unwrap();
+        assert_eq!(pair.stated_latency_p50_ms, Some(800), "slowest member");
+        assert_eq!(pair.stated_success_rate_milli, Some(800), "weakest member");
+        assert_eq!(pair.stated_samples, Some(10), "weakest evidence base");
+        let with_unknown = list.iter().find(|m| m.id == "with-unknown").unwrap();
+        assert_eq!(with_unknown.stated_latency_p50_ms, None);
+        assert_eq!(with_unknown.stated_success_rate_milli, None);
+        assert_eq!(with_unknown.stated_samples, None);
     }
 
     #[test]

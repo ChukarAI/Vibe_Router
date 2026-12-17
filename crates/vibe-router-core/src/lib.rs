@@ -28,7 +28,7 @@ pub use format::WireFormat;
 pub use identity::canonical_model_identity;
 pub use model::{
     effort_rank, sanitize_effort_levels, Capability, Model, ModelSpec, PriceMicros, QualitySignal,
-    QualityTier, EFFORT_LADDER,
+    QualityTier, StatedLatency, EFFORT_LADDER,
 };
 pub use provider::{
     Auth, HeaderScheme, KeyPool, KeySelectionStrategy, Provider, ProviderKind, SecretRef, Transport,

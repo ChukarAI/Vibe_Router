@@ -1579,6 +1579,7 @@ fn operator_takeover(registry: &Registry, id: &str, base_url: &str, model_id: &s
         free: None,
         price_micros: None,
         quality: None,
+        stated_latency: None,
     }];
     registry.set_runtime_provider(p);
 }
@@ -1978,4 +1979,122 @@ async fn catalog_base_url_with_userinfo_is_rejected() {
         registry.provider("sneaky").is_none(),
         "embedded credentials are never anonymous"
     );
+}
+
+#[tokio::test]
+async fn integer_price_micros_and_stated_latency_ingest_in_all_shapes() {
+    // Radar states `price_micros: 0` (bare integer) and latency
+    // figures across every collection. None of these shapes may
+    // skip the entry: bare 0 is a stated zero price, a bare
+    // positive total has no prompt/completion split and stays
+    // unknown, and malformed values degrade to unknown.
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["vendor/zero:free", "vendor/paid", "vendor/junk"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"legacy","base_url":"https://api.legacy.example/v1/chat/completions",
+                 "models":[{"id":"legacy-model","price_micros":0,
+                            "latency_ms":300,"samples":12,"success_rate":0.75}]}
+            ],
+            "provider_models": [
+                {"id":"vendor/zero:free","deal_type":"free","price_micros":0,
+                 "latency_ms":900,"latency_p50_ms":450,"samples":40,"success_rate":0.975},
+                {"id":"vendor/paid","price_micros":250000},
+                {"id":"vendor/junk","price_micros":"free","latency_ms":-5,
+                 "samples":"many","success_rate":1.5}
+            ],
+            "keyless_endpoints": [
+                {"name":"Keyless One","base_url":"https://keyless.example/v1",
+                 "models":[{"id":"keyless-model","price_micros":0,
+                            "latency_p50_ms":200,"samples":5,"success_rate":1.0}]}
+            ],
+            "providers_catalog": [
+                {"provider_id":"trulyfree","name":"trulyfree",
+                 "base_url":"https://api.trulyfree.example/v1",
+                 "access_section":"truly_free","requires_key":false,
+                 "wire_format":"openai_compat",
+                 "models":[{"id":"tf-model","price_micros":0,
+                            "latency_p50_ms":150,"samples":9,"success_rate":0.5}]},
+                {"provider_id":"openrouter","name":"openrouter",
+                 "base_url":"https://openrouter.ai/api/v1",
+                 "access_section":"credits_only","requires_key":true,
+                 "wire_format":"openai_compat",
+                 "models":[{"id":"vendor/paid","price_micros":0,
+                            "latency_p50_ms":700,"samples":3,"success_rate":0.25}]}
+            ]
+        }),
+    )
+    .await;
+
+    use vibe_router_core::ModelRegistry;
+    let list = registry.list();
+    let get = |id: &str| {
+        list.iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("{id} listed"))
+    };
+    let zero_price = Some(vibe_router_core::PriceMicros {
+        prompt: 0,
+        completion: 0,
+    });
+
+    let zero = get("openrouter/vendor/zero:free");
+    assert_eq!(zero.price_micros, zero_price, "bare 0 is stated zero");
+    assert_eq!(zero.free, Some(true));
+    assert_eq!(zero.stated_latency_p50_ms, Some(450), "p50 wins over probe");
+    assert_eq!(zero.stated_success_rate_milli, Some(975));
+    assert_eq!(zero.stated_samples, Some(40));
+
+    let paid = get("openrouter/vendor/paid");
+    assert_eq!(
+        paid.price_micros, None,
+        "bare positive total: split unknown, never fabricated; \
+         providers_catalog overlay price does not mark the route free"
+    );
+    assert_eq!(paid.free, None);
+    assert_eq!(
+        paid.stated_latency_p50_ms,
+        Some(700),
+        "overlay latency fills"
+    );
+    assert_eq!(paid.stated_success_rate_milli, Some(250));
+    assert_eq!(paid.stated_samples, Some(3));
+
+    let junk = get("openrouter/vendor/junk");
+    assert_eq!(junk.price_micros, None, "malformed price is unknown");
+    assert_eq!(junk.stated_latency_p50_ms, None);
+    assert_eq!(junk.stated_success_rate_milli, None, "out of range dropped");
+    assert_eq!(junk.stated_samples, None);
+
+    let legacy = get("legacy/legacy-model");
+    assert_eq!(legacy.price_micros, zero_price);
+    assert_eq!(
+        legacy.stated_latency_p50_ms,
+        Some(300),
+        "probe latency carried"
+    );
+    assert_eq!(legacy.stated_success_rate_milli, Some(750));
+    assert_eq!(legacy.stated_samples, Some(12));
+
+    let keyless = get("radar-keyless-one/keyless-model");
+    assert_eq!(keyless.price_micros, zero_price);
+    assert_eq!(keyless.stated_latency_p50_ms, Some(200));
+    assert_eq!(keyless.stated_success_rate_milli, Some(1000));
+    assert_eq!(keyless.stated_samples, Some(5));
+
+    let tf = get("trulyfree/tf-model");
+    assert_eq!(tf.price_micros, zero_price);
+    assert_eq!(tf.free, Some(true));
+    assert_eq!(tf.stated_latency_p50_ms, Some(150));
+    assert_eq!(tf.stated_samples, Some(9));
 }

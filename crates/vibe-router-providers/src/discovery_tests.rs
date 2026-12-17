@@ -166,6 +166,7 @@ async fn reconcile_registers_passthrough_openai_provider() {
             free: None,
             price_micros: None,
             quality: None,
+            stated_latency: None,
         }],
     };
     let mut tracked = HashSet::new();

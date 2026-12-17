@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use vibe_router_core::{
-    Auth, Capability, KeyPool, KeySelectionStrategy, ModelSpec, PriceMicros, SecretRef, Transport,
-    WireFormat,
+    Auth, Capability, KeyPool, KeySelectionStrategy, ModelSpec, SecretRef, StatedLatency,
+    Transport, WireFormat,
 };
 
 use crate::pool::ProviderKeyPool;
@@ -208,12 +208,12 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
         supports_tools,
         supports_vision,
         free: bool_field("free"),
-        price_micros: entry.get("price_micros").and_then(|p| {
-            Some(PriceMicros {
-                prompt: p.get("prompt")?.as_u64()?,
-                completion: p.get("completion")?.as_u64()?,
-            })
-        }),
+        // Same tolerant price shapes as the catalog feed: a bare
+        // `0` is a stated zero price, a bare positive total has no
+        // prompt/completion split and stays unknown.
+        price_micros: entry
+            .get("price_micros")
+            .and_then(crate::catalog::parse_price_micros),
         quality: vibe_router_core::QualitySignal::stated(
             entry
                 .get("tier")
@@ -223,6 +223,18 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
             entry
                 .get("quality_source")
                 .and_then(|v| v.as_str().map(str::to_string)),
+        ),
+        stated_latency: StatedLatency::stated(
+            entry
+                .get("latency_p50_ms")
+                .and_then(crate::catalog::parse_opt_u64)
+                .or_else(|| {
+                    entry
+                        .get("latency_ms")
+                        .and_then(crate::catalog::parse_opt_u64)
+                }),
+            entry.get("success_rate").and_then(|v| v.as_f64()),
+            entry.get("samples").and_then(crate::catalog::parse_opt_u64),
         ),
     })
 }

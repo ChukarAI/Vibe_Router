@@ -1124,6 +1124,9 @@ impl ProviderConfig {
                     m.quality_score,
                     m.quality_source.clone(),
                 ),
+                // Config declares no latency figures; stated latency
+                // arrives via the catalog overlay only.
+                stated_latency: None,
             })
             .collect()
     }

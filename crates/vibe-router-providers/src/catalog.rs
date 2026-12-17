@@ -45,7 +45,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use vibe_router_core::{
-    Auth, Capability, Combo, ModelRegistry, ModelSpec, PriceMicros, Transport, WireFormat,
+    Auth, Capability, Combo, ModelRegistry, ModelSpec, PriceMicros, StatedLatency, Transport,
+    WireFormat,
 };
 
 use crate::pool::ProviderKeyPool;
@@ -154,6 +155,24 @@ pub struct RadarCatalogModel {
     pub quality_score: Option<f64>,
     #[serde(default)]
     pub quality_source: Option<String>,
+    /// Stated price, canonical `{prompt, completion}` or a bare
+    /// number (see [`parse_price_micros`]). Carried into the spec
+    /// only for the auto-registered anonymous route; see
+    /// [`RadarCatalogModel::to_spec`].
+    #[serde(default, deserialize_with = "de_price_micros")]
+    pub price_micros: Option<PriceMicros>,
+    /// Stated probe latency in milliseconds.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub latency_ms: Option<u64>,
+    /// Stated median latency in milliseconds.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub latency_p50_ms: Option<u64>,
+    /// Samples behind the stated latency/success figures.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub samples: Option<u64>,
+    /// Stated success fraction, 0.0..=1.0.
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub success_rate: Option<f64>,
 }
 
 impl RadarCatalogModel {
@@ -173,8 +192,26 @@ impl RadarCatalogModel {
             supports_tools: self.supports_tools,
             supports_vision: self.supports_vision,
             free,
-            price_micros: None,
+            // Price rides along only on the auto-registered
+            // anonymous route, where `free` is already stated under
+            // the qualifying condition. On an overlay spec a stated
+            // zero price would mark the operator's configured route
+            // known-free (and budget-exempt) on the strength of
+            // Radar's anonymous-route terms, which describe a
+            // different route — the same reason overlay `free`
+            // stays `None`.
+            price_micros: if free == Some(true) {
+                self.price_micros
+            } else {
+                None
+            },
             quality: stated_quality(&self.tier, self.quality_score, &self.quality_source),
+            stated_latency: stated_latency(
+                self.latency_ms,
+                self.latency_p50_ms,
+                self.samples,
+                self.success_rate,
+            ),
         }
     }
 }
@@ -214,7 +251,9 @@ pub struct CatalogModel {
     /// suffix is never promoted to a pricing claim.
     #[serde(default)]
     pub free: Option<bool>,
-    #[serde(default)]
+    /// Stated price, canonical `{prompt, completion}` or a bare
+    /// number (see [`parse_price_micros`]).
+    #[serde(default, deserialize_with = "de_price_micros")]
     pub price_micros: Option<PriceMicros>,
     /// Stated quality tier (`weak`/`standard`/`strong`) from Radar's
     /// benchmark/coding signals. Absent/unrecognized = unknown; the
@@ -227,6 +266,18 @@ pub struct CatalogModel {
     /// Source of the tier/score statement, advertised verbatim.
     #[serde(default)]
     pub quality_source: Option<String>,
+    /// Stated probe latency in milliseconds.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub latency_ms: Option<u64>,
+    /// Stated median latency in milliseconds.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub latency_p50_ms: Option<u64>,
+    /// Samples behind the stated latency/success figures.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub samples: Option<u64>,
+    /// Stated success fraction, 0.0..=1.0.
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub success_rate: Option<f64>,
 }
 
 impl CatalogModel {
@@ -248,6 +299,12 @@ impl CatalogModel {
             free: self.free,
             price_micros: self.price_micros,
             quality: stated_quality(&self.tier, self.quality_score, &self.quality_source),
+            stated_latency: stated_latency(
+                self.latency_ms,
+                self.latency_p50_ms,
+                self.samples,
+                self.success_rate,
+            ),
         }
     }
 }
@@ -266,6 +323,84 @@ fn stated_quality(
         score,
         source.clone(),
     )
+}
+
+/// Tolerant `price_micros` parsing. The canonical shape is
+/// `{prompt, completion}` (micro-dollars per million tokens), but
+/// Radar also states a bare number. A bare `0` is a stated zero
+/// price and maps to `{0, 0}`. A bare positive number is a stated
+/// total with no prompt/completion split; inventing a split
+/// (`prompt = completion = N`) would fabricate two prices the feed
+/// never stated and double-count cost, so it is treated as price
+/// unknown. Anything malformed (negative, string, partial object)
+/// is likewise unknown — a price shape must never skip the whole
+/// catalog entry.
+pub(crate) fn parse_price_micros(value: &serde_json::Value) -> Option<PriceMicros> {
+    match value {
+        serde_json::Value::Object(map) => Some(PriceMicros {
+            prompt: map.get("prompt")?.as_u64()?,
+            completion: map.get("completion")?.as_u64()?,
+        }),
+        serde_json::Value::Number(n) if n.as_f64() == Some(0.0) => Some(PriceMicros {
+            prompt: 0,
+            completion: 0,
+        }),
+        _ => None,
+    }
+}
+
+/// Serde adapter for [`parse_price_micros`]: never errors, so a
+/// price shape the router does not understand degrades to unknown
+/// instead of skipping the entry.
+fn de_price_micros<'de, D>(deserializer: D) -> Result<Option<PriceMicros>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(parse_price_micros))
+}
+
+/// Tolerant non-negative integer: JSON integers and integral floats
+/// pass, anything else (negative, fractional, string, null) is
+/// unknown. Never errors — a malformed latency/sample figure must
+/// not skip the catalog entry carrying it.
+fn de_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(parse_opt_u64))
+}
+
+pub(crate) fn parse_opt_u64(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+/// Tolerant float: numbers pass, anything else is unknown. Range
+/// validation happens in [`StatedLatency::stated`].
+fn de_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(|v| v.as_f64()))
+}
+
+/// Build stated latency from feed fields. `latency_p50_ms` (a real
+/// median) wins over `latency_ms` (a single probe figure, carried
+/// as the stated latency estimate when no median is stated).
+fn stated_latency(
+    latency_ms: Option<u64>,
+    latency_p50_ms: Option<u64>,
+    samples: Option<u64>,
+    success_rate: Option<f64>,
+) -> Option<StatedLatency> {
+    StatedLatency::stated(latency_p50_ms.or(latency_ms), success_rate, samples)
 }
 
 /// Positive capability evidence from stated tri-states. A stated
@@ -314,7 +449,9 @@ pub struct RadarProviderModel {
     /// free claim; a `:free` id suffix by itself is not.
     #[serde(default)]
     pub free: Option<bool>,
-    #[serde(default)]
+    /// Stated price, canonical `{prompt, completion}` or a bare
+    /// number (see [`parse_price_micros`]).
+    #[serde(default, deserialize_with = "de_price_micros")]
     pub price_micros: Option<PriceMicros>,
     /// Stated quality tier (`weak`/`standard`/`strong`). See
     /// [`CatalogModel::tier`].
@@ -326,6 +463,18 @@ pub struct RadarProviderModel {
     /// Source of the tier/score statement, advertised verbatim.
     #[serde(default)]
     pub quality_source: Option<String>,
+    /// Stated probe latency in milliseconds.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub latency_ms: Option<u64>,
+    /// Stated median latency in milliseconds.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub latency_p50_ms: Option<u64>,
+    /// Samples behind the stated latency/success figures.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub samples: Option<u64>,
+    /// Stated success fraction, 0.0..=1.0.
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub success_rate: Option<f64>,
 }
 
 impl RadarProviderModel {
@@ -350,6 +499,12 @@ impl RadarProviderModel {
             }),
             price_micros: self.price_micros,
             quality: stated_quality(&self.tier, self.quality_score, &self.quality_source),
+            stated_latency: stated_latency(
+                self.latency_ms,
+                self.latency_p50_ms,
+                self.samples,
+                self.success_rate,
+            ),
         }
     }
 }
@@ -387,6 +542,22 @@ pub enum KeylessModel {
         context: Option<u32>,
         #[serde(default)]
         max_output: Option<u32>,
+        /// Stated price, canonical `{prompt, completion}` or a bare
+        /// number (see [`parse_price_micros`]).
+        #[serde(default, deserialize_with = "de_price_micros")]
+        price_micros: Option<PriceMicros>,
+        /// Stated probe latency in milliseconds.
+        #[serde(default, deserialize_with = "de_opt_u64")]
+        latency_ms: Option<u64>,
+        /// Stated median latency in milliseconds.
+        #[serde(default, deserialize_with = "de_opt_u64")]
+        latency_p50_ms: Option<u64>,
+        /// Samples behind the stated latency/success figures.
+        #[serde(default, deserialize_with = "de_opt_u64")]
+        samples: Option<u64>,
+        /// Stated success fraction, 0.0..=1.0.
+        #[serde(default, deserialize_with = "de_opt_f64")]
+        success_rate: Option<f64>,
     },
 }
 
@@ -401,8 +572,7 @@ impl KeylessModel {
     fn to_spec(&self) -> ModelSpec {
         // The feed explicitly classifies these endpoints as keyless;
         // that is a stated free claim, unlike an id suffix. Price
-        // stays unknown unless stated (the keyless shape has no price
-        // field today).
+        // stays unknown unless the detailed shape states one.
         match self {
             Self::Id(id) => ModelSpec {
                 id: id.clone(),
@@ -416,6 +586,7 @@ impl KeylessModel {
                 free: Some(true),
                 price_micros: None,
                 quality: None,
+                stated_latency: None,
             },
             Self::Detailed {
                 id,
@@ -427,6 +598,11 @@ impl KeylessModel {
                 supports_vision,
                 context,
                 max_output,
+                price_micros,
+                latency_ms,
+                latency_p50_ms,
+                samples,
+                success_rate,
             } => ModelSpec {
                 id: id.clone(),
                 name: name.clone(),
@@ -437,8 +613,14 @@ impl KeylessModel {
                 supports_tools: *supports_tools,
                 supports_vision: *supports_vision,
                 free: Some(true),
-                price_micros: None,
+                price_micros: *price_micros,
                 quality: stated_quality(tier, *quality_score, quality_source),
+                stated_latency: stated_latency(
+                    *latency_ms,
+                    *latency_p50_ms,
+                    *samples,
+                    *success_rate,
+                ),
             },
         }
     }

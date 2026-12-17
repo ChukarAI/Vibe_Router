@@ -963,8 +963,12 @@ pub(crate) use crate::state::MODEL_AGGREGATE_WINDOW;
 /// `price_micros {prompt, completion}` (per million tokens),
 /// `tier` / `quality_score` / `quality_source` (stated quality only),
 /// `latency_p50_ms` / `success_rate` / `samples` / `success_samples`
-/// (measured over the
-/// trailing 24h of recorded usage; all null with no samples), and
+/// (measured over the trailing 24h of recorded usage; when the
+/// router has no measured samples, catalog-stated latency figures
+/// are advertised in `latency_p50_ms` / `success_rate` / `samples`
+/// instead — measured always wins, whole-block, never merged
+/// field-by-field; `success_samples` is measured-only and stays
+/// null for stated figures), and
 /// `rpm_used` / `rpm_limit` / `observed_limit` (live rate-limit state,
 /// previously admin-only). `effort_levels` and combo `models` keep their
 /// established present-when-known shape.
@@ -1040,6 +1044,9 @@ pub async fn models(
                 info.tier = t.tier;
                 info.quality_score_milli = t.quality_score_milli;
                 info.quality_source = t.quality_source.clone();
+                info.stated_latency_p50_ms = t.stated_latency_p50_ms;
+                info.stated_success_rate_milli = t.stated_success_rate_milli;
+                info.stated_samples = t.stated_samples;
             }
             alias_targets.insert(info.id.clone(), target);
         }
@@ -1067,7 +1074,27 @@ pub async fn models(
         .map(|m| {
             let aggregate = aggregates
                 .get(&m.id)
-                .or_else(|| alias_targets.get(&m.id).and_then(|t| aggregates.get(t)));
+                .or_else(|| alias_targets.get(&m.id).and_then(|t| aggregates.get(t)))
+                .filter(|a| a.samples >= 1);
+            // Measured figures win whole-block; with no measured
+            // samples the catalog-stated figures are advertised.
+            // The two bases are never merged field-by-field — a
+            // stated success rate beside a measured latency would
+            // imply one sample set behind both.
+            let (latency_p50_ms, success_rate, samples, success_samples) = match aggregate {
+                Some(a) => (
+                    a.latency_p50_ms,
+                    Some(a.success_rate),
+                    Some(a.samples),
+                    Some(a.success_samples),
+                ),
+                None => (
+                    m.stated_latency_p50_ms,
+                    m.stated_success_rate_milli.map(|s| f64::from(s) / 1000.0),
+                    m.stated_samples,
+                    None,
+                ),
+            };
             // Rate-limit state is per concrete model. Combos advertise
             // null here — member quotas are separate and a summed figure
             // would promise capacity failover cannot guarantee; members
@@ -1100,14 +1127,14 @@ pub async fn models(
                 "tier": m.tier.map(|t| t.as_str()),
                 "quality_score": m.quality_score_milli.map(|s| f64::from(s) / 1000.0),
                 "quality_source": m.quality_source,
-                "latency_p50_ms": aggregate.and_then(|a| a.latency_p50_ms),
-                "success_rate": aggregate.map(|a| a.success_rate),
-                "samples": aggregate.map(|a| a.samples),
+                "latency_p50_ms": latency_p50_ms,
+                "success_rate": success_rate,
+                "samples": samples,
                 // Additive: successes behind latency_p50_ms, so a
                 // client can apply the same evidence floor the
-                // router does. `samples`/`success_rate` semantics
-                // are unchanged.
-                "success_samples": aggregate.map(|a| a.success_samples),
+                // router does. Measured-only: deriving it from a
+                // stated rate would fabricate a count.
+                "success_samples": success_samples,
                 "rpm_used": model_health.map(|h| h.rpm_used),
                 // 0 in the tracker means "no configured limit": unknown
                 // on the wire, not a limit of zero.

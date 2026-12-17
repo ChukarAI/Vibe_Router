@@ -112,6 +112,62 @@ impl QualitySignal {
     }
 }
 
+/// Latency/reliability figures stated by a catalog source (Vibe
+/// Radar probe measurements), as opposed to the router's own
+/// measured trailing-24h aggregates.
+///
+/// This is reported evidence, not a local measurement: it is
+/// advertised only when the router has no measured samples of its
+/// own, and local measurement always wins. Every field is optional
+/// and independently absent; a value with all fields absent is not
+/// constructed (callers store `None` instead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatedLatency {
+    /// Stated median latency in milliseconds. A feed that states
+    /// only a single probe latency (`latency_ms`) is carried here
+    /// as its stated latency estimate.
+    pub p50_ms: Option<u64>,
+    /// Stated success fraction in thousandths, 0..=1000 (wire:
+    /// `success_rate` as a 0.0..=1.0 float). Integer storage keeps
+    /// `ModelSpec: Eq` exact, mirroring [`QualitySignal`].
+    pub success_rate_milli: Option<u32>,
+    /// Samples behind the stated figures, when the source says.
+    pub samples: Option<u64>,
+}
+
+impl StatedLatency {
+    /// Build from stated parts, fail-closed: an out-of-range or
+    /// non-finite success rate is dropped (never clamped into a
+    /// perfection claim), and a stated sample count of zero means
+    /// the figures rest on no evidence, so nothing is stated.
+    /// Returns `None` when nothing usable was stated.
+    pub fn stated(
+        p50_ms: Option<u64>,
+        success_rate: Option<f64>,
+        samples: Option<u64>,
+    ) -> Option<Self> {
+        if samples == Some(0) {
+            return None;
+        }
+        let success_rate_milli = success_rate
+            .filter(|r| r.is_finite() && (0.0..=1.0).contains(r))
+            .map(|r| (r * 1000.0).round() as u32);
+        if p50_ms.is_none() && success_rate_milli.is_none() && samples.is_none() {
+            return None;
+        }
+        Some(Self {
+            p50_ms,
+            success_rate_milli,
+            samples,
+        })
+    }
+
+    /// Success rate as the wire float (0.0..=1.0), when stated.
+    pub fn success_rate(&self) -> Option<f64> {
+        self.success_rate_milli.map(|m| f64::from(m) / 1000.0)
+    }
+}
+
 /// A model as declared by a provider in configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -151,6 +207,10 @@ pub struct ModelSpec {
     /// Stated quality signal (tier/score/source), when a catalog or
     /// config declaration provides one. Never derived from the id.
     pub quality: Option<QualitySignal>,
+    /// Latency/reliability figures stated by a catalog source.
+    /// Advertised only until the router measures its own samples;
+    /// never merged field-by-field with measured aggregates.
+    pub stated_latency: Option<StatedLatency>,
 }
 
 impl ModelSpec {
@@ -295,6 +355,7 @@ mod tests {
             free: None,
             price_micros: None,
             quality: None,
+            stated_latency: None,
         };
         // A `:free` suffix and missing capability are not evidence.
         assert_eq!(spec.effective_supports_tools(), None);
@@ -328,6 +389,20 @@ mod tests {
             completion: 0,
         });
         assert_eq!(spec.effective_free(), Some(true));
+    }
+
+    #[test]
+    fn stated_latency_is_fail_closed() {
+        assert_eq!(StatedLatency::stated(None, None, None), None);
+        // Zero samples: figures rest on no evidence, nothing stated.
+        assert_eq!(StatedLatency::stated(Some(120), Some(0.9), Some(0)), None);
+        // Out-of-range success rate is dropped, never clamped to 1.0.
+        let s = StatedLatency::stated(Some(120), Some(1.5), Some(40)).unwrap();
+        assert_eq!(s.p50_ms, Some(120));
+        assert_eq!(s.success_rate(), None);
+        assert_eq!(s.samples, Some(40));
+        let s = StatedLatency::stated(None, Some(0.975), None).unwrap();
+        assert_eq!(s.success_rate(), Some(0.975));
     }
 
     #[test]
