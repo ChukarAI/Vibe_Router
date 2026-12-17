@@ -905,6 +905,8 @@ pub fn runtime_from_provider_config(
             })
             .collect(),
         passthrough: p.passthrough,
+        enabled: None,
+        last_health_check: None,
     }
 }
 
@@ -1111,6 +1113,8 @@ mod tests {
                 quality_source: Some("benchmark:test".into()),
             }],
             passthrough: false,
+            enabled: Some(false),
+            last_health_check: Some(123),
         };
         let cfg = provider_from_runtime(&rp);
         let built = vibe_router_providers::build_provider(&cfg);
@@ -1149,6 +1153,8 @@ mod tests {
                 name: "restored".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                created_at: None,
+                updated_at: None,
             })
             .unwrap();
         }

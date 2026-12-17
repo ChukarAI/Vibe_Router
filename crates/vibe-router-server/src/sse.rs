@@ -30,8 +30,14 @@ pub struct StreamOutcome {
     pub completed: bool,
     /// Data events sent to the client (for logging; not usage).
     pub events_sent: u32,
-    /// Encoded frames for stream caching.
+    /// Encoded frames for stream caching. Empty when recording was off
+    /// or was invalidated (see `recording_truncated`).
     pub recorded_frames: Vec<Vec<u8>>,
+    /// True when the recording hit the byte cap and was discarded:
+    /// `recorded_frames` is then empty and the caller must not cache
+    /// anything for this stream. A partial recording replayed later
+    /// would serve a truncated stream with no `[DONE]`.
+    pub recording_truncated: bool,
 }
 
 /// Cap on recorded stream-cache frames (32 MiB, matching the inbound body
@@ -62,6 +68,7 @@ pub async fn relay(
             completed: false,
             events_sent: 0,
             recorded_frames: Vec::new(),
+            recording_truncated: false,
         };
     };
 
@@ -70,8 +77,13 @@ pub async fn relay(
         completed: false,
         events_sent: 0,
         recorded_frames: Vec::new(),
+        recording_truncated: false,
     };
     let mut acc = UsageAccumulator::new();
+    // An in-stream error payload (top-level `error`) means the stream
+    // failed even if a terminal marker follows: it must not count as
+    // completed (200 usage row) and must never enter the stream cache.
+    let mut saw_error = false;
     let mut recording = record;
     let mut recorded_bytes = 0usize;
 
@@ -82,10 +94,13 @@ pub async fn relay(
                     // Terminate: pass [DONE] through untouched.
                     let frame = encode_frame(DONE_TOKEN);
                     push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
-                    if out.send(frame).await.is_ok() {
+                    if out.send(frame).await.is_ok() && !saw_error {
                         outcome.completed = true;
                     }
                     break;
+                }
+                if is_error_payload(&data) {
+                    saw_error = true;
                 }
                 acc.observe(&data);
                 outcome.events_sent += 1;
@@ -104,7 +119,7 @@ pub async fn relay(
                 // client's parser sees a well-formed stream end.
                 let frame = encode_frame(DONE_TOKEN);
                 push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
-                if out.send(frame).await.is_ok() {
+                if out.send(frame).await.is_ok() && !saw_error {
                     outcome.completed = true;
                 }
                 break;
@@ -120,9 +135,21 @@ pub async fn relay(
     outcome
 }
 
-/// Record one frame for the stream cache when recording is on, stopping
-/// (not failing) once the byte cap is hit. The client still receives the
-/// frame either way — recording is a cache concern, never a relay concern.
+/// True for an OpenAI-shaped in-stream error payload: a JSON object
+/// whose top-level `error` is present and non-null.
+fn is_error_payload(data: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .is_some_and(|e| !e.is_null())
+}
+
+/// Record one frame for the stream cache when recording is on. Once the
+/// byte cap is hit the whole recording is discarded and marked
+/// truncated: keeping the partial frames would let the caller cache a
+/// stream that replays without its tail or `[DONE]`. The client still
+/// receives every frame either way — recording is a cache concern,
+/// never a relay concern.
 fn push_recorded(
     outcome: &mut StreamOutcome,
     recording: &mut bool,
@@ -134,6 +161,9 @@ fn push_recorded(
     }
     if *recorded_bytes + frame.len() > MAX_RECORDED_BYTES {
         *recording = false;
+        outcome.recording_truncated = true;
+        outcome.recorded_frames.clear();
+        outcome.recorded_frames.shrink_to_fit();
         return;
     }
     *recorded_bytes += frame.len();
@@ -261,6 +291,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_stream_error_payload_is_not_completed_or_cacheable() {
+        // An upstream error chunk followed by [DONE] is a failed stream:
+        // completed stays false so the caller neither records 200 nor
+        // caches the error for replay.
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("par")),
+                StreamEvent::Chunk(r#"{"error":{"message":"boom","type":"api_error"}}"#.into()),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(!outcome.completed, "error payload must not complete");
+        assert!(
+            frames.iter().any(|f| f.contains("boom")),
+            "the client still sees the provider error: {frames:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn client_disconnect_stops_relay() {
         // One frame of buffer, then the receiver goes away.
         let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
@@ -364,7 +415,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recorded_frames_stop_at_the_byte_cap() {
+    async fn recorded_frames_over_the_byte_cap_are_discarded_not_cached() {
         // 33 one-megabyte chunks: recording must stop at 32 MiB while the
         // client keeps receiving every frame.
         let big = "y".repeat(1024 * 1024);
@@ -391,14 +442,13 @@ mod tests {
         let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, true).await;
         assert!(outcome.completed);
         assert_eq!(outcome.events_sent, 33);
-        let recorded: usize = outcome.recorded_frames.iter().map(|f| f.len()).sum();
+        // The recording is invalidated as a whole: partial frames must
+        // not survive for the caller to cache and replay truncated.
+        assert!(outcome.recording_truncated, "cap hit must mark truncation");
         assert!(
-            recorded <= MAX_RECORDED_BYTES,
-            "recorded {recorded} bytes, cap is {MAX_RECORDED_BYTES}"
-        );
-        assert!(
-            !outcome.recorded_frames.is_empty(),
-            "frames below the cap must still be recorded"
+            outcome.recorded_frames.is_empty(),
+            "partial recording must be discarded, got {} frames",
+            outcome.recorded_frames.len()
         );
         let sent = tokio::time::timeout(Duration::from_secs(5), collector)
             .await

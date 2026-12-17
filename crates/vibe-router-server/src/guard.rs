@@ -100,6 +100,7 @@ pub async fn admin_auth(State(state): State<Arc<AppState>>, req: Request, next: 
                     "error": {
                         "message": "state-mutating /api requests require Content-Type: application/json or X-Vibe-Admin: 1",
                         "type": "invalid_request_error",
+                        "code": "csrf_guard",
                     }
                 })),
             )

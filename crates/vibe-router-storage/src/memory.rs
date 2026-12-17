@@ -25,6 +25,13 @@ pub struct MemoryStore {
     next_id: std::sync::atomic::AtomicI64,
 }
 
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 impl MemoryStore {
     fn next_row(&self, record: UsageRecord) -> StoredUsage {
         let id = self
@@ -88,10 +95,22 @@ impl ComboStore for MemoryStore {
     }
 
     fn upsert_combo(&self, combo: &RuntimeCombo) -> StorageResult<()> {
+        let mut combo = combo.clone();
+        let now = now_secs();
         let mut g = self.combos.lock();
+        // Same preservation contract as the SQLite store: an edit
+        // without created_at keeps the stored one.
+        if combo.created_at.is_none() {
+            combo.created_at = g
+                .iter()
+                .find(|c| c.name == combo.name)
+                .and_then(|c| c.created_at)
+                .or(Some(now));
+        }
+        combo.updated_at = Some(now);
         match g.iter_mut().find(|c| c.name == combo.name) {
-            Some(existing) => *existing = combo.clone(),
-            None => g.push(combo.clone()),
+            Some(existing) => *existing = combo,
+            None => g.push(combo),
         }
         Ok(())
     }
@@ -110,10 +129,24 @@ impl ProviderStore for MemoryStore {
     }
 
     fn upsert_provider(&self, provider: &RuntimeProvider) -> StorageResult<()> {
+        let mut provider = provider.clone();
         let mut g = self.providers.lock();
+        // Unspecified `enabled` / `last_health_check` preserve the
+        // stored values (SQLite parity); a new provider defaults to
+        // enabled.
+        if let Some(existing) = g.iter().find(|p| p.id == provider.id) {
+            if provider.enabled.is_none() {
+                provider.enabled = existing.enabled;
+            }
+            if provider.last_health_check.is_none() {
+                provider.last_health_check = existing.last_health_check;
+            }
+        } else if provider.enabled.is_none() {
+            provider.enabled = Some(true);
+        }
         match g.iter_mut().find(|p| p.id == provider.id) {
-            Some(existing) => *existing = provider.clone(),
-            None => g.push(provider.clone()),
+            Some(existing) => *existing = provider,
+            None => g.push(provider),
         }
         Ok(())
     }
@@ -186,6 +219,8 @@ mod tests {
             name: "cheap".into(),
             description: None,
             models: vec!["a/x".into()],
+            created_at: None,
+            updated_at: None,
         };
         s.upsert_combo(&c).unwrap();
         assert_eq!(s.list_combos().unwrap().len(), 1);
@@ -203,5 +238,45 @@ mod tests {
             "second delete finds nothing"
         );
         assert!(s.list_combos().unwrap().is_empty());
+    }
+    #[test]
+    fn upserts_preserve_unspecified_fields() {
+        use crate::{ComboStore, ProviderStore, RuntimeProvider};
+        let s = MemoryStore::default();
+        let mut p = RuntimeProvider {
+            id: "p".into(),
+            display_name: None,
+            base_url: "https://p.test/v1".into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: None,
+            api_keys: vec![],
+            key_strategy: None,
+            headers: vec![],
+            models: vec![],
+            passthrough: false,
+            enabled: Some(false),
+            last_health_check: Some(42),
+        };
+        s.upsert_provider(&p).unwrap();
+        p.enabled = None;
+        p.last_health_check = None;
+        s.upsert_provider(&p).unwrap();
+        let listed = s.list_providers().unwrap();
+        assert_eq!(listed[0].enabled, Some(false));
+        assert_eq!(listed[0].last_health_check, Some(42));
+
+        let mut c = RuntimeCombo {
+            name: "cheap".into(),
+            description: None,
+            models: vec!["a/x".into()],
+            created_at: Some(1000),
+            updated_at: None,
+        };
+        s.upsert_combo(&c).unwrap();
+        c.created_at = None;
+        c.models = vec!["b/y".into()];
+        s.upsert_combo(&c).unwrap();
+        assert_eq!(s.list_combos().unwrap()[0].created_at, Some(1000));
     }
 }

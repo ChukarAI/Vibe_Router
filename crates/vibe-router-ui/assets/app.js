@@ -285,7 +285,7 @@ function renderRoleCard(roleKey, roleData) {
 async function loadAssignment() {
   const grid = $("roles-full-grid");
   try {
-    const data = await api("/v1/assignment");
+    const data = await api("/api/assignment");
     $("assignment-refreshed").textContent = `Synced: ${data.refreshed_at}`;
     const offlineBadge = $("assignment-offline-badge");
     if (data.offline_fallback_recommended) {
@@ -306,7 +306,7 @@ async function loadAssignment() {
 
 async function loadAssignmentPreview() {
   try {
-    const data = await api("/v1/assignment");
+    const data = await api("/api/assignment");
     const previewGrid = $("roles-preview-grid");
     previewGrid.replaceChildren();
     for (const [key, role] of Object.entries(data.roles)) {
@@ -400,15 +400,19 @@ async function loadCombos() {
     }
 
     for (const c of combos) {
-      const isVr = c.name.startsWith("VIBE_ROUTER_") || c.name.startsWith("VR_");
-      const div = el("div", `combo ${isVr ? "is-vibe-router-combo is-vr-combo" : ""}`);
+      // Origin comes from the server (`auto`/`origin`): generated
+      // auto-combos are named after models, not a VR_ prefix.
+      const isAuto = c.auto === true || c.origin === "auto";
+      const div = el("div", `combo ${isAuto ? "is-vibe-router-combo is-vr-combo" : ""}`);
 
       div.appendChild(el("span", "name", c.name));
-      if (isVr) div.appendChild(badge("AUTO", "badge-vibe-router-combo", "Generated auto-combo"));
+      if (isAuto) div.appendChild(badge("AUTO", "badge-vibe-router-combo", "Generated auto-combo"));
       div.appendChild(
         c.from_file
           ? badge("file", "", "Declared in vibe-router.toml")
-          : badge("runtime", "ok", "Authored in runtime")
+          : isAuto
+            ? badge("generated", "", "Generated from same-model providers")
+            : badge("runtime", "ok", "Authored in runtime")
       );
       div.appendChild(el("span", "chain", c.models.join(" → ")));
 
@@ -422,7 +426,9 @@ async function loadCombos() {
       });
       actions.appendChild(testBtn);
 
-      if (!c.from_file) {
+      // No delete for file combos (config-managed) or generated
+      // auto-combos (they would simply regenerate).
+      if (!c.from_file && !isAuto) {
         const delBtn = el("button", "btn-del danger", "Delete");
         delBtn.dataset.name = c.name;
         delBtn.addEventListener("click", async () => {
@@ -676,6 +682,13 @@ $("btn-run-test")?.addEventListener("click", async () => {
         const errJson = await resp.json();
         errText = errJson.error?.message || errText;
       } catch {}
+      if (resp.status === 401) {
+        // The playground spends inference quota, so it needs an
+        // inference key (server.api_keys); a distinct admin key
+        // (server.admin_keys) alone cannot run it.
+        errText +=
+          " — the playground requires an inference API key (server.api_keys); an admin-only key cannot spend inference quota.";
+      }
       outBox.textContent = `[HTTP ${resp.status}] ${errText}`;
       statusEl.textContent = `Failed in ${(performance.now() - t0).toFixed(0)}ms`;
       return;

@@ -3506,3 +3506,263 @@ async fn cache_hit_and_error_rows_land_via_deferred_record() {
         "one error row"
     );
 }
+
+// ---------------------------------------------------------------- admin surface consistency
+
+#[tokio::test]
+async fn distinct_admin_key_reads_but_cannot_spend_inference() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-inference".into()];
+    cfg.server.admin_keys = vec!["sk-admin-only".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Admin surface: admin key only.
+    let r = c
+        .get(format!("{base}/api/status"))
+        .bearer_auth("sk-admin-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let status: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(status["auth_required"], true);
+    assert_eq!(status["admin_auth_required"], true);
+    assert_eq!(status["inference_auth_required"], true);
+    assert_eq!(status["admin_keys_configured"], true);
+    // rpm_limit is null (not 0) when no limit is configured.
+    for h in status["health"].as_array().unwrap() {
+        assert!(h["rpm_limit"].is_null(), "{h}");
+    }
+    let r = c
+        .get(format!("{base}/api/status"))
+        .bearer_auth("sk-inference")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "inference key is not an admin key");
+
+    // Read-only /v1 GETs accept either key (dashboard holds only
+    // admin); /api/assignment is admin-surface and stays admin-only.
+    for path in ["/v1/models", "/v1/assignment"] {
+        for key in ["sk-admin-only", "sk-inference"] {
+            let r = c
+                .get(format!("{base}{path}"))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{path} with {key}");
+        }
+        let r = c.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{path} without a key");
+    }
+
+    let r = c
+        .get(format!("{base}/api/assignment"))
+        .bearer_auth("sk-admin-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "/api/assignment with admin key");
+    let r = c
+        .get(format!("{base}/api/assignment"))
+        .bearer_auth("sk-inference")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "/api/assignment is admin-surface");
+
+    // Inference still requires the inference key.
+    let body = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-admin-only")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "admin key alone cannot spend inference");
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-inference")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn unknown_api_and_v1_gets_return_json_404_envelope() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    for path in ["/api/nope", "/v1/nope"] {
+        let r = c.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(r.status(), 404, "{path}");
+        let ct = r
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(ct.contains("application/json"), "{path} content-type {ct}");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "not_found", "{path}: {v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains(path),
+            "{path}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn admin_errors_share_one_envelope() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-admin".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Malformed JSON body: envelope, not axum plain text.
+    let r = c
+        .post(format!("{base}/api/combos"))
+        .bearer_auth("sk-admin")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+
+    // Well-formed JSON, missing fields: 422 preserved, same envelope.
+    let r = c
+        .post(format!("{base}/api/combos"))
+        .bearer_auth("sk-admin")
+        .json(&serde_json::json!({"name": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+
+    // Semantic bad request: type + code present.
+    let r = c
+        .post(format!("{base}/api/combos"))
+        .bearer_auth("sk-admin")
+        .json(&serde_json::json!({"name": "", "models": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+
+    // File-managed delete: 403 with the name actually interpolated.
+    let r = c
+        .delete(format!("{base}/api/combos/resilient"))
+        .bearer_auth("sk-admin")
+        .header("x-vibe-admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "file_managed", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`resilient`"),
+        "{v}"
+    );
+
+    // File-managed provider delete: same status/envelope.
+    let r = c
+        .delete(format!("{base}/api/providers/good"))
+        .bearer_auth("sk-admin")
+        .header("x-vibe-admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "file_managed", "{v}");
+
+    // Runtime provider format typo: rejected, not silently OpenAI.
+    let r = c
+        .post(format!("{base}/api/providers"))
+        .bearer_auth("sk-admin")
+        .json(&serde_json::json!({
+            "id": "typo",
+            "base_url": "https://example.test/v1",
+            "format": "anthroipc"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("anthroipc"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn auto_combos_are_distinguishable_in_admin_payload() {
+    // Same canonical model on two providers -> generated auto-combo.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    for p in cfg
+        .providers
+        .iter_mut()
+        .chain(cfg.router.providers.iter_mut())
+    {
+        p.models[0].id = "deepseek-chat".into();
+    }
+    cfg.combos[0].models = vec!["bad/deepseek-chat".into(), "good/deepseek-chat".into()];
+    cfg.router.combos = cfg.combos.clone();
+    cfg.server.auto_combos = true;
+    cfg.router.server.auto_combos = true;
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let combos: serde_json::Value = c
+        .get(format!("{base}/api/combos"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let auto = combos
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "deepseek-chat")
+        .expect("auto-combo listed");
+    assert_eq!(auto["auto"], true, "{auto}");
+    assert_eq!(auto["origin"], "auto", "{auto}");
+    assert_eq!(auto["from_file"], false, "{auto}");
+    let file = combos
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "resilient")
+        .expect("file combo listed");
+    assert_eq!(file["auto"], false, "{file}");
+    assert_eq!(file["origin"], "file", "{file}");
+}

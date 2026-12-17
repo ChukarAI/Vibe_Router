@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS usage (
     cost_micros        INTEGER NOT NULL DEFAULT 0,
     role               TEXT,
     cached             INTEGER NOT NULL DEFAULT 0,
-    error_code         TEXT
+    error_code         TEXT,
+    unpriced           INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts       ON usage (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_provider ON usage (provider);
@@ -95,8 +96,6 @@ enum Message {
 pub struct SqliteStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
     tx: mpsc::Sender<Message>,
-    /// Rows with no matching rate: cost is genuinely unknown.
-    unpriced: Arc<AtomicU64>,
     /// Set on any mutation; cleared by a successful disk snapshot. Drives the
     /// portable-mode periodic flush so a clean store never touches the disk.
     dirty: Arc<AtomicBool>,
@@ -151,13 +150,7 @@ impl SqliteStore {
         }
         conn.execute_batch(SCHEMA)
             .map_err(|e| BackendError::Query(e.to_string()))?;
-        // Non-destructive migrations for databases created before
-        // `cached` / `error_code`.
-        let _ = conn.execute(
-            "ALTER TABLE usage ADD COLUMN cached INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE usage ADD COLUMN error_code TEXT", []);
+        migrate_usage_columns(&conn);
 
         let persisted_rates = load_persisted_rates(&conn)?;
         let conn = Arc::new(Mutex::new(conn));
@@ -167,7 +160,6 @@ impl SqliteStore {
         Ok(Self {
             conn,
             tx,
-            unpriced: Arc::new(AtomicU64::new(0)),
             dirty: Arc::new(AtomicBool::new(false)),
             snapshot_lock: Arc::new(Mutex::new(())),
             persisted_rates: RwLock::new(Arc::new(persisted_rates)),
@@ -210,11 +202,7 @@ impl SqliteStore {
             mem_conn
                 .execute_batch(SCHEMA)
                 .map_err(|e| BackendError::Query(e.to_string()))?;
-            let _ = mem_conn.execute(
-                "ALTER TABLE usage ADD COLUMN cached INTEGER NOT NULL DEFAULT 0",
-                [],
-            );
-            let _ = mem_conn.execute("ALTER TABLE usage ADD COLUMN error_code TEXT", []);
+            migrate_usage_columns(&mem_conn);
             let rates = load_persisted_rates(&mem_conn)?;
             *mem.persisted_rates.write() = Arc::new(rates);
         }
@@ -400,25 +388,28 @@ impl SqliteStore {
     /// operator rate beats a declared `price_micros`, which beats the
     /// embedded frontier default. Within a source, keys are tried
     /// most-specific first (see [`price_keys`]).
+    /// Returns `(cost_micros, unpriced)`. The flag is persisted on the
+    /// row, so the unpriced count is recomputed from storage and
+    /// survives restarts (it used to be an in-memory counter that
+    /// reset to zero on every boot).
     fn price(
         record: &UsageRecord,
         persisted: &HashMap<String, Rates>,
         declared: &HashMap<String, Rates>,
-        unpriced: &AtomicU64,
-    ) -> u64 {
+    ) -> (u64, bool) {
         if record.cached {
-            return 0;
+            return (0, false);
         }
         let keys = price_keys(record);
         let rate = [persisted, declared, frontier_rates()]
             .into_iter()
             .find_map(|tier| keys.iter().find_map(|key| tier.get(key)));
         match rate {
-            Some(r) => r.cost_micros(record.prompt_tokens, record.completion_tokens),
-            None => {
-                unpriced.fetch_add(1, Ordering::Relaxed);
-                0
-            }
+            Some(r) => (
+                r.cost_micros(record.prompt_tokens, record.completion_tokens),
+                false,
+            ),
+            None => (0, true),
         }
     }
 
@@ -486,7 +477,7 @@ impl SqliteStore {
         let mut stmt = conn
             .prepare(
                 "SELECT provider, served_model, COALESCE(combo, ''), COALESCE(role, ''), status,
-                        prompt_tokens, completion_tokens, cost_micros, usage_estimated
+                        prompt_tokens, completion_tokens, cost_micros, usage_estimated, unpriced
                  FROM usage",
             )
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -502,6 +493,7 @@ impl SqliteStore {
                     r.get::<_, i64>(6)? as u64,
                     r.get::<_, i64>(7)? as u64,
                     r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
                 ))
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -511,10 +503,24 @@ impl SqliteStore {
         let mut by_combo: BTreeMap<String, CostLine> = BTreeMap::new();
         let mut by_role: BTreeMap<String, CostLine> = BTreeMap::new();
         let mut total = 0u64;
+        let mut unpriced_rows = 0u64;
 
         for row in rows {
-            let (provider, model, combo, role, status, prompt, completion, cost, estimated) =
-                row.map_err(|e| BackendError::Query(e.to_string()))?;
+            let (
+                provider,
+                model,
+                combo,
+                role,
+                status,
+                prompt,
+                completion,
+                cost,
+                estimated,
+                unpriced,
+            ) = row.map_err(|e| BackendError::Query(e.to_string()))?;
+            if unpriced != 0 {
+                unpriced_rows += 1;
+            }
             let counted = (200..300).contains(&status);
             let priced = cost > 0 || (prompt == 0 && completion == 0);
             accumulate(
@@ -562,14 +568,13 @@ impl SqliteStore {
             }
         }
 
-        let unpriced = self.unpriced.load(Ordering::Relaxed);
         Ok(CostBreakdown {
             total_micros: total,
             by_provider,
             by_model,
             by_combo,
             by_role,
-            unpriced_rows: unpriced,
+            unpriced_rows,
         })
     }
 }
@@ -630,7 +635,7 @@ impl UsageStore for SqliteStore {
                 "SELECT id, ts, requested_model, served_model, provider, combo,
                         status, streamed, prompt_tokens, completion_tokens,
                         usage_estimated, latency_ms, failovers, cost_micros, role, cached,
-                        error_code
+                        error_code, unpriced
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
@@ -687,13 +692,17 @@ impl ComboStore for SqliteStore {
     fn upsert_combo(&self, combo: &RuntimeCombo) -> StorageResult<()> {
         let mut full: Combo = combo.clone().into();
         let now = now_secs();
+        let conn = self.conn.lock();
         if full.created_at.is_none() {
-            full.created_at = Some(now);
+            // An edit that does not carry created_at preserves the
+            // stored one instead of resetting it to now.
+            full.created_at = existing_combo(&conn, &full.name)
+                .and_then(|c| c.created_at)
+                .or(Some(now));
         }
         full.updated_at = Some(now);
         let payload = serde_json::to_string(&full)
             .map_err(|e| StorageError::Sqlite(format!("cannot encode combo: {e}")))?;
-        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO combos (name, payload) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET payload = ?2",
@@ -736,10 +745,23 @@ impl ProviderStore for SqliteStore {
     }
 
     fn upsert_provider(&self, provider: &RuntimeProvider) -> StorageResult<()> {
-        let full: Provider = provider.clone().into();
+        let mut full: Provider = provider.clone().into();
+        let conn = self.conn.lock();
+        // Unspecified fields preserve the stored row: an upsert that
+        // does not mention `enabled` must not resurrect a disabled
+        // provider, and one without a health stamp must not wipe it.
+        if provider.enabled.is_none() || provider.last_health_check.is_none() {
+            if let Some(existing) = existing_provider(&conn, &full.id) {
+                if provider.enabled.is_none() {
+                    full.enabled = existing.enabled;
+                }
+                if provider.last_health_check.is_none() {
+                    full.last_health_check = existing.last_health_check;
+                }
+            }
+        }
         let payload = serde_json::to_string(&full)
             .map_err(|e| StorageError::Sqlite(format!("cannot encode provider: {e}")))?;
-        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO providers (id, payload) VALUES (?1, ?2)
              ON CONFLICT(id) DO UPDATE SET payload = ?2",
@@ -836,13 +858,15 @@ impl StorageBackend for SqliteStore {
     async fn save_combo(&self, combo: &Combo) -> BackendResult<()> {
         let mut combo = combo.clone();
         let now = now_secs();
+        let conn = self.conn.lock();
         if combo.created_at.is_none() {
-            combo.created_at = Some(now);
+            combo.created_at = existing_combo(&conn, &combo.name)
+                .and_then(|c| c.created_at)
+                .or(Some(now));
         }
         combo.updated_at = Some(now);
         let payload = serde_json::to_string(&combo)
             .map_err(|e| BackendError::Invalid(format!("encode combo: {e}")))?;
-        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO combos (name, payload) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET payload = ?2",
@@ -962,9 +986,10 @@ impl StorageBackend for SqliteStore {
         // briefly beats silently dropping a billing row.
         let persisted = self.persisted_rates_snapshot();
         let declared = self.declared_rates.read().clone();
-        let cost = Self::price(stat, &persisted, &declared, &self.unpriced);
+        let (cost, unpriced) = Self::price(stat, &persisted, &declared);
         let mut record = stat.clone();
         record.cost_micros = cost;
+        record.unpriced = unpriced;
         self.mark_dirty();
         self.tx
             .send(Message::Usage(Box::new(record)))
@@ -1160,13 +1185,59 @@ fn accumulate(
     }
 }
 
+/// Non-destructive column migrations for databases created before
+/// `cached` / `error_code` / `unpriced`. When `unpriced` is newly
+/// added, historical rows are backfilled best-effort: a non-cached row
+/// with tokens but zero cost was almost certainly unpriced (a stated
+/// zero price is indistinguishable in old rows and may be counted —
+/// new rows carry the exact flag from pricing time).
+fn migrate_usage_columns(conn: &rusqlite::Connection) {
+    let _ = conn.execute(
+        "ALTER TABLE usage ADD COLUMN cached INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE usage ADD COLUMN error_code TEXT", []);
+    if conn
+        .execute(
+            "ALTER TABLE usage ADD COLUMN unpriced INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .is_ok()
+    {
+        let _ = conn.execute(
+            "UPDATE usage SET unpriced = 1
+             WHERE cached = 0 AND cost_micros = 0
+               AND (prompt_tokens + completion_tokens) > 0",
+            [],
+        );
+    }
+}
+
+fn existing_provider(conn: &rusqlite::Connection, id: &str) -> Option<Provider> {
+    let payload: String = conn
+        .query_row("SELECT payload FROM providers WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
+fn existing_combo(conn: &rusqlite::Connection, name: &str) -> Option<Combo> {
+    let payload: String = conn
+        .query_row("SELECT payload FROM combos WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
 fn write_usage(conn: &Arc<Mutex<rusqlite::Connection>>, record: &UsageRecord) -> BackendResult<()> {
     let c = conn.lock();
     c.execute(
         "INSERT INTO usage (ts, requested_model, served_model, provider, combo, status,
                             streamed, prompt_tokens, completion_tokens, usage_estimated,
-                            latency_ms, failovers, cost_micros, role, cached, error_code)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                            latency_ms, failovers, cost_micros, role, cached, error_code, unpriced)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -1184,6 +1255,7 @@ fn write_usage(conn: &Arc<Mutex<rusqlite::Connection>>, record: &UsageRecord) ->
             record.role,
             record.cached as i64,
             record.error_code,
+            record.unpriced as i64,
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1209,6 +1281,7 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
         role: r.get(14).ok(),
         cached: r.get::<_, i64>(15).unwrap_or(0) != 0,
         error_code: r.get(16).ok().flatten(),
+        unpriced: r.get::<_, i64>(17).unwrap_or(0) != 0,
     };
     Ok(StoredUsage {
         id: r.get(0)?,
@@ -1413,6 +1486,8 @@ mod tests {
                 name: "cheap".into(),
                 description: Some("subscription then free".into()),
                 models: vec!["a/x".into(), "b/y".into()],
+                created_at: None,
+                updated_at: None,
             })
             .unwrap();
         let listed = store.list_combos().unwrap();
@@ -1428,6 +1503,8 @@ mod tests {
                 name: "cheap".into(),
                 description: None,
                 models: vec!["c/z".into()],
+                created_at: None,
+                updated_at: None,
             })
             .unwrap();
         let listed = store.list_combos().unwrap();
@@ -1477,6 +1554,8 @@ mod tests {
                 quality_source: Some("benchmark:test".into()),
             }],
             passthrough: true,
+            enabled: Some(false),
+            last_health_check: Some(456),
         };
         store.upsert_provider(&provider).unwrap();
         let listed = store.list_providers().unwrap();
@@ -1527,6 +1606,8 @@ mod tests {
                 name: "shared".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                created_at: None,
+                updated_at: None,
             })
             .unwrap();
         let async_view = store.get_combos().await.unwrap();
@@ -1668,7 +1749,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert_eq!(store.unpriced.load(Ordering::Relaxed), 1);
+        assert_eq!(store.get_cost_breakdown().await.unwrap().unpriced_rows, 1);
     }
 
     #[tokio::test]
@@ -1722,7 +1803,7 @@ mod tests {
             0
         );
         assert_eq!(
-            store.unpriced.load(Ordering::Relaxed),
+            store.get_cost_breakdown().await.unwrap().unpriced_rows,
             0,
             "a stated zero price is known-free, not unknown"
         );
@@ -1786,6 +1867,84 @@ mod tests {
                 .await
                 .unwrap(),
             1_000_000
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[tokio::test]
+    async fn sync_upsert_preserves_disabled_provider_and_health_stamp() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let mut provider = RuntimeProvider {
+            id: "p".into(),
+            display_name: None,
+            base_url: "https://p.test/v1".into(),
+            format: Some("openai".into()),
+            auth_scheme: None,
+            auth_secret: None,
+            api_keys: vec![],
+            key_strategy: None,
+            headers: vec![],
+            models: vec![],
+            passthrough: false,
+            enabled: Some(false),
+            last_health_check: Some(777),
+        };
+        store.upsert_provider(&provider).unwrap();
+        // A later upsert that does not mention enabled/health (the
+        // key-add / dashboard-edit shape) must preserve both.
+        provider.enabled = None;
+        provider.last_health_check = None;
+        provider.base_url = "https://p2.test/v1".into();
+        store.upsert_provider(&provider).unwrap();
+        let listed = store.list_providers().unwrap();
+        assert_eq!(listed[0].enabled, Some(false), "must not resurrect");
+        assert_eq!(listed[0].last_health_check, Some(777), "must not wipe");
+        assert_eq!(listed[0].base_url, "https://p2.test/v1");
+        // Explicit re-enable still works.
+        provider.enabled = Some(true);
+        store.upsert_provider(&provider).unwrap();
+        assert_eq!(store.list_providers().unwrap()[0].enabled, Some(true));
+    }
+
+    #[tokio::test]
+    async fn combo_upsert_preserves_created_at() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let mut combo = RuntimeCombo {
+            name: "cheap".into(),
+            description: None,
+            models: vec!["a/x".into()],
+            created_at: Some(1000),
+            updated_at: None,
+        };
+        store.upsert_combo(&combo).unwrap();
+        assert_eq!(store.list_combos().unwrap()[0].created_at, Some(1000));
+        // Edit without created_at: preserved, not reset to now.
+        combo.created_at = None;
+        combo.models = vec!["b/y".into()];
+        store.upsert_combo(&combo).unwrap();
+        let listed = store.list_combos().unwrap();
+        assert_eq!(listed[0].created_at, Some(1000));
+        assert!(listed[0].updated_at.unwrap() >= 1000);
+        // Async surface agrees.
+        let async_view = store.get_combos().await.unwrap();
+        assert_eq!(async_view[0].created_at, Some(1000));
+    }
+
+    #[tokio::test]
+    async fn unpriced_rows_survive_restart() {
+        let (path, dir) = temp_db("unpriced-restart");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            // No rate anywhere for p/m1: unpriced.
+            store.record_usage(&record("p/m1")).await.unwrap();
+            store.flush().await;
+            assert_eq!(store.get_cost_breakdown().await.unwrap().unpriced_rows, 1);
+            assert!(store.recent(1).unwrap()[0].record.unpriced);
+        }
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(
+            reopened.get_cost_breakdown().await.unwrap().unpriced_rows,
+            1,
+            "unpriced count is persisted, not an in-memory counter"
         );
         std::fs::remove_dir_all(dir).ok();
     }

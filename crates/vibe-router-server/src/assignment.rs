@@ -17,7 +17,7 @@ use vibe_router_core::{ModelInfo, ModelRegistry, QualityTier};
 use vibe_router_health::Usability;
 use vibe_router_storage::ModelUsageAggregate;
 
-use crate::routes::{check_auth, MODEL_AGGREGATE_WINDOW};
+use crate::routes::{check_auth_readonly, MODEL_AGGREGATE_WINDOW};
 use crate::state::AppState;
 
 /// Format a [`SystemTime`] as an ISO-8601 UTC string (e.g. `2026-10-05T12:00:00Z`)
@@ -149,7 +149,9 @@ pub async fn get_assignment(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    if let Some(err) = check_auth(&state, &headers) {
+    // Read-only: an admin key may read assignments (dashboard), an
+    // inference key may too (orchestrators). See check_auth_readonly.
+    if let Some(err) = check_auth_readonly(&state, &headers) {
         return err;
     }
 

@@ -31,13 +31,26 @@ pub struct AnthropicStreamState {
     pub reported_cache_read: u32,
     /// Provider-reported cache-creation input tokens, if a usage chunk carries them.
     pub reported_cache_creation: u32,
-    /// OpenAI tool_call index -> Anthropic content block index.
-    tool_blocks: HashMap<u64, usize>,
+    /// OpenAI tool_call index -> its currently open Anthropic block.
+    /// Identity (id/name) is kept so an interleaved call whose block
+    /// was closed by another block can reopen as a fresh block instead
+    /// of delta-ing into a closed one.
+    tool_blocks: HashMap<u64, ToolBlock>,
     next_block_index: usize,
     current_open_block: Option<usize>,
     text_block_index: Option<usize>,
     pub stop_reason: String,
     saw_tool_calls: bool,
+    /// True once an error event has been emitted for this stream.
+    pub errored: bool,
+}
+
+/// One open `tool_use` block and the identity needed to reopen it.
+#[derive(Debug, Clone)]
+struct ToolBlock {
+    index: usize,
+    id: String,
+    name: String,
 }
 
 impl Default for AnthropicStreamState {
@@ -70,6 +83,7 @@ impl AnthropicStreamState {
             text_block_index: None,
             stop_reason: "end_turn".to_string(),
             saw_tool_calls: false,
+            errored: false,
         }
     }
 
@@ -232,13 +246,30 @@ fn translate_message(role: &str, content: &Value, out: &mut Vec<Value>) {
                     .get("tool_use_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let result_text =
-                    extract_text_content(block.get("content").unwrap_or(&Value::Null));
+                let result_content = block.get("content").unwrap_or(&Value::Null);
+                let result_text = extract_text_content(result_content);
                 out.push(json!({
                     "role": "tool",
                     "tool_call_id": tool_call_id,
                     "content": result_text,
                 }));
+                // Images inside a tool_result (e.g. a screenshot tool)
+                // must not be dropped: an OpenAI tool message cannot
+                // carry image_url parts, so they ride in the following
+                // user message (emitted after every tool message of
+                // this turn, keeping tool replies consecutive). This
+                // also makes them visible to the vision capability
+                // filter, which scans user content parts.
+                if let Some(parts) = result_content.as_array() {
+                    for part in parts {
+                        if part.get("type").and_then(Value::as_str) == Some("image") {
+                            if let Some(image) = translate_image_block(part) {
+                                user_parts.push(image);
+                                has_non_text = true;
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -437,6 +468,18 @@ pub fn openai_chunk_to_anthropic_events(
 
     ensure_started(state, &mut out);
 
+    // An OpenAI-shaped in-stream error payload surfaces as an
+    // Anthropic error event instead of being silently dropped for
+    // having no choices.
+    if let Some(err) = parsed.get("error").filter(|e| !e.is_null()) {
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream stream error");
+        out.extend(anthropic_stream_error_events(state, message));
+        return out;
+    }
+
     // Capture provider-reported usage when present (final usage chunk).
     // The old code kept only `completion_tokens` and silently dropped the
     // input side, so the client never learned its prompt cost.
@@ -499,31 +542,7 @@ pub fn openai_chunk_to_anthropic_events(
             let name = func.and_then(|f| f.get("name")).and_then(Value::as_str);
             let id = tc.get("id").and_then(Value::as_str);
 
-            let block_idx = if let Some(&idx) = state.tool_blocks.get(&tc_index) {
-                idx
-            } else {
-                // First sighting of this tool call: open a new tool_use block.
-                close_open_block(state, &mut out);
-                let idx = state.next_block_index;
-                state.next_block_index += 1;
-                state.tool_blocks.insert(tc_index, idx);
-                state.saw_tool_calls = true;
-                out.push(frame(
-                    "content_block_start",
-                    json!({
-                        "type": "content_block_start",
-                        "index": idx,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": id.unwrap_or_default(),
-                            "name": name.unwrap_or_default(),
-                            "input": {}
-                        }
-                    }),
-                ));
-                state.current_open_block = Some(idx);
-                idx
-            };
+            let block_idx = ensure_tool_block(state, &mut out, tc_index, id, name);
 
             if let Some(args) = func
                 .and_then(|f| f.get("arguments"))
@@ -592,8 +611,14 @@ fn ensure_started(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
 }
 
 fn ensure_text_block(state: &mut AnthropicStreamState, out: &mut Vec<String>) -> usize {
+    // Reuse the text block only while it is still the open block.
+    // After a tool_use block closed it, a later text segment must
+    // open a *new* text block: delta-ing into the stopped index is a
+    // protocol violation strict clients reject.
     if let Some(idx) = state.text_block_index {
-        return idx;
+        if state.current_open_block == Some(idx) {
+            return idx;
+        }
     }
     close_open_block(state, out);
     let idx = state.next_block_index;
@@ -603,6 +628,57 @@ fn ensure_text_block(state: &mut AnthropicStreamState, out: &mut Vec<String>) ->
         "content_block_start",
         json!({"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}}),
     ));
+    state.current_open_block = Some(idx);
+    idx
+}
+
+/// The open `tool_use` block for OpenAI tool-call `tc_index`, opening
+/// (or reopening, when an interleaved block closed it) as needed.
+/// Anthropic blocks are strictly sequential and cannot be resumed, so
+/// a reopened call gets a fresh block index carrying the same id/name;
+/// argument deltas already emitted stay in the earlier block.
+fn ensure_tool_block(
+    state: &mut AnthropicStreamState,
+    out: &mut Vec<String>,
+    tc_index: u64,
+    id: Option<&str>,
+    name: Option<&str>,
+) -> usize {
+    if let Some(block) = state.tool_blocks.get(&tc_index) {
+        if state.current_open_block == Some(block.index) {
+            return block.index;
+        }
+    }
+    close_open_block(state, out);
+    let idx = state.next_block_index;
+    state.next_block_index += 1;
+    let prior = state.tool_blocks.get(&tc_index).cloned();
+    let block = ToolBlock {
+        index: idx,
+        id: id
+            .map(str::to_string)
+            .or_else(|| prior.as_ref().map(|b| b.id.clone()))
+            .unwrap_or_default(),
+        name: name
+            .map(str::to_string)
+            .or_else(|| prior.as_ref().map(|b| b.name.clone()))
+            .unwrap_or_default(),
+    };
+    state.saw_tool_calls = true;
+    out.push(frame(
+        "content_block_start",
+        json!({
+            "type": "content_block_start",
+            "index": idx,
+            "content_block": {
+                "type": "tool_use",
+                "id": block.id,
+                "name": block.name,
+                "input": {}
+            }
+        }),
+    ));
+    state.tool_blocks.insert(tc_index, block);
     state.current_open_block = Some(idx);
     idx
 }
@@ -626,6 +702,7 @@ pub fn anthropic_stream_error_events(
 ) -> Vec<String> {
     let mut out = Vec::new();
     ensure_started(state, &mut out);
+    state.errored = true;
     out.push(frame(
         "error",
         json!({"type": "error", "error": {"type": "api_error", "message": message}}),
@@ -921,5 +998,133 @@ mod tests {
             !evs.iter().any(|e| e.contains("input_tokens")),
             "no usage is fabricated on the error path: {evs:?}"
         );
+    }
+    #[test]
+    fn streaming_text_tool_text_opens_a_new_text_block() {
+        // text -> tool -> text: the second text segment must not land
+        // in the stopped first text block.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"content": "before"}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"content": "after"}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        let joined = all.join("");
+        // Two distinct text block starts, indices 0 and 2.
+        assert_eq!(joined.matches("\"type\":\"text\"").count(), 2, "{joined}");
+        assert!(joined.contains("\"index\":2"), "{joined}");
+        // The "after" delta targets the new block, not index 0.
+        let after = all.iter().find(|e| e.contains("after")).unwrap();
+        assert!(after.contains("\"index\":2"), "{after}");
+        // Every started block is stopped exactly once.
+        for idx in [0, 1, 2] {
+            let stop = format!("\"index\":{idx},\"type\":\"content_block_stop\"");
+            assert_eq!(joined.matches(&stop).count(), 1, "block {idx}: {joined}");
+        }
+    }
+
+    #[test]
+    fn streaming_parallel_tool_calls_get_distinct_blocks() {
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{\"a\":1}"}},
+                {"index": 1, "id": "c2", "function": {"name": "g", "arguments": "{\"b\":2}"}}
+            ]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        let joined = all.join("");
+        assert!(joined.contains("\"id\":\"c1\"") && joined.contains("\"id\":\"c2\""));
+        // Argument deltas land in their own blocks (0 for c1, 1 for c2).
+        let a = all.iter().find(|e| e.contains("\\\"a\\\"")).unwrap();
+        assert!(a.contains("\"index\":0"), "{a}");
+        let b = all.iter().find(|e| e.contains("\\\"b\\\"")).unwrap();
+        assert!(b.contains("\"index\":1"), "{b}");
+        assert!(joined.contains("\"stop_reason\":\"tool_use\""));
+    }
+
+    #[test]
+    fn streaming_interleaved_tool_args_reopen_a_fresh_block() {
+        // Parallel calls whose argument deltas interleave: when call 0
+        // resumes after call 1 closed its block, it reopens under the
+        // same id instead of delta-ing into the stopped block.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{\"a\":"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "g", "arguments": "{}"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}, "finish_reason": null}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        let joined = all.join("");
+        assert_eq!(
+            joined.matches("\"id\":\"c1\"").count(),
+            2,
+            "c1 reopens: {joined}"
+        );
+        let resumed = all.iter().find(|e| e.contains("1}")).unwrap();
+        assert!(resumed.contains("\"index\":2"), "{resumed}");
+    }
+
+    #[test]
+    fn tool_result_images_ride_in_a_following_user_message() {
+        let req = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "shot", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": [
+                        {"type": "text", "text": "screenshot taken"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                    ]}
+                ]}
+            ]
+        });
+        let out = anthropic_to_openai_request(&req).unwrap();
+        let msgs = out["messages"].as_array().unwrap();
+        let tool_pos = msgs.iter().position(|m| m["role"] == "tool").unwrap();
+        assert_eq!(msgs[tool_pos]["content"], "screenshot taken");
+        // The image follows the tool message as a user image_url part,
+        // where vision models and the capability filter can see it.
+        let user = &msgs[tool_pos + 1];
+        assert_eq!(user["role"], "user");
+        let parts = user["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn streaming_error_payload_surfaces_as_error_event() {
+        let mut state = AnthropicStreamState::new("m");
+        let chunk =
+            json!({"error": {"message": "upstream exploded", "type": "api_error"}}).to_string();
+        let evs = openai_chunk_to_anthropic_events(&chunk, &mut state);
+        assert!(state.errored);
+        assert!(evs.iter().any(|e| e.contains("message_start")), "{evs:?}");
+        assert!(
+            evs.iter()
+                .any(|e| e.contains("\"error\"") && e.contains("upstream exploded")),
+            "{evs:?}"
+        );
+        assert!(evs.iter().any(|e| e.contains("message_stop")), "{evs:?}");
     }
 }

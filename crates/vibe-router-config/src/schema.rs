@@ -123,6 +123,16 @@ impl RouterConfig {
                     p.id
                 )));
             }
+            // A format typo must not silently become OpenAI: the
+            // provider would speak the wrong protocol to its upstream
+            // and fail mysteriously at request time. Absent/empty is
+            // the OpenAI default; anything else must parse.
+            if !p.format.0.trim().is_empty() && p.format.0.parse::<WireFormat>().is_err() {
+                return Err(ConfigError::invalid(format!(
+                    "provider `{}` declares unknown format `{}` (expected `openai` or `anthropic`)",
+                    p.id, p.format.0
+                )));
+            }
             // A duplicated model id inside one provider makes the second
             // declaration silently shadow the first (effort levels,
             // context, pricing) — reject it instead.
@@ -481,6 +491,9 @@ pub struct ServerConfig {
     /// Where to look for admin keys if not listed above (env var names).
     #[serde(default)]
     pub admin_key_env: Vec<String>,
+    /// Deprecated and unused: accepted so existing config files keep
+    /// loading, but nothing writes request logs to a directory
+    /// (usage lives in SQLite; process logs go to stderr via tracing).
     #[serde(default = "default_log_dir")]
     pub log_dir: String,
     /// When true, runtime-authored providers and proxies may target loopback,
@@ -637,9 +650,8 @@ pub struct LimitsConfig {
     pub cooldown: CooldownConfig,
     #[serde(default)]
     pub backoff: BackoffConfig,
-    /// Per-model rate limits, keyed by `provider/model`. The scope of each
-    /// entry is chosen by its own config, so the map can hold a simple RPM
-    /// limit for one model and a TPM limit for another.
+    /// Per-model rate limits, keyed by `provider/model`. Only the
+    /// requests-per-minute scope is implemented (see `RateLimitScope`).
     #[serde(default)]
     pub rate_limits: HashMap<String, RateLimitConfig>,
     /// Daily spend cap in micro-dollars (1_000_000 = $1), over the UTC
@@ -1462,5 +1474,187 @@ id = "gpt-x"
             cfg.server.admin_key_env,
             vec!["VIBE_ROUTER_ADMIN_KEY".to_string()]
         );
+    }
+    #[test]
+    fn unknown_provider_format_is_a_config_error() {
+        // A typo used to silently become OpenAI.
+        let toml = MINIMAL_PROVIDER.replace("base_url =", "format = \"anthroipc\"\nbase_url =");
+        let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+        assert!(
+            err.to_string().contains("unknown format `anthroipc`"),
+            "{err}"
+        );
+        // Every spelling the parser accepts today stays valid, and
+        // absent/empty keeps the OpenAI default.
+        for ok in [
+            "openai",
+            "openai-chat",
+            "chat",
+            "anthropic",
+            "anthropic-messages",
+            "messages",
+            "claude",
+            " Anthropic ",
+            "",
+        ] {
+            let toml =
+                MINIMAL_PROVIDER.replace("base_url =", &format!("format = \"{ok}\"\nbase_url ="));
+            RouterConfig::parse_str(&toml)
+                .unwrap_or_else(|e| panic!("format {ok:?} must parse: {e}"));
+        }
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).unwrap();
+        assert_eq!(cfg.providers[0].transport().format, WireFormat::OpenAi);
+    }
+
+    #[test]
+    fn merge_error_rules_custom_first_dedup_by_match() {
+        let custom = vec![
+            ErrorRule {
+                match_: ErrorRuleMatch::Status(503),
+                fallback: false,
+                backoff: false,
+                cooldown_ms: Some(1),
+            },
+            ErrorRule {
+                match_: ErrorRuleMatch::Text("custom".into()),
+                fallback: true,
+                backoff: false,
+                cooldown_ms: None,
+            },
+        ];
+        let merged = merge_error_rules(custom, false);
+        // Custom rules lead, in order.
+        assert_eq!(merged[0].match_, ErrorRuleMatch::Status(503));
+        assert!(!merged[0].fallback, "custom 503 rule wins over default");
+        assert_eq!(merged[1].match_, ErrorRuleMatch::Text("custom".into()));
+        // The default 503 is not duplicated; other defaults follow.
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|r| r.match_ == ErrorRuleMatch::Status(503))
+                .count(),
+            1
+        );
+        assert!(merged
+            .iter()
+            .any(|r| r.match_ == ErrorRuleMatch::Status(401) && !r.fallback));
+        assert_eq!(merged.len(), 2 + default_error_rules().len() - 1);
+    }
+
+    #[test]
+    fn replace_default_error_rules_uses_only_custom() {
+        let custom = vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(429),
+            fallback: true,
+            backoff: true,
+            cooldown_ms: None,
+        }];
+        let replaced = merge_error_rules(custom, true);
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].match_, ErrorRuleMatch::Status(429));
+        // Via TOML: replace + one rule = exactly that rule, no defaults.
+        let toml = format!(
+            "replace_default_error_rules = true\n[[error_rules]]\nmatch = {{ Status = 429 }}\nfallback = true\nbackoff = true\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).unwrap();
+        assert_eq!(cfg.error_rules.len(), 1);
+        assert_eq!(cfg.error_rules[0].match_, ErrorRuleMatch::Status(429));
+        // Without replace, the same file merges defaults behind it.
+        let toml = format!(
+            "[[error_rules]]\nmatch = {{ Status = 429 }}\nfallback = true\nbackoff = true\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).unwrap();
+        assert!(cfg.error_rules.len() > 1);
+        assert_eq!(cfg.error_rules[0].match_, ErrorRuleMatch::Status(429));
+    }
+
+    #[test]
+    fn resolve_with_extras_orders_dedups_and_trims() {
+        let auth = AuthConfig {
+            scheme: AuthScheme::Bearer,
+            secret: " env:MAIN ".into(),
+            secrets: vec!["env:MAIN".into(), "sk-two".into(), "  ".into()],
+            api_keys: vec!["sk-two".into(), "file:/tmp/k".into()],
+            strategy: Some("least-loaded".into()),
+            auth_cooldown_ms: None,
+        };
+        // secret, then secrets, then api_keys, then extras; duplicates
+        // and blanks dropped, values trimmed.
+        let resolved = auth.resolve_with_extras(&["sk-extra".into(), "sk-two".into()], None);
+        let vibe_router_core::Auth::Bearer { key_pool } = resolved else {
+            panic!("expected bearer auth");
+        };
+        assert_eq!(
+            key_pool.keys,
+            vec![
+                vibe_router_core::SecretRef::Env("MAIN".into()),
+                vibe_router_core::SecretRef::Literal("sk-two".into()),
+                vibe_router_core::SecretRef::File("/tmp/k".into()),
+                vibe_router_core::SecretRef::Literal("sk-extra".into()),
+            ]
+        );
+        assert_eq!(
+            key_pool.strategy,
+            vibe_router_core::KeySelectionStrategy::LeastLoaded
+        );
+        // An explicit extra strategy wins over the configured one.
+        let resolved = auth.resolve_with_extras(&[], Some("weighted"));
+        let vibe_router_core::Auth::Bearer { key_pool } = resolved else {
+            panic!("expected bearer auth");
+        };
+        assert_eq!(
+            key_pool.strategy,
+            vibe_router_core::KeySelectionStrategy::Weighted
+        );
+    }
+
+    #[test]
+    fn resolve_with_extras_empty_is_none_and_custom_header_kept() {
+        let empty = AuthConfig::default();
+        assert_eq!(empty.resolve(), vibe_router_core::Auth::None);
+        assert_eq!(
+            empty.resolve_with_extras(&["  ".into()], None),
+            vibe_router_core::Auth::None
+        );
+        let custom = AuthConfig {
+            scheme: AuthScheme::Custom {
+                header_name: "x-api-key".into(),
+            },
+            secret: "sk-1".into(),
+            ..AuthConfig::default()
+        };
+        match custom.resolve() {
+            vibe_router_core::Auth::Header { name, key_pool, .. } => {
+                assert_eq!(name, "x-api-key");
+                assert_eq!(key_pool.keys.len(), 1);
+            }
+            other => panic!("expected header auth, got {other:?}"),
+        }
+    }
+    #[test]
+    fn canonical_example_config_parses_and_validates() {
+        // The one canonical example at the repo root must always load:
+        // schema drift (renamed/removed keys, rejected values) fails
+        // here instead of in a user's first run.
+        let raw = include_str!("../../../vibe-router.toml.example");
+        let cfg = RouterConfig::parse_str(raw).expect("example config must parse");
+        assert!(
+            !cfg.server.allow_local_upstreams,
+            "example must not enable local upstreams by default"
+        );
+        assert!(!cfg.providers.is_empty());
+        assert!(!cfg.combos.is_empty());
+        assert!(
+            cfg.limits
+                .rate_limits
+                .contains_key("openrouter/meta-llama/llama-3.3-70b-instruct"),
+            "rate-limit examples are part of the canonical example"
+        );
+        // 401/403 stay key faults in the example, never candidate cooldowns.
+        for rule in &cfg.error_rules {
+            if matches!(rule.match_, ErrorRuleMatch::Status(401 | 403)) {
+                assert!(!rule.fallback, "401/403 must not fall back: {rule:?}");
+            }
+        }
     }
 }

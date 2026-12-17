@@ -47,10 +47,7 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Value {
                         .get("tool_call_id")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let content = msg
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
+                    let content = tool_result_content(msg.get("content"));
                     messages.push(json!({
                         "role": "user",
                         "content": [{"type": "tool_result", "tool_use_id": tool_call_id, "content": content}]
@@ -92,6 +89,13 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Value {
             }
         }
     }
+
+    // Anthropic requires user/assistant alternation. OpenAI histories
+    // routinely carry consecutive same-role messages (parallel tool
+    // replies become consecutive user tool_result messages; a user
+    // image turn after them likewise), so merge neighbours by
+    // concatenating their content blocks in order.
+    let messages = merge_consecutive_same_role(messages);
 
     let mut req = json!({"model": model, "messages": messages});
     if !system_parts.is_empty() {
@@ -154,6 +158,56 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Value {
     }
 
     req
+}
+
+/// Merge neighbouring messages with the same role into one, content
+/// blocks concatenated in order (Anthropic alternation requirement).
+fn merge_consecutive_same_role(messages: Vec<Value>) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+        if let Some(last) = merged.last_mut() {
+            if last.get("role").and_then(Value::as_str) == Some(role) {
+                if let (Some(dst), Some(src)) = (
+                    last.get_mut("content").and_then(Value::as_array_mut),
+                    msg.get("content").and_then(Value::as_array),
+                ) {
+                    dst.extend(src.iter().cloned());
+                    continue;
+                }
+            }
+        }
+        merged.push(msg);
+    }
+    merged
+}
+
+/// OpenAI tool-message content as Anthropic `tool_result` content: a
+/// plain string stays a string; an array of parts keeps text and
+/// converts `image_url` parts to image blocks (Anthropic tool_result
+/// content may carry images), instead of dropping everything that is
+/// not a bare string.
+fn tool_result_content(content: Option<&Value>) -> Value {
+    match content {
+        Some(Value::String(s)) => json!(s),
+        Some(Value::Array(parts)) => {
+            let blocks = openai_user_content_to_anthropic(&Value::Array(parts.clone()));
+            let has_image = blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("image"));
+            if has_image {
+                json!(blocks)
+            } else {
+                // Text-only: keep the established plain-string shape.
+                json!(blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+        _ => json!(""),
+    }
 }
 
 fn openai_user_content_to_anthropic(content: &Value) -> Vec<Value> {
@@ -498,6 +552,26 @@ impl AnthropicToOpenAiStream {
                     }
                 }
             }
+            "error" if !self.finished => {
+                // Surface the upstream failure as an OpenAI error
+                // payload instead of dropping it: the client (and the
+                // relay's completion accounting) must see the stream
+                // died. Terminal: no success finish chunk follows.
+                self.finished = true;
+                let err = ev.get("error").cloned().unwrap_or(json!({}));
+                let message = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream stream error");
+                let err_type = err
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("api_error");
+                out.push(
+                    json!({"error": {"message": message, "type": err_type, "code": err_type}})
+                        .to_string(),
+                );
+            }
             "message_stop" if !self.finished => {
                 self.finished = true;
                 out.push(self.chunk(json!({}), Some(&self.finish_reason)));
@@ -701,5 +775,110 @@ mod tests {
         let chunks = s.push(&start);
         assert!(!chunks.is_empty());
         assert!(chunks[0].contains("\"created\":"), "{}", chunks[0]);
+    }
+    #[test]
+    fn consecutive_same_role_messages_merge_for_alternation() {
+        // Parallel tool replies + a following user image turn are three
+        // consecutive user messages in OpenAI shape; Anthropic requires
+        // alternation, so they merge into one user message in order.
+        let openai = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "look"},
+                {"role": "user", "content": "again"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "g", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "one"},
+                {"role": "tool", "tool_call_id": "c2", "content": "two"},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]},
+                {"role": "assistant", "content": "done"},
+                {"role": "assistant", "content": "really done"}
+            ]
+        });
+        let anth = openai_to_anthropic_request(&openai);
+        let msgs = anth["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
+        // First user turn keeps both texts in order.
+        assert_eq!(msgs[0]["content"][0]["text"], "look");
+        assert_eq!(msgs[0]["content"][1]["text"], "again");
+        // Tool results first, then the image block.
+        assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
+        assert_eq!(msgs[2]["content"][0]["tool_use_id"], "c1");
+        assert_eq!(msgs[2]["content"][1]["tool_use_id"], "c2");
+        assert_eq!(msgs[2]["content"][2]["type"], "image");
+        // Assistant neighbours merge too.
+        assert_eq!(msgs[3]["content"][0]["text"], "done");
+        assert_eq!(msgs[3]["content"][1]["text"], "really done");
+    }
+
+    #[test]
+    fn tool_message_image_parts_become_tool_result_image_blocks() {
+        let openai = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "shot", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "text", "text": "taken"},
+                    {"type": "image_url", "image_url": {"url": "https://example.test/x.png"}}
+                ]}
+            ]
+        });
+        let anth = openai_to_anthropic_request(&openai);
+        let result = &anth["messages"][1]["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["content"][0]["text"], "taken");
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(
+            result["content"][1]["source"]["url"],
+            "https://example.test/x.png"
+        );
+    }
+
+    #[test]
+    fn stream_error_event_surfaces_as_openai_error() {
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let start = json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string();
+        s.push(&start);
+        let err = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
+            .to_string();
+        let chunks = s.push(&err);
+        assert_eq!(chunks.len(), 1, "{chunks:?}");
+        let v: Value = serde_json::from_str(&chunks[0]).unwrap();
+        assert_eq!(v["error"]["message"], "Overloaded");
+        assert_eq!(v["error"]["type"], "overloaded_error");
+        // Terminal: no success finish/usage chunk afterwards.
+        assert!(s.finish().is_empty());
+        let stop = json!({"type": "message_stop"}).to_string();
+        assert!(s.push(&stop).is_empty());
+    }
+
+    #[test]
+    fn stream_parallel_tool_use_blocks_get_distinct_indices() {
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(&json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string());
+        let mut chunks = Vec::new();
+        for ev in [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "c1", "name": "f", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"a\":1}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "c2", "name": "g", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"b\":2}"}}),
+            json!({"type": "content_block_stop", "index": 1}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 4}}),
+            json!({"type": "message_stop"}),
+        ] {
+            chunks.extend(s.push(&ev.to_string()));
+        }
+        let joined = chunks.join("");
+        assert!(joined.contains("\"id\":\"c1\"") && joined.contains("\"id\":\"c2\""));
+        assert!(joined.contains("\"index\":0") && joined.contains("\"index\":1"));
+        assert!(joined.contains("\"finish_reason\":\"tool_calls\""));
     }
 }

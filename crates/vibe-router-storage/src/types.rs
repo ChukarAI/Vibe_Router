@@ -47,7 +47,10 @@ pub struct Provider {
     /// Epoch seconds; `None` means "never seen a health probe".
     #[serde(default)]
     pub last_health_check: Option<i64>,
-    #[serde(default)]
+    /// Absent reads as enabled, matching `Provider::new`: a payload
+    /// written before this field existed must not resurrect as a
+    /// disabled provider.
+    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -231,6 +234,12 @@ pub struct UsageRecord {
     /// not demote it in rankings.
     #[serde(default)]
     pub error_code: Option<String>,
+    /// True when no rate (persisted, declared, or frontier) priced
+    /// this row: `cost_micros` is then 0 because the price is unknown,
+    /// not because the request was free. Persisted per row so the
+    /// unpriced count survives restarts.
+    #[serde(default)]
+    pub unpriced: bool,
 }
 
 /// A tagged proxy persisted in storage.
@@ -276,6 +285,7 @@ impl Default for UsageRecord {
             role: None,
             cached: false,
             error_code: None,
+            unpriced: false,
         }
     }
 }
@@ -559,6 +569,22 @@ mod tests {
         // A legacy secret already present in the pool is not duplicated.
         p.auth_secret = Some("k1".into());
         assert_eq!(p.all_keys(), vec!["k1", "k2"]);
+    }
+
+    #[test]
+    fn provider_without_enabled_field_deserializes_enabled() {
+        // Payloads written before `enabled` existed (or by hand without
+        // it) read back enabled, matching Provider::new — not disabled.
+        let p: Provider = serde_json::from_str(r#"{"id":"x","base_url":"https://x.test/v1"}"#)
+            .expect("old payload parses");
+        assert!(p.enabled);
+        assert_eq!(p.last_health_check, None);
+        // An explicit false still round-trips.
+        let mut p = Provider::new("x", "https://x.test/v1");
+        p.enabled = false;
+        p.last_health_check = Some(99);
+        let back: Provider = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
     }
 
     #[test]

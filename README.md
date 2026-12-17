@@ -23,15 +23,14 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - Telemetry response headers: `X-Vibe-Router-Cost-Micros`, `X-Vibe-Router-Latency-Ms`, `X-Vibe-Router-Cache`, and `X-Vibe-Router-Provider`.
   - Inbound role tracking (`X-Vibe-Role: boss | code | debug | judge | chat | hermes`) with per-role token & spend accounting.
   - **Judge Retry Bypass (`X-Vibe-Retry: 1`)**: Bypasses the cache and rotates to the next healthy candidate in the chain so code rejected by evaluation judges is retried on an alternative model.
-  - **Zero-401 Local Handshake**: Synchronizes `.vibe_router_token` for seamless local agent authentication.
 - **Multi-Key Pool Rotation, 429 Backoff & Auth-Fault Retirement**:
   - Supports `RoundRobin`, `LeastLoaded`, and `Weighted` selection strategies across multiple API keys per provider.
   - Upstream 429 rate-limit responses trigger automatic exponential backoff cooldowns and instantly retry the next available healthy key transparently.
   - A 401/403 on a pooled key is treated as a *key* fault, not a request fault: that key is retired for a long auth cooldown (`auth.auth_cooldown_ms`, default 30 minutes, cleared on successful use or config reload) and the request rotates to the next healthy key — on both non-streaming and streaming paths. Only when every key is exhausted does the last 401/403 surface, unchanged and without a candidate-level cooldown wait.
   - Request-scoped errors (400/404/422 and validation failures) fail fast: they neither rotate keys nor retry.
 - **High-Capacity In-Memory Prompt & Stream Cache**:
-  - Bounded LRU cache (256 MB default; profile-tuned) hashing the full response-shaping surface — `model`, `messages`, `tools`, `tool_choice`, `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `n`, penalties, `response_format`, `logit_bias` — via SHA-256 with sub-millisecond cache hits.
-  - Opt-in stream caching cleanly buffers and replays completed SSE streams; cache hits are recorded as zero-cost usage rows.
+  - Bounded LRU cache (256 MB default; profile-tuned) hashing the full response-shaping surface — `model`, `messages`, `tools`, `tool_choice`, `temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`, `n`, penalties, `response_format`, `logit_bias`, `reasoning_effort`, `verbosity`, `reasoning`, `logprobs`, `top_logprobs`, `parallel_tool_calls` (absent fields hash differently from explicit `null`) — via SHA-256 with sub-millisecond cache hits.
+  - Opt-in stream caching (`cache.stream_cache`) buffers and replays only cleanly completed SSE streams — truncated, over-cap, or errored streams are never cached; cache hits are recorded as zero-cost usage rows.
 - **Virtual Model Aliasing**:
   - Map arbitrary model names (e.g., `gpt-4o`, `claude-3-7-sonnet`) to underlying combos or provider targets via REST, CLI, or Web UI.
 - **Automatic `Vibe Local` Node Discovery**:
@@ -50,14 +49,18 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - Deterministic 64-bit FNV-1a sticky IP affinity ensures an API key consistently uses the same proxy to avoid anti-fraud bans.
   - Built-in ready-to-deploy Cloudflare Worker reverse-proxy script (`vibe-router relay worker-script`).
 - **Interactive Terminal UI & MCP Server**:
-  - `vibe-router tui` (or `top`): Live terminal dashboard displaying RAM profile, spend, latencies, and circuit states.
+  - `vibe-router tui` (or `top`): Live terminal dashboard displaying RAM profile, storage, request totals, spend, latencies, configured providers, and aliases.
   - `vibe-router mcp`: Built-in stdio Model Context Protocol (MCP) server exposing tools to external AI assistants (`vibe_router_status`, `vibe_router_costs`, `vibe_router_health`, `vibe_router_set_alias`, `vibe_router_add_proxy`).
 - **Embedded Web Dashboard**:
   - Vanilla HTML/CSS/JavaScript interface embedded via `rust-embed` with industrial dark/yellow branding (`#F5B800`), live token counters (distinguishing reported vs. estimated), USD cost & p50/p95/p99 latency metrics, combo editor, and API playground.
   - Session-key authenticated: the dashboard stores the admin key in `sessionStorage` and sends it as `Authorization: Bearer` on every `/api/*` call. All dynamic values are rendered with safe DOM APIs (no `innerHTML` interpolation) under a strict Content-Security-Policy.
 - **Hardened Admin Boundary**:
-  - Every `/api/*` route requires the configured API key; state-mutating requests must carry `Content-Type: application/json` or `X-Vibe-Admin: 1` (CSRF guard).
+  - Every `/api/*` route requires an admin key: set `server.admin_keys` / `server.admin_key_env` for a dashboard key distinct from the inference keys (`server.api_keys` / `server.api_key_env`); when no admin keys are configured, admin routes fall back to the inference keys. A distinct admin key is also accepted on the read-only `GET /v1/models` and `GET /v1/assignment`, but cannot spend inference quota — chat/messages and the dashboard playground still require an inference key. State-mutating requests must carry `Content-Type: application/json` or `X-Vibe-Admin: 1` (CSRF guard).
   - Runtime-created providers cannot use `env:`/`file:` secret references or shadow config-file provider IDs, and their `base_url`/proxy URLs are SSRF-guarded (loopback, link-local, and RFC1918 targets blocked unless `server.allow_local_upstreams = true`).
+- **Budgets, Ordering & Stated Model Metadata**:
+  - `limits.daily_budget_micros` caps daily spend (UTC day, micro-dollars): once reached, routing restricts to known-free models or fails `429 daily_budget_exceeded`. Per-model requests-per-minute limits live under `limits.rate_limits."provider/model"` (the only rate-limit scope implemented).
+  - `server.auto_combos` (default on) generates same-model combos across providers; `server.combo_latency_ordering` (opt-in) orders combo candidates by measured p50 latency. `strategy.stream_total_timeout_ms` optionally caps one stream's total lifetime.
+  - Per-model stated metadata — `supports_vision`, `supports_tools`, `effort_levels`, `free`, `price_micros`, `tier`, `quality_score`, `quality_source` — is advertised on `GET /v1/models`; omitted means unknown, never guessed from the model id. Only an explicit `supports_vision = false` lets the capability filter skip a model for image requests.
 - **Unified Storage**:
   - A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`), so every request is recorded exactly once and priced from one persisted rate table.
 
@@ -71,7 +74,7 @@ Vibe Router is structured as a modular 11-crate Rust workspace with strictly dow
 vibe-router/
 ├── Cargo.toml                      # Workspace manifest
 ├── ARCHITECTURE.md                 # Architecture reference
-├── vibe-router.toml.example        # Documented sample configuration
+├── vibe-router.toml.example        # The one canonical sample configuration (parse-tested)
 ├── src/main.rs                     # Minimal CLI driver entrypoint
 └── crates/
     ├── vibe-router-core/           # Core traits, Model, Combo, Candidate, WireFormat, HardwareProfile
@@ -307,19 +310,19 @@ Commands:
   status     Display usage and storage status
   costs      Display USD cost breakdown and latency metrics (p50/p95/p99)
   alias      Manage virtual model aliases (set, list)
-  proxy      Manage tagged proxies (add, list)
+  proxy      Manage tagged proxies (add, list, remove)
   relay      Cloudflare Worker reverse-proxy relay utilities (worker-script)
   env        Print client environment variables (claude-code)
   tui        Live terminal status dashboard (alias: top)
   mcp        Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
-  cache      Inspect and purge in-memory prompt cache (stats, purge)
+  cache      Inspect and purge in-memory prompt cache (stats, purge; both accept --config)
 ```
 
 ---
 
 ## Testing & Quality
 
-Vibe Router maintains 100% passing tests across all crates with zero warnings:
+Vibe Router maintains a hermetic test suite across all crates with zero warnings:
 
 ```bash
 cargo test --workspace --all-features

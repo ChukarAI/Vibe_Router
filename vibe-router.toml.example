@@ -1,27 +1,40 @@
 # Vibe Router — Example Configuration
-# Copy this file to `vibe-router.toml` and adjust for your providers. Secrets use
-# env: references resolved at request time; never commit literal keys. For private
-# deployment details use vibe-router.local.toml (that file is git-ignored).
+# This is the ONE canonical example; it is parsed by a test so it cannot
+# drift from the schema. Copy it to `vibe-router.toml` and adjust for
+# your providers. Secrets use env: references resolved at request time;
+# never commit literal keys. For private deployment details use
+# vibe-router.local.toml (that file is git-ignored).
 
 [server]
 host = "127.0.0.1"
 port = 20128
-# Optional API keys required from clients on `Authorization: Bearer <key>`.
-# Leave empty for open access on loopback / a trusted private network.
+# Inference API keys required from clients on `Authorization: Bearer <key>`
+# (chat/messages). Leave empty for open access on loopback / a trusted
+# private network.
 api_keys = []
-# Or read acceptable keys from environment variable names:
+# Or read acceptable inference keys from environment variable names:
 # api_key_env = ["VIBE_ROUTER_API_KEY"]
-log_dir = "logs"
-# Allow runtime-authored providers/proxies to target loopback/private networks
-# (e.g. local Ollama or Vibe-Local). Default false blocks SSRF via the admin API.
-allow_local_upstreams = true
+# Distinct admin keys for the `/api/*` dashboard surface. When set, the
+# dashboard key cannot spend inference quota (playground chat still
+# needs an inference key); it is accepted on the read-only
+# GET /v1/models and GET /v1/assignment. When unset, admin routes fall
+# back to the inference keys above.
+# admin_keys = ["sk-admin-change-me"]
+# admin_key_env = ["VIBE_ROUTER_ADMIN_KEY"]
+# Allow runtime-authored providers/proxies (admin API, CLI, MCP) to
+# target loopback/private networks. Default false blocks SSRF via the
+# admin surface. Providers declared in this file are always trusted,
+# so the local Ollama / Vibe-Local entries below work either way.
+allow_local_upstreams = false
 # Auto-discover host environment proxies and local VPN ports at startup.
+# Built-in default is true; disabled here so the example never probes.
 auto_discover_proxies = false
-# Auto-discover local "Vibe Local" worker nodes (this PC + LAN pocket workers).
-# Scans UDP 20131 (loopback + broadcast) and falls back to HTTP 127.0.0.1:20129,
-# registering responding nodes as passthrough OpenAI providers. Built-in default
-# is true; disabled here so the example config never probes the network. Set
-# VIBE_LOCAL_TOKEN in the environment to authenticate against secured nodes.
+# Auto-discover local "Vibe Local" worker nodes (this PC + LAN pocket
+# workers). Scans UDP 20131 (loopback + broadcast) and falls back to
+# HTTP 127.0.0.1:20129, registering responding nodes as passthrough
+# OpenAI providers. Built-in default is true; disabled here so the
+# example config never probes the network. Set VIBE_LOCAL_TOKEN in the
+# environment to authenticate against secured nodes.
 auto_discover_local = false
 # Remote model catalog (Vibe_Radar docs/catalog.json). Accepts legacy
 # providers + daily_free_chain, native provider_models + keyless_endpoints,
@@ -36,6 +49,12 @@ auto_discover_local = false
 # remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
 # Refresh interval in seconds (clamped to a 30s floor). Default 900 (15 min).
 # remote_catalog_interval_secs = 900
+# Generate same-model auto-combos: one combo per canonical model
+# identity served by >=2 providers (named after the model, e.g.
+# "deepseek-chat"), plus an "others" combo for identity-unclear free
+# entries. Default ON; a generated name never shadows a config/runtime
+# combo or alias. Set false to keep only declared combos (+ daily-free).
+auto_combos = true
 # Order combo candidates by measured latency (p50 over trailing 24h,
 # >=5 success samples; unmeasured candidates keep their relative order).
 # Stats refresh every 60s in the background while this or auto_combos is
@@ -43,15 +62,19 @@ auto_discover_local = false
 # combo_latency_ordering = false
 
 [storage]
-# SQLite database for usage metrics and runtime-authored state.
-# An empty path "" uses an in-memory store (nothing persists across restarts).
+# SQLite database for usage metrics and runtime-authored state
+# (providers, combos, aliases, proxies, rates). Usage lives here;
+# process logs go to stderr. An empty path "" uses an in-memory store
+# (nothing persists across restarts).
 sqlite_path = "vibe-router.db"
 
 [cache]
 enabled = true
-# Tune for small VPS instances (1-2 GiB): e.g. 16 or 32 MB.
+# Tune for small VPS instances (1-2 GiB): e.g. 16 or 32 MB. Omit to
+# defer to the detected hardware profile.
 max_memory_mb = 32
 ttl_seconds = 1800
+# Also cache complete streamed responses for replay. Default false.
 stream_cache = false
 
 [limits]
@@ -60,14 +83,48 @@ stream_cache = false
 # available the request fails 429 daily_budget_exceeded. Omit = disabled.
 # daily_budget_micros = 5000000
 
+[limits.cooldown]
+# Cooldown applied to a candidate that failed without a rule-specific one.
+transient_ms = 30000
+# Hard ceiling: no candidate is ever locked out longer than this.
+max_ms = 1800000
+
+[limits.backoff]
+# Exponential backoff for rate limits: base * 2^(level-1).
+base_ms = 2000
+max_ms = 300000
+max_levels = 15
+
+# Per-model rate limits, keyed by `provider/model`. Requests-per-minute
+# is the only scope implemented. The safety margin (default 90%)
+# reserves buffer: waiting beats provoking a 429.
+[limits.rate_limits."openrouter/meta-llama/llama-3.3-70b-instruct"]
+scope = "RequestsPerMinute"
+limit = 20
+safety_margin_pct = 90
+
+[limits.rate_limits."openai/gpt-4o"]
+scope = "RequestsPerMinute"
+limit = 60
+safety_margin_pct = 90
+
 [strategy]
+# Total wall-clock budget for one client request across all candidates
+# (bounds getting to first byte; never kills an opened stream).
 request_budget_ms = 180000
+# Connection / time-to-first-byte timeout per upstream attempt.
 connect_timeout_ms = 60000
+# First streamed chunk timeout (prompt prefill).
 first_chunk_timeout_ms = 180000
+# Allowed idle time between subsequent streaming chunks before aborting.
 stall_timeout_ms = 300000
-# Opt-in total stream lifetime cap from open (ms); omit = no cap.
+# Opt-in cap on one stream's total lifetime from open (ms). Omit = no
+# cap: a trickling stream inside the stall timeout may run
+# indefinitely. When set, a stream still open at the deadline is cut
+# with an error event (no [DONE]).
 # stream_total_timeout_ms = 600000
 
+# Same-candidate automatic retries before falling over to the next provider.
 [strategy.retry.by_status.502]
 attempts = 2
 delay_ms = 1500
@@ -76,17 +133,16 @@ delay_ms = 1500
 attempts = 1
 delay_ms = 2000
 
-[limits.cooldown]
-transient_ms = 30000
-max_ms = 1800000
-
-[limits.backoff]
-base_ms = 2000
-max_ms = 300000
-max_levels = 15
-
 # ============================================================================
 # Upstream Providers (generic public examples)
+# Provider keys: id, display_name, base_url, format ("openai" default or
+# "anthropic"; unknown values are a config error), auth, api_keys,
+# key_strategy, headers, models, passthrough.
+# Auth keys: scheme ("Bearer" default, or { Custom = { header_name = "x" } }),
+# secret (single env:/file:/literal, "" = no auth), secrets and api_keys
+# (extra rotation keys), strategy ("round-robin" default, "least-loaded",
+# or "weighted"), auth_cooldown_ms (key cooldown after 401/403).
+# Provider-level api_keys / key_strategy are extras merged over auth's.
 # ============================================================================
 
 [[providers]]
@@ -94,9 +150,12 @@ id = "openai"
 display_name = "OpenAI"
 base_url = "https://api.openai.com/v1/chat/completions"
 auth = { scheme = "Bearer", secret = "env:OPENAI_API_KEY" }
+# Extra rotation keys and selection strategy (optional):
+# api_keys = ["env:OPENAI_API_KEY_2"]
+# key_strategy = "round-robin"
 models = [
-    { id = "gpt-4o", context = 128000 },
-    { id = "gpt-4o-mini", context = 128000 }
+    { id = "gpt-4o", context = 128000, supports_vision = true },
+    { id = "gpt-4o-mini", context = 128000, supports_vision = true }
     # Reasoning-effort capability, per model (optional). Values come from
     # the ladder: minimal < low < medium < high < xhigh.
     #   effort_levels = ["low", "medium", "high"]  # accepts these levels
@@ -109,14 +168,21 @@ models = [
     # are advertised on GET /v1/models. A declaration here wins over the
     # remote catalog's value for the same model.
     # { id = "o-series-reasoner", context = 200000, effort_levels = ["low", "medium", "high"] },
-    # Stated model metadata (optional, advertised on GET /v1/models;
+    # Stated model metadata (all optional, advertised on GET /v1/models;
     # omitted = unknown/null, never guessed from the id):
+    #   name = "GPT-4o"                  display name
     #   max_output = 16384
     #   supports_tools = true
-    #   free = false
+    #   supports_vision = true           only explicit false lets the
+    #                                    capability filter skip the model
+    #                                    for image requests
+    #   free = false                     stated free/keyless state
     #   price_micros = { prompt = 2500000, completion = 10000000 }
-    # price_micros is micro-dollars per million tokens. An explicitly
-    # persisted rate-table entry overrides this declaration.
+    #     micro-dollars per million tokens; a persisted rate-table
+    #     entry overrides this declaration
+    #   tier = "strong"                  "weak" | "standard" | "strong"
+    #   quality_score = 0.9              0.0..=1.0
+    #   quality_source = "operator"      provenance of tier/score
 ]
 
 [[providers]]
@@ -127,8 +193,8 @@ format = "anthropic"
 auth = { scheme = { Custom = { header_name = "x-api-key" } }, secret = "env:ANTHROPIC_API_KEY" }
 headers = [["anthropic-version", "2023-06-01"]]
 models = [
-    { id = "claude-3-5-sonnet", context = 200000 },
-    { id = "claude-3-5-haiku", context = 200000 }
+    { id = "claude-3-5-sonnet", context = 200000, supports_vision = true },
+    { id = "claude-3-5-haiku", context = 200000, supports_vision = true }
 ]
 
 [[providers]]
@@ -146,6 +212,7 @@ id = "openrouter"
 display_name = "OpenRouter"
 base_url = "https://openrouter.ai/api/v1/chat/completions"
 auth = { scheme = "Bearer", secret = "env:OPENROUTER_API_KEY" }
+# Passthrough forwards model ids this provider has not declared.
 passthrough = true
 models = [
     { id = "meta-llama/llama-3.3-70b-instruct", context = 131072 },
@@ -173,6 +240,7 @@ models = []
 
 # ============================================================================
 # Model Combos (ordered fallback chains: subscription -> cheap -> free)
+# Members must be concrete `provider/model` ids, never another combo.
 # ============================================================================
 
 [[combos]]
@@ -218,11 +286,18 @@ model = "fast-cheap"
 class = "fast"
 
 # ============================================================================
-# Error Classification Rules (top-to-bottom, first match wins).
-# Custom rules merge ahead of the built-in defaults. 401/403 are key faults:
-# the transport rotates to the next healthy key and cools the offending key,
-# so they must NOT cool the whole candidate (fallback = false).
+# Error Classification Rules (top-to-bottom, first match wins; text
+# rules before status rules). Custom rules merge ahead of the built-in
+# defaults; set replace_default_error_rules = true (top level) to use
+# ONLY the rules below. 401/403 are key faults: the transport rotates
+# to the next healthy key and cools the offending key, so they must
+# NOT cool the whole candidate (fallback = false) — the defaults
+# already encode that; do not add fallback = true rules for them.
+# Rule keys: match ({ Text = "..." } or { Status = 503 }), fallback,
+# backoff, cooldown_ms.
 # ============================================================================
+
+# replace_default_error_rules = false
 
 [[error_rules]]
 match = { Text = "rate limit" }

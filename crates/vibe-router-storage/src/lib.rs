@@ -16,7 +16,7 @@
 //! restart and must be editable at runtime: runtime-authored providers and
 //! combos, key pools, model aliases, pricing rates, and the usage log.
 //!
-//! Depends on: vibe-router-core.
+//! Depends on: nothing in the workspace (record shapes are its own).
 
 #![forbid(unsafe_code)]
 
@@ -70,6 +70,15 @@ pub struct RuntimeProvider {
     pub models: Vec<RuntimeModel>,
     #[serde(default)]
     pub passthrough: bool,
+    /// `None` = unspecified: an upsert preserves the stored value
+    /// (a brand-new provider defaults to enabled). `Some(false)` is
+    /// an explicit disable that round-trips losslessly.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Epoch seconds of the last health probe. `None` on upsert
+    /// preserves the stored value instead of wiping it.
+    #[serde(default)]
+    pub last_health_check: Option<i64>,
 }
 
 /// A model declared inside a runtime provider. (No `Eq`: the stated
@@ -114,11 +123,20 @@ pub struct RuntimeCombo {
     pub description: Option<String>,
     /// `provider/model` strings in priority order.
     pub models: Vec<String>,
+    /// Epoch seconds. `None` on upsert preserves the stored
+    /// `created_at` (or stamps it for a new combo) instead of
+    /// resetting it on every edit.
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
 }
 
 // Conversions between the legacy sync record shapes and the unified async
-// shapes. Both surfaces persist the same payload, so these are lossless for
-// every field the runtime uses.
+// shapes. Both surfaces persist the same payload, so these are lossless:
+// every field of either shape is carried, with `None` in the runtime
+// shape meaning "unspecified" for `enabled` (defaults to true for a new
+// provider; the store preserves the stored value on upsert).
 impl From<RuntimeProvider> for types::Provider {
     fn from(rp: RuntimeProvider) -> Self {
         types::Provider {
@@ -150,8 +168,8 @@ impl From<RuntimeProvider> for types::Provider {
                 })
                 .collect(),
             passthrough: rp.passthrough,
-            last_health_check: None,
-            enabled: true,
+            last_health_check: rp.last_health_check,
+            enabled: rp.enabled.unwrap_or(true),
         }
     }
 }
@@ -187,6 +205,8 @@ impl From<types::Provider> for RuntimeProvider {
                 })
                 .collect(),
             passthrough: p.passthrough,
+            enabled: Some(p.enabled),
+            last_health_check: p.last_health_check,
         }
     }
 }
@@ -197,8 +217,8 @@ impl From<RuntimeCombo> for types::Combo {
             name: c.name,
             description: c.description,
             models: c.models,
-            created_at: None,
-            updated_at: None,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
         }
     }
 }
@@ -209,6 +229,8 @@ impl From<types::Combo> for RuntimeCombo {
             name: c.name,
             description: c.description,
             models: c.models,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
         }
     }
 }
@@ -292,4 +314,64 @@ pub fn open(path: &str) -> StorageResult<Arc<dyn Store>> {
 /// Open the async backend at `path` (`:memory:` for a throwaway store).
 pub async fn open_backend(path: impl AsRef<Path>) -> BackendResult<Arc<dyn StorageBackend>> {
     Ok(Arc::new(SqliteAsyncBackend::open(path).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_provider_conversion_round_trips_every_field() {
+        let rp = RuntimeProvider {
+            id: "p".into(),
+            display_name: Some("P".into()),
+            base_url: "https://p.test/v1".into(),
+            format: Some("anthropic".into()),
+            auth_scheme: Some("x-api-key".into()),
+            auth_secret: Some("s".into()),
+            api_keys: vec!["k1".into()],
+            key_strategy: Some("least-loaded".into()),
+            headers: vec![("h".into(), "v".into())],
+            models: vec![RuntimeModel {
+                id: "m".into(),
+                name: Some("M".into()),
+                context: Some(1),
+                max_output: Some(2),
+                effort_levels: Some(vec!["low".into()]),
+                supports_tools: Some(true),
+                supports_vision: Some(false),
+                free: Some(true),
+                price_micros: Some(PriceMicros {
+                    prompt: 3,
+                    completion: 4,
+                }),
+                tier: Some("strong".into()),
+                quality_score: Some(0.5),
+                quality_source: Some("src".into()),
+            }],
+            passthrough: true,
+            enabled: Some(false),
+            last_health_check: Some(12345),
+        };
+        let full: types::Provider = rp.clone().into();
+        assert!(!full.enabled, "explicit disable must not resurrect");
+        assert_eq!(full.last_health_check, Some(12345));
+        let back: RuntimeProvider = full.into();
+        assert_eq!(back, rp);
+    }
+
+    #[test]
+    fn runtime_combo_conversion_round_trips_timestamps() {
+        let c = RuntimeCombo {
+            name: "cheap".into(),
+            description: Some("d".into()),
+            models: vec!["a/x".into()],
+            created_at: Some(100),
+            updated_at: Some(200),
+        };
+        let full: types::Combo = c.clone().into();
+        assert_eq!(full.created_at, Some(100));
+        assert_eq!(full.updated_at, Some(200));
+        assert_eq!(RuntimeCombo::from(full), c);
+    }
 }

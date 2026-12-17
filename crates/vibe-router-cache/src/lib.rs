@@ -1,7 +1,8 @@
 //! In-memory LRU prompt and response cache for Vibe Router.
 //!
 //! Features:
-//!   * Key hashing: SHA-256 of `(model_id, temperature, top_p, tools, messages_json)`.
+//!   * Key hashing: SHA-256 over the model id and every
+//!     response-shaping request field (see `RESPONSE_SHAPING_FIELDS`).
 //!   * Bounded memory consumption with LRU eviction (default 256MB).
 //!   * Time-to-live (TTL) expiration per cached item.
 //!   * Real-time metrics: hits, misses, evictions, memory_bytes, hit rate.
@@ -91,6 +92,10 @@ const RESPONSE_SHAPING_FIELDS: &[&str] = &[
     // versa). Same for logprobs/top_logprobs and parallel_tool_calls,
     // which change the response payload / tool-calling behavior.
     "reasoning_effort",
+    // `verbosity` (OpenAI) and the `reasoning` object (effort/summary)
+    // are forwarded upstream and shape the response just as much.
+    "verbosity",
+    "reasoning",
     "logprobs",
     "top_logprobs",
     "parallel_tool_calls",
@@ -110,7 +115,11 @@ pub fn compute_request_cache_key(model_id: &str, body: &serde_json::Value) -> St
         hasher.update(b"=");
         match body.get(field) {
             Some(v) => hasher.update(serde_json::to_string(v).unwrap_or_default().as_bytes()),
-            None => hasher.update(b"null"),
+            // Absent is not null: some upstreams treat an explicit
+            // null differently from an omitted field, so the keys
+            // must differ. The sentinel is not valid JSON, so it can
+            // never collide with a serialized value.
+            None => hasher.update(b"\0absent"),
         }
     }
     let hash = hasher.finalize();
@@ -261,6 +270,13 @@ impl<T: Clone> LRUInner<T> {
 
     fn put(&mut self, key: String, value: T, approx_bytes: usize, evictions: &AtomicU64) {
         if approx_bytes > self.max_memory_bytes {
+            // Too big to store — but a stale entry under this key must
+            // not survive either: it would keep serving the previous
+            // response for a request whose fresh answer was oversized.
+            if let Some(&old_idx) = self.map.get(&key) {
+                self.detach_and_delete(old_idx);
+                evictions.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
 
@@ -669,5 +685,62 @@ mod tests {
         assert_eq!(cache.stats().memory_bytes, 0);
         assert!(cache.get("k1").is_none());
         assert!(cache.get_stream("k2").is_none());
+    }
+    #[test]
+    fn oversized_put_evicts_the_stale_entry() {
+        // json_cap = 300 bytes; the small body fits, the huge one does not.
+        let cache = PromptCache::new(400, Duration::from_secs(60));
+        cache.put("k".into(), test_body("small"), None);
+        assert!(cache.get("k").is_some());
+        cache.put("k".into(), test_body(&"x".repeat(1000)), None);
+        assert!(
+            cache.get("k").is_none(),
+            "oversized put must not leave the stale entry serving"
+        );
+        assert_eq!(cache.stats().cached_prompts, 0);
+    }
+
+    #[test]
+    fn get_promotes_to_most_recently_used() {
+        // Three ~220-byte items, room for one in the 300-byte JSON
+        // partition: after touching k1, inserting k2 evicts... k1 is
+        // the only resident, so use a roomier cache: 900 total ->
+        // 675 JSON, fits three small items but not four.
+        let cache = PromptCache::new(900, Duration::from_secs(60));
+        cache.put("k1".into(), test_body("one"), None);
+        cache.put("k2".into(), test_body("two"), None);
+        cache.put("k3".into(), test_body("three"), None);
+        // Promote k1; k2 is now least-recently-used.
+        assert!(cache.get("k1").is_some());
+        cache.put("k4".into(), test_body("four"), None);
+        assert!(cache.get("k1").is_some(), "promoted entry survives");
+        assert!(cache.get("k2").is_none(), "LRU entry is evicted");
+        assert!(cache.get("k3").is_some());
+        assert!(cache.get("k4").is_some());
+    }
+
+    #[test]
+    fn request_key_distinguishes_absent_from_null_and_verbosity() {
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let absent = serde_json::json!({"messages": msgs});
+        let null_temp = serde_json::json!({"messages": msgs, "temperature": null});
+        assert_ne!(
+            compute_request_cache_key("m", &absent),
+            compute_request_cache_key("m", &null_temp),
+            "absent field and explicit null must not collide"
+        );
+        let low = serde_json::json!({"messages": msgs, "verbosity": "low"});
+        let high = serde_json::json!({"messages": msgs, "verbosity": "high"});
+        assert_ne!(
+            compute_request_cache_key("m", &low),
+            compute_request_cache_key("m", &high),
+            "verbosity must affect the cache key"
+        );
+        let reasoning = serde_json::json!({"messages": msgs, "reasoning": {"effort": "high"}});
+        assert_ne!(
+            compute_request_cache_key("m", &absent),
+            compute_request_cache_key("m", &reasoning),
+            "reasoning object must affect the cache key"
+        );
     }
 }

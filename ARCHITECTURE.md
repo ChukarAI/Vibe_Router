@@ -88,41 +88,45 @@ exactly that.
 
 ```
                      ┌────────────────────────────────────────────┐
-   CLI client ──▶    │  vr-cli   (serve / config / models / ...)  │
+   CLI client ──▶    │  vibe-router-cli   (serve / config / models / ...)  │
                      └────────────────────────────────────────────┘
                      ┌────────────────────────────────────────────┐
-   HTTP client ──▶   │  vr-server                                │
+   HTTP client ──▶   │  vibe-router-server                                │
    (OpenAI API)      │   /v1/chat/completions  /v1/models         │
-   Browser    ──▶    │   /v1/messages (later)   embedded UI       │
+   Browser    ──▶    │   /v1/messages  /v1/assignment             │
+                     │   /api/* admin surface   embedded UI       │
                      └───────────────┬────────────────────────────┘
                                      │
                      ┌───────────────▼────────────────────────────┐
-                     │  vr-routing                               │
+                     │  vibe-router-routing                               │
                      │   resolve → select → execute → react      │
                      │   (alias, combo, failover, retry,          │
                      │    cooldown, rate-limit window)            │
                      └───────┬───────────────┬────────────────────┘
                              │               │  state
               ┌──────────────▼────────┐  ┌───▼─────────────────────┐
-              │  vr-providers         │  │  vr-health              │
+              │  vibe-router-providers         │  │  vibe-router-health              │
               │   Provider trait      │  │   availability +        │
               │   built-in transports │  │   rate-limit state      │
               └──────────────┬────────┘  └─────────────────────────┘
                              │
               ┌──────────────▼────────────────────────────────────┐
-              │  vr-translate   (wire formats, canonical IR)      │
+              │  vibe-router-translate   (wire-format converter pairs)     │
               └──────────────┬────────────────────────────────────┘
                              │
               ┌──────────────▼────────┐  ┌──────────────────────────┐
-              │  vr-core             │  │  vr-config / vr-storage  │
+              │  vibe-router-core             │  │  vibe-router-config / vibe-router-storage  │
               │  Provider trait,     │  │  TOML + env, hot reload, │
               │  Model, Combo,       │  │  usage + state store     │
-              │  error types         │  └──────────────────────────┘
-              └──────────────────────┘
+              │  error types         │  ├──────────────────────────┤
+              └──────────────────────┘  │  vibe-router-cache       │
+                                        │  bounded LRU prompt +    │
+                                        │  stream cache            │
+                                        └──────────────────────────┘
 ```
 
-Dependency direction is strictly downward. **`vr-providers` never imports
-`vr-routing`**, and `vr-routing` never imports a concrete provider. That
+Dependency direction is strictly downward. **`vibe-router-providers` never imports
+`vibe-router-routing`**, and `vibe-router-routing` never imports a concrete provider. That
 inversion is what makes "add a provider without touching the core" structural
 rather than a matter of discipline.
 
@@ -133,13 +137,13 @@ POST /v1/chat/completions  { model: "fast-cheap", stream: true }
   │
   1. auth            verify API key (constant-time) against configured keys
   2. resolve         "fast-cheap" → combo? alias? → ordered Vec<Candidate>
-  3. select          ask vr-health for candidates not in cooldown;
+  3. select          ask vibe-router-health for candidates not in cooldown;
                      apply rate-limit window; pick first available
-  4. translate       source format → provider target format (vr-translate)
+  4. translate       source format → provider target format (vibe-router-translate)
   5. execute         provider transport (HTTP, streaming body)
      ├─ success      stream SSE back, translate chunks, record usage
      ├─ retryable    (per retry policy) retry same candidate
-     ├─ fallback-eligible  record failure in vr-health, goto 3
+     ├─ fallback-eligible  record failure in vibe-router-health, goto 3
      └─ hard error   return OpenAI-shaped error to client
   6. finish          emit usage, release rate-limit token
 ```
@@ -162,18 +166,18 @@ Error classification is an ordered rule table in config (adopting 9Router's best
 idea, implemented originally):
 
 ```toml
-[[error_rule]]
-match = { text = "rate limit" }     # substring, case-insensitive
+[[error_rules]]
+match = { Text = "rate limit" }     # substring, case-insensitive
 fallback = true
 backoff = true                      # exponential
 
-[[error_rule]]
-match = { status = 503 }
+[[error_rules]]
+match = { Status = 503 }
 fallback = true
 cooldown_ms = 5000
 
-[[error_rule]]
-match = { status = 400 }
+[[error_rules]]
+match = { Status = 400 }
 fallback = false                    # client's fault; don't punish the provider
 ```
 
@@ -184,25 +188,27 @@ error says nothing about the provider.
 ### Provider abstraction
 
 ```rust
-// lives in vr-core so neither side has to depend on the other
+// lives in vibe-router-core so neither side has to depend on the other
 pub trait Provider: Send + Sync {
     fn id(&self) -> &str;
     fn kind(&self) -> ProviderKind;              // chat | embedding | ...
-    fn models(&self) -> &[ModelSpec];            // static or discovered
-    fn transport(&self) -> &Transport;           // base url, auth, format, quirks
-    fn discover_models(&self) -> Option<DiscoverySource>;   // v0.2+
+    fn display_name(&self) -> &str;
+    fn transport(&self) -> &Transport;           // base url, format, quirks
+    fn auth(&self) -> &Auth;                     // key pool + scheme
+    fn models(&self) -> &[ModelSpec];            // declared models
+    fn find_model(&self, id: &str) -> Option<Model> { /* default */ }
 }
 ```
 
 Built-in providers are instances built from **config records**, not code:
 
 ```toml
-[[provider]]
+[[providers]]
 id = "openrouter"
 base_url = "https://openrouter.ai/api/v1/chat/completions"
 format = "openai"
-auth = { header = "Authorization", scheme = "bearer", from = "env:OPENROUTER_KEY" }
-[[provider.models]]
+auth = { scheme = "Bearer", secret = "env:OPENROUTER_KEY" }
+[[providers.models]]
 id = "anthropic/claude-sonnet-4"
 context = 200_000
 ```
@@ -296,17 +302,27 @@ known, because the contract's `context_window` is numeric.
 ### Web UI
 
 A single static HTML/CSS/JS bundle embedded with `rust-embed`, served from the
-same port. v0.1 shows: endpoint + key, provider status, model list, combo
-editor, request log. No build step, no framework, no Node. The admin API it
-calls is a small versioned JSON surface under `/api/`.
+same port. It shows: endpoint + key, provider status, model list, combo
+editor, usage log, costs, and an API playground. No build step, no
+framework, no Node. The admin API it calls is a small JSON surface under
+`/api/*` — deliberately **not versioned** (only the client-compat surface
+is `/v1/*`). Admin auth is `server.admin_keys` / `server.admin_key_env`
+when configured, else the inference keys; a distinct admin key is also
+accepted on the read-only `GET /v1/models` and `GET /v1/assignment`, but
+playground chat still requires an inference key. Admin errors share one
+envelope: `{"error": {"message", "type", "code"}}`.
 
 ### Configuration
 
 - `vibe-router.toml` — providers, models, combos, error rules, auth, ports.
   Watched for changes; hot reload without dropping in-flight requests.
 - Environment variables for secrets and overrides (never write keys into TOML).
-- A small state store (SQLite via `rusqlite`, or JSON) for runtime-only data:
-  usage rows, cooldown state (if persistence is wanted), generated API keys.
+- A small state store (SQLite via `rusqlite`) for runtime-authored data:
+  providers, combos, aliases, proxies, price rates, and usage rows.
+  Health/cooldown state is in-memory only and resets on restart. There
+  is no request-log file: usage lives in SQLite, process logs go to
+  stderr via tracing (`server.log_dir` is accepted for compatibility
+  and ignored).
 
 ---
 
@@ -314,41 +330,44 @@ calls is a small versioned JSON surface under `/api/`.
 
 ```
 vibe-router/
-├── Cargo.toml                 # workspace
+├── Cargo.toml                      # workspace
 ├── README.md
-├── ARCHITECTURE.md            # this document
-├── config/
-│   └── vibe-router.toml.example
+├── ARCHITECTURE.md                 # this document
+├── vibe-router.toml.example        # the one canonical example (parse-tested)
 ├── crates/
-│   ├── vr-core/               # Provider trait, Model, Combo, Candidate,
-│   │                          #   error/status types, format enum.
-│   │                          #   Depends on: nothing.
-│   ├── vr-config/             # TOML + env parsing, validation, hot reload.
-│   │                          #   Depends on: vr-core.
-│   ├── vr-providers/          # Provider trait impls for the built-in
-│   │                          #   OpenAI-compatible transport; registry that
-│   │                          #   builds providers from config records.
-│   │                          #   Depends on: vr-core, vr-translate.
-│   ├── vr-translate/          # wire formats + canonical IR; request and
-│   │                          #   response/SSE converters. No provider knowledge.
-│   │                          #   Depends on: vr-core.
-│   ├── vr-health/             # availability state: cooldowns, rate-limit
-│   │                          #   windows, backoff levels, (later) probe results.
-│   │                          #   Depends on: vr-core.
-│   ├── vr-routing/            # resolution (alias/combo), selection policy,
-│   │                          #   retry loop, failover driver. Talks to
-│   │                          #   providers only through the trait.
-│   │                          #   Depends on: vr-core, vr-health.
-│   ├── vr-storage/            # usage logging + state persistence.
-│   │                          #   Depends on: vr-core.
-│   ├── vr-server/             # HTTP server: /v1/* compatibility routes,
-│   │                          #   /api/* admin routes, SSE, embedded UI.
-│   │                          #   Depends on: vr-routing, vr-providers,
-│   │                          #   vr-translate, vr-config, vr-storage, vr-ui.
-│   ├── vr-ui/                 # static assets (embedded at build time).
-│   └── vr-cli/                # arg parsing, subcommands, logging setup.
-│                              #   Depends on: vr-server (+ others as needed).
-└── src/main.rs                # thin entrypoint: parse args, hand to vr-cli.
+│   ├── vibe-router-core/           # Provider trait, Model, Combo, Candidate,
+│   │                               #   error/status types, format enum.
+│   │                               #   Depends on: nothing.
+│   ├── vibe-router-config/         # TOML + env parsing, validation, error rules.
+│   │                               #   Depends on: vibe-router-core.
+│   ├── vibe-router-providers/      # Registry + config-built providers, HTTP
+│   │                               #   transport, key pools, proxies, catalog,
+│   │                               #   discovery.
+│   │                               #   Depends on: core, config, health, translate.
+│   ├── vibe-router-translate/      # Wire formats; request/response/SSE converters.
+│   │                               #   Depends on: vibe-router-core.
+│   ├── vibe-router-health/         # Availability: cooldowns, rate-limit
+│   │                               #   windows, backoff, circuit breakers.
+│   │                               #   Depends on: vibe-router-core.
+│   ├── vibe-router-routing/        # Resolution (alias/combo), selection,
+│   │                               #   retry loop, failover driver.
+│   │                               #   Depends on: core, health.
+│   ├── vibe-router-storage/        # SQLite usage + runtime state (sync Store
+│   │                               #   + async backend, one schema).
+│   │                               #   Depends on: no workspace crate.
+│   ├── vibe-router-cache/          # Bounded LRU prompt + stream cache.
+│   │                               #   Depends on: vibe-router-core.
+│   ├── vibe-router-server/         # HTTP server: /v1/* compat routes,
+│   │                               #   /api/* admin routes, SSE, embedded UI.
+│   │                               #   Depends on: core, config, providers,
+│   │                               #   health, routing, translate, storage,
+│   │                               #   cache, ui.
+│   ├── vibe-router-ui/             # Static assets (embedded at build time).
+│   │                               #   Depends on: no workspace crate.
+│   └── vibe-router-cli/            # Arg parsing, subcommands, TUI, MCP server.
+│                                   #   Depends on: core, config, providers,
+│                                   #   server, storage, health.
+└── src/main.rs                     # thin entrypoint: parse args, hand to CLI.
 ```
 
 `main.rs` stays trivial so the binary is a library with a CLI skin — which also
@@ -367,36 +386,41 @@ one crate without API changes, because module boundaries already match.
 
 | Module | Responsibility | Not responsible for |
 |---|---|---|
-| `vr-core` | The vocabulary: `Provider` trait, `Model`, `ModelSpec`, `Combo`, `Candidate`, `WireFormat`, `RouterError`. Zero logic. | Any I/O, any policy. |
-| `vr-config` | Load/validate TOML + env, expose typed config, watch file, emit reload events. | Interpreting config (routing reads it, config doesn't route). |
-| `vr-providers` | Turn config records into live `Provider` values; the OpenAI-compatible HTTP transport; connection pooling; timeouts; proxy env. | Deciding which provider to use. |
-| `vr-translate` | Convert request/response between wire formats via a canonical internal representation; SSE chunk conversion; `[DONE]` handling. | Talking to the network. |
-| `vr-health` | Track per-`(provider, model)` availability: cooldown until, backoff level, rate-limit window and token count; answer "is this candidate usable now?". | Executing requests. |
-| `vr-routing` | The decision path: resolve a model string to candidates, order them, apply health filter, drive retry + failover, record outcomes back into health. | HTTP, formats. |
-| `vr-storage` | Append usage rows and request logs; rotate; expose aggregates. | Anything on the request path except a final write. |
-| `vr-server` | HTTP surface: compat routes, admin API, SSE plumbing, auth middleware, embedded static UI, graceful shutdown. | Policy decisions (delegates to routing). |
-| `vr-ui` | Static bundle. | Nothing server-side. |
-| `vr-cli` | Subcommands: `serve`, `config (edit/validate)`, `providers (list/test)`, `models`, `combos`, `status`. | Business logic. |
+| `vibe-router-core` | The vocabulary: `Provider` trait, `Model`, `ModelSpec`, `Combo`, `Candidate`, `WireFormat`, `RouterError`. Zero logic. | Any I/O, any policy. |
+| `vibe-router-config` | Load/validate TOML + env, expose typed config, watch file, emit reload events. | Interpreting config (routing reads it, config doesn't route). |
+| `vibe-router-providers` | Turn config records into live `Provider` values; the OpenAI-compatible HTTP transport; connection pooling; timeouts; proxy env. | Deciding which provider to use. |
+| `vibe-router-translate` | Convert request/response between wire formats direct converter pairs (OpenAI ↔ Anthropic); SSE chunk conversion; `[DONE]` handling. | Talking to the network. |
+| `vibe-router-health` | Track per-`(provider, model)` availability: cooldown until, backoff level, rate-limit window and token count; answer "is this candidate usable now?". | Executing requests. |
+| `vibe-router-routing` | The decision path: resolve a model string to candidates, order them, apply health filter, drive retry + failover, record outcomes back into health. | HTTP, formats. |
+| `vibe-router-storage` | Persist usage rows and runtime state (providers/combos/aliases/proxies/rates); expose aggregates and cost breakdowns. | Anything on the request path except a final write. |
+| `vibe-router-server` | HTTP surface: compat routes, admin API, SSE plumbing, auth middleware, embedded static UI, graceful shutdown. | Policy decisions (delegates to routing). |
+| `vibe-router-cache` | Bounded LRU prompt/stream cache; SHA-256 keys over every response-shaping field. | Routing or persistence. |
+| `vibe-router-ui` | Static bundle. | Nothing server-side. |
+| `vibe-router-cli` | Subcommands: `serve`, `config validate`, `providers`, `models`, `combos`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`. | Business logic. |
 
 ### The contract that keeps it clean
 
-`vr-routing` consumes exactly two interfaces:
+`vibe-router-routing` consumes the `ModelRegistry` trait from
+`vibe-router-core` (implemented by the `vibe-router-providers` registry)
+and the concrete health tracker from `vibe-router-health`:
 
 ```rust
-trait ProviderRegistry: Send + Sync {
-    fn resolve(&self, model: &str) -> Resolution;   // Candidates or error
-    fn get(&self, id: &str) -> Option<Arc<dyn Provider>>;
+// vibe-router-core
+pub trait ModelRegistry: Send + Sync {
+    fn resolve(&self, model: &str) -> Result<Resolution, RouterError>;
+    fn list(&self) -> Vec<ModelInfo>;
+    fn measured_stats(&self, model: &str) -> Option<MeasuredStats> { None }
 }
 
-trait HealthView: Send + Sync {
-    fn usable(&self, c: &Candidate) -> Usability;   // Ready | Cooldown(until) | RateLimited(until)
-    fn record(&self, c: &Candidate, outcome: Outcome);
+// vibe-router-health (concrete tracker, no trait)
+impl HealthTracker {
+    pub fn peek(&self, model: &str) -> Usability;    // no state change
+    pub fn reserve(&self, model: &str) -> Usability; // claim RPM slot / canary
 }
 ```
 
-`vr-server` wires a concrete `vr-providers` registry and a concrete `vr-health`
-store into `vr-routing` at startup. Everything else in the binary is a detail of
-those two implementations.
+`vibe-router-server` wires the concrete registry and health tracker into
+the routing driver at startup.
 
 ---
 
@@ -416,7 +440,7 @@ those two implementations.
 - Config-driven error classification rule table
 - Retry (per-status attempts + delay), distinct from failover
 - Per-`(provider, model)` cooldown with exponential backoff, capped
-- Simple rate-limit window: fixed window per model, configurable RPM/TPM
+- Simple rate-limit window: fixed window per model, configurable requests-per-minute (RPM only; no TPM scope is implemented)
 
 **Providers**
 - Any OpenAI-compatible endpoint via config (base URL, auth header/scheme, models)
@@ -429,10 +453,10 @@ those two implementations.
 
 **Operational**
 - TOML config with env overrides and hot reload
-- Structured logging (tracing), request log to file
-- Usage logging (prompt/completion tokens, model, latency, status)
-- Embedded static UI: provider status, model list, combo editor, log viewer
-- CLI: `serve`, `config validate`, `providers list`, `models`, `status`
+- Structured logging (tracing) to stderr; usage in SQLite (no request-log file)
+- Usage logging (prompt/completion tokens, model, latency, status, cost)
+- Embedded static UI: provider status, model list, combo editor, usage log, playground
+- CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`
 - Graceful shutdown; single static binary
 
 ### Explicitly postponed (and why)
@@ -450,9 +474,9 @@ noted as such; the rest remain future work.
 | Cost tracking (micro-dollar pricing) | **Implemented.** Per-request cost from a persisted rate table; cost breakdowns and p50/p95/p99 latency. |
 | Quota tracking / budget enforcement | **Implemented** as a daily spend cap: `limits.daily_budget_micros` (absent = disabled, zero is a config error). At/over the cap (UTC day, recorded spend cached ≤30s) routing restricts to known-free candidates; none available → 429 `daily_budget_exceeded`. Per-key/per-model quotas remain future work. |
 | Capability auto-switch (vision/pdf reordering) | **Implemented** as capability *filtering* for tools and vision: candidates stated incapable (`supports_tools`/`supports_vision` = false) are skipped for requests that need them; unknowns are never skipped and an all-incapable chain keeps its original list. PDF/audio/video filtering remains future work. |
-| Model catalog sync (e.g. models.dev) | **Implemented.** `RemoteCatalog` (`Vibe_Radar`) sync in `vr-providers::catalog`; credential-preserving merge, SSRF-guarded new providers, `daily-free` auto-combo. `providers_catalog[]` is consumed narrowly: auto-register only stated keyless + `truly_free` + `openai_compat`; other entries overlay metadata on configured providers only. See Part 6. |
-| Provider auto-discovery | **Implemented.** `Vibe Local` UDP + HTTP discovery in `vr-providers::discovery` (`server.auto_discover_local`). |
-| Automatic combo generation | **Implemented.** The catalog's `daily_free_chain` builds the `daily-free` runtime combo (alias `free`). |
+| Model catalog sync (e.g. models.dev) | **Implemented.** `RemoteCatalog` (`Vibe_Radar`) sync in `vibe-router-providers::catalog`; credential-preserving merge, SSRF-guarded new providers, `daily-free` auto-combo. `providers_catalog[]` is consumed narrowly: auto-register only stated keyless + `truly_free` + `openai_compat`; other entries overlay metadata on configured providers only. See Part 6. |
+| Provider auto-discovery | **Implemented.** `Vibe Local` UDP + HTTP discovery in `vibe-router-providers::discovery` (`server.auto_discover_local`). |
+| Automatic combo generation | **Implemented.** Same-model auto-combos (`server.auto_combos`, default on): one generated combo per canonical model identity served by ≥2 providers, plus `others` for identity-unclear free entries. The catalog's `daily_free_chain` additionally builds the `daily-free` runtime combo (alias `free`). |
 | OAuth / device-code provider flows | Highest complexity, lowest value for a single-user VPS router. API keys first. |
 | Explicit upstream health probes | Availability is error-driven with proactive circuit-breaker recovery; active probing is reserved. |
 | Dashboard auth (password/SSO/SAML) | API-key admin auth + CSRF guard **implemented**; password/SSO/SAML remain a deployment concern. |
@@ -467,20 +491,20 @@ with a usable UI — nothing more.
 ## Part 6 — Extensibility for discovery, sync, and auto-combos
 
 These three features are the main reason for the trait/data split. Each began as
-a reserved extension point; all three are now **implemented** in `vr-providers`
+a reserved extension point; all three are now **implemented** in `vibe-router-providers`
 (`discovery` and `catalog`) and driven by background tasks in the CLI serve loop,
 with the routing, health, and server crates untouched — exactly the property the
 split was designed to guarantee. The original design notes are kept below.
 
 ### 1. Provider discovery
 
-**Implemented:** `vr-providers::discovery` scans for `Vibe Local` nodes (UDP
+**Implemented:** `vibe-router-providers::discovery` scans for `Vibe Local` nodes (UDP
 `VIBE_DISCOVER_V1` on port 20131 + an HTTP `GET /v1/models` fallback), ingests
 their model lists, and reconciles them into the registry as passthrough OpenAI
 runtime providers, removing nodes that stop responding. Gated by
 `server.auto_discover_local`; probe targets are injectable for hermetic tests.
 
-**Reserved (original design):** `Provider::discover_models() -> Option<DiscoverySource>`
+**Original design (not built as sketched):** a `discover_models()` hook on the trait. The shipped trait has no such method; discovery is a registry-level reconciler instead.
 
 ```rust
 enum DiscoverySource {
@@ -491,14 +515,12 @@ enum DiscoverySource {
 ```
 
 Because models are data attached to a provider, "discovering models" is just
-*another source of that data*. Adding it touches `vr-providers` and a new
-`vr-discovery` crate; `vr-routing`, `vr-health`, and `vr-server` are untouched.
-A provider is free to declare a discovery source that v0.1 ignores — the field
-is already on the trait, so nothing breaks later.
+*another source of that data*. It landed inside `vibe-router-providers`;
+`vibe-router-routing`, `vibe-router-health`, and `vibe-router-server` were untouched.
 
 ### 2. Automatic provider synchronization
 
-**Implemented:** `vr-providers::catalog::sync_remote_catalog` fetches a
+**Implemented:** `vibe-router-providers::catalog::sync_remote_catalog` fetches a
 `Vibe_Radar` `RemoteCatalog` on a bounded 15s / 2 MB budget and reconciles it into
 the registry: existing providers keep their configured transport and auth (only
 new models are merged onto a runtime clone), new catalog-only providers are
@@ -507,7 +529,7 @@ loop runs an initial non-fatal pass plus a periodic task
 (`server.remote_catalog_interval_secs`, 30s floor). The swap is atomic because
 registry reads are snapshot reads.
 
-**Reserved (original design):** a background task type in `vr-server` that owns exactly one job —
+**Reserved (original design):** a background task type in `vibe-router-server` that owns exactly one job —
 periodically refresh a `DiscoverySource` and hand the result to the registry.
 
 The registry is built as a read-heavy, copy-on-write map behind an `Arc<RwLock>`
@@ -521,12 +543,21 @@ endpoints, cost tier. Sync only fills in model metadata.
 
 ### 3. Automatic model combos
 
-**Implemented:** catalog sync filters `daily_free_chain` to entries that resolve
-in the registry and upserts a runtime `Combo` named `daily-free`, registering a
-`free` alias when unset; an empty chain removes the combo. The auto-combo is
-indistinguishable from a user-authored one on the request path.
+**Implemented:** two generators. (1) Same-model auto-combos
+(`server.auto_combos`, default on, `vibe-router-providers::auto`): one
+combo per canonical model identity served by ≥2 providers, named after
+the model, plus an `others` combo for identity-unclear free entries; a
+generated name never shadows a config/runtime combo or alias.
+(2) Catalog sync filters `daily_free_chain` to entries that resolve in
+the registry and upserts a runtime `Combo` named `daily-free`,
+registering a `free` alias when unset; an empty chain removes the
+combo. On the request path generated combos behave like authored ones,
+but the admin surface distinguishes them: `/api/combos` and
+`/api/status` carry additive `auto` / `origin`
+(`"auto" | "file" | "runtime"`) fields, and the dashboard does not
+offer delete on a generated combo (it would simply regenerate).
 
-**Reserved (original design):** `vr-combo-gen` (future crate) implementing:
+**Original design (not built as sketched):** a separate combo-gen crate implementing:
 
 ```rust
 trait ComboGenerator: Send + Sync {
@@ -545,12 +576,12 @@ auto combo" just forks it into a manual one.
 
 | Future feature | Extension point | What changes in the core |
 |---|---|---|
-| Provider discovery | `DiscoverySource` enum + `discover_models()` on the trait | Nothing |
+| Provider discovery | background reconciliation into the registry (`vibe-router-providers::discovery`) | Nothing |
 | Catalog sync | Background task + snapshot reads in the registry | Nothing |
-| Auto combos | `ComboGenerator` writing `ComboSpec` | Nothing |
-| New routing strategy | `SelectionPolicy` impl | `vr-routing` gains a policy enum |
-| Explicit health probe | `HealthView` implementation gains a probe writer | Nothing (health is already a trait) |
-| New wire format | converter pair in `vr-translate` | Nothing |
+| Auto combos | pure generator over registry entries (`vibe-router-providers::auto`) | Nothing |
+| New routing strategy | `SelectionPolicy` impl | `vibe-router-routing` gains a policy enum |
+| Explicit health probe | probe writer feeding the health tracker | Nothing |
+| New wire format | converter pair in `vibe-router-translate` | Nothing |
 | Custom provider behaviour | small crate impl'ing `Provider` | Nothing |
 
 Every row in the last column reads "Nothing" — that is the test this
@@ -558,15 +589,14 @@ architecture is designed to pass, and it is the property 9Router does not have.
 
 ---
 
-## Open decisions (need your call before implementation)
+## Decisions (formerly open)
 
-1. **HTTP stack.** `axum`/`hyper` (ecosystem, slightly heavier) vs a thinner
-   `hyper`-only or `actix-web` choice. All satisfy the single-binary goal.
-2. **Storage.** SQLite (`rusqlite`) vs a JSON file for state/usage. SQLite scales
-   better and is still one compiled-in dependency.
-3. **Async runtime scope.** Full Tokio vs a minimal single-threaded executor.
-   A small VPS with modest concurrency may not need the multi-thread scheduler.
-4. **UI technology.** Vanilla JS vs a precompiled framework output (Lit/Preact).
-   Affects binary size and maintenance, not architecture.
-5. **Target providers for v0.1's example config** — which 3–5 OpenAI-compatible
-   endpoints to ship as worked examples.
+1. **HTTP stack.** Decided: `axum` on `hyper`.
+2. **Storage.** Decided: SQLite via `rusqlite`, one schema serving both
+   the sync request path and the async admin API.
+3. **Async runtime scope.** Decided: Tokio; `serve` uses the
+   multi-thread runtime, one-shot CLI commands use current-thread.
+4. **UI technology.** Decided: vanilla HTML/CSS/JS embedded with
+   `rust-embed`; no build step.
+5. **Example providers.** Decided: the worked examples live in the one
+   canonical, parse-tested `vibe-router.toml.example` at the repo root.

@@ -219,12 +219,18 @@ pub enum CacheCommands {
         /// Base URL of the running Vibe Router server
         #[arg(long, default_value = "http://127.0.0.1:20128")]
         endpoint: String,
+        /// Path to configuration file (for admin-key resolution)
+        #[arg(short, long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
     },
     /// Show cache hit/miss/eviction metrics
     Stats {
         /// Base URL of the running Vibe Router server
         #[arg(long, default_value = "http://127.0.0.1:20128")]
         endpoint: String,
+        /// Path to configuration file (for admin-key resolution)
+        #[arg(short, long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
@@ -307,8 +313,12 @@ pub fn run() -> Result<()> {
         Some(Commands::Tui(args)) => cmd_tui(args),
         Some(Commands::Mcp(args)) => cmd_mcp(args),
         Some(Commands::Cache { command }) => match command {
-            CacheCommands::Purge { endpoint } => cmd_cache_purge(endpoint),
-            CacheCommands::Stats { endpoint, json } => cmd_cache_stats(endpoint, json),
+            CacheCommands::Purge { endpoint, config } => cmd_cache_purge(endpoint, config),
+            CacheCommands::Stats {
+                endpoint,
+                config,
+                json,
+            } => cmd_cache_stats(endpoint, config, json),
         },
         None => cmd_serve(cli.serve_opts),
     }
@@ -340,14 +350,27 @@ fn load_config_or_default(path: &Path) -> Result<AppConfig> {
     }
 }
 
+/// `--profile` is strict: a typo errors instead of silently falling
+/// back to auto-detection.
+fn parse_profile_override(raw: Option<&str>) -> Result<Option<vibe_router_core::RuntimeProfile>> {
+    match raw {
+        None => Ok(None),
+        Some(p) => p
+            .parse::<vibe_router_core::RuntimeProfile>()
+            .map(Some)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{e} (valid: auto, vps, portable, workstation; aliases: low-ram, disk-first, ram-first, usb, desktop, server)"
+                )
+            }),
+    }
+}
+
 fn cmd_serve(args: ServeArgs) -> Result<()> {
     init_tracing();
     let mut cfg = load_config_or_default(&args.config)?;
 
-    let profile_override = args
-        .profile
-        .as_deref()
-        .and_then(|p| p.parse::<vibe_router_core::RuntimeProfile>().ok());
+    let profile_override = parse_profile_override(args.profile.as_deref())?;
     let hardware_profile = vibe_router_core::HardwareProfile::detect(profile_override);
 
     if hardware_profile.is_portable {
@@ -1006,6 +1029,8 @@ fn runtime_provider_from_config(
             })
             .collect(),
         passthrough: p.passthrough,
+        enabled: None,
+        last_health_check: None,
     }
 }
 
@@ -1014,22 +1039,39 @@ fn runtime_provider_from_config(
 /// Resolve a configured admin key (literal first, then env reference) so CLI
 /// commands can authenticate against the protected `/api` surface. The value
 /// is used internally and never printed.
-fn configured_admin_key() -> Option<String> {
-    let cfg = load_config_or_default(std::path::Path::new(DEFAULT_CONFIG)).ok()?;
-    if let Some(k) = cfg.server.api_keys.iter().find(|k| !k.trim().is_empty()) {
-        return Some(k.clone());
-    }
-    for name in &cfg.server.api_key_env {
-        if let Ok(v) = std::env::var(name) {
-            if !v.trim().is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
+/// Admin-key precedence for CLI admin calls: distinct admin keys
+/// first (`admin_keys`, then `admin_key_env`), then the inference
+/// fallback the server itself uses (`api_keys`, `api_key_env`).
+/// `env_lookup` is injected so tests never mutate process env.
+fn admin_key_from_config(
+    cfg: &AppConfig,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let literal = |keys: &[String]| {
+        keys.iter()
+            .find(|k| !k.trim().is_empty())
+            .map(|k| k.trim().to_string())
+    };
+    let from_env = |names: &[String]| {
+        names.iter().find_map(|name| {
+            env_lookup(name).and_then(|v| {
+                let v = v.trim().to_string();
+                (!v.is_empty()).then_some(v)
+            })
+        })
+    };
+    literal(&cfg.server.admin_keys)
+        .or_else(|| from_env(&cfg.server.admin_key_env))
+        .or_else(|| literal(&cfg.server.api_keys))
+        .or_else(|| from_env(&cfg.server.api_key_env))
 }
 
-fn cmd_cache_purge(endpoint: String) -> Result<()> {
+fn configured_admin_key(config: &Path) -> Option<String> {
+    let cfg = load_config_or_default(config).ok()?;
+    admin_key_from_config(&cfg, |name| std::env::var(name).ok())
+}
+
+fn cmd_cache_purge(endpoint: String, config: PathBuf) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1039,7 +1081,7 @@ fn cmd_cache_purge(endpoint: String) -> Result<()> {
         let mut req = reqwest::Client::new()
             .post(&url)
             .header("X-Vibe-Admin", "1");
-        if let Some(key) = configured_admin_key() {
+        if let Some(key) = configured_admin_key(&config) {
             req = req.bearer_auth(key);
         }
         let resp = req
@@ -1054,7 +1096,7 @@ fn cmd_cache_purge(endpoint: String) -> Result<()> {
     })
 }
 
-fn cmd_cache_stats(endpoint: String, json: bool) -> Result<()> {
+fn cmd_cache_stats(endpoint: String, config: PathBuf, json: bool) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1062,7 +1104,7 @@ fn cmd_cache_stats(endpoint: String, json: bool) -> Result<()> {
     rt.block_on(async {
         let url = format!("{}/api/cache/stats", endpoint.trim_end_matches('/'));
         let mut req = reqwest::Client::new().get(&url).header("X-Vibe-Admin", "1");
-        if let Some(key) = configured_admin_key() {
+        if let Some(key) = configured_admin_key(&config) {
             req = req.bearer_auth(key);
         }
         let resp = req
@@ -1193,21 +1235,79 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
     })
 }
 
+/// Shared alias validation for the CLI and MCP surfaces, mirroring
+/// `POST /api/aliases`: trim, non-empty, no `/` in the alias, no
+/// combo shadowing or cycles (stored aliases included), and the
+/// target must resolve to a known model/combo/alias chain.
+async fn validate_alias_input(
+    cfg: &AppConfig,
+    backend: &vibe_router_storage::SqliteAsyncBackend,
+    alias: &str,
+    target: &str,
+) -> std::result::Result<(String, String), String> {
+    use vibe_router_core::ModelRegistry;
+    let alias = alias.trim().to_string();
+    let target = target.trim().to_string();
+    if alias.is_empty() || target.is_empty() {
+        return Err("alias and target cannot be empty".into());
+    }
+    if alias.contains('/') {
+        return Err("alias names cannot contain `/`".into());
+    }
+    let registry = vibe_router_providers::Registry::from_config(cfg);
+    if let Ok(stored) = backend.get_aliases().await {
+        for (a, t) in stored {
+            registry.set_alias(a, t);
+        }
+    }
+    registry.validate_alias(&alias, &target)?;
+    if registry.resolve(&target).is_err() {
+        return Err(format!(
+            "alias target `{target}` does not resolve to a known model or combo"
+        ));
+    }
+    Ok((alias, target))
+}
+
+/// Shared proxy validation for the CLI and MCP surfaces, mirroring
+/// `POST /api/proxies`: tag parses, id/url trimmed and non-empty,
+/// and the URL passes the SSRF policy for this config
+/// (`server.allow_local_upstreams`).
+async fn validate_proxy_input(
+    cfg: &AppConfig,
+    url: &str,
+    tag: &str,
+    id: Option<&str>,
+) -> std::result::Result<(String, String, vibe_router_providers::ProxyTag), String> {
+    let tag: vibe_router_providers::ProxyTag = tag.parse()?;
+    let url = url.trim().to_string();
+    let id = match id {
+        Some(id) => id.trim().to_string(),
+        None => url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .replace(['/', ':', '.'], "-"),
+    };
+    if id.is_empty() {
+        return Err("proxy id is required".into());
+    }
+    vibe_router_server::guard::validate_upstream_url(&url, cfg.server.allow_local_upstreams)
+        .await?;
+    Ok((id, url, tag))
+}
+
 fn cmd_alias_set(alias: String, target: String, args: CommonArgs) -> Result<()> {
     let cfg = load_config_or_default(&args.config)?;
-    // Validate the target resolves against the configured providers/combos so
-    // a typo fails here, not at request time.
-    let registry = vibe_router_providers::Registry::from_config(&cfg);
-    use vibe_router_core::ModelRegistry;
-    if registry.resolve(&target).is_err() {
-        anyhow::bail!("alias target `{target}` does not resolve to a known model or combo");
-    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
         let backend =
             vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
+        // Same validation as POST /api/aliases and the MCP tool.
+        let (alias, target) = validate_alias_input(&cfg, &backend, &alias, &target)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
         backend.save_alias(&alias, &target).await?;
         println!(
             "Saved alias `{alias}` -> `{target}` in {}",
@@ -1244,18 +1344,16 @@ fn cmd_alias_list(args: CommonArgs) -> Result<()> {
 }
 
 fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonArgs) -> Result<()> {
-    let tag: vibe_router_providers::ProxyTag =
-        tag_str.parse().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let proxy_id = id.unwrap_or_else(|| {
-        url.trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .replace(['/', ':', '.'], "-")
-    });
     let cfg = load_config_or_default(&args.config)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
+        // Same validation as POST /api/proxies and the MCP tool
+        // (tag, trimmed id/url, SSRF policy).
+        let (proxy_id, url, tag) = validate_proxy_input(&cfg, &url, &tag_str, id.as_deref())
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
         let backend =
             vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
         let record = vibe_router_storage::ProxyRecord {
@@ -1470,6 +1568,18 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
     }
 }
 
+/// JSON-RPC parse-error response for a malformed MCP input line.
+fn mcp_parse_error_response(detail: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+            "code": -32700,
+            "message": format!("Parse error: {detail}")
+        }
+    })
+}
+
 fn cmd_mcp(args: CommonArgs) -> Result<()> {
     use std::io::{self, BufRead, Write};
     let cfg = load_config_or_default(&args.config)?;
@@ -1491,7 +1601,16 @@ fn cmd_mcp(args: CommonArgs) -> Result<()> {
         }
         let req: serde_json::Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                // Never silently skip: log to stderr (stdout is the
+                // protocol channel) and answer with a JSON-RPC parse
+                // error so the client sees the failure.
+                eprintln!("vibe-router mcp: ignoring malformed JSON line: {e}");
+                let err = mcp_parse_error_response(&e.to_string());
+                writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
+                stdout.flush()?;
+                continue;
+            }
         };
 
         let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
@@ -1672,13 +1791,13 @@ async fn execute_mcp_tool(
                 .get("target")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            if alias.is_empty() || target.is_empty() {
-                "Error: `alias` and `target` parameters are required".to_string()
-            } else {
-                match backend.save_alias(alias, target).await {
+            // Same validation as POST /api/aliases and the CLI.
+            match validate_alias_input(cfg, &backend, alias, target).await {
+                Ok((alias, target)) => match backend.save_alias(&alias, &target).await {
                     Ok(_) => format!("Success: set alias `{alias}` -> `{target}`"),
                     Err(e) => format!("Error saving alias: {e}"),
-                }
+                },
+                Err(e) => format!("Error: {e}"),
             }
         }
         "vibe_router_add_proxy" | "vr_add_proxy" => {
@@ -1690,31 +1809,170 @@ async fn execute_mcp_tool(
                 .get("tag")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("cf-worker");
-            if url.is_empty() {
-                "Error: `url` parameter is required".to_string()
-            } else {
-                let id = arguments
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        url.trim_start_matches("https://")
-                            .trim_start_matches("http://")
-                            .replace(['/', ':', '.'], "-")
-                    });
-                let record = vibe_router_storage::ProxyRecord {
-                    id: id.clone(),
-                    url: url.to_string(),
-                    tag: tag.to_string(),
-                    enabled: true,
-                    weight: 1,
-                };
-                match backend.save_proxy(&record).await {
-                    Ok(_) => format!("Success: proxy `{id}` [{tag}] -> `{url}` persisted"),
-                    Err(e) => format!("Error saving proxy: {e}"),
+            let id = arguments.get("id").and_then(serde_json::Value::as_str);
+            // Same validation as POST /api/proxies and the CLI
+            // (tag parses, SSRF policy, trimmed id/url).
+            match validate_proxy_input(cfg, url, tag, id).await {
+                Ok((id, url, tag)) => {
+                    let record = vibe_router_storage::ProxyRecord {
+                        id: id.clone(),
+                        url: url.clone(),
+                        tag: tag.to_string(),
+                        enabled: true,
+                        weight: 1,
+                    };
+                    match backend.save_proxy(&record).await {
+                        Ok(_) => format!("Success: proxy `{id}` [{tag}] -> `{url}` persisted"),
+                        Err(e) => format!("Error saving proxy: {e}"),
+                    }
                 }
+                Err(e) => format!("Error: {e}"),
             }
         }
         _ => format!("Unknown tool: {tool_name}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_key_masks_secrets_but_shows_references() {
+        assert_eq!(mask_key(""), "");
+        assert_eq!(mask_key("abc"), "***");
+        assert_eq!(mask_key("12345678"), "********");
+        assert_eq!(mask_key("sk-1234567890abcd"), "sk-1…abcd");
+        // References are shown as references, never resolved.
+        assert_eq!(mask_key("env:GROQ_KEY"), "env:GROQ_KEY");
+        assert_eq!(mask_key("file:/run/secrets/k"), "file:/run/secrets/k");
+    }
+
+    #[test]
+    fn profile_override_is_strict() {
+        assert_eq!(parse_profile_override(None).unwrap(), None);
+        for (raw, want) in [
+            ("auto", "auto"),
+            ("vps", "vps"),
+            ("low-ram", "vps"),
+            ("portable", "portable"),
+            ("usb", "portable"),
+            ("workstation", "workstation"),
+            ("server", "workstation"),
+        ] {
+            assert_eq!(
+                parse_profile_override(Some(raw))
+                    .unwrap()
+                    .unwrap()
+                    .to_string(),
+                want,
+                "{raw}"
+            );
+        }
+        let err = parse_profile_override(Some("workstatoin")).unwrap_err();
+        assert!(err.to_string().contains("workstatoin"), "{err}");
+    }
+
+    #[test]
+    fn admin_key_resolution_prefers_admin_then_inference() {
+        let mut cfg = AppConfig::minimal();
+        cfg.server.api_keys = vec!["sk-inference".into()];
+        cfg.server.api_key_env = vec!["INFER_ENV".into()];
+        cfg.server.admin_key_env = vec!["ADMIN_ENV".into()];
+        let env = |name: &str| match name {
+            "ADMIN_ENV" => Some("sk-admin-env".to_string()),
+            "INFER_ENV" => Some("sk-infer-env".to_string()),
+            _ => None,
+        };
+        // Admin env beats inference literal.
+        assert_eq!(
+            admin_key_from_config(&cfg, env).as_deref(),
+            Some("sk-admin-env")
+        );
+        // Admin literal beats admin env.
+        cfg.server.admin_keys = vec!["  ".into(), "sk-admin".into()];
+        assert_eq!(
+            admin_key_from_config(&cfg, env).as_deref(),
+            Some("sk-admin")
+        );
+        // No admin keys: inference fallback, literal before env.
+        cfg.server.admin_keys.clear();
+        cfg.server.admin_key_env.clear();
+        assert_eq!(
+            admin_key_from_config(&cfg, env).as_deref(),
+            Some("sk-inference")
+        );
+        cfg.server.api_keys.clear();
+        assert_eq!(
+            admin_key_from_config(&cfg, env).as_deref(),
+            Some("sk-infer-env")
+        );
+        cfg.server.api_key_env.clear();
+        assert_eq!(admin_key_from_config(&cfg, env), None);
+    }
+
+    fn mcp_cfg() -> AppConfig {
+        AppConfig::parse_str(
+            r#"
+[storage]
+sqlite_path = ":memory:"
+
+[[providers]]
+id = "good"
+base_url = "https://example.test/v1"
+
+[[providers.models]]
+id = "m"
+"#,
+        )
+        .expect("fixture config")
+    }
+
+    #[tokio::test]
+    async fn mcp_alias_dispatch_validates_like_the_api() {
+        let cfg = mcp_cfg();
+        let call = |args: serde_json::Value| {
+            let cfg = cfg.clone();
+            async move { execute_mcp_tool(&cfg, "vibe_router_set_alias", &args).await }
+        };
+        let out = call(serde_json::json!({"alias": "bad/name", "target": "good/m"})).await;
+        assert!(out.contains("cannot contain"), "{out}");
+        let out = call(serde_json::json!({"alias": "fast", "target": "nope/m"})).await;
+        assert!(out.contains("does not resolve"), "{out}");
+        let out = call(serde_json::json!({"alias": "  ", "target": "good/m"})).await;
+        assert!(out.contains("cannot be empty"), "{out}");
+        let out = call(serde_json::json!({"alias": "fast", "target": "good/m"})).await;
+        assert!(out.starts_with("Success"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn mcp_proxy_dispatch_validates_like_the_api() {
+        let cfg = mcp_cfg();
+        let call = |args: serde_json::Value| {
+            let cfg = cfg.clone();
+            async move { execute_mcp_tool(&cfg, "vibe_router_add_proxy", &args).await }
+        };
+        let out = call(serde_json::json!({"url": "https://93.184.216.34", "tag": "bogus"})).await;
+        assert!(out.contains("unknown proxy tag"), "{out}");
+        // Loopback is SSRF-blocked while allow_local_upstreams is off.
+        let out = call(serde_json::json!({"url": "http://127.0.0.1:9999"})).await;
+        assert!(out.contains("loopback"), "{out}");
+        let out = call(serde_json::json!({"url": "ftp://93.184.216.34"})).await;
+        assert!(out.contains("unsupported scheme"), "{out}");
+        // Public IP literal: no DNS needed, passes validation.
+        let out = call(serde_json::json!({"url": "https://93.184.216.34", "tag": "direct"})).await;
+        assert!(out.starts_with("Success"), "{out}");
+    }
+
+    #[test]
+    fn mcp_parse_error_response_shape() {
+        let v = mcp_parse_error_response("expected value");
+        assert_eq!(v["jsonrpc"], "2.0");
+        assert!(v["id"].is_null());
+        assert_eq!(v["error"]["code"], -32700);
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected value"));
     }
 }

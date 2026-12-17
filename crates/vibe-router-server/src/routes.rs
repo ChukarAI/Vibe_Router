@@ -34,9 +34,24 @@ fn bearer(auth: &str) -> Option<&str> {
 
 /// OpenAI-shaped error body.
 fn openai_error(status: StatusCode, message: &str) -> Response {
+    openai_error_code(status, message, "invalid_request")
+}
+
+fn openai_error_code(status: StatusCode, message: &str, code: &str) -> Response {
     (
         status,
-        Json(json!({"error": {"message": message, "type": "invalid_request_error"}})),
+        Json(json!({"error": {"message": message, "type": "invalid_request_error", "code": code}})),
+    )
+        .into_response()
+}
+
+/// Admin (`/api/*`) error envelope: same `error.message` / `type` /
+/// `code` shape everywhere on the admin surface, so dashboard and CLI
+/// clients parse one shape.
+fn admin_error(status: StatusCode, message: &str, err_type: &str, code: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": {"message": message, "type": err_type, "code": code}})),
     )
         .into_response()
 }
@@ -142,6 +157,45 @@ where
 /// Unix seconds, for synthesizing the `created` field OpenAI clients expect
 /// on chat completions, chunks, and model-list entries when the upstream
 /// omitted it. Never overwrites an upstream-provided value.
+/// JSON body extractor for `/api/*` admin handlers: rejections return
+/// the admin JSON envelope, not axum's plain-text default.
+pub struct AdminJson<T>(pub T);
+
+#[async_trait]
+impl<S, T> FromRequest<S> for AdminJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match axum::Json::<T>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(AdminJson(v)),
+            Err(rej) => {
+                let (status, message) = match &rej {
+                    JsonRejection::MissingJsonContentType(_) => (
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "requests must carry Content-Type: application/json".to_string(),
+                    ),
+                    JsonRejection::BytesRejection(_) => (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body exceeds the 32 MiB limit".to_string(),
+                    ),
+                    // Preserve axum's status (400 syntax, 422 data).
+                    _ => (rej.status(), format!("invalid JSON body: {rej}")),
+                };
+                Err(admin_error(
+                    status,
+                    &message,
+                    "invalid_request_error",
+                    "invalid_request",
+                ))
+            }
+        }
+    }
+}
+
 fn now_unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -353,9 +407,15 @@ pub async fn chat_completions(
                     completed: false,
                     events_sent: 0,
                     recorded_frames: Vec::new(),
+                    recording_truncated: false,
                 });
                 if let Some(key) = s_cache_key {
-                    if outcome.completed && !outcome.recorded_frames.is_empty() {
+                    // Never cache a truncated recording: it would
+                    // replay without its tail or [DONE].
+                    if outcome.completed
+                        && !outcome.recording_truncated
+                        && !outcome.recorded_frames.is_empty()
+                    {
                         state2
                             .cache
                             .put_stream(key, outcome.recorded_frames, Some(outcome.usage));
@@ -603,7 +663,10 @@ pub async fn anthropic_messages(
                                             break 'stream;
                                         }
                                     }
-                                    completed = true;
+                                    // An in-stream error payload already
+                                    // terminated the message with an error
+                                    // event: Done after it is not success.
+                                    completed = !stream_state.errored;
                                     break;
                                 }
                                 vibe_router_core::StreamEvent::Error(err) => {
@@ -713,6 +776,30 @@ pub(crate) fn check_auth(
             "Missing or invalid API key".into(),
         )))
     }
+}
+
+/// Read-only GET surfaces (`/v1/models`, `/v1/assignment`, and the
+/// same handler under `/api/assignment`) accept either an inference
+/// key or a configured admin key: the dashboard holds only the admin
+/// key, and listing models/assignments spends no inference quota.
+/// Inference endpoints (`/v1/chat/completions`, `/v1/messages`) keep
+/// requiring an inference key — an admin key alone cannot spend.
+pub(crate) fn check_auth_readonly(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    let presented = presented_key(headers);
+    if state.auth.lock().verify(presented) {
+        return None;
+    }
+    if let Some(admin) = &*state.admin_auth.lock() {
+        if admin.verify(presented) {
+            return None;
+        }
+    }
+    Some(error_response(&RouterError::Unauthorized(
+        "Missing or invalid API key".into(),
+    )))
 }
 
 /// Same check as [`check_auth`], but the failure is an Anthropic envelope
@@ -885,7 +972,7 @@ pub async fn models(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    if let Some(err) = check_auth(&state, &headers) {
+    if let Some(err) = check_auth_readonly(&state, &headers) {
         return err;
     }
     let registry = router_registry(&state);
@@ -1066,7 +1153,12 @@ fn router_registry(state: &Arc<AppState>) -> Arc<vibe_router_providers::Registry
 /// `GET /api/status` — return full payload of active providers, combos, and health metrics.
 pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let health = state.health.snapshot();
-    let cfg_auth = state.auth.lock().enabled();
+    // `auth_required` describes this admin surface: with distinct
+    // admin keys configured it is true even when inference is open.
+    // The explicit additive fields say which surface is which.
+    let inference_auth_required = state.auth.lock().enabled();
+    let admin_keys_configured = state.admin_auth.lock().is_some();
+    let admin_auth_required = admin_keys_configured || inference_auth_required;
     let registry = state.registry.clone();
     state.sqlite.flush().await;
     let totals = state.store.totals().unwrap_or_default();
@@ -1085,16 +1177,13 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         }
     }
 
+    let auto_combos: std::collections::HashSet<String> =
+        registry.auto_combo_names().into_iter().collect();
     let mut combos = Vec::new();
     for info in registry.list() {
         if info.owned_by == "combo" {
             if let Some(c) = registry.combo(&info.id) {
-                combos.push(json!({
-                    "name": c.name,
-                    "description": c.description,
-                    "models": c.models,
-                    "from_file": registry.is_file_combo(&c.name),
-                }));
+                combos.push(combo_json(&registry, &c, &auto_combos));
             }
         }
     }
@@ -1111,7 +1200,9 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
                 }),
                 "backoff_level": h.backoff_level,
                 "rpm_used": h.rpm_used,
-                "rpm_limit": h.rpm_limit,
+                // 0 means "no configured limit": null on the wire,
+                // consistent with GET /v1/models.
+                "rpm_limit": (h.rpm_limit > 0).then_some(h.rpm_limit),
                 "last_error_status": h.last_error.as_ref().map(|e| e.status),
             })
         })
@@ -1119,7 +1210,10 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
 
     Json(json!({
         "endpoint": format!("http://{}/v1", state.bind_addr),
-        "auth_required": cfg_auth,
+        "auth_required": admin_auth_required,
+        "admin_auth_required": admin_auth_required,
+        "inference_auth_required": inference_auth_required,
+        "admin_keys_configured": admin_keys_configured,
         "models_tracked": health.len(),
         "providers": providers,
         "combos": combos,
@@ -1210,6 +1304,10 @@ pub struct ProviderInput {
     pub models: Vec<RuntimeModelInput>,
     #[serde(default)]
     pub passthrough: bool,
+    /// Explicit enable/disable. Absent preserves the stored value on
+    /// update (new providers default to enabled).
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1243,7 +1341,7 @@ pub struct RuntimeModelInput {
 /// `POST /api/providers` — add or update a runtime provider.
 pub async fn api_provider_create(
     State(state): State<Arc<AppState>>,
-    Json(input): Json<ProviderInput>,
+    AdminJson(input): AdminJson<ProviderInput>,
 ) -> Response {
     let id = input.id.trim().to_string();
     if id.is_empty() {
@@ -1267,13 +1365,17 @@ pub async fn api_provider_create(
     // while the file provider serves. Remove the file provider (or
     // edit the file) to manage this id at runtime.
     if state.registry.is_file_provider(&id) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": {"message": format!(
-                "provider `{id}` is declared in the config file and cannot be overridden at runtime"
-            )}})),
-        )
-            .into_response();
+        return file_managed_error(format!(
+            "provider `{id}` is declared in the config file and cannot be overridden at runtime"
+        ));
+    }
+    // A format typo must not silently become OpenAI (config parity).
+    if let Some(format) = input.format.as_deref() {
+        if !format.trim().is_empty() && format.parse::<vibe_router_core::WireFormat>().is_err() {
+            return bad_request(&format!(
+                "unknown format `{format}` (expected `openai` or `anthropic`)"
+            ));
+        }
     }
 
     // Runtime secrets must be literals: `env:`/`file:` references would let an
@@ -1337,6 +1439,8 @@ pub async fn api_provider_create(
             })
             .collect(),
         passthrough: input.passthrough,
+        enabled: input.enabled,
+        last_health_check: None,
     };
 
     // Persist first; only publish to the live registry once durable, so a
@@ -1359,11 +1463,12 @@ pub async fn api_provider_create(
 }
 
 fn persistence_error(msg: &str) -> Response {
-    (
+    admin_error(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"error": {"message": format!("persistence failed: {msg}"), "type": "server_error"}})),
+        &format!("persistence failed: {msg}"),
+        "server_error",
+        "persistence_failed",
     )
-        .into_response()
 }
 
 /// `DELETE /api/providers/:id` — remove a runtime provider. A runtime
@@ -1376,23 +1481,56 @@ pub async fn api_provider_delete(
 ) -> Response {
     if state.registry.is_file_provider(&id) && !state.registry.runtime_provider_ids().contains(&id)
     {
-        return bad_request(&format!(
+        return file_managed_error(format!(
             "`{id}` is declared in the config file; remove it from vibe-router.toml"
         ));
+    }
+    // Delete durably first: a storage failure must surface, not be
+    // swallowed behind a 204 while the row resurrects on restart.
+    if let Err(e) = state.store.delete_provider(&id) {
+        return persistence_error(&e.to_string());
     }
     state.registry.remove_runtime_provider(&id);
     // A removed provider's declared prices stop pricing with it.
     state.refresh_declared_rates();
-    let _ = state.store.delete_provider(&id);
     // Routing changed: a cached answer for a now-removed model must not
     // survive.
     state.cache.purge();
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// One combo in an admin payload. `auto` / `origin` distinguish
+/// generated same-model auto-combos from file/runtime combos so the
+/// UI does not offer delete on a combo that would regenerate.
+fn combo_json(
+    registry: &vibe_router_providers::Registry,
+    combo: &vibe_router_core::Combo,
+    auto_combos: &std::collections::HashSet<String>,
+) -> Value {
+    let auto = auto_combos.contains(&combo.name)
+        && !registry.is_file_combo(&combo.name)
+        && !registry.runtime_combo_names().contains(&combo.name);
+    json!({
+        "name": combo.name,
+        "description": combo.description,
+        "models": combo.models,
+        "from_file": registry.is_file_combo(&combo.name),
+        "auto": auto,
+        "origin": if auto {
+            "auto"
+        } else if registry.is_file_combo(&combo.name) {
+            "file"
+        } else {
+            "runtime"
+        },
+    })
+}
+
 /// `GET /api/combos` — file and runtime combos with provenance.
 pub async fn api_combos(State(state): State<Arc<AppState>>) -> Response {
     let registry = state.registry.clone();
+    let auto_combos: std::collections::HashSet<String> =
+        registry.auto_combo_names().into_iter().collect();
     let mut out = Vec::new();
     // Merged view (what resolution sees), tagged with origin.
     for info in registry.list() {
@@ -1402,12 +1540,7 @@ pub async fn api_combos(State(state): State<Arc<AppState>>) -> Response {
         let Some(combo) = registry.combo(&info.id) else {
             continue;
         };
-        out.push(json!({
-            "name": combo.name,
-            "description": combo.description,
-            "models": combo.models,
-            "from_file": registry.is_file_combo(&combo.name),
-        }));
+        out.push(combo_json(&registry, &combo, &auto_combos));
     }
     Json(Value::Array(out)).into_response()
 }
@@ -1422,9 +1555,16 @@ pub struct ComboInput {
 
 /// `POST /api/combos` — create or replace a runtime combo. Model ids are
 /// validated against the registry so a typo fails here, not at request time.
+///
+/// Shadow policy (deliberate asymmetry): a runtime combo *may* shadow a
+/// file combo of the same name (runtime precedence is the documented
+/// override path for routing preference, and deleting the runtime
+/// combo restores the file one), while a runtime provider may not
+/// shadow a file provider (it would redirect credentials to a new
+/// base_url). Deleting a file-only provider/combo is 403 either way.
 pub async fn api_combo_create(
     State(state): State<Arc<AppState>>,
-    Json(input): Json<ComboInput>,
+    AdminJson(input): AdminJson<ComboInput>,
 ) -> Response {
     let name = input.name.trim().to_string();
     if name.is_empty() {
@@ -1450,6 +1590,9 @@ pub async fn api_combo_create(
             name: name.clone(),
             description: input.description.clone(),
             models: input.models.clone(),
+            // Server-managed: None preserves the stored created_at.
+            created_at: None,
+            updated_at: None,
         })
     {
         return persistence_error(&e.to_string());
@@ -1465,39 +1608,53 @@ pub async fn api_combo_create(
     (StatusCode::CREATED, Json(json!({"name": name}))).into_response()
 }
 
-/// `DELETE /api/combos/:name` — remove a runtime combo. File combos are not
-/// deletable here: they live in the TOML, and deleting from disk-config via
-/// an API would fight the file watcher.
+/// `DELETE /api/combos/:name` — remove a runtime combo. A file-only
+/// combo is not deletable here (403, like providers): it lives in the
+/// TOML, and deleting from disk-config via an API would fight the
+/// file watcher. A runtime shadow of a file combo deletes normally,
+/// restoring the file combo.
 pub async fn api_combo_delete(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Response {
     if state.registry.is_file_combo(&name) && !state.registry.runtime_combo_names().contains(&name)
     {
-        return bad_request(
-            "`{name}` is declared in the config file; remove it from vibe-router.toml",
-        );
+        return file_managed_error(format!(
+            "`{name}` is declared in the config file; remove it from vibe-router.toml"
+        ));
     }
-    state.registry.remove_runtime_combo(&name);
-    // Routing changed: drop cached answers so a deleted combo stops serving.
-    state.cache.purge();
+    // Durable delete first, like providers: on storage failure the
+    // combo stays live and the error surfaces.
     match state.store.delete_combo(&name) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": {"message": e.to_string()}})),
-        )
-            .into_response(),
+        Ok(_) => {
+            state.registry.remove_runtime_combo(&name);
+            // Routing changed: drop cached answers so a deleted combo
+            // stops serving.
+            state.cache.purge();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => persistence_error(&e.to_string()),
     }
 }
 
 fn bad_request(msg: &str) -> Response {
-    (
+    admin_error(
         StatusCode::BAD_REQUEST,
-        Json(json!({"error": {"message": msg}})),
+        msg,
+        "invalid_request_error",
+        "invalid_request",
     )
-        .into_response()
+}
+
+/// A file-declared entity the admin API may not override or delete:
+/// one status (403) and envelope for shadow-create and file-delete.
+fn file_managed_error(message: String) -> Response {
+    admin_error(
+        StatusCode::FORBIDDEN,
+        &message,
+        "permission_error",
+        "file_managed",
+    )
 }
 
 /// `GET /api/usage/recent?limit=N`
@@ -1537,11 +1694,7 @@ pub async fn api_usage_recent(
                 .collect();
             Json(Value::Array(data)).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": {"message": e.to_string()}})),
-        )
-            .into_response(),
+        Err(e) => persistence_error(&e.to_string()),
     }
 }
 
@@ -1558,11 +1711,7 @@ pub async fn api_usage_totals(State(state): State<Arc<AppState>>) -> Response {
             "estimated_usage_rows": t.estimated_usage_rows,
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": {"message": e.to_string()}})),
-        )
-            .into_response(),
+        Err(e) => persistence_error(&e.to_string()),
     }
 }
 
@@ -1589,7 +1738,7 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
                 "cooling": m.is_cooling(),
                 "backoff_level": m.backoff_level,
                 "rpm_used": m.rpm_used,
-                "rpm_limit": m.rpm_limit,
+                "rpm_limit": (m.rpm_limit > 0).then_some(m.rpm_limit),
                 "last_error": m.last_error.map(|e| json!({"status": e.status})),
             });
             // Backwards-compatible addition: `observed_limit` appears only
@@ -1625,7 +1774,7 @@ pub struct AliasInput {
 /// `POST /api/aliases` — register or update a virtual model alias.
 pub async fn api_alias_create(
     State(state): State<Arc<AppState>>,
-    Json(input): Json<AliasInput>,
+    AdminJson(input): AdminJson<AliasInput>,
 ) -> Response {
     let alias = input.alias.trim().to_string();
     let target = input.target.trim().to_string();
@@ -1700,7 +1849,7 @@ fn default_proxy_weight() -> u32 {
 /// `POST /api/proxies` — register a tagged proxy.
 pub async fn api_proxy_create(
     State(state): State<Arc<AppState>>,
-    Json(input): Json<ProxyInput>,
+    AdminJson(input): AdminJson<ProxyInput>,
 ) -> Response {
     let tag: vibe_router_providers::ProxyTag = match input.tag.parse() {
         Ok(t) => t,
@@ -1761,8 +1910,26 @@ pub async fn dashboard() -> Response {
     }
 }
 
-/// `GET /*path` — embedded static assets.
+/// `GET /*path` — embedded static assets. Unknown `/api/*` and
+/// `/v1/*` GETs land here (the wildcard wins over the fallback), so
+/// they answer with the JSON 404 envelope of their surface instead of
+/// the asset plain-text 404.
 pub async fn asset(Path(path): Path<String>) -> Response {
+    if let Some(rest) = path.strip_prefix("api/") {
+        return admin_error(
+            StatusCode::NOT_FOUND,
+            &format!("no such endpoint: /api/{rest}"),
+            "not_found_error",
+            "not_found",
+        );
+    }
+    if let Some(rest) = path.strip_prefix("v1/") {
+        return openai_error_code(
+            StatusCode::NOT_FOUND,
+            &format!("no such endpoint: /v1/{rest}"),
+            "not_found",
+        );
+    }
     match vibe_router_ui::get(&path) {
         Some(asset) => serve_asset(asset.data, asset.mime),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
@@ -1855,12 +2022,17 @@ pub fn router(state: Arc<AppState>) -> Router {
 async fn v1_fallback(uri: Uri) -> Response {
     let path = uri.path();
     if path.starts_with("/v1/") {
-        openai_error(StatusCode::NOT_FOUND, &format!("no such endpoint: {path}"))
-    } else {
-        (
+        openai_error_code(
             StatusCode::NOT_FOUND,
-            Json(json!({"error": {"message": format!("no such endpoint: {path}"), "type": "not_found_error"}})),
+            &format!("no such endpoint: {path}"),
+            "not_found",
         )
-            .into_response()
+    } else {
+        admin_error(
+            StatusCode::NOT_FOUND,
+            &format!("no such endpoint: {path}"),
+            "not_found_error",
+            "not_found",
+        )
     }
 }
