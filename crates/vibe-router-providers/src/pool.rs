@@ -7,6 +7,7 @@
 //!   * Dynamic key addition via API or CLI.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -17,11 +18,74 @@ use vibe_router_core::{KeySelectionStrategy, SecretRef};
 pub struct KeySlot {
     pub secret_ref: SecretRef,
     pub cooldown_until: Option<Instant>,
+    /// Proactive pacing window (upstream said `remaining == 0` until a
+    /// reset, or a stream died mid-flight). Kept separate from
+    /// `cooldown_until` on purpose, mirroring health's observed slot:
+    /// `mark_success` clears failure cooldowns, but pacing is
+    /// information about the provider's window — a stream that opens
+    /// exhausted and then completes successfully must leave the key
+    /// paced until the reset, not erase the pacing at completion.
+    /// Selection respects the later of the two slots.
+    pub pacing_until: Option<Instant>,
     pub in_flight: usize,
     pub total_calls: u64,
     pub total_429s: u64,
     pub weight: u32,
     pub consecutive_429s: u32,
+}
+
+impl KeySlot {
+    /// The later of the failure-cooldown and pacing slots, if either
+    /// is set (expired or not — callers compare against `now`).
+    pub fn blocked_until(&self) -> Option<Instant> {
+        [self.cooldown_until, self.pacing_until]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+
+    /// True while either slot is still in the future.
+    pub fn is_blocked(&self, now: Instant) -> bool {
+        self.blocked_until().is_some_and(|t| t > now)
+    }
+}
+
+/// RAII owner of one key's `in_flight` slot, taken at selection time.
+///
+/// The slot used to be released by hand — and only on the paths the
+/// author remembered: a streaming request that failed before the
+/// stream opened (429/401, header timeout, connect error) never
+/// spawned the pump that owned the release, so `in_flight` inflated
+/// forever and LeastLoaded progressively avoided exactly the keys
+/// that had failed. Cancellation and panics leaked the same way.
+/// Now the guard is the slot: whoever holds it owns the count, and
+/// dropping it — early return, cancellation, panic unwind, pump
+/// exit — releases exactly once. Ownership moves to the stream pump
+/// on a successful stream open, so LeastLoaded still sees live
+/// streams.
+pub struct InFlightGuard {
+    pool: Arc<ProviderKeyPool>,
+    idx: usize,
+}
+
+impl InFlightGuard {
+    pub fn new(pool: Arc<ProviderKeyPool>, idx: usize) -> Self {
+        Self { pool, idx }
+    }
+
+    pub fn idx(&self) -> usize {
+        self.idx
+    }
+
+    pub fn pool(&self) -> &Arc<ProviderKeyPool> {
+        &self.pool
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.pool.release_in_flight(self.idx);
+    }
 }
 
 /// Thread-safe manager for a provider's collection of API keys.
@@ -52,6 +116,7 @@ impl ProviderKeyPool {
             .map(|secret_ref| KeySlot {
                 secret_ref,
                 cooldown_until: None,
+                pacing_until: None,
                 in_flight: 0,
                 total_calls: 0,
                 total_429s: 0,
@@ -75,6 +140,7 @@ impl ProviderKeyPool {
             .map(|(secret_ref, weight)| KeySlot {
                 secret_ref,
                 cooldown_until: None,
+                pacing_until: None,
                 in_flight: 0,
                 total_calls: 0,
                 total_429s: 0,
@@ -131,7 +197,7 @@ impl ProviderKeyPool {
         self.slots
             .lock()
             .iter()
-            .filter(|s| s.cooldown_until.is_none_or(|t| now >= t))
+            .filter(|s| !s.is_blocked(now))
             .count()
     }
 
@@ -147,10 +213,10 @@ impl ProviderKeyPool {
                 if exclude.contains(&i) {
                     return None;
                 }
-                if s.cooldown_until.is_none_or(|until| now >= until) {
-                    Some(i)
-                } else {
+                if s.is_blocked(now) {
                     None
+                } else {
+                    Some(i)
                 }
             })
             .collect();
@@ -201,9 +267,10 @@ impl ProviderKeyPool {
     pub fn has_healthy_except(&self, exclude: &[usize]) -> bool {
         let slots = self.slots.lock();
         let now = Instant::now();
-        slots.iter().enumerate().any(|(i, s)| {
-            !exclude.contains(&i) && s.cooldown_until.is_none_or(|until| now >= until)
-        })
+        slots
+            .iter()
+            .enumerate()
+            .any(|(i, s)| !exclude.contains(&i) && !s.is_blocked(now))
     }
 
     /// Release an in-flight request counter for a key.
@@ -212,6 +279,11 @@ impl ProviderKeyPool {
         if let Some(slot) = slots.get_mut(idx) {
             slot.in_flight = slot.in_flight.saturating_sub(1);
         }
+    }
+
+    /// Current in-flight count for one key (monitoring and tests).
+    pub fn in_flight(&self, idx: usize) -> usize {
+        self.slots.lock().get(idx).map(|s| s.in_flight).unwrap_or(0)
     }
 
     /// Mark a key in cooldown with exponential backoff on repeated HTTP 429s.
@@ -265,13 +337,16 @@ impl ProviderKeyPool {
         let until = Instant::now() + duration;
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
-            if slot.cooldown_until.is_none_or(|t| t < until) {
-                slot.cooldown_until = Some(until);
+            if slot.pacing_until.is_none_or(|t| t < until) {
+                slot.pacing_until = Some(until);
             }
         }
     }
 
-    /// Mark a key as succeeded, clearing pending cooldown and resetting consecutive 429 backoff.
+    /// Mark a key as succeeded, clearing the failure cooldown and
+    /// resetting consecutive 429 backoff. Deliberately does NOT clear
+    /// `pacing_until`: the provider's stated window exhaustion is
+    /// still true after a successful response inside it.
     pub fn mark_success(&self, idx: usize) {
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
@@ -303,6 +378,7 @@ impl ProviderKeyPool {
             slots.push(KeySlot {
                 secret_ref,
                 cooldown_until: None,
+                pacing_until: None,
                 in_flight: 0,
                 total_calls: 0,
                 total_429s: 0,
@@ -318,7 +394,7 @@ impl ProviderKeyPool {
         let now = Instant::now();
         slots
             .iter()
-            .filter_map(|s| s.cooldown_until)
+            .filter_map(|s| s.blocked_until())
             .filter(|&t| t > now)
             .map(|t| t.duration_since(now))
             .min()
@@ -514,6 +590,43 @@ mod tests {
         // The other key is immediately selectable.
         let (idx, _) = pool.select_healthy_except(&[]).unwrap();
         assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn pacing_survives_mark_success() {
+        // Stream-open pacing (remaining == 0) used to live in
+        // cooldown_until and was erased by the pump's mark_success
+        // at completion. It now lives in its own slot.
+        let keys = vec![
+            SecretRef::Literal("k1".into()),
+            SecretRef::Literal("k2".into()),
+        ];
+        let pool = ProviderKeyPool::new(keys, KeySelectionStrategy::RoundRobin);
+        pool.mark_proactive_cooldown(0, Duration::from_secs(30));
+        pool.mark_success(0);
+        assert_eq!(pool.healthy_keys(), 1, "pacing must survive success");
+        let (idx, _) = pool.select_healthy_except(&[]).unwrap();
+        assert_eq!(idx, 1);
+        pool.release_in_flight(idx);
+        // Failure cooldown still clears on success, independently.
+        pool.mark_cooldown(1, Some(Duration::from_secs(30)));
+        assert_eq!(pool.healthy_keys(), 0);
+        pool.mark_success(1);
+        assert_eq!(pool.healthy_keys(), 1, "only the paced key stays out");
+    }
+
+    #[test]
+    fn in_flight_guard_releases_exactly_once_on_drop() {
+        let pool = Arc::new(ProviderKeyPool::new(
+            vec![SecretRef::Literal("k".into())],
+            KeySelectionStrategy::RoundRobin,
+        ));
+        let (idx, _) = pool.select_healthy_except(&[]).unwrap();
+        assert_eq!(pool.in_flight(idx), 1);
+        {
+            let _guard = InFlightGuard::new(Arc::clone(&pool), idx);
+        }
+        assert_eq!(pool.in_flight(idx), 0, "drop releases the slot");
     }
 
     #[test]

@@ -33,6 +33,20 @@ pub enum Reply {
         chunks: Vec<String>,
         silence: Option<Duration>,
     },
+    /// SSE stream carrying extra response headers (e.g. an exhausted
+    /// rate-limit window on a streaming 200).
+    SseWithHeaders {
+        chunks: Vec<String>,
+        headers: Vec<(String, String)>,
+    },
+    /// JSON reply with independent header/body delays: slow headers,
+    /// a slow-dripping body, or both (deadline-accounting tests).
+    DelayedJson {
+        status: u16,
+        body: String,
+        header_delay: Duration,
+        body_delay: Duration,
+    },
     /// Read the request, then hang without answering.
     Hang,
 }
@@ -212,6 +226,43 @@ async fn run_one(mut sock: tokio::net::TcpStream, reply: Reply) -> Vec<u8> {
                 } else {
                     let _ = sock.write_all(b"0\r\n\r\n").await;
                 }
+            }
+        }
+        Reply::SseWithHeaders { chunks, headers } => {
+            let mut head = String::from(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\ntransfer-encoding: chunked\r\n",
+            );
+            for (name, value) in &headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
+            if sock.write_all(head.as_bytes()).await.is_ok() {
+                for c in &chunks {
+                    let frame = format!("{:x}\r\n{}\r\n", c.len(), c);
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        }
+        Reply::DelayedJson {
+            status,
+            body,
+            header_delay,
+            body_delay,
+        } => {
+            tokio::time::sleep(header_delay).await;
+            let head = format!(
+                "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                reason_phrase(status),
+                body.len()
+            );
+            if sock.write_all(head.as_bytes()).await.is_ok() {
+                let _ = sock.flush().await;
+                tokio::time::sleep(body_delay).await;
+                let _ = sock.write_all(body.as_bytes()).await;
             }
         }
         Reply::Hang => {

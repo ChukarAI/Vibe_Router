@@ -95,6 +95,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         connect_timeout: timeout,
         first_chunk_timeout: timeout,
         chunk_stall_timeout: timeout,
+        deadline: None,
     }
 }
 
@@ -1033,5 +1034,535 @@ async fn anthropic_event_mentioning_message_stop_does_not_end_the_stream() {
         done_pos,
         datas.len() - 1,
         "[DONE] must be terminal: {datas:?}"
+    );
+}
+
+// ---------------------------------------------------------- batch 3: robustness
+
+fn pool_in_flight(registry: &Arc<Registry>, idx: usize) -> usize {
+    registry.provider("mock").unwrap().key_pool.in_flight(idx)
+}
+
+async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
+    for _ in 0..300 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+async fn drain_stream(events: &mut tokio::sync::mpsc::Receiver<StreamEvent>) -> Vec<StreamEvent> {
+    let mut out = Vec::new();
+    while let Some(ev) = events.recv().await {
+        let done = matches!(ev, StreamEvent::Done | StreamEvent::Error(_));
+        out.push(ev);
+        if done {
+            break;
+        }
+    }
+    out
+}
+
+/// H1: a pre-stream 429 on a streaming request used to leak the
+/// key's in_flight slot forever (the pump that owned the release
+/// never spawned).
+#[tokio::test]
+async fn pre_stream_429_streaming_releases_in_flight() {
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(429, r#"{"error":{"message":"rate limit"}}"#.into()),
+        crate::mock::Reply::Sse {
+            chunks: vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+                "data: [DONE]\n\n".into(),
+            ],
+            silence: None,
+        },
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream after rotation, got {resp:?}");
+    };
+    drain_stream(&mut events).await;
+    wait_until(
+        || pool_in_flight(&registry, 0) == 0 && pool_in_flight(&registry, 1) == 0,
+        "both in_flight slots released",
+    )
+    .await;
+}
+
+/// H1, all keys failing pre-stream: every slot comes back.
+#[tokio::test]
+async fn all_keys_429_streaming_releases_every_slot() {
+    let mock = MockUpstream::json(
+        429,
+        "Too Many Requests",
+        r#"{"error":{"message":"rate limit"}}"#,
+    )
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 429, .. }));
+    assert_eq!(pool_in_flight(&registry, 0), 0);
+    assert_eq!(pool_in_flight(&registry, 1), 0);
+}
+
+/// H1: a live stream holds its slot until the pump ends.
+#[tokio::test]
+async fn open_stream_holds_in_flight_until_pump_ends() {
+    let mock = MockUpstream::sse_then_silence(
+        vec!["data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into()],
+        Duration::from_secs(30),
+    )
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1"]));
+    let upstream = HttpUpstream::new(registry.clone());
+    let mut r = req("mock", true, Duration::from_secs(5));
+    r.chunk_stall_timeout = Duration::from_millis(300);
+    let resp = upstream.execute(r).await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    assert!(matches!(events.recv().await, Some(StreamEvent::Chunk(_))));
+    assert_eq!(
+        pool_in_flight(&registry, 0),
+        1,
+        "live stream must hold its slot (LeastLoaded sees it)"
+    );
+    // Stall timeout ends the pump; the slot comes back.
+    assert!(matches!(events.recv().await, Some(StreamEvent::Error(_))));
+    wait_until(|| pool_in_flight(&registry, 0) == 0, "slot released").await;
+}
+
+/// H1: abandoning a stream (client disconnect) releases the slot.
+#[tokio::test]
+async fn abandoned_stream_releases_in_flight() {
+    let chunks: Vec<String> = (0..100)
+        .map(|i| format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{i}\"}}}}]}}\n\n"))
+        .collect();
+    let mock = MockUpstream::sse(chunks).await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1"]));
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    // Let the pump fill the bounded channel and block on send, then
+    // disconnect: the next forward fails and the pump exits.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(pool_in_flight(&registry, 0), 1);
+    drop(events);
+    wait_until(|| pool_in_flight(&registry, 0) == 0, "slot released").await;
+}
+
+/// H2 layer (a): an abandoned canary stream releases the probe
+/// claim neutrally — the next request can probe, and the breaker
+/// is neither closed (no success seen) nor re-opened.
+#[tokio::test]
+async fn abandoned_canary_stream_releases_probe_claim() {
+    use vibe_router_core::Outcome;
+    use vibe_router_health::{CircuitState, HealthState};
+    let health = Arc::new(HealthState::with_circuit_breaker(
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        2,
+        Duration::from_millis(40),
+    ));
+    health.record("mock/m1", Outcome::fallback(500));
+    health.record("mock/m1", Outcome::fallback(500));
+    assert_eq!(health.circuit_state("mock"), CircuitState::Open);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(health.circuit_state("mock"), CircuitState::HalfOpen);
+    // Claim the canary the way the driver does.
+    assert!(health.reserve("mock/m1").is_ready());
+    assert!(!health.reserve("mock/m1").is_ready(), "single canary");
+
+    let chunks: Vec<String> = (0..100)
+        .map(|i| format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{i}\"}}}}]}}\n\n"))
+        .collect();
+    let mock = MockUpstream::sse(chunks).await;
+    let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(events); // client disconnects mid-canary
+    wait_until(
+        || health.reserve("mock/m1").is_ready(),
+        "probe claim released for the next canary",
+    )
+    .await;
+    assert_eq!(
+        health.circuit_state("mock"),
+        CircuitState::HalfOpen,
+        "neutral release: neither closed nor re-opened"
+    );
+}
+
+/// H3: key rotation is bounded by the request deadline — three
+/// keys each slow-dripping a 429 body cannot spend 3 × the drip.
+#[tokio::test]
+async fn deadline_bounds_multi_key_slow_errors() {
+    let mock = MockUpstream::sequence(vec![crate::mock::Reply::DelayedJson {
+        status: 429,
+        body: r#"{"error":{"message":"rate limit"}}"#.into(),
+        header_delay: Duration::ZERO,
+        body_delay: Duration::from_millis(150),
+    }])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+    let upstream = HttpUpstream::new(registry);
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.deadline = Some(std::time::Instant::now() + Duration::from_millis(320));
+    let started = std::time::Instant::now();
+    let _resp = upstream.execute(r).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "rotation really happened: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(430),
+        "must return near the 320ms budget, not 3x150ms of drips: {elapsed:?}"
+    );
+}
+
+/// H3: headers and body share one connect budget.
+#[tokio::test]
+async fn headers_and_body_share_connect_budget() {
+    let mock = MockUpstream::sequence(vec![crate::mock::Reply::DelayedJson {
+        status: 200,
+        body: r#"{"choices":[{"message":{"content":"hi"}}]}"#.into(),
+        header_delay: Duration::from_millis(200),
+        body_delay: Duration::from_millis(200),
+    }])
+    .await;
+    let upstream = upstream_for(&mock);
+    let started = std::time::Instant::now();
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_millis(300)))
+        .await;
+    // 200ms headers + 200ms body > 300ms shared budget: timeout.
+    // (The old code gave each phase 300ms and succeeded at ~400ms.)
+    match resp {
+        UpstreamResponse::Transport(e) => assert_eq!(e.kind, TransportErrorKind::Timeout),
+        other => panic!("expected Transport Timeout, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_millis(450));
+}
+
+/// H3: the header wait is charged against the first-chunk budget.
+#[tokio::test]
+async fn header_wait_charged_against_first_chunk_budget() {
+    let mock = MockUpstream::sequence(vec![crate::mock::Reply::DelayedJson {
+        status: 200,
+        body: "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+        header_delay: Duration::from_millis(300),
+        body_delay: Duration::from_secs(5),
+    }])
+    .await;
+    let upstream = upstream_for(&mock);
+    let mut r = req("mock", true, Duration::from_secs(5));
+    r.first_chunk_timeout = Duration::from_millis(350);
+    let started = std::time::Instant::now();
+    let resp = upstream.execute(r).await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    assert!(matches!(events.recv().await, Some(StreamEvent::Error(_))));
+    assert!(
+        started.elapsed() < Duration::from_millis(550),
+        "first-chunk budget runs from request start, not from headers: {:?}",
+        started.elapsed()
+    );
+}
+
+/// H4: redirects are not followed — a 307 surfaces as a response
+/// (failover-eligible), and the target never sees the request.
+#[tokio::test]
+async fn redirect_is_not_followed() {
+    let target = MockUpstream::json(200, "OK", OK_JSON).await;
+    let mock = MockUpstream::json_with_headers(
+        307,
+        r#"{"error":{"message":"moved"}}"#,
+        vec![("location".into(), target.url())],
+    )
+    .await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 307, .. }),
+        "3xx must surface, got {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 1);
+    assert_eq!(
+        target.request_count(),
+        0,
+        "redirect target must never receive body or credentials"
+    );
+}
+
+/// M9: an invalid secret value (stray newline from env) is a
+/// NoCredential transport error, never a panic.
+#[tokio::test]
+async fn invalid_env_secret_value_is_error_not_panic() {
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    std::env::set_var("VIBE_ROUTER_TEST_BAD_SECRET", "sk-bad\nkey");
+    let p = provider("mock", &mock.url(), "env:VIBE_ROUTER_TEST_BAD_SECRET");
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NoCredential);
+            assert!(
+                !e.message.contains("sk-bad"),
+                "secret leaked: {}",
+                e.message
+            );
+        }
+        other => panic!("expected Transport, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0);
+    std::env::remove_var("VIBE_ROUTER_TEST_BAD_SECRET");
+}
+
+/// M9: an invalid configured header name (constructed directly,
+/// bypassing config-load validation) errors instead of panicking.
+#[tokio::test]
+async fn invalid_header_name_is_error_not_panic() {
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.headers = vec![("bad header name".into(), "v".into())];
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => assert_eq!(e.kind, TransportErrorKind::Connect),
+        other => panic!("expected Transport, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0);
+}
+
+/// M1: a key whose secret is missing rotates to the next key.
+#[tokio::test]
+async fn missing_secret_key_rotates_to_good_key() {
+    std::env::remove_var("VIBE_ROUTER_TEST_MISSING_KEY_XYZ");
+    let mut mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let p = pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["env:VIBE_ROUTER_TEST_MISSING_KEY_XYZ", "sk-good"],
+    );
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "good key must serve: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(1).await, 1);
+    assert!(mock.request_text(0).await.contains("Bearer sk-good"));
+}
+
+/// M3: EOF with zero chunks is a failure verdict, not a success.
+#[tokio::test]
+async fn empty_stream_is_failure_not_success() {
+    use vibe_router_health::HealthState;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    let mock = MockUpstream::sse(vec![]).await;
+    let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Error(_))),
+        "empty stream must error, got {seen:?}"
+    );
+    wait_until(
+        || {
+            health.snapshot().iter().any(|m| {
+                m.model == "mock/m1" && m.last_error.as_ref().is_some_and(|e| e.status == 502)
+            })
+        },
+        "failure recorded in health",
+    )
+    .await;
+}
+
+/// M3: an in-stream error event is a failure verdict even when a
+/// [DONE] follows it.
+#[tokio::test]
+async fn in_stream_error_event_is_failure() {
+    use vibe_router_health::HealthState;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"error\":{\"message\":\"overloaded\",\"type\":\"server_error\"}}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ])
+    .await;
+    let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    drain_stream(&mut events).await;
+    wait_until(
+        || {
+            health.snapshot().iter().any(|m| {
+                m.model == "mock/m1" && m.last_error.as_ref().is_some_and(|e| e.status == 502)
+            })
+        },
+        "failure recorded in health",
+    )
+    .await;
+}
+
+/// M3 (documented decision): content chunks then EOF without
+/// [DONE] is Done — several providers simply close.
+#[tokio::test]
+async fn truncated_stream_with_chunks_is_done() {
+    use vibe_router_health::HealthState;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+    ])
+    .await;
+    let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(matches!(seen.last(), Some(StreamEvent::Done)), "{seen:?}");
+    wait_until(
+        || {
+            health
+                .snapshot()
+                .iter()
+                .any(|m| m.model == "mock/m1" && m.last_error.is_none() && !m.is_cooling())
+        },
+        "success recorded in health",
+    )
+    .await;
+}
+
+/// M3: an Anthropic 200 without message shape is a 502, not a
+/// fabricated empty completion.
+#[tokio::test]
+async fn anthropic_unshaped_2xx_is_502() {
+    for body in ["{}", r#"{"type":"error","error":{"message":"x"}}"#] {
+        let mock = MockUpstream::json(200, "OK", body).await;
+        let mut p = provider("mock", &mock.url(), "");
+        p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+        let resp = HttpUpstream::new(registry_for(p))
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 502, .. }),
+            "body {body} must 502, got {resp:?}"
+        );
+    }
+    // A real message shape still converts and succeeds.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"type":"message","id":"msg_1","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":3,"output_tokens":1}}"#,
+    )
+    .await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+}
+
+/// M10: stream-open pacing (remaining=0) survives the pump's
+/// success mark — the key stays paced after completion.
+#[tokio::test]
+async fn stream_remaining_zero_pacing_survives_completion() {
+    let mut mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::SseWithHeaders {
+            chunks: vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+                "data: [DONE]\n\n".into(),
+            ],
+            headers: vec![
+                ("x-ratelimit-remaining-requests".into(), "0".into()),
+                ("x-ratelimit-reset-requests".into(), "300s".into()),
+            ],
+        },
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-one", "sk-two"],
+    ));
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    drain_stream(&mut events).await;
+    wait_until(|| pool_in_flight(&registry, 0) == 0, "pump finished").await;
+    // Give the pump's success mark a beat to land, then assert the
+    // pacing was NOT erased by it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        1,
+        "exhausted key must stay paced after successful stream"
+    );
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert!(
+        mock.request_text(1).await.contains("Bearer sk-two"),
+        "next request must rotate to the unpaced key"
     );
 }

@@ -244,7 +244,11 @@ impl ProxyPool {
                         enabled: true,
                         weight: 1,
                     });
-                    tracing::info!(env = key, url = trimmed, "discovered host proxy from env");
+                    tracing::info!(
+                        env = key,
+                        url = %redact_proxy_url(trimmed),
+                        "discovered host proxy from env"
+                    );
                     break;
                 }
             }
@@ -305,6 +309,26 @@ impl ProxyPool {
             let idx = sticky_proxy_index(key_identifier, matching.len());
             Some(matching[idx].clone())
         }
+    }
+}
+
+/// Redact userinfo (`user:pass@`) from a proxy URL for logging.
+/// Proxy URLs routinely embed credentials, and the invalid-proxy /
+/// fallback paths logged the raw URL — putting the proxy password
+/// in the log file. Anything that is not recognizably
+/// `scheme://userinfo@host...` is returned unchanged; a string with
+/// an `@` before any `/` after the scheme always has its userinfo
+/// replaced, parseable or not (fail closed on the secret).
+pub(crate) fn redact_proxy_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    match authority.rfind('@') {
+        Some(at) => format!("{}://***@{}", &url[..scheme_end], &rest[at + 1..]),
+        None => url.to_string(),
     }
 }
 
@@ -399,5 +423,32 @@ mod tests {
         let list = pool.list();
         assert!(list.iter().any(|p| p.url == "http://127.0.0.1:9999"));
         std::env::remove_var("HTTPS_PROXY");
+    }
+
+    #[test]
+    fn redact_proxy_url_strips_userinfo() {
+        assert_eq!(
+            redact_proxy_url("http://user:pass@proxy.example:8080"),
+            "http://***@proxy.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5://user:pass@10.0.0.1:1080/path"),
+            "socks5://***@10.0.0.1:1080/path"
+        );
+        // No userinfo: unchanged. An @ in the path is not userinfo.
+        assert_eq!(
+            redact_proxy_url("http://proxy.example:8080"),
+            "http://proxy.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("http://proxy.example/a@b"),
+            "http://proxy.example/a@b"
+        );
+        // Unparseable garbage with userinfo still fails closed.
+        assert_eq!(
+            redact_proxy_url("ht!tp://user:pass@host"),
+            "ht!tp://***@host"
+        );
+        assert_eq!(redact_proxy_url("not a url"), "not a url");
     }
 }

@@ -10,15 +10,28 @@
 //! re-read on every call, so a rotated key is picked up without a reload.
 //!
 //! Timeout semantics:
-//!   * non-streaming: the whole response (headers + body) must arrive within
-//!     `connect_timeout`;
-//!   * streaming: `first_chunk_timeout` covers time to the first SSE byte,
-//!     `chunk_stall_timeout` the gap between subsequent chunks.
+//!   * non-streaming: headers + body share ONE `connect_timeout`
+//!     budget (they used to get a full timeout each, doubling the
+//!     worst case);
+//!   * streaming: `connect_timeout` covers headers (and a pre-stream
+//!     error body), `first_chunk_timeout` covers time from request
+//!     start to the first SSE byte — the header wait is charged
+//!     against it, not added before it — and `chunk_stall_timeout`
+//!     the gap between subsequent chunks;
+//!   * when the request carries a deadline (the client request
+//!     budget), every phase above and every key-rotation attempt is
+//!     additionally capped at the time remaining until it, so one
+//!     `execute` cannot overrun the budget by keys × timeouts.
+//!
+//! Redirects are never followed (see `default_client`): a 3xx
+//! surfaces as an ordinary upstream response for the classifier to
+//! fail over on. Following one would re-send the body and any
+//! custom-header credentials to a host the SSRF check never vetted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -31,8 +44,8 @@ use vibe_router_core::{
 use vibe_router_health::{HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
 use vibe_router_translate::SseDecoder;
 
-use crate::pool::ProviderKeyPool;
-use crate::proxy::{ProxyEntry, ProxyTag};
+use crate::pool::InFlightGuard;
+use crate::proxy::{redact_proxy_url, ProxyEntry, ProxyTag};
 use crate::Registry;
 
 /// How many buffered chunks a slow client may lag behind the upstream before
@@ -62,6 +75,12 @@ pub struct HttpUpstream {
     /// When true, runtime-authored providers may target loopback/link-local/
     /// private networks (operator opt-in for trusted local upstreams).
     allow_local_upstreams: bool,
+    /// Providers already warned about sending unauthenticated
+    /// despite an auth scheme (empty key pool). Warn once per
+    /// provider, not per request: the state is a config fact, and
+    /// per-request warnings would flood the log of a keyless setup
+    /// that works.
+    warned_keyless: Mutex<HashSet<String>>,
 }
 
 impl HttpUpstream {
@@ -76,6 +95,7 @@ impl HttpUpstream {
             proxy_clients: Mutex::new(HashMap::new()),
             health: None,
             allow_local_upstreams: false,
+            warned_keyless: Mutex::new(HashSet::new()),
         }
     }
 
@@ -128,7 +148,23 @@ impl HttpUpstream {
     /// the primary use case) and are exempt; so are deployments that opted
     /// into `allow_local_upstreams`. An unresolvable host or a slow
     /// resolver fails closed.
-    async fn runtime_target_is_blocked(&self, provider_id: &str, base_url: &str) -> bool {
+    ///
+    /// Known gap, left deliberately: when a forward proxy or the
+    /// cf-worker relay resolves the target, this check still
+    /// resolves the base host locally (it can false-block a name
+    /// only the proxy can resolve, and it cannot see what the
+    /// relay resolves to). The target host itself remains the
+    /// operator/feed-stated base URL either way — the proxy does
+    /// not get to choose a different destination — so the check
+    /// still bounds *which* host is contacted; only the final
+    /// address selection is delegated. Closing the relay-side gap
+    /// needs relay cooperation, not a local check.
+    async fn runtime_target_is_blocked(
+        &self,
+        provider_id: &str,
+        base_url: &str,
+        budget: Duration,
+    ) -> bool {
         if self.allow_local_upstreams || self.registry.is_file_provider(provider_id) {
             return false;
         }
@@ -139,8 +175,14 @@ impl HttpUpstream {
             return true;
         };
         let port = url.port_or_known_default().unwrap_or(443);
-        let lookup =
-            tokio::time::timeout(DNS_CHECK_TIMEOUT, tokio::net::lookup_host((host, port))).await;
+        // The safety check is charged against the request budget
+        // like everything else; a slow resolver must not spend time
+        // the deadline does not have.
+        let lookup = tokio::time::timeout(
+            DNS_CHECK_TIMEOUT.min(budget),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await;
         match lookup {
             Ok(Ok(addrs)) => addrs.into_iter().any(|a| is_blocked_ip(&a.ip())),
             _ => true,
@@ -149,20 +191,37 @@ impl HttpUpstream {
 
     /// A client bound to a forward proxy, cached per URL. Falls back to the
     /// direct client if the proxy URL is unusable.
+    ///
+    /// Fail-open is deliberate for now (a product decision, parked):
+    /// a typo'd proxy must not take every provider down. But it
+    /// defeats the operator's egress intent, so the log line says
+    /// so unambiguously — and the URL is redacted, because proxy
+    /// URLs routinely embed `user:pass@` and the raw URL used to
+    /// land in the log. The error text is scrubbed the same way:
+    /// reqwest errors can embed the proxy URL.
     fn client_for_proxy(&self, url: &str) -> reqwest::Client {
         let mut cache = self.proxy_clients.lock();
         if let Some(c) = cache.get(url) {
             return c.clone();
         }
+        let redacted = redact_proxy_url(url);
         let proxy = match reqwest::Proxy::all(url) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(proxy = url, "invalid proxy URL, using direct: {e}");
+                let detail = e.to_string().replace(url, &redacted);
+                tracing::warn!(
+                    proxy = %redacted,
+                    "invalid proxy URL: FAILING OPEN to a DIRECT connection (proxy bypassed): {detail}"
+                );
                 return self.client.clone();
             }
         };
         match reqwest::Client::builder()
             .pool_max_idle_per_host(8)
+            // Same no-redirect policy as the direct client: the
+            // proxy resolving the target does not make a 3xx to an
+            // unvetted host safe to follow with credentials.
+            .redirect(reqwest::redirect::Policy::none())
             .proxy(proxy)
             .build()
         {
@@ -171,7 +230,11 @@ impl HttpUpstream {
                 c
             }
             Err(e) => {
-                tracing::warn!(proxy = url, "cannot build proxy client, using direct: {e}");
+                let detail = e.to_string().replace(url, &redacted);
+                tracing::warn!(
+                    proxy = %redacted,
+                    "cannot build proxy client: FAILING OPEN to a DIRECT connection (proxy bypassed): {detail}"
+                );
                 self.client.clone()
             }
         }
@@ -216,20 +279,24 @@ impl HttpUpstream {
             // Header values may carry a secret reference (`env:VAR` / `file:path`)
             // resolved at request time, so a credential is never stored literally
             // in the registry. A missing reference simply omits the header.
+            // A reference that resolves to an *invalid* header value is
+            // an error, not an omission: silently dropping a credential
+            // header produces a confusing upstream 401, and the old
+            // code panicked in reqwest's builder instead.
             if let Some(var) = value.strip_prefix("env:") {
                 if let Ok(v) = std::env::var(var) {
-                    builder = builder.header(name, v);
+                    builder = set_header(builder, name, &v)?;
                 }
             } else if let Some(path) = value.strip_prefix("file:") {
                 if let Ok(v) = std::fs::read_to_string(path) {
-                    builder = builder.header(name, v.trim());
+                    builder = set_header(builder, name, v.trim())?;
                 }
             } else {
-                builder = builder.header(name, value);
+                builder = set_header(builder, name, value)?;
             }
         }
         if let Some(target) = relay_target {
-            builder = builder.header("X-Target-URL", target);
+            builder = set_header(builder, "X-Target-URL", target)?;
         }
 
         let (secret, scheme) = match (&provider.auth, key) {
@@ -237,6 +304,7 @@ impl HttpUpstream {
             (Auth::Bearer { .. }, Some(k)) => (resolve_secret(k)?, HeaderScheme::Bearer),
             (Auth::Bearer { key_pool }, None) => {
                 let Some(k) = key_pool.first() else {
+                    self.warn_keyless_once(&req.provider_id);
                     return Ok(builder);
                 };
                 (resolve_secret(k)?, HeaderScheme::Bearer)
@@ -249,25 +317,45 @@ impl HttpUpstream {
                 None,
             ) => {
                 let Some(k) = key_pool.first() else {
+                    self.warn_keyless_once(&req.provider_id);
                     return Ok(builder);
                 };
                 (resolve_secret(k)?, *scheme)
             }
         };
 
+        // The secret came from env/file/literal config: a stray
+        // newline or non-ASCII byte in it must be a transport error
+        // (NoCredential — this key is unusable, rotate past it),
+        // never a panic in the request task.
         match (&provider.auth, scheme) {
             (Auth::Bearer { .. }, _) => {
-                builder = builder.header("Authorization", format!("Bearer {secret}"));
+                builder = set_secret_header(builder, "Authorization", &format!("Bearer {secret}"))?;
             }
             (Auth::Header { name, .. }, HeaderScheme::Raw) => {
-                builder = builder.header(name, secret);
+                builder = set_secret_header(builder, name, &secret)?;
             }
             (Auth::Header { name, .. }, HeaderScheme::Bearer) => {
-                builder = builder.header(name, format!("Bearer {secret}"));
+                builder = set_secret_header(builder, name, &format!("Bearer {secret}"))?;
             }
             (Auth::None, _) => {}
         }
         Ok(builder)
+    }
+
+    /// Empty key pool under a Bearer/Header scheme: the request goes
+    /// out unauthenticated. Kept (keyless setups may rely on it —
+    /// some gateways accept anonymous calls), but no longer silent:
+    /// warn once per provider so the operator can tell a deliberate
+    /// keyless setup from a pool that lost its keys.
+    fn warn_keyless_once(&self, provider_id: &str) {
+        let mut warned = self.warned_keyless.lock();
+        if warned.insert(provider_id.to_string()) {
+            tracing::warn!(
+                provider = %provider_id,
+                "auth scheme configured but key pool is empty: sending request UNAUTHENTICATED"
+            );
+        }
     }
 
     async fn execute_json(
@@ -283,7 +371,14 @@ impl HttpUpstream {
             Ok(b) => b,
             Err(e) => return (UpstreamResponse::Transport(e), None),
         };
-        let sent = tokio::time::timeout(req.connect_timeout, builder.send()).await;
+        // Headers + body share one budget: the phase timeout capped
+        // at the request deadline, spent from here. The body read
+        // below gets only what the headers left over — the old code
+        // gave each a full `connect_timeout`, doubling the worst
+        // case inside one key attempt.
+        let budget = capped(req, req.connect_timeout);
+        let started = Instant::now();
+        let sent = tokio::time::timeout(budget, builder.send()).await;
         let response = match sent {
             Err(_) => {
                 return (
@@ -307,9 +402,8 @@ impl HttpUpstream {
         } else {
             MAX_UPSTREAM_ERROR_BYTES
         };
-        let text = match tokio::time::timeout(req.connect_timeout, read_capped_text(response, cap))
-            .await
-        {
+        let body_budget = budget.saturating_sub(started.elapsed());
+        let text = match tokio::time::timeout(body_budget, read_capped_text(response, cap)).await {
             Err(_) => {
                 return (
                     UpstreamResponse::Transport(transport(
@@ -345,7 +439,13 @@ impl HttpUpstream {
             // completion out of garbage) — and the server even cached it.
             // Surfacing a 502 instead lets the driver fail over.
             let shape_ok = if format == WireFormat::Anthropic {
-                body.is_object()
+                // A bare object is not a message: a 200 `{}` or
+                // `{"type":"error",...}` used to pass `is_object()`
+                // and become a fabricated empty completion booked
+                // as success. Require the message shape the
+                // converter actually reads.
+                body.get("type").and_then(|t| t.as_str()) == Some("message")
+                    || body.get("content").is_some_and(|c| c.is_array())
             } else {
                 body.get("choices")
                     .and_then(|c| c.as_array())
@@ -407,7 +507,14 @@ impl HttpUpstream {
             Ok(b) => b,
             Err(e) => return (UpstreamResponse::Transport(e), None),
         };
-        let response = match tokio::time::timeout(req.connect_timeout, builder.send()).await {
+        // Header wait is charged against both the connect budget
+        // and the first-chunk budget (time to first SSE byte from
+        // request start): the two used to run sequentially at full
+        // length, so a slow-headers stream got connect + first-chunk
+        // before any byte had to arrive.
+        let started = Instant::now();
+        let header_budget = capped(req, req.connect_timeout);
+        let response = match tokio::time::timeout(header_budget, builder.send()).await {
             Err(_) => {
                 return (
                     UpstreamResponse::Transport(transport(
@@ -425,9 +532,13 @@ impl HttpUpstream {
         // and pre-stream error paths; observe before the body moves.
         let observed = self.observe_headers(req, response.headers());
         if !(200..300).contains(&status) {
-            // An error before the first byte: bound the body read, then classify.
+            // An error before the first byte: the error body shares
+            // the connect budget the headers already spent, then
+            // classify. (A slow-dripping error body per key is how
+            // rotation used to multiply past the request budget.)
+            let body_budget = header_budget.saturating_sub(started.elapsed());
             let text = match tokio::time::timeout(
-                req.connect_timeout,
+                body_budget,
                 read_capped_text(response, MAX_UPSTREAM_ERROR_BYTES),
             )
             .await
@@ -449,11 +560,30 @@ impl HttpUpstream {
             );
         }
 
+        // What is left of the first-chunk budget after the header
+        // wait, also capped at the request deadline. Zero means the
+        // budget was spent getting headers: surface a timeout the
+        // driver can fail over on instead of opening a stream that
+        // is already out of budget. (The completion guard drops
+        // here, releasing the in-flight slot.)
+        let first_chunk_budget = capped(
+            req,
+            req.first_chunk_timeout.saturating_sub(started.elapsed()),
+        );
+        if first_chunk_budget.is_zero() {
+            return (
+                UpstreamResponse::Transport(transport(
+                    TransportErrorKind::Timeout,
+                    "upstream headers arrived but the first-chunk budget was already spent",
+                )),
+                observed,
+            );
+        }
         let (tx, rx) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(pump_stream(
             response,
             tx,
-            req.first_chunk_timeout,
+            first_chunk_budget,
             req.chunk_stall_timeout,
             format,
             req.model.clone(),
@@ -522,6 +652,15 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
     )
 }
 
+/// A key whose secret cannot be resolved or cannot be sent
+/// (missing env var, unreadable file, invalid header bytes).
+fn is_no_credential(resp: &UpstreamResponse) -> bool {
+    matches!(
+        resp,
+        UpstreamResponse::Transport(e) if e.kind == TransportErrorKind::NoCredential
+    )
+}
+
 /// A stable identifier for sticky proxy affinity, derived from the credential.
 fn secret_identifier(secret: &SecretRef) -> String {
     match secret {
@@ -550,7 +689,11 @@ impl UpstreamClient for HttpUpstream {
         // provider's hostname is re-resolved immediately before connect.
         // File providers are operator-trusted and exempt.
         if self
-            .runtime_target_is_blocked(&provider.id, &provider.transport.base_url)
+            .runtime_target_is_blocked(
+                &provider.id,
+                &provider.transport.base_url,
+                remaining_budget(&req).unwrap_or(DNS_CHECK_TIMEOUT),
+            )
             .await
         {
             return UpstreamResponse::Transport(transport(
@@ -603,7 +746,7 @@ impl UpstreamClient for HttpUpstream {
             // belongs in health (it used to be booked as a success at open).
             let completion = if req.stream {
                 Some(Arc::new(StreamCompletion {
-                    pool: None,
+                    guard: None,
                     health: self.health.clone(),
                     model: format!("{}/{}", req.provider_id, req.model),
                     failure_cooldown: Duration::from_secs(60),
@@ -642,6 +785,21 @@ impl UpstreamClient for HttpUpstream {
         let mut last_key_error: Option<UpstreamResponse> = None;
 
         loop {
+            // The rotation loop itself is deadline-bound: without
+            // this, N keys each slow-dripping an error body spent
+            // N × timeouts inside one driver attempt and failover
+            // never got its chance inside the budget. Per-key phase
+            // timeouts are capped at the remaining budget inside
+            // execute_json/execute_stream; this check stops starting
+            // a fresh key with nothing left.
+            if remaining_budget(&req).is_some_and(|r| r.is_zero()) {
+                return last_key_error.unwrap_or_else(|| {
+                    UpstreamResponse::Transport(transport(
+                        TransportErrorKind::Timeout,
+                        "request budget exhausted before key attempt",
+                    ))
+                });
+            }
             let Some((idx, secret_ref)) = provider.key_pool.select_healthy_except(&attempted)
             else {
                 return last_key_error.unwrap_or_else(|| {
@@ -652,6 +810,13 @@ impl UpstreamClient for HttpUpstream {
                 });
             };
             attempted.push(idx);
+            // RAII slot owner from selection on: dropped at the end
+            // of this iteration for non-streaming, transferred to
+            // the pump (inside StreamCompletion) for a stream that
+            // opens, and dropped with the completion on every
+            // pre-stream failure / cancellation / panic path. The
+            // hand-released version leaked on exactly those paths.
+            let guard = InFlightGuard::new(Arc::clone(&provider.key_pool), idx);
 
             let proxy = self
                 .registry
@@ -661,15 +826,18 @@ impl UpstreamClient for HttpUpstream {
             // For streams the outcome is reported by the pump when the
             // stream ends, not at open — and the pump owns the in-flight
             // slot until then, so LeastLoaded sees live streams.
-            let completion = if req.stream {
-                Some(Arc::new(StreamCompletion {
-                    pool: Some((Arc::clone(&provider.key_pool), idx)),
-                    health: self.health.clone(),
-                    model: format!("{}/{}", req.provider_id, req.model),
-                    failure_cooldown: provider.key_pool.default_cooldown(),
-                }))
+            let (completion, _held_guard) = if req.stream {
+                (
+                    Some(Arc::new(StreamCompletion {
+                        guard: Some(guard),
+                        health: self.health.clone(),
+                        model: format!("{}/{}", req.provider_id, req.model),
+                        failure_cooldown: provider.key_pool.default_cooldown(),
+                    })),
+                    None,
+                )
             } else {
-                None
+                (None, Some(guard))
             };
             let (resp, observed) = self
                 .run_once(
@@ -682,9 +850,6 @@ impl UpstreamClient for HttpUpstream {
                     completion,
                 )
                 .await;
-            if !req.stream {
-                provider.key_pool.release_in_flight(idx);
-            }
 
             if is_rate_limited(&resp) {
                 // Server-guided cooldown: when the 429 carries a valid
@@ -713,6 +878,26 @@ impl UpstreamClient for HttpUpstream {
                     provider = %provider.id,
                     key_index = idx,
                     "upstream auth fault (401/403): key retired, retrying with next key"
+                );
+                last_key_error = Some(resp);
+                continue;
+            }
+
+            if is_no_credential(&resp) {
+                // This key's secret cannot be resolved (stale env
+                // reference, unreadable secret file, invalid header
+                // bytes). That is a per-key fault exactly like
+                // 401/403 — rotate to the next key instead of
+                // downing the whole provider. No cooldown: the
+                // failure is local and instant (no network spent),
+                // env secrets are re-read per request so setting
+                // the variable heals the key immediately, and a
+                // cooldown would mask the specific missing-secret
+                // message behind a generic "all keys cooling".
+                tracing::warn!(
+                    provider = %provider.id,
+                    key_index = idx,
+                    "key secret unusable, retrying with next key"
                 );
                 last_key_error = Some(resp);
                 continue;
@@ -809,10 +994,81 @@ async fn pump_stream(
         match outcome {
             PumpOutcome::Done => c.success(),
             PumpOutcome::Failed { timeout } => c.failure(timeout),
-            PumpOutcome::Abandoned => {}
+            // Client went away: no health verdict — but a half-open
+            // canary claim must not strand, so release it neutrally.
+            PumpOutcome::Abandoned => c.neutral(),
         }
-        c.release();
+        // The in-flight guard inside `completion` releases the slot
+        // when this Arc drops at the end of the pump task.
     }
+}
+
+/// What the pump has actually seen, for the terminal verdict.
+///
+/// EOF used to mean `Done` unconditionally: a provider that
+/// accepted and immediately closed, or sent an in-stream error
+/// event, was booked as a health Success with the breaker closed —
+/// a dead provider looked perfectly healthy and kept winning
+/// failover. The verdict now requires evidence:
+///   * an in-stream error event is a failure, whatever follows;
+///   * zero content chunks and no terminal marker
+///     (`[DONE]` / `message_stop`) is a failure;
+///   * some content chunks then EOF without a terminal marker is
+///     `Done`: several OpenAI-shaped providers simply close after
+///     the last chunk, and punishing that would cool healthy
+///     providers for a wire quirk. The client already has the
+///     content either way.
+#[derive(Default)]
+struct StreamVerdict {
+    content_chunks: usize,
+    saw_terminal: bool,
+    saw_error: bool,
+}
+
+impl StreamVerdict {
+    fn observe(&mut self, format: WireFormat, event: Option<&str>, data: &str) {
+        if format == WireFormat::Anthropic {
+            match event {
+                Some("message_stop") => self.saw_terminal = true,
+                Some("error") => self.saw_error = true,
+                Some("content_block_start" | "content_block_delta") => {
+                    self.content_chunks += 1;
+                }
+                _ => {
+                    // No event field: fall back to the payload type.
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                        match v.get("type").and_then(|t| t.as_str()) {
+                            Some("message_stop") => self.saw_terminal = true,
+                            Some("error") => self.saw_error = true,
+                            Some("content_block_start" | "content_block_delta") => {
+                                self.content_chunks += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if data.trim() == "[DONE]" {
+            self.saw_terminal = true;
+        } else if is_error_payload(data) {
+            self.saw_error = true;
+        } else {
+            self.content_chunks += 1;
+        }
+    }
+
+    fn is_failure(&self) -> bool {
+        self.saw_error || (self.content_chunks == 0 && !self.saw_terminal)
+    }
+}
+
+/// An OpenAI-shaped in-stream error event: a JSON object whose
+/// top-level `error` is present and non-null.
+fn is_error_payload(data: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .is_some_and(|e| !e.is_null())
 }
 
 async fn pump_stream_inner(
@@ -825,6 +1081,7 @@ async fn pump_stream_inner(
 ) -> PumpOutcome {
     let mut decoder = SseDecoder::default();
     let mut anth_stream = vibe_router_translate::AnthropicToOpenAiStream::new(model);
+    let mut verdict = StreamVerdict::default();
     let mut first = true;
     loop {
         let budget = if first {
@@ -855,6 +1112,7 @@ async fn pump_stream_inner(
         };
         first = false;
         for ev in decoder.push(&chunk) {
+            verdict.observe(format, ev.event.as_deref(), &ev.data);
             if format == WireFormat::Anthropic {
                 // The event type is parsed from the SSE `event:` field,
                 // not substring-matched: a `message_stop` inside a text
@@ -873,7 +1131,13 @@ async fn pump_stream_inner(
                         return PumpOutcome::Abandoned;
                     }
                     let _ = tx.send(StreamEvent::Done).await;
-                    return PumpOutcome::Done;
+                    // Terminal marker, but an error event earlier in
+                    // the stream still makes the verdict a failure.
+                    return if verdict.saw_error {
+                        PumpOutcome::Failed { timeout: false }
+                    } else {
+                        PumpOutcome::Done
+                    };
                 }
             } else if forward(&tx, ev.data).await.is_err() {
                 return PumpOutcome::Abandoned;
@@ -889,6 +1153,7 @@ async fn pump_stream_inner(
         }
     }
     for ev in decoder.finish() {
+        verdict.observe(format, ev.event.as_deref(), &ev.data);
         if format == WireFormat::Anthropic {
             for openai_chunk in anth_stream.push(&ev.data) {
                 if forward(&tx, openai_chunk).await.is_err() {
@@ -899,15 +1164,33 @@ async fn pump_stream_inner(
             return PumpOutcome::Abandoned;
         }
     }
-    if format == WireFormat::Anthropic {
+    if format == WireFormat::Anthropic && verdict.content_chunks > 0 {
         // The terminal usage chunk is normally emitted on `message_stop`;
         // when the upstream closes without one, emit it here so the usage
-        // is not silently lost.
+        // is not silently lost. Skipped for an empty stream: there is
+        // no completion to attach usage to.
         for openai_chunk in anth_stream.finish() {
             if forward(&tx, openai_chunk).await.is_err() {
                 return PumpOutcome::Abandoned;
             }
         }
+    }
+    if verdict.is_failure() {
+        if verdict.content_chunks == 0 && !verdict.saw_terminal && !verdict.saw_error {
+            // The client received nothing at all: say so, instead of
+            // a clean Done over an empty completion. (When an error
+            // event was forwarded verbatim, the client already has
+            // the provider's own error payload; only the health
+            // verdict changes.)
+            let _ = tx
+                .send(StreamEvent::Error(
+                    "upstream stream ended without any content".to_string(),
+                ))
+                .await;
+        } else {
+            let _ = tx.send(StreamEvent::Done).await;
+        }
+        return PumpOutcome::Failed { timeout: false };
     }
     let _ = tx.send(StreamEvent::Done).await;
     PumpOutcome::Done
@@ -915,6 +1198,67 @@ async fn pump_stream_inner(
 
 async fn forward(tx: &mpsc::Sender<StreamEvent>, data: String) -> Result<(), ()> {
     tx.send(StreamEvent::Chunk(data)).await.map_err(|_| ())
+}
+
+/// Set a header fallibly. `RequestBuilder::header` panics on an
+/// invalid name/value; configured names, env/file-resolved values,
+/// and secrets are all operator-controlled strings that were never
+/// validated on this path, so one bad byte crashed the request task
+/// (and leaked the in-flight slot and canary claim with it).
+/// Configured-header failures are Connect-class (the request cannot
+/// be built as configured); secret failures are NoCredential (this
+/// key is unusable — the pool rotates past it like a missing env
+/// var). Error messages name the header, never the value.
+fn set_header(
+    builder: reqwest::RequestBuilder,
+    name: &str,
+    value: &str,
+) -> Result<reqwest::RequestBuilder, TransportError> {
+    set_header_as(builder, name, value, TransportErrorKind::Connect)
+}
+
+fn set_secret_header(
+    builder: reqwest::RequestBuilder,
+    name: &str,
+    value: &str,
+) -> Result<reqwest::RequestBuilder, TransportError> {
+    set_header_as(builder, name, value, TransportErrorKind::NoCredential)
+}
+
+fn set_header_as(
+    builder: reqwest::RequestBuilder,
+    name: &str,
+    value: &str,
+    kind: TransportErrorKind,
+) -> Result<reqwest::RequestBuilder, TransportError> {
+    let name_parsed = reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+        transport(
+            kind,
+            format!("invalid header name `{name}` in provider config"),
+        )
+    })?;
+    let value_parsed = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+        transport(
+            kind,
+            format!("value for header `{name}` is not a valid HTTP header value (check the secret/config for stray newlines or non-ASCII bytes)"),
+        )
+    })?;
+    Ok(builder.header(name_parsed, value_parsed))
+}
+
+/// Time left until the request deadline, if one was set. `Some(0)`
+/// means the budget is already spent.
+fn remaining_budget(req: &UpstreamRequest) -> Option<Duration> {
+    req.deadline
+        .map(|d| d.saturating_duration_since(Instant::now()))
+}
+
+/// A phase timeout capped at the remaining request budget.
+fn capped(req: &UpstreamRequest, phase: Duration) -> Duration {
+    match remaining_budget(req) {
+        Some(remaining) => phase.min(remaining),
+        None => phase,
+    }
 }
 
 fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
@@ -1024,10 +1368,16 @@ enum PumpOutcome {
 /// down, never tripped the breaker, and looked healthy while storage
 /// recorded a 502. The pump now owns the verdict instead: `Done` reports
 /// success, `Failed` reports a transient failure (timeout, or a 502
-/// fallback), and `Abandoned` reports nothing. The slot is released on
-/// every exit path, so LeastLoaded finally sees live streams.
+/// fallback), and `Abandoned` reports no verdict (it only releases a
+/// half-open canary claim neutrally). The in-flight slot is owned by
+/// an RAII guard inside the completion, so it is released on every
+/// exit path — including pre-stream failures that never spawn the
+/// pump — and LeastLoaded sees live streams.
 struct StreamCompletion {
-    pool: Option<(Arc<ProviderKeyPool>, usize)>,
+    /// RAII in-flight slot owner. Dropping the completion — pump
+    /// exit, pre-stream failure, cancellation — releases the slot
+    /// exactly once. `None` for pool-less providers.
+    guard: Option<InFlightGuard>,
     health: Option<Arc<HealthState>>,
     model: String,
     failure_cooldown: Duration,
@@ -1038,8 +1388,11 @@ impl StreamCompletion {
         if let Some(health) = &self.health {
             health.record(&self.model, Outcome::Success);
         }
-        if let Some((pool, idx)) = &self.pool {
-            pool.mark_success(*idx);
+        if let Some(guard) = &self.guard {
+            // Clears the failure cooldown only; a pacing window
+            // applied at stream open (remaining == 0) survives in
+            // its separate slot until the provider's reset.
+            guard.pool().mark_success(guard.idx());
         }
     }
 
@@ -1054,16 +1407,25 @@ impl StreamCompletion {
                 },
             );
         }
-        if let Some((pool, idx)) = &self.pool {
+        if let Some(guard) = &self.guard {
             // Pace, don't punish: the key cools for the default window
-            // without counting as a 429.
-            pool.mark_proactive_cooldown(*idx, self.failure_cooldown);
+            // without counting as a 429. No escalation counter here
+            // (unlike 429 backoff): repeated mid-stream deaths pace
+            // the same default window each time, and the circuit
+            // breaker is the escalation mechanism for a provider
+            // that keeps dying. Left as-is deliberately.
+            guard
+                .pool()
+                .mark_proactive_cooldown(guard.idx(), self.failure_cooldown);
         }
     }
 
-    fn release(&self) {
-        if let Some((pool, idx)) = &self.pool {
-            pool.release_in_flight(*idx);
+    /// Client disconnected: no success/failure verdict, but release
+    /// a half-open canary claim so the provider is not stranded in
+    /// HalfOpen until the probe lease expires.
+    fn neutral(&self) {
+        if let Some(health) = &self.health {
+            health.release_probe(&self.model);
         }
     }
 }
@@ -1137,9 +1499,22 @@ fn truncate_text(s: &str) -> String {
 
 /// Shared client builder: one pool, no implicit timeouts (budgets are enforced
 /// explicitly at every await).
+///
+/// Redirects are NOT followed. The SSRF check vets only the
+/// configured base URL's host; reqwest's default policy would
+/// follow a 307/308 to any host with the POST body, and while it
+/// strips `Authorization` cross-host, custom header auth
+/// (`x-api-key`, configured headers) is not in its sensitive list
+/// and would be forwarded to the redirect target. A 3xx now
+/// surfaces as an ordinary upstream response: the classifier treats
+/// it as a transient fallback, so the driver fails over instead of
+/// silently re-sending credentials somewhere unvetted. Providers
+/// that legitimately redirect (http→https, trailing slash) must be
+/// configured at their final URL.
 pub fn default_client() -> reqwest::Client {
     reqwest::Client::builder()
         .pool_max_idle_per_host(8)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client")
 }

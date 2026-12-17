@@ -323,6 +323,16 @@ where
         let (provider, upstream_model) = match split_model(&cand.model) {
             Some(parts) => parts,
             None => {
+                // The reservation may have claimed the half-open
+                // canary; record a neutral client-error outcome so
+                // the claim is released. Returning without recording
+                // stranded the probe forever (provider stuck in
+                // HalfOpen, every later request refused). A 404
+                // client error cools nothing down and does not count
+                // toward the breaker — the candidate string is
+                // malformed, the provider was never contacted.
+                self.health
+                    .record(cand, Outcome::ClientError { status: 404 });
                 return Err(AttemptFailure {
                     status: 404,
                     err: RouterError::ModelNotFound {
@@ -342,17 +352,22 @@ where
             obj.remove("_vibe_retry");
         }
 
-        // Bound this attempt by the remaining request budget so a slow upstream
-        // cannot overrun the client's total deadline.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let req = UpstreamRequest {
+        // The request carries the absolute deadline; the transport
+        // caps each phase (key rotation, headers+body, headers+
+        // first chunk) at what remains. Per-attempt timeouts are
+        // recomputed inside the retry loop below — freezing them
+        // here gave every same-candidate retry a fresh full timeout
+        // starting after the previous failure, overrunning the
+        // budget by retries × timeout.
+        let mut req = UpstreamRequest {
             provider_id: provider.to_string(),
             model: upstream_model.to_string(),
             body: upstream_body,
             stream,
-            connect_timeout: self.policy.connect_timeout.min(remaining),
-            first_chunk_timeout: self.policy.first_chunk_timeout.min(remaining),
+            connect_timeout: self.policy.connect_timeout,
+            first_chunk_timeout: self.policy.first_chunk_timeout,
             chunk_stall_timeout: self.policy.chunk_stall_timeout,
+            deadline: Some(deadline),
         };
 
         let mut failures = 0u32;
@@ -374,6 +389,9 @@ where
                 break;
             }
 
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            req.connect_timeout = self.policy.connect_timeout.min(remaining);
+            req.first_chunk_timeout = self.policy.first_chunk_timeout.min(remaining);
             let response = self.upstream.execute(req.clone()).await;
             match classify_response(&response) {
                 ResponseClass::Ok => {

@@ -95,6 +95,8 @@ impl ModelRegistry for MapRegistry {
 pub struct ScriptedUpstream {
     scripts: Mutex<HashMap<String, Vec<Script>>>,
     pub calls: AtomicUsize,
+    /// The connect_timeout each execute() was handed, in order.
+    pub seen_connect_timeouts: Mutex<Vec<Duration>>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +110,7 @@ impl ScriptedUpstream {
         Self {
             scripts: Mutex::new(scripts),
             calls: AtomicUsize::new(0),
+            seen_connect_timeouts: Mutex::new(Vec::new()),
         }
     }
 
@@ -126,6 +129,7 @@ impl ScriptedUpstream {
 impl UpstreamClient for ScriptedUpstream {
     async fn execute(&self, req: UpstreamRequest) -> UpstreamResponse {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen_connect_timeouts.lock().push(req.connect_timeout);
         match self.next(&req.model) {
             Script::Json(status, body) => UpstreamResponse::Json {
                 status,
@@ -775,4 +779,94 @@ async fn latency_ordering_never_reorders_a_direct_request() {
     );
     let routed = route_ok(&r).await;
     assert_eq!(routed.provider, "p");
+}
+
+/// H2 layer (b): a malformed candidate that claimed the half-open
+/// canary records an outcome, so the probe is not stranded.
+#[tokio::test]
+async fn malformed_candidate_releases_half_open_canary() {
+    use vibe_router_core::Outcome;
+    use vibe_router_health::{CircuitState, HealthState};
+    let health = Arc::new(HealthState::with_circuit_breaker(
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        2,
+        Duration::from_millis(40),
+    ));
+    // Trip the breaker for the malformed candidate's "provider"
+    // (the whole string, since it has no slash).
+    health.record("malformed", Outcome::fallback(500));
+    health.record("malformed", Outcome::fallback(500));
+    assert_eq!(health.circuit_state("malformed"), CircuitState::Open);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(health.circuit_state("malformed"), CircuitState::HalfOpen);
+
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["malformed".to_string(), "p/m".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::Json(200, ok_body("m"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream,
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.expect("failover must succeed");
+    assert_eq!(routed.provider, "p");
+    // The canary claim was released by the recorded outcome: a new
+    // reserve for that provider is admitted as the next probe.
+    assert!(
+        health.reserve("malformed/x").is_ready(),
+        "probe claim must not be stranded by the malformed candidate"
+    );
+    assert_eq!(health.circuit_state("malformed"), CircuitState::HalfOpen);
+}
+
+/// H3: same-candidate retries recompute the timeout from the
+/// remaining budget instead of reusing the frozen first-attempt
+/// value.
+#[tokio::test]
+async fn retry_recomputes_timeout_from_remaining_budget() {
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::Json(200, ok_body("m")),
+        ],
+    );
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let policy = Policy {
+        request_budget: Duration::from_millis(300),
+        connect_timeout: Duration::from_secs(10),
+        ..Policy::default()
+    };
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        policy,
+    );
+    let _ = route_ok(&r).await;
+    let seen = upstream.seen_connect_timeouts.lock().clone();
+    assert_eq!(seen.len(), 2, "one retry: {seen:?}");
+    assert!(
+        seen[0] <= Duration::from_millis(300),
+        "first attempt capped at budget: {seen:?}"
+    );
+    assert!(
+        seen[1] < seen[0],
+        "retry timeout recomputed from remaining, not frozen: {seen:?}"
+    );
 }

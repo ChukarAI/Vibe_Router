@@ -31,7 +31,7 @@ mod http;
 pub use http::HttpUpstream;
 
 pub mod pool;
-pub use pool::{KeySlot, ProviderKeyPool};
+pub use pool::{InFlightGuard, KeySlot, ProviderKeyPool};
 
 pub mod proxy;
 pub use proxy::{

@@ -7,7 +7,7 @@
 //! second implementation registered by provider id — the extension point
 //! stays open without the core knowing about it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -29,6 +29,17 @@ pub struct UpstreamRequest {
     pub first_chunk_timeout: Duration,
     /// Abort if chunks stall mid-stream for longer than this.
     pub chunk_stall_timeout: Duration,
+    /// Absolute end of the client request's total budget, when the
+    /// caller enforces one. The transport caps every phase (each key
+    /// attempt in a rotation, headers + body together, headers +
+    /// first streamed chunk) at the time remaining until this
+    /// instant, so one `execute` cannot overrun the budget by
+    /// multiplying per-attempt timeouts. `None` = only the
+    /// per-phase timeouts above apply. A stream that has *opened*
+    /// inside the budget is not killed at the deadline — the
+    /// deadline bounds getting to first byte, not generation time
+    /// (the stall timeout governs that).
+    pub deadline: Option<Instant>,
 }
 
 /// Token accounting extracted from a completed response.

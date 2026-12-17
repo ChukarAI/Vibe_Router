@@ -158,6 +158,37 @@ impl RouterConfig {
                     }
                 }
             }
+            // Static header names/values must be valid HTTP field
+            // syntax. reqwest's builder *panics* on an invalid
+            // header, so a typo here used to crash every request
+            // task for this provider instead of failing config load.
+            // Values carrying a secret reference (`env:`/`file:`) are
+            // resolved at request time and validated there; literal
+            // values are fully known now, so check them now. The
+            // custom auth header name is static too.
+            for (name, value) in &p.headers {
+                if !valid_header_name(name) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` declares invalid header name `{name}`",
+                        p.id
+                    )));
+                }
+                let is_ref = value.starts_with("env:") || value.starts_with("file:");
+                if !is_ref && !valid_header_value(value) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` header `{name}` has a value that is not a valid HTTP header value",
+                        p.id
+                    )));
+                }
+            }
+            if let AuthScheme::Custom { header_name } = &p.auth.scheme {
+                if !valid_header_name(header_name) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` declares invalid auth header name `{header_name}`",
+                        p.id
+                    )));
+                }
+            }
         }
         // A zero timeout, budget, cooldown, or limit is never a sane
         // explicit value: budget 0 would 504 every request, limit 0 would
@@ -300,6 +331,41 @@ impl RouterConfig {
         let known = self.known_models();
         self.model_known(qualified, &known)
     }
+}
+
+/// RFC 9110 `token`: the only legal header-name characters.
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Header values may carry visible ASCII, spaces, tabs, and obs-text
+/// (bytes >= 0x80); other control characters (notably CR/LF) are
+/// illegal and are what reqwest panics on. Mirrors the `http`
+/// crate's `HeaderValue` acceptance without depending on it here.
+fn valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
 }
 
 fn default_error_rules() -> Vec<ErrorRule> {
@@ -1094,6 +1160,47 @@ id = "gpt-plain"
             cfg.providers[0].model_specs()[0].effort_levels,
             Some(vec!["low".to_string(), "high".to_string()])
         );
+    }
+
+    #[test]
+    fn invalid_header_name_is_a_config_error() {
+        let toml = r#"
+[[providers]]
+id = "openai"
+base_url = "https://api.openai.com/v1/chat/completions"
+headers = [["bad header", "v"]]
+[[providers.models]]
+id = "gpt-x"
+"#;
+        let err = RouterConfig::parse_str(toml).expect_err("must reject");
+        assert!(
+            err.to_string().contains("invalid header name"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn invalid_literal_header_value_is_a_config_error() {
+        // A literal value with a control character would panic
+        // reqwest's builder at request time; reject at load.
+        // (env:/file: references are validated when resolved.)
+        let toml = "[[providers]]\nid = \"openai\"\nbase_url = \"https://x.invalid\"\nheaders = [[\"x-a\", \"a\\u0001b\"]]\n[[providers.models]]\nid = \"gpt-x\"\n";
+        let err = RouterConfig::parse_str(toml).expect_err("must reject");
+        assert!(
+            err.to_string().contains("not a valid HTTP header value"),
+            "unexpected error: {err}"
+        );
+        // A secret reference is not a literal: it parses fine here
+        // and is validated at request time.
+        let toml = r#"
+[[providers]]
+id = "openai"
+base_url = "https://api.openai.com/v1/chat/completions"
+headers = [["x-api-key", "env:MY_KEY"]]
+[[providers.models]]
+id = "gpt-x"
+"#;
+        RouterConfig::parse_str(toml).expect("env reference header is valid config");
     }
 
     #[test]

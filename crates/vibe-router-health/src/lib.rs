@@ -59,6 +59,19 @@ pub struct CircuitBreaker {
     /// True while a single HALF_OPEN canary probe is in flight. Only one probe
     /// is allowed at a time so a recovering provider is not flooded.
     pub half_open_probe: bool,
+    /// When the current probe was claimed. The claim is a lease, not
+    /// a lock: it is normally cleared by the probe recording an
+    /// outcome (or a neutral release), but several exit paths record
+    /// nothing — an abandoned canary stream, a cancelled `route()`,
+    /// a canary that keepalives forever — and a claim with no expiry
+    /// stranded the provider in HalfOpen until restart. After
+    /// `probe_lease` the claim is stealable by the next reserve.
+    pub half_open_probe_since: Option<Instant>,
+    /// How long a probe claim may live before it is stealable:
+    /// `max(recovery_cooldown, 60s)` — long enough that a healthy
+    /// canary (bounded by the request budget) is never pre-empted in
+    /// normal operation, short enough that a stranded claim heals.
+    pub probe_lease: Duration,
 }
 
 impl CircuitBreaker {
@@ -71,7 +84,36 @@ impl CircuitBreaker {
             recovery_cooldown,
             last_latency_ms: None,
             half_open_probe: false,
+            half_open_probe_since: None,
+            probe_lease: recovery_cooldown.max(Duration::from_secs(60)),
         }
+    }
+
+    /// Claim the single canary slot, stamping the lease start.
+    fn claim_probe(&mut self) {
+        self.half_open_probe = true;
+        self.half_open_probe_since = Some(Instant::now());
+    }
+
+    /// Release the canary claim without a verdict.
+    fn release_probe_claim(&mut self) {
+        self.half_open_probe = false;
+        self.half_open_probe_since = None;
+    }
+
+    /// Instant at which the current claim becomes stealable, if any.
+    fn probe_lease_expiry(&self) -> Option<Instant> {
+        if self.half_open_probe {
+            self.half_open_probe_since
+                .map(|since| since + self.probe_lease)
+        } else {
+            None
+        }
+    }
+
+    /// True when a probe is claimed and its lease has not expired.
+    fn probe_active(&self, now: Instant) -> bool {
+        self.probe_lease_expiry().is_some_and(|expiry| now < expiry)
     }
 
     pub fn current_state(&mut self) -> CircuitState {
@@ -90,7 +132,7 @@ impl CircuitBreaker {
             CircuitState::Closed => true,
             // A single canary at a time: once a probe is in flight, further
             // requests step aside until it records an outcome.
-            CircuitState::HalfOpen => !self.half_open_probe,
+            CircuitState::HalfOpen => !self.probe_active(Instant::now()),
             CircuitState::Open => false,
         }
     }
@@ -99,14 +141,14 @@ impl CircuitBreaker {
         self.consecutive_failures = 0;
         self.state = CircuitState::Closed;
         self.tripped_until = None;
-        self.half_open_probe = false;
+        self.release_probe_claim();
         if let Some(lat) = latency_ms {
             self.last_latency_ms = Some(lat);
         }
     }
 
     pub fn record_failure(&mut self, is_5xx_or_timeout: bool) {
-        self.half_open_probe = false;
+        self.release_probe_claim();
         if is_5xx_or_timeout {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             if self.consecutive_failures >= self.failure_threshold {
@@ -244,15 +286,24 @@ impl HealthState {
             CircuitState::Open => {
                 return Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now));
             }
-            CircuitState::HalfOpen if cb.half_open_probe => {
-                // A canary is already probing; step aside until it records.
-                return Usability::Cooldown(Instant::now());
+            CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
+                // A canary is already probing; step aside until it
+                // records an outcome — or its lease expires, which is
+                // the honest reopen instant to report (the old code
+                // reported `now`, which the driver mislabelled as a
+                // 429 with a fabricated 1s Retry-After).
+                let expiry = cb.probe_lease_expiry().unwrap_or_else(Instant::now);
+                return Usability::Cooldown(expiry);
             }
             _ => {}
         }
         let half_open = cb.state == CircuitState::HalfOpen;
         if half_open {
-            cb.half_open_probe = true;
+            // Fresh claim, or stealing an expired lease whose owner
+            // never recorded (abandoned stream, cancelled route).
+            // Single-canary semantics hold: the steal happens under
+            // the same lock as the check above.
+            cb.claim_probe();
         }
 
         let mut g = self.inner.write();
@@ -260,7 +311,7 @@ impl HealthState {
         let now = Instant::now();
         if let Some(until) = e.active_cooldown(now) {
             if half_open {
-                cb.half_open_probe = false;
+                cb.release_probe_claim();
             }
             return Usability::Cooldown(until);
         }
@@ -268,7 +319,7 @@ impl HealthState {
         e.observed_cooldown_until = e.observed_cooldown_until.filter(|t| *t > now);
         let usability = e.rpm.reserve();
         if half_open && !matches!(usability, Usability::Ready) {
-            cb.half_open_probe = false;
+            cb.release_probe_claim();
         }
         usability
     }
@@ -280,7 +331,15 @@ impl HealthState {
             let mut cg = self.circuits.write();
             if let Some(cb) = cg.get_mut(provider) {
                 if !cb.can_execute() {
-                    if let Some(until) = cb.tripped_until {
+                    // Open: reopen at tripped_until. HalfOpen with a
+                    // live canary: reopen when its lease expires
+                    // (tripped_until is in the past by then and used
+                    // to fabricate a 1s Retry-After).
+                    let until = match cb.state {
+                        CircuitState::HalfOpen => cb.probe_lease_expiry(),
+                        _ => cb.tripped_until,
+                    };
+                    if let Some(until) = until {
                         return Usability::Cooldown(until);
                     }
                 }
@@ -343,6 +402,25 @@ impl HealthState {
                     status: 504,
                     at: now,
                 });
+            }
+        }
+    }
+
+    /// Neutral verdict for a half-open canary that will never record
+    /// an outcome — its client disconnected mid-stream, so the
+    /// attempt says nothing about provider health. Releases the
+    /// probe claim so the next request becomes the canary, without
+    /// closing the breaker (no success was observed) or re-opening
+    /// it (no failure was observed either). No-op unless the
+    /// provider is HalfOpen with a claim outstanding; the lease in
+    /// `reserve` remains the backstop for paths that cannot call
+    /// this (a cancelled `route()` future runs no cleanup).
+    pub fn release_probe(&self, model: &str) {
+        let provider = provider_of(model);
+        let mut cg = self.circuits.write();
+        if let Some(cb) = cg.get_mut(provider) {
+            if cb.current_state() == CircuitState::HalfOpen {
+                cb.release_probe_claim();
             }
         }
     }
@@ -521,6 +599,10 @@ pub trait HealthView: Send + Sync {
     fn peek(&self, candidate: &Candidate) -> Usability;
     fn record(&self, candidate: &Candidate, outcome: Outcome);
     fn backoff_level(&self, model: &str) -> u32;
+    /// Neutral release of a half-open canary claim that will never
+    /// record an outcome (see [`HealthState::release_probe`]).
+    /// Default no-op for views without a breaker.
+    fn release_probe(&self, _candidate: &Candidate) {}
 }
 
 impl HealthView for HealthState {
@@ -535,6 +617,9 @@ impl HealthView for HealthState {
     }
     fn backoff_level(&self, model: &str) -> u32 {
         self.backoff_level(model)
+    }
+    fn release_probe(&self, candidate: &Candidate) {
+        self.release_probe(&candidate.model)
     }
 }
 
@@ -831,6 +916,76 @@ mod tests {
         }
         assert!(matches!(h.reserve("p/m"), Usability::RateLimited(_)));
         assert!(h.reserve("p/other").is_ready());
+    }
+
+    fn half_open_health() -> HealthState {
+        let h = HealthState::with_circuit_breaker(
+            Duration::from_millis(20),
+            Duration::from_secs(60),
+            2,
+            Duration::from_millis(40),
+        );
+        h.record("p/m", Outcome::fallback(500));
+        h.record("p/m", Outcome::fallback(500));
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
+        h
+    }
+
+    #[test]
+    fn release_probe_frees_canary_without_a_verdict() {
+        let h = half_open_health();
+        assert!(h.reserve("p/m").is_ready());
+        assert!(!h.reserve("p/m").is_ready(), "single canary");
+        // Neutral release (abandoned canary): next request may
+        // probe, breaker neither closed nor re-opened.
+        h.release_probe("p/m");
+        assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
+        assert!(h.reserve("p/m").is_ready());
+        assert!(!h.reserve("p/other").is_ready(), "still single canary");
+        h.record("p/m", Outcome::Success);
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed);
+        // Release with no claim outstanding is a no-op.
+        h.release_probe("p/m");
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed);
+    }
+
+    #[test]
+    fn expired_probe_lease_is_stealable() {
+        let h = half_open_health();
+        // Shrink the lease for the test (production floor is 60s).
+        h.circuits.write().get_mut("p").unwrap().probe_lease = Duration::from_millis(50);
+        assert!(h.reserve("p/m").is_ready());
+        assert!(!h.reserve("p/m").is_ready(), "lease still live");
+        // The canary never records (cancelled route): after the
+        // lease, the claim is stealable instead of stranding the
+        // provider in HalfOpen forever.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(h.reserve("p/m").is_ready(), "expired lease stolen");
+        assert!(!h.reserve("p/m").is_ready(), "new claim is exclusive");
+        h.record("p/m", Outcome::Success);
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed);
+    }
+
+    #[test]
+    fn busy_canary_reports_lease_expiry_not_now() {
+        let h = half_open_health();
+        assert!(h.reserve("p/m").is_ready());
+        match h.reserve("p/m") {
+            Usability::Cooldown(until) => {
+                assert!(
+                    until > Instant::now() + Duration::from_secs(10),
+                    "reopen must be the lease expiry, not ~now: {until:?}"
+                );
+            }
+            other => panic!("expected Cooldown, got {other:?}"),
+        }
+        match h.peek("p/m") {
+            Usability::Cooldown(until) => {
+                assert!(until > Instant::now() + Duration::from_secs(10));
+            }
+            other => panic!("expected Cooldown, got {other:?}"),
+        }
     }
 
     #[test]
