@@ -116,18 +116,25 @@ pub fn get_model_status(model_str: &str, state: &AppState) -> String {
     }
 }
 
-/// Resolve context window for a model or combo.
+/// Resolve context window for a model or combo. A combo's
+/// context is the minimum over members with a known context
+/// (min-known): failover may land on any member, so the first
+/// member's window overstates what the combo can guarantee —
+/// the old first-known rule did exactly that. Members with
+/// unknown context do not lower the figure (unknown is not
+/// zero), so this is a lower bound over known members, not a
+/// guarantee over all of them; `None` when no member is known.
 pub fn resolve_context_window(model_str: &str, state: &AppState) -> Option<u32> {
     if let Some(combo) = state.registry.combo(model_str) {
-        for m in &combo.models {
-            if let Some(ctx) = resolve_model_context(m, state) {
-                return Some(ctx);
-            }
-        }
-        None
+        combo_context_min(combo.models.iter().map(|m| resolve_model_context(m, state)))
     } else {
         resolve_model_context(model_str, state)
     }
+}
+
+/// Minimum of the known values, `None` when none are known.
+fn combo_context_min(values: impl Iterator<Item = Option<u32>>) -> Option<u32> {
+    values.flatten().min()
 }
 
 fn resolve_model_context(model_str: &str, state: &AppState) -> Option<u32> {
@@ -181,6 +188,11 @@ pub async fn get_assignment(
         .as_ref()
         .and_then(|c| c.class.clone())
         .unwrap_or_else(|| "flagship".to_string());
+    // `context_window` is numeric in the assignment contract
+    // (Assembly sizes tickets from it), so an unknown context
+    // falls back to a documented default rather than null:
+    // 131072 for boss, 65536 for code. These are defaults, not
+    // measurements — a stated context always wins.
     let boss_context = boss_cfg
         .as_ref()
         .and_then(|c| c.context_window)
@@ -331,6 +343,25 @@ enum Role {
 ///   then as Boss.
 /// * Chat: standard tier first (then weak, strong, unknown), ready,
 ///   decent measured success, lowest measured p50 latency.
+///
+/// Measured evidence needs a sample floor
+/// ([`MIN_EVIDENCE_SAMPLES`], the same 5 the latency ordering
+/// uses): below it an aggregate is anecdote, treated as unknown
+/// — one lucky success must not outrank a flagship, and one
+/// failure must not activate ranking on its own.
+///
+/// Roles are ranked independently with no exclusion, so boss and
+/// debug (identical keys) normally pick the same model, and code
+/// or chat can collide with them too. That is known and
+/// currently intended-or-parked as a product decision: a shared
+/// strong model is a defensible assignment, and de-duplicating
+/// would force a weaker pick for one role. Do not "fix" the
+/// collision without that decision.
+/// Minimum aggregate samples before success-rate/latency count
+/// as evidence in ranking (matches the driver's latency-ordering
+/// floor).
+const MIN_EVIDENCE_SAMPLES: u64 = 5;
+
 fn ranked_pick(
     role: Role,
     infos: &[ModelInfo],
@@ -346,27 +377,31 @@ fn ranked_pick(
         return None;
     }
 
-    let has_quality_evidence = candidates.iter().any(|m| {
-        m.tier.is_some() || m.quality_score_milli.is_some() || aggregates.contains_key(&m.id)
-    });
+    let evidence = |m: &ModelInfo| {
+        aggregates
+            .get(&m.id)
+            .filter(|a| a.samples >= MIN_EVIDENCE_SAMPLES)
+    };
+    let has_quality_evidence = candidates
+        .iter()
+        .any(|m| m.tier.is_some() || m.quality_score_milli.is_some() || evidence(m).is_some());
     let usable = match role {
         Role::Boss | Role::Debug => has_quality_evidence,
         Role::Code => {
             has_quality_evidence || candidates.iter().any(|m| m.supports_tools == Some(true))
         }
-        Role::Chat => candidates.iter().any(|m| {
-            m.tier.is_some()
-                || aggregates
-                    .get(&m.id)
-                    .is_some_and(|a| a.latency_p50_ms.is_some())
-        }),
+        Role::Chat => candidates
+            .iter()
+            .any(|m| m.tier.is_some() || evidence(m).is_some_and(|a| a.latency_p50_ms.is_some())),
     };
     if !usable {
         return None;
     }
 
     let key = |m: &ModelInfo| -> Vec<i64> {
-        let agg = aggregates.get(&m.id);
+        // Below the sample floor the aggregate is unknown, not
+        // evidence: success/latency keys fall back to unknown.
+        let agg = evidence(m);
         // Higher tier first; unknown after every known tier.
         let tier_desc = match m.tier {
             Some(t) => -(i64::from(t.rank())),
@@ -663,6 +698,65 @@ mod tests {
             "vendor/strong-fast",
         );
         assert_eq!(pick.as_deref(), Some("vendor/standard-fast"));
+    }
+
+    #[test]
+    fn one_sample_model_does_not_outrank_heuristic_flagship() {
+        // A single lucky success (1/1) is anecdote, not evidence:
+        // it must neither activate ranking nor beat the heuristic
+        // flagship pick. 999/1000 would be evidence; 1/1 is not.
+        let infos = vec![info("openai/gpt-4o"), info("vendor/lucky")];
+        let mut aggregates = HashMap::new();
+        aggregates.insert(
+            "vendor/lucky".to_string(),
+            ModelUsageAggregate {
+                model: "vendor/lucky".into(),
+                latency_p50_ms: Some(10),
+                success_rate: 1.0,
+                samples: 1,
+            },
+        );
+        for role in [Role::Boss, Role::Debug, Role::Chat] {
+            assert_eq!(
+                ranked_pick(role, &infos, &aggregates, &|_| true, "openai/gpt-4o"),
+                None,
+                "{role:?}: 1 sample must not activate ranking"
+            );
+        }
+        // With a stated tier activating ranking, the 1-sample
+        // success still ranks as unknown, so the flagship
+        // (heuristic tiebreak) keeps the pick at equal tier.
+        let mut flagship = info("openai/gpt-4o");
+        flagship.tier = Some(QualityTier::Strong);
+        let mut lucky = info("vendor/lucky");
+        lucky.tier = Some(QualityTier::Strong);
+        let infos = vec![flagship, lucky];
+        assert_eq!(
+            ranked_pick(Role::Boss, &infos, &aggregates, &|_| true, "openai/gpt-4o").as_deref(),
+            Some("openai/gpt-4o")
+        );
+        // At the floor, the same success rate is evidence and wins.
+        aggregates.get_mut("vendor/lucky").unwrap().samples = MIN_EVIDENCE_SAMPLES;
+        assert_eq!(
+            ranked_pick(Role::Boss, &infos, &aggregates, &|_| true, "openai/gpt-4o").as_deref(),
+            Some("vendor/lucky")
+        );
+    }
+
+    #[test]
+    fn combo_context_is_min_over_known_members() {
+        assert_eq!(
+            combo_context_min([Some(200_000), Some(64_000), Some(128_000)].into_iter()),
+            Some(64_000),
+            "min, not first member"
+        );
+        assert_eq!(
+            combo_context_min([None, Some(64_000)].into_iter()),
+            Some(64_000),
+            "unknown members do not zero the figure"
+        );
+        assert_eq!(combo_context_min([None, None].into_iter()), None);
+        assert_eq!(combo_context_min([].into_iter()), None);
     }
 
     #[test]

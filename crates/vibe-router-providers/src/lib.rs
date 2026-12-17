@@ -159,6 +159,11 @@ impl Drop for RegistryBatchGuard {
     }
 }
 
+/// Longest alias chain resolution will walk. Beyond this the
+/// chain is reported as an error with detail instead of silently
+/// stopping mid-chain and 404ing with a misleading message.
+const MAX_ALIAS_HOPS: usize = 16;
+
 struct RegistryData {
     providers: HashMap<String, Arc<ConfigProvider>>,
     file_providers: HashMap<String, Arc<ConfigProvider>>,
@@ -207,9 +212,22 @@ impl Registry {
     }
 
     fn load(&self, cfg: &AppConfig) {
+        // Key-pool state survives a reload when the provider's
+        // declared key set is unchanged: rebuilding fresh pools
+        // on every TOML touch forgot auth retirements and 429
+        // backoff, so dead keys were retried after any edit.
+        // A changed key set (or strategy) gets a fresh pool —
+        // slot indices/cooldowns no longer refer to the same keys.
+        let previous = self.inner.read().file_providers.clone();
         let mut file_providers = HashMap::new();
         for p in &cfg.providers {
-            let provider = build_provider(p);
+            let mut provider = build_provider(p);
+            if let Some(old) = previous.get(&provider.id) {
+                if same_declared_keys(old, &provider) {
+                    provider.key_pool = old.key_pool.clone();
+                    provider.key_pool.set_auth_cooldown(auth_cooldown_of(p));
+                }
+            }
             file_providers.insert(provider.id.clone(), Arc::new(provider));
         }
         let file_combos: HashMap<String, Combo> = cfg
@@ -568,18 +586,126 @@ impl Registry {
         self.aliases.read().clone()
     }
 
-    /// Recursively resolve an alias up to 5 hops to its ultimate target.
+    /// Recursively resolve an alias to its ultimate target, for
+    /// labelling (cache keys, metadata copy). Bounded and
+    /// cycle-safe; `resolve` is the checked path that reports
+    /// cycles honestly. A name that is a combo stops the walk:
+    /// stored data where an alias shadows a combo resolves as
+    /// the combo (the entry `list()` advertises), not the alias.
     pub fn resolve_alias(&self, model: &str) -> String {
         let mut current = model.to_string();
+        // Lock order inner -> aliases, matching resolve/list/
+        // validate: the reverse order could deadlock against a
+        // queued writer on either lock.
+        let data = self.inner.read();
         let g = self.aliases.read();
-        for _ in 0..5 {
-            if let Some(target) = g.get(&current) {
-                current = target.clone();
-            } else {
+        let combos = &data.combos;
+        let mut visited: HashSet<String> = HashSet::new();
+        for _ in 0..MAX_ALIAS_HOPS {
+            if combos.contains_key(&current) || !visited.insert(current.clone()) {
                 break;
+            }
+            match g.get(&current) {
+                Some(target) => current = target.clone(),
+                None => break,
             }
         }
         current
+    }
+
+    /// Validate runtime combo members at the boundary: each must
+    /// be a concrete `provider/model` (declared, or accepted by a
+    /// passthrough / model-list-less provider). A member naming
+    /// another combo, an alias, or the combo itself used to pass
+    /// (`resolve().is_ok()`), then fail in the driver as a
+    /// malformed candidate — RPM charged, terminal masked as
+    /// 503. Duplicates are rejected like file combos reject them.
+    pub fn validate_combo_members(&self, name: &str, models: &[String]) -> Result<(), String> {
+        let data = self.inner.read();
+        let aliases = self.aliases.read();
+        // A new combo must not shadow an existing alias either
+        // (replacing an existing combo of the same name stays
+        // allowed even if a stored alias shadows it).
+        if aliases.contains_key(name) && !data.combos.contains_key(name) {
+            return Err(format!(
+                "combo `{name}` shadows an existing alias of the same name"
+            ));
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for m in models {
+            if !seen.insert(m.as_str()) {
+                return Err(format!("combo `{name}` lists model `{m}` twice"));
+            }
+            if m == name {
+                return Err(format!(
+                    "combo `{name}` cannot contain itself; members must be concrete `provider/model` ids"
+                ));
+            }
+            if data.combos.contains_key(m) {
+                return Err(format!(
+                    "combo member `{m}` is itself a combo; members must be concrete `provider/model` ids"
+                ));
+            }
+            if aliases.contains_key(m) {
+                return Err(format!(
+                    "combo member `{m}` is an alias; members must be concrete `provider/model` ids"
+                ));
+            }
+            let Some((provider_id, model_id)) = m.split_once('/') else {
+                return Err(format!(
+                    "combo member `{m}` is not a concrete `provider/model` id"
+                ));
+            };
+            if provider_id.is_empty() || model_id.is_empty() {
+                return Err(format!(
+                    "combo member `{m}` is not a concrete `provider/model` id"
+                ));
+            }
+            let Some(provider) = data.providers.get(provider_id) else {
+                return Err(format!("unknown model `{m}`"));
+            };
+            let known =
+                provider.passthrough || provider.models.is_empty() || data.known.contains(m);
+            if !known {
+                return Err(format!("unknown model `{m}`"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate an alias create/update at the boundary: the
+    /// alias must not shadow an existing combo name, and the
+    /// resulting chain must not cycle. Cycles were constructible
+    /// by update (`a->model`, `b->a`, then `a->b` passed because
+    /// `resolve(b)` was Ok) and then silently 404'd at request
+    /// time. Target existence is the caller's check (it needs
+    /// the same error shape as before).
+    pub fn validate_alias(&self, alias: &str, target: &str) -> Result<(), String> {
+        if self.inner.read().combos.contains_key(alias) {
+            return Err(format!(
+                "alias `{alias}` shadows an existing combo of the same name"
+            ));
+        }
+        // Walk the chain as it would exist after this update.
+        let aliases = self.aliases.read();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut current = alias.to_string();
+        loop {
+            if !visited.insert(current.clone()) {
+                return Err(format!(
+                    "alias `{alias}` would create a cycle through `{current}`"
+                ));
+            }
+            let next = if current == alias {
+                Some(target.to_string())
+            } else {
+                aliases.get(&current).cloned()
+            };
+            match next {
+                Some(t) => current = t,
+                None => return Ok(()),
+            }
+        }
     }
 
     /// The smart proxy pool.
@@ -670,18 +796,33 @@ fn combo_all(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     (any && all_known_true).then_some(true)
 }
 
+/// True when two builds of a provider declare the same keys in
+/// the same order with the same strategy, so the existing pool's
+/// per-slot state still refers to the same keys.
+fn same_declared_keys(old: &ConfigProvider, new: &ConfigProvider) -> bool {
+    match (old.auth.key_pool(), new.auth.key_pool()) {
+        (Some(a), Some(b)) => a.keys == b.keys && a.strategy == b.strategy,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The configured auth-fault cooldown, defaulting when unset. A
+/// 0 ms value would retire a dead key for no time at all (a typo
+/// for "use the default"); treat it as unset.
+fn auth_cooldown_of(p: &ProviderConfig) -> Duration {
+    p.auth
+        .auth_cooldown_ms
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(pool::DEFAULT_AUTH_COOLDOWN)
+}
+
 pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
     let auth = p.auth();
     let key_pool = match auth.key_pool() {
-        Some(kp) => {
-            let mut pool = ProviderKeyPool::new(kp.keys.clone(), kp.strategy);
-            // A 0 ms auth cooldown would retire a dead key for no time at
-            // all (a typo for "use the default"); treat it as unset.
-            if let Some(ms) = p.auth.auth_cooldown_ms.filter(|ms| *ms > 0) {
-                pool = pool.with_auth_cooldown(std::time::Duration::from_millis(ms));
-            }
-            pool
-        }
+        Some(kp) => ProviderKeyPool::new(kp.keys.clone(), kp.strategy)
+            .with_auth_cooldown(auth_cooldown_of(p)),
         None => ProviderKeyPool::empty(),
     };
     ConfigProvider {
@@ -719,14 +860,47 @@ fn declared_spec<'a>(data: &'a RegistryData, qualified: &str) -> Option<&'a Mode
 
 impl ModelRegistry for Registry {
     fn resolve(&self, model: &str) -> Result<Resolution, RouterError> {
-        let effective = self.resolve_alias(model);
-        let target = if effective != model {
-            &effective
-        } else {
-            model
-        };
-
         let data = self.inner.read();
+        // Checked alias walk: a stored cycle or over-long chain
+        // fails honestly (404 with the reason) instead of
+        // silently stopping mid-chain. A combo name stops the
+        // walk — a stored alias shadowing a combo does not
+        // hijack it (new shadows are rejected at create).
+        let target_owned: String;
+        let target: &str = {
+            let aliases = self.aliases.read();
+            let mut current = model;
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut hops = 0usize;
+            loop {
+                if data.combos.contains_key(current) {
+                    break;
+                }
+                let Some(next) = aliases.get(current) else {
+                    break;
+                };
+                if !visited.insert(current) {
+                    return Err(RouterError::ModelNotFound {
+                        requested: model.to_string(),
+                        detail: format!("alias cycle detected at `{current}`"),
+                    });
+                }
+                hops += 1;
+                if hops > MAX_ALIAS_HOPS {
+                    return Err(RouterError::ModelNotFound {
+                        requested: model.to_string(),
+                        detail: format!("alias chain exceeds {MAX_ALIAS_HOPS} hops at `{current}`"),
+                    });
+                }
+                current = next;
+            }
+            if current == model {
+                model
+            } else {
+                target_owned = current.to_string();
+                &target_owned
+            }
+        };
         // Combo name?
         if let Some(combo) = data.combos.get(target) {
             if combo.models.is_empty() {
@@ -735,8 +909,46 @@ impl ModelRegistry for Registry {
                     detail: "combo is empty".into(),
                 });
             }
-            let cands: Vec<Candidate> = combo
-                .models
+            // Stored combos that violate member validation (a
+            // member naming a combo/alias, or malformed) fail
+            // honestly: invalid members are dropped with a
+            // warning when concrete members remain, and a combo
+            // with no concrete member is a 404 with detail —
+            // never a chain the driver masks as 503. A member
+            // whose provider is merely absent stays: it was
+            // concrete when authored and may return on reload.
+            let aliases = self.aliases.read();
+            let mut invalid: Vec<&str> = Vec::new();
+            let mut members: Vec<&String> = Vec::new();
+            for m in &combo.models {
+                let malformed = match m.split_once('/') {
+                    Some((provider, rest)) => provider.is_empty() || rest.is_empty(),
+                    None => true,
+                };
+                if malformed || data.combos.contains_key(m) || aliases.contains_key(m) {
+                    invalid.push(m);
+                } else {
+                    members.push(m);
+                }
+            }
+            if members.is_empty() {
+                return Err(RouterError::ModelNotFound {
+                    requested: model.to_string(),
+                    detail: format!(
+                        "combo `{}` has no concrete `provider/model` member (invalid: {})",
+                        combo.name,
+                        invalid.join(", ")
+                    ),
+                });
+            }
+            if !invalid.is_empty() {
+                tracing::warn!(
+                    combo = %combo.name,
+                    invalid = ?invalid,
+                    "stored combo members are not concrete provider/model ids; skipping them"
+                );
+            }
+            let cands: Vec<Candidate> = members
                 .iter()
                 .enumerate()
                 .map(|(i, m)| {
@@ -863,6 +1075,13 @@ impl ModelRegistry for Registry {
         for alias in self.aliases.read().keys() {
             out.push(ModelInfo::unknown(alias.clone(), "alias"));
         }
+        // Never emit duplicate ids: stored data can contain an
+        // alias shadowing a combo (new shadows are rejected at
+        // create), and clients keying on id must see one entry.
+        // First occurrence wins — concrete, then combo, then
+        // alias — matching resolution precedence.
+        let mut seen: HashSet<String> = HashSet::new();
+        out.retain(|info| seen.insert(info.id.clone()));
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
@@ -1482,6 +1701,151 @@ mod tests {
         r.set_runtime_combo(Combo::new("single", vec!["a/x".into()]));
         assert_eq!(r.rebuild_count(), before + 2);
         assert!(r.combo("single").is_some());
+    }
+
+    #[test]
+    fn reload_preserves_key_pool_state_when_keys_unchanged() {
+        // Any TOML touch used to rebuild fresh key pools: auth
+        // retirements and 429 backoff forgotten, dead keys
+        // retried. Same declared keys => same pool Arc.
+        let mut p = provider("a", vec!["x"], false);
+        p.api_keys = vec!["env:A_KEY_2".into()];
+        let c = cfg(vec![p], vec![]);
+        let r = Registry::from_config(&c);
+        let pool_before = r.provider("a").unwrap().key_pool.clone();
+        assert_eq!(pool_before.total_keys(), 2);
+        pool_before.mark_auth_fault(0);
+        assert_eq!(pool_before.healthy_keys(), 1);
+
+        r.reload(&c);
+        let pool_after = r.provider("a").unwrap().key_pool.clone();
+        assert!(
+            Arc::ptr_eq(&pool_before, &pool_after),
+            "unchanged keys must carry the pool over reload"
+        );
+        assert_eq!(pool_after.healthy_keys(), 1, "retirement survives reload");
+
+        // Changed key set => fresh pool, no stale slot state.
+        let mut p2 = provider("a", vec!["x"], false);
+        p2.api_keys = vec!["env:A_KEY_3".into()];
+        let c2 = cfg(vec![p2], vec![]);
+        r.reload(&c2);
+        let pool_fresh = r.provider("a").unwrap().key_pool.clone();
+        assert!(!Arc::ptr_eq(&pool_before, &pool_fresh));
+        assert_eq!(pool_fresh.healthy_keys(), 2, "fresh pool, all keys healthy");
+    }
+
+    #[test]
+    fn combo_member_validation_rejects_combos_aliases_and_self() {
+        let r = Registry::from_config(&cfg(
+            vec![
+                provider("a", vec!["x"], false),
+                provider("gw", vec![], true),
+            ],
+            vec![ComboConfig {
+                name: "existing".into(),
+                description: None,
+                models: vec!["a/x".into()],
+            }],
+        ));
+        r.set_alias("fast", "a/x");
+        // Concrete declared and passthrough members pass.
+        assert!(r
+            .validate_combo_members("new", &["a/x".into(), "gw/anything".into()])
+            .is_ok());
+        for (member, why) in [
+            ("existing", "combo member"),
+            ("fast", "alias member"),
+            ("new", "self member"),
+            ("no-slash", "malformed member"),
+            ("a/undeclared", "unknown model"),
+            ("ghost/x", "unknown provider"),
+        ] {
+            let err = r
+                .validate_combo_members("new", &[member.to_string()])
+                .unwrap_err();
+            assert!(!err.is_empty(), "{why} rejected with a reason");
+        }
+        assert!(
+            r.validate_combo_members("new", &["a/x".into(), "a/x".into()])
+                .is_err(),
+            "duplicate members rejected"
+        );
+        assert!(
+            r.validate_combo_members("fast", &["a/x".into()]).is_err(),
+            "combo name shadowing an alias rejected"
+        );
+    }
+
+    #[test]
+    fn alias_validation_rejects_cycles_and_combo_shadowing() {
+        let r = Registry::from_config(&cfg(
+            vec![provider("a", vec!["x"], false)],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec!["a/x".into()],
+            }],
+        ));
+        // Shadowing a combo name.
+        assert!(r.validate_alias("chain", "a/x").is_err());
+        // Direct self-cycle.
+        assert!(r.validate_alias("loop", "loop").is_err());
+        // Cycle by update: a1 -> a/x, a2 -> a1, then a1 -> a2.
+        r.set_alias("a1", "a/x");
+        assert!(r.validate_alias("a2", "a1").is_ok());
+        r.set_alias("a2", "a1");
+        assert!(
+            r.validate_alias("a1", "a2").is_err(),
+            "update closing a cycle must be rejected"
+        );
+        // A plain retarget still passes.
+        assert!(r.validate_alias("a1", "a/x").is_ok());
+    }
+
+    #[test]
+    fn stored_bad_combo_and_alias_data_fails_honestly() {
+        let r = Registry::from_config(&cfg(
+            vec![provider("a", vec!["x"], false)],
+            vec![ComboConfig {
+                name: "good".into(),
+                description: None,
+                models: vec!["a/x".into()],
+            }],
+        ));
+        // Stored combo whose only member is another combo: 404
+        // with detail at resolve, not a 503-masked chain.
+        r.set_runtime_combo(Combo::new("bad", vec!["good".into()]));
+        let err = r.resolve("bad").unwrap_err();
+        assert_eq!(err.status(), 404);
+        assert!(err.message().contains("no concrete"), "{}", err.message());
+        // Mixed stored combo: concrete member still serves.
+        r.set_runtime_combo(Combo::new("mixed", vec!["good".into(), "a/x".into()]));
+        match r.resolve("mixed").unwrap() {
+            Resolution::Chain(cs) => {
+                assert_eq!(cs.len(), 1);
+                assert_eq!(cs[0].model, "a/x");
+            }
+            _ => panic!("expected chain"),
+        }
+        // Stored alias cycle: honest 404 naming the cycle.
+        r.set_alias("c1", "c2");
+        r.set_alias("c2", "c1");
+        let err = r.resolve("c1").unwrap_err();
+        assert_eq!(err.status(), 404);
+        assert!(err.message().contains("cycle"), "{}", err.message());
+        // Stored alias shadowing a combo: combo wins resolution
+        // and list() emits the id once.
+        r.set_alias("good", "a/x");
+        match r.resolve("good").unwrap() {
+            Resolution::Chain(cs) => assert_eq!(cs[0].model, "a/x"),
+            _ => panic!("combo must win over shadowing alias"),
+        }
+        let ids: Vec<_> = r.list().into_iter().map(|m| m.id).collect();
+        let mut deduped = ids.clone();
+        deduped.dedup();
+        assert_eq!(ids, deduped, "list() never emits duplicate ids: {ids:?}");
+        assert_eq!(ids.iter().filter(|id| *id == "good").count(), 1);
     }
 
     #[test]

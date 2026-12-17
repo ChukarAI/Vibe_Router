@@ -256,7 +256,7 @@ guessed value:
 | `supports_vision` | Stated tri-state, same discipline as `supports_tools`. Only an explicit `false` is evidence of absence; the capability filter skips stated-incapable candidates for tool/image requests and never skips an unknown (with a safety valve: filtering that would empty the chain keeps the original list). |
 | `free` | Explicit free/keyless statement, or derived from a known price (both sides zero). A `:free` id suffix alone is not a pricing claim. Combo = true only when all members are known-free, false when any is known-paid. |
 | `price_micros {prompt, completion}` | Per million tokens. Explicitly persisted rate wins, then catalog/config/storage declaration. Embedded default rates are cost-estimation fallbacks and are never advertised. Combo = the shared price only when all members agree. |
-| `latency_p50_ms`, `success_rate`, `samples` | Measured over the trailing 24h of recorded usage (non-cached final outcomes; p50 over successes). All null with no samples. Combo/alias aggregates describe requests addressed to that id. |
+| `latency_p50_ms`, `success_rate`, `samples` | Measured over the trailing 24h of recorded usage (final outcomes; p50 over successes). Cache hits and daily-budget-exceeded rows are excluded — neither contacted the model, so neither is upstream evidence. All null with no samples. Combo/alias aggregates describe requests addressed to that id. |
 | `rpm_used`, `rpm_limit`, `observed_limit` | Live health state on the client surface. `rpm_limit` null = no configured limit; combo entries are null because member quotas are separate. |
 
 Catalog overlays fill only fields a declared model left unknown; a
@@ -275,6 +275,19 @@ lowest measured p50 — with ready candidates preferred within a rank
 class. The old name heuristic remains only as the final tiebreak,
 and a setup with no usable metadata falls back to it entirely, so
 metadata-free deployments behave exactly as before.
+
+Measured evidence has a sample floor: an aggregate with fewer than
+5 samples is treated as unknown in ranking (the same floor the
+latency ordering uses), so a single lucky success cannot outrank a
+flagship and a single failure cannot activate ranking on its own.
+Roles are ranked independently with no exclusion — boss and debug
+use identical keys and normally pick the same model, and other
+roles can collide too. That is known and parked as a product
+decision (de-duplicating would force a weaker pick for one role),
+not a bug to fix silently. A combo's `context_window` is the
+minimum over members with a known context; boss/code fall back to
+documented numeric defaults (131072 / 65536) when no context is
+known, because the contract's `context_window` is numeric.
 
 ### Web UI
 

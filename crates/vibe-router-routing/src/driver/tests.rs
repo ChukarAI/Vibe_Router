@@ -870,3 +870,192 @@ async fn retry_recomputes_timeout_from_remaining_budget() {
         "retry timeout recomputed from remaining, not frozen: {seen:?}"
     );
 }
+
+// -- terminal-status honesty ----------------------------------------------
+
+fn health_router(
+    chains: HashMap<String, Vec<String>>,
+    scripts: HashMap<String, Vec<Script>>,
+    health: Arc<vibe_router_health::HealthState>,
+) -> Router<MapRegistry, vibe_router_health::HealthState, TestClassifier, ScriptedUpstream> {
+    Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health,
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    )
+}
+
+#[tokio::test]
+async fn all_cooling_chain_is_503_not_429() {
+    // Blocked by failure cooldown (provider down), not by a rate
+    // limit: 503 with an honest Retry-After, never 429.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("a/x", Outcome::fallback(503));
+    health.record("b/y", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let r = health_router(chains, HashMap::new(), health);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 503, "cooling chain: {}", err.message());
+    assert_eq!(err.code(), "service_unavailable");
+    let retry = err.retry_after_secs().expect("known reopen is advertised");
+    assert!((1..=30).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn all_rate_limited_chain_is_429_with_retry_after() {
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    health.set_rpm("a/x", 1, 100);
+    assert!(health.reserve("a/x").is_ready(), "consume the only slot");
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let r = health_router(chains, HashMap::new(), health);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 429, "rate-limited chain: {}", err.message());
+    assert_eq!(err.code(), "rate_limit_exceeded");
+    let retry = err.retry_after_secs().expect("window reopen advertised");
+    assert!((1..=60).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn mixed_429_then_503_chain_surfaces_429() {
+    // The most informative status wins, not the last: an early
+    // 429 must not be masked by a later candidate's 503.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(429, err_body("slow down"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 429, "got {}: {}", err.status(), err.message());
+    assert!(err.message().contains("slow down"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn mixed_401_then_503_chain_surfaces_401() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(401, err_body("bad key"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 401, "got {}: {}", err.status(), err.message());
+}
+
+#[tokio::test]
+async fn single_candidate_terminal_status_unchanged() {
+    // Precedence must not change single-candidate behaviour.
+    for (upstream, want) in [(429u16, 429u16), (401, 401), (503, 503)] {
+        let mut chains = HashMap::new();
+        chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "m".to_string(),
+            vec![Script::Json(upstream, err_body("nope"))],
+        );
+        let r = router_with(chains, scripts, quick_policy());
+        let body = serde_json::json!({"model": "p/m", "messages": []});
+        let err = r.route(body).await.unwrap_err();
+        assert_eq!(err.status(), want, "single {upstream}");
+    }
+}
+
+#[tokio::test]
+async fn all_malformed_chain_is_404_not_503() {
+    // Stored combo whose members are combo/alias names: honest
+    // 404, and no upstream call is burned on them.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["other-combo".to_string(), "some-alias".to_string()],
+    );
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(HashMap::new()));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 404, "got {}: {}", err.status(), err.message());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+// -- legacy functions / tool_choice none -----------------------------------
+
+#[tokio::test]
+async fn legacy_functions_request_skips_tool_incapable_candidate() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let (r, upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "functions": [{"name": "f", "parameters": {"type": "object"}}],
+    });
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b", "legacy functions need tool support");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn tool_choice_none_does_not_filter_tool_incapable_candidate() {
+    for choice in [
+        serde_json::json!("none"),
+        serde_json::json!({"type": "none"}),
+    ] {
+        let mut metadata = HashMap::new();
+        metadata.insert("a/x".to_string(), (Some(false), None, None));
+        metadata.insert("b/y".to_string(), (Some(true), None, None));
+        let (r, _upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+        let mut body = tools_body();
+        body["tool_choice"] = choice;
+        let routed = r.route(body).await.unwrap();
+        assert_eq!(
+            routed.provider, "a",
+            "tool_choice none forbids calling: no filtering"
+        );
+    }
+    // Legacy function_call none likewise.
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "functions": [{"name": "f"}],
+        "function_call": "none",
+    });
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a");
+}

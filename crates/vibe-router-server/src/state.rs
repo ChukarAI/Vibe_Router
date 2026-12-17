@@ -615,13 +615,19 @@ pub fn proxy_record_from_entry(p: &ProxyEntry) -> ProxyRecord {
 /// the accounting decision, instead of new scopes silently doing nothing.
 fn apply_rate_limits(health: &HealthState, cfg: &AppConfig) {
     use vibe_router_config::RateLimitScope;
+    // Replace semantics: unchanged limits keep their windows
+    // across a reload, and a limit deleted from config stops
+    // being enforced (the old add-only apply refunded windows
+    // on every TOML touch and never cleared removals).
+    let mut desired: HashMap<String, (u32, u32)> = HashMap::new();
     for (model, limit) in &cfg.limits.rate_limits {
         match limit.scope {
             RateLimitScope::RequestsPerMinute => {
-                health.set_rpm(model, limit.limit, limit.safety_margin_pct);
+                desired.insert(model.clone(), (limit.limit, limit.safety_margin_pct));
             }
         }
     }
+    health.replace_rate_limits(&desired);
 }
 
 fn build_router(

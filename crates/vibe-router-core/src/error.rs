@@ -19,7 +19,11 @@ pub enum RouterError {
     Forbidden(String),
     /// 404 — the model string resolved to nothing.
     ModelNotFound { requested: String, detail: String },
-    /// 429 — every candidate is rate-limited or cooling down.
+    /// 429 — every candidate is rate-limited (a full RPM window
+    /// or an upstream 429). Candidates merely cooling down or
+    /// behind an open circuit are [`Self::AllUnavailable`]
+    /// (503), not a rate limit: retry policies keyed on
+    /// 429-vs-503 must be able to tell "slow down" from "down".
     RateLimited {
         requested: String,
         retry_after_secs: Option<u32>,
@@ -32,8 +36,15 @@ pub enum RouterError {
     BudgetExceeded { requested: String, detail: String },
     /// 502 — an upstream returned something we could not parse.
     BadGateway { provider: String, detail: String },
-    /// 503 — all candidates failed and none is a client error.
-    AllUnavailable { requested: String, detail: String },
+    /// 503 — all candidates failed or were blocked (cooldown,
+    /// open circuit, busy canary) and none is a client error.
+    /// `retry_after_secs` carries the earliest known reopen when
+    /// blocking, not failure, is what stopped the chain.
+    AllUnavailable {
+        requested: String,
+        detail: String,
+        retry_after_secs: Option<u32>,
+    },
     /// 504 — every candidate exceeded its timeout budget.
     Timeout { requested: String, detail: String },
     /// 500 — an internal invariant was violated.
@@ -120,7 +131,9 @@ impl RouterError {
             RouterError::BadGateway { provider, detail } => {
                 format!("Upstream provider `{provider}` returned an invalid response: {detail}")
             }
-            RouterError::AllUnavailable { requested, detail } => {
+            RouterError::AllUnavailable {
+                requested, detail, ..
+            } => {
                 format!("No candidate for `{requested}` could serve the request: {detail}")
             }
             RouterError::Timeout { requested, detail } => {
@@ -135,6 +148,9 @@ impl RouterError {
     pub fn retry_after_secs(&self) -> Option<u32> {
         match self {
             RouterError::RateLimited {
+                retry_after_secs, ..
+            }
+            | RouterError::AllUnavailable {
                 retry_after_secs, ..
             } => *retry_after_secs,
             _ => None,

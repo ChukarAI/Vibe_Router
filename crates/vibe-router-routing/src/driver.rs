@@ -48,6 +48,65 @@ struct AttemptFailure {
     err: RouterError,
 }
 
+/// One failed attempt, reduced to what terminal-status selection
+/// needs. `malformed` marks a stored combo member that is not a
+/// concrete `provider/model` id (never contacted an upstream).
+struct TerminalFailure {
+    status: u16,
+    detail: String,
+    malformed: bool,
+}
+
+/// How informative a terminal status is, most first: 429 (the
+/// client can act: wait `Retry-After`), then 401/403 (the
+/// operator can act: fix the credential), then 504 (the upstream
+/// never answered), then everything else (502/503-class, where
+/// the last failure wins as before). A malformed member ranks
+/// below every real attempt — it only surfaces when *every*
+/// attempt was malformed, as a 404. Single-candidate chains are
+/// unaffected: the only failure is trivially the best.
+fn terminal_rank(f: &TerminalFailure) -> i32 {
+    if f.malformed {
+        return -1;
+    }
+    match f.status {
+        429 => 4,
+        401 | 403 => 3,
+        504 => 2,
+        _ => 0,
+    }
+}
+
+/// Fold one failure into the running terminal selection.
+fn record_failure(
+    best: &mut Option<TerminalFailure>,
+    failures: &mut usize,
+    all_malformed: &mut bool,
+    f: TerminalFailure,
+) {
+    *failures += 1;
+    *all_malformed = *all_malformed && f.malformed;
+    let replace = match best {
+        None => true,
+        Some(b) => {
+            let (new, old) = (terminal_rank(&f), terminal_rank(b));
+            // Strictly more informative wins; among equally
+            // uninformative (rank 0) failures the last one wins,
+            // preserving the previous detail choice there.
+            new > old || (new == 0 && old == 0)
+        }
+    };
+    if replace {
+        *best = Some(f);
+    }
+}
+
+/// Whole seconds until `t`, at least 1 (a `Retry-After: 0` would
+/// invite an immediate retry into the same block).
+fn secs_until(t: Instant) -> u32 {
+    t.saturating_duration_since(Instant::now()).as_secs().max(1) as u32
+}
+
 /// The router. Generic over the concrete implementations the server wires in.
 pub struct Router<R, H, C, U>
 where
@@ -212,22 +271,45 @@ where
         }
 
         let deadline = Instant::now() + self.policy.request_budget;
-        let mut reopen: Option<Instant> = None;
-        // The terminal *upstream* status (not the router's wrapper status), so
-        // a chain that ends in 429/401/403 surfaces that code, not 502/503.
-        let mut last_status: u16 = 0;
-        let mut last_detail = String::from("no candidate was available");
+        // Terminal-status honesty. Two different ways a chain can
+        // end without an attempt succeeding, and they must not be
+        // conflated:
+        // * attempts were made and failed — surface the most
+        //   informative upstream status (see `terminal_rank`),
+        //   not blindly the last candidate's;
+        // * no attempt could be made — 429 only when a candidate
+        //   was actually rate-limited (full RPM window); a chain
+        //   blocked purely by failure cooldown / open circuit /
+        //   busy canary is 503, with the earliest reopen as
+        //   Retry-After where known. The old code returned 429
+        //   with a fabricated Retry-After for a provider that was
+        //   simply down.
+        let mut best_failure: Option<TerminalFailure> = None;
+        let mut failures = 0usize;
+        let mut all_malformed = true;
+        // Earliest reopen per blocking kind, final pass.
+        let mut blocked_rate_limited: Option<Instant> = None;
+        let mut blocked_cooldown: Option<Instant> = None;
         let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut fell_back_past = 0usize;
 
         for pass in 0..2u32 {
-            reopen = None;
+            blocked_rate_limited = None;
+            blocked_cooldown = None;
             let mut attempted_any = false;
 
             for cand in &candidates {
                 if Instant::now() >= deadline {
-                    last_status = 504;
-                    last_detail = "request budget exhausted".to_string();
+                    record_failure(
+                        &mut best_failure,
+                        &mut failures,
+                        &mut all_malformed,
+                        TerminalFailure {
+                            status: 504,
+                            detail: "request budget exhausted".to_string(),
+                            malformed: false,
+                        },
+                    );
                     break;
                 }
                 // On the retry pass, skip candidates already attempted so an
@@ -235,22 +317,51 @@ where
                 if pass > 0 && attempted.contains(&cand.model) {
                     continue;
                 }
+                // A malformed candidate (stored combo member that
+                // is a combo/alias name, no `provider/model` slash)
+                // is rejected before reserving: no RPM slot charged,
+                // no half-open canary claimed for a provider that
+                // will never be contacted.
+                if split_model(&cand.model).is_none() {
+                    attempted.insert(cand.model.clone());
+                    attempted_any = true;
+                    fell_back_past += 1;
+                    record_failure(
+                        &mut best_failure,
+                        &mut failures,
+                        &mut all_malformed,
+                        TerminalFailure {
+                            status: 404,
+                            detail: format!(
+                                "combo member `{}` is not a concrete `provider/model` id",
+                                cand.model
+                            ),
+                            malformed: true,
+                        },
+                    );
+                    continue;
+                }
                 // Lazy reservation: a slot is consumed only when we are about
                 // to execute this candidate, never upfront for the whole chain.
+                let attempt_started = Instant::now();
                 match self.health.reserve(cand) {
                     Usability::Ready => {}
-                    Usability::Cooldown(t) | Usability::RateLimited(t) => {
-                        reopen = Some(match reopen {
-                            Some(x) => x.min(t),
-                            None => t,
-                        });
+                    Usability::Cooldown(t) => {
+                        blocked_cooldown = Some(blocked_cooldown.map_or(t, |x| x.min(t)));
+                        continue;
+                    }
+                    Usability::RateLimited(t) => {
+                        blocked_rate_limited = Some(blocked_rate_limited.map_or(t, |x| x.min(t)));
                         continue;
                     }
                 }
 
                 attempted.insert(cand.model.clone());
                 attempted_any = true;
-                match self.attempt(cand, &body, stream, deadline).await {
+                match self
+                    .attempt(cand, &body, stream, deadline, attempt_started)
+                    .await
+                {
                     Ok(mut routed) => {
                         routed.fell_back_past = fell_back_past;
                         return Ok(routed);
@@ -259,10 +370,18 @@ where
                     // see the same bad request, so do not punish them for it.
                     Err(f) if matches!(f.err, RouterError::Upstream { .. }) => return Err(f.err),
                     Err(f) => {
-                        last_status = f.status;
-                        last_detail = f.err.message();
                         fell_back_past += 1;
                         tracing::warn!(candidate = %cand, "falling over: {}", f.err);
+                        record_failure(
+                            &mut best_failure,
+                            &mut failures,
+                            &mut all_malformed,
+                            TerminalFailure {
+                                status: f.status,
+                                detail: f.err.message(),
+                                malformed: matches!(f.err, RouterError::ModelNotFound { .. }),
+                            },
+                        );
                     }
                 }
             }
@@ -271,10 +390,14 @@ where
             // be attempted (all blocked) and a window reopens inside the budget
             // — "wait instead of provoking", scoped to the remaining budget.
             if pass == 0 && !attempted_any {
+                let reopen = [blocked_rate_limited, blocked_cooldown]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 if let Some(until) = reopen {
                     let wait = until.saturating_duration_since(Instant::now());
                     if !wait.is_zero() && Instant::now() + wait < deadline {
-                        tracing::info!("all candidates rate-limited; waiting {wait:?}");
+                        tracing::info!("all candidates blocked; waiting {wait:?}");
                         sleep(wait).await;
                         continue;
                     }
@@ -283,31 +406,71 @@ where
             break;
         }
 
-        if last_status == 429 || (last_status == 0 && reopen.is_some()) {
+        if let Some(best) = best_failure {
+            // Every attempt was a malformed stored member: that is
+            // a configuration/not-found error (404), not an
+            // availability failure (503).
+            if all_malformed {
+                return Err(RouterError::ModelNotFound {
+                    requested,
+                    detail: best.detail,
+                });
+            }
+            return Err(match best.status {
+                429 => RouterError::RateLimited {
+                    requested,
+                    retry_after_secs: self
+                        .retry_after(&candidates)
+                        .or_else(|| blocked_rate_limited.map(secs_until)),
+                    detail: best.detail,
+                },
+                // Preserve account-scoped terminal statuses
+                // instead of masking them behind a later 503.
+                401 | 403 => RouterError::Upstream {
+                    status: best.status,
+                    message: best.detail,
+                },
+                // Propagate a chain-wide timeout as 504 — masking
+                // it as 503 would hide "the upstream never
+                // answered" behind "try another provider".
+                504 => RouterError::Timeout {
+                    requested,
+                    detail: best.detail,
+                },
+                _ => RouterError::AllUnavailable {
+                    requested,
+                    detail: best.detail,
+                    retry_after_secs: [blocked_rate_limited, blocked_cooldown]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .map(secs_until),
+                },
+            });
+        }
+        // No attempt was made: report why the chain was blocked.
+        if let Some(until) = blocked_rate_limited {
             return Err(RouterError::RateLimited {
                 requested,
-                retry_after_secs: self.retry_after(&candidates),
-                detail: last_detail,
+                retry_after_secs: Some(secs_until(until)),
+                detail: "all candidates are rate-limited".to_string(),
             });
         }
-        // Preserve account-scoped terminal statuses instead of masking them.
-        if last_status == 401 || last_status == 403 {
-            return Err(RouterError::Upstream {
-                status: last_status,
-                message: last_detail,
-            });
-        }
-        // Propagate a chain-wide timeout as 504 — masking it as 503 would
-        // hide "the upstream never answered" behind "try another provider".
-        if last_status == 504 {
-            return Err(RouterError::Timeout {
+        if let Some(until) = blocked_cooldown {
+            let secs = secs_until(until);
+            return Err(RouterError::AllUnavailable {
                 requested,
-                detail: last_detail,
+                detail: format!(
+                    "all candidates are cooling down or behind an open circuit; \
+                     earliest reopen in ~{secs}s"
+                ),
+                retry_after_secs: Some(secs),
             });
         }
         Err(RouterError::AllUnavailable {
             requested,
-            detail: last_detail,
+            detail: "no candidate was available".to_string(),
+            retry_after_secs: None,
         })
     }
 
@@ -319,20 +482,17 @@ where
         body: &serde_json::Value,
         stream: bool,
         deadline: Instant,
+        attempt_started: Instant,
     ) -> Result<Routed, AttemptFailure> {
         let (provider, upstream_model) = match split_model(&cand.model) {
             Some(parts) => parts,
             None => {
-                // The reservation may have claimed the half-open
-                // canary; record a neutral client-error outcome so
-                // the claim is released. Returning without recording
-                // stranded the probe forever (provider stuck in
-                // HalfOpen, every later request refused). A 404
-                // client error cools nothing down and does not count
-                // toward the breaker — the candidate string is
-                // malformed, the provider was never contacted.
-                self.health
-                    .record(cand, Outcome::ClientError { status: 404 });
+                // Unreachable via `route` (it pre-checks before
+                // reserving), kept as defense for other callers:
+                // release any canary claim neutrally — the
+                // provider was never contacted, so no outcome is
+                // recorded against it.
+                self.health.release_probe(cand);
                 return Err(AttemptFailure {
                     status: 404,
                     err: RouterError::ModelNotFound {
@@ -406,7 +566,8 @@ where
                     // applied at open). JSON responses are complete, so
                     // they still book immediately.
                     if !matches!(response, UpstreamResponse::Stream { .. }) {
-                        self.health.record(cand, Outcome::Success);
+                        self.health
+                            .record_since(cand, Outcome::Success, attempt_started);
                     }
                     return Ok(Routed {
                         candidate: cand.clone(),
@@ -462,7 +623,8 @@ where
             let prev_level = self.health.backoff_level(&cand.model);
             self.classifier.classify(status, &detail, prev_level)
         };
-        self.health.record(cand, outcome.clone());
+        self.health
+            .record_since(cand, outcome.clone(), attempt_started);
 
         match outcome {
             Outcome::ClientError { status } => Err(AttemptFailure {
@@ -517,11 +679,30 @@ where
     }
 }
 
-/// True when the request carries a non-empty `tools` array.
+/// True when the request actually wants tool calling: a
+/// non-empty `tools` array, or the legacy `functions` array
+/// (pre-tools OpenAI shape, still sent by older clients) —
+/// unless the client explicitly disabled calling with
+/// `tool_choice: "none"` (or legacy `function_call: "none"`;
+/// the Anthropic surface's `{type: "none"}` converts to the
+/// string form, and the object form is accepted here too).
+/// Filtering a `"none"` request would skip stated-incapable
+/// candidates for a capability the request forbids using.
 fn request_needs_tools(body: &serde_json::Value) -> bool {
-    body.get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|tools| !tools.is_empty())
+    let choice_none = |v: Option<&serde_json::Value>| match v {
+        Some(serde_json::Value::String(s)) => s == "none",
+        Some(obj) => obj.get("type").and_then(|t| t.as_str()) == Some("none"),
+        None => false,
+    };
+    if choice_none(body.get("tool_choice")) || choice_none(body.get("function_call")) {
+        return false;
+    }
+    let non_empty = |key: &str| {
+        body.get(key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|items| !items.is_empty())
+    };
+    non_empty("tools") || non_empty("functions")
 }
 
 /// True when any message carries image content (OpenAI shape:

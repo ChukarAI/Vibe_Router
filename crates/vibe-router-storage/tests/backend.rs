@@ -276,6 +276,12 @@ async fn model_aggregates_use_trailing_window_and_exclude_cache() {
     b.record_usage(&row("alpha/m1", 502, 900, now, false))
         .await
         .unwrap();
+    // A daily-budget-exceeded 429 never contacted the model:
+    // excluded from samples/success, or the operator's own cap
+    // would demote the model in assignment ranking.
+    let mut budget_row = row("alpha/m1", 429, 1, now, false);
+    budget_row.error_code = Some("daily_budget_exceeded".into());
+    b.record_usage(&budget_row).await.unwrap();
     // Outside the 24h window and a cache hit: both excluded.
     b.record_usage(&row("alpha/m1", 200, 1, now - 25 * 60 * 60, false))
         .await

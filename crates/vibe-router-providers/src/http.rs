@@ -746,6 +746,7 @@ impl UpstreamClient for HttpUpstream {
             // belongs in health (it used to be booked as a success at open).
             let completion = if req.stream {
                 Some(Arc::new(StreamCompletion {
+                    started: Instant::now(),
                     guard: None,
                     health: self.health.clone(),
                     model: format!("{}/{}", req.provider_id, req.model),
@@ -810,6 +811,7 @@ impl UpstreamClient for HttpUpstream {
                 });
             };
             attempted.push(idx);
+            let started = Instant::now();
             // RAII slot owner from selection on: dropped at the end
             // of this iteration for non-streaming, transferred to
             // the pump (inside StreamCompletion) for a stream that
@@ -829,6 +831,7 @@ impl UpstreamClient for HttpUpstream {
             let (completion, _held_guard) = if req.stream {
                 (
                     Some(Arc::new(StreamCompletion {
+                        started,
                         guard: Some(guard),
                         health: self.health.clone(),
                         model: format!("{}/{}", req.provider_id, req.model),
@@ -910,7 +913,7 @@ impl UpstreamClient for HttpUpstream {
             // a single byte arrived.
             if is_success(&resp) {
                 if !req.stream {
-                    provider.key_pool.mark_success(idx);
+                    provider.key_pool.mark_success_since(idx, Some(started));
                 }
                 // Proactive exhaustion rotation: the response succeeded
                 // but its headers say this key's window is now empty until
@@ -1374,6 +1377,11 @@ enum PumpOutcome {
 /// exit path — including pre-stream failures that never spawn the
 /// pump — and LeastLoaded sees live streams.
 struct StreamCompletion {
+    /// When the attempt started (key selection / execute entry).
+    /// Outcome recording is stamped with it so a stream that ends
+    /// late cannot clear health/key state a concurrent attempt
+    /// recorded while it was running.
+    started: Instant,
     /// RAII in-flight slot owner. Dropping the completion — pump
     /// exit, pre-stream failure, cancellation — releases the slot
     /// exactly once. `None` for pool-less providers.
@@ -1386,25 +1394,28 @@ struct StreamCompletion {
 impl StreamCompletion {
     fn success(&self) {
         if let Some(health) = &self.health {
-            health.record(&self.model, Outcome::Success);
+            health.record_since(&self.model, Outcome::Success, Some(self.started));
         }
         if let Some(guard) = &self.guard {
             // Clears the failure cooldown only; a pacing window
             // applied at stream open (remaining == 0) survives in
             // its separate slot until the provider's reset.
-            guard.pool().mark_success(guard.idx());
+            guard
+                .pool()
+                .mark_success_since(guard.idx(), Some(self.started));
         }
     }
 
     fn failure(&self, timeout: bool) {
         if let Some(health) = &self.health {
-            health.record(
+            health.record_since(
                 &self.model,
                 if timeout {
                     Outcome::TimedOut
                 } else {
                     Outcome::Fallback(Fallback::new(502))
                 },
+                Some(self.started),
             );
         }
         if let Some(guard) = &self.guard {

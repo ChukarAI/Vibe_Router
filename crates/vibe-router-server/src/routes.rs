@@ -51,6 +51,33 @@ fn anthropic_error(status: StatusCode, err_type: &str, message: &str) -> Respons
         .into_response()
 }
 
+/// Anthropic error `type` for a router error, coherent with its
+/// status: the same RouterError the OpenAI surface maps to
+/// 429/401/403/404 must not arrive here as a generic `api_error`
+/// (clients branch on the type), and a known reopen must carry
+/// `Retry-After` on both surfaces.
+fn anthropic_error_for(err: &RouterError) -> Response {
+    let err_type = match err.status() {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        _ => "api_error",
+    };
+    let mut resp = anthropic_error(
+        StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        err_type,
+        &err.message(),
+    );
+    if let Some(secs) = err.retry_after_secs() {
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+    }
+    resp
+}
+
 /// Map an axum JSON rejection onto the client's envelope: a body that is
 /// not JSON, has the wrong content type, or exceeds the 32 MiB limit gets a
 /// proper status (400/415/413) in the envelope the client parses, instead
@@ -365,19 +392,22 @@ pub async fn chat_completions(
         }
         Err(err) => {
             let status = err.status();
-            state
-                .record_usage(record_for(
-                    &requested_model,
-                    &Candidate::direct(&requested_model),
-                    "",
-                    status,
-                    false,
-                    &vibe_router_core::Usage::default(),
-                    started,
-                    0,
-                    role,
-                ))
-                .await;
+            let mut rec = record_for(
+                &requested_model,
+                &Candidate::direct(&requested_model),
+                "",
+                status,
+                false,
+                &vibe_router_core::Usage::default(),
+                started,
+                0,
+                role,
+            );
+            // Tag the row with the router error code so measured
+            // aggregates can exclude non-upstream evidence
+            // (daily-budget 429s) instead of demoting the model.
+            rec.error_code = Some(err.code().to_string());
+            state.record_usage(rec).await;
             error_response(&err)
         }
     }
@@ -637,24 +667,20 @@ pub async fn anthropic_messages(
             // failure is a usage row (status, requested model, zero
             // usage, role) on both surfaces, or dashboards and
             // aggregates silently undercount Anthropic traffic.
-            state
-                .record_usage(record_for(
-                    &requested_model,
-                    &Candidate::direct(&requested_model),
-                    "",
-                    err.status(),
-                    false,
-                    &vibe_router_core::Usage::default(),
-                    started,
-                    0,
-                    role,
-                ))
-                .await;
-            anthropic_error(
-                StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                "api_error",
-                &err.message(),
-            )
+            let mut rec = record_for(
+                &requested_model,
+                &Candidate::direct(&requested_model),
+                "",
+                err.status(),
+                false,
+                &vibe_router_core::Usage::default(),
+                started,
+                0,
+                role,
+            );
+            rec.error_code = Some(err.code().to_string());
+            state.record_usage(rec).await;
+            anthropic_error_for(&err)
         }
     }
 }
@@ -1418,17 +1444,11 @@ pub async fn api_combo_create(
         return bad_request("a combo needs at least one model");
     }
     let registry = state.registry.clone();
-    let known = registry.known_models();
-    for m in &input.models {
-        // provider/model or a passthrough provider's arbitrary model
-        match registry.resolve(m) {
-            Ok(_) => {}
-            Err(_) => {
-                if !known.contains(m) {
-                    return bad_request(&format!("unknown model `{m}`"));
-                }
-            }
-        }
+    // Members must be concrete provider/model ids: a combo,
+    // alias, or self reference used to pass via resolve() and
+    // then fail at request time masked as 503.
+    if let Err(e) = registry.validate_combo_members(&name, &input.models) {
+        return bad_request(&e);
     }
     // Persist the trimmed name first; only publish once durable.
     if let Err(e) = state
@@ -1621,6 +1641,11 @@ pub async fn api_alias_create(
     }
     if alias.contains('/') {
         return bad_request("alias names cannot contain `/`");
+    }
+    // No shadowing a combo name, no cycles (constructible by
+    // update before this check existed).
+    if let Err(e) = state.registry.validate_alias(&alias, &target) {
+        return bad_request(&e);
     }
     // The target must resolve to a real model, combo, or alias chain.
     if state.registry.resolve(&target).is_err() {

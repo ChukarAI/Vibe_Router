@@ -18,6 +18,10 @@ use vibe_router_core::{KeySelectionStrategy, SecretRef};
 pub struct KeySlot {
     pub secret_ref: SecretRef,
     pub cooldown_until: Option<Instant>,
+    /// When `cooldown_until` was recorded, so a success from an
+    /// attempt that started before a concurrent 429/auth verdict
+    /// cannot clear that newer cooldown (see `mark_success_since`).
+    pub cooldown_recorded_at: Option<Instant>,
     /// Proactive pacing window (upstream said `remaining == 0` until a
     /// reset, or a stream died mid-flight). Kept separate from
     /// `cooldown_until` on purpose, mirroring health's observed slot:
@@ -97,7 +101,10 @@ pub struct ProviderKeyPool {
     default_cooldown: Duration,
     /// Long cooldown for a key that returned an auth fault (401/403). A dead
     /// key is retired for this long so it is not retried on every request.
-    auth_cooldown: Duration,
+    /// Behind a mutex so a config reload that carries this pool over
+    /// (unchanged key set) can still apply a changed configured value
+    /// to the shared pool in-flight requests are using.
+    auth_cooldown: Mutex<Duration>,
 }
 
 /// Default auth-fault key cooldown: 30 minutes.
@@ -116,6 +123,7 @@ impl ProviderKeyPool {
             .map(|secret_ref| KeySlot {
                 secret_ref,
                 cooldown_until: None,
+                cooldown_recorded_at: None,
                 pacing_until: None,
                 in_flight: 0,
                 total_calls: 0,
@@ -130,7 +138,7 @@ impl ProviderKeyPool {
             strategy,
             rr_counter: AtomicUsize::new(0),
             default_cooldown: Duration::from_secs(60),
-            auth_cooldown: DEFAULT_AUTH_COOLDOWN,
+            auth_cooldown: Mutex::new(DEFAULT_AUTH_COOLDOWN),
         }
     }
 
@@ -140,6 +148,7 @@ impl ProviderKeyPool {
             .map(|(secret_ref, weight)| KeySlot {
                 secret_ref,
                 cooldown_until: None,
+                cooldown_recorded_at: None,
                 pacing_until: None,
                 in_flight: 0,
                 total_calls: 0,
@@ -154,7 +163,7 @@ impl ProviderKeyPool {
             strategy,
             rr_counter: AtomicUsize::new(0),
             default_cooldown: Duration::from_secs(60),
-            auth_cooldown: DEFAULT_AUTH_COOLDOWN,
+            auth_cooldown: Mutex::new(DEFAULT_AUTH_COOLDOWN),
         }
     }
 
@@ -169,9 +178,15 @@ impl ProviderKeyPool {
     }
 
     /// Override the auth-fault (401/403) key cooldown.
-    pub fn with_auth_cooldown(mut self, auth_cooldown: Duration) -> Self {
-        self.auth_cooldown = auth_cooldown;
+    pub fn with_auth_cooldown(self, auth_cooldown: Duration) -> Self {
+        *self.auth_cooldown.lock() = auth_cooldown;
         self
+    }
+
+    /// Update the auth-fault cooldown on a live (shared) pool —
+    /// config reload carrying the pool over with a changed value.
+    pub fn set_auth_cooldown(&self, auth_cooldown: Duration) {
+        *self.auth_cooldown.lock() = auth_cooldown;
     }
 
     /// The pool's default cooldown window (used for stream-failure pacing).
@@ -287,6 +302,9 @@ impl ProviderKeyPool {
     }
 
     /// Mark a key in cooldown with exponential backoff on repeated HTTP 429s.
+    /// The write is max(existing, new): a short 429 backoff never
+    /// shrinks a longer auth retirement recorded concurrently,
+    /// and vice versa.
     pub fn mark_cooldown(&self, idx: usize, duration: Option<Duration>) {
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
@@ -295,7 +313,7 @@ impl ProviderKeyPool {
             let shift = (slot.consecutive_429s.saturating_sub(1)).min(6);
             let factor = 1u32 << shift;
             let exp_dur = base.saturating_mul(factor).min(Duration::from_secs(900));
-            slot.cooldown_until = Some(Instant::now() + exp_dur);
+            extend_cooldown(slot, Instant::now() + exp_dur);
             slot.total_429s += 1;
         }
     }
@@ -320,7 +338,7 @@ impl ProviderKeyPool {
             let factor = 1u32 << shift;
             let cap = Duration::from_millis(vibe_router_health::MAX_OBSERVED_COOLDOWN_MS);
             let exp_dur = base.saturating_mul(factor).min(cap);
-            slot.cooldown_until = Some(Instant::now() + exp_dur);
+            extend_cooldown(slot, Instant::now() + exp_dur);
             slot.total_429s += 1;
         }
     }
@@ -348,10 +366,27 @@ impl ProviderKeyPool {
     /// `pacing_until`: the provider's stated window exhaustion is
     /// still true after a successful response inside it.
     pub fn mark_success(&self, idx: usize) {
+        self.mark_success_since(idx, None);
+    }
+
+    /// `mark_success` for an attempt that selected the key at
+    /// `started`: if a concurrent attempt recorded a cooldown
+    /// after this attempt started (a 429 backoff, a 30-minute
+    /// auth retirement), the late success must not clear it —
+    /// only a cooldown that predates the attempt is this
+    /// attempt's to clear.
+    pub fn mark_success_since(&self, idx: usize, started: Option<Instant>) {
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
-            slot.cooldown_until = None;
-            slot.consecutive_429s = 0;
+            let predates = match (started, slot.cooldown_recorded_at) {
+                (Some(s), Some(at)) => at <= s,
+                _ => true,
+            };
+            if predates {
+                slot.cooldown_until = None;
+                slot.cooldown_recorded_at = None;
+                slot.consecutive_429s = 0;
+            }
         }
     }
 
@@ -360,9 +395,10 @@ impl ProviderKeyPool {
     /// dead) rather than exponential backoff. Cleared on successful use or when
     /// the pool is rebuilt on config reload.
     pub fn mark_auth_fault(&self, idx: usize) {
+        let auth_cooldown = *self.auth_cooldown.lock();
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
-            slot.cooldown_until = Some(Instant::now() + self.auth_cooldown);
+            extend_cooldown(slot, Instant::now() + auth_cooldown);
         }
     }
 
@@ -378,6 +414,7 @@ impl ProviderKeyPool {
             slots.push(KeySlot {
                 secret_ref,
                 cooldown_until: None,
+                cooldown_recorded_at: None,
                 pacing_until: None,
                 in_flight: 0,
                 total_calls: 0,
@@ -407,6 +444,15 @@ impl ProviderKeyPool {
             .iter()
             .map(|s| s.secret_ref.clone())
             .collect()
+    }
+}
+
+/// Set a slot's cooldown to the later of existing and `until`,
+/// stamping the recording time when the new value wins.
+fn extend_cooldown(slot: &mut KeySlot, until: Instant) {
+    if slot.cooldown_until.is_none_or(|t| t < until) {
+        slot.cooldown_until = Some(until);
+        slot.cooldown_recorded_at = Some(Instant::now());
     }
 }
 
@@ -627,6 +673,63 @@ mod tests {
             let _guard = InFlightGuard::new(Arc::clone(&pool), idx);
         }
         assert_eq!(pool.in_flight(idx), 0, "drop releases the slot");
+    }
+
+    #[test]
+    fn cooldown_writes_never_shrink_a_longer_existing_cooldown() {
+        // A 429's short backoff must not overwrite a 30-minute
+        // auth retirement, and a short configured auth cooldown
+        // must not overwrite a longer hinted 429 cooldown.
+        let pool = ProviderKeyPool::new(
+            vec![SecretRef::Literal("k".into())],
+            KeySelectionStrategy::RoundRobin,
+        );
+        pool.mark_auth_fault(0);
+        let auth_cd = pool.earliest_cooldown().unwrap();
+        assert!(
+            auth_cd > Duration::from_secs(1700),
+            "auth retirement: {auth_cd:?}"
+        );
+        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(300)));
+        pool.mark_cooldown(0, Some(Duration::from_secs(60)));
+        let after = pool.earliest_cooldown().unwrap();
+        assert!(
+            after > Duration::from_secs(1700),
+            "429 cooldown shrank the auth retirement: {after:?}"
+        );
+
+        let pool = ProviderKeyPool::new(
+            vec![SecretRef::Literal("k".into())],
+            KeySelectionStrategy::RoundRobin,
+        )
+        .with_auth_cooldown(Duration::from_secs(10));
+        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(600)));
+        pool.mark_auth_fault(0);
+        let after = pool.earliest_cooldown().unwrap();
+        assert!(
+            after > Duration::from_secs(500),
+            "short auth cooldown shrank the hinted 429 cooldown: {after:?}"
+        );
+    }
+
+    #[test]
+    fn stale_success_does_not_clear_newer_key_cooldown() {
+        let pool = ProviderKeyPool::new(
+            vec![SecretRef::Literal("k".into())],
+            KeySelectionStrategy::RoundRobin,
+        );
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        pool.mark_auth_fault(0);
+        pool.mark_success_since(0, Some(started));
+        assert_eq!(
+            pool.healthy_keys(),
+            0,
+            "auth retirement recorded after the attempt started must stand"
+        );
+        // An attempt that started after the retirement clears it.
+        pool.mark_success_since(0, Some(Instant::now()));
+        assert_eq!(pool.healthy_keys(), 1);
     }
 
     #[test]

@@ -78,6 +78,15 @@ impl FixedWindowRpm {
         }
     }
 
+    /// Change the effective limit in place, preserving the current
+    /// window's count and anchor. A config reload that tweaks a
+    /// limit must not refund the minute's budget by resetting the
+    /// window (the old `set_rpm` replaced the whole tracker).
+    pub fn set_limit(&mut self, declared_limit: u32, safety_margin_pct: u32) {
+        let pct = safety_margin_pct.clamp(1, 100);
+        self.effective_limit = (declared_limit.saturating_mul(pct) / 100).max(1);
+    }
+
     fn rollover(&mut self, now: Instant) {
         // A minute has elapsed: start a fresh window.
         if now.duration_since(self.window_start) >= WINDOW {

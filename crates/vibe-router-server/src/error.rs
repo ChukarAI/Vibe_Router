@@ -73,6 +73,7 @@ mod tests {
                 RouterError::AllUnavailable {
                     requested: "m".into(),
                     detail: "d".into(),
+                    retry_after_secs: None,
                 },
                 503,
             ),

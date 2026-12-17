@@ -54,6 +54,12 @@ pub struct CircuitBreaker {
     pub failure_threshold: u32,
     pub state: CircuitState,
     pub tripped_until: Option<Instant>,
+    /// When the breaker last transitioned into Open. Outcome
+    /// recording compares an attempt's start against this so a
+    /// stale in-flight attempt (started before the trip) cannot
+    /// close the breaker with its late success/liveness, nor
+    /// extend the trip with its late failure.
+    pub tripped_at: Option<Instant>,
     pub recovery_cooldown: Duration,
     pub last_latency_ms: Option<u64>,
     /// True while a single HALF_OPEN canary probe is in flight. Only one probe
@@ -81,6 +87,7 @@ impl CircuitBreaker {
             failure_threshold: failure_threshold.max(1),
             state: CircuitState::Closed,
             tripped_until: None,
+            tripped_at: None,
             recovery_cooldown,
             last_latency_ms: None,
             half_open_probe: false,
@@ -141,20 +148,47 @@ impl CircuitBreaker {
         self.consecutive_failures = 0;
         self.state = CircuitState::Closed;
         self.tripped_until = None;
+        self.tripped_at = None;
         self.release_probe_claim();
         if let Some(lat) = latency_ms {
             self.last_latency_ms = Some(lat);
         }
     }
 
-    pub fn record_failure(&mut self, is_5xx_or_timeout: bool) {
+    /// A non-5xx outcome that proves the provider is alive: a
+    /// client error (400 — the request was bad, the provider
+    /// answered), a 429 (rate-limited, not down; the model
+    /// cooldown paces it), or an auth fault (401/403 — the
+    /// provider answered and rejected the credential; the key
+    /// pool retires the key). Each breaks a run of *consecutive*
+    /// 5xx/timeouts — `503, 503, 400, 503` is not three
+    /// consecutive failures — and a half-open canary that gets
+    /// one has its verdict: the provider is up, so the breaker
+    /// closes instead of serialising the provider one probe at a
+    /// time until a success or 5xx happens by.
+    pub fn record_liveness(&mut self) {
+        self.consecutive_failures = 0;
+        if self.state == CircuitState::HalfOpen {
+            self.state = CircuitState::Closed;
+            self.tripped_until = None;
+            self.tripped_at = None;
+        }
         self.release_probe_claim();
-        if is_5xx_or_timeout {
-            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-            if self.consecutive_failures >= self.failure_threshold {
-                self.state = CircuitState::Open;
-                self.tripped_until = Some(Instant::now() + self.recovery_cooldown);
+    }
+
+    pub fn record_failure(&mut self, is_5xx_or_timeout: bool) {
+        if !is_5xx_or_timeout {
+            self.record_liveness();
+            return;
+        }
+        self.release_probe_claim();
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= self.failure_threshold {
+            if self.state != CircuitState::Open {
+                self.tripped_at = Some(Instant::now());
             }
+            self.state = CircuitState::Open;
+            self.tripped_until = Some(Instant::now() + self.recovery_cooldown);
         }
     }
 }
@@ -170,9 +204,14 @@ pub struct CircuitSnapshot {
 }
 
 /// Per-`provider/model` availability state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Entry {
     cooldown_until: Option<Instant>,
+    /// When `cooldown_until` was recorded. A success only clears a
+    /// cooldown recorded *before* its attempt started: a slow
+    /// request that succeeds after a concurrent 429/401 cooled
+    /// the model must not erase that newer verdict.
+    cooldown_recorded_at: Option<Instant>,
     /// Pacing window from an upstream rate-limit observation
     /// (`remaining == 0` + reset hint). Kept separate from
     /// `cooldown_until` on purpose: a failure-driven cooldown is
@@ -185,7 +224,37 @@ struct Entry {
     backoff_level: u32,
     last_error: Option<LastError>,
     rpm: FixedWindowRpm,
+    /// The configured `(limit, safety_margin_pct)` currently
+    /// applied to `rpm`, if any. Tracked so a config reload can
+    /// tell an unchanged limit (preserve the window) from a
+    /// changed one (adjust in place) and from a removed one
+    /// (stop enforcing) — previously reloads refunded the window
+    /// and deletions never took effect until restart.
+    rpm_config: Option<(u32, u32)>,
     observed_limit: Option<ObservedLimit>,
+    /// Last time this entry was used by the request path
+    /// (reserve / record / observed-limit or pacing record).
+    /// Read-only peeks do not touch it. Recorded now so a later
+    /// pruning pass can evict entries for client-minted
+    /// passthrough model names that nothing has used recently;
+    /// nothing prunes yet.
+    last_touched: Instant,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            cooldown_until: None,
+            cooldown_recorded_at: None,
+            observed_cooldown_until: None,
+            backoff_level: 0,
+            last_error: None,
+            rpm: FixedWindowRpm::default(),
+            rpm_config: None,
+            observed_limit: None,
+            last_touched: Instant::now(),
+        }
+    }
 }
 
 impl Entry {
@@ -257,11 +326,42 @@ impl HealthState {
         }
     }
 
-    /// Apply a configured RPM limit to a model.
+    /// Apply a configured RPM limit to a model. Re-applying the
+    /// same limit (every config reload does) preserves the
+    /// current window — touching the TOML must not refund the
+    /// minute's budget. Changing the limit adjusts it in place,
+    /// also preserving the count. A model that had no configured
+    /// limit starts a fresh window: its tracker counted
+    /// unbounded reserves, which must not become retroactive
+    /// usage against the new limit.
     pub fn set_rpm(&self, model: &str, limit: u32, safety_margin_pct: u32) {
         let mut g = self.inner.write();
-        let e = g.entry(model.to_string()).or_default();
-        e.rpm = FixedWindowRpm::with_margin(limit, safety_margin_pct);
+        apply_rpm(&mut g, model, limit, safety_margin_pct);
+    }
+
+    /// Replace the whole configured RPM set with `desired`
+    /// (`model -> (limit, safety_margin_pct)`): limits present
+    /// keep their windows (see [`Self::set_rpm`]), limits removed
+    /// from config stop being enforced immediately instead of
+    /// lingering until restart.
+    pub fn replace_rate_limits(&self, desired: &HashMap<String, (u32, u32)>) {
+        let mut g = self.inner.write();
+        for (model, e) in g.iter_mut() {
+            if e.rpm_config.is_some() && !desired.contains_key(model) {
+                e.rpm = FixedWindowRpm::default();
+                e.rpm_config = None;
+            }
+        }
+        for (model, &(limit, margin)) in desired {
+            apply_rpm(&mut g, model, limit, margin);
+        }
+    }
+
+    /// When the entry for `model` was last used by the request
+    /// path (reserve/record/observed), if an entry exists.
+    /// Peeks do not count. For a future pruning pass.
+    pub fn last_touched(&self, model: &str) -> Option<Instant> {
+        self.inner.read().get(model).map(|e| e.last_touched)
     }
 
     /// Ask whether the model may serve a request now, and if so, consume one slot.
@@ -309,6 +409,7 @@ impl HealthState {
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
         let now = Instant::now();
+        e.last_touched = now;
         if let Some(until) = e.active_cooldown(now) {
             if half_open {
                 cb.release_probe_claim();
@@ -359,32 +460,101 @@ impl HealthState {
 
     /// Record the outcome of an attempted candidate.
     pub fn record(&self, model: &str, outcome: Outcome) {
+        self.record_since(model, outcome, None);
+    }
+
+    /// Record an outcome for an attempt that started at `started`
+    /// (its reservation instant). Concurrent attempts record
+    /// last-writer-wins against state that may be newer than the
+    /// attempt itself, so with a start stamp:
+    ///
+    /// * a success clears only a cooldown/error recorded before
+    ///   the attempt started — a concurrent 429/401 verdict
+    ///   recorded mid-flight stands;
+    /// * a success/liveness does not close a breaker that tripped
+    ///   after the attempt started;
+    /// * a 5xx/timeout from an attempt that started before the
+    ///   breaker tripped does not extend the trip.
+    ///
+    /// Cooldown writes are additionally max(existing, new) with or
+    /// without a stamp, so a short transient never shrinks a
+    /// longer quota/auth cooldown. `None` keeps the unconditional
+    /// behaviour for callers with no attempt start (tests, manual
+    /// records).
+    pub fn record_since(&self, model: &str, outcome: Outcome, started: Option<Instant>) {
         let provider = provider_of(model);
         {
             let mut cg = self.circuits.write();
             let cb = cg.entry(provider.to_string()).or_insert_with(|| {
                 CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown)
             });
+            // True when this attempt predates the current trip:
+            // its verdict is about the provider as it was, and
+            // must not move the breaker either way.
+            let stale_vs_trip = match (started, cb.tripped_at) {
+                (Some(s), Some(t)) => s < t,
+                _ => false,
+            };
             match &outcome {
-                Outcome::Success => cb.record_success(None),
-                Outcome::Fallback(f) if f.status >= 500 => cb.record_failure(true),
-                Outcome::TimedOut => cb.record_failure(true),
-                _ => cb.record_failure(false),
+                Outcome::Success => {
+                    if stale_vs_trip && cb.state == CircuitState::Open {
+                        cb.release_probe_claim();
+                    } else {
+                        cb.record_success(None);
+                    }
+                }
+                Outcome::Fallback(f) if f.status >= 500 => {
+                    if stale_vs_trip && cb.state == CircuitState::Open {
+                        cb.release_probe_claim();
+                    } else {
+                        cb.record_failure(true);
+                    }
+                }
+                Outcome::TimedOut => {
+                    if stale_vs_trip && cb.state == CircuitState::Open {
+                        cb.release_probe_claim();
+                    } else {
+                        cb.record_failure(true);
+                    }
+                }
+                // 429 / 401 / 403 / client error: the provider
+                // answered, so it is alive (see record_liveness).
+                _ => {
+                    if stale_vs_trip && cb.state == CircuitState::Open {
+                        cb.release_probe_claim();
+                    } else {
+                        cb.record_liveness();
+                    }
+                }
             }
         }
 
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
         let now = Instant::now();
+        e.last_touched = now;
         match outcome {
             Outcome::Success => {
-                e.cooldown_until = None;
-                e.backoff_level = 0;
-                e.last_error = None;
+                let cooldown_predates = match (started, e.cooldown_recorded_at) {
+                    (Some(s), Some(at)) => at <= s,
+                    _ => true,
+                };
+                if cooldown_predates {
+                    e.cooldown_until = None;
+                    e.cooldown_recorded_at = None;
+                }
+                let error_predates = match (started, e.last_error.as_ref()) {
+                    (Some(s), Some(err)) => err.at <= s,
+                    _ => true,
+                };
+                if error_predates {
+                    e.backoff_level = 0;
+                    e.last_error = None;
+                }
             }
             Outcome::Fallback(f) => {
                 let cooldown = f.cooldown.unwrap_or(self.transient);
-                e.cooldown_until = Some(now + capped(cooldown, self.max_cooldown));
+                extend_cooldown(e, now + capped(cooldown, self.max_cooldown), now);
                 if let Some(level) = f.backoff_level {
                     e.backoff_level = level;
                 }
@@ -397,7 +567,7 @@ impl HealthState {
                 e.last_error = Some(LastError { status, at: now });
             }
             Outcome::TimedOut => {
-                e.cooldown_until = Some(now + capped(self.transient, self.max_cooldown));
+                extend_cooldown(e, now + capped(self.transient, self.max_cooldown), now);
                 e.last_error = Some(LastError {
                     status: 504,
                     at: now,
@@ -432,6 +602,7 @@ impl HealthState {
     pub fn record_observed_limit(&self, model: &str, limit: ObservedLimit) {
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
+        e.last_touched = Instant::now();
         e.observed_limit = Some(limit);
     }
 
@@ -454,6 +625,7 @@ impl HealthState {
         let until = Instant::now() + duration;
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
+        e.last_touched = Instant::now();
         if e.observed_cooldown_until.is_none_or(|t| t < until) {
             e.observed_cooldown_until = Some(until);
         }
@@ -485,6 +657,7 @@ impl HealthState {
             .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
         cb.state = CircuitState::Open;
         cb.consecutive_failures = cb.failure_threshold;
+        cb.tripped_at = Some(Instant::now());
         cb.tripped_until = Some(Instant::now() + dur);
     }
 
@@ -524,6 +697,7 @@ impl HealthState {
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
             e.cooldown_until = None;
+            e.cooldown_recorded_at = None;
             e.observed_cooldown_until = None;
             e.backoff_level = 0;
         }
@@ -558,6 +732,37 @@ impl HealthState {
             .get(model)
             .map(|e| e.backoff_level)
             .unwrap_or(0)
+    }
+}
+
+/// Set `cooldown_until` to the later of existing and `until`:
+/// a cooldown write never shrinks a longer existing cooldown
+/// (a 30s transient must not overwrite a 10-minute quota
+/// lockout recorded by a concurrent attempt).
+fn extend_cooldown(e: &mut Entry, until: Instant, now: Instant) {
+    if e.cooldown_until.is_none_or(|t| t < until) {
+        e.cooldown_until = Some(until);
+        e.cooldown_recorded_at = Some(now);
+    }
+}
+
+/// Shared body of `set_rpm` / `replace_rate_limits` under one lock.
+fn apply_rpm(g: &mut HashMap<String, Entry>, model: &str, limit: u32, safety_margin_pct: u32) {
+    let e = g.entry(model.to_string()).or_default();
+    match e.rpm_config {
+        Some((l, m)) if l == limit && m == safety_margin_pct => {
+            // Unchanged limit re-applied by a reload: the window
+            // (count and anchor) stands.
+        }
+        Some(_) => {
+            // Changed limit: adjust in place, keep the count.
+            e.rpm.set_limit(limit, safety_margin_pct);
+            e.rpm_config = Some((limit, safety_margin_pct));
+        }
+        None => {
+            e.rpm = FixedWindowRpm::with_margin(limit, safety_margin_pct);
+            e.rpm_config = Some((limit, safety_margin_pct));
+        }
     }
 }
 
@@ -598,6 +803,12 @@ pub trait HealthView: Send + Sync {
     fn reserve(&self, candidate: &Candidate) -> Usability;
     fn peek(&self, candidate: &Candidate) -> Usability;
     fn record(&self, candidate: &Candidate, outcome: Outcome);
+    /// Record with the attempt's start instant, so stale
+    /// concurrent verdicts cannot overwrite newer state (see
+    /// [`HealthState::record_since`]). Default: ignore the stamp.
+    fn record_since(&self, candidate: &Candidate, outcome: Outcome, _started: Instant) {
+        self.record(candidate, outcome);
+    }
     fn backoff_level(&self, model: &str) -> u32;
     /// Neutral release of a half-open canary claim that will never
     /// record an outcome (see [`HealthState::release_probe`]).
@@ -614,6 +825,9 @@ impl HealthView for HealthState {
     }
     fn record(&self, candidate: &Candidate, outcome: Outcome) {
         self.record(&candidate.model, outcome)
+    }
+    fn record_since(&self, candidate: &Candidate, outcome: Outcome, started: Instant) {
+        self.record_since(&candidate.model, outcome, Some(started))
     }
     fn backoff_level(&self, model: &str) -> u32 {
         self.backoff_level(model)
@@ -986,6 +1200,200 @@ mod tests {
             }
             other => panic!("expected Cooldown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fallback_cooldown_never_shrinks_a_longer_existing_one() {
+        // A 10-minute quota cooldown recorded by one attempt must
+        // not be overwritten by a concurrent attempt's 30s
+        // transient: cooldown writes are max(existing, new).
+        let h = HealthState::new(Duration::from_secs(30), Duration::from_secs(3600));
+        h.record(
+            "p/m",
+            Outcome::Fallback(
+                vibe_router_core::Fallback::new(429).with_cooldown(Duration::from_secs(600)),
+            ),
+        );
+        h.record("p/m", Outcome::fallback(503));
+        match h.peek("p/m") {
+            Usability::Cooldown(until) => assert!(
+                until > Instant::now() + Duration::from_secs(500),
+                "long cooldown shrunk: {until:?}"
+            ),
+            other => panic!("expected Cooldown, got {other:?}"),
+        }
+        // And a longer new cooldown still extends a shorter one.
+        let h2 = HealthState::new(Duration::from_secs(30), Duration::from_secs(3600));
+        h2.record("p/m", Outcome::fallback(503));
+        h2.record(
+            "p/m",
+            Outcome::Fallback(
+                vibe_router_core::Fallback::new(429).with_cooldown(Duration::from_secs(600)),
+            ),
+        );
+        match h2.peek("p/m") {
+            Usability::Cooldown(until) => {
+                assert!(until > Instant::now() + Duration::from_secs(500))
+            }
+            other => panic!("expected Cooldown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_5xx_outcomes_reset_consecutive_failure_count() {
+        // 503, 503, 400, 503 must not trip a "3 consecutive"
+        // breaker: the 400 proves the provider answered.
+        let h = HealthState::with_circuit_breaker(
+            Duration::from_millis(1),
+            Duration::from_secs(60),
+            3,
+            Duration::from_secs(30),
+        );
+        h.record("p/m", Outcome::fallback(503));
+        h.record("p/m", Outcome::fallback(503));
+        h.record("p/m", Outcome::ClientError { status: 400 });
+        h.record("p/m", Outcome::fallback(503));
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed);
+        // 429 likewise: rate-limited is not down.
+        h.record("p/m", Outcome::fallback(503));
+        h.record("p/m", Outcome::fallback(429));
+        h.record("p/m", Outcome::fallback(503));
+        h.record("p/m", Outcome::fallback(503));
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed);
+        // Three genuinely consecutive 5xx still trip it.
+        h.record("p/m", Outcome::fallback(503));
+        assert_eq!(h.circuit_state("p"), CircuitState::Open);
+    }
+
+    #[test]
+    fn half_open_canary_429_or_400_closes_the_breaker() {
+        // The canary verdict "provider answered" (429 or 400)
+        // closes the breaker instead of leaving it HalfOpen,
+        // serialising the provider one probe at a time.
+        for outcome in [Outcome::fallback(429), Outcome::ClientError { status: 400 }] {
+            let h = half_open_health();
+            assert!(h.reserve("p/m").is_ready(), "canary admitted");
+            h.record("p/m", outcome);
+            assert_eq!(
+                h.circuit_state("p"),
+                CircuitState::Closed,
+                "liveness verdict closes the breaker"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_success_does_not_clear_newer_cooldown_or_breaker() {
+        // Attempt A starts, attempt B records a 429 cooldown,
+        // then A succeeds late: B's verdict stands.
+        let h = HealthState::new(Duration::from_secs(30), Duration::from_secs(3600));
+        let a_started = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        h.record(
+            "p/m",
+            Outcome::Fallback(
+                vibe_router_core::Fallback::new(429).with_cooldown(Duration::from_secs(600)),
+            ),
+        );
+        h.record_since("p/m", Outcome::Success, Some(a_started));
+        assert!(
+            matches!(h.peek("p/m"), Usability::Cooldown(_)),
+            "newer cooldown must survive a stale success"
+        );
+        // A success whose attempt started after the cooldown
+        // still clears it.
+        let later = Instant::now();
+        h.record_since("p/m", Outcome::Success, Some(later));
+        assert!(h.peek("p/m").is_ready());
+
+        // Breaker: trip after A started; A's late success and
+        // late 5xx neither close nor extend the trip.
+        let h = HealthState::with_circuit_breaker(
+            Duration::from_millis(1),
+            Duration::from_secs(60),
+            2,
+            Duration::from_secs(30),
+        );
+        let a_started = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        h.record("p/m", Outcome::fallback(500));
+        h.record("p/m", Outcome::fallback(500));
+        assert_eq!(h.circuit_state("p"), CircuitState::Open);
+        let tripped_until = match h.peek("p/other") {
+            Usability::Cooldown(t) => t,
+            other => panic!("expected Cooldown, got {other:?}"),
+        };
+        h.record_since("p/m", Outcome::Success, Some(a_started));
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Open,
+            "stale success must not close a breaker tripped after it started"
+        );
+        h.record_since("p/m", Outcome::fallback(500), Some(a_started));
+        match h.peek("p/other") {
+            Usability::Cooldown(t) => {
+                assert_eq!(t, tripped_until, "stale failure must not extend the trip")
+            }
+            other => panic!("expected Cooldown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rpm_reload_preserves_window_and_removal_stops_enforcing() {
+        let h = HealthState::default();
+        h.set_rpm("p/m", 2, 100);
+        assert!(h.reserve("p/m").is_ready());
+        assert!(h.reserve("p/m").is_ready());
+        assert!(!h.reserve("p/m").is_ready(), "window full");
+        // Reload re-applies the identical limit: no refund.
+        h.set_rpm("p/m", 2, 100);
+        assert!(
+            !h.reserve("p/m").is_ready(),
+            "identical reload must not refund the RPM window"
+        );
+        // Raising the limit keeps the count: one more slot, then full.
+        h.set_rpm("p/m", 3, 100);
+        assert!(h.reserve("p/m").is_ready());
+        assert!(!h.reserve("p/m").is_ready());
+        // Removing the limit from config stops enforcement.
+        h.replace_rate_limits(&HashMap::new());
+        assert!(
+            h.reserve("p/m").is_ready(),
+            "removed limit must not enforce"
+        );
+        assert!(h.reserve("p/m").is_ready());
+        // replace_rate_limits with the same set preserves counts.
+        let mut desired = HashMap::new();
+        desired.insert("p/n".to_string(), (1, 100));
+        h.replace_rate_limits(&desired);
+        assert!(h.reserve("p/n").is_ready());
+        assert!(!h.reserve("p/n").is_ready());
+        h.replace_rate_limits(&desired);
+        assert!(
+            !h.reserve("p/n").is_ready(),
+            "unchanged limit keeps its window count across reload"
+        );
+    }
+
+    #[test]
+    fn peek_does_not_touch_last_touched() {
+        let h = HealthState::default();
+        assert_eq!(h.last_touched("p/m"), None, "no entry yet");
+        assert!(h.peek("p/m").is_ready());
+        assert_eq!(h.last_touched("p/m"), None, "peek creates no entry");
+        h.record("p/m", Outcome::Success);
+        let touched = h.last_touched("p/m").expect("record touches");
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(h.peek("p/m").is_ready());
+        let _ = h.snapshot();
+        let _ = h.backoff_level("p/m");
+        assert_eq!(
+            h.last_touched("p/m"),
+            Some(touched),
+            "read-only peeks must not touch"
+        );
+        assert!(h.reserve("p/m").is_ready());
+        assert!(h.last_touched("p/m").unwrap() > touched, "reserve touches");
     }
 
     #[test]

@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS usage (
     failovers          INTEGER NOT NULL,
     cost_micros        INTEGER NOT NULL DEFAULT 0,
     role               TEXT,
-    cached             INTEGER NOT NULL DEFAULT 0
+    cached             INTEGER NOT NULL DEFAULT 0,
+    error_code         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts       ON usage (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_provider ON usage (provider);
@@ -150,11 +151,13 @@ impl SqliteStore {
         }
         conn.execute_batch(SCHEMA)
             .map_err(|e| BackendError::Query(e.to_string()))?;
-        // Non-destructive migration for databases created before `cached`.
+        // Non-destructive migrations for databases created before
+        // `cached` / `error_code`.
         let _ = conn.execute(
             "ALTER TABLE usage ADD COLUMN cached INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute("ALTER TABLE usage ADD COLUMN error_code TEXT", []);
 
         let persisted_rates = load_persisted_rates(&conn)?;
         let conn = Arc::new(Mutex::new(conn));
@@ -211,6 +214,7 @@ impl SqliteStore {
                 "ALTER TABLE usage ADD COLUMN cached INTEGER NOT NULL DEFAULT 0",
                 [],
             );
+            let _ = mem_conn.execute("ALTER TABLE usage ADD COLUMN error_code TEXT", []);
             let rates = load_persisted_rates(&mem_conn)?;
             *mem.persisted_rates.write() = Arc::new(rates);
         }
@@ -303,7 +307,10 @@ impl SqliteStore {
 
     /// Measured aggregates over the trailing window. Rows are final
     /// recorded outcomes; cache hits are excluded because they measure
-    /// the cache, not the model. Each row contributes to its served
+    /// the cache, not the model, and daily-budget-exceeded rows are
+    /// excluded because the request never contacted the model —
+    /// neither is upstream evidence, and counting them demoted
+    /// models in assignment ranking for the operator's own cap. Each row contributes to its served
     /// `provider/model` key and, when the client addressed something
     /// else (a combo or alias), to that requested id as well — the
     /// combo aggregate is then the measured outcome of combo-addressed
@@ -319,7 +326,8 @@ impl SqliteStore {
                 .prepare(
                     "SELECT requested_model, served_model, provider, status, latency_ms
                      FROM usage
-                     WHERE ts >= ?1 AND cached = 0",
+                     WHERE ts >= ?1 AND cached = 0
+                       AND (error_code IS NULL OR error_code != 'daily_budget_exceeded')",
                 )
                 .map_err(|e| BackendError::Query(e.to_string()))?;
             let mapped = stmt
@@ -620,7 +628,8 @@ impl UsageStore for SqliteStore {
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
                         status, streamed, prompt_tokens, completion_tokens,
-                        usage_estimated, latency_ms, failovers, cost_micros, role, cached
+                        usage_estimated, latency_ms, failovers, cost_micros, role, cached,
+                        error_code
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
@@ -1155,8 +1164,8 @@ fn write_usage(conn: &Arc<Mutex<rusqlite::Connection>>, record: &UsageRecord) ->
     c.execute(
         "INSERT INTO usage (ts, requested_model, served_model, provider, combo, status,
                             streamed, prompt_tokens, completion_tokens, usage_estimated,
-                            latency_ms, failovers, cost_micros, role, cached)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                            latency_ms, failovers, cost_micros, role, cached, error_code)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -1173,6 +1182,7 @@ fn write_usage(conn: &Arc<Mutex<rusqlite::Connection>>, record: &UsageRecord) ->
             record.cost_micros as i64,
             record.role,
             record.cached as i64,
+            record.error_code,
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1197,6 +1207,7 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
         ts: ts_secs,
         role: r.get(14).ok(),
         cached: r.get::<_, i64>(15).unwrap_or(0) != 0,
+        error_code: r.get(16).ok().flatten(),
     };
     Ok(StoredUsage {
         id: r.get(0)?,

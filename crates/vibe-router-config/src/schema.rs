@@ -266,6 +266,16 @@ impl RouterConfig {
                         c.name
                     )));
                 }
+                // A member naming another combo is never a
+                // concrete provider/model, even when the combo
+                // name happens to parse as one (slash + a
+                // passthrough provider prefix).
+                if self.combos.iter().any(|other| &other.name == m) {
+                    return Err(ConfigError::invalid(format!(
+                        "combo `{}` member `{m}` is itself a combo; members must be concrete `provider/model` ids",
+                        c.name
+                    )));
+                }
                 if self.model_known(m, &known).is_none() {
                     return Err(ConfigError::unknown_model(&c.name, m));
                 }
