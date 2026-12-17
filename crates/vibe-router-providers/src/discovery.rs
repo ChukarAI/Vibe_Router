@@ -237,6 +237,9 @@ pub fn reconcile(
     token_env: &str,
 ) {
     let token_set = std::env::var(token_env).is_ok();
+    // One rebuild for the whole reconcile, not one per node: readers
+    // keep the pre-scan snapshot until the batch publishes.
+    let _batch = registry.batch();
     let mut current = HashSet::new();
     for node in nodes {
         current.insert(node.provider_id.clone());

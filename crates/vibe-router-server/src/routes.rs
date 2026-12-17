@@ -1241,6 +1241,12 @@ pub async fn api_provider_create(
     }
 
     // A runtime provider must not shadow a trusted config-file provider by id.
+    // The registry enforces the same precedence (file wins over a
+    // runtime registration of the same id), so this rejects even when
+    // a shadowed runtime registration already exists: editing that
+    // registration through the API would silently not take effect
+    // while the file provider serves. Remove the file provider (or
+    // edit the file) to manage this id at runtime.
     if state.registry.is_file_provider(&id) {
         return (
             StatusCode::FORBIDDEN,
@@ -1341,7 +1347,10 @@ fn persistence_error(msg: &str) -> Response {
         .into_response()
 }
 
-/// `DELETE /api/providers/:id` — remove a runtime provider.
+/// `DELETE /api/providers/:id` — remove a runtime provider. A runtime
+/// registration shadowed by a file provider of the same id can still
+/// be deleted (the file provider keeps serving); a file-only id is
+/// rejected, it is managed in the config file.
 pub async fn api_provider_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,

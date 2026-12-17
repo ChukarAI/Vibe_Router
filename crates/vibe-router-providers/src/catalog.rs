@@ -12,15 +12,24 @@
 //!   * **New catalog-only providers are SSRF-guarded** — only public `http://`
 //!     / `https://` hosts are accepted — and registered as anonymous,
 //!     passthrough OpenAI providers.
-//!   * **Stale entries are removed** when they disappear from the feed.
+//!   * **Stale entries are removed** when they disappear from a
+//!     collection explicitly present in the feed; an absent
+//!     collection retains its previous contribution (see
+//!     [`CatalogTracked`]).
+//!   * **Operator takeover ends catalog ownership.** Refresh,
+//!     deregistration, and keyless overwrite apply only while a
+//!     registration is still in anonymous catalog shape (no auth,
+//!     keys, or headers); a credentialed registration is
+//!     overlay-only and is never removed by the feed.
 //!   * **`providers_catalog[]`** (Radar's discovered-provider list) is
 //!     consumed narrowly: an entry auto-registers anonymously only when
 //!     it states keyless + `truly_free` + `openai_compat`; every other
 //!     entry overlays model metadata onto an already-configured
 //!     provider and never registers or shadows credentials.
 //!   * **`daily-free`** is upserted as a runtime combo from the resolvable
-//!     legacy chain, OpenRouter free models, and keyless endpoints, with a
-//!     `free` alias when unset.
+//!     legacy chain, OpenRouter free models, keyless endpoints, and
+//!     auto-registered `providers_catalog` models (stated truly free
+//!     under the qualifying condition), with a `free` alias when unset.
 //!
 //! Config remains the source of truth for auth and endpoints; the catalog only
 //! fills in model metadata and free-tier chains. Reads are snapshot reads, so a
@@ -435,9 +444,81 @@ impl KeylessModel {
     }
 }
 
+/// Catalog-sync ownership state carried between passes.
+///
+/// Provenance is per collection because stale cleanup is authorized
+/// per collection: a feed that drops `providers_catalog` (rollback,
+/// partial publish) must not deregister catalog registrations, and
+/// an explicitly empty `providers_catalog: []` must not deregister
+/// legacy/keyless ones. A single union set cannot tell those apart,
+/// so runtime registrations, model overlays, and daily-free
+/// candidates are each remembered under the collection that
+/// contributed them; an absent collection retains its contribution
+/// verbatim until it reappears.
+#[derive(Debug, Default)]
+pub struct CatalogTracked {
+    legacy_runtime: HashSet<String>,
+    catalog_runtime: HashSet<String>,
+    keyless_runtime: HashSet<String>,
+    legacy_overlays: HashMap<String, Vec<ModelSpec>>,
+    provider_model_overlays: HashMap<String, Vec<ModelSpec>>,
+    catalog_overlays: HashMap<String, Vec<ModelSpec>>,
+    daily_chain: Vec<String>,
+    daily_provider_models: Vec<String>,
+    daily_keyless: Vec<String>,
+    daily_catalog: Vec<String>,
+}
+
+impl CatalogTracked {
+    /// True when `id` is a runtime registration this sync state owns
+    /// (under any collection).
+    pub fn contains(&self, id: &str) -> bool {
+        self.legacy_runtime.contains(id)
+            || self.catalog_runtime.contains(id)
+            || self.keyless_runtime.contains(id)
+    }
+
+    /// Number of owned runtime registrations.
+    pub fn len(&self) -> usize {
+        self.legacy_runtime
+            .union(&self.catalog_runtime)
+            .chain(self.keyless_runtime.iter())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The shape of a catalog-owned anonymous registration: no auth, no
+/// keys, no custom headers (headers can carry credentials too).
+/// Refresh/deregister/overwrite branches apply ONLY while the
+/// existing registration is still in this shape. Once the operator
+/// overwrites a catalog-registered id with their own credentials
+/// (dashboard/API), the entry becomes overlay-only: the feed must
+/// never redirect operator credentials to a feed-stated base_url,
+/// replace the operator's model list, or deregister their provider
+/// when terms change or the entry disappears.
+fn is_anonymous_catalog_shape(p: &ConfigProvider) -> bool {
+    matches!(p.auth, Auth::None) && p.key_pool.is_empty() && p.transport.headers.is_empty()
+}
+
 /// Fetch the catalog at `url` and reconcile it into `registry`. Returns the
-/// number of providers registered or merged. `tracked_providers` carries the
-/// catalog-registered ids from earlier passes so stale ones can be removed.
+/// number of providers registered or merged. `tracked` carries the
+/// catalog-owned registrations/overlays/candidates from earlier passes,
+/// per collection, so stale ones can be removed — but only for a
+/// collection explicitly present in this feed. Collection absence
+/// (rollback, partial publish) retains that collection's previous
+/// contribution untouched; an explicitly present empty collection
+/// authorizes its cleanup. A malformed entry with a readable id
+/// counts as present for cleanup purposes: its previous registration
+/// is kept rather than deregistered for a parse error.
+///
+/// The reconcile body runs as one registry batch: readers keep the
+/// pre-sync snapshot until the whole sync publishes atomically (one
+/// rebuild), instead of observing each provider as it is processed.
 ///
 /// Non-fatal by contract: any fetch/parse failure returns `Err` and leaves the
 /// registry untouched, so the serve loop keeps the previous snapshot.
@@ -445,7 +526,7 @@ pub async fn sync_remote_catalog(
     client: &reqwest::Client,
     registry: &Registry,
     url: &str,
-    tracked_providers: &mut HashSet<String>,
+    tracked: &mut CatalogTracked,
 ) -> Result<usize, String> {
     let resp = client
         .get(url)
@@ -473,7 +554,9 @@ pub async fn sync_remote_catalog(
     // Parse leniently, per entry: one malformed provider/endpoint must not
     // poison the whole sync (the old all-or-nothing parse stalled *every*
     // update until the feed was fixed). Bad entries are skipped with a
-    // warning; the good ones still register.
+    // warning; the good ones still register. A bad entry whose id is
+    // still readable is reported back so its previous registration is
+    // protected from stale cleanup below.
     let doc: serde_json::Value =
         serde_json::from_slice(&buf).map_err(|e| format!("catalog parse failed: {e}"))?;
     // A document with no collections at all (`{}`, or a truncated feed that
@@ -481,29 +564,37 @@ pub async fn sync_remote_catalog(
     // the previous snapshot. Only an explicitly present (possibly empty)
     // collection authorizes stale cleanup for that collection. A feed that
     // carries at least one collection syncs as before.
-    const COLLECTIONS: [&str; 5] = [
-        "providers",
-        "daily_free_chain",
-        "provider_models",
-        "keyless_endpoints",
-        "providers_catalog",
-    ];
-    if !COLLECTIONS
-        .iter()
-        .any(|k| doc.get(k).is_some_and(|v| v.is_array()))
+    let present = |key: &str| doc.get(key).is_some_and(|v| v.is_array());
+    let providers_present = present("providers");
+    let daily_chain_present = present("daily_free_chain");
+    let provider_models_present = present("provider_models");
+    let keyless_present = present("keyless_endpoints");
+    let providers_catalog_present = present("providers_catalog");
+    if !providers_present
+        && !daily_chain_present
+        && !provider_models_present
+        && !keyless_present
+        && !providers_catalog_present
     {
         tracing::warn!("catalog feed carried no collections; leaving previous snapshot untouched");
         return Ok(0);
     }
+    let (providers, malformed_legacy) = parse_entries(&doc, "providers", &["id"]);
+    let (provider_models, malformed_provider_models) =
+        parse_entries(&doc, "provider_models", &["id"]);
+    let (keyless_endpoints, malformed_keyless) =
+        parse_entries(&doc, "keyless_endpoints", &["name"]);
+    let (providers_catalog, malformed_catalog) =
+        parse_entries(&doc, "providers_catalog", &["provider_id"]);
     let catalog = RemoteCatalog {
         updated_at: doc
             .get("updated_at")
             .and_then(|v| v.as_str().map(str::to_string)),
         generated_at: doc.get("generated_at").cloned(),
-        providers: parse_entries(&doc, "providers"),
-        provider_models: parse_entries(&doc, "provider_models"),
-        keyless_endpoints: parse_entries(&doc, "keyless_endpoints"),
-        providers_catalog: parse_entries(&doc, "providers_catalog"),
+        providers,
+        provider_models,
+        keyless_endpoints,
+        providers_catalog,
         daily_free_chain: doc
             .get("daily_free_chain")
             .and_then(|v| v.as_array())
@@ -515,11 +606,70 @@ pub async fn sync_remote_catalog(
             .unwrap_or_default(),
     };
 
-    let previous_overlays: HashSet<String> = registry.catalog_overlay_ids().into_iter().collect();
+    // Per-source contributions: fresh for present collections,
+    // retained verbatim for absent ones.
+    let mut legacy_overlays: HashMap<String, Vec<ModelSpec>> = if providers_present {
+        HashMap::new()
+    } else {
+        tracked.legacy_overlays.clone()
+    };
+    let mut provider_model_overlays: HashMap<String, Vec<ModelSpec>> = if provider_models_present {
+        HashMap::new()
+    } else {
+        tracked.provider_model_overlays.clone()
+    };
+    let mut catalog_overlays: HashMap<String, Vec<ModelSpec>> = if providers_catalog_present {
+        HashMap::new()
+    } else {
+        tracked.catalog_overlays.clone()
+    };
+    let daily_chain: Vec<String> = if daily_chain_present {
+        catalog.daily_free_chain.clone()
+    } else {
+        tracked.daily_chain.clone()
+    };
+    let mut daily_provider_models: Vec<String> = if provider_models_present {
+        Vec::new()
+    } else {
+        tracked.daily_provider_models.clone()
+    };
+    let mut daily_keyless: Vec<String> = if keyless_present {
+        Vec::new()
+    } else {
+        tracked.daily_keyless.clone()
+    };
+    let mut daily_catalog: Vec<String> = if providers_catalog_present {
+        Vec::new()
+    } else {
+        tracked.daily_catalog.clone()
+    };
+
+    let previous_registry_overlays: HashSet<String> =
+        registry.catalog_overlay_ids().into_iter().collect();
+    let previous_state_overlays: HashSet<String> = tracked
+        .legacy_overlays
+        .keys()
+        .chain(tracked.provider_model_overlays.keys())
+        .chain(tracked.catalog_overlays.keys())
+        .cloned()
+        .collect();
     let mut current: HashSet<String> = HashSet::new();
-    let mut current_runtime = HashSet::new();
-    let mut current_overlays = HashSet::new();
-    let mut overlays: HashMap<String, Vec<ModelSpec>> = HashMap::new();
+    let mut current_legacy_runtime = HashSet::new();
+    let mut current_catalog_runtime = HashSet::new();
+    let mut current_keyless_runtime = HashSet::new();
+    // Previous registrations that must survive this sync's cleanup:
+    // malformed-but-readable entries, SSRF-rejected refreshes, and
+    // registrations an overlay entry still depends on.
+    let mut protected_runtime: HashSet<String> = HashSet::new();
+    // Registrations the operator has taken over with credentials:
+    // catalog ownership ends, cleanup must never remove them.
+    let mut untracked: HashSet<String> = HashSet::new();
+
+    // One atomic publish for the whole reconcile (see fn docs). The
+    // guard is dropped before the daily-free section, which must
+    // read the final merged state.
+    let batch = registry.batch();
+
     let mut seen_providers: HashSet<String> = HashSet::new();
     for cp in &catalog.providers {
         // A feed listing the same provider twice must not let the second
@@ -531,70 +681,155 @@ pub async fn sync_remote_catalog(
             );
             continue;
         }
-        if let Some(existing) = registry.provider(&cp.id) {
-            if (tracked_providers.contains(&cp.id) || current_runtime.contains(&cp.id))
-                && !registry.is_file_provider(&cp.id)
-            {
-                let mut refreshed = (*existing).clone();
+        let existing = registry.provider(&cp.id);
+        let runtime_existing = registry.runtime_provider(&cp.id);
+        let is_file = registry.is_file_provider(&cp.id);
+        // Refresh only a registration this collection still owns in
+        // anonymous catalog shape. A credentialed registration is
+        // the operator's now: overlay-only, never refreshed away.
+        let owned_anonymous = tracked.legacy_runtime.contains(&cp.id)
+            && !is_file
+            && runtime_existing
+                .as_deref()
+                .is_some_and(is_anonymous_catalog_shape);
+        if (cp.id == DAILY_FREE_COMBO || cp.id == FREE_ALIAS)
+            && (existing.is_none() || owned_anonymous)
+        {
+            // Reserved names belong to the generated combo/alias; a
+            // feed entry must not auto-register a provider under
+            // them. (Overlaying an operator/file provider that
+            // already owns the id stays allowed below.)
+            tracing::warn!(
+                provider = %cp.id,
+                "catalog provider skipped: reserved provider id"
+            );
+            continue;
+        }
+        match existing {
+            Some(_) if owned_anonymous => {
+                let mut refreshed =
+                    (**runtime_existing.as_ref().expect("owned implies present")).clone();
                 refreshed.models =
                     dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect());
                 registry.set_runtime_provider(refreshed);
-                current_runtime.insert(cp.id.clone());
-            } else {
+                current_legacy_runtime.insert(cp.id.clone());
+            }
+            Some(_) => {
                 // Existing file or externally authored runtime provider: overlay
                 // only the advertised models. Configured transport, auth, and key
                 // pool stay authoritative across catalog syncs and hot reloads.
-                overlays
+                legacy_overlays
                     .entry(cp.id.clone())
                     .or_default()
                     .extend(cp.models.iter().map(CatalogModel::to_spec));
-                current_overlays.insert(cp.id.clone());
+                protected_runtime.insert(cp.id.clone());
+                if !is_file
+                    && runtime_existing
+                        .as_deref()
+                        .is_some_and(|p| !is_anonymous_catalog_shape(p))
+                {
+                    untracked.insert(cp.id.clone());
+                }
             }
-            current.insert(cp.id.clone());
-            continue;
+            None => {
+                if !catalog_url_is_safe(&cp.base_url).await {
+                    tracing::warn!(
+                        provider = %cp.id,
+                        "catalog provider rejected: base_url is not a public http(s) host"
+                    );
+                    continue;
+                }
+                registry.set_runtime_provider(ConfigProvider {
+                    id: cp.id.clone(),
+                    display_name: cp.display_name.clone().unwrap_or_else(|| cp.id.clone()),
+                    transport: Transport {
+                        base_url: cp.base_url.clone(),
+                        format: WireFormat::OpenAi,
+                        headers: Vec::new(),
+                    },
+                    auth: Auth::None,
+                    models: dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect()),
+                    passthrough: true,
+                    key_pool: Arc::new(ProviderKeyPool::empty()),
+                });
+                current_legacy_runtime.insert(cp.id.clone());
+            }
         }
-
-        if !catalog_url_is_safe(&cp.base_url).await {
-            tracing::warn!(
-                provider = %cp.id,
-                "catalog provider rejected: base_url is not a public http(s) host"
-            );
-            continue;
-        }
-        registry.set_runtime_provider(ConfigProvider {
-            id: cp.id.clone(),
-            display_name: cp.display_name.clone().unwrap_or_else(|| cp.id.clone()),
-            transport: Transport {
-                base_url: cp.base_url.clone(),
-                format: WireFormat::OpenAi,
-                headers: Vec::new(),
-            },
-            auth: Auth::None,
-            models: dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect()),
-            passthrough: true,
-            key_pool: Arc::new(ProviderKeyPool::empty()),
-        });
         current.insert(cp.id.clone());
-        current_runtime.insert(cp.id.clone());
+    }
+    for id in &malformed_legacy {
+        protected_runtime.insert(id.clone());
+        if let Some(specs) = tracked.legacy_overlays.get(id) {
+            legacy_overlays
+                .entry(id.clone())
+                .or_default()
+                .extend(specs.iter().cloned());
+        }
     }
 
+    // OpenRouter overlay from `provider_models`: only while an
+    // openrouter provider will still exist after cleanup — a file
+    // provider, an externally authored runtime one, one refreshed
+    // this sync, or a catalog registration retained because its
+    // owning collection is absent from this feed.
+    let openrouter_retained = (tracked.legacy_runtime.contains("openrouter") && !providers_present)
+        || (tracked.catalog_runtime.contains("openrouter") && !providers_catalog_present)
+        || (tracked.keyless_runtime.contains("openrouter") && !keyless_present);
     let openrouter_is_persistent = registry.provider("openrouter").is_some()
         && (registry.is_file_provider("openrouter")
-            || !tracked_providers.contains("openrouter")
-            || current_runtime.contains("openrouter"));
-    if !catalog.provider_models.is_empty() && openrouter_is_persistent {
-        overlays
-            .entry("openrouter".to_string())
-            .or_default()
-            .extend(
-                catalog
-                    .provider_models
-                    .iter()
-                    .map(RadarProviderModel::to_spec),
-            );
-        current.insert("openrouter".to_string());
-        current_overlays.insert("openrouter".to_string());
+            || !tracked.contains("openrouter")
+            || current_legacy_runtime.contains("openrouter")
+            || current_catalog_runtime.contains("openrouter")
+            || current_keyless_runtime.contains("openrouter")
+            || protected_runtime.contains("openrouter")
+            || openrouter_retained);
+    if provider_models_present {
+        daily_provider_models = catalog
+            .provider_models
+            .iter()
+            .map(|entry| format!("openrouter/{}", entry.id))
+            .collect();
+        // Malformed entries keep their previous candidate: the model
+        // was stated before and a parse error is not a delisting.
+        for model_id in &malformed_provider_models {
+            let candidate = format!("openrouter/{model_id}");
+            if tracked.daily_provider_models.contains(&candidate)
+                && !daily_provider_models.contains(&candidate)
+            {
+                daily_provider_models.push(candidate);
+            }
+        }
+        if !catalog.provider_models.is_empty() && openrouter_is_persistent {
+            let mut specs: Vec<ModelSpec> = catalog
+                .provider_models
+                .iter()
+                .map(RadarProviderModel::to_spec)
+                .collect();
+            if !malformed_provider_models.is_empty() {
+                if let Some(previous) = tracked.provider_model_overlays.get("openrouter") {
+                    let fresh_ids: HashSet<String> = specs.iter().map(|m| m.id.clone()).collect();
+                    specs.extend(
+                        previous
+                            .iter()
+                            .filter(|m| !fresh_ids.contains(&m.id))
+                            .cloned(),
+                    );
+                }
+            }
+            provider_model_overlays.insert("openrouter".to_string(), specs);
+            current.insert("openrouter".to_string());
+            protected_runtime.insert("openrouter".to_string());
+            if !registry.is_file_provider("openrouter")
+                && registry
+                    .runtime_provider("openrouter")
+                    .as_deref()
+                    .is_some_and(|p| !is_anonymous_catalog_shape(p))
+            {
+                untracked.insert("openrouter".to_string());
+            }
+        }
     }
+
     // `providers_catalog[]`: Radar's full discovered-provider list.
     // Registration policy is deliberately narrow — auto-register
     // anonymously ONLY when the entry states keyless + truly_free +
@@ -621,7 +856,22 @@ pub async fn sync_remote_catalog(
             );
             continue;
         }
-        let qualifies = entry.qualifies_anonymous();
+        let reserved = id == DAILY_FREE_COMBO || id == FREE_ALIAS;
+        if reserved && entry.qualifies_anonymous() {
+            tracing::warn!(
+                provider = %id,
+                "providers_catalog entry skipped for auto-registration: reserved provider id"
+            );
+        }
+        if entry.qualifies_anonymous() && entry.models.is_empty() {
+            // A passthrough provider with no declared models would
+            // resolve any `id/anything` with unknown metadata.
+            tracing::warn!(
+                provider = %id,
+                "providers_catalog entry skipped for auto-registration: no models stated"
+            );
+        }
+        let qualifies = entry.qualifies_anonymous() && !reserved && !entry.models.is_empty();
         // Free is stated only on the auto-registered anonymous
         // registration itself. The qualifying condition describes
         // Radar's anonymous terms, not the operator's configured
@@ -635,46 +885,69 @@ pub async fn sync_remote_catalog(
         let overlay_specs =
             || dedupe_models(entry.models.iter().map(|m| m.to_spec(None)).collect());
         let existing = registry.provider(&id);
-        let catalog_owned = tracked_providers.contains(&id) && !registry.is_file_provider(&id);
+        let runtime_existing = registry.runtime_provider(&id);
+        let is_file = registry.is_file_provider(&id);
+        // Catalog-owned only while the registration is still in
+        // anonymous catalog shape. An operator who overwrote the id
+        // with credentials owns it now: overlay-only below, never
+        // refreshed onto a feed base_url, never deregistered.
+        let owned_anonymous = tracked.catalog_runtime.contains(&id)
+            && !is_file
+            && runtime_existing
+                .as_deref()
+                .is_some_and(is_anonymous_catalog_shape);
 
         if current.contains(&id) {
             // Already handled this sync (legacy `providers` or the
             // OpenRouter overlay): metadata overlay only, so the two
             // collections cannot fight over one registration.
-            overlays
+            catalog_overlays
                 .entry(id.clone())
                 .or_default()
                 .extend(overlay_specs());
-            current_overlays.insert(id);
+            protected_runtime.insert(id);
             continue;
         }
         match existing {
-            Some(existing) if catalog_owned && qualifies => {
+            Some(_) if owned_anonymous && qualifies => {
                 // Refresh the catalog-owned registration, including a
                 // moved base_url — SSRF-guarded like a fresh entry.
+                // A rejected refresh keeps the previous registration
+                // (protected), it does not deregister a good provider
+                // because the feed stated a bad URL once.
                 let base_url = normalize_radar_base_url(entry.base_url.as_deref().unwrap_or(""));
                 if !catalog_url_is_safe(&base_url).await {
                     tracing::warn!(
                         provider = %id,
-                        "providers_catalog refresh rejected: base_url is not a public http(s) host"
+                        "providers_catalog refresh rejected: base_url is not a public http(s) host; keeping previous registration"
+                    );
+                    protected_runtime.insert(id.clone());
+                    daily_catalog.extend(
+                        tracked
+                            .daily_catalog
+                            .iter()
+                            .filter(|c| c.starts_with(&format!("{id}/")))
+                            .cloned(),
                     );
                     continue;
                 }
-                let mut refreshed = (*existing).clone();
+                let mut refreshed =
+                    (**runtime_existing.as_ref().expect("owned implies present")).clone();
                 refreshed.transport.base_url = base_url;
                 if let Some(name) = &entry.name {
                     refreshed.display_name = name.clone();
                 }
                 refreshed.models = auto_specs();
+                daily_catalog.extend(refreshed.models.iter().map(|m| format!("{id}/{}", m.id)));
                 registry.set_runtime_provider(refreshed);
                 current.insert(id.clone());
-                current_runtime.insert(id);
+                current_catalog_runtime.insert(id);
             }
-            Some(_) if catalog_owned => {
+            Some(_) if owned_anonymous => {
                 // Was auto-registered when it qualified; it no longer
-                // does (terms changed). Do not keep serving it
-                // anonymously — leaving it out of `current_runtime`
-                // lets stale cleanup remove it below.
+                // does (terms changed, reserved id, or no models).
+                // Do not keep serving it anonymously — leaving it out
+                // of the current set lets stale cleanup remove it.
                 tracing::info!(
                     provider = %id,
                     "providers_catalog entry no longer qualifies as truly free; deregistering"
@@ -684,12 +957,19 @@ pub async fn sync_remote_catalog(
                 // File or externally authored runtime provider:
                 // overlay metadata only (fill-unknown), configured
                 // transport/auth stay authoritative.
-                overlays
+                catalog_overlays
                     .entry(id.clone())
                     .or_default()
                     .extend(overlay_specs());
                 current.insert(id.clone());
-                current_overlays.insert(id);
+                protected_runtime.insert(id.clone());
+                if !is_file
+                    && runtime_existing
+                        .as_deref()
+                        .is_some_and(|p| !is_anonymous_catalog_shape(p))
+                {
+                    untracked.insert(id);
+                }
             }
             None if qualifies => {
                 let base_url = normalize_radar_base_url(entry.base_url.as_deref().unwrap_or(""));
@@ -700,6 +980,8 @@ pub async fn sync_remote_catalog(
                     );
                     continue;
                 }
+                let models = auto_specs();
+                daily_catalog.extend(models.iter().map(|m| format!("{id}/{}", m.id)));
                 registry.set_runtime_provider(ConfigProvider {
                     id: id.clone(),
                     display_name: entry.name.clone().unwrap_or_else(|| id.clone()),
@@ -709,12 +991,12 @@ pub async fn sync_remote_catalog(
                         headers: Vec::new(),
                     },
                     auth: Auth::None,
-                    models: auto_specs(),
+                    models,
                     passthrough: true,
                     key_pool: Arc::new(ProviderKeyPool::empty()),
                 });
                 current.insert(id.clone());
-                current_runtime.insert(id);
+                current_catalog_runtime.insert(id);
             }
             None => {
                 // Not qualifying and not configured: never register
@@ -724,12 +1006,23 @@ pub async fn sync_remote_catalog(
             }
         }
     }
-
-    for (id, models) in overlays {
-        registry.set_catalog_models(&id, models);
+    for id in &malformed_catalog {
+        protected_runtime.insert(id.clone());
+        if let Some(specs) = tracked.catalog_overlays.get(id) {
+            catalog_overlays
+                .entry(id.clone())
+                .or_default()
+                .extend(specs.iter().cloned());
+        }
+        daily_catalog.extend(
+            tracked
+                .daily_catalog
+                .iter()
+                .filter(|c| c.starts_with(&format!("{id}/")))
+                .cloned(),
+        );
     }
 
-    let mut keyless_candidates = Vec::new();
     let mut used_radar_ids: HashSet<String> = HashSet::new();
     for endpoint in &catalog.keyless_endpoints {
         let Some(slug) = radar_provider_slug(&endpoint.name) else {
@@ -742,7 +1035,11 @@ pub async fn sync_remote_catalog(
         let base_id = format!("radar-{slug}");
         let mut id = base_id.clone();
         let mut n = 2;
-        while used_radar_ids.contains(&id) || current_runtime.contains(&id) {
+        while used_radar_ids.contains(&id)
+            || current_legacy_runtime.contains(&id)
+            || current_catalog_runtime.contains(&id)
+            || current_keyless_runtime.contains(&id)
+        {
             id = format!("{base_id}-{n}");
             n += 1;
         }
@@ -751,13 +1048,43 @@ pub async fn sync_remote_catalog(
                 provider = %id,
                 "catalog keyless endpoint rejected: provider id is configured in the file"
             );
+            protected_runtime.insert(id.clone());
+            daily_keyless.extend(
+                tracked
+                    .daily_keyless
+                    .iter()
+                    .filter(|c| c.starts_with(&format!("{id}/")))
+                    .cloned(),
+            );
+            continue;
+        }
+        // Never overwrite a credentialed registration: the operator
+        // took this id over, the feed does not get it back.
+        if registry
+            .runtime_provider(&id)
+            .as_deref()
+            .is_some_and(|p| !is_anonymous_catalog_shape(p))
+        {
+            tracing::warn!(
+                provider = %id,
+                "catalog keyless endpoint skipped: id is owned by a credentialed runtime provider"
+            );
+            untracked.insert(id);
             continue;
         }
         let base_url = normalize_radar_base_url(&endpoint.base_url);
         if !catalog_url_is_safe(&base_url).await {
             tracing::warn!(
                 provider = %id,
-                "catalog keyless endpoint rejected: base_url is not a public http(s) host"
+                "catalog keyless endpoint rejected: base_url is not a public http(s) host; keeping any previous registration"
+            );
+            protected_runtime.insert(id.clone());
+            daily_keyless.extend(
+                tracked
+                    .daily_keyless
+                    .iter()
+                    .filter(|c| c.starts_with(&format!("{id}/")))
+                    .cloned(),
             );
             continue;
         }
@@ -778,23 +1105,136 @@ pub async fn sync_remote_catalog(
             key_pool: Arc::new(ProviderKeyPool::empty()),
         });
         current.insert(id.clone());
-        current_runtime.insert(id.clone());
-        keyless_candidates.extend(
+        current_keyless_runtime.insert(id.clone());
+        daily_keyless.extend(
             endpoint
                 .models
                 .iter()
                 .map(|model| format!("{id}/{}", model.id())),
         );
     }
+    for name in &malformed_keyless {
+        if let Some(slug) = radar_provider_slug(name) {
+            let id = format!("radar-{slug}");
+            protected_runtime.insert(id.clone());
+            daily_keyless.extend(
+                tracked
+                    .daily_keyless
+                    .iter()
+                    .filter(|c| c.starts_with(&format!("{id}/")))
+                    .cloned(),
+            );
+        }
+    }
 
-    for id in previous_overlays.difference(&current_overlays) {
-        registry.remove_catalog_models(id);
+    // Apply merged overlays (legacy, then provider_models, then
+    // providers_catalog — feed order within each source, as before).
+    let mut merged_overlays: HashMap<String, Vec<ModelSpec>> = HashMap::new();
+    for source in [
+        &legacy_overlays,
+        &provider_model_overlays,
+        &catalog_overlays,
+    ] {
+        for (id, specs) in source {
+            merged_overlays
+                .entry(id.clone())
+                .or_default()
+                .extend(specs.iter().cloned());
+        }
     }
-    for id in tracked_providers.difference(&current_runtime) {
-        registry.remove_runtime_provider(id);
+    for (id, models) in &merged_overlays {
+        registry.set_catalog_models(id, models.clone());
     }
+    // Remove overlays no source contributes any more. An overlay of
+    // unknown provenance (not in the tracked state) is only removed
+    // when every overlay source was present to authorize it.
+    let all_overlay_sources_present =
+        providers_present && provider_models_present && providers_catalog_present;
+    for id in &previous_registry_overlays {
+        if !merged_overlays.contains_key(id)
+            && (previous_state_overlays.contains(id) || all_overlay_sources_present)
+        {
+            registry.remove_catalog_models(id);
+        }
+    }
+    tracked.legacy_overlays = legacy_overlays;
+    tracked.provider_model_overlays = provider_model_overlays;
+    tracked.catalog_overlays = catalog_overlays;
+
+    // Stale runtime cleanup, per collection: only a present
+    // collection authorizes removing its previous registrations.
+    // Ownership transfers to whichever collection registered the id
+    // this sync; protected and operator-taken-over ids survive.
+    let current_any_runtime: HashSet<String> = current_legacy_runtime
+        .union(&current_catalog_runtime)
+        .chain(current_keyless_runtime.iter())
+        .cloned()
+        .collect();
+    let cleanup = |present: bool,
+                   previous: &HashSet<String>,
+                   current_set: &HashSet<String>|
+     -> HashSet<String> {
+        let mut final_set: HashSet<String> = if present {
+            current_set
+                .union(&previous.intersection(&protected_runtime).cloned().collect())
+                .cloned()
+                .collect()
+        } else {
+            previous.clone()
+        };
+        final_set.retain(|id| {
+            (current_set.contains(id) || !current_any_runtime.contains(id))
+                && !untracked.contains(id)
+        });
+        if present {
+            for id in previous.difference(&final_set) {
+                if current_any_runtime.contains(id) || protected_runtime.contains(id) {
+                    continue;
+                }
+                // Last ownership guard: a registration that gained
+                // credentials since the catalog registered it is
+                // the operator's, even if this sync never saw an
+                // entry for it. Untrack it instead of removing it.
+                if registry
+                    .runtime_provider(id)
+                    .as_deref()
+                    .is_some_and(|p| !is_anonymous_catalog_shape(p))
+                {
+                    tracing::info!(
+                        provider = %id,
+                        "catalog-tracked provider now carries operator credentials; releasing catalog ownership"
+                    );
+                    continue;
+                }
+                registry.remove_runtime_provider(id);
+            }
+        }
+        final_set
+    };
+    tracked.legacy_runtime = cleanup(
+        providers_present,
+        &tracked.legacy_runtime.clone(),
+        &current_legacy_runtime,
+    );
+    tracked.catalog_runtime = cleanup(
+        providers_catalog_present,
+        &tracked.catalog_runtime.clone(),
+        &current_catalog_runtime,
+    );
+    tracked.keyless_runtime = cleanup(
+        keyless_present,
+        &tracked.keyless_runtime.clone(),
+        &current_keyless_runtime,
+    );
+    tracked.daily_chain = daily_chain;
+    tracked.daily_provider_models = daily_provider_models;
+    tracked.daily_keyless = daily_keyless;
+    tracked.daily_catalog = daily_catalog;
     let registered = current.len();
-    *tracked_providers = current_runtime;
+
+    // Publish the reconcile atomically, then build daily-free from
+    // the final merged state.
+    drop(batch);
 
     // Auto-combo from the resolvable free-tier chain, ranked by stated
     // quality: tier first (strong → weak, unknown after every known
@@ -802,66 +1242,78 @@ pub async fn sync_remote_catalog(
     // With no tier data anywhere (today's feeds) this degenerates to
     // tools-first + feed order, deterministically. Tier/score are
     // stated evidence only — never derived from ids or sizes.
-    // (tier, score_milli, supports_tools) per advertised model id.
-    type AdvertisedQuality = (
-        Option<vibe_router_core::QualityTier>,
-        Option<u32>,
-        Option<bool>,
-    );
-    let advertised: HashMap<String, AdvertisedQuality> = registry
-        .list()
-        .into_iter()
-        .map(|info| {
-            (
-                info.id,
-                (info.tier, info.quality_score_milli, info.supports_tools),
-            )
-        })
-        .collect();
-    let mut candidates: Vec<String> = catalog.daily_free_chain.clone();
-    candidates.extend(
-        catalog
-            .provider_models
-            .iter()
-            .map(|entry| format!("openrouter/{}", entry.id)),
-    );
-    candidates.extend(keyless_candidates);
-    let mut seen = HashSet::new();
-    let mut chain: Vec<(usize, String)> = candidates
-        .into_iter()
-        .enumerate()
-        .filter(|(_, entry)| seen.insert(entry.clone()) && registry.resolve(entry).is_ok())
-        .collect();
-    chain.sort_by(|(ia, a), (ib, b)| {
-        let key = |entry: &str| {
-            let (tier, score, tools) = advertised.get(entry).copied().unwrap_or((None, None, None));
-            (
-                // Strong first; unknown tier after every known tier.
-                tier.map_or(3, |t| 2 - t.rank()),
-                // Higher score first; unknown after known.
-                score.map_or((1, 0), |s| (0, u32::MAX - s)),
-                // Tool-capable first, then unknown, then known-not.
-                match tools {
-                    Some(true) => 0,
-                    None => 1,
-                    Some(false) => 2,
-                },
-            )
-        };
-        key(a).cmp(&key(b)).then_with(|| ia.cmp(ib))
-    });
-    let chain: Vec<String> = chain.into_iter().map(|(_, entry)| entry).collect();
-    if chain.is_empty() {
-        registry.remove_runtime_combo(DAILY_FREE_COMBO);
-    } else {
-        registry.set_runtime_combo(Combo {
-            name: DAILY_FREE_COMBO.to_string(),
-            description: Some("Auto-generated from the remote catalog".to_string()),
-            models: chain,
-            strategy: Default::default(),
+    // Rebuilt only when at least one daily-free input collection was
+    // present; absent inputs contribute their retained candidates,
+    // so a partial feed neither empties nor freezes the chain.
+    // Candidates: legacy chain, OpenRouter provider_models, keyless
+    // endpoints, and auto-registered providers_catalog models (the
+    // qualifying condition states them truly free and keyless, the
+    // same claim the keyless endpoints make).
+    if daily_chain_present
+        || provider_models_present
+        || keyless_present
+        || providers_catalog_present
+    {
+        // (tier, score_milli, supports_tools) per advertised model id.
+        type AdvertisedQuality = (
+            Option<vibe_router_core::QualityTier>,
+            Option<u32>,
+            Option<bool>,
+        );
+        let advertised: HashMap<String, AdvertisedQuality> = registry
+            .list()
+            .into_iter()
+            .map(|info| {
+                (
+                    info.id,
+                    (info.tier, info.quality_score_milli, info.supports_tools),
+                )
+            })
+            .collect();
+        let mut candidates: Vec<String> = tracked.daily_chain.clone();
+        candidates.extend(tracked.daily_provider_models.iter().cloned());
+        candidates.extend(tracked.daily_keyless.iter().cloned());
+        candidates.extend(tracked.daily_catalog.iter().cloned());
+        let mut seen = HashSet::new();
+        let mut chain: Vec<(usize, String)> = candidates
+            .into_iter()
+            .enumerate()
+            .filter(|(_, entry)| seen.insert(entry.clone()) && registry.resolve(entry).is_ok())
+            .collect();
+        chain.sort_by(|(ia, a), (ib, b)| {
+            let key = |entry: &str| {
+                let (tier, score, tools) =
+                    advertised.get(entry).copied().unwrap_or((None, None, None));
+                (
+                    // Strong first; unknown tier after every known tier.
+                    tier.map_or(3, |t| 2 - t.rank()),
+                    // Higher score first; unknown after known.
+                    score.map_or((1, 0), |s| (0, u32::MAX - s)),
+                    // Tool-capable first, then unknown, then known-not.
+                    match tools {
+                        Some(true) => 0,
+                        None => 1,
+                        Some(false) => 2,
+                    },
+                )
+            };
+            key(a).cmp(&key(b)).then_with(|| ia.cmp(ib))
         });
-        if registry.get_alias(FREE_ALIAS).is_none() {
-            registry.set_alias(FREE_ALIAS, DAILY_FREE_COMBO);
+        let chain: Vec<String> = chain.into_iter().map(|(_, entry)| entry).collect();
+        // Combo + alias publish in one rebuild.
+        let _batch = registry.batch();
+        if chain.is_empty() {
+            registry.remove_runtime_combo(DAILY_FREE_COMBO);
+        } else {
+            registry.set_runtime_combo(Combo {
+                name: DAILY_FREE_COMBO.to_string(),
+                description: Some("Auto-generated from the remote catalog".to_string()),
+                models: chain,
+                strategy: Default::default(),
+            });
+            if registry.get_alias(FREE_ALIAS).is_none() {
+                registry.set_alias(FREE_ALIAS, DAILY_FREE_COMBO);
+            }
         }
     }
 
@@ -871,18 +1323,37 @@ pub async fn sync_remote_catalog(
 /// Parse one catalog collection leniently: each entry is deserialized on
 /// its own, so a single malformed entry is skipped (with a warning) instead
 /// of failing the whole sync. A missing or non-array collection is empty.
-fn parse_entries<T: for<'de> Deserialize<'de>>(doc: &serde_json::Value, key: &str) -> Vec<T> {
+/// Also returns the readable ids (`id_keys`, first string value wins) of
+/// malformed entries, so the caller can protect their previous
+/// registrations from stale cleanup: a parse error is not a delisting.
+/// A malformed entry with no readable id cannot be attributed to a
+/// registration and protects nothing.
+fn parse_entries<T: for<'de> Deserialize<'de>>(
+    doc: &serde_json::Value,
+    key: &str,
+    id_keys: &[&str],
+) -> (Vec<T>, Vec<String>) {
     let Some(arr) = doc.get(key).and_then(|v| v.as_array()) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut out = Vec::new();
+    let mut malformed_ids = Vec::new();
     for item in arr {
         match serde_json::from_value::<T>(item.clone()) {
             Ok(v) => out.push(v),
-            Err(e) => tracing::warn!("catalog entry in `{key}` skipped: {e}"),
+            Err(e) => {
+                tracing::warn!("catalog entry in `{key}` skipped: {e}");
+                if let Some(id) = id_keys
+                    .iter()
+                    .find_map(|k| item.get(k).and_then(|v| v.as_str()))
+                    .filter(|id| !id.is_empty())
+                {
+                    malformed_ids.push(id.to_string());
+                }
+            }
         }
     }
-    out
+    (out, malformed_ids)
 }
 
 /// Drop duplicate model ids, keeping the first occurrence in feed order.
@@ -933,6 +1404,11 @@ async fn catalog_url_is_safe(raw: &str) -> bool {
         return false;
     };
     if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    // Embedded credentials are never anonymous: a feed URL carrying
+    // userinfo would store and send them as-is. Reject outright.
+    if !u.username().is_empty() || u.password().is_some() {
         return false;
     }
     let Some(host) = u.host_str() else {

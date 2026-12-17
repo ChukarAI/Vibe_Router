@@ -330,7 +330,7 @@ async fn catalog_fed_model_effort_and_metadata_reach_models_e2e() {
     })
     .to_string();
     let catalog = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = std::collections::HashSet::new();
+    let mut tracked = vibe_router_providers::CatalogTracked::default();
     vibe_router_providers::sync_remote_catalog(
         &reqwest::Client::new(),
         state.registry.as_ref(),

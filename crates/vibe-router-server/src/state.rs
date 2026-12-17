@@ -436,6 +436,9 @@ impl AppState {
         let backend: Arc<dyn StorageBackend> = sqlite.clone();
 
         // Restore runtime-authored state so the dashboard survives restarts.
+        // Batched: one registry rebuild for the whole restore instead
+        // of one per combo/provider/alias.
+        let restore_batch = registry.batch();
         for rc in store.list_combos().unwrap_or_default() {
             registry.set_runtime_combo(vibe_router_core::Combo {
                 name: rc.name,
@@ -451,6 +454,7 @@ impl AppState {
         for (alias, target) in backend.get_aliases().await.unwrap_or_default() {
             registry.set_alias(alias, target);
         }
+        drop(restore_batch);
         for pr in backend.get_proxies().await.unwrap_or_default() {
             registry.proxies().add(proxy_entry_from_record(&pr));
         }

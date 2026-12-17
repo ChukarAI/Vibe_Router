@@ -2,13 +2,11 @@
 //! served by the loopback mock upstream; provider base URLs inside the feed are
 //! public hosts that are never actually contacted (registration only).
 
-use std::collections::HashSet;
-
 use vibe_router_config::schema::{AuthConfig, ModelConfig, ProviderConfig};
 use vibe_router_config::AppConfig;
 use vibe_router_core::{Auth, ModelRegistry, SecretRef, WireFormat};
 
-use crate::catalog::sync_remote_catalog;
+use crate::catalog::{sync_remote_catalog, CatalogTracked};
 use crate::mock::{MockUpstream, Reply};
 use crate::Registry;
 
@@ -65,7 +63,7 @@ async fn parses_feed_registers_public_provider_and_builds_daily_free() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     let n = sync_remote_catalog(
         &reqwest::Client::new(),
@@ -112,7 +110,7 @@ async fn existing_file_provider_keeps_endpoint_and_credentials() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(
         &reqwest::Client::new(),
@@ -164,7 +162,7 @@ async fn catalog_merge_does_not_mask_hot_reloaded_config() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let client = reqwest::Client::new();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
         .await
@@ -236,7 +234,7 @@ async fn ssrf_rejects_private_and_non_http_base_urls() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     let n = sync_remote_catalog(
         &reqwest::Client::new(),
@@ -285,7 +283,7 @@ async fn empty_feed_without_collections_leaves_snapshot_untouched() {
     .await;
     let registry = empty_registry();
     let client = reqwest::Client::new();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
         .await
         .expect("first sync");
@@ -314,7 +312,7 @@ async fn one_malformed_entry_does_not_poison_the_sync() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_remote_catalog(
         &reqwest::Client::new(),
         &registry,
@@ -344,7 +342,7 @@ async fn duplicate_models_and_providers_are_deduped() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_remote_catalog(
         &reqwest::Client::new(),
         &registry,
@@ -370,7 +368,7 @@ async fn keyless_slug_collision_keeps_both_endpoints() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_remote_catalog(
         &reqwest::Client::new(),
         &registry,
@@ -416,7 +414,7 @@ async fn stale_providers_and_empty_chain_are_removed() {
         MockUpstream::sequence(vec![Reply::Json(200, first), Reply::Json(200, second)]).await;
     let registry = empty_registry();
     let client = reqwest::Client::new();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
         .await
@@ -451,7 +449,7 @@ async fn free_alias_is_not_overwritten_when_already_set() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(
         &reqwest::Client::new(),
@@ -473,7 +471,7 @@ async fn oversized_body_is_rejected_without_touching_registry() {
     let big = "x".repeat(crate::catalog::MAX_CATALOG_BYTES + 1);
     let mock = MockUpstream::json(200, "OK", &big).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     let err = sync_remote_catalog(
         &reqwest::Client::new(),
@@ -491,7 +489,7 @@ async fn oversized_body_is_rejected_without_touching_registry() {
 async fn invalid_json_is_non_fatal() {
     let mock = MockUpstream::json(200, "OK", "{not valid json").await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     let err = sync_remote_catalog(
         &reqwest::Client::new(),
@@ -524,7 +522,7 @@ async fn parses_vibe_radar_native_catalog_shape() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     let n = sync_remote_catalog(
         &reqwest::Client::new(),
@@ -576,7 +574,7 @@ async fn radar_models_overlay_openrouter_and_prioritize_tools() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(
         &reqwest::Client::new(),
@@ -684,7 +682,7 @@ async fn radar_keyless_endpoints_normalize_urls_and_reject_ssrf() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     let n = sync_remote_catalog(
         &reqwest::Client::new(),
@@ -741,7 +739,7 @@ async fn radar_keyless_endpoint_does_not_shadow_file_provider() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     let n = sync_remote_catalog(
         &reqwest::Client::new(),
@@ -790,7 +788,7 @@ async fn stale_radar_models_and_keyless_providers_are_removed() {
     let mock =
         MockUpstream::sequence(vec![Reply::Json(200, first), Reply::Json(200, second)]).await;
     let client = reqwest::Client::new();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
         .await
@@ -843,7 +841,7 @@ async fn mixed_catalog_sources_dedupe_candidates_in_order() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(
         &reqwest::Client::new(),
@@ -887,7 +885,7 @@ async fn catalog_effort_levels_are_ingested_and_sanitized() {
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(
         &reqwest::Client::new(),
@@ -933,7 +931,7 @@ async fn radar_effort_levels_reach_the_openrouter_overlay() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(
         &reqwest::Client::new(),
@@ -984,7 +982,7 @@ async fn config_effort_levels_win_over_catalog_for_declared_models() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
 
     sync_remote_catalog(
         &reqwest::Client::new(),
@@ -1040,7 +1038,7 @@ async fn catalog_metadata_fills_unknown_declared_fields_without_overwriting() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_remote_catalog(
         &reqwest::Client::new(),
         &registry,
@@ -1121,7 +1119,7 @@ async fn catalog_tier_ingestion_and_daily_free_tier_ranking() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_remote_catalog(
         &reqwest::Client::new(),
         &registry,
@@ -1203,7 +1201,7 @@ async fn catalog_same_model_across_sources_forms_auto_combo() {
     })
     .to_string();
     let mock = MockUpstream::json(200, "OK", &feed).await;
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_remote_catalog(
         &reqwest::Client::new(),
         &registry,
@@ -1229,7 +1227,7 @@ async fn catalog_same_model_across_sources_forms_auto_combo() {
 
 // -- providers_catalog consumption -------------------------------------------
 
-async fn sync_feed(registry: &Registry, tracked: &mut HashSet<String>, feed: serde_json::Value) {
+async fn sync_feed(registry: &Registry, tracked: &mut CatalogTracked, feed: serde_json::Value) {
     let mock = MockUpstream::json(200, "OK", &feed.to_string()).await;
     sync_remote_catalog(&reqwest::Client::new(), registry, &mock.url(), tracked)
         .await
@@ -1257,7 +1255,7 @@ fn catalog_entry(id: &str, access: &str, requires_key: bool, wire: &str) -> serd
 #[tokio::test]
 async fn providers_catalog_truly_free_keyless_openai_registers_and_resolves() {
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1293,7 +1291,7 @@ async fn providers_catalog_truly_free_keyless_openai_registers_and_resolves() {
 async fn providers_catalog_card_or_deposit_never_registers_anonymously() {
     // The cerebras shape: requires_key=false but a card/deposit gate.
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1310,7 +1308,7 @@ async fn providers_catalog_card_or_deposit_never_registers_anonymously() {
 #[tokio::test]
 async fn providers_catalog_non_openai_wire_never_registers_anonymously() {
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1334,7 +1332,7 @@ async fn providers_catalog_requires_key_overlays_existing_provider_only() {
         vec!["model-a"],
     )];
     let registry = Registry::from_config(&cfg);
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1373,7 +1371,7 @@ async fn providers_catalog_requires_key_overlays_existing_provider_only() {
 #[tokio::test]
 async fn providers_catalog_stale_entry_is_removed() {
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1400,7 +1398,7 @@ async fn providers_catalog_stale_entry_is_removed() {
 #[tokio::test]
 async fn providers_catalog_entry_that_stops_qualifying_is_deregistered() {
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1429,7 +1427,7 @@ async fn providers_catalog_entry_that_stops_qualifying_is_deregistered() {
 #[tokio::test]
 async fn providers_catalog_malformed_entry_is_skipped_sync_survives() {
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1463,7 +1461,7 @@ async fn providers_catalog_qualifying_overlay_does_not_state_free_on_configured_
         vec!["model-a", "other-model"],
     )];
     let registry = Registry::from_config(&cfg);
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1511,7 +1509,7 @@ async fn providers_catalog_overlay_added_model_does_not_state_free() {
         vec!["other-model"],
     )];
     let registry = Registry::from_config(&cfg);
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     sync_feed(
         &registry,
         &mut tracked,
@@ -1536,7 +1534,7 @@ async fn providers_catalog_auto_registered_refresh_keeps_stating_free() {
     // The anonymous registration itself (and its catalog-owned
     // refresh) is the one place free=true is stated.
     let registry = empty_registry();
-    let mut tracked = HashSet::new();
+    let mut tracked = CatalogTracked::default();
     for _ in 0..2 {
         sync_feed(
             &registry,
@@ -1555,4 +1553,429 @@ async fn providers_catalog_auto_registered_refresh_keeps_stating_free() {
             .expect("advertised");
         assert_eq!(info.free, Some(true), "anonymous registration states free");
     }
+}
+
+// -- ownership safety + collection absence ----------------------------------
+
+/// Simulate the operator overwriting a catalog-registered id via
+/// /api/providers with their own credentials and endpoint.
+fn operator_takeover(registry: &Registry, id: &str, base_url: &str, model_id: &str) {
+    let mut p = (*registry.provider(id).expect("registered before takeover")).clone();
+    p.transport.base_url = base_url.to_string();
+    p.auth = Auth::bearer_single(SecretRef::Literal("operator-key".to_string()));
+    p.key_pool = std::sync::Arc::new(crate::pool::ProviderKeyPool::new(
+        vec![SecretRef::Literal("operator-key".to_string())],
+        vibe_router_core::KeySelectionStrategy::RoundRobin,
+    ));
+    p.models = vec![vibe_router_core::ModelSpec {
+        id: model_id.to_string(),
+        name: None,
+        context: None,
+        max_output: None,
+        capabilities: Vec::new(),
+        effort_levels: None,
+        supports_tools: None,
+        supports_vision: None,
+        free: None,
+        price_micros: None,
+        quality: None,
+    }];
+    registry.set_runtime_provider(p);
+}
+
+fn assert_operator_provider(registry: &Registry, id: &str, base_url: &str) {
+    let p = registry.provider(id).expect("operator provider survives");
+    assert_eq!(p.transport.base_url, base_url, "feed must not redirect it");
+    match &p.auth {
+        Auth::Bearer { key_pool } => assert_eq!(
+            key_pool.keys,
+            vec![SecretRef::Literal("operator-key".to_string())],
+            "operator credentials untouched"
+        ),
+        other => panic!("expected operator bearer auth, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn providers_catalog_refresh_does_not_hijack_operator_provider() {
+    // Regression: catalog-owned refresh cloned the existing provider
+    // (keeping operator auth) and overwrote base_url from the feed,
+    // sending operator credentials to the feed-stated URL; terms
+    // stopping qualifying deregistered the operator's provider.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("groq", "truly_free", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert!(tracked.contains("groq"));
+
+    operator_takeover(
+        &registry,
+        "groq",
+        "https://operator.example/v1/chat/completions",
+        "operator-model",
+    );
+
+    // Next sync: qualifying again, but a different feed base_url.
+    let mut entry = catalog_entry("groq", "truly_free", false, "openai_compat");
+    entry["base_url"] = serde_json::json!("https://feed.example/v1");
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers_catalog": [entry] }),
+    )
+    .await;
+    assert_operator_provider(
+        &registry,
+        "groq",
+        "https://operator.example/v1/chat/completions",
+    );
+    let ids: Vec<String> = registry
+        .provider("groq")
+        .unwrap()
+        .models
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    assert!(
+        ids.contains(&"operator-model".to_string()),
+        "operator models kept"
+    );
+    assert!(
+        ids.contains(&"model-a".to_string()),
+        "feed models overlaid only"
+    );
+    assert!(
+        !tracked.contains("groq"),
+        "catalog ownership ends at operator takeover"
+    );
+
+    // Terms stop qualifying: the operator provider must survive.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("groq", "card_or_deposit", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert_operator_provider(
+        &registry,
+        "groq",
+        "https://operator.example/v1/chat/completions",
+    );
+
+    // Entry disappears entirely: still survives.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers_catalog": [] }),
+    )
+    .await;
+    assert_operator_provider(
+        &registry,
+        "groq",
+        "https://operator.example/v1/chat/completions",
+    );
+}
+
+#[tokio::test]
+async fn legacy_refresh_does_not_hijack_operator_provider() {
+    // Same ownership guard on the legacy `providers` path.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": []
+        }),
+    )
+    .await;
+    assert!(tracked.contains("catpub"));
+
+    operator_takeover(
+        &registry,
+        "catpub",
+        "https://operator.example/v1/chat/completions",
+        "operator-model",
+    );
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://feed.example/v1/chat/completions",
+                 "models":[{"id":"feed-model"}]}
+            ],
+            "daily_free_chain": []
+        }),
+    )
+    .await;
+    assert_operator_provider(
+        &registry,
+        "catpub",
+        "https://operator.example/v1/chat/completions",
+    );
+    let ids: Vec<String> = registry
+        .provider("catpub")
+        .unwrap()
+        .models
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    assert!(ids.contains(&"operator-model".to_string()));
+    assert!(ids.contains(&"feed-model".to_string()), "overlay only");
+
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers": [], "daily_free_chain": [] }),
+    )
+    .await;
+    assert_operator_provider(
+        &registry,
+        "catpub",
+        "https://operator.example/v1/chat/completions",
+    );
+}
+
+#[tokio::test]
+async fn absent_collection_does_not_authorize_stale_cleanup() {
+    // Regression: a feed dropping `providers_catalog` while keeping
+    // `providers` deregistered every catalog registration.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"legacyprov","base_url":"https://legacy.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")],
+            "keyless_endpoints": [
+                {"name":"Free API","base_url":"https://free.example/v1","models":["free-model"]}
+            ]
+        }),
+    )
+    .await;
+    assert!(registry.provider("legacyprov").is_some());
+    assert!(registry.provider("freeprov").is_some());
+    assert!(registry.provider("radar-free-api").is_some());
+
+    // Only `providers` present (explicitly empty): legacy cleanup
+    // runs, catalog + keyless registrations and their daily-free
+    // candidates survive.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers": [] }),
+    )
+    .await;
+    assert!(
+        registry.provider("legacyprov").is_none(),
+        "present collection cleans up"
+    );
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "absent catalog collection retained"
+    );
+    assert!(
+        registry.provider("radar-free-api").is_some(),
+        "absent keyless retained"
+    );
+    assert!(tracked.contains("freeprov"));
+    let chain = registry.combo("daily-free").expect("daily-free retained");
+    assert!(chain.models.contains(&"freeprov/model-a".to_string()));
+    assert!(chain
+        .models
+        .contains(&"radar-free-api/free-model".to_string()));
+
+    // Explicitly empty providers_catalog: its cleanup runs, keyless stays.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers_catalog": [] }),
+    )
+    .await;
+    assert!(registry.provider("freeprov").is_none());
+    assert!(registry.provider("radar-free-api").is_some());
+
+    // Explicitly empty keyless_endpoints: last registration goes.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "keyless_endpoints": [] }),
+    )
+    .await;
+    assert!(registry.provider("radar-free-api").is_none());
+    assert!(tracked.is_empty());
+}
+
+#[tokio::test]
+async fn malformed_entry_with_readable_id_keeps_registration() {
+    // A parse error is not a delisting: the entry's previous
+    // registration survives the sync that could not parse it.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")],
+            "providers": [
+                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ]
+        }),
+    )
+    .await;
+    assert!(registry.provider("freeprov").is_some());
+    assert!(registry.provider("catpub").is_some());
+
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [{"provider_id":"freeprov","models":"not-a-list"}],
+            "providers": [{"id":"catpub"}]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "malformed catalog entry keeps its registration"
+    );
+    assert!(
+        registry.provider("catpub").is_some(),
+        "malformed legacy entry keeps its registration"
+    );
+    assert!(tracked.contains("freeprov"));
+    assert!(tracked.contains("catpub"));
+}
+
+#[tokio::test]
+async fn auto_registered_catalog_models_join_daily_free() {
+    // Qualifying providers_catalog models are stated truly free, so
+    // they join the daily-free candidates like keyless endpoints.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert_eq!(
+        registry
+            .combo("daily-free")
+            .expect("daily-free built")
+            .models,
+        vec!["freeprov/model-a".to_string()]
+    );
+    assert_eq!(registry.get_alias("free").as_deref(), Some("daily-free"));
+    assert!(registry.resolve("free").is_ok());
+}
+
+#[tokio::test]
+async fn reserved_and_empty_catalog_entries_do_not_auto_register() {
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let mut empty = catalog_entry("emptyprov", "truly_free", false, "openai_compat");
+    empty["models"] = serde_json::json!([]);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("daily-free", "truly_free", false, "openai_compat"),
+                catalog_entry("free", "truly_free", false, "openai_compat"),
+                empty
+            ]
+        }),
+    )
+    .await;
+    assert!(registry.provider("daily-free").is_none(), "reserved id");
+    assert!(registry.provider("free").is_none(), "reserved id");
+    assert!(
+        registry.provider("emptyprov").is_none(),
+        "no passthrough provider with no stated models"
+    );
+    assert!(tracked.is_empty());
+    assert!(registry.combo("daily-free").is_none());
+}
+
+#[tokio::test]
+async fn keyless_endpoint_does_not_overwrite_credentialed_provider() {
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "keyless_endpoints": [
+                {"name":"Free API","base_url":"https://free.example/v1","models":["free-model"]}
+            ]
+        }),
+    )
+    .await;
+    assert!(registry.provider("radar-free-api").is_some());
+
+    operator_takeover(
+        &registry,
+        "radar-free-api",
+        "https://operator.example/v1/chat/completions",
+        "operator-model",
+    );
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "keyless_endpoints": [
+                {"name":"Free API","base_url":"https://feed.example/v1","models":["free-model"]}
+            ]
+        }),
+    )
+    .await;
+    assert_operator_provider(
+        &registry,
+        "radar-free-api",
+        "https://operator.example/v1/chat/completions",
+    );
+    assert!(!tracked.contains("radar-free-api"));
+}
+
+#[tokio::test]
+async fn catalog_base_url_with_userinfo_is_rejected() {
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"sneaky","base_url":"https://user:pass@api.sneaky.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": []
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("sneaky").is_none(),
+        "embedded credentials are never anonymous"
+    );
 }

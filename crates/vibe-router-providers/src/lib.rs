@@ -13,11 +13,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use vibe_router_config::{AppConfig, ProviderConfig};
 use vibe_router_core::{
     Candidate, Combo, MeasuredStats, ModelInfo, ModelRegistry, ModelSpec, Resolution, RouterError,
@@ -43,8 +43,9 @@ pub use discovery::{discover, reconcile, scan_and_reconcile, DiscoveredNode, Dis
 
 pub mod catalog;
 pub use catalog::{
-    sync_remote_catalog, CatalogModel, CatalogProvider, KeylessModel, RadarCatalogModel,
-    RadarCatalogProvider, RadarKeylessEndpoint, RadarProviderModel, RemoteCatalog,
+    sync_remote_catalog, CatalogModel, CatalogProvider, CatalogTracked, KeylessModel,
+    RadarCatalogModel, RadarCatalogProvider, RadarKeylessEndpoint, RadarProviderModel,
+    RemoteCatalog,
 };
 
 #[cfg(any(test, feature = "test-mock"))]
@@ -84,6 +85,16 @@ pub struct ConfigProvider {
 /// combo in the dashboard would silently lose it the moment the TOML file
 /// was touched. vibe-router-providers never learns where runtime combos are stored;
 /// the server hands them in as values.
+///
+/// Providers have the opposite precedence: a config-file provider wins
+/// over a runtime provider of the same id. The file is the operator's
+/// explicit, credentialed declaration; a runtime registration (catalog
+/// auto-registration, discovery, a stale dashboard entry) must never
+/// shadow it — nor inherit the file provider's SSRF exemption while
+/// serving a different endpoint. The shadowed runtime registration is
+/// kept, not deleted: removing the file provider (hot reload) reveals
+/// it again, and deleting the runtime provider while the file one
+/// exists still removes the shadowed registration.
 #[derive(Clone)]
 pub struct Registry {
     inner: Arc<RwLock<RegistryData>>,
@@ -107,6 +118,45 @@ pub struct Registry {
     /// Auto-combo names already logged as skipped on collision, so a
     /// persistent collision logs once, not on every rebuild.
     logged_collisions: Arc<RwLock<HashSet<String>>>,
+    /// Serializes rebuilds: snapshot + build + wholesale write happen
+    /// under this lock, so two concurrent rebuilds cannot finish out
+    /// of order and overwrite a newer merged view with an older
+    /// snapshot. Readers never take it; they read `inner` directly.
+    rebuild_lock: Arc<Mutex<()>>,
+    /// Batching deferral depth (see [`Registry::batch`]). While > 0,
+    /// mutators update their layer and mark `batch_dirty` instead of
+    /// rebuilding; the outermost guard's drop performs one rebuild.
+    batch_depth: Arc<AtomicUsize>,
+    batch_dirty: Arc<AtomicBool>,
+    /// Completed rebuilds. Test observability for batching (one batch
+    /// of N mutations = one rebuild); not a routing input.
+    rebuild_count: Arc<AtomicU64>,
+}
+
+/// RAII guard returned by [`Registry::batch`]. While any guard is
+/// alive, registry mutators defer their rebuild; dropping the
+/// outermost guard performs a single rebuild publishing every
+/// deferred change atomically. Guards nest (depth-counted) and are
+/// `Send`, so a batch may be held across `.await` points — the
+/// pre-batch snapshot keeps serving meanwhile. A single mutation
+/// made by another task while a batch is open is likewise deferred
+/// until the batch ends (bounded by the batch's duration); config
+/// reload is the exception and always rebuilds immediately.
+pub struct RegistryBatchGuard {
+    registry: Registry,
+}
+
+impl Drop for RegistryBatchGuard {
+    fn drop(&mut self) {
+        // Publish even on panic unwind: the layers already hold the
+        // partially applied changes, and converging the merged view
+        // to them matches what per-mutation rebuilds would have left.
+        if self.registry.batch_depth.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.registry.batch_dirty.swap(false, Ordering::SeqCst)
+        {
+            self.registry.rebuild_from_layers();
+        }
+    }
 }
 
 struct RegistryData {
@@ -147,6 +197,10 @@ impl Registry {
             measured: Arc::new(RwLock::new(HashMap::new())),
             measured_refreshed: Arc::new(RwLock::new(None)),
             logged_collisions: Arc::new(RwLock::new(HashSet::new())),
+            rebuild_lock: Arc::new(Mutex::new(())),
+            batch_depth: Arc::new(AtomicUsize::new(0)),
+            batch_dirty: Arc::new(AtomicBool::new(false)),
+            rebuild_count: Arc::new(AtomicU64::new(0)),
         };
         this.load(cfg);
         this
@@ -178,24 +232,65 @@ impl Registry {
         self.rebuild(file_providers, file_combos);
     }
 
+    /// Open a mutation batch: mutators called while the guard (or a
+    /// nested one) is alive update their layer immediately but defer
+    /// the merged-view rebuild to the outermost guard's drop, so a
+    /// bulk reconcile (catalog sync, discovery, startup restore)
+    /// pays one O(models) rebuild instead of one per setter.
+    /// Visibility becomes an atomic snapshot at batch end rather
+    /// than per-mutation — readers keep serving the pre-batch view
+    /// meanwhile, which also means a half-reconciled registry is
+    /// never served.
+    pub fn batch(&self) -> RegistryBatchGuard {
+        self.batch_depth.fetch_add(1, Ordering::SeqCst);
+        RegistryBatchGuard {
+            registry: self.clone(),
+        }
+    }
+
+    /// Completed merged-view rebuilds (test observability).
+    #[cfg(test)]
+    pub(crate) fn rebuild_count(&self) -> u64 {
+        self.rebuild_count.load(Ordering::SeqCst)
+    }
+
     /// Rebuild the merged registry view from the file half plus every
     /// runtime layer (runtime providers/combos, catalog overlays,
     /// aliases, measured stats) and regenerate same-model auto-combos.
     /// Precedence, lowest first: auto-combos < file combos < runtime
-    /// combos. Auto-combo generation additionally skips any name a
+    /// combos; for providers, runtime < file (see the type docs).
+    /// Auto-combo generation additionally skips any name a
     /// file/runtime combo, alias, or provider already owns.
+    ///
+    /// Serialized by `rebuild_lock` across snapshot + build + write:
+    /// a rebuild that snapshots later always writes later, so no
+    /// concurrent mutator's update is lost to an older snapshot.
     fn rebuild(
         &self,
         file_providers: HashMap<String, Arc<ConfigProvider>>,
         file_combos: HashMap<String, Combo>,
     ) {
+        let _serialized = self.rebuild_lock.lock();
+        self.rebuild_locked(file_providers, file_combos);
+    }
+
+    /// [`Registry::rebuild`] with `rebuild_lock` already held.
+    fn rebuild_locked(
+        &self,
+        file_providers: HashMap<String, Arc<ConfigProvider>>,
+        file_combos: HashMap<String, Combo>,
+    ) {
+        self.rebuild_count.fetch_add(1, Ordering::SeqCst);
         let runtime_combos = self.runtime.read().clone();
         let runtime_provs = self.runtime_providers.read().clone();
         let alias_names: HashSet<String> = self.aliases.read().keys().cloned().collect();
         let measured = self.measured.read().clone();
-        let mut providers = file_providers.clone();
-        for (id, p) in runtime_provs {
-            providers.insert(id, p);
+        // File providers win over runtime providers of the same id:
+        // insert runtime first, then let the file half overwrite.
+        // (Runtime combos keep the opposite precedence below.)
+        let mut providers = runtime_provs;
+        for (id, p) in &file_providers {
+            providers.insert(id.clone(), p.clone());
         }
         self.apply_catalog_overlays(&mut providers);
         let mut known = HashSet::new();
@@ -256,7 +351,9 @@ impl Registry {
         self.load(cfg);
     }
 
-    /// Add or replace a runtime provider.
+    /// Add or replace a runtime provider. If a file provider owns
+    /// the same id, the runtime registration is stored but shadowed
+    /// (the file provider serves) until the file provider goes away.
     pub fn set_runtime_provider(&self, provider: ConfigProvider) {
         let id = provider.id.clone();
         self.runtime_providers
@@ -265,7 +362,9 @@ impl Registry {
         self.remerge();
     }
 
-    /// Remove a runtime provider, unmasking a file provider of the same id if one exists.
+    /// Remove a runtime provider. A file provider of the same id is
+    /// unaffected (it was already the one serving); with no file
+    /// provider, the id stops resolving.
     pub fn remove_runtime_provider(&self, id: &str) {
         self.runtime_providers.write().remove(id);
         self.remerge();
@@ -276,7 +375,18 @@ impl Registry {
         self.inner.read().file_providers.contains_key(id)
     }
 
+    /// The runtime-layer registration for `id`, whether or not a
+    /// file provider currently shadows it in the merged view.
+    /// Ownership checks (catalog refresh/cleanup) must look here,
+    /// not at [`Registry::provider`]: the merged view cannot tell a
+    /// credentialed shadowed registration from no registration.
+    pub fn runtime_provider(&self, id: &str) -> Option<Arc<ConfigProvider>> {
+        self.runtime_providers.read().get(id).cloned()
+    }
+
     /// Providers authored at runtime rather than in the config file.
+    /// Includes registrations currently shadowed by a file provider
+    /// of the same id — they exist and can be deleted.
     pub fn runtime_provider_ids(&self) -> Vec<String> {
         let mut ids: Vec<_> = self.runtime_providers.read().keys().cloned().collect();
         ids.sort();
@@ -298,12 +408,34 @@ impl Registry {
         self.remerge();
     }
 
+    /// Rebuild the merged view from the current file half + layers,
+    /// unless a batch is open, in which case mark dirty and let the
+    /// outermost guard's drop rebuild once.
     fn remerge(&self) {
+        // Dirty first, then depth: if the guard drop races us, either
+        // it observes the dirty flag and rebuilds (its snapshot is
+        // taken after our layer update, which preceded this call),
+        // or we observe depth 0 and rebuild ourselves. The reverse
+        // order could strand a dirty flag with depth already 0.
+        self.batch_dirty.store(true, Ordering::SeqCst);
+        if self.batch_depth.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        self.batch_dirty.store(false, Ordering::SeqCst);
+        self.rebuild_from_layers();
+    }
+
+    /// Unconditional rebuild keeping the current file half. The file
+    /// half is snapshotted under `rebuild_lock` so a concurrent
+    /// reload cannot be overwritten by a remerge that read the old
+    /// file half before the reload published the new one.
+    fn rebuild_from_layers(&self) {
+        let _serialized = self.rebuild_lock.lock();
         let (file_providers, file_combos) = {
             let data = self.inner.read();
             (data.file_providers.clone(), data.file_combos.clone())
         };
-        self.rebuild(file_providers, file_combos);
+        self.rebuild_locked(file_providers, file_combos);
     }
 
     /// Generated same-model auto-combo names currently live.
@@ -340,7 +472,8 @@ impl Registry {
 
     /// Drop a catalog model overlay (e.g. the provider left the feed).
     pub fn remove_catalog_models(&self, id: &str) {
-        if self.catalog_models.write().remove(id).is_some() {
+        let removed = self.catalog_models.write().remove(id).is_some();
+        if removed {
             self.remerge();
         }
     }
@@ -1247,5 +1380,139 @@ mod tests {
             && m.quality_score_milli.is_none()
             && m.quality_source.is_none()));
         assert_eq!(r.auto_combo_names(), vec!["qwen-3-32b"]);
+    }
+
+    #[test]
+    fn file_provider_wins_over_runtime_provider_of_same_id() {
+        // Regression: a catalog-registered anonymous runtime provider
+        // used to shadow a later hot-reloaded file provider with
+        // credentials (and inherit its SSRF exemption).
+        let r = Registry::from_config(&cfg(vec![], vec![]));
+        let mut runtime_cfg = provider("groq", vec!["runtime-model"], true);
+        runtime_cfg.base_url = "https://catalog.example/v1/chat/completions".into();
+        r.set_runtime_provider(build_provider(&runtime_cfg));
+        assert_eq!(
+            r.provider("groq").unwrap().transport.base_url,
+            "https://catalog.example/v1/chat/completions"
+        );
+
+        // Hot reload adds the operator's credentialed file provider.
+        let mut file_cfg = provider("groq", vec!["file-model"], false);
+        file_cfg.base_url = "https://api.groq.example/openai/v1/chat/completions".into();
+        r.reload(&cfg(vec![file_cfg], vec![]));
+        let p = r.provider("groq").expect("file provider serves");
+        assert_eq!(
+            p.transport.base_url, "https://api.groq.example/openai/v1/chat/completions",
+            "file provider must win over the runtime registration"
+        );
+        assert!(r.is_file_provider("groq"));
+        assert_eq!(
+            r.runtime_provider_ids(),
+            vec!["groq".to_string()],
+            "shadowed runtime registration is kept and deletable"
+        );
+        assert!(r.resolve("groq/file-model").is_ok());
+
+        // Deleting the shadowed runtime registration leaves the file
+        // provider serving.
+        r.remove_runtime_provider("groq");
+        assert_eq!(
+            r.provider("groq").unwrap().transport.base_url,
+            "https://api.groq.example/openai/v1/chat/completions"
+        );
+        assert!(r.runtime_provider_ids().is_empty());
+
+        // Re-register at runtime, then remove the file provider via
+        // reload: the runtime registration is revealed again.
+        r.set_runtime_provider(build_provider(&runtime_cfg));
+        r.reload(&cfg(vec![], vec![]));
+        assert_eq!(
+            r.provider("groq").unwrap().transport.base_url,
+            "https://catalog.example/v1/chat/completions",
+            "removing the file provider reveals the runtime one"
+        );
+        assert!(!r.is_file_provider("groq"));
+    }
+
+    #[test]
+    fn batch_of_mutations_is_one_rebuild_published_atomically() {
+        let r = Registry::from_config(&cfg(vec![provider("a", vec!["x"], false)], vec![]));
+        let before = r.rebuild_count();
+        {
+            let _batch = r.batch();
+            for i in 0..10 {
+                let mut p = provider(&format!("p{i}"), vec!["m"], false);
+                p.base_url = format!("https://p{i}.example/v1/chat/completions");
+                r.set_runtime_provider(build_provider(&p));
+            }
+            r.set_runtime_combo(Combo::new("batched", vec!["a/x".into()]));
+            r.set_alias("batched-alias", "a/x");
+            assert_eq!(
+                r.rebuild_count(),
+                before,
+                "no rebuild while the batch is open"
+            );
+            assert!(
+                r.provider("p0").is_none(),
+                "pre-batch snapshot keeps serving during the batch"
+            );
+            {
+                let _nested = r.batch();
+                r.set_runtime_combo(Combo::new("nested", vec!["a/x".into()]));
+            }
+            assert_eq!(
+                r.rebuild_count(),
+                before,
+                "dropping a nested guard does not rebuild"
+            );
+        }
+        assert_eq!(
+            r.rebuild_count(),
+            before + 1,
+            "the whole batch publishes in exactly one rebuild"
+        );
+        for i in 0..10 {
+            assert!(r.provider(&format!("p{i}")).is_some());
+        }
+        assert!(r.combo("batched").is_some());
+        assert!(r.combo("nested").is_some());
+        assert!(r.resolve("batched-alias").is_ok());
+
+        // Single mutations outside a batch still rebuild immediately.
+        r.set_runtime_combo(Combo::new("single", vec!["a/x".into()]));
+        assert_eq!(r.rebuild_count(), before + 2);
+        assert!(r.combo("single").is_some());
+    }
+
+    #[test]
+    fn concurrent_mutators_do_not_lose_updates() {
+        // Rebuilds are serialized across snapshot+build+write, so an
+        // older snapshot can never overwrite a newer merged view.
+        let r = Registry::from_config(&cfg(vec![provider("a", vec!["x"], false)], vec![]));
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let r = r.clone();
+                scope.spawn(move || {
+                    for i in 0..25 {
+                        let id = format!("p{t}-{i}");
+                        let mut p = provider(&id, vec!["m"], false);
+                        p.base_url = format!("https://{id}.example/v1/chat/completions");
+                        r.set_runtime_provider(build_provider(&p));
+                        r.set_runtime_combo(Combo::new(format!("c{t}-{i}"), vec!["a/x".into()]));
+                        r.set_alias(format!("alias{t}-{i}"), "a/x");
+                    }
+                });
+            }
+        });
+        for t in 0..8 {
+            for i in 0..25 {
+                assert!(
+                    r.provider(&format!("p{t}-{i}")).is_some(),
+                    "provider p{t}-{i} lost to a concurrent rebuild"
+                );
+                assert!(r.combo(&format!("c{t}-{i}")).is_some());
+                assert!(r.resolve(&format!("alias{t}-{i}")).is_ok());
+            }
+        }
     }
 }

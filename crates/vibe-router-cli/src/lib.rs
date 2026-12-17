@@ -523,7 +523,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             let interval = cfg.server.remote_catalog_interval_secs.max(30);
             tokio::spawn(async move {
                 let client = reqwest::Client::new();
-                let mut tracked = std::collections::HashSet::new();
+                let mut tracked = vibe_router_providers::CatalogTracked::default();
                 match vibe_router_providers::catalog::sync_remote_catalog(
                     &client,
                     &cat_state.registry,
