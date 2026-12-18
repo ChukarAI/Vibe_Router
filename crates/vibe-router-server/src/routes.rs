@@ -3006,13 +3006,36 @@ pub struct RuntimeModelInput {
     pub quality_source: Option<String>,
 }
 
+/// Normalize an auth scheme before persist: trim, and any
+/// case-insensitive `bearer` spelling becomes `Bearer`.
+/// Validation trimmed/case-folded but the raw value persisted,
+/// so `BEARER` / ` Bearer ` built a custom header of that name
+/// and the secret went out raw with no `Authorization`, behind
+/// a 201 echoing it as applied. A genuine custom header name is
+/// trimmed and otherwise kept as written.
+fn normalize_auth_scheme(scheme: &str) -> String {
+    let scheme = scheme.trim();
+    if scheme.eq_ignore_ascii_case("bearer") {
+        "Bearer".to_string()
+    } else {
+        scheme.to_string()
+    }
+}
+
 /// Runtime-provider validation at config parity: everything the
 /// TOML loader rejects (header name/value syntax, key_strategy
 /// and auth scheme typos, duplicate/empty/whitespace model ids,
 /// unknown effort levels, tier typos, quality range, zero
 /// context/max_output) is rejected here too. The admin API used
 /// to accept all of these and fail mysteriously at request time
-/// (an invalid header name panics reqwest's builder).
+/// (an invalid header name panics reqwest's builder). Empty/
+/// duplicate keys, an empty `auth_secret`, duplicate/reserved/
+/// auth-colliding headers, and over-cap model `price_micros`
+/// are rejected too: the pool silently drops/dedups the keys
+/// (so the echo overstated the pool), a reserved or colliding
+/// header duplicates a transport/auth header on the wire, and
+/// an over-cap price was advertised raw on `/v1/models` while
+/// pricing clamped it, so `/api/rates` disagreed.
 fn validate_runtime_provider(rp: &vibe_router_storage::RuntimeProvider) -> Result<(), String> {
     if rp.id.is_empty() || rp.id.contains('/') || rp.id.chars().any(char::is_whitespace) {
         return Err("provider id must be non-empty without `/` or whitespace".into());
@@ -3058,6 +3081,42 @@ fn validate_runtime_provider(rp: &vibe_router_storage::RuntimeProvider) -> Resul
             ));
         }
     }
+    // Credentials: no empty/whitespace entries, no duplicates
+    // (trimmed, across `auth_secret` + `api_keys` — the pool
+    // dedups, so a duplicate is a stated pool larger than the
+    // real one). Explicit `null` clears `auth_secret`; an empty
+    // string is a typo, not a clear.
+    let mut seen_keys = std::collections::HashSet::new();
+    if let Some(secret) = &rp.auth_secret {
+        if secret.trim().is_empty() {
+            return Err(
+                "auth_secret must not be empty (omit it to preserve, or use null to clear)".into(),
+            );
+        }
+        seen_keys.insert(secret.trim().to_string());
+    }
+    for key in &rp.api_keys {
+        if key.trim().is_empty() {
+            return Err("api_keys must not contain empty or whitespace-only keys".into());
+        }
+        if !seen_keys.insert(key.trim().to_string()) {
+            return Err("api_keys contains a duplicate key (the pool would dedup it)".into());
+        }
+    }
+    // Headers at config parity: duplicates (case-insensitive)
+    // send both values; Content-Type/Content-Length/Host are
+    // owned by the transport; and a static copy of the auth
+    // header duplicates the credential — but only when a
+    // credential will actually be sent: with none, a pinned
+    // `Authorization` header IS the credential mechanism.
+    let has_credential = !seen_keys.is_empty();
+    let auth_header = match rp.auth_scheme.as_deref() {
+        Some(scheme) if !scheme.trim().eq_ignore_ascii_case("bearer") => {
+            scheme.trim().to_ascii_lowercase()
+        }
+        _ => "authorization".to_string(),
+    };
+    let mut seen_headers = std::collections::HashSet::new();
     for (name, value) in &rp.headers {
         if !vibe_router_config::valid_header_name(name) {
             return Err(format!("invalid header name `{name}`"));
@@ -3065,6 +3124,22 @@ fn validate_runtime_provider(rp: &vibe_router_storage::RuntimeProvider) -> Resul
         if !vibe_router_config::valid_header_value(value) {
             return Err(format!(
                 "header `{name}` has a value that is not a valid HTTP header value"
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if !seen_headers.insert(lower.clone()) {
+            return Err(format!("header `{name}` declared twice"));
+        }
+        if matches!(lower.as_str(), "content-type" | "content-length" | "host") {
+            return Err(format!(
+                "header `{name}` is reserved: the transport sets it itself, \
+                 so a static value would duplicate or fight it"
+            ));
+        }
+        if has_credential && lower == auth_header {
+            return Err(format!(
+                "header `{name}` collides with the auth header: the configured \
+                 secret is sent in it, so a static value would duplicate it (drop one)"
             ));
         }
     }
@@ -3112,6 +3187,18 @@ fn validate_runtime_provider(rp: &vibe_router_storage::RuntimeProvider) -> Resul
                 ));
             }
         }
+        if let Some(price) = m.price_micros {
+            for (field, value) in [("prompt", price.prompt), ("completion", price.completion)] {
+                if value > vibe_router_storage::MAX_RATE_MICROS {
+                    return Err(format!(
+                        "model `{}` price_micros.{field} {value} exceeds the maximum \
+                         rate of {} micros per million tokens",
+                        m.id,
+                        vibe_router_storage::MAX_RATE_MICROS
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -3129,8 +3216,15 @@ fn provider_echo(rp: &vibe_router_storage::RuntimeProvider, enabled: bool) -> Va
         "base_url": vibe_router_providers::redact_url_for_log(&rp.base_url),
         "format": rp.format,
         "auth_scheme": rp.auth_scheme,
-        "key_count": rp.api_keys.len()
-            + usize::from(rp.auth_secret.as_deref().is_some_and(|s| !s.trim().is_empty())),
+        // Pool-derived, like GET /api/providers: the raw count
+        // overstated legacy pools carrying empty/duplicate
+        // entries the pool drops/dedups (["", " ", "k", "k"] +
+        // auth_secret "k" echoed 5 for a real pool of 1).
+        "key_count": vibe_router_providers::build_provider(
+            &crate::state::provider_from_runtime(rp),
+        )
+        .key_pool
+        .total_keys(),
         "key_strategy": rp.key_strategy,
         "header_names": rp.headers.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         "models": rp.models.iter().map(|m| json!({
@@ -3241,7 +3335,7 @@ pub async fn api_provider_create(
         Some(v) => v,
         None => stored.cloned(),
     };
-    let rp = vibe_router_storage::RuntimeProvider {
+    let mut rp = vibe_router_storage::RuntimeProvider {
         id: id.clone(),
         display_name: pick(
             input.display_name.clone(),
@@ -3301,6 +3395,9 @@ pub async fn api_provider_create(
         enabled: input.enabled,
         last_health_check: None,
     };
+    // Normalize before persist (and echo): `BEARER` / ` Bearer `
+    // must store and serve as Bearer, not as a custom header.
+    rp.auth_scheme = rp.auth_scheme.as_deref().map(normalize_auth_scheme);
     // Validate the effective merged provider at config parity.
     if let Err(e) = validate_runtime_provider(&rp) {
         return bad_request(&e);
@@ -3362,11 +3459,15 @@ pub async fn api_provider_create(
 
 /// Storage failure on the OpenAI surface (`GET /v1/models`): the
 /// admin envelope used to leak here, and OpenAI clients could not
-/// parse it.
+/// parse it. The raw storage error embeds filesystem paths and
+/// rusqlite/SQL text, so inference clients (inference-key or
+/// open) get a generic message + code; the detail goes to the
+/// log. The admin surface keeps the detail (`persistence_error`).
 fn openai_persistence_error(msg: &str) -> Response {
+    tracing::error!(error = %msg, "persistence failed on the inference surface");
     openai_error_code(
         StatusCode::INTERNAL_SERVER_ERROR,
-        &format!("persistence failed: {msg}"),
+        "persistence failed",
         "persistence_failed",
     )
 }
@@ -3491,8 +3592,12 @@ pub async fn api_combos(State(state): State<Arc<AppState>>) -> Response {
 #[serde(deny_unknown_fields)]
 pub struct ComboInput {
     pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
+    /// Preserve-on-omit like `ProviderInput`: absent preserves
+    /// the stored description, explicit `null` clears, a value
+    /// replaces. Replace-always meant the dashboard's blank
+    /// description box erased the stored text on every save.
+    #[serde(default, deserialize_with = "double_option")]
+    pub description: Option<Option<String>>,
     pub models: Vec<String>,
 }
 
@@ -3516,6 +3621,9 @@ pub async fn api_combo_create(
     if name.contains('/') {
         return bad_request("combo names cannot contain `/` (reserved for provider/model ids)");
     }
+    if name.chars().any(char::is_control) {
+        return bad_request("combo name must not contain control characters (ESC, newline, …)");
+    }
     if input.models.is_empty() {
         return bad_request("a combo needs at least one model");
     }
@@ -3529,12 +3637,24 @@ pub async fn api_combo_create(
     if let Err(e) = registry.validate_combo_members(&name, &input.models) {
         return bad_request(&e);
     }
+    // Preserve-on-omit: an absent description keeps the stored
+    // one; explicit null clears; a value replaces.
+    let description = match &input.description {
+        Some(description) => description.clone(),
+        None => match state.store.list_combos() {
+            Ok(stored) => stored
+                .iter()
+                .find(|c| c.name == name)
+                .and_then(|c| c.description.clone()),
+            Err(e) => return persistence_error(&e.to_string()),
+        },
+    };
     // Persist the trimmed name first; only publish once durable.
     if let Err(e) = state
         .store
         .upsert_combo(&vibe_router_storage::RuntimeCombo {
             name: name.clone(),
-            description: input.description.clone(),
+            description: description.clone(),
             models: input.models.clone(),
             // Server-managed: None preserves the stored created_at.
             created_at: None,
@@ -3545,7 +3665,7 @@ pub async fn api_combo_create(
     }
     registry.set_runtime_combo(vibe_router_core::Combo {
         name: name.clone(),
-        description: input.description.clone(),
+        description: description.clone(),
         models: input.models.clone(),
         strategy: Default::default(),
     });
@@ -3558,7 +3678,7 @@ pub async fn api_combo_create(
         StatusCode::CREATED,
         Json(json!({
             "name": name,
-            "description": input.description,
+            "description": description,
             "models": input.models,
             "origin": "runtime",
             "shadowed_file": shadowed_file,
@@ -3668,6 +3788,13 @@ pub async fn api_usage_recent(
     State(state): State<Arc<AppState>>,
     EnvelopeQuery(params): EnvelopeQuery<std::collections::HashMap<String, String>>,
 ) -> Response {
+    // Unknown params are a client error, not silently ignored:
+    // `limt=5` used to return the default 50 rows as if asked.
+    if let Some(unknown) = params.keys().find(|k| k.as_str() != "limit") {
+        return bad_request(&format!(
+            "unknown query parameter: `{unknown}` (expected `limit`)"
+        ));
+    }
     // An unparsable limit is a client error, not a silent
     // default: `limit=abc` used to return 50 rows as if asked.
     let limit = match params.get("limit") {
@@ -3937,7 +4064,10 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
                 "cooling": m.is_cooling(),
                 "health": m.health_word(),
                 "backoff_level": m.backoff_level,
-                "rpm_used": m.rpm_used,
+                // Untracked (no configured limit) reports 0, not
+                // the unbounded tracker's raw count — consistent
+                // with /api/status and GET /v1/models.
+                "rpm_used": if m.rpm_limit > 0 { m.rpm_used } else { 0 },
                 "rpm_limit": (m.rpm_limit > 0).then_some(m.rpm_limit),
                 "last_error": m.last_error.map(|e| json!({"status": e.status})),
             });
@@ -3996,6 +4126,14 @@ pub async fn api_alias_create(
     }
     if alias.contains('/') {
         return bad_request("alias names cannot contain `/`");
+    }
+    // Same control-character rejection as the CLI/MCP surface:
+    // a stored ESC/newline injects terminal escapes into every
+    // later list/TUI render. The value is not echoed back.
+    if alias.chars().any(char::is_control) || target.chars().any(char::is_control) {
+        return bad_request(
+            "alias and target must not contain control characters (ESC, newline, …)",
+        );
     }
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
@@ -4101,6 +4239,12 @@ pub async fn api_proxy_create(
     if id.is_empty() {
         return bad_request("proxy id is required");
     }
+    // Same control-character rejection as the CLI/MCP surface.
+    if id.chars().any(char::is_control) || url.chars().any(char::is_control) {
+        return bad_request(
+            "proxy id and url must not contain control characters (ESC, newline, …)",
+        );
+    }
     if input.weight == Some(0) {
         return bad_request("proxy weight must be >= 1");
     }
@@ -4144,13 +4288,25 @@ pub async fn api_proxy_create(
             .unwrap_or_else(|| existing.as_ref().map_or(1, |p| p.weight)),
     };
     let record = crate::state::proxy_record_from_entry(&proxy);
+    // Honest outcome against the previously stored record, so
+    // callers (the dashboard) need not claim "added" for an
+    // update or a no-op re-save.
+    let outcome = match &existing {
+        None => "created",
+        Some(prev) if *prev == record => "unchanged",
+        Some(_) => "updated",
+    };
     if let Err(e) = state.backend.save_proxy(&record).await {
         return persistence_error(&e.to_string());
     }
     state.registry.proxies().add(proxy.clone());
     let mut shown = proxy;
     shown.url = vibe_router_providers::redact_url_for_log(&shown.url);
-    (StatusCode::CREATED, Json(json!({"proxy": shown}))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(json!({"proxy": shown, "outcome": outcome})),
+    )
+        .into_response()
 }
 
 /// `DELETE /api/proxies/:id` — remove a tagged proxy.
@@ -6024,5 +6180,361 @@ mod second_pass_audit_tests {
                 .expect("task ok");
         assert!(!completed);
         assert!(disconnected, "stall books as client_disconnected");
+    }
+}
+
+#[cfg(test)]
+mod wave24_admin_tests {
+    use super::*;
+
+    async fn state_from(toml: &str) -> Arc<AppState> {
+        let cfg = vibe_router_config::AppConfig::parse_str(toml).expect("fixture config");
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    const EMPTY: &str = "[storage]\nsqlite_path = \"\"\n";
+    const WITH_MODEL: &str = "[storage]\nsqlite_path = \"\"\n\
+        [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+        [[providers.models]]\nid = \"m\"\n";
+
+    async fn post_provider(state: &Arc<AppState>, case: Value) -> Response {
+        let input: ProviderInput = serde_json::from_value(case).unwrap();
+        api_provider_create(State(state.clone()), AdminJson(input)).await
+    }
+
+    /// Wave 24 #2: `BEARER` / ` Bearer ` used to validate (trim +
+    /// case-fold) but persist raw, so `provider_from_runtime`
+    /// built a custom `BEARER` header and the secret went out
+    /// raw with no `Authorization`. The scheme is normalized
+    /// before persist; a genuine custom header name is trimmed
+    /// but otherwise kept.
+    #[tokio::test]
+    async fn auth_scheme_bearer_spellings_normalize_before_persist() {
+        let state = state_from(EMPTY).await;
+        for (id, scheme) in [("p1", "BEARER"), ("p2", " Bearer "), ("p3", "bearer")] {
+            let resp = post_provider(
+                &state,
+                json!({"id": id, "base_url": "https://93.184.216.34/v1",
+                       "auth_scheme": scheme, "api_keys": ["k"],
+                       "models": [{"id": "m"}]}),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{scheme:?}");
+            let body = body_json(resp).await;
+            assert_eq!(
+                body["provider"]["auth_scheme"], "Bearer",
+                "{scheme:?}: {body}"
+            );
+            let stored = state.store.list_providers().unwrap();
+            let rp = stored.iter().find(|p| p.id == id).unwrap();
+            assert_eq!(rp.auth_scheme.as_deref(), Some("Bearer"), "{scheme:?}");
+            let serving = state.registry.provider(id).expect("registered");
+            assert!(
+                matches!(serving.auth, vibe_router_core::Auth::Bearer { .. }),
+                "{scheme:?} must serve as Bearer, got {:?}",
+                serving.auth
+            );
+        }
+        // Genuine custom header: trimmed, case kept, Header auth.
+        let resp = post_provider(
+            &state,
+            json!({"id": "p4", "base_url": "https://93.184.216.34/v1",
+                   "auth_scheme": " X-Api-Key ", "api_keys": ["k"],
+                   "models": [{"id": "m"}]}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        assert_eq!(body["provider"]["auth_scheme"], "X-Api-Key", "{body}");
+        let serving = state.registry.provider("p4").expect("registered");
+        assert!(
+            matches!(&serving.auth, vibe_router_core::Auth::Header { name, .. } if name == "X-Api-Key"),
+            "custom header kept: {:?}",
+            serving.auth
+        );
+    }
+
+    /// Wave 24 #3: provider-create parity — empty/whitespace/
+    /// duplicate keys, empty `auth_secret`, duplicate/reserved/
+    /// auth-colliding headers, and over-cap `price_micros` are
+    /// 400s, like the config loader. A pinned `Authorization`
+    /// header with NO credential stays valid (it IS the
+    /// credential mechanism, config parity).
+    #[tokio::test]
+    async fn provider_create_rejects_bad_keys_headers_and_prices() {
+        let state = state_from(EMPTY).await;
+        let base = "https://93.184.216.34/v1";
+        let over = vibe_router_storage::MAX_RATE_MICROS + 1;
+        let cases: Vec<Value> = vec![
+            json!({"id": "p", "base_url": base, "api_keys": [""]}),
+            json!({"id": "p", "base_url": base, "api_keys": ["  "]}),
+            json!({"id": "p", "base_url": base, "api_keys": ["k", "k"]}),
+            json!({"id": "p", "base_url": base, "api_keys": ["k", " k "]}),
+            json!({"id": "p", "base_url": base, "auth_secret": ""}),
+            json!({"id": "p", "base_url": base, "auth_secret": "  "}),
+            json!({"id": "p", "base_url": base, "auth_secret": "k", "api_keys": ["k"]}),
+            json!({"id": "p", "base_url": base,
+                   "headers": [["x-a", "1"], ["X-A", "2"]]}),
+            json!({"id": "p", "base_url": base,
+                   "headers": [["Content-Type", "application/json"]]}),
+            json!({"id": "p", "base_url": base, "headers": [["Host", "x.test"]]}),
+            json!({"id": "p", "base_url": base, "headers": [["Content-Length", "3"]]}),
+            json!({"id": "p", "base_url": base, "api_keys": ["k"],
+                   "headers": [["Authorization", "Bearer pinned"]]}),
+            json!({"id": "p", "base_url": base, "auth_scheme": "x-api-key",
+                   "api_keys": ["k"], "headers": [["X-Api-Key", "pinned"]]}),
+            json!({"id": "p", "base_url": base,
+                   "models": [{"id": "m", "price_micros": {"prompt": over, "completion": 1}}]}),
+            json!({"id": "p", "base_url": base,
+                   "models": [{"id": "m", "price_micros": {"prompt": 1, "completion": over}}]}),
+        ];
+        for case in cases {
+            let resp = post_provider(&state, case.clone()).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {case}");
+        }
+        // No credential: a pinned Authorization header is the
+        // credential mechanism and stays valid (config parity).
+        let resp = post_provider(
+            &state,
+            json!({"id": "pinned", "base_url": base,
+                   "headers": [["Authorization", "Bearer pinned"]],
+                   "models": [{"id": "m"}]}),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "pinned auth header, no key"
+        );
+    }
+
+    /// Wave 24 #3 (echo): `key_count` is pool-derived, so the
+    /// create echo agrees with `GET /api/providers` even when
+    /// the stored pool carries entries the pool dedups/drops
+    /// (legacy rows: empties, duplicates, `auth_secret` equal
+    /// to a pool key echoed 5 for a real pool of 1).
+    #[tokio::test]
+    async fn provider_echo_key_count_matches_providers_list() {
+        let state = state_from(EMPTY).await;
+        let resp = post_provider(
+            &state,
+            json!({"id": "dyn", "base_url": "https://93.184.216.34/v1",
+                   "auth_secret": "k1", "api_keys": ["k2", "k3"],
+                   "models": [{"id": "m"}]}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        let list = body_json(api_providers(State(state.clone())).await).await;
+        let listed = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "dyn")
+            .expect("listed");
+        assert_eq!(
+            body["provider"]["key_count"], listed["key_count"],
+            "{body} vs {list}"
+        );
+        assert_eq!(body["provider"]["key_count"], 3);
+        // Pool-derived, not raw: a directly-built echo over a
+        // legacy-shaped record counts the real pool.
+        let legacy = vibe_router_storage::RuntimeProvider {
+            id: "legacy".into(),
+            display_name: None,
+            base_url: "https://93.184.216.34/v1".into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: Some("k".into()),
+            api_keys: vec!["".into(), " ".into(), "k".into(), "k".into()],
+            key_strategy: None,
+            headers: Vec::new(),
+            models: Vec::new(),
+            passthrough: false,
+            enabled: Some(true),
+            last_health_check: None,
+        };
+        assert_eq!(provider_echo(&legacy, true)["key_count"], 1);
+    }
+
+    /// Wave 24 #5: persistence detail (paths, rusqlite text)
+    /// stays off the inference surface; the admin surface keeps
+    /// it for the operator.
+    #[tokio::test]
+    async fn openai_persistence_error_hides_storage_detail() {
+        let detail = "/home/op/.local/share/vibe-router.db: rusqlite error: no such table: rates";
+        let body = body_json(openai_persistence_error(detail)).await;
+        let text = body.to_string();
+        assert!(!text.contains("/home/op"), "path leaked: {text}");
+        assert!(!text.contains("rusqlite"), "sqlite detail leaked: {text}");
+        assert!(!text.contains("no such table"), "sql detail leaked: {text}");
+        assert_eq!(body["error"]["code"], "persistence_failed", "{body}");
+        // Admin surface may keep the detail.
+        let admin = body_json(persistence_error(detail)).await;
+        assert!(admin.to_string().contains("rusqlite"), "{admin}");
+    }
+
+    /// Wave 24 #6: combo update without `description`
+    /// preserves the stored one; explicit `null` clears;
+    /// a value replaces.
+    #[tokio::test]
+    async fn combo_update_preserves_description_on_omit() {
+        let state = state_from(WITH_MODEL).await;
+        let post = |case: Value| {
+            let state = state.clone();
+            async move {
+                let input: ComboInput = serde_json::from_value(case).unwrap();
+                api_combo_create(State(state), AdminJson(input)).await
+            }
+        };
+        let resp = post(json!({"name": "c", "description": "keep me", "models": ["p/m"]})).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        // Omitted: preserved in echo, storage, and registry.
+        let resp = post(json!({"name": "c", "models": ["p/m"]})).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        assert_eq!(body["description"], "keep me", "{body}");
+        let stored = state.store.list_combos().unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .find(|c| c.name == "c")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("keep me")
+        );
+        assert_eq!(
+            state.registry.combo("c").unwrap().description.as_deref(),
+            Some("keep me")
+        );
+        // Explicit null clears.
+        let resp = post(json!({"name": "c", "description": null, "models": ["p/m"]})).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        assert_eq!(body["description"], Value::Null, "{body}");
+        // A value replaces.
+        let resp = post(json!({"name": "c", "description": "new", "models": ["p/m"]})).await;
+        let body = body_json(resp).await;
+        assert_eq!(body["description"], "new", "{body}");
+    }
+
+    /// Wave 24 #8: `/api/health` zeroes `rpm_used` for
+    /// untracked (no configured limit) models, like
+    /// `/api/status` and `/v1/models`.
+    #[tokio::test]
+    async fn api_health_zeroes_rpm_used_without_limit() {
+        let state = state_from(WITH_MODEL).await;
+        // Unbounded reserve: raw tracker count is 1, limit 0.
+        let _ = state.health.reserve("p/m");
+        let body = body_json(api_health(State(state.clone())).await).await;
+        let entry = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model"] == "p/m")
+            .expect("tracked model");
+        assert_eq!(entry["rpm_used"], 0, "{entry}");
+        assert_eq!(entry["rpm_limit"], Value::Null, "{entry}");
+    }
+
+    /// Wave 24 #9 (admin half): control characters in alias /
+    /// proxy / combo names and ids are 400s, and the reserved
+    /// catalog names cannot be taken by an alias.
+    #[tokio::test]
+    async fn admin_creates_reject_control_chars_and_reserved_aliases() {
+        let state = state_from(WITH_MODEL).await;
+        for case in [
+            json!({"alias": "evil\u{1b}[2J", "target": "p/m"}),
+            json!({"alias": "evil\nname", "target": "p/m"}),
+            json!({"alias": "ok", "target": "p/m\u{1b}"}),
+            json!({"alias": "daily-free", "target": "p/m"}),
+            json!({"alias": "free", "target": "p/m"}),
+        ] {
+            let input: AliasInput = serde_json::from_value(case.clone()).unwrap();
+            let resp = api_alias_create(State(state.clone()), AdminJson(input)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {case}");
+        }
+        for case in [
+            json!({"id": "evil\u{1b}[2J", "url": "https://93.184.216.34", "tag": "direct"}),
+            json!({"id": "evil\nname", "url": "https://93.184.216.34", "tag": "direct"}),
+        ] {
+            let input: ProxyInput = serde_json::from_value(case.clone()).unwrap();
+            let resp = api_proxy_create(State(state.clone()), AdminJson(input)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {case}");
+        }
+        for case in [
+            json!({"name": "evil\u{1b}[2J", "models": ["p/m"]}),
+            json!({"name": "evil\nname", "models": ["p/m"]}),
+        ] {
+            let input: ComboInput = serde_json::from_value(case.clone()).unwrap();
+            let resp = api_combo_create(State(state.clone()), AdminJson(input)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {case}");
+        }
+    }
+
+    /// Wave 24 #1 (server half): proxy create reports whether
+    /// it created, updated, or left the stored record unchanged,
+    /// and an omitted enabled/weight preserves the stored pair
+    /// (the dashboard now omits both).
+    #[tokio::test]
+    async fn proxy_create_reports_outcome_and_preserves_flags() {
+        let state = state_from(EMPTY).await;
+        let post = |case: Value| {
+            let state = state.clone();
+            async move {
+                let input: ProxyInput = serde_json::from_value(case).unwrap();
+                api_proxy_create(State(state), AdminJson(input)).await
+            }
+        };
+        let resp = post(json!({"id": "px", "url": "https://93.184.216.34:8443",
+                               "tag": "direct", "enabled": false, "weight": 7}))
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        assert_eq!(body["outcome"], "created", "{body}");
+        // Re-post identical (flags omitted = preserved): unchanged,
+        // still disabled at weight 7 — never silently re-enabled.
+        let resp = post(json!({"id": "px", "url": "https://93.184.216.34:8443",
+                               "tag": "direct"}))
+        .await;
+        let body = body_json(resp).await;
+        assert_eq!(body["outcome"], "unchanged", "{body}");
+        assert_eq!(body["proxy"]["enabled"], false, "{body}");
+        assert_eq!(body["proxy"]["weight"], 7, "{body}");
+        // A changed URL is an update, flags still preserved.
+        let resp = post(json!({"id": "px", "url": "https://93.184.216.35:8443",
+                               "tag": "direct"}))
+        .await;
+        let body = body_json(resp).await;
+        assert_eq!(body["outcome"], "updated", "{body}");
+        assert_eq!(body["proxy"]["enabled"], false, "{body}");
+        assert_eq!(body["proxy"]["weight"], 7, "{body}");
+    }
+
+    /// Wave 24 optional: unknown `usage/recent` query params
+    /// are a 400, not silently ignored.
+    #[tokio::test]
+    async fn usage_recent_rejects_unknown_params() {
+        let state = state_from(EMPTY).await;
+        let params: std::collections::HashMap<String, String> =
+            [("limt".to_string(), "5".to_string())]
+                .into_iter()
+                .collect();
+        let resp = api_usage_recent(State(state.clone()), EnvelopeQuery(params)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let params: std::collections::HashMap<String, String> =
+            [("limit".to_string(), "5".to_string())]
+                .into_iter()
+                .collect();
+        let resp = api_usage_recent(State(state), EnvelopeQuery(params)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

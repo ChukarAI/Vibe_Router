@@ -230,6 +230,41 @@ mod tests {
         assert!(html.contains("subsets of prompt tokens"));
         assert!(html.contains("id=\"stat-tokens-cache-read\""));
         assert!(html.contains("id=\"stat-tokens-cache-creation\""));
+        // Wave 24 dashboard contracts.
+        // #1: proxy save derives the id from host/port/path only
+        // (userinfo/query never enter it), omits enabled/weight
+        // (the admin API preserves the stored pair), and reports
+        // the server's created/updated/unchanged outcome.
+        for needle in [
+            "deriveProxyId",
+            "lastIndexOf(\"@\")",
+            "Proxy updated!",
+            "Proxy already exists (unchanged).",
+            "result?.outcome",
+            // #4: playground tracks the in-stream error frame and
+            // [DONE]; neither may read as "Completed".
+            "streamError",
+            "sawDone",
+            "finish_reason === \"error\"",
+            "Truncated in ",
+            "Failed in ",
+            // #6: combo save omits an empty description so a
+            // blank box cannot erase the stored one.
+            "description ? { description } : {}",
+            // #7: zero requests render latencies as n/a, not 0 ms.
+            "m.requests > 0",
+            "\"n/a\"",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(
+            !js.contains("enabled: true, weight: 1"),
+            "proxy save must not hardcode enabled/weight (re-enables + resets)"
+        );
+        assert!(
+            !js.contains("url.replace(/^https?:\\/\\//, \"\")"),
+            "proxy id must not derive from the raw URL (password in id)"
+        );
         let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
         assert!(
             css.contains("overflow-x: auto"),

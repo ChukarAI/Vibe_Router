@@ -2016,8 +2016,14 @@ pub fn provider_from_runtime(
             rp.format.clone().unwrap_or_else(|| "openai".into()),
         ),
         auth: vibe_router_config::AuthConfig {
-            scheme: match rp.auth_scheme.as_deref().unwrap_or("Bearer") {
-                "Bearer" | "bearer" => vibe_router_config::AuthScheme::Bearer,
+            // Trim + case-insensitive bearer: a stored `BEARER` /
+            // ` Bearer ` (persisted before normalization at the
+            // admin boundary) must still serve as Bearer, not as
+            // a custom header sending the secret raw.
+            scheme: match rp.auth_scheme.as_deref().unwrap_or("Bearer").trim() {
+                scheme if scheme.eq_ignore_ascii_case("bearer") => {
+                    vibe_router_config::AuthScheme::Bearer
+                }
                 custom => vibe_router_config::AuthScheme::Custom {
                     header_name: custom.into(),
                 },

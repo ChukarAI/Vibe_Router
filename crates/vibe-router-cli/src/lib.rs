@@ -5169,6 +5169,17 @@ mod tests {
         assert!(out.contains("cannot be empty"), "{out}");
         let out = call(serde_json::json!({"alias": "fast", "target": "good/m"})).await;
         assert!(out.starts_with("Success"), "{out}");
+        // Wave 24: the catalog-reserved names cannot be taken by
+        // an alias — `daily-free` is the catalog combo (an alias
+        // there is dead, the combo wins) and `free` is the
+        // catalog alias (persisting it overwrites the catalog's).
+        // The config-only registry has neither, so this used to
+        // persist happily.
+        for reserved in ["daily-free", "free"] {
+            let out = call(serde_json::json!({"alias": reserved, "target": "good/m"})).await;
+            assert!(out.contains("reserved"), "{reserved}: {out}");
+            assert!(!out.starts_with("Success"), "{reserved}: {out}");
+        }
     }
 
     #[tokio::test]

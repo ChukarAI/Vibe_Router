@@ -275,8 +275,12 @@ async function loadStatus() {
       const m = costsData.metrics;
       const totalMicros = costsData.breakdown?.total_micros || 0;
       $("stat-total-spend").textContent = fmtUsd(totalMicros);
-      $("stat-avg-latency").textContent = `${m.avg_latency_ms || 0} ms`;
-      $("stat-percentiles").textContent = `${m.p50_latency_ms || 0} / ${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms`;
+      // Zero requests: latency is n/a, never a measured-looking 0 ms.
+      $("stat-avg-latency").textContent = m.requests > 0 ? `${m.avg_latency_ms || 0} ms` : "n/a";
+      $("stat-percentiles").textContent =
+        m.requests > 0
+          ? `${m.p50_latency_ms || 0} / ${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms`
+          : "n/a";
       const unpriced = costsData.breakdown?.unpriced_rows || 0;
       const unpricedBadge = $("unpriced-badge");
       unpricedBadge.hidden = unpriced === 0;
@@ -718,11 +722,14 @@ $("combo-save")?.addEventListener("click", async () => {
     msg.textContent = "Name and at least one model required.";
     return;
   }
+  // Omit an empty description: the API preserves the stored
+  // one on omit, so a blank box cannot erase it on save.
+  const description = $("combo-desc").value;
   try {
     await api("/api/combos", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name, description: $("combo-desc").value, models }),
+      body: JSON.stringify({ name, ...(description ? { description } : {}), models }),
     });
     $("combo-name").value = "";
     $("combo-desc").value = "";
@@ -852,6 +859,28 @@ async function loadProxies() {
   }
 }
 
+// Derive a proxy id from the URL's host, port, and path only —
+// never userinfo or query/fragment (mirrors the CLI's
+// derive_proxy_id). Deriving from the raw URL minted an id
+// containing the password, which then persisted and listed
+// (GET /api/proxies redacts the url, not the id).
+function deriveProxyId(url) {
+  const rest = url.includes("://") ? url.split("://").slice(1).join("://") : url;
+  const authorityEnd = rest.search(/[/?#]/);
+  const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+  const hostPort = authority.slice(authority.lastIndexOf("@") + 1);
+  let path = "";
+  if (authorityEnd !== -1 && rest[authorityEnd] === "/") {
+    const tail = rest.slice(authorityEnd);
+    const pathEnd = tail.search(/[?#]/);
+    path = pathEnd === -1 ? tail : tail.slice(0, pathEnd);
+  }
+  const id = (hostPort + path)
+    .replace(/[^a-zA-Z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return id || "proxy";
+}
+
 $("proxy-save")?.addEventListener("click", async () => {
   const msg = $("proxy-message");
   msg.textContent = "";
@@ -863,17 +892,25 @@ $("proxy-save")?.addEventListener("click", async () => {
     msg.textContent = "Proxy URL required.";
     return;
   }
-  const id = customId || url.replace(/^https?:\/\//, "").replace(/[^a-zA-Z0-9]/g, "-").slice(0, 24);
+  const id = customId || deriveProxyId(url);
 
   try {
-    await api("/api/proxies", {
+    // Omit enabled/weight: the admin API preserves the stored
+    // pair on update (hardcoding them silently re-enabled a
+    // disabled proxy and reset its weight).
+    const result = await api("/api/proxies", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, url, tag, enabled: true, weight: 1 }),
+      body: JSON.stringify({ id, url, tag }),
     });
     $("proxy-url").value = "";
     $("proxy-id").value = "";
-    msg.textContent = "Proxy added!";
+    msg.textContent =
+      result?.outcome === "updated"
+        ? "Proxy updated!"
+        : result?.outcome === "unchanged"
+          ? "Proxy already exists (unchanged)."
+          : "Proxy added!";
     setTimeout(() => { msg.textContent = ""; }, 2000);
     loadProxies();
   } catch (e) {
@@ -909,9 +946,11 @@ async function loadCosts() {
     const b = data.breakdown || {};
 
     $("costs-total-spend").textContent = fmtUsd(b.total_micros || 0);
-    $("costs-avg-lat").textContent = `${m.avg_latency_ms || 0} ms`;
-    $("costs-p50").textContent = `${m.p50_latency_ms || 0} ms`;
-    $("costs-p95-p99").textContent = `${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms`;
+    // Zero requests: latency is n/a, never a measured-looking 0 ms.
+    $("costs-avg-lat").textContent = m.requests > 0 ? `${m.avg_latency_ms || 0} ms` : "n/a";
+    $("costs-p50").textContent = m.requests > 0 ? `${m.p50_latency_ms || 0} ms` : "n/a";
+    $("costs-p95-p99").textContent =
+      m.requests > 0 ? `${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms` : "n/a";
 
     const fillSpend = (tbodyId, entries) => {
       const tbody = $(tbodyId);
@@ -1009,14 +1048,33 @@ $("btn-run-test")?.addEventListener("click", async () => {
     // SSE events: a payload may span several `data:` lines
     // (joined with "\n"); the event ends at a blank line. Strip
     // exactly one leading space after the colon, per spec.
+    // A terminal failure after commit arrives as an in-stream
+    // `data: {"error": ...}` frame with no [DONE] (an upstream
+    // error chunk may even be followed by [DONE]): track both
+    // so neither reads as "Completed".
     let dataLines = [];
+    let sawDone = false;
+    let streamError = null;
     const flushSseEvent = () => {
       if (dataLines.length === 0) return;
       const dataStr = dataLines.join("\n");
       dataLines = [];
-      if (dataStr === "[DONE]") return;
+      if (dataStr === "[DONE]") {
+        sawDone = true;
+        return;
+      }
       try {
         const parsed = JSON.parse(dataStr);
+        if (parsed.error) {
+          streamError =
+            typeof parsed.error === "string"
+              ? parsed.error
+              : parsed.error.message || JSON.stringify(parsed.error);
+          return;
+        }
+        if (parsed.choices?.[0]?.finish_reason === "error") {
+          streamError = streamError || "upstream reported finish_reason: error";
+        }
         const delta = parsed.choices?.[0]?.delta?.content || "";
         text += delta;
         outBox.textContent = text;
@@ -1047,7 +1105,15 @@ $("btn-run-test")?.addEventListener("click", async () => {
     sseBuffer += decoder.decode();
     if (sseBuffer.trim()) handleSseLine(sseBuffer);
     flushSseEvent();
-    statusEl.textContent = `Completed in ${(performance.now() - t0).toFixed(0)}ms`;
+    const elapsed = (performance.now() - t0).toFixed(0);
+    if (streamError) {
+      outBox.textContent = text ? `${text}\n[error] ${streamError}` : `[error] ${streamError}`;
+      statusEl.textContent = `Failed in ${elapsed}ms: ${streamError}`;
+    } else if (!sawDone) {
+      statusEl.textContent = `Truncated in ${elapsed}ms (stream ended without [DONE])`;
+    } else {
+      statusEl.textContent = `Completed in ${elapsed}ms`;
+    }
     loadStatus();
   } catch (e) {
     outBox.textContent = `Error: ${e.message}`;

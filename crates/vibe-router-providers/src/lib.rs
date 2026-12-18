@@ -1066,6 +1066,20 @@ impl Registry {
     /// alias. Target existence is the caller's check (it needs
     /// the same error shape as before).
     pub fn validate_alias(&self, alias: &str, target: &str) -> Result<(), String> {
+        // The catalog-reserved names are not operator aliases:
+        // `daily-free` is the catalog combo (an alias there is
+        // dead — the combo wins resolution), and `free` is the
+        // catalog alias pointing at it (persisting an operator
+        // `free` overwrites the catalog's). The CLI/MCP registry
+        // is config-only and has neither, so without this check
+        // `set_alias daily-free|free` persisted happily there
+        // while the server surface rejected or shadowed it.
+        if alias == crate::catalog::DAILY_FREE_COMBO || alias == crate::catalog::FREE_ALIAS {
+            return Err(format!(
+                "alias `{alias}` is reserved for the remote catalog \
+                 (`daily-free` combo / `free` alias) and cannot be set"
+            ));
+        }
         // Lock order inner -> aliases, matching resolve/list.
         let data = self.inner.read();
         if data.combos.contains_key(alias) {

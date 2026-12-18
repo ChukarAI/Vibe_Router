@@ -6,6 +6,61 @@ such change is called out below.
 
 ## Unreleased
 
+- **Dashboard proxy save no longer leaks or resets**: the
+  derived proxy id now comes from host/port/path only (mirroring
+  the CLI) instead of the raw URL, so a `user:pass@` password no
+  longer lands in the persisted/listed id; the save omits
+  `enabled`/`weight` (the admin API preserves the stored pair)
+  instead of hardcoding `true`/`1` and silently re-enabling a
+  disabled proxy; and the message reports the server's new
+  `outcome` (`created`/`updated`/`unchanged` on
+  `POST /api/proxies`) instead of always claiming "added".
+- **`auth_scheme` spellings normalize before persist**:
+  `BEARER` / ` Bearer ` validated (trim + case-fold) but stored
+  raw, so the provider served a custom `BEARER` header with the
+  secret raw and no `Authorization`, behind a 201. They now
+  store/echo/serve as `Bearer` (a genuine custom header name is
+  trimmed and kept), and a legacy stored spelling also serves
+  as Bearer.
+- **Provider-create parity completed** (wire behavior):
+  `POST /api/providers` now rejects empty/whitespace/duplicate
+  `api_keys` (including a duplicate of `auth_secret`), an empty
+  `auth_secret` (explicit `null` still clears), duplicate,
+  transport-reserved (`Content-Type`/`Content-Length`/`Host`),
+  and auth-colliding headers (a pinned `Authorization` with no
+  credential stays valid, as in config), and model
+  `price_micros` above the rate cap (previously advertised raw
+  on `/v1/models` while pricing clamped it). The create echo's
+  `key_count` is pool-derived, agreeing with
+  `GET /api/providers` even for legacy pools.
+- **Playground reports stream failure honestly**: an in-stream
+  `{"error": ...}` frame (or `finish_reason: "error"`) now
+  shows "Failed" with the error, and a stream ending without
+  `[DONE]` shows "Truncated", instead of always "Completed".
+- **Persistence detail stays off the inference surface**:
+  `GET /v1/models` storage failures return a generic
+  `persistence_failed` message/code (detail to the log) instead
+  of raw filesystem paths and rusqlite/SQL text; admin `/api/*`
+  keeps the detail.
+- **Combo description preserve-on-omit**: `POST /api/combos`
+  without `description` keeps the stored one (explicit `null`
+  clears, a value replaces), and the dashboard omits an empty
+  description box instead of erasing the stored text per save.
+- **Dashboard latencies are `n/a` at zero requests** instead of
+  a measured-looking `0 ms` (status card and costs page).
+- **`/api/health` rpm consistency**: `rpm_used` is 0 for models
+  with no configured limit, matching `/api/status` and
+  `/v1/models`, instead of the unbounded tracker's raw count.
+- **Reserved alias names + control characters** (wire
+  behavior): `daily-free` and `free` cannot be set as aliases
+  on any surface (admin API, CLI, MCP — the config-only CLI/MCP
+  registry has neither, so `set_alias` used to persist a dead
+  or catalog-overwriting alias), and `POST /api/aliases`,
+  `/api/proxies`, and `/api/combos` reject control characters
+  (ESC, newline, …) in names/ids/targets like the CLI/MCP
+  surfaces already did. `GET /api/usage/recent` rejects unknown
+  query parameters instead of silently ignoring them.
+
 - **Secret-bearing types no longer print secrets in `Debug`**
   (hardening): `RouterConfig`/`ServerConfig`/`ProviderConfig`/
   `AuthConfig`, `AppConfig`, storage `Provider`/`RuntimeProvider`/
