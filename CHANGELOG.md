@@ -6,6 +6,13 @@ such change is called out below.
 
 ## Unreleased
 
+- **Panic guard:** a panic in any handler, extractor, or fallback
+  now answers a clean `500` in the surface's error envelope
+  (`internal_error` / Anthropic `api_error`) instead of dropping
+  the connection; the panic message is logged server-side only.
+  A panic inside an already-committed streaming body still aborts
+  that stream after the chunks already sent — no envelope is
+  possible once the `200` head is on the wire.
 - **Opt-in stream early-commit** (`strategy.stream_early_commit_ms`,
   off by default): routing that outlives the grace period commits the
   streaming response to `200` SSE with keep-alives while failover

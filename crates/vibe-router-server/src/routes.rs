@@ -5,8 +5,13 @@
 //! Every policy decision — failover, cooldowns, rate limits — happens in the
 //! layers below; nothing here re-implements any of it.
 
+use std::any::Any;
 use std::collections::HashMap;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -3711,6 +3716,111 @@ async fn unknown_path(
     }
 }
 
+// ---------------------------------------------------------------- panic guard
+
+/// Hand-rolled `catch_unwind` for one future: a panic while polling
+/// becomes `Err(payload)` instead of unwinding through hyper and
+/// dropping the connection with no response at all. (futures-util's
+/// `FutureExt::catch_unwind` needs its `std` feature, which this
+/// workspace deliberately does not enable; this is the same twenty
+/// lines without a dependency change. The `Pin<Box<_>>` is what
+/// makes the projection safe without `unsafe`.)
+///
+/// After a caught panic the inner future is dropped, never polled
+/// again, so a half-advanced handler state machine cannot be
+/// observed. `AssertUnwindSafe` is justified the same way: shared
+/// state sits behind parking_lot locks, which do not poison, and
+/// the worst case — a mutation interrupted mid-apply — is exactly
+/// what a task abort already produced before this layer existed;
+/// the difference is the client now gets an envelope and the
+/// connection survives.
+struct CatchUnwind<F> {
+    fut: Pin<Box<F>>,
+}
+
+impl<F> CatchUnwind<F> {
+    fn new(fut: F) -> Self {
+        Self { fut: Box::pin(fut) }
+    }
+}
+
+impl<F: Future> Future for CatchUnwind<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| self.fut.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+/// The panic's message for the server log only. It never reaches
+/// the client: payloads can carry file paths, upstream URLs, or
+/// fragments of request data.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "non-string panic payload"
+    }
+}
+
+/// The 500 a caught panic answers with, in the envelope of the
+/// surface the path belongs to — the same selection the 404/405
+/// fallbacks make, so a client never has to parse a second shape
+/// precisely when something already went wrong.
+fn internal_error_response(path: &str) -> Response {
+    let message = "internal error";
+    if path == "/v1/messages" {
+        anthropic_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            anthropic_error_type(500),
+            message,
+        )
+    } else if surface_of(path) == Surface::OpenAi {
+        openai_error_code(StatusCode::INTERNAL_SERVER_ERROR, message, "internal_error")
+    } else {
+        admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            message,
+            "server_error",
+            "internal_error",
+        )
+    }
+}
+
+/// Outermost middleware: a panic in any handler, extractor, guard,
+/// or fallback becomes a clean 500 envelope instead of a dropped
+/// connection (hyper aborting the connection task mid-request).
+///
+/// Scope limit, deliberate: this wraps the handler future, which
+/// resolves when the `Response` is produced. A streaming (SSE)
+/// body is polled by hyper afterwards, outside this layer — a
+/// panic there cannot be turned into an envelope: headers may
+/// already be on the wire (the client keeps the chunks sent so
+/// far, then the connection aborts), and even when hyper has not
+/// flushed the head yet there is no response left to replace,
+/// because the handler already committed to its status. The
+/// alternative (buffering streams to make them panic-proof)
+/// would destroy streaming.
+async fn catch_panics(req: Request, next: middleware::Next) -> Response {
+    let path = req.uri().path().to_owned();
+    match CatchUnwind::new(next.run(req)).await {
+        Ok(resp) => resp,
+        Err(payload) => {
+            tracing::error!(
+                path = %path,
+                panic = %panic_message(&*payload),
+                "handler panicked; answering 500 internal_error"
+            );
+            internal_error_response(&path)
+        }
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     // Every /api/* route sits behind authentication + CSRF middleware. The
     // dashboard supplies the session key as a Bearer token. The
@@ -3764,7 +3874,202 @@ pub fn router(state: Arc<AppState>) -> Router {
         .fallback(unknown_path)
         // Vision payloads (base64 images) need headroom above axum's 2MB default.
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        // Outermost (layers run outside-in): a panic anywhere
+        // inside — guard, extractor, handler, fallback — answers
+        // a 500 envelope instead of dropping the connection.
+        .layer(middleware::from_fn(catch_panics))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The production layering in miniature: panicking handlers on
+    /// each surface behind the same outermost `catch_panics`.
+    /// The panic payload carries a marker that must appear in the
+    /// server log only, never in a client body.
+    fn panicking_router() -> Router {
+        async fn boom() -> Response {
+            panic!("boom-marker-secret-detail")
+        }
+        async fn ok() -> &'static str {
+            "fine"
+        }
+        async fn stream_then_panic() -> Response {
+            // One good chunk, a pause (so hyper flushes the 200
+            // head + chunk), then a panic while hyper polls the
+            // body — after commit, so no envelope is possible
+            // (see `catch_panics`).
+            let stream = futures_util::stream::unfold(0u8, |state| async move {
+                match state {
+                    0 => Some((
+                        Ok::<_, std::convert::Infallible>(b"data: first\n\n".to_vec()),
+                        1,
+                    )),
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        panic!("boom-marker-stream")
+                    }
+                }
+            });
+            Response::new(Body::from_stream(stream))
+        }
+        Router::new()
+            .route("/v1/chat/completions", post(boom))
+            .route("/v1/messages", post(boom))
+            .route("/api/status", get(boom))
+            .route("/ok", get(ok))
+            .route("/stream", get(stream_then_panic))
+            .layer(middleware::from_fn(catch_panics))
+    }
+
+    async fn spawn() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, panicking_router()).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn handler_panic_answers_500_in_each_surface_envelope() {
+        let base = spawn().await;
+        let client = client();
+
+        // OpenAI surface.
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .expect("panic must not drop the connection");
+        assert_eq!(resp.status(), 500);
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("boom-marker"), "payload leaked: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["error"]["code"], "internal_error");
+        assert_eq!(v["error"]["type"], "server_error");
+        assert_eq!(v["error"]["message"], "internal error");
+
+        // Anthropic surface.
+        let resp = client
+            .post(format!("{base}/v1/messages"))
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .expect("panic must not drop the connection");
+        assert_eq!(resp.status(), 500);
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("boom-marker"), "payload leaked: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "api_error");
+        assert_eq!(v["error"]["message"], "internal error");
+
+        // Admin surface.
+        let resp = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("panic must not drop the connection");
+        assert_eq!(resp.status(), 500);
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("boom-marker"), "payload leaked: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["error"]["code"], "internal_error");
+        assert_eq!(v["error"]["type"], "server_error");
+
+        // The server is unharmed afterwards.
+        let resp = client.get(format!("{base}/ok")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "fine");
+    }
+
+    /// Read one HTTP/1.1 response (head + Content-Length body)
+    /// from a raw socket, leaving any pipelined bytes unread.
+    async fn read_response(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                let len: usize = text[..head_end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .expect("response carries content-length");
+                if buf.len() >= head_end + 4 + len {
+                    return String::from_utf8_lossy(&buf[..head_end + 4 + len]).into_owned();
+                }
+            }
+            let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut chunk))
+                .await
+                .expect("response within 5s")
+                .expect("socket readable");
+            assert!(n > 0, "connection dropped mid-response: {buf:?}");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn panic_response_keeps_the_connection_usable() {
+        let base = spawn().await;
+        let addr = base.strip_prefix("http://").unwrap();
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        sock.write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\n\
+              content-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+        let resp = read_response(&mut sock).await;
+        assert!(resp.starts_with("HTTP/1.1 500"), "{resp}");
+        assert!(resp.contains("internal_error"), "{resp}");
+        assert!(!resp.contains("boom-marker"), "{resp}");
+
+        // Same socket, second request: keep-alive survived the
+        // panic — before the layer this read hit a reset.
+        sock.write_all(b"GET /ok HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_response(&mut sock).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.ends_with("fine"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn panic_inside_streaming_body_aborts_after_sent_chunks() {
+        // Documented scope limit of the layer: the handler
+        // returned a 200 streaming response, so a panic while
+        // polling the body cannot become a 500 envelope. The
+        // client keeps the chunks already sent and then sees the
+        // connection abort — pinned here so the behavior is a
+        // decision, not an accident.
+        let base = spawn().await;
+        let mut resp = client().get(format!("{base}/stream")).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let first = resp.chunk().await.unwrap().expect("first chunk sent");
+        assert_eq!(&first[..], b"data: first\n\n");
+        assert!(
+            resp.chunk().await.is_err(),
+            "body panic must abort the stream, not end it cleanly"
+        );
+    }
 }
 
 #[cfg(test)]
