@@ -42,6 +42,17 @@
 //! newest 5,000 rows are always kept raw (so `recent` never empties
 //! on a quiet router).
 //!
+//! The prune's "now" is itself guarded (`PruneClock`): the cutoff
+//! derives from the wall clock, so a forward wall-clock jump (an
+//! NTP correction, a VM resume) would otherwise mass-fold live raw
+//! history irreversibly. The effective prune time never retreats
+//! and advances at most monotonic elapsed time plus a small skew
+//! allowance per check, seeded at open no later than the newest
+//! stored row plus that allowance — a skewed clock can only make
+//! retention lag (fold late), never fold early. The one bypass is
+//! [`SqliteStore::prune_expired_usage_at`], whose caller asserts
+//! the time explicitly.
+//!
 //! The rollup's role dimension is capped: at most
 //! `MAX_ROLLUP_ROLES` distinct named roles are retained (role is
 //! client-supplied via `x-vibe-role`, so an uncapped fold would keep
@@ -294,6 +305,15 @@ const PRUNE_EVERY_INSERTS: u64 = 1_000;
 /// does, before any traffic).
 const PRUNE_FIRST_DELAY: Duration = Duration::from_secs(60);
 
+/// Clock-skew allowance for the prune clock (`PruneClock`), in
+/// seconds: how far past monotonic elapsed time the effective
+/// prune time may advance in one check, and how far past the
+/// newest stored row it may be seeded at open. The same 300s the
+/// catalog feed clamp allows a `generated_at` ahead of the wall
+/// clock — generous for NTP slew and suspend/resume jitter, far
+/// too small to fold history a skewed clock has not earned.
+const PRUNE_CLOCK_SKEW_SECS: i64 = 300;
+
 /// Distinct named roles retained in the rollup; further roles fold
 /// into [`ROLLUP_OVERFLOW_ROLE`]. Role is client-supplied, so this
 /// is the bound that keeps the rollup key space finite forever.
@@ -479,6 +499,97 @@ fn contain_writer_panic<T>(label: &str, body: impl FnOnce() -> T) -> Result<T, S
     }
 }
 
+/// Bounded-step clock for the destructive retention prune.
+///
+/// The prune cutoff is `effective_now - retention`, and folding
+/// is irreversible, so the effective now must not trust the wall
+/// clock: a forward jump (NTP correction, VM resume, a wrong
+/// clock at startup) would mass-fold live raw history in one
+/// writer check. Instead the effective now never retreats and
+/// advances at most monotonic elapsed time plus
+/// [`PRUNE_CLOCK_SKEW_SECS`] per check — a jump is absorbed as
+/// lag, then caught up at realtime-plus-allowance per check,
+/// while normal wall-clock advance passes through untouched
+/// (elapsed monotonic time tracks it). A backward jump freezes
+/// the effective now until the wall clock catches back up.
+///
+/// Shared between the store and its writer thread, like
+/// `retention_days`, so the writer cadence and an explicit
+/// [`SqliteStore::prune_expired_usage`] advance the same clock.
+struct PruneClock {
+    effective_now: i64,
+    last_mono: Instant,
+}
+
+impl PruneClock {
+    /// Seed at open. With stored rows present the seed is
+    /// `min(wall_now, newest_ts + skew)`: if the wall clock is
+    /// already skewed forward at startup, the newest row the
+    /// previous run actually wrote is the best evidence of real
+    /// time, and seeding from the wall would mass-fold on the
+    /// first check. The cost is retention lagging — folding
+    /// late, never early — while the effective now catches up
+    /// (or until a restart with a corrected clock and recent
+    /// rows reseeds near wall time); a quiet router whose newest
+    /// row is old lags the same way, which is the safe direction
+    /// for an irreversible fold. An empty table has no history
+    /// to protect, so it seeds from the wall clock.
+    fn seeded(wall_now: i64, newest_ts: Option<i64>, mono: Instant) -> Self {
+        let effective_now = match newest_ts {
+            Some(newest) => wall_now.min(newest.saturating_add(PRUNE_CLOCK_SKEW_SECS)),
+            None => wall_now,
+        };
+        Self {
+            effective_now,
+            last_mono: mono,
+        }
+    }
+
+    /// The effective prune time as of wall time `wall_now` and
+    /// monotonic instant `mono`: the wall time clamped to
+    /// `[effective_now, effective_now + monotonic_elapsed + skew]`.
+    fn effective_now(&mut self, wall_now: i64, mono: Instant) -> i64 {
+        let elapsed = i64::try_from(mono.saturating_duration_since(self.last_mono).as_secs())
+            .unwrap_or(i64::MAX);
+        let ceiling = self
+            .effective_now
+            .saturating_add(elapsed)
+            .saturating_add(PRUNE_CLOCK_SKEW_SECS);
+        if wall_now > ceiling {
+            tracing::warn!(
+                wall_now_secs = wall_now,
+                prune_ceiling_secs = ceiling,
+                skew_secs = wall_now.saturating_sub(ceiling),
+                "wall clock is ahead of the prune clock ceiling; clamping \
+                 the retention prune time (possible clock skew) so live \
+                 usage history is not mass-folded"
+            );
+        }
+        self.effective_now = wall_now.clamp(self.effective_now, ceiling);
+        if mono > self.last_mono {
+            self.last_mono = mono;
+        }
+        self.effective_now
+    }
+}
+
+/// Seed a [`PruneClock`] from the rows already in `conn` (see
+/// [`PruneClock::seeded`]). Non-numeric `ts` values (corrupt or
+/// legacy rows the column affinity let through) are ignored:
+/// they never satisfy the prune's `ts < cutoff` either, so they
+/// are not history the seed needs to protect.
+fn seed_prune_clock(conn: &rusqlite::Connection, wall_now: i64) -> BackendResult<PruneClock> {
+    let newest_ts: Option<i64> = conn
+        .query_row(
+            "SELECT CAST(MAX(ts) AS INTEGER) FROM usage \
+             WHERE typeof(ts) IN ('integer', 'real')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    Ok(PruneClock::seeded(wall_now, newest_ts, Instant::now()))
+}
+
 pub struct SqliteStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
     tx: mpsc::Sender<Message>,
@@ -509,6 +620,9 @@ pub struct SqliteStore {
     /// the writer thread, which prunes on its cadence; the server
     /// sets it from config at build and on reload.
     retention_days: Arc<AtomicI64>,
+    /// Clock-skew guard for the retention prune's "now", shared
+    /// with the writer thread (see [`PruneClock`]).
+    prune_clock: Arc<Mutex<PruneClock>>,
     path: String,
     /// Portable-mode clobber guard: the disk stamp captured at
     /// hydration and after each successful own flush. Outer
@@ -906,13 +1020,18 @@ impl SqliteStore {
     /// explicitly (the server already special-cases an empty
     /// configured path before reaching this).
     pub fn open_sync(path: impl AsRef<Path>) -> BackendResult<Self> {
-        Self::open_sync_inner(path.as_ref(), PRUNE_FIRST_DELAY)
+        Self::open_sync_inner(path.as_ref(), PRUNE_FIRST_DELAY, now_secs())
     }
 
-    /// [`Self::open_sync`] with an explicit first-prune delay, so
-    /// tests can prove the writer prunes soon after open without
-    /// waiting out [`PRUNE_FIRST_DELAY`].
-    fn open_sync_inner(path: &Path, first_prune_delay: Duration) -> BackendResult<Self> {
+    /// [`Self::open_sync`] with an explicit first-prune delay and
+    /// wall-clock reading, so tests can prove the writer prunes
+    /// soon after open without waiting out [`PRUNE_FIRST_DELAY`],
+    /// and that a skewed wall clock at open cannot mass-fold.
+    fn open_sync_inner(
+        path: &Path,
+        first_prune_delay: Duration,
+        wall_now: i64,
+    ) -> BackendResult<Self> {
         if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
             return Err(BackendError::Invalid(
                 "empty database path: pass a file path, or \":memory:\"                  for an explicit in-memory store"
@@ -1004,6 +1123,11 @@ impl SqliteStore {
         }
 
         let persisted_rates = load_persisted_rates(&conn)?;
+        // Seed the prune clock from the stored rows before the
+        // writer can run its first check: a wall clock already
+        // skewed forward at startup must not mass-fold history
+        // (see `PruneClock::seeded`).
+        let prune_clock = Arc::new(Mutex::new(seed_prune_clock(&conn, wall_now)?));
         let conn = Arc::new(Mutex::new(conn));
         let dirty = Arc::new(AtomicBool::new(false));
         let retention_days = Arc::new(AtomicI64::new(DEFAULT_USAGE_RETENTION_DAYS as i64));
@@ -1014,6 +1138,7 @@ impl SqliteStore {
             rx,
             dirty.clone(),
             retention_days.clone(),
+            prune_clock.clone(),
             writer_health.clone(),
             first_prune_delay,
         )?;
@@ -1024,6 +1149,7 @@ impl SqliteStore {
             writer_health,
             dirty,
             retention_days,
+            prune_clock,
             snapshot_lock: Arc::new(Mutex::new(())),
             persisted_rates: RwLock::new(Arc::new(persisted_rates)),
             declared_rates: RwLock::new(Arc::new(HashMap::new())),
@@ -1126,6 +1252,12 @@ impl SqliteStore {
         apply_schema(&mem_conn)?;
         let rates = load_persisted_rates(&mem_conn)?;
         *mem.persisted_rates.write() = Arc::new(rates);
+        // Hydration replaced the (empty) pre-hydration image the
+        // prune clock was seeded from, so reseed it from the
+        // hydrated rows: a wall clock skewed forward at startup
+        // must not mass-fold portable history either (see
+        // `PruneClock::seeded`).
+        *mem.prune_clock.lock() = seed_prune_clock(&mem_conn, now_secs())?;
         drop(mem_conn);
         // Close the read-only connection before stamping the
         // baseline: its close may checkpoint/shrink the WAL, and
@@ -1214,12 +1346,16 @@ impl SqliteStore {
     }
 
     /// Run one retention prune now, as of `now_secs` (epoch
-    /// seconds). The writer thread calls the same code on its
-    /// cadence; this entry point exists for tests and operators.
-    /// Fold-then-delete per batch in one transaction, so a crash
-    /// mid-prune can neither double-count nor lose a row: either
-    /// the batch is fully in the rollup and gone from raw, or it
-    /// is untouched.
+    /// seconds). This is an explicit time injection that
+    /// **bypasses the clock-skew guard** (`PruneClock`): the
+    /// caller asserts `now_secs` is real, and a far-future value
+    /// folds everything past the 48h floor and keep-newest
+    /// guards. It exists for tests and operators; the writer
+    /// cadence and [`Self::prune_expired_usage`] go through the
+    /// guard instead. Fold-then-delete per batch in one
+    /// transaction, so a crash mid-prune can neither
+    /// double-count nor lose a row: either the batch is fully in
+    /// the rollup and gone from raw, or it is untouched.
     pub fn prune_expired_usage_at(&self, now_secs: i64) -> BackendResult<UsagePruneReport> {
         prune_expired_usage(
             &self.conn,
@@ -1230,9 +1366,26 @@ impl SqliteStore {
         )
     }
 
-    /// [`Self::prune_expired_usage_at`] as of the wall clock.
+    /// One retention prune as of wall time `wall_now`, through
+    /// the clock-skew guard: the effective prune time advances
+    /// at most monotonic elapsed time plus the skew allowance,
+    /// so a forward wall-clock jump cannot mass-fold live
+    /// history. Split from [`Self::prune_expired_usage`] so tests
+    /// can inject a skewed wall reading.
+    fn prune_expired_usage_guarded(&self, wall_now: i64) -> BackendResult<UsagePruneReport> {
+        let effective_now = self
+            .prune_clock
+            .lock()
+            .effective_now(wall_now, Instant::now());
+        self.prune_expired_usage_at(effective_now)
+    }
+
+    /// [`Self::prune_expired_usage_at`] as of the wall clock,
+    /// through the clock-skew guard (see `PruneClock`): a
+    /// forward wall-clock jump clamps to monotonic elapsed time
+    /// plus the skew allowance instead of mass-folding history.
     pub fn prune_expired_usage(&self) -> BackendResult<UsagePruneReport> {
-        self.prune_expired_usage_at(now_secs())
+        self.prune_expired_usage_guarded(now_secs())
     }
 
     /// Wait until every record queued so far is committed.
@@ -2214,6 +2367,7 @@ fn spawn_writer(
     mut rx: mpsc::Receiver<Message>,
     dirty: Arc<AtomicBool>,
     retention_days: Arc<AtomicI64>,
+    prune_clock: Arc<Mutex<PruneClock>>,
     health: Arc<WriterHealth>,
     first_prune_delay: Duration,
 ) -> BackendResult<()> {
@@ -2316,11 +2470,18 @@ fn spawn_writer(
                     // and retried next interval; it is not a
                     // dropped accepted row, so no record_drop.
                     match contain_writer_panic("usage retention prune", || {
+                        // Through the clock-skew guard: a forward
+                        // wall-clock jump (NTP, VM resume) clamps
+                        // to monotonic elapsed + allowance instead
+                        // of mass-folding live history.
+                        let effective_now = prune_clock
+                            .lock()
+                            .effective_now(now_secs(), Instant::now());
                         prune_expired_usage(
                             &conn,
                             &dirty,
                             retention_days.load(Ordering::Relaxed),
-                            now_secs(),
+                            effective_now,
                             PRUNE_WRITER_MAX_BATCHES,
                         )
                     }) {
@@ -7887,7 +8048,7 @@ mod tests {
             seed.flush().await.unwrap();
         }
         let store =
-            SqliteStore::open_sync_inner(Path::new(&path), Duration::from_millis(50)).unwrap();
+            SqliteStore::open_sync_inner(Path::new(&path), Duration::from_millis(50), now).unwrap();
         store.set_usage_retention_days(Some(90));
         // Poll for the writer's first prune to fold the expired row.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -7945,5 +8106,172 @@ mod tests {
             1,
             "counter is cumulative even after the error was reported"
         );
+    }
+
+    // -- prune clock-skew guard -----------------------------------
+    //
+    // The prune cutoff derives from the wall clock and folding is
+    // irreversible, so a forward wall-clock jump (NTP correction,
+    // VM resume, skewed clock at startup) must not mass-fold live
+    // raw history. `PruneClock` bounds the effective prune time
+    // to monotonic elapsed + skew allowance per check.
+
+    #[test]
+    fn prune_clock_forward_jump_clamped_to_elapsed_plus_skew() {
+        let t0 = Instant::now();
+        let mut clock = PruneClock::seeded(1_000_000, None, t0);
+        // Wall jumps a year forward 10 monotonic seconds later:
+        // the effective now advances only elapsed + allowance.
+        let jumped = 1_000_000 + 365 * 86_400;
+        assert_eq!(
+            clock.effective_now(jumped, t0 + Duration::from_secs(10)),
+            1_000_000 + 10 + PRUNE_CLOCK_SKEW_SECS
+        );
+        // The next check steps the same bounded amount again — it
+        // does not catch up to the skewed wall clock.
+        assert_eq!(
+            clock.effective_now(jumped, t0 + Duration::from_secs(20)),
+            1_000_000 + 20 + 2 * PRUNE_CLOCK_SKEW_SECS
+        );
+    }
+
+    #[test]
+    fn prune_clock_never_retreats_on_backward_jump() {
+        let t0 = Instant::now();
+        let mut clock = PruneClock::seeded(1_000_000, None, t0);
+        assert_eq!(
+            clock.effective_now(1_003_600, t0 + Duration::from_secs(3_600)),
+            1_003_600
+        );
+        // Wall falls back an hour-plus: effective now freezes.
+        assert_eq!(
+            clock.effective_now(900_000, t0 + Duration::from_secs(3_700)),
+            1_003_600,
+            "backward jump must not retreat the prune time"
+        );
+        // Once the wall clock catches back up past the frozen
+        // value, normal advance resumes.
+        assert_eq!(
+            clock.effective_now(1_003_700, t0 + Duration::from_secs(3_800)),
+            1_003_700
+        );
+    }
+
+    #[test]
+    fn prune_clock_normal_advance_passes_through() {
+        let t0 = Instant::now();
+        let mut clock = PruneClock::seeded(1_000_000, None, t0);
+        // Wall and monotonic advance together: exact pass-through.
+        assert_eq!(
+            clock.effective_now(1_003_600, t0 + Duration::from_secs(3_600)),
+            1_003_600
+        );
+        // Small wall jitter within the skew allowance also passes.
+        assert_eq!(
+            clock.effective_now(1_003_900, t0 + Duration::from_secs(3_660)),
+            1_003_900
+        );
+    }
+
+    #[test]
+    fn prune_clock_seed_clamps_to_newest_stored_row() {
+        let t0 = Instant::now();
+        let now = 1_700_000_000;
+        // Skewed wall at startup with history present: seed from
+        // the newest row + allowance, not the wall clock.
+        assert_eq!(
+            PruneClock::seeded(now + 365 * 86_400, Some(now), t0).effective_now,
+            now + PRUNE_CLOCK_SKEW_SECS
+        );
+        // Correct wall, old newest row (quiet router): seed lags
+        // at the newest row — retention folds late, never early.
+        assert_eq!(
+            PruneClock::seeded(now, Some(now - 100 * 86_400), t0).effective_now,
+            now - 100 * 86_400 + PRUNE_CLOCK_SKEW_SECS
+        );
+        // Future-dated rows never pull the seed past the wall.
+        assert_eq!(
+            PruneClock::seeded(now, Some(now + 365 * 86_400), t0).effective_now,
+            now
+        );
+        // Empty table: nothing to protect, seed from the wall.
+        assert_eq!(PruneClock::seeded(now, None, t0).effective_now, now);
+    }
+
+    /// Seed the skew-guard scenario: one row aged 100d (expired
+    /// at 90d retention), one aged 80d (live), then 5,000 filler
+    /// rows at `now` so the keep-newest window cannot mask the
+    /// guard — both aged rows are fold-eligible by id.
+    fn seed_skew_guard_rows(store: &SqliteStore, now: i64) {
+        insert_cost_row(store, now - 100 * 86_400, 10, 1, 1, None);
+        insert_cost_row(store, now - 80 * 86_400, 10, 1, 1, None);
+        insert_filler_rows(store, now, 5_000);
+    }
+
+    #[tokio::test]
+    async fn guarded_prune_with_forward_wall_jump_folds_only_expired() {
+        // Wall clock jumps a year forward after open: the guarded
+        // prune must fold only the genuinely expired 100d row,
+        // not the live 80d row an unguarded cutoff would take.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        seed_skew_guard_rows(&store, now);
+        store.set_usage_retention_days(Some(90));
+
+        let report = store
+            .prune_expired_usage_guarded(now + 365 * 86_400)
+            .unwrap();
+        assert_eq!(
+            report.pruned_rows, 1,
+            "only the 100d row folds; the 80d row survives the jump"
+        );
+        let cutoff = report.cutoff_ts.expect("retention enabled");
+        assert!(
+            cutoff < now - 80 * 86_400,
+            "cutoff {cutoff} must stay behind the live 80d row"
+        );
+        assert_eq!(store.recent(100_000).unwrap().len(), 5_001);
+        assert_eq!(store.totals().unwrap().requests, 5_002);
+
+        // A second check under the same skewed wall steps the
+        // effective now by another bounded allowance — still
+        // nowhere near folding the 80d row.
+        let report = store
+            .prune_expired_usage_guarded(now + 365 * 86_400)
+            .unwrap();
+        assert_eq!(report.pruned_rows, 0);
+        assert_eq!(store.recent(100_000).unwrap().len(), 5_001);
+    }
+
+    #[tokio::test]
+    async fn skewed_wall_at_open_does_not_mass_fold() {
+        // The wall clock is already a year ahead when the store
+        // opens over existing history: the seed clamp (newest
+        // stored row + allowance) must keep the first guarded
+        // prune from folding the live 80d row. Without the clamp
+        // the seed would be the skewed wall and both aged rows
+        // would fold.
+        let (path, dir) = temp_db("prune-clock-seed");
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{path}{suffix}")).ok();
+        }
+        let now = now_secs();
+        {
+            let seed = SqliteStore::open_sync(&path).unwrap();
+            seed_skew_guard_rows(&seed, now);
+            seed.flush().await.unwrap();
+        }
+        let skewed_wall = now + 365 * 86_400;
+        let store =
+            SqliteStore::open_sync_inner(Path::new(&path), PRUNE_FIRST_DELAY, skewed_wall).unwrap();
+        store.set_usage_retention_days(Some(90));
+        let report = store.prune_expired_usage_guarded(skewed_wall).unwrap();
+        assert_eq!(
+            report.pruned_rows, 1,
+            "only the 100d row folds; skewed-at-startup seed protects the 80d row"
+        );
+        assert_eq!(store.recent(100_000).unwrap().len(), 5_001);
+        assert_eq!(store.totals().unwrap().requests, 5_002);
+        std::fs::remove_dir_all(dir).ok();
     }
 }
