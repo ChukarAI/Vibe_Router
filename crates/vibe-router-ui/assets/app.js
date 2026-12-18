@@ -35,10 +35,45 @@ function td(cls, content) {
   return c;
 }
 
+// ---------------------------------------------------------------- STORAGE
+
+// Blocked storage (private mode, disabled cookies/storage, an
+// embedded webview policy) must not kill the whole dashboard:
+// every access is best-effort and a failure just means "not
+// remembered", never a dead page.
+function safeStorageGet(area, key) {
+  try {
+    return (area === "session" ? sessionStorage : localStorage).getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(area, key, value) {
+  try {
+    (area === "session" ? sessionStorage : localStorage).setItem(key, value);
+  } catch {
+    // Not remembered; the in-memory value still applies.
+  }
+}
+
+function safeStorageRemove(area, key) {
+  try {
+    (area === "session" ? sessionStorage : localStorage).removeItem(key);
+  } catch {
+    // Nothing else to do: the in-memory value is cleared by callers.
+  }
+}
+
 // ---------------------------------------------------------------- ADMIN KEY
 
 const KEY_STORAGE = "vibe_router_admin_key";
-let adminKey = sessionStorage.getItem(KEY_STORAGE) || "";
+let adminKey = safeStorageGet("session", KEY_STORAGE) || "";
+
+function clearAdminKey() {
+  adminKey = "";
+  safeStorageRemove("session", KEY_STORAGE);
+}
 
 function authHeaders() {
   // X-Vibe-Admin marks a deliberate admin call so bodyless DELETEs pass the
@@ -71,8 +106,8 @@ function initKeyUI() {
   showKeyBar(false);
   $("api-key-save")?.addEventListener("click", () => {
     adminKey = $("api-key-input").value.trim();
-    if (adminKey) sessionStorage.setItem(KEY_STORAGE, adminKey);
-    else sessionStorage.removeItem(KEY_STORAGE);
+    if (adminKey) safeStorageSet("session", KEY_STORAGE, adminKey);
+    else safeStorageRemove("session", KEY_STORAGE);
     $("api-key-input").value = "";
     showKeyBar(false);
     loadStatus();
@@ -87,7 +122,7 @@ function initKeyUI() {
 const THEME_KEY = "vibe_router_theme";
 
 function initTheme() {
-  const saved = localStorage.getItem(THEME_KEY) || localStorage.getItem("vr_theme");
+  const saved = safeStorageGet("local", THEME_KEY) || safeStorageGet("local", "vr_theme");
   const preferred = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   applyTheme(saved || preferred);
 
@@ -95,7 +130,7 @@ function initTheme() {
     const cur = document.documentElement.getAttribute("data-theme") || "dark";
     const next = cur === "dark" ? "light" : "dark";
     applyTheme(next);
-    localStorage.setItem(THEME_KEY, next);
+    safeStorageSet("local", THEME_KEY, next);
   });
 }
 
@@ -140,6 +175,10 @@ async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}), ...authHeaders() };
   const resp = await fetch(path, { ...opts, headers });
   if (resp.status === 401) {
+    // A stored key the server just rejected is a bad key: drop it
+    // (and the "Unlocked" badge with it) instead of replaying it
+    // on every poll and leaving the dashboard looking unlocked.
+    clearAdminKey();
     showKeyBar(true);
     throw new Error("Authentication required — enter the admin API key.");
   }
@@ -172,6 +211,9 @@ function fmtTokens(n) {
 
 function fmtUsd(micros) {
   if (!micros) return "$0.0000";
+  // Non-zero spend under $0.00005 would round to "$0.0000" at 4dp,
+  // indistinguishable from free: mark it as a small positive amount.
+  if (micros > 0 && micros < 50) return "<$0.0001";
   return "$" + (micros / 1_000_000).toFixed(4);
 }
 
@@ -182,7 +224,14 @@ function fmtTime(tsMs) {
 
 // ---------------------------------------------------------------- STATUS & TOKENS
 
+// The 5s poll must not stack overlapping loads on a slow server:
+// a tick that finds a load already running is skipped, so a late
+// response can never overwrite a newer one with staler data.
+let statusLoadInFlight = false;
+
 async function loadStatus() {
+  if (statusLoadInFlight) return;
+  statusLoadInFlight = true;
   try {
     const [statusData, totals, costsData, healthData] = await Promise.all([
       api("/api/status"),
@@ -195,7 +244,12 @@ async function loadStatus() {
     $("stat-requests").textContent = fmtTokens(totals.requests);
     $("stat-ok").textContent = fmtTokens(totals.succeeded);
     $("stat-fail").textContent = fmtTokens(totals.failed);
-    $("stat-auth").textContent = statusData.auth_required ? "API Key Required" : "Open";
+    // "Client Auth" is about inference clients, so it reads
+    // inference_auth_required — auth_required is the admin
+    // surface's semantics and would claim a client key is needed
+    // when only the dashboard is locked (or vice versa).
+    const clientAuthRequired = statusData.inference_auth_required ?? statusData.auth_required;
+    $("stat-auth").textContent = clientAuthRequired ? "API Key Required" : "Open";
 
     const prompt = totals.prompt_tokens || 0;
     const comp = totals.completion_tokens || 0;
@@ -236,16 +290,36 @@ async function loadStatus() {
       unpricedBadge.textContent = "costs unavailable";
     }
 
-    if (!healthData || !healthData.circuits) {
-      const circuitBadge = $("circuit-summary-badge");
+    const circuitBadge = $("circuit-summary-badge");
+    if (!healthData || !Array.isArray(healthData.circuits)) {
       circuitBadge.textContent = "Circuits unavailable";
       circuitBadge.className = "badge err";
-    } else if (healthData && healthData.circuits) {
+    } else if (healthData.circuits.length === 0) {
+      // No circuit has ever been observed: that is absence of
+      // evidence, not evidence of health — never green.
+      circuitBadge.textContent = "Circuits: no data yet";
+      circuitBadge.className = "badge";
+    } else {
       const openCount = healthData.circuits.filter((c) => c.state === "open").length;
-      const circuitBadge = $("circuit-summary-badge");
+      const halfOpenCount = healthData.circuits.filter((c) => c.state === "half-open").length;
+      const degradedCount = healthData.circuits.filter(
+        (c) => c.state === "closed" && c.consecutive_failures > 0
+      ).length;
+      const unknownCount = healthData.circuits.filter(
+        (c) => c.state !== "open" && c.state !== "half-open" && c.state !== "closed"
+      ).length;
       if (openCount > 0) {
         circuitBadge.textContent = `${openCount} Circuit(s) OPEN`;
         circuitBadge.className = "badge err";
+      } else if (halfOpenCount > 0) {
+        circuitBadge.textContent = `${halfOpenCount} Circuit(s) HALF-OPEN (probing)`;
+        circuitBadge.className = "badge warn";
+      } else if (degradedCount > 0) {
+        circuitBadge.textContent = `${degradedCount} Circuit(s) degraded (recent failures)`;
+        circuitBadge.className = "badge degraded";
+      } else if (unknownCount > 0) {
+        circuitBadge.textContent = "Circuits: state unknown";
+        circuitBadge.className = "badge warn";
       } else {
         circuitBadge.textContent = "Circuits Healthy";
         circuitBadge.className = "badge ok";
@@ -255,14 +329,23 @@ async function loadStatus() {
     const cache = statusData.cache || {};
     const cacheHits = cache.hits || 0;
     const cacheMisses = cache.misses || 0;
-    const cacheRate = ((cache.hit_rate || 0) * 100).toFixed(1);
-    $("stat-cache-rate").textContent = `${cacheRate}%`;
     const cachedTotal = (cache.cached_prompts || 0) + (cache.cached_streams || 0);
     $("stat-cache-count").textContent = fmtTokens(cachedTotal);
     $("stat-cache-mem").textContent = `${((cache.memory_bytes || 0) / 1_048_576).toFixed(1)} MB`;
     const cacheBadge = $("cache-badge");
-    cacheBadge.textContent = `${cacheHits} hits / ${cacheMisses} misses`;
-    cacheBadge.className = `badge ${cacheHits > 0 && cacheHits > cacheMisses ? "ok" : ""}`;
+    if (cacheHits + cacheMisses === 0) {
+      // Zero traffic: a 0% hit rate is no evidence either way,
+      // so the rate and badge stay neutral instead of reading
+      // as a measured (bad or good) rate.
+      $("stat-cache-rate").textContent = "—";
+      cacheBadge.textContent = "no cache traffic yet";
+      cacheBadge.className = "badge";
+    } else {
+      const cacheRate = ((cache.hit_rate || 0) * 100).toFixed(1);
+      $("stat-cache-rate").textContent = `${cacheRate}%`;
+      cacheBadge.textContent = `${cacheHits} hits / ${cacheMisses} misses`;
+      cacheBadge.className = `badge ${cacheHits > cacheMisses ? "ok" : ""}`;
+    }
 
     loadAssignmentPreview();
   } catch (e) {
@@ -276,6 +359,7 @@ async function loadStatus() {
     // initial 0 / $0.0000 placeholders (which look like a fresh
     // install). A later successful poll overwrites them.
     for (const id of [
+      "endpoint",
       "stat-requests", "stat-ok", "stat-fail", "stat-auth",
       "stat-tokens-prompt", "stat-tokens-completion",
       "stat-tokens-reported-total", "stat-estimated-rows",
@@ -285,6 +369,25 @@ async function loadStatus() {
       const node = $(id);
       if (node) node.textContent = "unavailable";
     }
+    // The badges fed by this fetch must not keep their last
+    // (possibly green) verdict standing as if it were current.
+    for (const id of ["token-ratio-badge", "cache-badge"]) {
+      const node = $(id);
+      if (node) {
+        node.textContent = "unavailable (stale)";
+        node.className = "badge err";
+      }
+    }
+    const unpricedBadge = $("unpriced-badge");
+    if (unpricedBadge) {
+      unpricedBadge.hidden = false;
+      unpricedBadge.textContent = "costs unavailable";
+    }
+    // The roles preview is fed by its own fetch: retry it so it
+    // either refreshes or marks itself unavailable, never stale.
+    loadAssignmentPreview();
+  } finally {
+    statusLoadInFlight = false;
   }
 }
 
@@ -296,9 +399,37 @@ function renderRoleCard(roleKey, roleData) {
   const header = el("div", "role-header");
   header.appendChild(el("span", "role-title", roleKey));
   const status = roleData.status || "unavailable";
-  const statusCls =
-    status === "ready" ? "ok" : status === "cooling" ? "cooling" : status === "rate_limited" ? "rate_limited" : "";
-  header.appendChild(badge(status === "rate_limited" ? "rate limited" : status, statusCls));
+  // "ready" is only proven when readiness.basis says a success
+  // was actually observed; never_observed (or a missing basis)
+  // is an untested route and renders neutral, distinct from a
+  // proven-ready green badge.
+  const basis = roleData.readiness?.basis;
+  const provenReady = status === "ready" && basis === "observed_success";
+  const untestedReady = status === "ready" && !provenReady;
+  const statusCls = provenReady
+    ? "ok"
+    : status === "cooling"
+      ? "cooling"
+      : status === "rate_limited"
+        ? "rate_limited"
+        : "";
+  const statusText =
+    status === "rate_limited"
+      ? "rate limited"
+      : untestedReady
+        ? basis === "never_observed"
+          ? "ready (untested)"
+          : "ready (unverified)"
+        : status;
+  header.appendChild(
+    badge(
+      statusText,
+      statusCls,
+      untestedReady
+        ? "No successful request has been observed on this route yet"
+        : undefined
+    )
+  );
   card.appendChild(header);
 
   const modelWrap = el("div");
@@ -354,6 +485,12 @@ async function loadAssignment() {
       grid.appendChild(renderRoleCard(key, role));
     }
   } catch (e) {
+    // The badge and sync line must not keep claiming "Online
+    // Ready" / a fresh sync time when the load just failed.
+    const offlineBadge = $("assignment-offline-badge");
+    offlineBadge.textContent = "Unavailable (stale)";
+    offlineBadge.className = "badge err";
+    $("assignment-refreshed").textContent = "Sync failed — assignments unavailable";
     grid.replaceChildren(el("p", "muted", `Could not load assignments: ${e.message}`));
   }
 }
@@ -366,8 +503,14 @@ async function loadAssignmentPreview() {
     for (const [key, role] of Object.entries(data.roles)) {
       previewGrid.appendChild(renderRoleCard(key, role));
     }
-  } catch {
-    // Silent on background preview error
+  } catch (e) {
+    // Never leave the previous role cards standing as current.
+    const previewGrid = $("roles-preview-grid");
+    if (previewGrid) {
+      previewGrid.replaceChildren(
+        el("p", "muted", `Roles unavailable (stale): ${e.message}`)
+      );
+    }
   }
 }
 
@@ -383,10 +526,18 @@ async function loadProviders() {
     $("providers-count").textContent = `${providers.length} providers`;
     const rows = $("provider-rows");
     rows.replaceChildren();
-    $("provider-note").hidden = providers.length > 0;
+    const providerNote = $("provider-note");
+    providerNote.hidden = providers.length > 0;
+    if (providers.length === 0) {
+      providerNote.textContent =
+        "No providers configured. Define providers in vibe-router.toml or add them via POST /api/providers.";
+    }
 
+    // healthData is null when /api/health failed: rows must
+    // still render, with every circuit "unknown" — dereferencing
+    // it here used to crash the whole providers page.
     const circuitMap = {};
-    for (const c of healthData.circuits || []) circuitMap[c.provider] = c;
+    for (const c of healthData?.circuits || []) circuitMap[c.provider] = c;
 
     for (const p of providers) {
       const tr = el("tr");
@@ -421,7 +572,13 @@ async function loadProviders() {
       originCell.appendChild(
         keyCount === 0
           ? badge("no key", "")
-          : badge(`${healthyKeys}/${keyCount} keys`, healthyKeys === 0 ? "cooling" : "ok", "healthy / total keys")
+          : badge(
+              `${healthyKeys}/${keyCount} keys`,
+              // Green only when every key is healthy; a partial
+              // pool is degraded, not ok.
+              healthyKeys === keyCount ? "ok" : healthyKeys === 0 ? "cooling" : "warn",
+              "healthy / total keys"
+            )
       );
 
       const circuit = circuitMap[p.id];
@@ -454,10 +611,12 @@ async function loadProviders() {
     }
   } catch (e) {
     console.error("Failed to load providers:", e);
-    $("providers-count").textContent = "unavailable";
+    $("providers-count").textContent = "unavailable (stale)";
+    // Old rows must not stand as the current provider list.
+    $("provider-rows").replaceChildren();
     const note = $("provider-note");
     note.hidden = false;
-    note.textContent = `Could not load providers: ${e.message}`;
+    note.textContent = `Could not load providers (unavailable): ${e.message}`;
   }
 }
 
@@ -468,6 +627,7 @@ async function loadCombos() {
     const [combos, models] = await Promise.all([api("/api/combos"), api("/v1/models")]);
 
     $("combos-count").textContent = `${combos.length} combos`;
+    $("combo-note").hidden = true;
     const list = $("combo-list");
     list.replaceChildren();
 
@@ -535,6 +695,11 @@ async function loadCombos() {
     }
   } catch (e) {
     console.error("Failed to load combos:", e);
+    $("combos-count").textContent = "unavailable (stale)";
+    $("combo-list").replaceChildren();
+    const note = $("combo-note");
+    note.hidden = false;
+    note.textContent = `Could not load combos (unavailable): ${e.message}`;
   }
 }
 
@@ -575,7 +740,9 @@ async function loadAliases() {
     $("aliases-count").textContent = `${keys.length} aliases`;
     const tbody = $("alias-rows");
     tbody.replaceChildren();
-    $("alias-note").hidden = keys.length > 0;
+    const aliasNote = $("alias-note");
+    aliasNote.hidden = keys.length > 0;
+    if (keys.length === 0) aliasNote.textContent = "No virtual aliases configured yet.";
 
     for (const key of keys) {
       const tr = el("tr");
@@ -600,6 +767,11 @@ async function loadAliases() {
     }
   } catch (e) {
     console.error("Failed to load aliases:", e);
+    $("aliases-count").textContent = "unavailable (stale)";
+    $("alias-rows").replaceChildren();
+    const note = $("alias-note");
+    note.hidden = false;
+    note.textContent = `Could not load aliases (unavailable): ${e.message}`;
   }
 }
 
@@ -638,7 +810,9 @@ async function loadProxies() {
     $("proxies-count").textContent = `${proxies.length} proxies`;
     const tbody = $("proxy-rows");
     tbody.replaceChildren();
-    $("proxy-note").hidden = proxies.length > 0;
+    const proxyNote = $("proxy-note");
+    proxyNote.hidden = proxies.length > 0;
+    if (proxies.length === 0) proxyNote.textContent = "No tagged proxies registered yet.";
 
     for (const p of proxies) {
       const tr = el("tr");
@@ -665,6 +839,11 @@ async function loadProxies() {
     }
   } catch (e) {
     console.error("Failed to load proxies:", e);
+    $("proxies-count").textContent = "unavailable (stale)";
+    $("proxy-rows").replaceChildren();
+    const note = $("proxy-note");
+    note.hidden = false;
+    note.textContent = `Could not load proxies (unavailable): ${e.message}`;
   }
 }
 
@@ -756,9 +935,13 @@ async function loadCosts() {
     $("costs-avg-lat").textContent = "unavailable";
     $("costs-p50").textContent = "unavailable";
     $("costs-p95-p99").textContent = "unavailable";
+    // The spend tables must not keep the previous load's rows
+    // standing as current figures.
+    $("costs-provider-rows").replaceChildren();
+    $("costs-model-rows").replaceChildren();
     const note = $("costs-unpriced-note");
     note.hidden = false;
-    note.textContent = `Could not load costs: ${e.message}`;
+    note.textContent = `Could not load costs (unavailable): ${e.message}`;
   }
 }
 
@@ -816,24 +999,34 @@ $("btn-run-test")?.addEventListener("click", async () => {
     const decoder = new TextDecoder();
     let text = "";
 
+    const handleSseLine = (line) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("data:")) {
+        const dataStr = trimmed.slice(5).trimStart();
+        if (dataStr === "[DONE]") return;
+        try {
+          const parsed = JSON.parse(dataStr);
+          const delta = parsed.choices?.[0]?.delta?.content || "";
+          text += delta;
+          outBox.textContent = text;
+        } catch {}
+      }
+    };
+
+    // A network chunk can split an SSE line anywhere: buffer the
+    // trailing partial line across chunks and only parse whole
+    // lines, then flush whatever remains at end of stream.
+    let sseBuffer = "";
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      const chunk = decoder.decode(value, { stream: true });
-      for (const line of chunk.split("\n")) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith("data: ")) {
-          const dataStr = trimmed.slice(6);
-          if (dataStr === "[DONE]") continue;
-          try {
-            const parsed = JSON.parse(dataStr);
-            const delta = parsed.choices?.[0]?.delta?.content || "";
-            text += delta;
-            outBox.textContent = text;
-          } catch {}
-        }
-      }
+      sseBuffer += decoder.decode(value, { stream: true });
+      const lines = sseBuffer.split("\n");
+      sseBuffer = lines.pop();
+      for (const line of lines) handleSseLine(line);
     }
+    sseBuffer += decoder.decode();
+    if (sseBuffer.trim()) handleSseLine(sseBuffer);
     statusEl.textContent = `Completed in ${(performance.now() - t0).toFixed(0)}ms`;
     loadStatus();
   } catch (e) {
@@ -849,7 +1042,9 @@ async function loadUsage() {
     const rows = await api("/api/usage/recent?limit=50");
     const tbody = $("usage-rows");
     tbody.replaceChildren();
-    $("usage-note").hidden = rows.length > 0;
+    const usageNote = $("usage-note");
+    usageNote.hidden = rows.length > 0;
+    if (rows.length === 0) usageNote.textContent = "No requests recorded yet.";
 
     for (const r of rows) {
       const isEst = r.usage_estimated;
@@ -876,6 +1071,10 @@ async function loadUsage() {
     }
   } catch (e) {
     console.error("Failed to load usage:", e);
+    $("usage-rows").replaceChildren();
+    const note = $("usage-note");
+    note.hidden = false;
+    note.textContent = `Could not load usage (unavailable): ${e.message}`;
   }
 }
 

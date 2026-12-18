@@ -12,6 +12,10 @@
 //!   `env:` / `file:` secret references that would exfiltrate host secrets to
 //!   an attacker-controlled base URL. Those references are trusted only in the
 //!   on-disk config file loaded at startup.
+//! * [`host_guard`] — DNS-rebinding defence for the open (no keys
+//!   at all), loopback-bound server: a rebinding site reaches the
+//!   admin/inference surface with its own hostname in `Host`, so
+//!   in exactly that mode only loopback `Host` values are served.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -23,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
-use crate::state::AppState;
+use crate::state::{bind_is_loopback, AppState};
 
 /// Strict Content-Security-Policy for the embedded dashboard. Scripts load only
 /// from self (no inline scripts exist); inline `style` attributes are permitted.
@@ -127,6 +131,130 @@ pub(crate) fn admin_auth_failure(
     }
 
     None
+}
+
+/// DNS-rebinding guard, mounted over the whole router (dashboard,
+/// `/api/*`, and `/v1/*` alike: in open mode all three are
+/// unauthenticated, so all three are rebinding targets).
+///
+/// Enforced only in the one configuration where rebinding bites
+/// and a loopback `Host` allowlist cannot break legitimate use:
+/// no inference keys *and* no admin keys configured (fully open),
+/// bound to a loopback address. With any key configured the key
+/// itself is the boundary (a rebinding site does not know it),
+/// and a non-loopback bind is a deliberate LAN/VPS deployment
+/// whose clients legitimately arrive under other hostnames —
+/// both pass through untouched. Auth state is read per request,
+/// so a config reload that removes/adds keys takes effect
+/// immediately.
+pub async fn host_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if let Some(err) = host_guard_failure(&state, &req) {
+        return err;
+    }
+    next.run(req).await
+}
+
+/// The rebinding verdict as a value, mirroring
+/// [`admin_auth_failure`]: `Some(response)` rejects with 403.
+fn host_guard_failure(state: &Arc<AppState>, req: &Request) -> Option<Response> {
+    let open_mode = !state.auth.lock().enabled() && state.admin_auth.lock().is_none();
+    if !open_mode || !bind_is_loopback(&state.bind_addr) {
+        return None;
+    }
+    // Every authority the request carries must be loopback: the
+    // `Host` header (HTTP/1.1) and the URI authority
+    // (`:authority` / absolute-form). A rebinding browser sends
+    // its own hostname in both; checking only one would let a
+    // mismatch smuggle the other past. No authority at all fails
+    // closed — a browser always sends one.
+    let header_host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
+    let uri_host = req.uri().authority().map(|a| a.as_str());
+    let authorities: Vec<&str> = [header_host, uri_host].into_iter().flatten().collect();
+    if !authorities.is_empty() && authorities.iter().all(|h| host_is_loopback(h)) {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "message": "Host header is not a loopback address; refusing to serve \
+                                the open (no API keys) loopback server under another \
+                                hostname (DNS-rebinding guard). Configure server.api_keys \
+                                or server.admin_keys to serve other hostnames.",
+                    "type": "invalid_request_error",
+                    "code": "host_not_allowed",
+                    "param": null,
+                }
+            })),
+        )
+            .into_response(),
+    )
+}
+
+/// True when a `Host`/authority value names this machine:
+/// `localhost` (or a `.localhost` subdomain, which resolvers map
+/// to loopback), a 127.0.0.0/8 address, or `::1` (including the
+/// IPv4-mapped form), each with an optional `:port`. Everything
+/// else — other hostnames, LAN/public addresses, userinfo,
+/// garbage ports, non-canonical IP spellings a browser would
+/// have canonicalized before sending — is not loopback here.
+fn host_is_loopback(authority: &str) -> bool {
+    let authority = authority.trim();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    // Split host and optional port. Bracketed IPv6 keeps its
+    // brackets through the split; a bare `::1` (no port) is the
+    // one unbracketed IPv6 form accepted.
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !valid_port_suffix(after) {
+            return false;
+        }
+        inside
+    } else if authority.eq_ignore_ascii_case("::1") {
+        authority
+    } else {
+        match authority.split_once(':') {
+            Some((h, port)) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                h
+            }
+            None => authority,
+        }
+    };
+    // A trailing dot is insignificant in DNS: `localhost.` and
+    // `127.0.0.1.` still name this machine.
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn valid_port_suffix(after: &str) -> bool {
+    match after.strip_prefix(':') {
+        Some(port) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
 }
 
 /// True when a runtime secret reference would resolve host environment/files.
@@ -310,6 +438,49 @@ mod tests {
             .await
             .is_err());
         assert!(validate_upstream_url("not a url", false).await.is_err());
+    }
+
+    #[test]
+    fn host_loopback_allowlist() {
+        for good in [
+            "localhost",
+            "localhost:20140",
+            "LOCALHOST.",
+            "app.localhost:20140",
+            "127.0.0.1",
+            "127.0.0.1:20140",
+            "127.1.2.3:8080",
+            "127.0.0.1.",
+            "[::1]",
+            "[::1]:20140",
+            "::1",
+            "[::ffff:127.0.0.1]:20140",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(host_is_loopback(good), "{good} is loopback");
+        }
+        for bad in [
+            "evil.example",
+            "evil.example:20140",
+            "localhost.evil.example",
+            "notlocalhost",
+            "192.168.1.10:20140",
+            "10.0.0.5",
+            "0.0.0.0:20140",
+            "[::]:20140",
+            "[fe80::1]",
+            "[::ffff:192.168.1.1]",
+            "user@127.0.0.1",
+            "127.0.0.1:evil",
+            "127.0.0.1:",
+            "[::1]evil",
+            "[::1]:",
+            "",
+            "127.1",
+            "2130706433",
+        ] {
+            assert!(!host_is_loopback(bad), "{bad} is not loopback");
+        }
     }
 
     #[test]

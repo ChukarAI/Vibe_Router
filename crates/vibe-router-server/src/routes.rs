@@ -3867,6 +3867,13 @@ fn serve_asset(data: impl AsRef<[u8]>, mime: &'static str) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // The dashboard ships inside the binary and changes with it:
+    // without a cache directive a browser may heuristically cache
+    // app.js/index.html and keep running a stale dashboard
+    // against a newer server. no-cache forces revalidation on
+    // every load (the assets are tiny and local).
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp
 }
 
@@ -4136,6 +4143,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .fallback(unknown_path)
         // Vision payloads (base64 images) need headroom above axum's 2MB default.
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        // DNS-rebinding guard over every surface (dashboard,
+        // /api/*, /v1/*): only bites in fully-open loopback mode,
+        // where a rebound hostname in Host is the whole attack.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard::host_guard,
+        ))
         // Outermost (layers run outside-in): a panic anywhere
         // inside — guard, extractor, handler, fallback — answers
         // a 500 envelope instead of dropping the connection.
@@ -4331,6 +4345,100 @@ mod panic_guard_tests {
             resp.chunk().await.is_err(),
             "body panic must abort the stream, not end it cleanly"
         );
+    }
+}
+
+#[cfg(test)]
+mod host_guard_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn state_with(host: &str, api_keys: Vec<String>) -> Arc<AppState> {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.host = host.to_string();
+        cfg.server.api_keys = api_keys;
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn get(state: Arc<AppState>, path: &str, host: Option<&str>) -> Response {
+        let mut req = axum::http::Request::builder().method("GET").uri(path);
+        if let Some(host) = host {
+            req = req.header(header::HOST, host);
+        }
+        router(state)
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// Open + loopback: a rebound hostname is refused on the
+    /// admin API, the dashboard, and inference alike, while
+    /// loopback Host values serve normally.
+    #[tokio::test]
+    async fn open_loopback_rejects_rebound_host() {
+        let state = state_with("127.0.0.1", Vec::new()).await;
+        for path in ["/api/status", "/", "/app.js", "/v1/models"] {
+            let resp = get(state.clone(), path, Some("evil.example")).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["error"]["code"], "host_not_allowed", "{path}: {v}");
+        }
+        // No Host at all fails closed in this mode.
+        let resp = get(state.clone(), "/api/status", None).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        for host in ["127.0.0.1:20140", "localhost:20140", "[::1]:20140"] {
+            let resp = get(state.clone(), "/api/status", Some(host)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{host}");
+        }
+    }
+
+    /// Keyed mode is untouched: the key is the boundary, so a
+    /// foreign Host gets the ordinary auth verdict, not a 403.
+    #[tokio::test]
+    async fn keyed_mode_ignores_host() {
+        let state = state_with("127.0.0.1", vec!["secret-key".to_string()]).await;
+        let resp = get(state.clone(), "/api/status", Some("evil.example")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/status")
+            .header(header::HOST, "evil.example")
+            .header(header::AUTHORIZATION, "Bearer secret-key")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Open on a non-loopback bind is a deliberate LAN deployment:
+    /// clients arrive under LAN hostnames and must keep working.
+    #[tokio::test]
+    async fn open_non_loopback_bind_ignores_host() {
+        let state = state_with("0.0.0.0", Vec::new()).await;
+        let resp = get(state, "/api/status", Some("router.lan:20140")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Dashboard assets revalidate instead of heuristically
+    /// caching a stale dashboard against a newer binary.
+    #[tokio::test]
+    async fn dashboard_assets_send_no_cache() {
+        let state = state_with("127.0.0.1", Vec::new()).await;
+        for path in ["/", "/app.js", "/app.css", "/index.html"] {
+            let resp = get(state.clone(), path, Some("127.0.0.1:20140")).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-cache"),
+                "{path}"
+            );
+        }
     }
 }
 

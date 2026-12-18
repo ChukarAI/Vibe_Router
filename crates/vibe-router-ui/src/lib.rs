@@ -114,8 +114,73 @@ mod tests {
             "no models declared", // empty non-passthrough provider
             "context_window_defaulted",
             "shadowed_file",
+            // M1: a failed /api/health (null) must not crash the
+            // providers page; circuits render "unknown".
+            "healthData?.circuits",
+            "circuit unknown",
+            // M2: every loader marks failure visibly instead of
+            // leaving stale data standing as current.
+            "Could not load combos (unavailable)",
+            "Could not load aliases (unavailable)",
+            "Could not load proxies (unavailable)",
+            "Could not load usage (unavailable)",
+            "Could not load providers (unavailable)",
+            "Could not load costs (unavailable)",
+            "Roles unavailable (stale)",
+            "Unavailable (stale)",
+            "Sync failed — assignments unavailable",
+            "unavailable (stale)",
+            // M3: no-evidence / degraded health is never green,
+            // and an untested role is distinct from proven ready.
+            "Circuits: no data yet",
+            "HALF-OPEN (probing)",
+            "degraded (recent failures)",
+            "never_observed",
+            "ready (untested)",
+            "observed_success",
+            // M4: playground SSE lines split across chunks are
+            // buffered, and the remainder flushes at stream end.
+            "sseBuffer",
+            "lines.pop()",
+            "handleSseLine(sseBuffer)",
+            // L1: Client Auth reads inference semantics.
+            "inference_auth_required",
+            // L3 cheap wins.
+            "<$0.0001",
+            "no cache traffic yet",
+            "healthyKeys === keyCount",
+            // L4: a 401 drops the stored bad admin key.
+            "clearAdminKey()",
+            // L6 cheap wins: blocked storage cannot kill the
+            // dashboard, and the status poll cannot overlap.
+            "safeStorageGet",
+            "safeStorageSet",
+            "safeStorageRemove",
+            "statusLoadInFlight",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        // Direct storage access outside the safe wrappers would
+        // reintroduce the blocked-storage crash.
+        assert!(
+            !js.contains("sessionStorage.getItem")
+                && !js.contains("sessionStorage.setItem")
+                && !js.contains("localStorage.getItem")
+                && !js.contains("localStorage.setItem"),
+            "storage access must go through the safe wrappers"
+        );
+        // The silent-catch loaders are gone: no catch may only log.
+        for silent in [
+            "console.error(\"Failed to load combos:\", e);\n  }\n}",
+            "console.error(\"Failed to load aliases:\", e);\n  }\n}",
+            "console.error(\"Failed to load proxies:\", e);\n  }\n}",
+            "console.error(\"Failed to load usage:\", e);\n  }\n}",
+            "Silent on background preview error",
+        ] {
+            assert!(
+                !js.contains(silent),
+                "silent loader catch remains: {silent}"
+            );
         }
         let html = String::from_utf8_lossy(&index().unwrap().data).into_owned();
         assert!(
@@ -123,6 +188,23 @@ mod tests {
             "token card must not claim provider-reported for estimated/cache rows"
         );
         assert!(!html.contains("Provider-Reported Tokens"));
+        // M2: initial placeholders must not claim online/empty
+        // before the first successful load.
+        assert!(!html.contains("Online Active"));
+        assert!(html.contains("id=\"assignment-offline-badge\" class=\"badge\">Loading…"));
+        for placeholder in ["0 providers", "0 combos", "0 aliases", "0 proxies"] {
+            assert!(
+                !html.contains(placeholder),
+                "initial placeholder claims empty: {placeholder}"
+            );
+        }
+        assert!(
+            html.contains("id=\"combo-note\""),
+            "combos failure note exists"
+        );
+        // L2: the costs breakdown counts only 2xx rows as
+        // requests, so the column says so.
+        assert!(html.contains("<th>Successful requests</th>"));
         let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
         assert!(
             css.contains("overflow-x: auto"),

@@ -848,7 +848,7 @@ impl Auth {
 /// bracketed loopback IPv6. Anything else — `0.0.0.0`, `::`, a LAN
 /// address, or a hostname that could resolve anywhere — counts as
 /// network-exposed for the auth-downgrade guard.
-fn bind_is_loopback(bind_addr: &str) -> bool {
+pub(crate) fn bind_is_loopback(bind_addr: &str) -> bool {
     let host = bind_addr
         .rsplit_once(':')
         .map_or(bind_addr, |(h, _port)| h)

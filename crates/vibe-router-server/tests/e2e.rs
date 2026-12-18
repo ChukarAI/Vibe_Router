@@ -5836,7 +5836,9 @@ async fn trickle_and_read(base: &str, path: &str) -> (Duration, String) {
     let started = std::time::Instant::now();
     sock.write_all(
         format!(
-            "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\
+            // The real loopback authority: the open-mode host
+            // guard refuses placeholder hostnames by design.
+            "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n\
              content-length: 100\r\n\r\n{{\"model\":"
         )
         .as_bytes(),

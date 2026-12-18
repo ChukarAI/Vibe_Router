@@ -46,19 +46,19 @@
     <div class="cards">
       <div class="card">
         <span class="label">Total Requests</span>
-        <span id="stat-requests" class="value">0</span>
+        <span id="stat-requests" class="value">—</span>
       </div>
       <div class="card">
         <span class="label">Succeeded</span>
-        <span id="stat-ok" class="value ok">0</span>
+        <span id="stat-ok" class="value ok">—</span>
       </div>
       <div class="card">
         <span class="label">Failed</span>
-        <span id="stat-fail" class="value err">0</span>
+        <span id="stat-fail" class="value err">—</span>
       </div>
       <div class="card">
         <span class="label">Client Auth</span>
-        <span id="stat-auth" class="value">n/a</span>
+        <span id="stat-auth" class="value">—</span>
       </div>
     </div>
 
@@ -72,15 +72,15 @@
       <div class="cards">
         <div class="card">
           <span class="label">Total Spend</span>
-          <span id="stat-total-spend" class="value ok">$0.0000</span>
+          <span id="stat-total-spend" class="value ok">—</span>
         </div>
         <div class="card">
           <span class="label">Average Latency</span>
-          <span id="stat-avg-latency" class="value">0 ms</span>
+          <span id="stat-avg-latency" class="value">—</span>
         </div>
         <div class="card">
           <span class="label">p50 / p95 / p99 Latency</span>
-          <span id="stat-percentiles" class="value font-sm">0 / 0 / 0 ms</span>
+          <span id="stat-percentiles" class="value font-sm">—</span>
         </div>
       </div>
     </div>
@@ -89,22 +89,22 @@
     <div class="token-counter-card">
       <div class="token-counter-header">
         <span class="label-accent">Live Token Accounting</span>
-        <span class="badge" id="token-ratio-badge">0% estimated</span>
+        <span class="badge" id="token-ratio-badge">loading…</span>
       </div>
       <div class="token-grid">
         <div class="token-col">
           <span class="token-label">Recorded Tokens (incl. estimates &amp; cache hits)</span>
           <div class="token-stat">
-            <span class="token-sub">Prompt: <b id="stat-tokens-prompt">0</b></span>
-            <span class="token-sub">Completion: <b id="stat-tokens-completion">0</b></span>
+            <span class="token-sub">Prompt: <b id="stat-tokens-prompt">—</b></span>
+            <span class="token-sub">Completion: <b id="stat-tokens-completion">—</b></span>
           </div>
-          <span class="token-total" id="stat-tokens-reported-total">0 total recorded</span>
+          <span class="token-total" id="stat-tokens-reported-total">loading…</span>
         </div>
         <div class="token-divider"></div>
         <div class="token-col estimated-col">
           <span class="token-label">Router-Estimated Tokens</span>
           <div class="token-stat">
-            <span class="token-sub">Requests with ~estimate: <b id="stat-estimated-rows">0</b></span>
+            <span class="token-sub">Requests with ~estimate: <b id="stat-estimated-rows">—</b></span>
           </div>
           <span class="token-hint" id="stat-estimated-hint">Estimated rows are included in the recorded totals at left; they are not provider-reported.</span>
         </div>
@@ -115,20 +115,20 @@
     <div class="token-counter-card cache-card">
       <div class="token-counter-header">
         <span class="label-accent">LRU Prompt & Stream Cache</span>
-        <span class="badge" id="cache-badge">0 hits / 0 misses</span>
+        <span class="badge" id="cache-badge">loading…</span>
       </div>
       <div class="cards">
         <div class="card">
           <span class="label">Cache Hit Rate</span>
-          <span id="stat-cache-rate" class="value ok">0%</span>
+          <span id="stat-cache-rate" class="value ok">—</span>
         </div>
         <div class="card">
           <span class="label">Cached Prompts & Streams</span>
-          <span id="stat-cache-count" class="value">0</span>
+          <span id="stat-cache-count" class="value">—</span>
         </div>
         <div class="card">
           <span class="label">Memory Used</span>
-          <span id="stat-cache-mem" class="value">0 MB</span>
+          <span id="stat-cache-mem" class="value">—</span>
         </div>
       </div>
     </div>
@@ -147,7 +147,7 @@
       <h2>Vibe Assembly Role Assignments</h2>
       <div class="head-actions">
         <span id="assignment-refreshed" class="mono muted font-xs"></span>
-        <span id="assignment-offline-badge" class="badge">Online Active</span>
+        <span id="assignment-offline-badge" class="badge">Loading…</span>
       </div>
     </div>
     <p class="section-desc">
@@ -161,7 +161,7 @@
   <section id="page-providers" class="page" hidden>
     <div class="section-head">
       <h2>Configured Providers</h2>
-      <span class="badge" id="providers-count">0 providers</span>
+      <span class="badge" id="providers-count">loading…</span>
     </div>
     <table>
       <thead>
@@ -184,9 +184,10 @@
   <section id="page-combos" class="page" hidden>
     <div class="section-head">
       <h2>Fallback Combos</h2>
-      <span class="badge" id="combos-count">0 combos</span>
+      <span class="badge" id="combos-count">loading…</span>
     </div>
     <div id="combo-list"></div>
+    <p id="combo-note" class="muted" hidden></p>
 
     <!-- Quick Combo Editor & Tester -->
     <div class="editor-grid">
@@ -230,7 +231,7 @@
   <section id="page-aliases" class="page" hidden>
     <div class="section-head">
       <h2>Virtual Model Aliases</h2>
-      <span class="badge" id="aliases-count">0 aliases</span>
+      <span class="badge" id="aliases-count">loading…</span>
     </div>
     <p class="section-desc">
       Transparently map any client model name (e.g. <code>gpt-4o</code>, <code>claude-3-7-sonnet</code>) to underlying combos, fallback chains, or specific models before dispatch.
@@ -266,7 +267,7 @@
   <section id="page-proxies" class="page" hidden>
     <div class="section-head">
       <h2>Smart Proxies & Cloudflare Worker Relay</h2>
-      <span class="badge" id="proxies-count">0 proxies</span>
+      <span class="badge" id="proxies-count">loading…</span>
     </div>
     <p class="section-desc">
       Solves upstream mass-banning via deterministic sticky IP affinity: <code>proxy_index = fnv1a(api_key) % matching_pool.len()</code>. Each key consistently routes through the same proxy instance.
@@ -329,19 +330,19 @@
     <div class="cards" style="margin-bottom: 24px;">
       <div class="card">
         <span class="label">Total Spend (USD)</span>
-        <span id="costs-total-spend" class="value ok">$0.0000</span>
+        <span id="costs-total-spend" class="value ok">—</span>
       </div>
       <div class="card">
         <span class="label">Average Latency</span>
-        <span id="costs-avg-lat" class="value">0 ms</span>
+        <span id="costs-avg-lat" class="value">—</span>
       </div>
       <div class="card">
         <span class="label">p50 Latency</span>
-        <span id="costs-p50" class="value">0 ms</span>
+        <span id="costs-p50" class="value">—</span>
       </div>
       <div class="card">
         <span class="label">p95 / p99 Latency</span>
-        <span id="costs-p95-p99" class="value font-sm">0 / 0 ms</span>
+        <span id="costs-p95-p99" class="value font-sm">—</span>
       </div>
     </div>
 
@@ -351,7 +352,7 @@
       <thead>
         <tr>
           <th>Provider</th>
-          <th>Requests</th>
+          <th>Successful requests</th>
           <th>Prompt Tokens</th>
           <th>Completion Tokens</th>
           <th class="right">Cost (USD)</th>
@@ -365,7 +366,7 @@
       <thead>
         <tr>
           <th>Model</th>
-          <th>Requests</th>
+          <th>Successful requests</th>
           <th>Prompt Tokens</th>
           <th>Completion Tokens</th>
           <th class="right">Cost (USD)</th>
