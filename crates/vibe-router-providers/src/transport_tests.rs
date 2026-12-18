@@ -2350,3 +2350,63 @@ async fn slow_429_error_body_preserves_status_within_budget() {
     );
     assert_eq!(mock.wait_for_requests(2).await, 2, "both keys tried");
 }
+
+#[tokio::test]
+async fn missing_header_secret_ref_is_no_credential_not_omitted() {
+    // A header `env:`/`file:` reference that cannot resolve used to
+    // silently omit the header, surfacing as a confusing upstream
+    // 401 (or success without the credential). Like auth secrets,
+    // it is a local NoCredential fault before any connection: the
+    // base_url is a closed port, so reaching the network would
+    // report Connect instead.
+    std::env::remove_var("VIBE_ROUTER_TEST_HEADER_UNSET");
+    for value in [
+        "env:VIBE_ROUTER_TEST_HEADER_UNSET",
+        "file:/nonexistent/vibe-router-header-secret",
+    ] {
+        let mut p = provider("mock", "http://127.0.0.1:9/v1/chat/completions", "");
+        p.headers = vec![("x-api-key".into(), value.into())];
+        let resp = HttpUpstream::new(registry_for(p))
+            .execute(req("mock", false, Duration::from_secs(2)))
+            .await;
+        match resp {
+            UpstreamResponse::Transport(e) => {
+                assert_eq!(e.kind, TransportErrorKind::NoCredential, "{value}: {e:?}");
+                assert!(e.message.contains("x-api-key"), "{value}: {}", e.message);
+            }
+            other => panic!("expected Transport for {value}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn padded_and_uppercase_header_refs_resolve_like_auth_secrets() {
+    // Auth secrets parse trimmed + case-insensitive scheme; header
+    // refs used exact-case/no-trim matching, so these spellings
+    // were sent literally as the header value.
+    std::env::set_var("VIBE_ROUTER_TEST_HEADER_KEY", "header-secret-value");
+    for value in [
+        "env:VIBE_ROUTER_TEST_HEADER_KEY",
+        " env:VIBE_ROUTER_TEST_HEADER_KEY ",
+        "ENV:VIBE_ROUTER_TEST_HEADER_KEY",
+    ] {
+        let mut mock =
+            MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+        let mut p = provider("mock", &mock.url(), "");
+        p.headers = vec![("x-api-key".into(), value.into())];
+        let resp = HttpUpstream::new(registry_for(p))
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+            "{value}: {resp:?}"
+        );
+        let text = mock.request_text(0).await;
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("x-api-key: header-secret-value"),
+            "{value} must resolve, wire was: {text}"
+        );
+    }
+    std::env::remove_var("VIBE_ROUTER_TEST_HEADER_KEY");
+}

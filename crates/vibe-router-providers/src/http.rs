@@ -467,21 +467,25 @@ impl HttpUpstream {
         for (name, value) in &t.headers {
             // Header values may carry a secret reference (`env:VAR` / `file:path`)
             // resolved at request time, so a credential is never stored literally
-            // in the registry. A missing reference simply omits the header.
-            // A reference that resolves to an *invalid* header value is
-            // an error, not an omission: silently dropping a credential
-            // header produces a confusing upstream 401, and the old
-            // code panicked in reqwest's builder instead.
-            if let Some(var) = value.strip_prefix("env:") {
-                if let Ok(v) = std::env::var(var) {
-                    builder = set_header(builder, name, &v)?;
+            // in the registry. The shared parser trims and matches
+            // the scheme case-insensitively, exactly like auth
+            // secrets — `" env:KEY"`/`"ENV:KEY"` used to go out
+            // literally. A reference that cannot resolve (missing
+            // variable/file, empty remainder, empty value) is a
+            // NoCredential error like an auth secret, never a
+            // silently omitted header: dropping a credential
+            // header produces a confusing upstream 401, or success
+            // without the credential the operator configured.
+            match vibe_router_core::parse_secret_reference(value) {
+                Some(reference) => {
+                    let resolved = resolve_secret(&reference).map_err(|e| {
+                        transport(e.kind, format!("header `{name}`: {}", e.message))
+                    })?;
+                    builder = set_header(builder, name, &resolved)?;
                 }
-            } else if let Some(path) = value.strip_prefix("file:") {
-                if let Ok(v) = std::fs::read_to_string(path) {
-                    builder = set_header(builder, name, v.trim())?;
+                None => {
+                    builder = set_header(builder, name, value)?;
                 }
-            } else {
-                builder = set_header(builder, name, value)?;
             }
         }
         if let Some(target) = relay_target {

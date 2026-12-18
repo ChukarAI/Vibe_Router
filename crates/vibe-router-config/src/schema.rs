@@ -115,10 +115,14 @@ fn resolve_path_value(value: &mut String, dir: &Path) {
 /// `env:` references, literals, and absolute `file:` paths are
 /// untouched.
 fn resolve_secret_ref(value: &mut String, dir: &Path) {
-    let Some(rest) = value.trim().strip_prefix("file:") else {
+    // The shared parser, so ` FILE:keys/k ` anchors exactly like
+    // `file:keys/k` instead of resolving against the process CWD.
+    let Some(vibe_router_core::SecretRef::File(rest)) =
+        vibe_router_core::parse_secret_reference(value)
+    else {
         return;
     };
-    let mut path = rest.to_string();
+    let mut path = rest.clone();
     resolve_path_value(&mut path, dir);
     if path != rest {
         *value = format!("file:{path}");
@@ -130,6 +134,7 @@ impl RouterConfig {
         let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::read(path, e))?;
         let mut cfg: Self = toml::from_str(&raw).map_err(|e| ConfigError::parse(path, e))?;
         cfg.error_rules = merge_error_rules(cfg.error_rules, cfg.replace_default_error_rules);
+        cfg.normalize_host();
         cfg.resolve_relative_paths(path);
         cfg.validate()?;
         Ok(cfg)
@@ -177,8 +182,28 @@ impl RouterConfig {
     pub fn parse_str(raw: &str) -> ConfigResult<Self> {
         let mut cfg: Self = toml::from_str(raw).map_err(|e| ConfigError::parse("<inline>", e))?;
         cfg.error_rules = merge_error_rules(cfg.error_rules, cfg.replace_default_error_rules);
+        cfg.normalize_host();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// `[::1]` is how an IPv6 literal is written in URLs, so accept
+    /// it and store the bare form every consumer (bind address,
+    /// endpoint rendering, loopback check) already handles. Only
+    /// an exact bracketed IPv6 literal normalizes; padded or
+    /// bracketed-non-IPv6 hosts fall through to validation, which
+    /// rejects them naming the field.
+    fn normalize_host(&mut self) {
+        if let Some(inner) = self
+            .server
+            .host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+        {
+            if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+                self.server.host = inner.to_string();
+            }
+        }
     }
 
     /// Reject structurally broken config before the server starts.
@@ -190,22 +215,49 @@ impl RouterConfig {
         // only fails at listen time with an OS error; reject it here with
         // the field named. All-numeric dotted strings must be real IPv4.
         {
-            let host = self.server.host.trim();
+            // Surrounding whitespace used to be trimmed for this
+            // check but kept in the stored host, so the bind
+            // address carried the padding and failed at listen
+            // time (and the loopback check read a different host
+            // than the one bound). Reject it like provider ids.
+            // Bracketed IPv6 was normalized to the bare form at
+            // load; anything still bracketed here is not IPv6.
+            let host = self.server.host.as_str();
             let numeric_dotted =
                 !host.is_empty() && host.chars().all(|c| c.is_ascii_digit() || c == '.');
-            let valid = if numeric_dotted {
-                host.parse::<std::net::Ipv4Addr>().is_ok()
-            } else {
-                host.parse::<std::net::IpAddr>().is_ok()
-                    || (!host.is_empty()
-                        && host
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
-            };
+            let valid = host == host.trim()
+                && if numeric_dotted {
+                    host.parse::<std::net::Ipv4Addr>().is_ok()
+                } else {
+                    host.parse::<std::net::IpAddr>().is_ok()
+                        || (!host.is_empty()
+                            && host
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
+                };
             if !valid {
                 return Err(ConfigError::invalid(format!(
-                    "server.host `{}` is not a valid IP address or hostname",
+                    "server.host `{}` is not a valid IP address or hostname \
+                     (no surrounding whitespace; IPv6 may be bare or [bracketed])",
                     self.server.host
+                )));
+            }
+        }
+        // An explicit-but-empty key entry used to be filtered
+        // downstream, silently turning an intended-auth server
+        // open (or an intended admin key into the inference-key
+        // fallback). The empty *list* is the documented open
+        // spelling; an empty entry in a non-empty list is a typo.
+        for (field, keys) in [
+            ("server.api_keys", &self.server.api_keys),
+            ("server.admin_keys", &self.server.admin_keys),
+            ("server.api_key_env", &self.server.api_key_env),
+            ("server.admin_key_env", &self.server.admin_key_env),
+        ] {
+            if keys.iter().any(|k| k.trim().is_empty()) {
+                return Err(ConfigError::invalid(format!(
+                    "{field} contains an empty entry (remove it, or empty the list \
+                     entirely for the documented no-auth spelling)"
                 )));
             }
         }
@@ -371,6 +423,61 @@ impl RouterConfig {
             // resolved at request time and validated there; literal
             // values are fully known now, so check them now. The
             // custom auth header name is static too.
+            // An `env:`/`file:` reference with nothing after the
+            // scheme parses as Empty and used to silently mean
+            // anonymous, instead of the loud no-credential fault a
+            // missing variable produces. Reject it in every secret
+            // position. (`secret = ""` stays the documented keyless
+            // spelling; empty entries in the rotation lists are
+            // still dropped, as before.)
+            for (field, values) in [
+                ("auth.secret", std::slice::from_ref(&p.auth.secret)),
+                ("auth.secrets", p.auth.secrets.as_slice()),
+            ] {
+                for v in values {
+                    if vibe_router_core::parse_secret_reference(v)
+                        == Some(vibe_router_core::SecretRef::Empty)
+                    {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` {field} is an empty secret reference \
+                             (`env:`/`file:` with nothing after it); name the variable/file, \
+                             or use an empty secret for a keyless provider",
+                            p.id
+                        )));
+                    }
+                }
+            }
+            for (field, values) in [
+                ("auth.api_keys", &p.auth.api_keys),
+                ("api_keys", &p.api_keys),
+            ] {
+                for v in values {
+                    if vibe_router_core::parse_secret_reference(v)
+                        == Some(vibe_router_core::SecretRef::Empty)
+                    {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` {field} contains an empty secret reference \
+                             (`env:`/`file:` with nothing after it)",
+                            p.id
+                        )));
+                    }
+                }
+            }
+            // Whether an auth header will actually be sent: only
+            // then does a static header with that name collide
+            // (two values on the wire). With no credential, a
+            // pinned `Authorization` header IS the credential
+            // mechanism and stays valid.
+            let has_credential = std::iter::once(&p.auth.secret)
+                .chain(p.auth.secrets.iter())
+                .chain(p.auth.api_keys.iter())
+                .chain(p.api_keys.iter())
+                .any(|v| !v.trim().is_empty());
+            let auth_header = match &p.auth.scheme {
+                AuthScheme::Bearer => "authorization".to_string(),
+                AuthScheme::Custom { header_name } => header_name.to_ascii_lowercase(),
+            };
+            let mut seen_headers = std::collections::HashSet::new();
             for (name, value) in &p.headers {
                 if !valid_header_name(name) {
                     return Err(ConfigError::invalid(format!(
@@ -378,12 +485,49 @@ impl RouterConfig {
                         p.id
                     )));
                 }
-                let is_ref = value.starts_with("env:") || value.starts_with("file:");
-                if !is_ref && !valid_header_value(value) {
+                // Duplicates (case-insensitive) sent both values;
+                // Content-Type/Content-Length/Host are owned by
+                // the transport (JSON body, framing, authority),
+                // so a static copy duplicates or fights them.
+                let lower = name.to_ascii_lowercase();
+                if !seen_headers.insert(lower.clone()) {
                     return Err(ConfigError::invalid(format!(
-                        "provider `{}` header `{name}` has a value that is not a valid HTTP header value",
+                        "provider `{}` declares header `{name}` twice",
                         p.id
                     )));
+                }
+                if matches!(lower.as_str(), "content-type" | "content-length" | "host") {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` header `{name}` is reserved: the transport sets it \
+                         itself, so a static value would duplicate or fight it",
+                        p.id
+                    )));
+                }
+                if has_credential && lower == auth_header {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` header `{name}` collides with the auth header: \
+                         the configured secret is sent in it, so a static value would \
+                         duplicate it (drop one)",
+                        p.id
+                    )));
+                }
+                match vibe_router_core::parse_secret_reference(value) {
+                    Some(vibe_router_core::SecretRef::Empty) => {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` header `{name}` is an empty secret reference \
+                             (`env:`/`file:` with nothing after it)",
+                            p.id
+                        )));
+                    }
+                    // Resolved at request time and validated there.
+                    Some(_) => {}
+                    None if !valid_header_value(value) => {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` header `{name}` has a value that is not a valid HTTP header value",
+                            p.id
+                        )));
+                    }
+                    None => {}
                 }
             }
             if let AuthScheme::Custom { header_name } = &p.auth.scheme {
@@ -416,11 +560,27 @@ impl RouterConfig {
         // is generous for both; the driver also saturates, so
         // this is a config-typo guard, not the only defence.
         const MAX_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
-        if s.request_budget_ms > MAX_DURATION_MS {
-            return Err(ConfigError::invalid(format!(
-                "strategy.request_budget_ms {} exceeds the maximum {MAX_DURATION_MS} (7 days)",
-                s.request_budget_ms
-            )));
+        // The same ceiling on every no-off-switch duration: a
+        // magnitude past a week disables the bound it names (body
+        // read, stall, stream lifetime) as surely as 0 would,
+        // which is why 0 is already rejected for each of them.
+        for (name, v) in [
+            ("strategy.request_budget_ms", s.request_budget_ms),
+            ("strategy.stall_timeout_ms", s.stall_timeout_ms),
+            (
+                "server.body_read_timeout_ms",
+                self.server.body_read_timeout_ms,
+            ),
+            (
+                "strategy.stream_total_timeout_ms",
+                s.stream_total_timeout_ms.unwrap_or(0),
+            ),
+        ] {
+            if v > MAX_DURATION_MS {
+                return Err(ConfigError::invalid(format!(
+                    "{name} {v} exceeds the maximum {MAX_DURATION_MS} (7 days)"
+                )));
+            }
         }
         for (status, entry) in &s.retry.by_status {
             if entry.delay_ms > MAX_DURATION_MS {
@@ -505,8 +665,13 @@ impl RouterConfig {
         // silently never happens; attempts are bounded so a typo
         // cannot pin a candidate in a retry loop.
         for (status, entry) in &s.retry.by_status {
-            let parsed: Option<u16> = status.trim().parse().ok();
-            if !matches!(parsed, Some(100..=599)) {
+            // Canonical spelling only: the classifier looks the
+            // entry up by `status.to_string()`, so `"0429"` or
+            // `" 429 "` would pass a trimmed parse yet never match.
+            let parsed: Option<u16> = status.parse().ok();
+            if !matches!(parsed, Some(100..=599))
+                || parsed.is_some_and(|p| p.to_string() != *status)
+            {
                 return Err(ConfigError::invalid(format!(
                     "strategy.retry.by_status key `{status}` is not an HTTP status code (100..=599)"
                 )));
@@ -596,6 +761,51 @@ impl RouterConfig {
                 "server.body_read_timeout_ms must be > 0 (there is no off switch: \
                  an unbounded body read is the slow-loris hole it closes)",
             ));
+        }
+        // Sane ceilings as typo guards on the no-off-switch caps:
+        // past these magnitudes the cap no longer bounds anything
+        // (100k concurrent requests/connections, 64 GiB of bodies
+        // or cache, a week of cache TTL / catalog interval), so
+        // the value is extra zeros, not a policy. Boundaries
+        // themselves are accepted.
+        const MAX_DURATION_SECS: u64 = 7 * 24 * 60 * 60;
+        for (name, v, max) in [
+            (
+                "server.max_concurrent_requests",
+                self.server.max_concurrent_requests.unwrap_or(0) as u64,
+                100_000u64,
+            ),
+            (
+                "server.max_connections",
+                self.server.max_connections.unwrap_or(0) as u64,
+                100_000,
+            ),
+            (
+                "server.max_concurrent_body_mb",
+                self.server.max_concurrent_body_mb.unwrap_or(0) as u64,
+                65_536,
+            ),
+            (
+                "cache.max_memory_mb",
+                self.cache.max_memory_mb.unwrap_or(0) as u64,
+                65_536,
+            ),
+            (
+                "cache.ttl_seconds",
+                self.cache.ttl_seconds,
+                MAX_DURATION_SECS,
+            ),
+            (
+                "server.remote_catalog_interval_secs",
+                self.server.remote_catalog_interval_secs,
+                MAX_DURATION_SECS,
+            ),
+        ] {
+            if v > max {
+                return Err(ConfigError::invalid(format!(
+                    "{name} {v} exceeds the maximum {max}"
+                )));
+            }
         }
         if s.stream_early_commit_ms == Some(0) {
             return Err(ConfigError::invalid(
@@ -2605,5 +2815,208 @@ id = "gpt-x"
         // A positive value still parses.
         let toml = toml.replace("auth_cooldown_ms = 0", "auth_cooldown_ms = 1000");
         RouterConfig::parse_str(&toml).expect("positive cooldown parses");
+    }
+
+    #[test]
+    fn empty_server_key_entries_are_rejected() {
+        // An explicit-but-empty key used to be filtered downstream,
+        // silently turning an intended-auth server open.
+        for (field, toml) in [
+            ("server.api_keys", "[server]\napi_keys = [\"\"]\n"),
+            (
+                "server.api_keys",
+                "[server]\napi_keys = [\"sk-real\", \"  \"]\n",
+            ),
+            ("server.admin_keys", "[server]\nadmin_keys = [\"\"]\n"),
+            ("server.admin_keys", "[server]\nadmin_keys = [\" \\t\"]\n"),
+            ("server.api_key_env", "[server]\napi_key_env = [\"\"]\n"),
+            (
+                "server.admin_key_env",
+                "[server]\nadmin_key_env = [\"  \"]\n",
+            ),
+        ] {
+            let err = RouterConfig::parse_str(toml).expect_err("empty entry must reject");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
+        // Empty lists stay the documented open/keyless spelling.
+        RouterConfig::parse_str("[server]\napi_keys = []\nadmin_keys = []\n")
+            .expect("empty lists are valid");
+    }
+
+    #[test]
+    fn empty_secret_references_are_rejected_everywhere() {
+        // `env:`/`file:` with nothing after the scheme used to parse
+        // as Empty and silently mean anonymous.
+        let provider = |extra: &str| {
+            format!(
+                "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n{extra}\n[[providers.models]]\nid = \"m\"\n"
+            )
+        };
+        for (field, toml) in [
+            (
+                "auth.secret",
+                provider("[providers.auth]\nsecret = \"env:\""),
+            ),
+            (
+                "auth.secret",
+                provider("[providers.auth]\nsecret = \" FILE:  \""),
+            ),
+            (
+                "auth.secrets",
+                provider("[providers.auth]\nsecrets = [\"sk-real\", \"env: \"]"),
+            ),
+            (
+                "auth.api_keys",
+                provider("[providers.auth]\napi_keys = [\"file:\"]"),
+            ),
+            ("api_keys", provider("api_keys = [\"Env:\"]")),
+            ("header `x-a`", provider("headers = [[\"x-a\", \" env:\"]]")),
+            (
+                "header `x-a`",
+                provider("headers = [[\"x-a\", \"FILE: \"]]"),
+            ),
+        ] {
+            let err = RouterConfig::parse_str(&toml).expect_err("empty ref must reject");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
+        // `secret = ""` stays the documented keyless spelling, and a
+        // real reference (any case, padded) still parses.
+        RouterConfig::parse_str(&provider("[providers.auth]\nsecret = \"\""))
+            .expect("empty secret is keyless");
+        RouterConfig::parse_str(&provider(
+            "headers = [[\"x-a\", \" ENV:MY_KEY \"]]\n[providers.auth]\nsecret = \"env:MY_KEY\"",
+        ))
+        .expect("real references parse");
+    }
+
+    #[test]
+    fn absurd_magnitudes_are_rejected_and_boundaries_accepted() {
+        // No-off-switch bounds were disabled by magnitude: a huge
+        // timeout/cap is the off switch with extra zeros.
+        const WEEK_MS: u64 = 604_800_000;
+        for (field, toml) in [
+            (
+                "server.body_read_timeout_ms",
+                format!("[server]\nbody_read_timeout_ms = {}\n", WEEK_MS + 1),
+            ),
+            (
+                "strategy.stall_timeout_ms",
+                format!("[strategy]\nstall_timeout_ms = {}\n", WEEK_MS + 1),
+            ),
+            (
+                "strategy.stream_total_timeout_ms",
+                format!("[strategy]\nstream_total_timeout_ms = {}\n", WEEK_MS + 1),
+            ),
+            (
+                "server.max_concurrent_requests",
+                "[server]\nmax_concurrent_requests = 100001\n".to_string(),
+            ),
+            (
+                "server.max_connections",
+                "[server]\nmax_connections = 100001\n".to_string(),
+            ),
+            (
+                "server.max_concurrent_body_mb",
+                "[server]\nmax_concurrent_body_mb = 65537\n".to_string(),
+            ),
+            (
+                "cache.max_memory_mb",
+                "[cache]\nmax_memory_mb = 65537\n".to_string(),
+            ),
+            (
+                "cache.ttl_seconds",
+                "[cache]\nttl_seconds = 604801\n".to_string(),
+            ),
+            (
+                "server.remote_catalog_interval_secs",
+                "[server]\nremote_catalog_interval_secs = 604801\n".to_string(),
+            ),
+        ] {
+            let err = RouterConfig::parse_str(&toml).expect_err("absurd value must reject");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
+        // Every boundary value itself is accepted.
+        let toml = format!(
+            "[server]\nbody_read_timeout_ms = {WEEK_MS}\nmax_concurrent_requests = 100000\n\
+             max_connections = 100000\nmax_concurrent_body_mb = 65536\n\
+             remote_catalog_interval_secs = 604800\n\
+             [strategy]\nstall_timeout_ms = {WEEK_MS}\nstream_total_timeout_ms = {WEEK_MS}\n\
+             [cache]\nmax_memory_mb = 65536\nttl_seconds = 604800\n"
+        );
+        RouterConfig::parse_str(&toml).expect("boundary values are valid");
+    }
+
+    #[test]
+    fn retry_status_keys_must_be_canonical() {
+        // `"0429"`/`" 429 "` passed validation but never matched the
+        // classifier's `status.to_string()` lookup.
+        for key in ["0429", " 429", "429 ", "+429"] {
+            let toml = format!(
+                "[strategy.retry.by_status]\n\"{key}\" = {{ attempts = 2, delay_ms = 100 }}\n"
+            );
+            let err = RouterConfig::parse_str(&toml).expect_err("non-canonical key must reject");
+            assert!(
+                err.to_string().contains("strategy.retry.by_status"),
+                "{key:?}: {err}"
+            );
+        }
+        let toml = "[strategy.retry.by_status]\n\"429\" = { attempts = 2, delay_ms = 100 }\n";
+        RouterConfig::parse_str(toml).expect("canonical key parses");
+    }
+
+    #[test]
+    fn duplicate_and_reserved_provider_headers_are_rejected() {
+        let provider = |extra: &str| {
+            format!(
+                "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n{extra}\n[[providers.models]]\nid = \"m\"\n"
+            )
+        };
+        for (needle, toml) in [
+            (
+                "X-A",
+                provider("headers = [[\"x-a\", \"1\"], [\"X-A\", \"2\"]]"),
+            ),
+            ("Content-Type", provider("headers = [[\"Content-Type\", \"text/plain\"]]")),
+            ("content-length", provider("headers = [[\"content-length\", \"3\"]]")),
+            ("Host", provider("headers = [[\"Host\", \"other.test\"]]")),
+            // Auth header collision when a credential will be sent.
+            (
+                "Authorization",
+                provider(
+                    "headers = [[\"Authorization\", \"Bearer pinned\"]]\n[providers.auth]\nsecret = \"sk-real\"",
+                ),
+            ),
+            (
+                "X-Api-Key",
+                provider(
+                    "headers = [[\"X-Api-Key\", \"pinned\"]]\n[providers.auth]\nscheme = { Custom = { header_name = \"x-api-key\" } }\nsecret = \"sk-real\"",
+                ),
+            ),
+        ] {
+            let err = RouterConfig::parse_str(&toml).expect_err("header collision must reject");
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+        }
+        // A pinned Authorization header with NO configured secret is
+        // the credential mechanism itself; it stays valid.
+        RouterConfig::parse_str(&provider(
+            "headers = [[\"Authorization\", \"Bearer pinned\"]]",
+        ))
+        .expect("pinned auth header without a secret is valid");
+    }
+
+    #[test]
+    fn host_whitespace_rejected_and_bracketed_ipv6_normalized() {
+        for host in [" 127.0.0.1", "127.0.0.1 ", " localhost", "[::1] "] {
+            let toml = format!("[server]\nhost = \"{host}\"\n");
+            let err = RouterConfig::parse_str(&toml).expect_err("padded host must reject");
+            assert!(err.to_string().contains("server.host"), "{host:?}: {err}");
+        }
+        let cfg = RouterConfig::parse_str("[server]\nhost = \"[::1]\"\n")
+            .expect("bracketed IPv6 is accepted");
+        assert_eq!(cfg.server.host, "::1", "brackets normalized away");
+        RouterConfig::parse_str("[server]\nhost = \"::1\"\n").expect("bare IPv6 parses");
+        let err = RouterConfig::parse_str("[server]\nhost = \"[127.0.0.1]\"\n")
+            .expect_err("bracketed IPv4 is not a host");
+        assert!(err.to_string().contains("server.host"), "{err}");
     }
 }

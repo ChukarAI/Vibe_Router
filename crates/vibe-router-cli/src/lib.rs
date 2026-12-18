@@ -1543,8 +1543,14 @@ fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
         refs.push(("server.admin_key_env".to_string(), name.clone()));
     }
     let mut push_ref = |where_: String, value: &str| {
-        if let Some(name) = value.trim().strip_prefix("env:") {
-            refs.push((where_, name.trim().to_string()));
+        // The shared parser: `ENV:KEY`/` env:KEY ` are references
+        // everywhere else, so the scan must see them too (it used
+        // to miss the uppercase spelling validation would accept
+        // and transport would resolve).
+        if let Some(vibe_router_core::SecretRef::Env(name)) =
+            vibe_router_core::parse_secret_reference(value)
+        {
+            refs.push((where_, name));
         }
     };
     for p in &cfg.providers {
@@ -2574,11 +2580,14 @@ fn status_json(database: &str, totals: &vibe_router_storage::Totals) -> serde_js
 /// show 2+2, long keys 4+4. `env:`/`file:` references are shown
 /// as references (never resolved), terminal-sanitized.
 fn mask_key(key: &str) -> String {
-    if let Some(rest) = key.strip_prefix("env:") {
-        return format!("env:{}", sanitize_terminal(rest));
-    }
-    if let Some(rest) = key.strip_prefix("file:") {
-        return format!("file:{}", sanitize_terminal(rest));
+    match vibe_router_core::parse_secret_reference(key) {
+        Some(vibe_router_core::SecretRef::Env(name)) => {
+            return format!("env:{}", sanitize_terminal(&name));
+        }
+        Some(vibe_router_core::SecretRef::File(path)) => {
+            return format!("file:{}", sanitize_terminal(&path));
+        }
+        _ => {}
     }
     let chars: Vec<char> = key.chars().collect();
     let reveal = match chars.len() {
@@ -5618,6 +5627,15 @@ id = "m"
         .unwrap();
         let all = |_: &str| Some("secret".to_string());
         assert_eq!(validate_env_secrets(&cfg, all).unwrap(), 4);
+        // Uppercase/padded reference spellings resolve in transport,
+        // so the scan must count them too.
+        let cfg2 = AppConfig::parse_str(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             headers = [[\"x-a\", \" ENV:VR_TEST_HEADER \"]]\n\
+             [providers.auth]\nsecret = \"Env:VR_TEST_SECRET\"\n",
+        )
+        .unwrap();
+        assert_eq!(validate_env_secrets(&cfg2, all).unwrap(), 2);
         let missing = |name: &str| (name != "VR_TEST_PROVIDER").then(|| "x".to_string());
         let err = validate_env_secrets(&cfg, missing).unwrap_err();
         assert!(err.to_string().contains("VR_TEST_PROVIDER"), "{err}");

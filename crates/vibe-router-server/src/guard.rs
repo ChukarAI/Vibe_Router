@@ -300,9 +300,11 @@ fn valid_port_suffix(after: &str) -> bool {
 }
 
 /// True when a runtime secret reference would resolve host environment/files.
+/// The shared parser, so the spellings transport resolves
+/// (`ENV:KEY`, ` env:KEY `) are forbidden here too — exact-case
+/// matching let them smuggle host secrets past this guard.
 pub fn is_forbidden_runtime_secret(s: &str) -> bool {
-    let t = s.trim();
-    t.starts_with("env:") || t.starts_with("file:")
+    vibe_router_core::parse_secret_reference(s).is_some()
 }
 
 /// Validate a runtime-authored upstream/proxy URL against the SSRF policy.
@@ -713,6 +715,9 @@ mod tests {
     fn runtime_secret_refs_are_forbidden() {
         assert!(is_forbidden_runtime_secret("env:SECRET"));
         assert!(is_forbidden_runtime_secret("file:/etc/passwd"));
+        // Every spelling the shared parser resolves is forbidden.
+        assert!(is_forbidden_runtime_secret("ENV:SECRET"));
+        assert!(is_forbidden_runtime_secret(" File:/etc/passwd "));
         assert!(!is_forbidden_runtime_secret("sk-literal-key"));
     }
 }

@@ -181,23 +181,39 @@ impl SecretRef {
         if s.is_empty() {
             return SecretRef::Empty;
         }
-        for (scheme, make) in [
-            ("env:", SecretRef::Env as fn(String) -> SecretRef),
-            ("file:", SecretRef::File as fn(String) -> SecretRef),
-        ] {
-            if s.get(..scheme.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
-            {
-                let rest = s[scheme.len()..].trim();
-                return if rest.is_empty() {
-                    SecretRef::Empty
-                } else {
-                    make(rest.to_string())
-                };
-            }
-        }
-        SecretRef::Literal(s.to_string())
+        parse_secret_reference(s).unwrap_or_else(|| SecretRef::Literal(s.to_string()))
     }
+}
+
+/// The one secret-reference parser every consumer shares (config
+/// validation, the CLI env scan, header resolution in transport):
+/// a value that, after trimming, starts with `env:`/`file:`
+/// (scheme case-insensitive) is a reference — [`SecretRef::Env`] /
+/// [`SecretRef::File`], or [`SecretRef::Empty`] when nothing
+/// follows the scheme. Anything else is a literal (`None`), so
+/// callers that accept literals (static header values) can tell
+/// "send as-is" apart from "resolve, and fail loudly if it cannot
+/// resolve". Header values used to be matched exact-case/no-trim
+/// in transport while auth secrets parsed this way, so
+/// `" env:KEY"`/`"ENV:KEY"` went out literally.
+pub fn parse_secret_reference(value: &str) -> Option<SecretRef> {
+    let s = value.trim();
+    for (scheme, make) in [
+        ("env:", SecretRef::Env as fn(String) -> SecretRef),
+        ("file:", SecretRef::File as fn(String) -> SecretRef),
+    ] {
+        if s.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        {
+            let rest = s[scheme.len()..].trim();
+            return Some(if rest.is_empty() {
+                SecretRef::Empty
+            } else {
+                make(rest.to_string())
+            });
+        }
+    }
+    None
 }
 
 impl std::fmt::Debug for SecretRef {
@@ -392,5 +408,21 @@ mod tests {
             SecretRef::parse("sk-literal"),
             SecretRef::Literal("sk-literal".into())
         );
+        // The shared reference parser: literals (incl. empty) are
+        // None, references resolve trimmed/case-insensitive, and an
+        // empty remainder is Some(Empty) so validators can reject
+        // it instead of treating it as a literal or as keyless.
+        assert_eq!(parse_secret_reference("sk-literal"), None);
+        assert_eq!(parse_secret_reference(""), None);
+        assert_eq!(
+            parse_secret_reference(" env:MY_KEY "),
+            Some(SecretRef::Env("MY_KEY".into()))
+        );
+        assert_eq!(
+            parse_secret_reference("ENV:MY_KEY"),
+            Some(SecretRef::Env("MY_KEY".into()))
+        );
+        assert_eq!(parse_secret_reference("env:"), Some(SecretRef::Empty));
+        assert_eq!(parse_secret_reference(" FILE: "), Some(SecretRef::Empty));
     }
 }

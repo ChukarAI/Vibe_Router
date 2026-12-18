@@ -41,7 +41,8 @@ pub use payload::{
     openai_choice_usable,
 };
 pub use provider::{
-    Auth, HeaderScheme, KeyPool, KeySelectionStrategy, Provider, ProviderKind, SecretRef, Transport,
+    parse_secret_reference, Auth, HeaderScheme, KeyPool, KeySelectionStrategy, Provider,
+    ProviderKind, SecretRef, Transport,
 };
 pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
 pub use runtime::{
