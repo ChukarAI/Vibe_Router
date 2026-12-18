@@ -1289,7 +1289,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // own (panic/error) that is a failure too — the process used to
         // sit forever serving nothing, waiting for a signal.
         // Every shutdown failure (server task error, drain timeout,
-        // snapshot/flush failure) is collected and turns into a
+        // deferred-record drain, snapshot/flush failure) is collected and turns into a
         // nonzero exit after cleanup: exiting 0 told supervisors and
         // scripts the drain/flush had succeeded when rows were lost.
         let mut server_handle = server_handle;
@@ -1325,6 +1325,19 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             }
         }
 
+        // Deferred usage records (cache-hit/error rows) spawn off
+        // the response path, so the connection drain above does
+        // not cover rows already spawned but not yet landed.
+        // Barrier them before the snapshot sync / writer flush,
+        // or shutdown can lose exactly those rows; a timeout is
+        // a shutdown failure like any other drain/flush failure.
+        if let Err(e) = state
+            .drain_deferred_records(std::time::Duration::from_secs(5))
+            .await
+        {
+            failures.push(e);
+        }
+
         if portable {
             tracing::info!("Syncing in-memory SQLite state to disk...");
             if let Err(e) = state.backend.sync_to_disk(&cfg.storage.sqlite_path).await {
@@ -1347,8 +1360,8 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
 }
 
 /// The nonzero-exit decision for serve shutdown: any collected
-/// failure (server task error, drain timeout, snapshot/flush
-/// failure) becomes one error message; none means clean exit.
+/// failure (server task error, drain timeout, deferred-record
+/// drain, snapshot/flush failure) becomes one error message; none means clean exit.
 fn shutdown_failure_message(failures: &[String]) -> Option<String> {
     if failures.is_empty() {
         None

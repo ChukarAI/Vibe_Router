@@ -766,6 +766,19 @@ pub async fn chat_completions(
         obj.remove("_vibe_anthropic_beta");
     }
 
+    // Armed from here (cache hits above book their own row) to
+    // the terminal booking below: a client disconnect cancelling
+    // this handler at any await in between books one 499 row
+    // instead of none. The early-commit race has its own guard,
+    // so this one disarms for the race and re-arms if routing
+    // resolved inside the grace.
+    let mut disconnect_guard = HandlerDisconnectGuard::armed(DisconnectBooking {
+        state: state.clone(),
+        requested_model: requested_model.clone(),
+        role: role.clone(),
+        started,
+        streamed: streaming,
+    });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
     state.refresh_budget().await;
@@ -775,33 +788,46 @@ pub async fn chat_completions(
     // Absent the config, this is exactly the old await.
     let routed = if streaming {
         match state.stream_early_commit() {
-            Some(grace) => match race_route(
-                router,
-                routed_body,
-                grace,
-                DisconnectBooking {
-                    state: state.clone(),
-                    requested_model: requested_model.clone(),
-                    role: role.clone(),
-                    started,
-                },
-            )
-            .await
-            {
-                Ok(routed) => routed,
-                Err(task) => {
-                    return openai_committed_stream(
-                        state,
-                        task,
-                        requested_model,
-                        role,
+            Some(grace) => {
+                disconnect_guard.disarm();
+                match race_route(
+                    router,
+                    routed_body,
+                    grace,
+                    DisconnectBooking {
+                        state: state.clone(),
+                        requested_model: requested_model.clone(),
+                        role: role.clone(),
                         started,
-                        stream_cache_key,
-                        cache_generation,
-                        permit,
-                    )
+                        streamed: true,
+                    },
+                )
+                .await
+                {
+                    Ok(routed) => {
+                        disconnect_guard.rearm(DisconnectBooking {
+                            state: state.clone(),
+                            requested_model: requested_model.clone(),
+                            role: role.clone(),
+                            started,
+                            streamed: true,
+                        });
+                        routed
+                    }
+                    Err(task) => {
+                        return openai_committed_stream(
+                            state,
+                            task,
+                            requested_model,
+                            role,
+                            started,
+                            stream_cache_key,
+                            cache_generation,
+                            permit,
+                        )
+                    }
                 }
-            },
+            }
             None => router.route(routed_body).await,
         }
     } else {
@@ -819,6 +845,7 @@ pub async fn chat_completions(
                     // The router never returns Ok with a transport failure;
                     // reaching here is an internal invariant break.
                     tracing::error!("router returned Ok(Transport): {e:?}");
+                    disconnect_guard.disarm();
                     return error_response(&RouterError::Internal(
                         "upstream transport failure escaped the router".into(),
                     ));
@@ -864,6 +891,12 @@ pub async fn chat_completions(
                     role,
                 );
                 let cost = state.record_usage(rec).await;
+                // Terminal row booked: a disconnect from here
+                // must not add a 499 beside it. (Cancellation
+                // during the record await itself leaves the row
+                // unsent — the writer-queue send is the await
+                // point — so the guard's 499 stays exactly-once.)
+                disconnect_guard.disarm();
                 state
                     .health
                     .record_provider_latency(&provider, started.elapsed().as_millis() as u64);
@@ -958,6 +991,9 @@ pub async fn chat_completions(
                     .health
                     .record_provider_latency(&provider_echo, started2.elapsed().as_millis() as u64);
             });
+            // The stream task owns the terminal booking now
+            // (499 on hang-up included).
+            disconnect_guard.disarm();
             let latency_ms = started.elapsed().as_millis() as u64;
             let mut resp = Response::new(body);
             attach_sse_headers(&mut resp, "text/event-stream");
@@ -984,6 +1020,7 @@ pub async fn chat_completions(
             // Deferred: the error response carries no priced cost
             // header, so it must not wait on storage.
             state.record_usage_deferred(rec);
+            disconnect_guard.disarm();
             error_response(&err)
         }
     }
@@ -1118,36 +1155,59 @@ pub async fn anthropic_messages(
         }
     }
 
+    // Same disconnect accounting as the OpenAI surface: armed
+    // after the cache lookup, disarmed on every terminal exit,
+    // handed to the early-commit race's own guard in between.
+    let mut disconnect_guard = HandlerDisconnectGuard::armed(DisconnectBooking {
+        state: state.clone(),
+        requested_model: requested_model.clone(),
+        role: role.clone(),
+        started,
+        streamed: streaming,
+    });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
     state.refresh_budget().await;
     let routed = if streaming {
         match state.stream_early_commit() {
-            Some(grace) => match race_route(
-                router,
-                routed_body,
-                grace,
-                DisconnectBooking {
-                    state: state.clone(),
-                    requested_model: requested_model.clone(),
-                    role: role.clone(),
-                    started,
-                },
-            )
-            .await
-            {
-                Ok(routed) => routed,
-                Err(task) => {
-                    return anthropic_committed_stream(
-                        state,
-                        task,
-                        requested_model,
-                        role,
+            Some(grace) => {
+                disconnect_guard.disarm();
+                match race_route(
+                    router,
+                    routed_body,
+                    grace,
+                    DisconnectBooking {
+                        state: state.clone(),
+                        requested_model: requested_model.clone(),
+                        role: role.clone(),
                         started,
-                        permit,
-                    )
+                        streamed: true,
+                    },
+                )
+                .await
+                {
+                    Ok(routed) => {
+                        disconnect_guard.rearm(DisconnectBooking {
+                            state: state.clone(),
+                            requested_model: requested_model.clone(),
+                            role: role.clone(),
+                            started,
+                            streamed: true,
+                        });
+                        routed
+                    }
+                    Err(task) => {
+                        return anthropic_committed_stream(
+                            state,
+                            task,
+                            requested_model,
+                            role,
+                            started,
+                            permit,
+                        )
+                    }
                 }
-            },
+            }
             None => router.route(routed_body).await,
         }
     } else {
@@ -1195,6 +1255,8 @@ pub async fn anthropic_messages(
                         role,
                     );
                     let cost = state.record_usage(rec).await;
+                    // Terminal row booked (see the OpenAI path).
+                    disconnect_guard.disarm();
                     state
                         .health
                         .record_provider_latency(&provider, started.elapsed().as_millis() as u64);
@@ -1252,6 +1314,8 @@ pub async fn anthropic_messages(
                             started2.elapsed().as_millis() as u64,
                         );
                     });
+                    // The stream task owns the terminal booking.
+                    disconnect_guard.disarm();
 
                     let stream = tokio_stream_from_receiver(rx);
                     let latency_ms = started.elapsed().as_millis() as u64;
@@ -1260,11 +1324,14 @@ pub async fn anthropic_messages(
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
                     resp
                 }
-                UpstreamResponse::Transport(e) => anthropic_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "api_error",
-                    &format!("upstream transport error: {}", e.message),
-                ),
+                UpstreamResponse::Transport(e) => {
+                    disconnect_guard.disarm();
+                    anthropic_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_error",
+                        &format!("upstream transport error: {}", e.message),
+                    )
+                }
             }
         }
         Err(err) => {
@@ -1285,6 +1352,7 @@ pub async fn anthropic_messages(
             );
             rec.error_code = Some(err.code().to_string());
             state.record_usage_deferred(rec);
+            disconnect_guard.disarm();
             anthropic_error_for(&err)
         }
     }
@@ -1295,14 +1363,74 @@ pub async fn anthropic_messages(
 type RouteTask =
     tokio::task::JoinHandle<vibe_router_core::RouterResult<vibe_router_routing::Routed>>;
 
-/// What to book when the client disconnects during the
-/// early-commit grace: the same 499 row a disconnect during
-/// committed silence books.
+/// What to book when the client disconnects before a terminal
+/// row exists: the same 499 row a disconnect during committed
+/// silence books. `streamed` is the request's own shape, so a
+/// non-streaming disconnect does not masquerade as a stream.
 struct DisconnectBooking {
     state: Arc<AppState>,
     requested_model: String,
     role: Option<String>,
     started: Instant,
+    streamed: bool,
+}
+
+/// Abort-free drop guard for the default (non-early-commit)
+/// path, where `route()` is awaited inline in the handler: a
+/// client disconnect cancels the handler future at that await,
+/// and without this guard no usage row was booked at all — the
+/// request vanished from dashboards and aggregates while the
+/// upstream may still have spent quota on it. Armed after the
+/// cache lookup (a hit books its own row synchronously) and
+/// disarmed on every terminal exit: the awaited record, the
+/// deferred error record, the stream-task spawn (that task
+/// books its own row, 499 included), and the early-commit
+/// hand-off (whose [`RouteTaskGuard`] / committed-stream task
+/// owns the booking from there). Dropping it still armed —
+/// handler cancellation — books the 499 row exactly once from
+/// a detached task, like [`RouteTaskGuard`].
+struct HandlerDisconnectGuard {
+    booking: Option<DisconnectBooking>,
+}
+
+impl HandlerDisconnectGuard {
+    fn armed(booking: DisconnectBooking) -> Self {
+        Self {
+            booking: Some(booking),
+        }
+    }
+
+    /// Terminal booking (or its new owner) exists: drop silently.
+    fn disarm(&mut self) {
+        self.booking = None;
+    }
+
+    /// Re-arm after the early-commit race resolved inside the
+    /// grace and the ordinary path resumed ownership.
+    fn rearm(&mut self, booking: DisconnectBooking) {
+        self.booking = Some(booking);
+    }
+}
+
+impl Drop for HandlerDisconnectGuard {
+    fn drop(&mut self) {
+        if let Some(booking) = self.booking.take() {
+            // The handler future is being cancelled; book from
+            // a detached task on the same runtime.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    record_committed_disconnect(
+                        &booking.state,
+                        &booking.requested_model,
+                        booking.role,
+                        booking.started,
+                        booking.streamed,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
 }
 
 /// Abort-on-drop owner of the spawned route task.
@@ -1335,6 +1463,7 @@ impl Drop for RouteTaskGuard {
                             &booking.requested_model,
                             booking.role,
                             booking.started,
+                            booking.streamed,
                         )
                         .await;
                     });
@@ -1430,20 +1559,24 @@ async fn wait_committed(
     }
 }
 
-/// Book the 499 row for a client that disconnected during
-/// committed silence (either surface).
+/// Book the 499 row for a client that disconnected before a
+/// terminal row existed: during committed silence, during the
+/// early-commit grace, or — via [`HandlerDisconnectGuard`] —
+/// while the default path awaited routing inline (either
+/// surface).
 async fn record_committed_disconnect(
     state: &Arc<AppState>,
     requested_model: &str,
     role: Option<String>,
     started: Instant,
+    streamed: bool,
 ) {
     let mut rec = record_for(
         requested_model,
         &Candidate::direct(requested_model),
         "",
         499,
-        true,
+        streamed,
         &vibe_router_core::Usage::default(),
         started,
         0,
@@ -1503,7 +1636,7 @@ fn openai_committed_stream(
         let _permit = permit;
         let routed = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started).await;
+                record_committed_disconnect(&state, &requested_model, role, started, true).await;
                 return;
             }
             CommittedWait::Routed(routed) => routed,
@@ -1657,7 +1790,7 @@ fn anthropic_committed_stream(
         let _permit = permit;
         let routed = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started).await;
+                record_committed_disconnect(&state, &requested_model, role, started, true).await;
                 return;
             }
             CommittedWait::Routed(routed) => routed,
@@ -1810,6 +1943,7 @@ pub(crate) fn check_auth(
     if state.auth.lock().verify(presented) {
         None
     } else {
+        state.note_failed_auth("inference");
         Some(error_response(&RouterError::Unauthorized(
             "Missing or invalid API key".into(),
         )))
@@ -1847,6 +1981,10 @@ pub(crate) fn check_auth_readonly_surface(
             return None;
         }
     }
+    // Counted once, only on the final verdict: an admin key
+    // failing the inference check above is a success, not a
+    // probing signal.
+    state.note_failed_auth("readonly");
     if admin_surface {
         Some(admin_error(
             StatusCode::UNAUTHORIZED,
@@ -1871,6 +2009,7 @@ pub(crate) fn check_auth_anthropic(
     if state.auth.lock().verify(presented) {
         None
     } else {
+        state.note_failed_auth("anthropic");
         Some(anthropic_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
@@ -2533,6 +2672,11 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "limit": connections_limit,
             "open": connections_open,
             "rejected_total": connections_rejected,
+        },
+        // Authentication failures across every surface since
+        // process start: credential probing must not be silent.
+        "auth": {
+            "failed_total": state.failed_auth_total(),
         },
     }))
     .into_response()

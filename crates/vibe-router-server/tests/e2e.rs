@@ -5713,6 +5713,196 @@ async fn early_commit_anthropic_slow_error_and_success() {
     assert_eq!(rows[0].record.status, 200);
 }
 
+/// Default path (no early commit): a client disconnect while
+/// `route()` is still awaited inline cancels the handler, and
+/// the request must still book exactly one 499
+/// `client_disconnected` row — on both surfaces, streaming and
+/// not. Before the handler drop guard, the row was simply lost:
+/// dashboards undercounted and the spend the upstream may have
+/// incurred was invisible.
+#[tokio::test]
+async fn default_path_disconnect_books_499_exactly_once() {
+    // (path, body, streamed) per surface/shape.
+    let cases: [(&str, serde_json::Value, bool); 4] = [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "good/m", "messages": []}),
+            false,
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "good/m", "messages": [], "stream": true}),
+            true,
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({
+                "model": "good/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            false,
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({
+                "model": "good/m", "max_tokens": 16, "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            true,
+        ),
+    ];
+    for (path, body, streamed) in cases {
+        let good = MockUpstream::blackhole().await;
+        // combo_cfg: early commit absent — the default path.
+        let (base, state) = spawn_server(&combo_cfg(&good.url(), &good.url())).await;
+        let client_task = tokio::spawn(async move {
+            let _ = client()
+                .post(format!("{base}{path}"))
+                .json(&body)
+                .send()
+                .await;
+        });
+        // Let routing get in flight, then hang up pre-headers.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        client_task.abort();
+        let _ = client_task.await;
+        let rows = wait_rows(&state, 1).await;
+        assert_eq!(rows[0].record.status, 499, "{path} streamed={streamed}");
+        assert_eq!(
+            rows[0].record.error_code.as_deref(),
+            Some("client_disconnected"),
+            "{path} streamed={streamed}"
+        );
+        assert_eq!(rows[0].record.streamed, streamed, "{path}");
+        // Exactly once: no second row trickles in behind it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            state.store.recent(10).unwrap().len(),
+            1,
+            "{path} streamed={streamed}: exactly one row"
+        );
+    }
+}
+
+/// The disconnect guard must stay silent on every normal exit:
+/// a completed non-streaming request, a cache hit, and a
+/// spawned stream each book their own single row and no 499.
+#[tokio::test]
+async fn default_path_completion_cache_hit_and_stream_book_once() {
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&good.url(), &good.url())).await;
+    let body =
+        serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]});
+    for _ in 0..2 {
+        // First: routed completion. Second: cache hit.
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await.unwrap();
+    }
+    let rows = wait_rows(&state, 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(state.store.recent(10).unwrap().len(), 2, "no extra rows");
+    assert!(
+        rows.iter().all(|r| r.record.status == 200),
+        "no 499 on completion/cache hit: {:?}",
+        rows.iter().map(|r| r.record.status).collect::<Vec<_>>()
+    );
+
+    // Streaming success (stream task owns the booking).
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &good.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(state.store.recent(10).unwrap().len(), 1, "no extra rows");
+    assert_eq!(rows[0].record.status, 200);
+    assert!(rows[0].record.streamed);
+}
+
+/// Failed auth must be visible: every surface's 401 increments
+/// one counter, surfaced on `GET /api/status` as
+/// `auth.failed_total`, so credential probing is not silent.
+/// Successful auth never increments it.
+#[tokio::test]
+async fn failed_auth_counts_on_status_across_surfaces() {
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &good.url());
+    cfg.server.api_keys = vec!["sk-infer".into()];
+    cfg.server.admin_keys = vec!["sk-admin".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // One failure per surface: inference, Anthropic, readonly, admin.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer sk-wrong")
+        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401, "inference");
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("authorization", "Bearer sk-wrong")
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401, "anthropic");
+    let resp = c
+        .get(format!("{base}/v1/models"))
+        .header("authorization", "Bearer sk-wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401, "readonly");
+    let resp = c
+        .get(format!("{base}/api/status"))
+        .header("authorization", "Bearer sk-wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401, "admin");
+
+    // Successes (readonly via admin key, status via admin key)
+    // must not move the counter.
+    let resp = c
+        .get(format!("{base}/v1/models"))
+        .header("authorization", "Bearer sk-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "readonly accepts admin key");
+    let v: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .header("authorization", "Bearer sk-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        v["auth"]["failed_total"], 4,
+        "one counted failure per surface: {v}"
+    );
+}
+
 #[tokio::test]
 async fn early_commit_off_keeps_waiting_for_headers() {
     // Default (absent): a slow terminal failure is a real 503 with

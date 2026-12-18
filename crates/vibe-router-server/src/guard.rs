@@ -93,6 +93,10 @@ pub(crate) fn admin_auth_failure(
         None => state.auth.lock().verify(presented),
     };
     if !authorized {
+        // Counted + throttled-warned like every other surface
+        // (never the presented key). The CSRF rejection below
+        // is not an auth failure and is not counted.
+        state.note_failed_auth("admin");
         return Some(
             (
                 StatusCode::UNAUTHORIZED,

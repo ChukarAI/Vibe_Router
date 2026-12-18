@@ -136,6 +136,13 @@ pub struct AppState {
     deferred_records: Arc<tokio::sync::Semaphore>,
     /// Deferred records dropped because the bound above was full.
     deferred_records_dropped: AtomicU64,
+    /// Authentication failures (401s) across every surface —
+    /// inference, Anthropic, readonly, admin — since process
+    /// start, surfaced on `GET /api/status` as
+    /// `auth.failed_total`. Without it, credential probing
+    /// against any surface was completely silent: no counter,
+    /// no log line. Counting only; no lockout or delay.
+    failed_auth: AtomicU64,
     /// Serializes admin mutations (provider/combo/alias/proxy
     /// create/delete) across validate + persist + publish, so
     /// concurrent mutations cannot lose updates: an alias cycle
@@ -514,6 +521,14 @@ struct BudgetInner {
     /// have accrued while the gate was off, so the next refresh must
     /// not trust a still-fresh cached total.
     force_refresh: bool,
+    /// Bumped on every disabled → enabled transition, before the
+    /// new cap is published. A refresh captures it at claim time
+    /// and clears `force_refresh` on completion only if it is
+    /// unchanged: a cap toggled off/on while a refresh is in
+    /// flight sets the force flag for a query that started
+    /// before the toggle, and that flight's completion must not
+    /// clear it and reopen the gate on a pre-toggle total.
+    force_generation: u64,
     /// Consecutive storage errors, for refresh backoff.
     consecutive_failures: u32,
     /// Earliest next refresh attempt after a storage error.
@@ -574,12 +589,22 @@ impl DailyBudget {
     /// an enabled cap applies immediately against the cached total.
     pub fn set_cap(&self, cap_micros: Option<u64>) {
         let mut cap = self.cap_micros.lock();
-        let was_disabled = cap.is_none();
-        *cap = cap_micros;
-        drop(cap);
-        if was_disabled && cap_micros.is_some() {
-            self.inner.lock().force_refresh = true;
+        if cap.is_none() && cap_micros.is_some() {
+            // Force + generation BEFORE publishing the cap: a
+            // refresh that observes the new cap must either
+            // claim after this bump (its query post-dates the
+            // enable, so clearing the force is sound) or have
+            // claimed before it (generation mismatch, so its
+            // completion leaves the force pending). Publishing
+            // the cap first would let a refresh claim in
+            // between and capture the pre-enable generation for
+            // a post-enable query.
+            let mut inner = self.inner.lock();
+            inner.force_generation = inner.force_generation.wrapping_add(1);
+            inner.force_refresh = true;
+            drop(inner);
         }
+        *cap = cap_micros;
     }
 
     /// Fold one priced record into the cached total. Only an
@@ -626,6 +651,10 @@ impl DailyBudget {
     /// `over_budget`) until a refresh succeeds, without hammering
     /// a broken store on every request.
     pub async fn refresh(&self, backend: &Arc<dyn StorageBackend>) {
+        // Force generation captured at claim time (below): this
+        // flight may clear `force_refresh` only if no cap
+        // re-enable landed while its query was in flight.
+        let force_generation;
         loop {
             if self.cap_micros.lock().is_none() {
                 return;
@@ -659,6 +688,7 @@ impl DailyBudget {
                         return;
                     }
                     inner.refreshing = true;
+                    force_generation = inner.force_generation;
                     break;
                 }
             }
@@ -686,7 +716,16 @@ impl DailyBudget {
                 });
                 inner.consecutive_failures = 0;
                 inner.next_retry_at = None;
-                inner.force_refresh = false;
+                // Clear the force only if this flight's query
+                // post-dates the enable that set it. A mid-flight
+                // cap toggle bumped the generation: the force
+                // stays pending, the gate stays closed on this
+                // pre-toggle total, and the next refresh (a
+                // waiter re-claiming, or the next request)
+                // re-reads spend before the gate can reopen.
+                if inner.force_generation == force_generation {
+                    inner.force_refresh = false;
+                }
                 inner.refreshing = false;
                 drop(inner);
                 self.refresh_done.notify_waiters();
@@ -988,6 +1027,7 @@ impl AppState {
             combo_latency_ordering: AtomicBool::new(cfg.server.combo_latency_ordering),
             deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
             deferred_records_dropped: AtomicU64::new(0),
+            failed_auth: AtomicU64::new(0),
             admin_mutations: tokio::sync::Mutex::new(()),
             started_at_unix: now_unix_secs().max(0) as u64,
             aggregates_cache: tokio::sync::Mutex::new(None),
@@ -1225,6 +1265,63 @@ impl AppState {
             let _permit = permit;
             state.record_usage(rec).await;
         });
+    }
+
+    /// Shutdown barrier for deferred usage records: wait until
+    /// every spawned cache-hit/error record has landed.
+    ///
+    /// Acquiring all [`MAX_DEFERRED_RECORDS`] permits succeeds
+    /// only when none are held by an in-flight record, so the
+    /// semaphore itself is the drain counter — no separate
+    /// bookkeeping to drift. Callers must stop producers first
+    /// (the CLI calls this after the connection drain, before
+    /// the snapshot sync / writer flush): a record spawned
+    /// after the barrier returns is not covered, and one
+    /// spawned while it waits can delay it to the timeout.
+    /// The permits are released on return. `Err` describes the
+    /// failure for the caller's shutdown-failures list; the
+    /// in-flight records are not aborted.
+    pub async fn drain_deferred_records(&self, timeout: Duration) -> Result<(), String> {
+        match tokio::time::timeout(
+            timeout,
+            self.deferred_records
+                .clone()
+                .acquire_many_owned(MAX_DEFERRED_RECORDS as u32),
+        )
+        .await
+        {
+            Ok(Ok(_permits)) => Ok(()),
+            Ok(Err(_)) => Err("deferred usage record semaphore closed before drain".to_string()),
+            Err(_) => Err(format!(
+                "deferred usage records did not drain within {timeout:?}; \
+                 cache-hit/error rows may be lost"
+            )),
+        }
+    }
+
+    /// Count one authentication failure on `surface`
+    /// (`"inference"`, `"anthropic"`, `"readonly"`, `"admin"`),
+    /// with a throttled warning — the first failure and every
+    /// 100th — so credential probing is visible in logs without
+    /// a log flood under attack. The presented key is never
+    /// received here, let alone logged. Visibility only: no
+    /// lockout, no delay.
+    pub fn note_failed_auth(&self, surface: &'static str) {
+        let total = self.failed_auth.fetch_add(1, Ordering::Relaxed) + 1;
+        if total == 1 || total % 100 == 0 {
+            tracing::warn!(
+                surface,
+                failed_total = total,
+                "authentication failed (missing or invalid API key); \
+                 counted on /api/status as auth.failed_total"
+            );
+        }
+    }
+
+    /// Authentication failures since process start, for
+    /// `GET /api/status` (`auth.failed_total`).
+    pub fn failed_auth_total(&self) -> u64 {
+        self.failed_auth.load(Ordering::Relaxed)
     }
 
     /// Offer measured aggregates to the registry for auto-combo
@@ -2672,6 +2769,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn budget_cap_toggle_during_refresh_keeps_force_pending() {
+        // Race: a refresh is in flight when the operator toggles
+        // the cap off and back on. The re-enable sets
+        // force_refresh (spend may have accrued while off), but
+        // the in-flight query started before the toggle, so its
+        // completion must not clear the forced flag — otherwise
+        // the gate reopens on a total that predates the
+        // re-enable and no refresh is scheduled until the cache
+        // goes stale.
+        let stub = StubBackend::new(vec![Ok(50), Ok(60)]);
+        *stub.delay.lock() = Duration::from_millis(400);
+        let backend = stub.as_backend();
+        let budget = Arc::new(DailyBudget::new(Some(100)));
+
+        let leader = {
+            let budget = budget.clone();
+            let backend = backend.clone();
+            tokio::spawn(async move { budget.refresh(&backend).await })
+        };
+        for _ in 0..200 {
+            if stub.entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(stub.entered.load(Ordering::Relaxed), "refresh in flight");
+
+        // Toggle during the flight: re-enable forces a refresh.
+        budget.set_cap(None);
+        budget.set_cap(Some(100));
+        leader.await.unwrap();
+
+        assert_eq!(cached_spend(&budget), Some(50), "flight landed its total");
+        assert!(
+            budget.over_budget(),
+            "forced refresh from the mid-flight re-enable is still pending: \
+             gate stays closed on the pre-toggle total"
+        );
+
+        // The next refresh re-reads and only then clears the force.
+        *stub.delay.lock() = Duration::ZERO;
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 2, "forced refresh actually re-queried");
+        assert_eq!(cached_spend(&budget), Some(60));
+        assert!(!budget.over_budget());
+    }
+
+    #[tokio::test]
     async fn budget_cancelled_refresh_releases_single_flight() {
         let stub = StubBackend::new(vec![Ok(50)]);
         *stub.delay.lock() = Duration::from_millis(500);
@@ -2768,6 +2913,57 @@ mod tests {
             !stub.record_entered.load(Ordering::Relaxed),
             "dropped record never reaches storage"
         );
+    }
+
+    #[tokio::test]
+    async fn drain_deferred_records_waits_for_in_flight_and_times_out() {
+        // Shutdown barrier: with a deferred record blocked in
+        // storage, the drain must not return (the snapshot/flush
+        // behind it would lose the row); a short timeout reports
+        // Err instead of hanging shutdown; once the store frees,
+        // the drain completes and the row has landed.
+        let stub = StubBackend::new(vec![]);
+        stub.record_released.store(false, Ordering::Relaxed);
+        let state = state_with_stub(&stub).await;
+        state.record_usage_deferred(UsageRecord::default());
+        for _ in 0..100 {
+            if stub.record_entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(stub.record_entered.load(Ordering::Relaxed));
+
+        // Timeout while blocked: Err, and the record is not aborted.
+        let err = state
+            .drain_deferred_records(Duration::from_millis(50))
+            .await
+            .expect_err("blocked record must time the drain out");
+        assert!(err.contains("did not drain"), "{err}");
+
+        // A patient drain waits for the in-flight record.
+        let drain = {
+            let state = state.clone();
+            tokio::spawn(async move { state.drain_deferred_records(Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!drain.is_finished(), "drain waits for the blocked record");
+        stub.record_released.store(true, Ordering::Relaxed);
+        drain
+            .await
+            .expect("drain task ok")
+            .expect("drain completes once the record lands");
+        assert_eq!(
+            stub.recorded.lock().len(),
+            1,
+            "row landed before drain returned"
+        );
+
+        // Idle drain returns immediately.
+        state
+            .drain_deferred_records(Duration::from_millis(50))
+            .await
+            .expect("idle drain is a no-op");
     }
 
     #[tokio::test]
