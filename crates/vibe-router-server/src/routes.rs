@@ -268,9 +268,11 @@ pub async fn chat_completions(
     // Bypassed if X-Vibe-Retry: 1 or Cache-Control: no-cache.
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
-    let cache_key = if !streaming && state.cache_enabled && !is_retry {
+    // Keyed on the effective model, not the requested name:
+    // retargeting an alias must not replay the old target's answer.
+    let cache_key = if !streaming && state.cache_enabled() && !is_retry {
         Some(vibe_router_cache::compute_request_cache_key(
-            &requested_model,
+            &effective_model,
             &body,
         ))
     } else {
@@ -278,9 +280,9 @@ pub async fn chat_completions(
     };
 
     let stream_cache_key =
-        if streaming && state.cache_enabled && state.stream_cache_enabled && !is_retry {
+        if streaming && state.cache_enabled() && state.stream_cache_enabled() && !is_retry {
             Some(vibe_router_cache::compute_request_cache_key(
-                &requested_model,
+                &effective_model,
                 &body,
             ))
         } else {
@@ -353,9 +355,14 @@ pub async fn chat_completions(
                     .usage
                     .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
                 // Store in cache before returning (post model-echo, so a hit
-                // replays exactly what the first caller saw).
-                if let Some(key) = &cache_key {
-                    state.cache.put(key.clone(), resp_body.clone(), Some(usage));
+                // replays exactly what the first caller saw). A
+                // fallback-served answer is never stored: replaying
+                // it under the combo/primary name would keep serving
+                // the fallback after the primary recovers.
+                if routed.fell_back_past == 0 {
+                    if let Some(key) = &cache_key {
+                        state.cache.put(key.clone(), resp_body.clone(), Some(usage));
+                    }
                 }
                 let rec = record_for(
                     &requested_model,
@@ -399,7 +406,14 @@ pub async fn chat_completions(
             let started2 = started;
             let failovers = routed.fell_back_past as u32;
             let request_model = requested_model.clone();
-            let s_cache_key = stream_cache_key.clone();
+            // Fallback-served streams are not cached either (see the
+            // non-streaming put): the primary must be retried next
+            // time, not replayed past.
+            let s_cache_key = if routed.fell_back_past == 0 {
+                stream_cache_key.clone()
+            } else {
+                None
+            };
             let role_clone = role.clone();
             tokio::spawn(async move {
                 let outcome = outcome_rx.await.unwrap_or(sse::StreamOutcome {
@@ -537,9 +551,9 @@ pub async fn anthropic_messages(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let cache_key = if !streaming && state.cache_enabled && !is_retry {
+    let cache_key = if !streaming && state.cache_enabled() && !is_retry {
         Some(vibe_router_cache::compute_request_cache_key(
-            &requested_model,
+            &effective_model,
             &routed_body,
         ))
     } else {
@@ -580,10 +594,14 @@ pub async fn anthropic_messages(
                     let usage = routed
                         .usage
                         .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
-                    if let Some(key) = &cache_key {
-                        state
-                            .cache
-                            .put(key.clone(), final_openai.clone(), Some(usage));
+                    // Fallback-served answers are not cached (see
+                    // the OpenAI path).
+                    if routed.fell_back_past == 0 {
+                        if let Some(key) = &cache_key {
+                            state
+                                .cache
+                                .put(key.clone(), final_openai.clone(), Some(usage));
+                        }
                     }
                     let rec = record_for(
                         &requested_model,
@@ -1539,10 +1557,17 @@ pub async fn api_provider_create(
     // not route or be advertised until re-enabled. Disabling a
     // live provider deregisters it immediately.
     if enabled {
+        // Clear any remembered disable first, or the registry
+        // guard would hide the registration being restored.
+        state.registry.set_provider_disabled(&id, false);
         let p_cfg = crate::state::provider_from_runtime(&rp);
         let config_provider = vibe_router_providers::build_provider(&p_cfg);
         state.registry.set_runtime_provider(config_provider);
     } else {
+        // Remember the disable, not just the deregistration: a
+        // later catalog sync / discovery pass must not re-register
+        // this id anonymously.
+        state.registry.set_provider_disabled(&id, true);
         state.registry.remove_runtime_provider(&id);
     }
     // Runtime declarations may state prices; pricing must see them.
@@ -1585,6 +1610,9 @@ pub async fn api_provider_delete(
         return persistence_error(&e.to_string());
     }
     state.registry.remove_runtime_provider(&id);
+    // The stored provider is gone, so its disable is forgotten too:
+    // the id is free for catalog/discovery registration again.
+    state.registry.set_provider_disabled(&id, false);
     // A removed provider's declared prices stop pricing with it.
     state.refresh_declared_rates();
     // Routing changed: a cached answer for a now-removed model must not

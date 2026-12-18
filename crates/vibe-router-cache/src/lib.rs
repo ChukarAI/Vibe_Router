@@ -1,8 +1,9 @@
 //! In-memory LRU prompt and response cache for Vibe Router.
 //!
 //! Features:
-//!   * Key hashing: SHA-256 over the model id and every
-//!     response-shaping request field (see `RESPONSE_SHAPING_FIELDS`).
+//!   * Key hashing: SHA-256 over the effective model id and the whole
+//!     request body minus a small cosmetic denylist (see
+//!     `NON_SHAPING_FIELDS`), so any field forwarded upstream keys.
 //!   * Bounded memory consumption with LRU eviction (default 256MB).
 //!   * Time-to-live (TTL) expiration per cached item.
 //!   * Real-time metrics: hits, misses, evictions, memory_bytes, hit rate.
@@ -70,57 +71,87 @@ pub fn compute_simple_cache_key(
     compute_cache_key(model_id, temperature, None, None, messages)
 }
 
-/// Every request field that can change the response. Two requests with the same
-/// model and the same values for all of these are cache-equivalent.
-const RESPONSE_SHAPING_FIELDS: &[&str] = &[
-    "messages",
-    "tools",
-    "tool_choice",
-    "temperature",
-    "top_p",
-    "max_tokens",
-    "max_completion_tokens",
-    "stop",
-    "response_format",
-    "seed",
-    "n",
-    "presence_penalty",
-    "frequency_penalty",
-    "logit_bias",
-    // Reasoning effort changes the response itself: a cached low-effort
-    // answer must never be served to a high-effort request (and vice
-    // versa). Same for logprobs/top_logprobs and parallel_tool_calls,
-    // which change the response payload / tool-calling behavior.
-    "reasoning_effort",
-    // `verbosity` (OpenAI) and the `reasoning` object (effort/summary)
-    // are forwarded upstream and shape the response just as much.
-    "verbosity",
-    "reasoning",
-    "logprobs",
-    "top_logprobs",
-    "parallel_tool_calls",
+/// Request fields that do NOT shape the response and are excluded
+/// from the cache key. Everything else in the body is hashed: the
+/// body is forwarded verbatim upstream, so an allowlist of shaping
+/// fields silently collides on every field it forgot (modalities,
+/// top_k, provider routing, future fields). A denylist fails safe —
+/// an unknown field costs a miss, never a wrong replay.
+///
+/// `stream` is excluded because streaming and non-streaming entries
+/// live in separate LRU maps; `_vibe_retry` is a router-internal
+/// marker. `stream_options` stays IN the key: `include_usage: false`
+/// vs `true` produce different streams, and absent vs explicit
+/// `true` merely miss against each other (the transport injects
+/// `true` when absent), which is acceptable.
+const NON_SHAPING_FIELDS: &[&str] = &[
+    "user",
+    "metadata",
+    "store",
+    "safety_identifier",
+    "prompt_cache_key",
+    "stream",
+    "_vibe_retry",
 ];
 
-/// Canonical cache key over the full response-shaping surface of a request
-/// body. Unlike [`compute_cache_key`], this captures `max_tokens`, `stop`,
-/// `seed`, `tool_choice`, penalties, etc., so e.g. `max_tokens=5` and
-/// `max_tokens=2000` never collide. Object keys are serialized deterministically
-/// (serde_json sorts map keys), so field order does not affect the hash.
+/// Write `value` into `hasher` in canonical form: object keys sorted
+/// at every level, so field order never affects the hash (and the
+/// result does not depend on serde_json's map representation).
+fn hash_canonical(hasher: &mut Sha256, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            hasher.update(b"{");
+            for key in keys {
+                hasher.update(serde_json::to_string(key).unwrap_or_default().as_bytes());
+                hasher.update(b":");
+                hash_canonical(hasher, &map[key]);
+                hasher.update(b",");
+            }
+            hasher.update(b"}");
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update(b"[");
+            for item in items {
+                hash_canonical(hasher, item);
+                hasher.update(b",");
+            }
+            hasher.update(b"]");
+        }
+        scalar => {
+            hasher.update(serde_json::to_string(scalar).unwrap_or_default().as_bytes());
+        }
+    }
+}
+
+/// Canonical cache key over a request body. `model_id` must be the
+/// *effective* model (post alias/combo resolution), not the name the
+/// client sent: retargeting an alias must not replay the old
+/// target's answer. The body's own `model` field still hashes as
+/// part of the body, so two aliases onto one target keep separate
+/// entries (their cached bodies echo different model names).
 pub fn compute_request_cache_key(model_id: &str, body: &serde_json::Value) -> String {
     let mut hasher = Sha256::new();
     hasher.update(model_id.as_bytes());
-    for field in RESPONSE_SHAPING_FIELDS {
-        hasher.update(b"|");
-        hasher.update(field.as_bytes());
-        hasher.update(b"=");
-        match body.get(field) {
-            Some(v) => hasher.update(serde_json::to_string(v).unwrap_or_default().as_bytes()),
-            // Absent is not null: some upstreams treat an explicit
-            // null differently from an omitted field, so the keys
-            // must differ. The sentinel is not valid JSON, so it can
-            // never collide with a serialized value.
-            None => hasher.update(b"\0absent"),
+    hasher.update(b"|");
+    match body.as_object() {
+        Some(map) => {
+            let mut keys: Vec<&String> = map
+                .keys()
+                .filter(|k| !NON_SHAPING_FIELDS.contains(&k.as_str()))
+                .collect();
+            keys.sort();
+            hasher.update(b"{");
+            for key in keys {
+                hasher.update(serde_json::to_string(key).unwrap_or_default().as_bytes());
+                hasher.update(b":");
+                hash_canonical(&mut hasher, &map[key]);
+                hasher.update(b",");
+            }
+            hasher.update(b"}");
         }
+        None => hash_canonical(&mut hasher, body),
     }
     let hash = hasher.finalize();
     hash.iter().fold(String::with_capacity(64), |mut s, b| {
@@ -717,6 +748,83 @@ mod tests {
         assert!(cache.get("k2").is_none(), "LRU entry is evicted");
         assert!(cache.get("k3").is_some());
         assert!(cache.get("k4").is_some());
+    }
+
+    #[test]
+    fn request_key_hashes_whole_body_minus_cosmetics() {
+        // Regression: the key was an allowlist of shaping fields, but
+        // the body is forwarded verbatim upstream — every field NOT
+        // on the list (modalities, top_k, provider routing, …) still
+        // shaped the answer while colliding in the cache. The key
+        // must hash the whole body minus a small cosmetic denylist,
+        // so future fields fail safe (a miss, never a wrong replay).
+        let base = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let k_base = compute_request_cache_key("m", &base);
+        let shaping_variants = [
+            serde_json::json!({"modalities": ["text", "audio"]}),
+            serde_json::json!({"audio": {"voice": "alloy", "format": "mp3"}}),
+            serde_json::json!({"web_search_options": {"search_context_size": "high"}}),
+            serde_json::json!({"functions": [{"name": "f", "parameters": {}}]}),
+            serde_json::json!({"function_call": {"name": "f"}}),
+            serde_json::json!({"top_k": 40}),
+            serde_json::json!({"min_p": 0.05}),
+            serde_json::json!({"repetition_penalty": 1.1}),
+            serde_json::json!({"provider": {"order": ["a"]}}),
+            serde_json::json!({"models": ["m", "other"]}),
+            serde_json::json!({"include_reasoning": true}),
+            serde_json::json!({"stream_options": {"include_usage": false}}),
+            serde_json::json!({"stream_options": {"include_usage": true}}),
+            // A field nobody has invented yet must still key.
+            serde_json::json!({"some_future_shaping_field": {"x": 1}}),
+        ];
+        for extra in shaping_variants {
+            let mut variant = base.clone();
+            for (k, v) in extra.as_object().unwrap() {
+                variant[k] = v.clone();
+            }
+            assert_ne!(
+                k_base,
+                compute_request_cache_key("m", &variant),
+                "field must affect key: {extra}"
+            );
+        }
+        // stream_options false vs true must differ from each other,
+        // not just from absent.
+        let mut no_usage = base.clone();
+        no_usage["stream_options"] = serde_json::json!({"include_usage": false});
+        let mut with_usage = base.clone();
+        with_usage["stream_options"] = serde_json::json!({"include_usage": true});
+        assert_ne!(
+            compute_request_cache_key("m", &no_usage),
+            compute_request_cache_key("m", &with_usage)
+        );
+
+        // Cosmetic / identity-only fields do not shape the answer:
+        // differing only in these is the same cache entry.
+        for extra in [
+            serde_json::json!({"user": "alice"}),
+            serde_json::json!({"metadata": {"trace": "1"}}),
+            serde_json::json!({"store": true}),
+            serde_json::json!({"safety_identifier": "sid-1"}),
+            serde_json::json!({"prompt_cache_key": "pck-1"}),
+            // Separate LRU maps already split stream vs non-stream,
+            // and the retry marker is router-internal.
+            serde_json::json!({"stream": true}),
+            serde_json::json!({"_vibe_retry": true}),
+        ] {
+            let mut variant = base.clone();
+            for (k, v) in extra.as_object().unwrap() {
+                variant[k] = v.clone();
+            }
+            assert_eq!(
+                k_base,
+                compute_request_cache_key("m", &variant),
+                "cosmetic field must not affect key: {extra}"
+            );
+        }
     }
 
     #[test]

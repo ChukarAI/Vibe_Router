@@ -340,6 +340,13 @@ pub fn reconcile(
     let mut current = HashSet::new();
     for node in nodes {
         current.insert(node.provider_id.clone());
+        if registry.is_provider_disabled(&node.provider_id) {
+            // Operator disabled this id: discovery must not
+            // re-register it. It stays in `current` (the node is
+            // still responding), so re-enabling lets the next pass
+            // register it again.
+            continue;
+        }
         let (auth, key_pool, headers) = if token_set {
             let secret = SecretRef::Env(token_env.to_string());
             (

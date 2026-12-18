@@ -4123,3 +4123,432 @@ async fn auto_combos_are_distinguishable_in_admin_payload() {
     assert_eq!(file["auto"], false, "{file}");
     assert_eq!(file["origin"], "file", "{file}");
 }
+
+// ------------------------------------------------- cache identity/invalidation
+
+fn answer_body(content: &str) -> String {
+    format!(
+        r#"{{"id":"c1","object":"chat.completion","model":"m","choices":[{{"index":0,"message":{{"role":"assistant","content":"{content}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":7,"completion_tokens":5}}}}"#
+    )
+}
+
+#[tokio::test]
+async fn fallback_served_response_is_not_cached_as_the_primary() {
+    // Regression: a combo answer served by the fallback candidate was
+    // cached under the combo name, so once the primary recovered the
+    // fallback's answer kept replaying for the whole TTL and the
+    // primary was never contacted again.
+    let good = MockUpstream::json(200, "OK", &answer_body("fallback answer")).await;
+    let bad = MockUpstream::sequence(vec![
+        // Bare 500: builtin transient verdict, cooldown = transient_ms
+        // (a 503/"overloaded" would cool for seconds via the rules).
+        Reply::Json(500, r#"{"error":{"message":"boom"}}"#.into()),
+        Reply::Json(200, answer_body("primary answer")),
+    ])
+    .await;
+    let mut cfg = cached_cfg(&good.url(), &bad.url());
+    // The failure must not cool the primary past the second request.
+    cfg.limits.cooldown.transient_ms = 1;
+    cfg.router.limits.cooldown.transient_ms = 1;
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": "who serves me"}]
+    });
+
+    let r1 = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let v1: serde_json::Value = r1.json().await.unwrap();
+    assert_eq!(
+        v1["choices"][0]["message"]["content"], "fallback answer",
+        "first request falls back"
+    );
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let r2 = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        r2.headers().get("x-vr-cache").unwrap(),
+        "MISS",
+        "fallback-served answer must not replay from cache"
+    );
+    let v2: serde_json::Value = r2.json().await.unwrap();
+    assert_eq!(
+        v2["choices"][0]["message"]["content"], "primary answer",
+        "recovered primary must be contacted and serve"
+    );
+    assert_eq!(bad.wait_for_requests(2).await, 2);
+}
+
+#[tokio::test]
+async fn alias_retarget_misses_cache_via_effective_model() {
+    // Regression: the cache key used the requested (alias) name, so
+    // retargeting the alias replayed the old target's answer. The key
+    // must carry the effective model.
+    let good = MockUpstream::json(200, "OK", &answer_body("good answer")).await;
+    let other = MockUpstream::json(200, "OK", &answer_body("other answer")).await;
+    let (base, state) = spawn_server(&cached_cfg(&good.url(), &other.url())).await;
+    state.registry.set_alias("fast", "good/m");
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "fast",
+        "messages": [{"role": "user", "content": "alias me"}]
+    });
+
+    let r1 = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    let v1: serde_json::Value = r1.json().await.unwrap();
+    assert_eq!(v1["choices"][0]["message"]["content"], "good answer");
+
+    // Retarget WITHOUT any purge (catalog/discovery-style mutation):
+    // the effective-model key alone must prevent the stale replay.
+    state.registry.set_alias("fast", "bad/m");
+    let r2 = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.headers().get("x-vr-cache").unwrap(), "MISS");
+    let v2: serde_json::Value = r2.json().await.unwrap();
+    assert_eq!(
+        v2["choices"][0]["message"]["content"], "other answer",
+        "retargeted alias must reach the new upstream"
+    );
+    assert_eq!(other.wait_for_requests(1).await, 1);
+}
+
+#[tokio::test]
+async fn swap_config_purges_cache_and_applies_cache_flags() {
+    // Regression: hot reload never purged the cache and the
+    // [cache] enabled/stream_cache flags were construction-time
+    // bools, so reloading with enabled=false silently no-oped and a
+    // provider endpoint change kept replaying the old endpoint's
+    // answers.
+    let first = MockUpstream::json(200, "OK", &answer_body("first endpoint")).await;
+    let second = MockUpstream::json(200, "OK", &answer_body("second endpoint")).await;
+    let cfg = cached_cfg(&first.url(), &first.url());
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "reload me"}]
+    });
+    let ask = |c: reqwest::Client, base: String, payload: serde_json::Value| async move {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        let cache = r
+            .headers()
+            .get("x-vr-cache")
+            .map(|h| h.to_str().unwrap().to_string());
+        let v: serde_json::Value = r.json().await.unwrap();
+        (
+            cache,
+            v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        )
+    };
+
+    let (cache, content) = ask(c.clone(), base.clone(), payload.clone()).await;
+    assert_eq!(cache.as_deref(), Some("MISS"));
+    assert_eq!(content, "first endpoint");
+    let (cache, _) = ask(c.clone(), base.clone(), payload.clone()).await;
+    assert_eq!(cache.as_deref(), Some("HIT"), "second identical call hits");
+
+    // Reload pointing `good` at the second endpoint: the cached
+    // answer from the first endpoint must not survive the swap.
+    let mut cfg2 = cached_cfg(&second.url(), &second.url());
+    cfg2.storage.sqlite_path = String::new();
+    cfg2.server.auto_discover_proxies = false;
+    state.swap_config(&cfg2).expect("swap ok");
+    let (cache, content) = ask(c.clone(), base.clone(), payload.clone()).await;
+    assert_eq!(cache.as_deref(), Some("MISS"), "reload must purge");
+    assert_eq!(content, "second endpoint");
+    let (cache, _) = ask(c.clone(), base.clone(), payload.clone()).await;
+    assert_eq!(cache.as_deref(), Some("HIT"));
+
+    // Reload with the cache disabled: every call reaches upstream.
+    let mut cfg3 = cfg2.clone();
+    cfg3.cache.enabled = false;
+    cfg3.router.cache.enabled = false;
+    state.swap_config(&cfg3).expect("swap ok");
+    let before = second.request_count();
+    for _ in 0..2 {
+        let (cache, content) = ask(c.clone(), base.clone(), payload.clone()).await;
+        assert_eq!(content, "second endpoint");
+        assert_ne!(cache.as_deref(), Some("HIT"), "disabled cache never hits");
+    }
+    assert_eq!(
+        second.request_count(),
+        before + 2,
+        "cache.enabled=false on reload must stop hits"
+    );
+}
+
+#[tokio::test]
+async fn disabled_provider_is_not_reregistered_by_catalog_sync() {
+    // Regression (batch-1 residual): a disabled runtime provider was
+    // removed from the registry, but a later catalog sync could
+    // re-register the same id anonymously, resurrecting routing the
+    // operator turned off.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.allow_local_upstreams = true;
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let post_provider = |enabled: bool| {
+        let c = c.clone();
+        let base = base.clone();
+        let url = mock.url();
+        async move {
+            c.post(format!("{base}/api/providers"))
+                .json(&serde_json::json!({
+                    "id": "dyn-off",
+                    "base_url": url,
+                    "models": [{"id": "dyn-model"}],
+                    "enabled": enabled,
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let model_ids = |c: reqwest::Client, base: String| async move {
+        let v: serde_json::Value = c
+            .get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(post_provider(false).await.status(), 201);
+
+    let feed = serde_json::json!({
+        "providers": [
+            {"id": "dyn-off",
+             "base_url": "https://api.dynoff.example/v1/chat/completions",
+             "models": [{"id": "dyn-model"}]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let catalog = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = vibe_router_providers::CatalogTracked::default();
+    vibe_router_providers::sync_remote_catalog(
+        &reqwest::Client::new(),
+        state.registry.as_ref(),
+        &catalog.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("catalog sync ok");
+    assert!(
+        state.registry.provider("dyn-off").is_none(),
+        "catalog sync must not resurrect a disabled provider id"
+    );
+    assert!(
+        !model_ids(c.clone(), base.clone())
+            .await
+            .contains(&"dyn-off/dyn-model".to_string()),
+        "disabled provider must stay unadvertised after catalog sync"
+    );
+
+    // Re-enabling clears the memory: the next sync may register /
+    // overlay the id again and it is advertised.
+    assert_eq!(post_provider(true).await.status(), 201);
+    vibe_router_providers::sync_remote_catalog(
+        &reqwest::Client::new(),
+        state.registry.as_ref(),
+        &catalog.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("catalog sync ok");
+    assert!(state.registry.provider("dyn-off").is_some());
+    assert!(model_ids(c.clone(), base.clone())
+        .await
+        .contains(&"dyn-off/dyn-model".to_string()));
+}
+
+#[tokio::test]
+async fn catalog_sync_purges_cache_only_on_identity_change() {
+    // The serve loop's contract: fingerprint before the sync, purge
+    // iff identity changed. An identity-preserving re-sync (the
+    // periodic common case) must keep the cache warm; a sync that
+    // registers a new provider must invalidate cached answers.
+    let mock = MockUpstream::json(200, "OK", &answer_body("cached answer")).await;
+    let (base, state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "identity me"}]
+    });
+    let ask_cache = |c: reqwest::Client, base: String, payload: serde_json::Value| async move {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.headers()
+            .get("x-vr-cache")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        ask_cache(c.clone(), base.clone(), payload.clone()).await,
+        "MISS"
+    );
+    assert_eq!(
+        ask_cache(c.clone(), base.clone(), payload.clone()).await,
+        "HIT"
+    );
+
+    let feed = serde_json::json!({
+        "providers": [
+            {"id": "catpub",
+             "base_url": "https://api.catpub.example/v1/chat/completions",
+             "models": [{"id": "m1"}]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let catalog = MockUpstream::json(200, "OK", &feed).await;
+    let tracked = vibe_router_providers::CatalogTracked::default();
+    let sync = |state: Arc<AppState>,
+                catalog_url: String,
+                tracked: vibe_router_providers::CatalogTracked| async move {
+        let mut tracked = tracked;
+        let before = state.registry.identity_fingerprint();
+        vibe_router_providers::sync_remote_catalog(
+            &reqwest::Client::new(),
+            state.registry.as_ref(),
+            &catalog_url,
+            &mut tracked,
+        )
+        .await
+        .expect("catalog sync ok");
+        state.purge_cache_on_identity_change(&before);
+        tracked
+    };
+
+    // First sync registers catpub: identity changed, cache purged.
+    let tracked = sync(state.clone(), catalog.url(), tracked).await;
+    assert_eq!(
+        ask_cache(c.clone(), base.clone(), payload.clone()).await,
+        "MISS",
+        "identity-changing sync must purge"
+    );
+    assert_eq!(
+        ask_cache(c.clone(), base.clone(), payload.clone()).await,
+        "HIT"
+    );
+
+    // Identical re-sync: identity preserved, cache stays warm.
+    let _tracked = sync(state.clone(), catalog.url(), tracked).await;
+    assert_eq!(
+        ask_cache(c.clone(), base.clone(), payload.clone()).await,
+        "HIT",
+        "identity-preserving sync must not purge"
+    );
+}
+
+#[tokio::test]
+async fn fallback_served_stream_is_not_cached() {
+    // Stream twin of fallback_served_response_is_not_cached_as_the_primary.
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let primary_chunks = vec![
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Primary\"},\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let bad = MockUpstream::sequence(vec![
+        Reply::Json(500, r#"{"error":{"message":"boom"}}"#.into()),
+        Reply::Sse {
+            chunks: primary_chunks,
+            silence: None,
+        },
+    ])
+    .await;
+    let mut cfg = cached_cfg(&good.url(), &bad.url());
+    cfg.cache.stream_cache = true;
+    cfg.router.cache.stream_cache = true;
+    cfg.limits.cooldown.transient_ms = 1;
+    cfg.router.limits.cooldown.transient_ms = 1;
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "resilient",
+        "stream": true,
+        "messages": [{"role": "user", "content": "stream fallback"}]
+    });
+
+    let r1 = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let text1 = r1.text().await.unwrap();
+    assert!(
+        text1.contains("Hel"),
+        "fallback stream serves first: {text1}"
+    );
+
+    // Let the recording task run (it must decide NOT to store), and
+    // let the primary's 1ms cooldown lapse.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let r2 = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(
+        r2.headers().get("x-vr-cache").unwrap(),
+        "MISS",
+        "fallback-served stream must not replay from cache"
+    );
+    let text2 = r2.text().await.unwrap();
+    assert!(
+        text2.contains("Primary"),
+        "recovered primary must serve the stream: {text2}"
+    );
+    assert_eq!(bad.wait_for_requests(2).await, 2);
+}

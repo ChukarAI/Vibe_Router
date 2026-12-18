@@ -63,9 +63,17 @@ pub struct AppState {
     /// In-memory LRU prompt/response cache.
     pub cache: Arc<vibe_router_cache::PromptCache>,
     /// Whether the cache is consulted at all (`[cache] enabled = true`).
-    pub cache_enabled: bool,
+    /// Atomic: a config reload updates it in place, so toggling the
+    /// cache in the TOML takes effect without a restart.
+    cache_enabled: AtomicBool,
     /// Whether streaming responses may be cached (`[cache] stream_cache = true`).
-    pub stream_cache_enabled: bool,
+    stream_cache_enabled: AtomicBool,
+    /// Cache TTL / capacity the live cache was built with. Both are
+    /// baked into the LRU at construction, so a reload changing
+    /// them is restart-only — `swap_config` warns instead of
+    /// silently no-oping.
+    cache_built_ttl_seconds: u64,
+    cache_built_capacity_mb: usize,
     /// Hardware profile and runtime mode (VPS, Portable, Workstation).
     pub hardware_profile: HardwareProfile,
     /// When false (default), runtime-authored providers/proxies may not target
@@ -485,6 +493,10 @@ impl AppState {
             // explicitly turned off.
             if rp.enabled == Some(false) {
                 tracing::info!(provider = %rp.id, "runtime provider disabled; not restored");
+                // Remember the disable, not just the absence: a
+                // later catalog sync / discovery pass must not
+                // re-register this id anonymously.
+                registry.set_provider_disabled(&rp.id, true);
                 continue;
             }
             let p_cfg = provider_from_runtime(&rp);
@@ -533,8 +545,10 @@ impl AppState {
             config_path: None,
             roles: RwLock::new(cfg.roles.clone()),
             cache,
-            cache_enabled: cfg.cache.enabled,
-            stream_cache_enabled: cfg.cache.stream_cache,
+            cache_enabled: AtomicBool::new(cfg.cache.enabled),
+            stream_cache_enabled: AtomicBool::new(cfg.cache.stream_cache),
+            cache_built_ttl_seconds: cfg.cache.ttl_seconds,
+            cache_built_capacity_mb: cache_mb,
             hardware_profile,
             allow_local_upstreams: AtomicBool::new(cfg.server.allow_local_upstreams),
             budget,
@@ -562,6 +576,32 @@ impl AppState {
 
     pub fn allow_local_upstreams(&self) -> bool {
         self.allow_local_upstreams.load(Ordering::Relaxed)
+    }
+
+    /// Whether the prompt cache is consulted (`[cache] enabled`,
+    /// reload-updated).
+    pub fn cache_enabled(&self) -> bool {
+        self.cache_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Whether streaming responses may be cached
+    /// (`[cache] stream_cache`, reload-updated).
+    pub fn stream_cache_enabled(&self) -> bool {
+        self.stream_cache_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Purge the prompt cache iff the registry's routing identity
+    /// changed since `before` (a fingerprint taken before a catalog
+    /// sync / discovery pass). Identity-preserving syncs — the
+    /// common case, and every measured-stats refeed — keep the
+    /// cache warm; an identity change (provider endpoint/format,
+    /// combo members, alias target) invalidates answers produced
+    /// under the old routing.
+    pub fn purge_cache_on_identity_change(&self, before: &str) {
+        if self.registry.identity_fingerprint() != before {
+            self.cache.purge();
+            tracing::info!("routing identity changed; prompt cache purged");
+        }
     }
 
     /// Refresh the cached daily-spend total if stale. Called before
@@ -711,7 +751,33 @@ impl AppState {
             Ordering::Relaxed,
         );
         self.budget.set_cap(cfg.limits.daily_budget_micros);
+        // Cache flags apply on reload; TTL/capacity are baked into
+        // the LRU at construction, so a reload changing them warns
+        // (restart-only) instead of silently no-oping.
+        self.cache_enabled
+            .store(cfg.cache.enabled, Ordering::Relaxed);
+        self.stream_cache_enabled
+            .store(cfg.cache.stream_cache, Ordering::Relaxed);
+        let capacity_mb = cfg
+            .cache
+            .max_memory_mb
+            .unwrap_or(self.hardware_profile.cache_capacity_mb);
+        if cfg.cache.ttl_seconds != self.cache_built_ttl_seconds
+            || capacity_mb != self.cache_built_capacity_mb
+        {
+            tracing::warn!(
+                built_ttl_seconds = self.cache_built_ttl_seconds,
+                reload_ttl_seconds = cfg.cache.ttl_seconds,
+                built_capacity_mb = self.cache_built_capacity_mb,
+                reload_capacity_mb = capacity_mb,
+                "cache ttl_seconds/max_memory_mb changed on reload: restart-only, keeping built values"
+            );
+        }
         self.registry.reload(cfg);
+        // Routing may have changed under every cached answer
+        // (provider endpoints, combo members, credentials): a
+        // reload always invalidates the cache.
+        self.cache.purge();
         self.refresh_declared_rates();
         let router = Arc::new(build_router(
             cfg,

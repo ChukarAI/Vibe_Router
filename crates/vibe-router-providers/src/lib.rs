@@ -117,6 +117,14 @@ pub struct Registry {
     /// stays authoritative for credentials and endpoints.
     catalog_models: Arc<RwLock<HashMap<String, Vec<ModelSpec>>>>,
     aliases: Arc<RwLock<HashMap<String, String>>>,
+    /// Provider ids the operator explicitly disabled (stored runtime
+    /// providers with `enabled == Some(false)`). Remembered here —
+    /// not just deregistered — so a later catalog sync or discovery
+    /// pass cannot re-register the same id anonymously and resurrect
+    /// routing the operator turned off. Cleared when the provider is
+    /// re-enabled or deleted. A config-file provider of the same id
+    /// still serves: the file is a separate, explicit declaration.
+    disabled_providers: Arc<RwLock<HashSet<String>>>,
     proxies: Arc<proxy::ProxyPool>,
     /// Same-model auto-combo generation switch (`server.auto_combos`,
     /// default on). Read on every rebuild; set from config on load.
@@ -213,6 +221,7 @@ impl Registry {
             runtime_providers: Arc::new(RwLock::new(HashMap::new())),
             catalog_models: Arc::new(RwLock::new(HashMap::new())),
             aliases: Arc::new(RwLock::new(HashMap::new())),
+            disabled_providers: Arc::new(RwLock::new(HashSet::new())),
             proxies: Arc::new(proxy::ProxyPool::new()),
             auto_combos_enabled: Arc::new(AtomicBool::new(true)),
             measured: Arc::new(RwLock::new(HashMap::new())),
@@ -332,6 +341,16 @@ impl Registry {
         for (id, p) in &file_providers {
             providers.insert(id.clone(), p.clone());
         }
+        // Disabled-id memory: an operator-disabled id never serves
+        // from a runtime/catalog/discovery registration, whichever
+        // path (re-)registered it. A file provider of the same id is
+        // the operator's explicit declaration and still serves.
+        {
+            let disabled = self.disabled_providers.read();
+            if !disabled.is_empty() {
+                providers.retain(|id, _| file_providers.contains_key(id) || !disabled.contains(id));
+            }
+        }
         self.apply_catalog_overlays(&mut providers);
         let mut known = HashSet::new();
         for p in providers.values() {
@@ -408,6 +427,82 @@ impl Registry {
     pub fn remove_runtime_provider(&self, id: &str) {
         self.runtime_providers.write().remove(id);
         self.remerge();
+    }
+
+    /// Record or clear the operator's disable of provider `id`.
+    /// While disabled, the id is excluded from the merged view (see
+    /// the rebuild guard) and catalog/discovery registration sites
+    /// skip it, so neither feed can resurrect it anonymously.
+    /// Callers clear it on re-enable (before re-registering) and on
+    /// delete (the stored provider is gone, so the id is free).
+    pub fn set_provider_disabled(&self, id: &str, disabled: bool) {
+        let changed = {
+            let mut set = self.disabled_providers.write();
+            if disabled {
+                set.insert(id.to_string())
+            } else {
+                set.remove(id)
+            }
+        };
+        if changed {
+            self.remerge();
+        }
+    }
+
+    /// True while the operator's disable of `id` is remembered.
+    pub fn is_provider_disabled(&self, id: &str) -> bool {
+        self.disabled_providers.read().contains(id)
+    }
+
+    /// Canonical fingerprint of the routing *identity* surface:
+    /// provider id → (base_url, wire format), combo name → ordered
+    /// members, alias → target. The serve loop compares it across a
+    /// catalog sync / discovery pass and purges the prompt cache
+    /// only when it changed — a cached answer is only valid while
+    /// the identity that produced it still routes the same way, but
+    /// purging on every sync (interval can be 30s) would gut the
+    /// cache. Generated auto-combos are excluded: their member
+    /// order follows measured stats, and a stats refeed must not
+    /// purge. Model metadata (context, price, tier…) is excluded
+    /// for the same reason — it does not change who answers.
+    pub fn identity_fingerprint(&self) -> String {
+        // Lock order inner -> aliases -> runtime, matching
+        // resolve/list (see resolve_alias).
+        let data = self.inner.read();
+        let aliases = self.aliases.read();
+        let runtime_combos = self.runtime.read();
+        let mut out = String::new();
+        let mut provider_ids: Vec<&String> = data.providers.keys().collect();
+        provider_ids.sort();
+        for id in provider_ids {
+            let p = &data.providers[id];
+            out.push_str(&format!(
+                "provider {id} {} {}\n",
+                p.transport.base_url,
+                p.transport.format.as_str()
+            ));
+        }
+        // File combos merged with runtime combos (runtime wins) —
+        // the non-generated combo surface. Auto-combos live only in
+        // `data.auto_combos` and never enter here.
+        let mut combos: HashMap<&String, &Combo> = HashMap::new();
+        for (name, combo) in &data.file_combos {
+            combos.insert(name, combo);
+        }
+        for (name, combo) in runtime_combos.iter() {
+            combos.insert(name, combo);
+        }
+        let mut combo_names: Vec<&String> = combos.keys().copied().collect();
+        combo_names.sort();
+        for name in combo_names {
+            out.push_str(&format!("combo {name} {}\n", combos[name].models.join(",")));
+        }
+        let mut alias_names: Vec<&String> = aliases.keys().collect();
+        alias_names.sort();
+        for alias in alias_names {
+            out.push_str(&format!("alias {alias} {}\n", aliases[alias]));
+        }
+        out
     }
 
     /// True when `id` was declared in the config file.
@@ -1305,6 +1400,124 @@ mod tests {
         let r = Registry::from_config(&cfg(vec![], vec![]));
         let err = r.resolve("ghost/model").unwrap_err();
         assert_eq!(err.status(), 404);
+    }
+
+    #[test]
+    fn identity_fingerprint_tracks_routing_identity_only() {
+        // The serve loop purges the prompt cache when this changes
+        // across a catalog sync / discovery pass, so it must move on
+        // provider endpoint, combo members, and alias target — and
+        // must NOT move on a measured-stats refeed (auto-combo
+        // ordering follows stats; refeeds are periodic).
+        let r = Registry::from_config(&cfg(
+            vec![
+                provider("a", vec!["shared-model"], false),
+                provider("b", vec!["shared-model"], false),
+            ],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec!["a/shared-model".into(), "b/shared-model".into()],
+            }],
+        ));
+        let base = r.identity_fingerprint();
+        assert_eq!(base, r.identity_fingerprint(), "stable when unchanged");
+
+        // Measured-stats refeed: ordering evidence, not identity.
+        let mut stats = HashMap::new();
+        stats.insert(
+            "b/shared-model".to_string(),
+            MeasuredStats {
+                success_rate: 1.0,
+                latency_p50_ms: Some(10),
+                samples: 50,
+                success_samples: 50,
+            },
+        );
+        stats.insert(
+            "a/shared-model".to_string(),
+            MeasuredStats {
+                success_rate: 0.5,
+                latency_p50_ms: Some(900),
+                samples: 50,
+                success_samples: 25,
+            },
+        );
+        r.refresh_measured_stats(stats);
+        assert_eq!(
+            base,
+            r.identity_fingerprint(),
+            "measured-stats refeed must not change identity"
+        );
+
+        // Alias target.
+        r.set_alias("fast", "a/shared-model");
+        let with_alias = r.identity_fingerprint();
+        assert_ne!(base, with_alias, "new alias is an identity change");
+        r.set_alias("fast", "b/shared-model");
+        assert_ne!(
+            with_alias,
+            r.identity_fingerprint(),
+            "alias retarget is an identity change"
+        );
+
+        // Combo members (order matters).
+        let before_combo = r.identity_fingerprint();
+        r.set_runtime_combo(Combo::new(
+            "chain",
+            vec!["b/shared-model".into(), "a/shared-model".into()],
+        ));
+        assert_ne!(
+            before_combo,
+            r.identity_fingerprint(),
+            "combo member reorder is an identity change"
+        );
+
+        // Provider endpoint via reload.
+        let before_reload = r.identity_fingerprint();
+        let mut moved = provider("a", vec!["shared-model"], false);
+        moved.base_url = "https://elsewhere.test/v1/chat/completions".into();
+        r.reload(&cfg(
+            vec![moved, provider("b", vec!["shared-model"], false)],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec!["a/shared-model".into(), "b/shared-model".into()],
+            }],
+        ));
+        assert_ne!(
+            before_reload,
+            r.identity_fingerprint(),
+            "provider base_url change is an identity change"
+        );
+    }
+
+    #[test]
+    fn disabled_provider_id_is_hidden_until_reenabled() {
+        // Disabled-id memory at the registry choke point: whatever
+        // path re-registers the id, it does not serve while
+        // disabled; a file provider of the same id still does.
+        let r = Registry::from_config(&cfg(vec![provider("a", vec!["x"], false)], vec![]));
+        r.set_provider_disabled("dyn", true);
+        let mut dyn_cfg = provider("dyn", vec!["m"], false);
+        dyn_cfg.auth.secret = String::new();
+        r.set_runtime_provider(build_provider(&dyn_cfg));
+        assert!(
+            r.provider("dyn").is_none(),
+            "disabled id must not serve from a runtime registration"
+        );
+        r.set_provider_disabled("dyn", false);
+        assert!(
+            r.provider("dyn").is_some(),
+            "clearing the disable reveals the registration"
+        );
+
+        // File provider wins over a remembered runtime disable.
+        r.set_provider_disabled("a", true);
+        assert!(
+            r.provider("a").is_some(),
+            "file declaration serves regardless of runtime disable"
+        );
     }
 
     #[test]

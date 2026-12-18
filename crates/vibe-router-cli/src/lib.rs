@@ -539,11 +539,16 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             let disc_state = state.clone();
             tokio::spawn(async move {
                 let mut tracked = std::collections::HashSet::new();
+                // Purge the prompt cache only when discovery actually
+                // changed routing identity (node appeared/vanished/
+                // moved) — not on every 15s rescan.
+                let before = disc_state.registry.identity_fingerprint();
                 vibe_router_providers::discovery::scan_and_reconcile(
                     &disc_state.registry,
                     &mut tracked,
                 )
                 .await;
+                disc_state.purge_cache_on_identity_change(&before);
                 // Discovered declarations may state prices; pricing
                 // must see them.
                 disc_state.refresh_declared_rates();
@@ -551,11 +556,13 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
+                    let before = disc_state.registry.identity_fingerprint();
                     vibe_router_providers::discovery::scan_and_reconcile(
                         &disc_state.registry,
                         &mut tracked,
                     )
                     .await;
+                    disc_state.purge_cache_on_identity_change(&before);
                     disc_state.refresh_declared_rates();
                 }
             });
@@ -570,6 +577,9 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             tokio::spawn(async move {
                 let client = reqwest::Client::new();
                 let mut tracked = vibe_router_providers::CatalogTracked::default();
+                // Purge the prompt cache only when the sync changed
+                // routing identity — not on every refresh tick.
+                let before = cat_state.registry.identity_fingerprint();
                 match vibe_router_providers::catalog::sync_remote_catalog(
                     &client,
                     &cat_state.registry,
@@ -579,6 +589,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 .await
                 {
                     Ok(n) => {
+                        cat_state.purge_cache_on_identity_change(&before);
                         // Catalog declarations may state prices;
                         // pricing must see them.
                         cat_state.refresh_declared_rates();
@@ -590,6 +601,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
+                    let before = cat_state.registry.identity_fingerprint();
                     match vibe_router_providers::catalog::sync_remote_catalog(
                         &client,
                         &cat_state.registry,
@@ -599,6 +611,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     .await
                     {
                         Ok(n) => {
+                            cat_state.purge_cache_on_identity_change(&before);
                             cat_state.refresh_declared_rates();
                             tracing::debug!("remote catalog refreshed: {n} providers");
                         }

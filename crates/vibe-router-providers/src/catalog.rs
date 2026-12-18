@@ -900,6 +900,17 @@ pub async fn sync_remote_catalog(
             );
             continue;
         }
+        if registry.is_provider_disabled(&cp.id) && !is_file {
+            // Operator disabled this id: the feed must not
+            // re-register it anonymously. (A file provider of the
+            // same id still reaches the overlay arm below — the
+            // file declaration serves regardless.)
+            tracing::info!(
+                provider = %cp.id,
+                "catalog provider skipped: disabled by operator"
+            );
+            continue;
+        }
         match existing {
             Some(_) if owned_anonymous => {
                 let mut refreshed =
@@ -1092,6 +1103,15 @@ pub async fn sync_remote_catalog(
                 .as_deref()
                 .is_some_and(is_anonymous_catalog_shape);
 
+        if registry.is_provider_disabled(&id) && !is_file {
+            // Operator disabled this id: never auto-register or
+            // refresh it from the feed (see legacy loop).
+            tracing::info!(
+                provider = %id,
+                "providers_catalog entry skipped: disabled by operator"
+            );
+            continue;
+        }
         if current.contains(&id) {
             // Already handled this sync (legacy `providers` or the
             // OpenRouter overlay): metadata overlay only, so the two
@@ -1250,6 +1270,15 @@ pub async fn sync_remote_catalog(
                     .iter()
                     .filter(|c| c.starts_with(&format!("{id}/")))
                     .cloned(),
+            );
+            continue;
+        }
+        if registry.is_provider_disabled(&id) {
+            // Operator disabled this id: a keyless endpoint must not
+            // resurrect it (see legacy loop).
+            tracing::info!(
+                provider = %id,
+                "catalog keyless endpoint skipped: disabled by operator"
             );
             continue;
         }

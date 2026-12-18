@@ -213,3 +213,39 @@ async fn reconcile_removes_stale_nodes() {
     );
     assert!(tracked.is_empty());
 }
+
+#[tokio::test]
+async fn reconcile_skips_operator_disabled_node_id() {
+    // Disabled-id memory: discovery must not re-register a node id
+    // the operator disabled; re-enabling lets the next pass in.
+    let registry = Registry::from_config(&AppConfig::minimal());
+    registry.set_provider_disabled("vibe-local", true);
+    let node = DiscoveredNode {
+        provider_id: "vibe-local".to_string(),
+        base_url: "http://127.0.0.1:20129".to_string(),
+        models: vec![],
+    };
+    let mut tracked = HashSet::new();
+    reconcile(
+        &registry,
+        std::slice::from_ref(&node),
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    assert!(
+        registry.provider("vibe-local").is_none(),
+        "disabled node id must not be re-registered by discovery"
+    );
+
+    registry.set_provider_disabled("vibe-local", false);
+    reconcile(
+        &registry,
+        &[node],
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    assert!(
+        registry.provider("vibe-local").is_some(),
+        "re-enabled node registers on the next pass"
+    );
+}
