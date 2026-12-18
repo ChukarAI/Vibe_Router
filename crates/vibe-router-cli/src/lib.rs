@@ -378,6 +378,54 @@ fn parse_profile_override(raw: Option<&str>) -> Result<Option<vibe_router_core::
     }
 }
 
+/// Hot-reload bookkeeping: which config mtime is live, and which
+/// failed mtime has already been warned about.
+///
+/// The mtime is recorded only after a successful load+swap. The old
+/// loop recorded it *before* loading, so a parse failure (an editor
+/// caught mid-write, a half-saved file) was never retried: the
+/// completed write could land within the same mtime tick and the
+/// running server kept the old config forever, silently. A failed
+/// mtime is retried on the next tick — but warned about only once,
+/// so a persistently broken file does not spam the log every poll.
+struct ReloadWatcher {
+    /// Mtime of the config currently live (or last successfully
+    /// swapped in).
+    loaded: Option<std::time::SystemTime>,
+    /// Mtime whose load/swap failure was already logged.
+    warned: Option<std::time::SystemTime>,
+}
+
+impl ReloadWatcher {
+    fn new(loaded: Option<std::time::SystemTime>) -> Self {
+        Self {
+            loaded,
+            warned: None,
+        }
+    }
+
+    /// Attempt a reload whenever the file's mtime differs from the
+    /// live one — including a retry of an mtime that failed before.
+    fn should_attempt(&self, modified: Option<std::time::SystemTime>) -> bool {
+        modified != self.loaded
+    }
+
+    fn record_success(&mut self, modified: Option<std::time::SystemTime>) {
+        self.loaded = modified;
+        self.warned = None;
+    }
+
+    /// Record a failed attempt; returns true when the caller should
+    /// log it (first failure for this mtime only).
+    fn record_failure(&mut self, modified: Option<std::time::SystemTime>) -> bool {
+        if self.warned == modified {
+            return false;
+        }
+        self.warned = modified;
+        true
+    }
+}
+
 fn cmd_serve(args: ServeArgs) -> Result<()> {
     init_tracing();
     let mut cfg = load_config_or_default(&args.config)?;
@@ -485,22 +533,45 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         if let Some(path) = config_path.clone() {
             let reload_state = state.clone();
             tokio::spawn(async move {
-                let mut last = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let mut watcher =
+                    ReloadWatcher::new(std::fs::metadata(&path).and_then(|m| m.modified()).ok());
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
                     let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    if modified == last {
+                    if !watcher.should_attempt(modified) {
                         continue;
                     }
-                    last = modified;
+                    // The mtime is recorded only on success: a failed
+                    // load/swap retries next tick (the file may have
+                    // been caught mid-write), warning once per mtime.
                     match vibe_router_config::AppConfig::load(&path) {
-                        Ok(fresh) => match reload_state.swap_config(&fresh) {
-                            Ok(_) => tracing::info!("config hot-reloaded from {path}"),
-                            Err(e) => tracing::warn!("config reload rejected: {e}"),
-                        },
-                        Err(e) => tracing::warn!("config reload parse failed: {e}"),
+                        Ok(mut fresh) => {
+                            // Same {{PORTABLE_ROOT}} expansion the
+                            // startup load got, so the reload compares
+                            // (and swaps) the path the store was
+                            // actually built with.
+                            fresh.storage.sqlite_path = reload_state
+                                .hardware_profile
+                                .expand_path(&fresh.storage.sqlite_path);
+                            match reload_state.swap_config(&fresh) {
+                                Ok(_) => {
+                                    watcher.record_success(modified);
+                                    tracing::info!("config hot-reloaded from {path}");
+                                }
+                                Err(e) => {
+                                    if watcher.record_failure(modified) {
+                                        tracing::warn!("config reload rejected: {e}");
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if watcher.record_failure(modified) {
+                                tracing::warn!("config reload parse failed: {e}");
+                            }
+                        }
                     }
                 }
             });
@@ -1947,6 +2018,28 @@ async fn execute_mcp_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_watcher_retries_failed_mtime_and_warns_once() {
+        // Regression (batch 4a): the watcher recorded the mtime
+        // before loading, so a parse failure was never retried.
+        let t0 = std::time::SystemTime::UNIX_EPOCH;
+        let t1 = t0 + std::time::Duration::from_secs(10);
+        let t2 = t0 + std::time::Duration::from_secs(20);
+        let mut watcher = ReloadWatcher::new(Some(t0));
+        assert!(!watcher.should_attempt(Some(t0)), "live mtime: no reload");
+        assert!(watcher.should_attempt(Some(t1)), "changed mtime: reload");
+        // Load fails: same mtime retries next tick, warns once.
+        assert!(watcher.record_failure(Some(t1)), "first failure logs");
+        assert!(watcher.should_attempt(Some(t1)), "failed mtime retries");
+        assert!(!watcher.record_failure(Some(t1)), "retry does not re-warn");
+        // Retry succeeds (mid-write completed): mtime goes live.
+        watcher.record_success(Some(t1));
+        assert!(!watcher.should_attempt(Some(t1)));
+        // A later change failing warns again (new mtime).
+        assert!(watcher.should_attempt(Some(t2)));
+        assert!(watcher.record_failure(Some(t2)));
+    }
 
     #[test]
     fn mask_key_masks_secrets_but_shows_references() {

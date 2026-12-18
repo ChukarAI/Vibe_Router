@@ -74,6 +74,11 @@ pub struct AppState {
     /// silently no-oping.
     cache_built_ttl_seconds: u64,
     cache_built_capacity_mb: usize,
+    /// Config values baked in at build time that a hot reload cannot
+    /// swap (bind address is `bind_addr` above; the rest live here).
+    /// `swap_config` warns when a reload changes them instead of
+    /// silently keeping the built values.
+    restart_only: RestartOnlyConfig,
     /// Hardware profile and runtime mode (VPS, Portable, Workstation).
     pub hardware_profile: HardwareProfile,
     /// When false (default), runtime-authored providers/proxies may not target
@@ -94,6 +99,74 @@ pub struct AppState {
     deferred_records: Arc<tokio::sync::Semaphore>,
     /// Deferred records dropped because the bound above was full.
     deferred_records_dropped: AtomicU64,
+}
+
+/// The restart-only slice of the built config: the listener bind,
+/// the storage owner, the health tracker's cooldowns, and the
+/// background loops the CLI spawns once at startup (proxy/local
+/// discovery, remote catalog) are all constructed from these values
+/// and a hot reload cannot rewire them. The classifier's cooldown
+/// rules *do* swap (the router rebuilds); only the health tracker's
+/// transient/max bounds are frozen here.
+struct RestartOnlyConfig {
+    sqlite_path: String,
+    cooldown_transient_ms: u64,
+    cooldown_max_ms: u64,
+    auto_discover_proxies: bool,
+    auto_discover_local: bool,
+    remote_catalog_url: Option<String>,
+    remote_catalog_interval_secs: u64,
+}
+
+impl RestartOnlyConfig {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            sqlite_path: cfg.storage.sqlite_path.clone(),
+            cooldown_transient_ms: cfg.limits.cooldown.transient_ms,
+            cooldown_max_ms: cfg.limits.cooldown.max_ms,
+            auto_discover_proxies: cfg.server.auto_discover_proxies,
+            auto_discover_local: cfg.server.auto_discover_local,
+            remote_catalog_url: cfg.server.remote_catalog_url.clone(),
+            remote_catalog_interval_secs: cfg.server.remote_catalog_interval_secs,
+        }
+    }
+
+    /// Warn once, naming every restart-only field a reload changed.
+    /// Compared against the *built* values, so a reload that keeps
+    /// the changed value warns again — it is still not applied.
+    fn warn_if_changed(&self, cfg: &AppConfig, built_bind_addr: &str) {
+        let mut changed: Vec<&str> = Vec::new();
+        if cfg.bind_addr() != built_bind_addr {
+            changed.push("server.host/port");
+        }
+        if cfg.storage.sqlite_path != self.sqlite_path {
+            changed.push("storage.sqlite_path");
+        }
+        if cfg.limits.cooldown.transient_ms != self.cooldown_transient_ms {
+            changed.push("limits.cooldown.transient_ms");
+        }
+        if cfg.limits.cooldown.max_ms != self.cooldown_max_ms {
+            changed.push("limits.cooldown.max_ms");
+        }
+        if cfg.server.auto_discover_proxies != self.auto_discover_proxies {
+            changed.push("server.auto_discover_proxies");
+        }
+        if cfg.server.auto_discover_local != self.auto_discover_local {
+            changed.push("server.auto_discover_local");
+        }
+        if cfg.server.remote_catalog_url != self.remote_catalog_url {
+            changed.push("server.remote_catalog_url");
+        }
+        if cfg.server.remote_catalog_interval_secs != self.remote_catalog_interval_secs {
+            changed.push("server.remote_catalog_interval_secs");
+        }
+        if !changed.is_empty() {
+            tracing::warn!(
+                changed = %changed.join(", "),
+                "config reload changed restart-only field(s): keeping built values until restart"
+            );
+        }
+    }
 }
 
 /// Trailing window for the measured aggregates advertised on
@@ -520,6 +593,7 @@ impl AppState {
             stream_cache_enabled: AtomicBool::new(cfg.cache.stream_cache),
             cache_built_ttl_seconds: cfg.cache.ttl_seconds,
             cache_built_capacity_mb: cache_mb,
+            restart_only: RestartOnlyConfig::from_config(cfg),
             hardware_profile,
             allow_local_upstreams: AtomicBool::new(cfg.server.allow_local_upstreams),
             budget,
@@ -784,9 +858,33 @@ impl AppState {
     /// registry reloaded in place (the transport and router both point at
     /// that one Arc), then the router swapped so classifier rules and policy
     /// budgets take effect. Health and storage are deliberately untouched.
+    ///
+    /// Atomic with respect to rejection: every fallible resolution
+    /// (inference auth, admin auth — an `*_key_env` name whose
+    /// variable is unset fails here, config validation cannot see
+    /// the environment) and the router build happen into locals
+    /// *before* any shared state mutates. A rejected swap therefore
+    /// changes nothing — the old code applied the inference keys
+    /// first, so a reload rejected on the admin keys was logged as
+    /// rejected while the new inference keys were already live.
+    /// The cache purge likewise happens only on a successful swap.
     pub fn swap_config(&self, cfg: &AppConfig) -> Result<(), String> {
-        *self.auth.lock() = Auth::from_config(cfg)?;
-        *self.admin_auth.lock() = Auth::from_admin_config(cfg)?;
+        let auth = Auth::from_config(cfg)?;
+        let admin_auth = Auth::from_admin_config(cfg)?;
+        let router = Arc::new(build_router(
+            cfg,
+            self.registry.clone(),
+            self.health.clone(),
+            self.budget.clone(),
+        ));
+
+        // Restart-only fields a reload cannot rewire: warn, naming
+        // them, instead of silently keeping the built values.
+        self.restart_only.warn_if_changed(cfg, &self.bind_addr);
+
+        // Everything below is infallible.
+        *self.auth.lock() = auth;
+        *self.admin_auth.lock() = admin_auth;
         apply_rate_limits(&self.health, cfg);
         *self.roles.write() = cfg.roles.clone();
         self.allow_local_upstreams
@@ -821,15 +919,11 @@ impl AppState {
         self.registry.reload(cfg);
         // Routing may have changed under every cached answer
         // (provider endpoints, combo members, credentials): a
-        // reload always invalidates the cache.
+        // successful reload always invalidates the cache. (A
+        // rejected one returned above, before any mutation, and
+        // must not purge.)
         self.cache.purge();
         self.refresh_declared_rates();
-        let router = Arc::new(build_router(
-            cfg,
-            self.registry.clone(),
-            self.health.clone(),
-            self.budget.clone(),
-        ));
         *self.router.write() = router;
         Ok(())
     }

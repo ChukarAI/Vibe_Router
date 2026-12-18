@@ -705,6 +705,24 @@ pub async fn anthropic_messages(
                                 }
                             }
                         }
+                        // A stream that ended without [DONE] (channel
+                        // closed, no Done/Error event) still owes the
+                        // client its terminal events: flush the
+                        // deferred finish with the best-known usage.
+                        // No-op when Done/Error already terminated the
+                        // message; on client disconnect the send simply
+                        // fails and is ignored. `completed` is
+                        // untouched — an unterminated stream still
+                        // records 502 below.
+                        if !stream_state.finished {
+                            for ev in vibe_router_translate::anthropic_stream_finish_events(
+                                &mut stream_state,
+                            ) {
+                                if tx.send(ev.into_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                         let final_usage = acc.finish();
                         let mut cand_rec = Candidate::direct(&served_model);
                         cand_rec.combo = combo;

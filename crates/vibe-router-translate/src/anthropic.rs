@@ -40,6 +40,13 @@ pub struct AnthropicStreamState {
     current_open_block: Option<usize>,
     text_block_index: Option<usize>,
     pub stop_reason: String,
+    /// A `finish_reason` arrived but the terminal `message_delta` /
+    /// `message_stop` are deferred: canonical OpenAI `include_usage`
+    /// streams send the usage chunk *after* the finish chunk, and
+    /// finishing immediately dropped the reported tokens. The
+    /// terminal events flush on the usage chunk, on `[DONE]`, or at
+    /// stream end via [`anthropic_stream_finish_events`].
+    finish_pending: bool,
     saw_tool_calls: bool,
     /// True once an error event has been emitted for this stream.
     pub errored: bool,
@@ -82,6 +89,7 @@ impl AnthropicStreamState {
             current_open_block: None,
             text_block_index: None,
             stop_reason: "end_turn".to_string(),
+            finish_pending: false,
             saw_tool_calls: false,
             errored: false,
         }
@@ -450,14 +458,17 @@ pub fn openai_chunk_to_anthropic_events(
 ) -> Vec<String> {
     let mut out = Vec::new();
 
-    if chunk_str.trim() == "[DONE]" || state.finished {
-        if !state.finished {
-            // An empty stream (or a terminal marker before any content chunk)
-            // must still open the message before closing it, or the client
-            // sees message_delta/message_stop with no message_start.
-            ensure_started(state, &mut out);
-            finish_stream(state, &mut out);
-        }
+    if state.finished {
+        return out;
+    }
+    if chunk_str.trim() == "[DONE]" {
+        // An empty stream (or a terminal marker before any content chunk)
+        // must still open the message before closing it, or the client
+        // sees message_delta/message_stop with no message_start. This
+        // also flushes a deferred finish (finish chunk seen, usage
+        // chunk never came) with the best-known usage.
+        ensure_started(state, &mut out);
+        finish_stream(state, &mut out);
         return out;
     }
 
@@ -483,7 +494,9 @@ pub fn openai_chunk_to_anthropic_events(
     // Capture provider-reported usage when present (final usage chunk).
     // The old code kept only `completion_tokens` and silently dropped the
     // input side, so the client never learned its prompt cost.
+    let mut saw_usage = false;
     if let Some(u) = parsed.get("usage") {
+        saw_usage = u.get("prompt_tokens").is_some() || u.get("completion_tokens").is_some();
         let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
         if let Some(p) = u.get("prompt_tokens").and_then(Value::as_u64) {
             state.reported_input_tokens = Some(sat(p));
@@ -507,6 +520,20 @@ pub fn openai_chunk_to_anthropic_events(
         if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
             state.reported_cache_creation = sat(v);
         }
+    }
+
+    if state.finish_pending {
+        // The finish chunk already closed the content block; only a
+        // trailing usage chunk (or an error, handled above) may still
+        // arrive. Content after finish_reason is not part of the
+        // message and must not reopen a block after the terminal
+        // events. Flush the deferred terminal events as soon as the
+        // reported usage lands; `[DONE]` / stream end flush them
+        // with the best-known usage if it never does.
+        if saw_usage {
+            finish_stream(state, &mut out);
+        }
+        return out;
     }
 
     let choice = parsed.get("choices").and_then(|c| c.get(0));
@@ -563,7 +590,12 @@ pub fn openai_chunk_to_anthropic_events(
         }
     }
 
-    // Finish reason signals the end of the message.
+    // Finish reason signals the end of the message. The content
+    // block closes now, but the terminal message_delta/message_stop
+    // defer until the trailing usage chunk (canonical include_usage
+    // order: finish, then usage with `choices: []`, then [DONE]) —
+    // unless usage was already reported in this or an earlier chunk,
+    // in which case nothing is left to wait for.
     if let Some(reason) = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
@@ -573,8 +605,11 @@ pub fn openai_chunk_to_anthropic_events(
             "length" => "max_tokens".to_string(),
             _ => "end_turn".to_string(),
         };
-        if !state.finished {
+        close_open_block(state, &mut out);
+        if state.reported_input_tokens.is_some() || state.reported_output_tokens.is_some() {
             finish_stream(state, &mut out);
+        } else {
+            state.finish_pending = true;
         }
     }
 
@@ -693,16 +728,24 @@ fn close_open_block(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
 }
 
 /// Events for a mid-stream failure: `message_start` if the stream never
-/// opened, then an `error` event and `message_stop`, so the client learns
-/// the stream died instead of hanging on a silent truncation. No usage is
-/// fabricated here — the error carries none.
+/// opened, `content_block_stop` for any block still open (leaving it
+/// open made the stream malformed for strict clients), then an
+/// `error` event and `message_stop`, so the client learns the stream
+/// died instead of hanging on a silent truncation. No usage is
+/// fabricated here — the error carries none. A stream that already
+/// terminated (finished or errored) emits nothing further.
 pub fn anthropic_stream_error_events(
     state: &mut AnthropicStreamState,
     message: &str,
 ) -> Vec<String> {
     let mut out = Vec::new();
+    if state.finished {
+        return out;
+    }
     ensure_started(state, &mut out);
+    close_open_block(state, &mut out);
     state.errored = true;
+    state.finish_pending = false;
     out.push(frame(
         "error",
         json!({"type": "error", "error": {"type": "api_error", "message": message}}),
@@ -712,8 +755,25 @@ pub fn anthropic_stream_error_events(
     out
 }
 
+/// Terminal events for a stream that ended without `[DONE]` (the
+/// upstream connection simply closed): flushes a deferred finish —
+/// or a message that never saw a finish chunk at all — with the
+/// best-known usage, so the client always gets `message_delta` /
+/// `message_stop` instead of a silent truncation. Empty when the
+/// stream already terminated (finished or errored).
+pub fn anthropic_stream_finish_events(state: &mut AnthropicStreamState) -> Vec<String> {
+    let mut out = Vec::new();
+    if state.finished {
+        return out;
+    }
+    ensure_started(state, &mut out);
+    finish_stream(state, &mut out);
+    out
+}
+
 fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     state.finished = true;
+    state.finish_pending = false;
     close_open_block(state, out);
     let stop_reason = if state.saw_tool_calls && state.stop_reason == "end_turn" {
         "tool_use"
@@ -876,10 +936,16 @@ mod tests {
 
         let c4 = json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}).to_string();
         let evs4 = openai_chunk_to_anthropic_events(&c4, &mut state);
-        assert!(evs4
+        // No usage reported yet: the block closes now, the terminal
+        // events defer until [DONE] (a trailing usage chunk may
+        // still arrive).
+        assert!(evs4.iter().any(|e| e.contains("content_block_stop")));
+        assert!(!evs4.iter().any(|e| e.contains("message_delta")));
+        let evs5 = openai_chunk_to_anthropic_events("[DONE]", &mut state);
+        assert!(evs5
             .iter()
             .any(|e| e.contains("message_delta") && e.contains("tool_use")));
-        assert!(evs4.iter().any(|e| e.contains("message_stop")));
+        assert!(evs5.iter().any(|e| e.contains("message_stop")));
     }
 
     #[test]
@@ -1046,6 +1112,9 @@ mod tests {
                 &mut state,
             ));
         }
+        // Terminal events defer past the finish chunk (a trailing
+        // usage chunk may follow); [DONE] flushes them.
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
         let joined = all.join("");
         assert!(joined.contains("\"id\":\"c1\"") && joined.contains("\"id\":\"c2\""));
         // Argument deltas land in their own blocks (0 for c1, 1 for c2).
@@ -1110,6 +1179,140 @@ mod tests {
         let parts = user["content"].as_array().unwrap();
         assert_eq!(parts[0]["type"], "image_url");
         assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn finish_then_usage_then_done_reports_the_usage() {
+        // Regression (batch 4a): canonical OpenAI include_usage
+        // streams send the finish_reason chunk first, then a usage
+        // chunk with `choices: []`, then [DONE]. Finishing on
+        // finish_reason dropped the usage chunk, so message_delta
+        // carried an estimated output count and no input at all.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        all.extend(openai_chunk_to_anthropic_events(
+            &json!({"choices": [{"delta": {"content": "hello world"}, "finish_reason": null}]})
+                .to_string(),
+            &mut state,
+        ));
+        let finish = openai_chunk_to_anthropic_events(
+            &json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}).to_string(),
+            &mut state,
+        );
+        assert!(
+            !finish.iter().any(|e| e.contains("message_delta")),
+            "terminal events must wait for the trailing usage chunk: {finish:?}"
+        );
+        assert!(
+            !finish.iter().any(|e| e.contains("message_stop")),
+            "{finish:?}"
+        );
+        all.extend(finish);
+        all.extend(openai_chunk_to_anthropic_events(
+            &json!({
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 3},
+                    "cache_creation_input_tokens": 2
+                }
+            })
+            .to_string(),
+            &mut state,
+        ));
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let delta = all
+            .iter()
+            .find(|e| e.contains("message_delta"))
+            .expect("message_delta");
+        assert!(delta.contains("\"input_tokens\":11"), "{delta}");
+        assert!(delta.contains("\"output_tokens\":7"), "{delta}");
+        assert!(delta.contains("\"cache_read_input_tokens\":3"), "{delta}");
+        assert!(
+            delta.contains("\"cache_creation_input_tokens\":2"),
+            "{delta}"
+        );
+        assert_eq!(
+            all.iter().filter(|e| e.contains("message_delta")).count(),
+            1,
+            "exactly one terminal delta: {all:?}"
+        );
+        assert_eq!(
+            all.iter().filter(|e| e.contains("message_stop")).count(),
+            1,
+            "{all:?}"
+        );
+        // The open text block is stopped before the terminal events.
+        let block_stop = all
+            .iter()
+            .position(|e| e.contains("content_block_stop"))
+            .expect("content_block_stop");
+        let delta_pos = all
+            .iter()
+            .position(|e| e.contains("message_delta"))
+            .unwrap();
+        assert!(block_stop < delta_pos, "{all:?}");
+    }
+
+    #[test]
+    fn error_with_open_text_block_closes_the_block_first() {
+        // Regression (batch 4a): a mid-stream error emitted
+        // error + message_stop with the text block still open, which
+        // strict Anthropic clients reject as a malformed stream.
+        let mut state = AnthropicStreamState::new("m");
+        openai_chunk_to_anthropic_events(
+            &json!({"choices": [{"delta": {"content": "partial"}, "finish_reason": null}]})
+                .to_string(),
+            &mut state,
+        );
+        let evs = anthropic_stream_error_events(&mut state, "upstream exploded");
+        let block_stop = evs
+            .iter()
+            .position(|e| e.contains("content_block_stop"))
+            .expect("open block must be stopped before the error");
+        let error = evs
+            .iter()
+            .position(|e| e.contains("\"error\""))
+            .expect("error event");
+        let stop = evs
+            .iter()
+            .position(|e| e.contains("message_stop"))
+            .expect("message_stop");
+        assert!(block_stop < error && error < stop, "{evs:?}");
+    }
+
+    #[test]
+    fn stream_end_flushes_deferred_finish_with_best_known_usage() {
+        // No usage chunk and no [DONE]: the pump's stream-end flush
+        // still terminates the message (estimated output, no
+        // fabricated input), exactly once.
+        let mut state = AnthropicStreamState::new("m");
+        openai_chunk_to_anthropic_events(
+            &json!({"choices": [{"delta": {"content": "hello world"}, "finish_reason": null}]})
+                .to_string(),
+            &mut state,
+        );
+        openai_chunk_to_anthropic_events(
+            &json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}).to_string(),
+            &mut state,
+        );
+        let evs = anthropic_stream_finish_events(&mut state);
+        let delta = evs
+            .iter()
+            .find(|e| e.contains("message_delta"))
+            .expect("message_delta");
+        assert!(delta.contains("\"output_tokens\":2"), "{delta}");
+        assert!(!delta.contains("input_tokens"), "{delta}");
+        assert!(evs.iter().any(|e| e.contains("message_stop")), "{evs:?}");
+        assert!(
+            anthropic_stream_finish_events(&mut state).is_empty(),
+            "flush is idempotent after termination"
+        );
+        assert!(
+            anthropic_stream_error_events(&mut state, "late error").is_empty(),
+            "no error event after the message already stopped"
+        );
     }
 
     #[test]

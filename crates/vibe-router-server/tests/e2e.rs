@@ -4307,6 +4307,167 @@ async fn swap_config_purges_cache_and_applies_cache_flags() {
 }
 
 #[tokio::test]
+async fn rejected_swap_config_leaves_every_component_untouched() {
+    // Regression (batch 4a): swap_config applied the inference auth
+    // before resolving the admin auth, so a reload naming an unset
+    // `admin_key_env` was logged "rejected" while the new inference
+    // keys were already live and everything else stayed old. A
+    // rejected swap must change nothing; a successful one must move
+    // every component.
+    use vibe_router_routing::BudgetGate;
+
+    let first = MockUpstream::json(200, "OK", &answer_body("first endpoint")).await;
+    let second = MockUpstream::json(200, "OK", &answer_body("second endpoint")).await;
+    let mut cfg = cached_cfg(&first.url(), &first.url());
+    cfg.server.api_keys = vec!["old-key".into()];
+    cfg.server.admin_keys = vec!["old-admin".into()];
+    cfg.roles = Some(vibe_router_config::RolesConfig {
+        boss: Some(vibe_router_config::RoleConfig {
+            model: "good/m".into(),
+            class: None,
+            context_window: None,
+            recommended_ticket_size: None,
+        }),
+        ..Default::default()
+    });
+    cfg.router.roles = cfg.roles.clone();
+    cfg.limits.daily_budget_micros = Some(1_000_000_000);
+    // Price `good/m` so recorded spend is real and the budget cap
+    // below is observable through over_budget().
+    for p in cfg
+        .providers
+        .iter_mut()
+        .chain(cfg.router.providers.iter_mut())
+    {
+        if p.id == "good" {
+            p.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+                prompt: 1_000_000_000,
+                completion: 0,
+            });
+        }
+    }
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "atomic reload"}]
+    });
+    let ask = |key: &str| {
+        let c = c.clone();
+        let base = base.clone();
+        let payload = payload.clone();
+        let key = key.to_string();
+        async move {
+            let r = c
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(key)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status();
+            let cache = r
+                .headers()
+                .get("x-vr-cache")
+                .map(|h| h.to_str().unwrap().to_string());
+            (status, cache)
+        }
+    };
+    assert_eq!(ask("old-key").await.1.as_deref(), Some("MISS"));
+    assert_eq!(ask("old-key").await.1.as_deref(), Some("HIT"));
+    state.refresh_budget().await;
+    assert!(!state.budget.over_budget(), "spend far under the cap");
+
+    // The rejected reload changes everything at once — new inference
+    // key, renamed provider, new roles, a 1-micro budget cap, cache
+    // off — and names an admin env var that is not set.
+    let mut cfg2 = cfg.clone();
+    cfg2.server.api_keys = vec!["new-key".into()];
+    cfg2.server.admin_keys = vec![];
+    cfg2.server.admin_key_env = vec!["VIBE_ROUTER_TEST_UNSET_ADMIN_KEY_4A".into()];
+    cfg2.providers = vec![provider("renamed", &second.url())];
+    cfg2.router.providers = cfg2.providers.clone();
+    cfg2.combos = vec![];
+    cfg2.router.combos = vec![];
+    cfg2.roles.as_mut().unwrap().boss.as_mut().unwrap().model = "renamed/m".into();
+    cfg2.router.roles = cfg2.roles.clone();
+    cfg2.limits.daily_budget_micros = Some(1);
+    cfg2.cache.enabled = false;
+    cfg2.router.cache.enabled = false;
+    let err = state.swap_config(&cfg2).expect_err("swap must be rejected");
+    assert!(err.contains("VIBE_ROUTER_TEST_UNSET_ADMIN_KEY_4A"), "{err}");
+
+    // Nothing moved: old keys still verify, new ones do not, and
+    // registry / roles / budget / cache are exactly as before.
+    assert!(state.auth.lock().verify(Some("old-key")));
+    assert!(!state.auth.lock().verify(Some("new-key")));
+    {
+        let admin = state.admin_auth.lock();
+        assert!(admin.as_ref().unwrap().verify(Some("old-admin")));
+        assert!(!admin.as_ref().unwrap().verify(Some("new-admin")));
+    }
+    assert_eq!(
+        state
+            .roles
+            .read()
+            .as_ref()
+            .unwrap()
+            .boss
+            .as_ref()
+            .unwrap()
+            .model,
+        "good/m"
+    );
+    let mut ids = state.registry.provider_ids();
+    ids.sort();
+    assert_eq!(ids, vec!["bad".to_string(), "good".to_string()]);
+    assert!(!state.budget.over_budget(), "budget cap must not move");
+    assert!(state.cache_enabled(), "cache flag must not move");
+    let (status, cache) = ask("old-key").await;
+    assert_eq!(status, 200, "old key still serves after rejected swap");
+    assert_eq!(
+        cache.as_deref(),
+        Some("HIT"),
+        "rejected swap must not purge"
+    );
+    assert_eq!(ask("new-key").await.0, 401, "new key must not be live");
+
+    // The same reload with a resolvable admin key succeeds and every
+    // component moves together.
+    let mut cfg3 = cfg2.clone();
+    cfg3.server.admin_key_env = vec![];
+    cfg3.server.admin_keys = vec!["new-admin".into()];
+    state.swap_config(&cfg3).expect("swap ok");
+    assert!(!state.auth.lock().verify(Some("old-key")));
+    assert!(state.auth.lock().verify(Some("new-key")));
+    {
+        let admin = state.admin_auth.lock();
+        assert!(admin.as_ref().unwrap().verify(Some("new-admin")));
+        assert!(!admin.as_ref().unwrap().verify(Some("old-admin")));
+    }
+    assert_eq!(
+        state
+            .roles
+            .read()
+            .as_ref()
+            .unwrap()
+            .boss
+            .as_ref()
+            .unwrap()
+            .model,
+        "renamed/m"
+    );
+    assert_eq!(state.registry.provider_ids(), vec!["renamed".to_string()]);
+    assert!(state.budget.over_budget(), "1-micro cap now applies");
+    assert!(!state.cache_enabled(), "cache flag moved");
+    assert_eq!(
+        state.cache.stats().cached_prompts,
+        0,
+        "successful swap purges"
+    );
+}
+
+#[tokio::test]
 async fn disabled_provider_is_not_reregistered_by_catalog_sync() {
     // Regression (batch-1 residual): a disabled runtime provider was
     // removed from the registry, but a later catalog sync could

@@ -77,11 +77,27 @@ CREATE TABLE IF NOT EXISTS usage (
     error_code         TEXT,
     unpriced           INTEGER NOT NULL DEFAULT 0
 );
+"#;
+
+/// Indexes are applied only after [`migrate_schema`] has validated
+/// (and, for the additive columns, repaired) the tables: creating
+/// `idx_usage_role` against a usage table that lacks `role` would
+/// otherwise fail with a bare "no such column" before the migration
+/// could name the real problem.
+const SCHEMA_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_usage_ts       ON usage (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_provider ON usage (provider);
 CREATE INDEX IF NOT EXISTS idx_usage_model    ON usage (served_model);
 CREATE INDEX IF NOT EXISTS idx_usage_role     ON usage (role);
 "#;
+
+/// Schema version stamped into `PRAGMA user_version` once the
+/// additive migration (columns + unpriced backfill) has completed.
+/// Version 0 is every database written before stamping existed —
+/// including ones where the columns were added but the backfill
+/// failed or never ran, which is exactly what the stamp lets the
+/// next open retry. Bump when a future migration must run once.
+const SCHEMA_VERSION: i64 = 1;
 
 /// Bounded writer queue. The sync `append` path uses `try_send` so a response
 /// never blocks on disk; the async path applies backpressure via `send`.
@@ -148,9 +164,7 @@ impl SqliteStore {
             conn.pragma_update(None, "synchronous", "NORMAL")
                 .map_err(|e| BackendError::Query(e.to_string()))?;
         }
-        conn.execute_batch(SCHEMA)
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        migrate_usage_columns(&conn);
+        apply_schema(&conn)?;
 
         let persisted_rates = load_persisted_rates(&conn)?;
         let conn = Arc::new(Mutex::new(conn));
@@ -199,10 +213,7 @@ impl SqliteStore {
             // rates cache was loaded from the empty pre-hydration
             // store. Re-apply the additive schema and reload the
             // cache from the hydrated rows.
-            mem_conn
-                .execute_batch(SCHEMA)
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-            migrate_usage_columns(&mem_conn);
+            apply_schema(&mem_conn)?;
             let rates = load_persisted_rates(&mem_conn)?;
             *mem.persisted_rates.write() = Arc::new(rates);
         }
@@ -1185,32 +1196,179 @@ fn accumulate(
     }
 }
 
-/// Non-destructive column migrations for databases created before
-/// `cached` / `error_code` / `unpriced`. When `unpriced` is newly
-/// added, historical rows are backfilled best-effort: a non-cached row
-/// with tokens but zero cost was almost certainly unpriced (a stated
-/// zero price is indistinguishable in old rows and may be counted —
-/// new rows carry the exact flag from pricing time).
-fn migrate_usage_columns(conn: &rusqlite::Connection) {
-    let _ = conn.execute(
-        "ALTER TABLE usage ADD COLUMN cached INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE usage ADD COLUMN error_code TEXT", []);
-    if conn
-        .execute(
-            "ALTER TABLE usage ADD COLUMN unpriced INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .is_ok()
-    {
-        let _ = conn.execute(
+/// Create any missing tables, migrate/validate what is there, then
+/// create indexes. Every step propagates its error: opening a store
+/// whose schema cannot accept writes must fail at open, loudly,
+/// instead of coming up healthy and silently losing every row.
+fn apply_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
+    conn.execute_batch(SCHEMA)
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    migrate_schema(conn)?;
+    conn.execute_batch(SCHEMA_INDEXES)
+        .map_err(|e| BackendError::Query(e.to_string()))
+}
+
+/// One column of a table, as `PRAGMA table_info` reports it.
+struct ColumnInfo {
+    name: String,
+    not_null: bool,
+    has_default: bool,
+    primary_key: bool,
+}
+
+fn table_columns(conn: &rusqlite::Connection, table: &str) -> BackendResult<Vec<ColumnInfo>> {
+    // `table` is always one of this module's own literals.
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ColumnInfo {
+                name: r.get(1)?,
+                not_null: r.get::<_, i64>(3)? != 0,
+                has_default: r.get::<_, Option<String>>(4)?.is_some(),
+                primary_key: r.get::<_, i64>(5)? != 0,
+            })
+        })
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| BackendError::Query(e.to_string()))
+}
+
+/// Columns this build requires to already exist. `cached` /
+/// `error_code` / `unpriced` are deliberately absent from the usage
+/// list: they are the additive migration below, so an old table
+/// lacking them is repaired, while a table missing a core column is
+/// incompatible and refused.
+const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
+    ("providers", &["id", "payload"]),
+    ("combos", &["name", "payload"]),
+    ("aliases", &["alias", "target"]),
+    ("proxies", &["id", "payload"]),
+    ("rates", &["model", "prompt_micros", "completion_micros"]),
+    (
+        "usage",
+        &[
+            "id",
+            "ts",
+            "requested_model",
+            "served_model",
+            "provider",
+            "combo",
+            "status",
+            "streamed",
+            "prompt_tokens",
+            "completion_tokens",
+            "usage_estimated",
+            "latency_ms",
+            "failovers",
+            "cost_micros",
+            "role",
+        ],
+    ),
+];
+
+/// Additive usage columns for databases created before they existed,
+/// with the exact DDL the current schema declares.
+const ADDITIVE_USAGE_COLUMNS: &[(&str, &str)] = &[
+    ("cached", "INTEGER NOT NULL DEFAULT 0"),
+    ("error_code", "TEXT"),
+    ("unpriced", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+/// Validate the existing schema and run the one-time additive
+/// migration, stamping `PRAGMA user_version` when it completes.
+///
+/// The old migration swallowed every ALTER error and backfilled
+/// only when its `unpriced` ALTER had just succeeded, so a failed
+/// backfill was never retried and an incompatible table opened fine
+/// and lost writes. Now: core columns are checked against
+/// `table_info` and a missing one refuses the open; only a
+/// duplicate-column race (a concurrent opener added it first) is
+/// ignored, every other ALTER error propagates; and the backfill
+/// runs whenever the version stamp is absent — column already
+/// present or not — so a crash or failure between ALTER and UPDATE
+/// is retried on the next open, while a stamped database never
+/// re-backfills rows that carry the exact flag from pricing time.
+///
+/// Backfill heuristic, unchanged: a non-cached row with tokens but
+/// zero cost was almost certainly unpriced. A stated zero price is
+/// indistinguishable in rows written before the stamp existed and
+/// may be counted — that ambiguity is inherent to the old rows, and
+/// the stamp bounds it to the one migration pass.
+fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    if version > SCHEMA_VERSION {
+        return Err(BackendError::Query(format!(
+            "database schema user_version {version} is newer than this build \
+             supports ({SCHEMA_VERSION}); refusing to open rather than mangle it"
+        )));
+    }
+
+    for (table, required) in REQUIRED_COLUMNS {
+        let columns = table_columns(conn, table)?;
+        let missing: Vec<&str> = required
+            .iter()
+            .copied()
+            .filter(|col| !columns.iter().any(|c| c.name == *col))
+            .collect();
+        if !missing.is_empty() {
+            return Err(BackendError::Query(format!(
+                "incompatible database schema: table `{table}` is missing \
+                 column(s) {}; refusing to open rather than lose writes",
+                missing.join(", ")
+            )));
+        }
+        if *table == "usage" {
+            // An unknown NOT NULL column with no default (e.g. from a
+            // newer schema sharing this file) would reject every
+            // insert this build makes; refuse instead of losing rows.
+            let known = |name: &str| {
+                required.contains(&name)
+                    || ADDITIVE_USAGE_COLUMNS.iter().any(|(col, _)| *col == name)
+            };
+            for col in &columns {
+                if !known(&col.name) && col.not_null && !col.has_default && !col.primary_key {
+                    return Err(BackendError::Query(format!(
+                        "incompatible database schema: table `usage` has unknown \
+                         NOT NULL column `{}` with no default; refusing to open \
+                         rather than lose writes",
+                        col.name
+                    )));
+                }
+            }
+        }
+    }
+
+    let usage_columns = table_columns(conn, "usage")?;
+    for (col, ddl) in ADDITIVE_USAGE_COLUMNS {
+        if usage_columns.iter().any(|c| c.name == *col) {
+            continue;
+        }
+        match conn.execute(&format!("ALTER TABLE usage ADD COLUMN {col} {ddl}"), []) {
+            Ok(_) => {}
+            // A concurrent opener added it between the check and the
+            // ALTER: the column exists, which is all we need. Every
+            // other failure is real and propagates.
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            Err(e) => return Err(BackendError::Query(e.to_string())),
+        }
+    }
+
+    if version < SCHEMA_VERSION {
+        conn.execute(
             "UPDATE usage SET unpriced = 1
              WHERE cached = 0 AND cost_micros = 0
                AND (prompt_tokens + completion_tokens) > 0",
             [],
-        );
+        )
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(|e| BackendError::Query(e.to_string()))?;
     }
+    Ok(())
 }
 
 fn existing_provider(conn: &rusqlite::Connection, id: &str) -> Option<Provider> {
@@ -1946,6 +2104,252 @@ mod tests {
             1,
             "unpriced count is persisted, not an in-memory counter"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Write a raw fixture database at `path`, replacing any leftover
+    /// from a previous failed run (temp dirs are keyed by thread id,
+    /// which repeats across processes).
+    fn raw_fixture(path: &str, ddl_and_rows: &str) {
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{path}{suffix}")).ok();
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(ddl_and_rows).unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_schema_usage_table_migrates_and_backfills() {
+        // Golden old-schema fixture (batch 4a): a usage table from
+        // before `cached` / `error_code` / `unpriced` existed, with a
+        // priced row, an unpriced row (tokens, zero cost), and a
+        // zero-token cache-hit row. Opening must add the columns,
+        // backfill only the unpriced row, stamp user_version, and
+        // keep every read/write surface working.
+        let (path, dir) = temp_db("old-schema");
+        raw_fixture(
+            &path,
+            "CREATE TABLE usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL, requested_model TEXT NOT NULL,
+                served_model TEXT NOT NULL, provider TEXT NOT NULL,
+                combo TEXT, status INTEGER NOT NULL, streamed INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                usage_estimated INTEGER NOT NULL, latency_ms INTEGER NOT NULL,
+                failovers INTEGER NOT NULL, cost_micros INTEGER NOT NULL DEFAULT 0,
+                role TEXT
+            );
+            INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                streamed, prompt_tokens, completion_tokens, usage_estimated,
+                latency_ms, failovers, cost_micros, role) VALUES
+                (1700000001, 'p/m1', 'p/m1', 'p', 200, 0, 10, 5, 0, 42, 0, 500, 'chat'),
+                (1700000002, 'p/m2', 'p/m2', 'p', 200, 0, 10, 5, 0, 42, 0, 0, NULL),
+                (1700000003, 'p/m1', 'p/m1', 'p', 200, 0, 0, 0, 0, 1, 0, 0, NULL);",
+        );
+        let store = SqliteStore::open(&path).await.unwrap();
+        let rows = store.recent(10).unwrap();
+        assert_eq!(rows.len(), 3);
+        let by_model = |m: &str| {
+            rows.iter()
+                .find(|r| r.record.served_model == m && r.record.prompt_tokens > 0)
+                .unwrap()
+        };
+        assert!(!by_model("p/m1").record.unpriced, "priced row stays priced");
+        assert_eq!(by_model("p/m1").record.cost_micros, 500);
+        assert_eq!(by_model("p/m1").record.role.as_deref(), Some("chat"));
+        assert!(
+            by_model("p/m2").record.unpriced,
+            "zero-cost tokens backfilled"
+        );
+        let zero_token = rows.iter().find(|r| r.record.prompt_tokens == 0).unwrap();
+        assert!(
+            !zero_token.record.unpriced,
+            "zero-token row is not unpriced"
+        );
+        assert!(!zero_token.record.cached, "old rows read cached=false");
+        assert_eq!(zero_token.record.error_code, None);
+        let totals = store.totals().unwrap();
+        assert_eq!(totals.requests, 3);
+        assert_eq!((totals.prompt_tokens, totals.completion_tokens), (20, 10));
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.total_micros, 500);
+        assert_eq!(breakdown.unpriced_rows, 1);
+
+        // Columns exist and the schema version is stamped.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(usage)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for col in ["cached", "error_code", "unpriced"] {
+            assert!(cols.iter().any(|c| c == col), "missing {col}: {cols:?}");
+        }
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(version >= 1, "user_version stamped, got {version}");
+        drop(stmt);
+        drop(conn);
+
+        // New writes succeed on the migrated table, and a stated-free
+        // row (exact unpriced=false) is not flipped by a later reopen:
+        // the backfill runs once, gated by the version stamp.
+        store.set_declared_rates(HashMap::from([(
+            "p/m1".to_string(),
+            Rates {
+                prompt_micros: 0,
+                completion_micros: 0,
+            },
+        )]));
+        store.record_usage(&record("p/m1")).await.unwrap();
+        store.flush().await;
+        assert_eq!(store.recent(10).unwrap().len(), 4);
+        assert!(!store.recent(1).unwrap()[0].record.unpriced);
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(
+            reopened.get_cost_breakdown().await.unwrap().unpriced_rows,
+            1,
+            "reopen must not re-backfill exact rows"
+        );
+        assert!(!reopened.recent(1).unwrap()[0].record.unpriced);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unpriced_backfill_retries_when_column_exists_but_unstamped() {
+        // Regression (batch 4a): the old migration backfilled only
+        // when its ALTER had just succeeded and swallowed every
+        // error, so a backfill that failed (or a crash between ALTER
+        // and UPDATE) was never retried — the column existed with
+        // every row reading priced. With no version stamp, opening
+        // must run the backfill.
+        let (path, dir) = temp_db("backfill-retry");
+        raw_fixture(
+            &path,
+            "CREATE TABLE usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL, requested_model TEXT NOT NULL,
+                served_model TEXT NOT NULL, provider TEXT NOT NULL,
+                combo TEXT, status INTEGER NOT NULL, streamed INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                usage_estimated INTEGER NOT NULL, latency_ms INTEGER NOT NULL,
+                failovers INTEGER NOT NULL, cost_micros INTEGER NOT NULL DEFAULT 0,
+                role TEXT, cached INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT, unpriced INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                streamed, prompt_tokens, completion_tokens, usage_estimated,
+                latency_ms, failovers, cost_micros) VALUES
+                (1700000001, 'p/m1', 'p/m1', 'p', 200, 0, 10, 5, 0, 42, 0, 500),
+                (1700000002, 'p/m2', 'p/m2', 'p', 200, 0, 10, 5, 0, 42, 0, 0);",
+        );
+        let store = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(store.get_cost_breakdown().await.unwrap().unpriced_rows, 1);
+        let rows = store.recent(10).unwrap();
+        let unpriced = rows
+            .iter()
+            .find(|r| r.record.served_model == "p/m2")
+            .unwrap();
+        assert!(unpriced.record.unpriced, "backfill retried on open");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn incompatible_usage_schema_fails_open_loudly() {
+        // Regression (batch 4a): a usage table missing a core column
+        // opened fine and then silently lost every write. Open must
+        // refuse, naming the missing column.
+        for (name, missing) in [("no-role", "role"), ("no-requested", "requested_model")] {
+            let (path, dir) = temp_db(name);
+            let columns = [
+                "id INTEGER PRIMARY KEY AUTOINCREMENT",
+                "ts INTEGER NOT NULL",
+                "requested_model TEXT NOT NULL",
+                "served_model TEXT NOT NULL",
+                "provider TEXT NOT NULL",
+                "combo TEXT",
+                "status INTEGER NOT NULL",
+                "streamed INTEGER NOT NULL",
+                "prompt_tokens INTEGER NOT NULL",
+                "completion_tokens INTEGER NOT NULL",
+                "usage_estimated INTEGER NOT NULL",
+                "latency_ms INTEGER NOT NULL",
+                "failovers INTEGER NOT NULL",
+                "cost_micros INTEGER NOT NULL DEFAULT 0",
+                "role TEXT",
+                "cached INTEGER NOT NULL DEFAULT 0",
+                "error_code TEXT",
+                "unpriced INTEGER NOT NULL DEFAULT 0",
+            ]
+            .into_iter()
+            .filter(|c| !c.starts_with(missing))
+            .collect::<Vec<_>>()
+            .join(", ");
+            raw_fixture(&path, &format!("CREATE TABLE usage ({columns});"));
+            let err = SqliteStore::open_sync(&path)
+                .err()
+                .unwrap_or_else(|| panic!("open must reject usage missing {missing}"));
+            assert!(
+                err.to_string().contains(missing),
+                "error names the missing column {missing}: {err}"
+            );
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn future_user_version_fails_open_loudly() {
+        // A database stamped by a newer schema must not be opened
+        // (and mangled) by this build.
+        let (path, dir) = temp_db("future-version");
+        raw_fixture(&path, "PRAGMA user_version = 999;");
+        let err = SqliteStore::open_sync(&path)
+            .err()
+            .expect("open must reject a future schema version");
+        assert!(err.to_string().contains("999"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn old_shape_provider_and_combo_payloads_round_trip() {
+        // Payloads written before newer fields existed (no enabled /
+        // format / auth_scheme / model metadata / combo timestamps)
+        // must read back with honest defaults and survive a re-save.
+        let (path, dir) = temp_db("old-payloads");
+        raw_fixture(
+            &path,
+            "CREATE TABLE providers (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE combos (name TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             INSERT INTO providers VALUES
+                ('oldp', '{\"id\":\"oldp\",\"base_url\":\"https://old.test/v1\",\"api_keys\":[\"k\"],\"models\":[{\"id\":\"m1\"}]}');
+             INSERT INTO combos VALUES
+                ('oldc', '{\"name\":\"oldc\",\"models\":[\"oldp/m1\"]}');",
+        );
+        let store = SqliteStore::open(&path).await.unwrap();
+        let providers = store.get_providers().await.unwrap();
+        assert_eq!(providers.len(), 1);
+        let p = &providers[0];
+        assert_eq!(p.id, "oldp");
+        assert!(p.enabled, "absent enabled reads as enabled");
+        assert_eq!(p.format, "openai");
+        assert_eq!(p.auth_scheme, "Bearer");
+        assert_eq!(p.models.len(), 1);
+        assert_eq!(p.models[0].id, "m1");
+        assert_eq!(p.models[0].price_micros, None, "absent price is unknown");
+        assert_eq!(store.list_providers().unwrap().len(), 1);
+        let combos = store.get_combos().await.unwrap();
+        assert_eq!(combos.len(), 1);
+        assert_eq!(combos[0].models, vec!["oldp/m1".to_string()]);
+        assert_eq!(store.list_combos().unwrap().len(), 1);
+
+        store.save_provider(p).await.unwrap();
+        store.save_combo(&combos[0]).await.unwrap();
+        assert_eq!(store.get_providers().await.unwrap()[0], *p);
+        let combo = &store.get_combos().await.unwrap()[0];
+        assert_eq!(combo.name, "oldc");
+        assert_eq!(combo.models, vec!["oldp/m1".to_string()]);
         std::fs::remove_dir_all(dir).ok();
     }
 }
