@@ -889,6 +889,209 @@ async fn provider_editor_round_trip_via_api() {
 }
 
 #[tokio::test]
+async fn disabled_runtime_provider_is_not_routed_or_advertised_until_reenabled() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.allow_local_upstreams = true;
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let post_provider = |enabled: Option<bool>| {
+        let c = c.clone();
+        let base = base.clone();
+        let url = mock.url();
+        async move {
+            let mut body = serde_json::json!({
+                "id": "dyn-off",
+                "base_url": url,
+                "models": [{"id": "dyn-model"}],
+            });
+            if let Some(enabled) = enabled {
+                body["enabled"] = serde_json::json!(enabled);
+            }
+            c.post(format!("{base}/api/providers"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let model_ids = |c: reqwest::Client, base: String| async move {
+        let v: serde_json::Value = c
+            .get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let listed_enabled = |c: reqwest::Client, base: String| async move {
+        let v: serde_json::Value = c
+            .get(format!("{base}/api/providers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "dyn-off")
+            .map(|p| p["enabled"].clone())
+    };
+
+    // Created disabled: persisted and visible as disabled to the
+    // operator, but neither advertised nor routed.
+    assert_eq!(post_provider(Some(false)).await.status(), 201);
+    assert!(
+        !model_ids(c.clone(), base.clone())
+            .await
+            .contains(&"dyn-off/dyn-model".to_string()),
+        "disabled provider must not be advertised in /v1/models"
+    );
+    assert_eq!(
+        listed_enabled(c.clone(), base.clone()).await,
+        Some(serde_json::json!(false)),
+        "operator must see the disabled provider and its state"
+    );
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "disabled provider must not route");
+
+    // An update that does not mention `enabled` preserves the
+    // stored disable instead of resurrecting the provider.
+    assert_eq!(post_provider(None).await.status(), 201);
+    assert!(
+        !model_ids(c.clone(), base.clone())
+            .await
+            .contains(&"dyn-off/dyn-model".to_string()),
+        "enabled-absent update must keep the provider disabled"
+    );
+
+    // Re-enabled: advertised, listed enabled, and serving.
+    assert_eq!(post_provider(Some(true)).await.status(), 201);
+    assert!(model_ids(c.clone(), base.clone())
+        .await
+        .contains(&"dyn-off/dyn-model".to_string()));
+    assert_eq!(
+        listed_enabled(c.clone(), base.clone()).await,
+        Some(serde_json::json!(true))
+    );
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Disabling a live provider deregisters it immediately.
+    assert_eq!(post_provider(Some(false)).await.status(), 201);
+    assert!(
+        !model_ids(c.clone(), base.clone())
+            .await
+            .contains(&"dyn-off/dyn-model".to_string()),
+        "disabling a live provider must stop advertising it"
+    );
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+#[tokio::test]
+async fn disabled_runtime_provider_stays_disabled_across_restart_restore() {
+    use vibe_router_storage::{RuntimeModel, RuntimeProvider};
+
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let path = std::env::temp_dir().join(format!(
+        "vibe-router-disabled-restore-{}.sqlite",
+        std::process::id()
+    ));
+    let path_str = path.to_string_lossy().to_string();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
+    }
+    let mut cfg = AppConfig::minimal();
+    cfg.storage.sqlite_path = path_str.clone();
+    cfg.server.auto_discover_proxies = false;
+
+    let stored = |id: &str, enabled: Option<bool>| RuntimeProvider {
+        id: id.into(),
+        display_name: None,
+        base_url: mock.url(),
+        format: None,
+        auth_scheme: None,
+        auth_secret: None,
+        api_keys: vec![],
+        key_strategy: None,
+        headers: vec![],
+        models: vec![RuntimeModel {
+            id: "m".into(),
+            name: None,
+            context: None,
+            max_output: None,
+            effort_levels: None,
+            supports_tools: None,
+            supports_vision: None,
+            free: None,
+            price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
+        }],
+        passthrough: false,
+        enabled,
+        last_health_check: None,
+    };
+
+    {
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        state
+            .store
+            .upsert_provider(&stored("off-prov", Some(false)))
+            .unwrap();
+        state
+            .store
+            .upsert_provider(&stored("on-prov", Some(true)))
+            .unwrap();
+    }
+    // "Restart": a fresh state over the same store restores only the
+    // enabled provider into the live registry.
+    let state = AppState::build(&cfg, None).await.expect("state rebuilds");
+    assert!(
+        state.registry.provider("off-prov").is_none(),
+        "disabled provider must not be restored into the registry"
+    );
+    assert!(state.registry.provider("on-prov").is_some());
+    let ids: Vec<String> = vibe_router_core::ModelRegistry::list(&*state.registry)
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert!(!ids.contains(&"off-prov/m".to_string()));
+    assert!(ids.contains(&"on-prov/m".to_string()));
+    drop(state);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
+    }
+}
+
+#[tokio::test]
 async fn api_status_returns_full_json_payload() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
@@ -1189,6 +1392,78 @@ async fn assignment_endpoint_honors_explicit_roles_config() {
     assert_eq!(v["roles"]["code"]["model"], "resilient");
     assert_eq!(v["roles"]["code"]["recommended_ticket_size"], "M");
     assert_eq!(v["roles"]["code"]["context_window"], 128000);
+}
+
+#[tokio::test]
+async fn assignment_empty_registry_reports_unavailable_not_ready() {
+    // No providers at all: the heuristic falls back to a placeholder
+    // model name, but health has never heard of it — that must read
+    // as unavailable, not as a ready flagship.
+    let (base, _state) = spawn_server(&AppConfig::minimal()).await;
+    let resp = client()
+        .get(format!("{base}/v1/assignment"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    for role in ["boss", "code", "debug", "chat"] {
+        assert_eq!(
+            v["roles"][role]["status"], "unavailable",
+            "{role} on an empty registry must not claim ready"
+        );
+    }
+    assert_eq!(v["offline_fallback_recommended"], true);
+}
+
+#[tokio::test]
+async fn assignment_nonexistent_configured_models_report_unavailable() {
+    // A configured role pointing at a model that does not exist, and
+    // a combo whose members do not exist, are unavailable — while a
+    // combo with one real member stays ready (the ghost member is
+    // ignored, not counted as ready on its own).
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.combos.push(ComboConfig {
+        name: "ghost-chain".into(),
+        description: None,
+        models: vec!["ghost/a".into(), "ghost/b".into()],
+    });
+    cfg.combos.push(ComboConfig {
+        name: "mixed-chain".into(),
+        description: None,
+        models: vec!["ghost/a".into(), "good/m".into()],
+    });
+    cfg.router.combos = cfg.combos.clone();
+    let role = |model: &str| {
+        Some(vibe_router_config::RoleConfig {
+            model: model.into(),
+            class: None,
+            context_window: None,
+            recommended_ticket_size: None,
+        })
+    };
+    cfg.roles = Some(vibe_router_config::RolesConfig {
+        boss: role("ghost/nope"),
+        code: role("ghost-chain"),
+        debug: role("mixed-chain"),
+        chat: role("good/m"),
+    });
+    cfg.router.roles = cfg.roles.clone();
+
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .get(format!("{base}/v1/assignment"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["roles"]["boss"]["status"], "unavailable");
+    assert_eq!(v["roles"]["code"]["status"], "unavailable");
+    assert_eq!(v["roles"]["debug"]["status"], "ready");
+    assert_eq!(v["roles"]["chat"]["status"], "ready");
+    assert_eq!(v["offline_fallback_recommended"], true);
 }
 
 #[tokio::test]

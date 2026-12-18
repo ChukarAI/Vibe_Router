@@ -76,15 +76,25 @@ fn is_leap_year(year: i64) -> bool {
 
 /// Query the live health status of a model (either a combo or a single model)
 /// without consuming rate-limit tokens (uses `health.peek`).
+///
+/// Existence is checked before health: `health.peek` reports `Ready`
+/// for a model it has never seen, so an unresolvable name (empty
+/// registry placeholder, configured role pointing nowhere, combo
+/// member whose provider is gone) would otherwise fabricate a
+/// "ready" assignment. Combo members that do not resolve are
+/// ignored; a combo with no resolvable member is unavailable.
 pub fn get_model_status(model_str: &str, state: &AppState) -> String {
+    // An alias has no health of its own; report its target's.
+    let resolved = state.registry.resolve_alias(model_str);
+    let model_str = resolved.as_str();
     if let Some(combo) = state.registry.combo(model_str) {
-        if combo.models.is_empty() {
-            return "unavailable".to_string();
-        }
         let mut any_ready = false;
         let mut any_rate_limited = false;
         let mut any_cooling = false;
         for m in &combo.models {
+            if state.registry.resolve(m).is_err() {
+                continue;
+            }
             match state.health.peek(m) {
                 Usability::Ready => {
                     any_ready = true;
@@ -107,6 +117,8 @@ pub fn get_model_status(model_str: &str, state: &AppState) -> String {
         } else {
             "unavailable".to_string()
         }
+    } else if state.registry.resolve(model_str).is_err() {
+        "unavailable".to_string()
     } else {
         match state.health.peek(model_str) {
             Usability::Ready => "ready".to_string(),

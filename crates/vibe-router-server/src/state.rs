@@ -480,6 +480,13 @@ impl AppState {
             });
         }
         for rp in store.list_providers().unwrap_or_default() {
+            // Disabled providers stay stored but unregistered:
+            // restoring them would resurrect routing the operator
+            // explicitly turned off.
+            if rp.enabled == Some(false) {
+                tracing::info!(provider = %rp.id, "runtime provider disabled; not restored");
+                continue;
+            }
             let p_cfg = provider_from_runtime(&rp);
             registry.set_runtime_provider(vibe_router_providers::build_provider(&p_cfg));
         }

@@ -29,7 +29,10 @@
 //!   * **`daily-free`** is upserted as a runtime combo from the resolvable
 //!     legacy chain, OpenRouter free models, keyless endpoints, and
 //!     auto-registered `providers_catalog` models (stated truly free
-//!     under the qualifying condition), with a `free` alias when unset.
+//!     under the qualifying condition), with a `free` alias when unset —
+//!     but only while the catalog owns the name. An operator
+//!     config-file or runtime `daily-free` combo is never clobbered
+//!     or removed by a sync (an empty chain included).
 //!
 //! Config remains the source of truth for auth and endpoints; the catalog only
 //! fills in model metadata and free-tier chains. Reads are snapshot reads, so a
@@ -649,6 +652,16 @@ pub struct CatalogTracked {
     daily_provider_models: Vec<String>,
     daily_keyless: Vec<String>,
     daily_catalog: Vec<String>,
+    /// True while the runtime `daily-free` combo is this sync's
+    /// own writing. The combo is not persisted, so a restart
+    /// starts unowned and any runtime combo found then is the
+    /// operator's (restored from storage) — never clobbered.
+    daily_free_owned: bool,
+    /// The exact combo this sync last wrote, so an operator
+    /// overwrite of a catalog-created `daily-free` is detected
+    /// (existing combo differs) and ownership ends instead of
+    /// the next sync clobbering the operator's chain.
+    daily_free_written: Option<Combo>,
 }
 
 impl CatalogTracked {
@@ -1482,19 +1495,71 @@ pub async fn sync_remote_catalog(
             key(a).cmp(&key(b)).then_with(|| ia.cmp(ib))
         });
         let chain: Vec<String> = chain.into_iter().map(|(_, entry)| entry).collect();
-        // Combo + alias publish in one rebuild.
-        let _batch = registry.batch();
-        if chain.is_empty() {
-            registry.remove_runtime_combo(DAILY_FREE_COMBO);
+        // Ownership gate: `daily-free` is only this sync's to
+        // write while no operator combo owns the name. A
+        // config-file combo wins outright; an operator runtime
+        // combo (authored via API/dashboard, or an overwrite of
+        // a catalog-created combo) ends catalog ownership. The
+        // catalog combo is not persisted, so after a restart any
+        // runtime `daily-free` present is the operator's.
+        let existing_runtime = registry.runtime_combo(DAILY_FREE_COMBO);
+        let operator_runtime = match &existing_runtime {
+            None => false,
+            Some(existing) => {
+                !tracked.daily_free_owned || tracked.daily_free_written.as_ref() != Some(existing)
+            }
+        };
+        if operator_runtime {
+            // Takeover (or never ours): relinquish and leave the
+            // operator's combo exactly as authored, empty chain
+            // or not.
+            if tracked.daily_free_owned {
+                tracing::info!(
+                    combo = DAILY_FREE_COMBO,
+                    "operator combo took over daily-free; catalog ownership ended"
+                );
+            } else {
+                tracing::info!(
+                    combo = DAILY_FREE_COMBO,
+                    "operator runtime combo owns daily-free; catalog sync skipping it"
+                );
+            }
+            tracked.daily_free_owned = false;
+            tracked.daily_free_written = None;
+        } else if registry.is_file_combo(DAILY_FREE_COMBO) {
+            tracing::info!(
+                combo = DAILY_FREE_COMBO,
+                "config-file combo owns daily-free; catalog sync skipping it"
+            );
+            // Drop a catalog runtime shadow left from before the
+            // file combo appeared, or it would keep masking the
+            // operator's chain forever.
+            if tracked.daily_free_owned && existing_runtime.is_some() {
+                let _batch = registry.batch();
+                registry.remove_runtime_combo(DAILY_FREE_COMBO);
+            }
+            tracked.daily_free_owned = false;
+            tracked.daily_free_written = None;
         } else {
-            registry.set_runtime_combo(Combo {
-                name: DAILY_FREE_COMBO.to_string(),
-                description: Some("Auto-generated from the remote catalog".to_string()),
-                models: chain,
-                strategy: Default::default(),
-            });
-            if registry.get_alias(FREE_ALIAS).is_none() {
-                registry.set_alias(FREE_ALIAS, DAILY_FREE_COMBO);
+            // Combo + alias publish in one rebuild.
+            let _batch = registry.batch();
+            if chain.is_empty() {
+                registry.remove_runtime_combo(DAILY_FREE_COMBO);
+                tracked.daily_free_owned = false;
+                tracked.daily_free_written = None;
+            } else {
+                let combo = Combo {
+                    name: DAILY_FREE_COMBO.to_string(),
+                    description: Some("Auto-generated from the remote catalog".to_string()),
+                    models: chain,
+                    strategy: Default::default(),
+                };
+                registry.set_runtime_combo(combo.clone());
+                tracked.daily_free_owned = true;
+                tracked.daily_free_written = Some(combo);
+                if registry.get_alias(FREE_ALIAS).is_none() {
+                    registry.set_alias(FREE_ALIAS, DAILY_FREE_COMBO);
+                }
             }
         }
     }

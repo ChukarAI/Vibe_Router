@@ -1274,11 +1274,29 @@ pub async fn api_cache_purge(State(state): State<Arc<AppState>>) -> Response {
 pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
     let registry = state.registry.clone();
     let health = state.health.snapshot();
+    // Stored runtime providers carry the operator's enabled flag;
+    // disabled ones are not in the registry at all (they must not
+    // route or be advertised), so the list merges both sources or
+    // a disabled provider would be invisible and un-re-enableable.
+    let stored = state.store.list_providers().unwrap_or_default();
+    let stored_enabled: HashMap<&str, Option<bool>> = stored
+        .iter()
+        .map(|rp| (rp.id.as_str(), rp.enabled))
+        .collect();
     let mut out = Vec::new();
     for id in registry.provider_ids() {
         let Some(p) = registry.provider(&id) else {
             continue;
         };
+        // A file provider always serves (config has no enabled
+        // flag); a runtime registration serves unless explicitly
+        // disabled in storage.
+        let enabled = registry.is_file_provider(&p.id)
+            || stored_enabled
+                .get(p.id.as_str())
+                .copied()
+                .flatten()
+                .unwrap_or(true);
         let models: Vec<Value> = p
             .models
             .iter()
@@ -1299,8 +1317,38 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
             "base_url": p.transport.base_url,
             "from_file": registry.is_file_provider(&p.id),
             "passthrough": p.passthrough,
+            "enabled": enabled,
             "key_count": p.key_pool.total_keys(),
             "healthy_keys": p.key_pool.healthy_keys(),
+            "models": models,
+        }));
+    }
+    // Disabled runtime providers: stored but deliberately absent
+    // from the registry. List them (enabled: false) so the
+    // operator can see and re-enable them; models report health
+    // "unknown" because nothing is serving them.
+    for rp in &stored {
+        if rp.enabled != Some(false)
+            || registry.is_file_provider(&rp.id)
+            || registry.provider(&rp.id).is_some()
+        {
+            continue;
+        }
+        let built = vibe_router_providers::build_provider(&crate::state::provider_from_runtime(rp));
+        let models: Vec<Value> = rp
+            .models
+            .iter()
+            .map(|m| json!({"id": m.id, "health": "unknown"}))
+            .collect();
+        out.push(json!({
+            "id": rp.id,
+            "display_name": built.display_name,
+            "base_url": rp.base_url,
+            "from_file": false,
+            "passthrough": rp.passthrough,
+            "enabled": false,
+            "key_count": built.key_pool.total_keys(),
+            "healthy_keys": 0,
             "models": models,
         }));
     }
@@ -1470,18 +1518,37 @@ pub async fn api_provider_create(
         last_health_check: None,
     };
 
+    // Effective enabled: explicit input wins, an absent field
+    // preserves the stored value (the store's upsert does the
+    // same), and a brand-new provider defaults to enabled.
+    let stored_enabled = state
+        .store
+        .list_providers()
+        .unwrap_or_default()
+        .iter()
+        .find(|p| p.id == id)
+        .and_then(|p| p.enabled);
+    let enabled = input.enabled.or(stored_enabled).unwrap_or(true);
+
     // Persist first; only publish to the live registry once durable, so a
     // storage failure surfaces as a real error instead of a phantom 201.
     if let Err(e) = state.store.upsert_provider(&rp) {
         return persistence_error(&e.to_string());
     }
-    let p_cfg = crate::state::provider_from_runtime(&rp);
-    let config_provider = vibe_router_providers::build_provider(&p_cfg);
-    state.registry.set_runtime_provider(config_provider);
+    // A disabled provider is stored but never registered: it must
+    // not route or be advertised until re-enabled. Disabling a
+    // live provider deregisters it immediately.
+    if enabled {
+        let p_cfg = crate::state::provider_from_runtime(&rp);
+        let config_provider = vibe_router_providers::build_provider(&p_cfg);
+        state.registry.set_runtime_provider(config_provider);
+    } else {
+        state.registry.remove_runtime_provider(&id);
+    }
     // Runtime declarations may state prices; pricing must see them.
     state.refresh_declared_rates();
     state.cache.purge();
-    tracing::info!(provider = %id, "runtime provider saved");
+    tracing::info!(provider = %id, enabled, "runtime provider saved");
     (
         StatusCode::CREATED,
         Json(json!({"id": id, "status": "saved"})),

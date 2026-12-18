@@ -2,9 +2,9 @@
 //! served by the loopback mock upstream; provider base URLs inside the feed are
 //! public hosts that are never actually contacted (registration only).
 
-use vibe_router_config::schema::{AuthConfig, ModelConfig, ProviderConfig};
+use vibe_router_config::schema::{AuthConfig, ComboConfig, ModelConfig, ProviderConfig};
 use vibe_router_config::AppConfig;
-use vibe_router_core::{Auth, ModelRegistry, SecretRef, WireFormat};
+use vibe_router_core::{Auth, Combo, ModelRegistry, SecretRef, WireFormat};
 
 use crate::catalog::{sync_remote_catalog, CatalogTracked};
 use crate::mock::{MockUpstream, Reply};
@@ -2097,4 +2097,292 @@ async fn integer_price_micros_and_stated_latency_ingest_in_all_shapes() {
     assert_eq!(tf.free, Some(true));
     assert_eq!(tf.stated_latency_p50_ms, Some(150));
     assert_eq!(tf.stated_samples, Some(9));
+}
+
+// ---------------------------------------------------------- daily-free ownership
+
+/// Feed whose chain resolves to `catpub/m1`, then an empty-chain feed.
+fn daily_free_feeds() -> Vec<Reply> {
+    vec![
+        Reply::Json(
+            200,
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                     "models":[{"id":"m1"},{"id":"m2"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            })
+            .to_string(),
+        ),
+        Reply::Json(
+            200,
+            serde_json::json!({"providers": [], "daily_free_chain": []}).to_string(),
+        ),
+    ]
+}
+
+/// Config with an operator provider `mine/own` (no daily-free combo).
+fn mine_cfg() -> AppConfig {
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "mine",
+        "https://mine.example/v1/chat/completions",
+        "env:MINE_KEY",
+        vec!["own"],
+    )];
+    cfg
+}
+
+#[tokio::test]
+async fn file_combo_daily_free_survives_catalog_sync_and_empty_chain() {
+    let mut cfg = mine_cfg();
+    cfg.combos = vec![ComboConfig {
+        name: "daily-free".into(),
+        description: Some("operator chain".into()),
+        models: vec!["mine/own".into()],
+    }];
+    let registry = Registry::from_config(&cfg);
+    let mock = MockUpstream::sequence(daily_free_feeds()).await;
+    let client = reqwest::Client::new();
+    let mut tracked = CatalogTracked::default();
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("sync ok");
+    let combo = registry.combo("daily-free").expect("file combo present");
+    assert_eq!(
+        combo.models,
+        vec!["mine/own".to_string()],
+        "catalog must not clobber a config-file daily-free combo"
+    );
+    assert!(
+        !registry
+            .runtime_combo_names()
+            .contains(&"daily-free".to_string()),
+        "catalog must not shadow the file combo with a runtime one"
+    );
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("empty-chain sync ok");
+    assert_eq!(
+        registry.combo("daily-free").expect("still present").models,
+        vec!["mine/own".to_string()],
+        "an empty chain must not remove the operator's file combo"
+    );
+}
+
+#[tokio::test]
+async fn operator_runtime_combo_daily_free_survives_sync_and_empty_chain() {
+    let registry = Registry::from_config(&mine_cfg());
+    registry.set_runtime_combo(Combo::new("daily-free", vec!["mine/own".into()]));
+    let mock = MockUpstream::sequence(daily_free_feeds()).await;
+    let client = reqwest::Client::new();
+    let mut tracked = CatalogTracked::default();
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("sync ok");
+    assert_eq!(
+        registry.combo("daily-free").expect("present").models,
+        vec!["mine/own".to_string()],
+        "catalog must not clobber an operator-authored runtime daily-free"
+    );
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("empty-chain sync ok");
+    assert_eq!(
+        registry
+            .combo("daily-free")
+            .expect("empty chain must not remove operator combo")
+            .models,
+        vec!["mine/own".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn catalog_owned_daily_free_still_updates_and_removes() {
+    let feeds = vec![
+        Reply::Json(
+            200,
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                     "models":[{"id":"m1"},{"id":"m2"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            })
+            .to_string(),
+        ),
+        Reply::Json(
+            200,
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                     "models":[{"id":"m1"},{"id":"m2"}]}
+                ],
+                "daily_free_chain": ["catpub/m2"]
+            })
+            .to_string(),
+        ),
+        Reply::Json(
+            200,
+            serde_json::json!({"providers": [], "daily_free_chain": []}).to_string(),
+        ),
+    ];
+    let registry = empty_registry();
+    let mock = MockUpstream::sequence(feeds).await;
+    let client = reqwest::Client::new();
+    let mut tracked = CatalogTracked::default();
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("first sync");
+    assert_eq!(
+        registry.combo("daily-free").expect("created").models,
+        vec!["catpub/m1".to_string()]
+    );
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("second sync");
+    assert_eq!(
+        registry.combo("daily-free").expect("updated").models,
+        vec!["catpub/m2".to_string()],
+        "catalog-owned daily-free must keep following the feed"
+    );
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("empty sync");
+    assert!(
+        registry.combo("daily-free").is_none(),
+        "empty chain removes the catalog-owned combo"
+    );
+}
+
+#[tokio::test]
+async fn operator_takeover_of_catalog_daily_free_ends_catalog_ownership() {
+    // The catalog creates daily-free; the operator then overwrites it
+    // with their own chain. Later syncs (including an empty chain)
+    // must not clobber or remove the operator's version.
+    let registry = Registry::from_config(&mine_cfg());
+    let mut feeds = daily_free_feeds();
+    feeds.insert(
+        1,
+        Reply::Json(
+            200,
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                     "models":[{"id":"m1"},{"id":"m2"}]}
+                ],
+                "daily_free_chain": ["catpub/m2"]
+            })
+            .to_string(),
+        ),
+    );
+    let mock = MockUpstream::sequence(feeds).await;
+    let client = reqwest::Client::new();
+    let mut tracked = CatalogTracked::default();
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("catalog creates daily-free");
+    assert_eq!(
+        registry.combo("daily-free").expect("created").models,
+        vec!["catpub/m1".to_string()]
+    );
+
+    registry.set_runtime_combo(Combo::new("daily-free", vec!["mine/own".into()]));
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("sync after takeover");
+    assert_eq!(
+        registry.combo("daily-free").expect("present").models,
+        vec!["mine/own".to_string()],
+        "operator takeover must end catalog ownership"
+    );
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("empty-chain sync after takeover");
+    assert_eq!(
+        registry
+            .combo("daily-free")
+            .expect("empty chain must not remove taken-over combo")
+            .models,
+        vec!["mine/own".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn file_combo_daily_free_added_after_catalog_runtime_unmasks_on_sync() {
+    // Catalog runtime daily-free exists; the operator then declares
+    // daily-free in the config file (hot reload). The next sync must
+    // drop the catalog runtime shadow so the file combo serves.
+    let registry = Registry::from_config(&mine_cfg());
+    // Second feed still carries a non-empty chain: an empty chain
+    // would remove the runtime combo anyway and prove nothing.
+    let feeds = vec![
+        Reply::Json(
+            200,
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                     "models":[{"id":"m1"},{"id":"m2"}]}
+                ],
+                "daily_free_chain": ["catpub/m1"]
+            })
+            .to_string(),
+        ),
+        Reply::Json(
+            200,
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                     "models":[{"id":"m1"},{"id":"m2"}]}
+                ],
+                "daily_free_chain": ["catpub/m2"]
+            })
+            .to_string(),
+        ),
+    ];
+    let mock = MockUpstream::sequence(feeds).await;
+    let client = reqwest::Client::new();
+    let mut tracked = CatalogTracked::default();
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("catalog creates daily-free");
+    assert_eq!(
+        registry.combo("daily-free").expect("created").models,
+        vec!["catpub/m1".to_string()]
+    );
+
+    let mut cfg = mine_cfg();
+    cfg.combos = vec![ComboConfig {
+        name: "daily-free".into(),
+        description: Some("operator chain".into()),
+        models: vec!["mine/own".into()],
+    }];
+    registry.reload(&cfg);
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("sync after file combo appears");
+    assert_eq!(
+        registry.combo("daily-free").expect("file combo").models,
+        vec!["mine/own".to_string()],
+        "file daily-free must not stay shadowed by the catalog runtime combo"
+    );
+    assert!(
+        !registry
+            .runtime_combo_names()
+            .contains(&"daily-free".to_string()),
+        "catalog runtime shadow must be dropped"
+    );
 }

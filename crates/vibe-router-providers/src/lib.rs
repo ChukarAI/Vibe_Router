@@ -560,6 +560,15 @@ impl Registry {
         }
     }
 
+    /// The runtime-layer combo for `name`, whether or not a file
+    /// combo of the same name exists underneath it. Ownership
+    /// checks (catalog daily-free) must look here, not at
+    /// [`Registry::combo`]: the merged view cannot tell an
+    /// operator runtime combo from a file combo it shadows.
+    pub fn runtime_combo(&self, name: &str) -> Option<Combo> {
+        self.runtime.read().get(name).cloned()
+    }
+
     /// Combos authored at runtime rather than in the config file.
     pub fn runtime_combo_names(&self) -> Vec<String> {
         let mut names: Vec<_> = self.runtime.read().keys().cloned().collect();
