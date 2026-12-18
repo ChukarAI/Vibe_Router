@@ -76,24 +76,42 @@ pub trait StorageBackend: Send + Sync {
     /// Returns the cost in micro-dollars that was stored, so the caller
     /// can echo the same figure in telemetry headers.
     async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64>;
+
+    /// Aggregate metrics over all recorded history. Counts, token
+    /// sums, costs, and mean latency are exact even after raw rows
+    /// past the retention window have been folded into the rollup;
+    /// latency percentiles are exact while no folded row
+    /// contributes (and the raw table is small), and otherwise
+    /// report the histogram bucket bound containing the rank.
     async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary>;
 
     /// Per-model measured aggregates over the trailing `window` of
     /// recorded usage, keyed by addressable id. Only models with at
     /// least one non-cached recorded outcome in the window appear.
+    /// Reads raw rows only: retention never folds rows younger than
+    /// 48 hours, so the trailing-24h window this serves is always
+    /// complete; a window reaching past the retention cutoff would
+    /// silently cover only the raw remainder.
     async fn get_model_usage_aggregates(
         &self,
         window: Duration,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>>;
 
     /// Recorded spend in micro-dollars since `since_unix_secs`
-    /// (inclusive), summed over stored usage rows. This is priced
+    /// (inclusive), summed over stored raw usage rows. Retention
+    /// never folds rows younger than 48 hours, so the UTC-day
+    /// budget window this serves is always complete; a `since`
+    /// older than the retention cutoff covers only the raw
+    /// remainder (all-history cost lives in
+    /// [`Self::get_cost_breakdown`]). This is priced
     /// spend only: rows with no matching rate stored cost 0 and are
     /// genuinely unpriced, not free — the daily-budget gate reads
     /// exactly this figure and nothing is fabricated to fill the gap.
     async fn get_spend_micros_since(&self, since_unix_secs: i64) -> BackendResult<u64>;
 
     // -- cost --------------------------------------------------------------
+    /// Cost breakdown over all recorded history, exact after
+    /// retention folding (rollup sums + raw sums).
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown>;
 
     /// Per-million-token rates, keyed by `provider/model` or a bare model id.

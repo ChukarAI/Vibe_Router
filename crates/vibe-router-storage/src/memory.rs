@@ -3,6 +3,14 @@
 //! The default when `storage.sqlite_path` is empty, and the fixture every
 //! store test uses so it can assert against a known, deterministic starting
 //! state.
+//!
+//! Retention parity: there is no rollup here. The bounded ring
+//! ([`MAX_ROWS`]) is already stricter than the SQLite retention
+//! window — rows past the ring are gone and `totals` covers only
+//! what the ring holds. That lossiness is acceptable precisely
+//! because nothing here survives a restart; the server always runs
+//! the SQLite store (even for `:memory:`), which folds expired rows
+//! into its rollup and keeps aggregates exact forever.
 
 use std::collections::VecDeque;
 

@@ -62,7 +62,7 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - `server.auto_combos` (default on) generates same-model combos across providers; `server.combo_latency_ordering` (opt-in) orders combo candidates by measured p50 latency. `strategy.stream_total_timeout_ms` optionally caps one stream's total lifetime.
   - Per-model stated metadata — `supports_vision`, `supports_tools`, `effort_levels`, `free`, `price_micros`, `tier`, `quality_score`, `quality_source` — is advertised on `GET /v1/models`; omitted means unknown, never guessed from the model id. Only an explicit `supports_vision = false` lets the capability filter skip a model for image requests.
 - **Unified Storage**:
-  - A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`), so every request is recorded exactly once and priced from one persisted rate table.
+  - A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`, `usage_rollup`), so every request is recorded exactly once and priced from one persisted rate table. Raw usage rows fold into the per-day rollup after `storage.usage_retention_days` (default 90; `0` keeps forever), keeping aggregates exact without unbounded growth.
 
 ---
 

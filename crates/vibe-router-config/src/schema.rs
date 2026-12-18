@@ -298,6 +298,17 @@ impl RouterConfig {
                 "strategy.stream_total_timeout_ms must be > 0 when set (omit it to disable the cap)",
             ));
         }
+        if let Some(days) = self.storage.usage_retention_days {
+            // 0 is keep-forever, documented above. The ceiling is a
+            // typo guard (a century of raw rows is keep-forever with
+            // extra steps) and keeps the cutoff arithmetic far from
+            // overflow.
+            if days > 36_500 {
+                return Err(ConfigError::invalid(
+                    "storage.usage_retention_days must be <= 36500 (0 = keep raw usage rows forever)",
+                ));
+            }
+        }
         if l.daily_budget_micros == Some(0) {
             return Err(ConfigError::invalid(
                 "limits.daily_budget_micros must be > 0 when set (omit it to disable the cap)",
@@ -645,6 +656,16 @@ pub struct StorageConfig {
     /// SQLite path for usage rows and runtime state. Empty disables persistence.
     #[serde(default = "default_db_path")]
     pub sqlite_path: String,
+    /// Raw usage-row retention in days. Rows older than this are
+    /// folded into a per-day rollup (counts, tokens, and costs stay
+    /// exact forever; only per-row detail and exact latency
+    /// percentiles age out). Absent = 90 days; `0` = keep raw rows
+    /// forever. Whatever is set, rows younger than 48 hours and
+    /// the newest 5,000 rows are never folded, so the daily budget
+    /// and trailing-24h aggregates always read complete raw data.
+    /// Applies on config reload without a restart.
+    #[serde(default)]
+    pub usage_retention_days: Option<u32>,
 }
 
 fn default_db_path() -> String {
@@ -655,6 +676,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             sqlite_path: default_db_path(),
+            usage_retention_days: None,
         }
     }
 }
@@ -1425,6 +1447,25 @@ id = "gpt-plain:free"
         let toml = format!("[limits]\ndaily_budget_micros = 5000000\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert_eq!(cfg.limits.daily_budget_micros, Some(5_000_000));
+    }
+
+    #[test]
+    fn usage_retention_days_defaults_parses_and_validates() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(
+            cfg.storage.usage_retention_days, None,
+            "absent = storage default (90 days)"
+        );
+        for (toml_value, expected) in [("0", Some(0)), ("30", Some(30)), ("36500", Some(36_500))] {
+            let toml =
+                format!("[storage]\nusage_retention_days = {toml_value}\n{MINIMAL_PROVIDER}");
+            let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+            assert_eq!(cfg.storage.usage_retention_days, expected);
+        }
+        // 0 is keep-forever, not an error; absurd values are a typo.
+        let toml = format!("[storage]\nusage_retention_days = 36501\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("century-plus retention is a typo");
+        assert!(err.to_string().contains("usage_retention_days"), "{err}");
     }
 
     #[test]

@@ -14,10 +14,33 @@
 //! portable mode opens `:memory:`, hydrates once from disk, and snapshots back
 //! atomically (temp file + rename) on a timer and at shutdown — zero flash wear
 //! during traffic.
+//!
+//! # Usage retention and the rollup
+//!
+//! Raw `usage` rows are kept for a bounded window (default 90 days;
+//! see [`SqliteStore::set_usage_retention_days`]). The writer thread
+//! periodically folds expired rows into `usage_rollup` — one row per
+//! UTC day × provider × served model × combo × role — and deletes the
+//! raw rows in the same transaction, in bounded batches. Counts,
+//! token sums, and costs in the rollup are exact, so `totals`,
+//! `get_usage_metrics`, and `get_cost_breakdown` (rollup sums + raw
+//! sums) never change when a prune runs. Latency percentiles are the
+//! one approximation: the rollup stores a fixed-bucket histogram, so
+//! once any pruned row contributes, p50/p95/p99 report the upper
+//! bound of the bucket containing the rank instead of the exact
+//! sample (the mean stays exact — the rollup keeps the latency sum).
+//! With no rollup contribution and at most
+//! `EXACT_LATENCY_MAX_ROWS` raw rows, percentiles are exact.
+//!
+//! Two guards bound every prune regardless of configuration: rows
+//! younger than 48 hours are never folded (the UTC-day budget spend
+//! and the trailing-24h model aggregates read raw rows), and the
+//! newest 5,000 rows are always kept raw (so `recent` never empties
+//! on a quiet router).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -77,27 +100,145 @@ CREATE TABLE IF NOT EXISTS usage (
     error_code         TEXT,
     unpriced           INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS usage_rollup (
+    day                INTEGER NOT NULL,
+    provider           TEXT    NOT NULL,
+    served_model       TEXT    NOT NULL,
+    combo              TEXT    NOT NULL DEFAULT '',
+    role               TEXT    NOT NULL DEFAULT '',
+    requests           INTEGER NOT NULL DEFAULT 0,
+    succeeded          INTEGER NOT NULL DEFAULT 0,
+    failed             INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens      INTEGER NOT NULL DEFAULT 0,
+    completion_tokens  INTEGER NOT NULL DEFAULT 0,
+    cost_micros        INTEGER NOT NULL DEFAULT 0,
+    priced_cost_micros INTEGER NOT NULL DEFAULT 0,
+    estimated_sum      INTEGER NOT NULL DEFAULT 0,
+    estimated_rows     INTEGER NOT NULL DEFAULT 0,
+    unpriced_rows      INTEGER NOT NULL DEFAULT 0,
+    streamed_sum       INTEGER NOT NULL DEFAULT 0,
+    failovers          INTEGER NOT NULL DEFAULT 0,
+    latency_sum_ms     INTEGER NOT NULL DEFAULT 0,
+    h0 INTEGER NOT NULL DEFAULT 0,
+    h1 INTEGER NOT NULL DEFAULT 0,
+    h2 INTEGER NOT NULL DEFAULT 0,
+    h3 INTEGER NOT NULL DEFAULT 0,
+    h4 INTEGER NOT NULL DEFAULT 0,
+    h5 INTEGER NOT NULL DEFAULT 0,
+    h6 INTEGER NOT NULL DEFAULT 0,
+    h7 INTEGER NOT NULL DEFAULT 0,
+    h8 INTEGER NOT NULL DEFAULT 0,
+    h9 INTEGER NOT NULL DEFAULT 0,
+    h10 INTEGER NOT NULL DEFAULT 0,
+    h11 INTEGER NOT NULL DEFAULT 0,
+    h12 INTEGER NOT NULL DEFAULT 0,
+    h13 INTEGER NOT NULL DEFAULT 0,
+    h14 INTEGER NOT NULL DEFAULT 0,
+    h15 INTEGER NOT NULL DEFAULT 0,
+    h16 INTEGER NOT NULL DEFAULT 0,
+    h17 INTEGER NOT NULL DEFAULT 0,
+    h18 INTEGER NOT NULL DEFAULT 0,
+    h19 INTEGER NOT NULL DEFAULT 0,
+    h20 INTEGER NOT NULL DEFAULT 0,
+    h21 INTEGER NOT NULL DEFAULT 0,
+    h22 INTEGER NOT NULL DEFAULT 0,
+    h23 INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, provider, served_model, combo, role)
+);
 "#;
 
 /// Indexes are applied only after [`migrate_schema`] has validated
-/// (and, for the additive columns, repaired) the tables: creating
-/// `idx_usage_role` against a usage table that lacks `role` would
-/// otherwise fail with a bare "no such column" before the migration
-/// could name the real problem.
+/// (and, for the additive columns, repaired) the tables, so a
+/// migration problem is named by the migration instead of surfacing
+/// as a bare index error.
+///
+/// One index serves every raw-window query: `ts` for the budget
+/// spend, trailing-window aggregates, and retention prune, with
+/// `cost_micros` riding along so the spend sum is a covering-index
+/// scan. The old per-dimension indexes (provider / served_model /
+/// role) were used by no query — every aggregate groups the whole
+/// table or the rollup — and cost ~37% of the footprint; schema
+/// version 2 drops them.
 const SCHEMA_INDEXES: &str = r#"
-CREATE INDEX IF NOT EXISTS idx_usage_ts       ON usage (ts DESC);
-CREATE INDEX IF NOT EXISTS idx_usage_provider ON usage (provider);
-CREATE INDEX IF NOT EXISTS idx_usage_model    ON usage (served_model);
-CREATE INDEX IF NOT EXISTS idx_usage_role     ON usage (role);
+CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 "#;
 
 /// Schema version stamped into `PRAGMA user_version` once the
-/// additive migration (columns + unpriced backfill) has completed.
-/// Version 0 is every database written before stamping existed —
-/// including ones where the columns were added but the backfill
-/// failed or never ran, which is exactly what the stamp lets the
-/// next open retry. Bump when a future migration must run once.
-const SCHEMA_VERSION: i64 = 1;
+/// migrations below have completed. Version 0 is every database
+/// written before stamping existed — including ones where the
+/// additive columns were added but the unpriced backfill failed or
+/// never ran, which is exactly what the stamp lets the next open
+/// retry. Version 1 added the columns + backfill; version 2 adds
+/// the `usage_rollup` table and drops the unused per-dimension
+/// usage indexes in favour of the covering `(ts, cost_micros)`
+/// index. Bump when a future migration must run once.
+const SCHEMA_VERSION: i64 = 2;
+
+/// Default raw-usage retention: rows older than this are folded
+/// into the rollup by the writer thread.
+pub const DEFAULT_USAGE_RETENTION_DAYS: u32 = 90;
+
+/// Hard floor on the prune cutoff: rows younger than 48 hours are
+/// never folded, whatever the configured retention (or a skewed
+/// clock) says. The UTC-day budget spend (up to 24h back) and the
+/// trailing-24h model aggregates read raw rows only.
+const RETENTION_FLOOR_SECS: i64 = 48 * 60 * 60;
+
+/// The newest this many raw rows are always kept, however old, so
+/// `recent` never empties on a quiet router.
+const KEEP_NEWEST_ROWS: i64 = 5_000;
+
+/// Rows folded per prune transaction. Each batch holds the
+/// connection mutex only for its own fold+delete, so a huge backlog
+/// never stalls the dashboard behind one giant transaction.
+const PRUNE_BATCH_ROWS: i64 = 5_000;
+
+/// Batches per explicit prune call: a bound on one call's work.
+const PRUNE_MAX_BATCHES: usize = 1_000;
+
+/// Batches per writer-thread prune check (100k rows). Smaller: the
+/// writer is not receiving while it prunes, and a multi-million-row
+/// backlog must not fill the usage queue behind one check — the
+/// hourly / per-1,000-inserts cadence keeps draining it.
+const PRUNE_WRITER_MAX_BATCHES: usize = 20;
+
+/// Writer-thread prune cadence: hourly, or every this many usage
+/// inserts, whichever comes first. The first check is one interval
+/// (or that many inserts) after open, never at open itself — the
+/// server applies the configured retention right after opening, and
+/// a prune must not race ahead of it with the default.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const PRUNE_EVERY_INSERTS: u64 = 1_000;
+
+/// At or below this many raw rows (and with no rollup contribution)
+/// latency percentiles are computed exactly from the samples;
+/// above it — or once the rollup contributes — they come from the
+/// fixed-bucket histogram, so a dashboard poll never materializes
+/// an unbounded latency vector.
+const EXACT_LATENCY_MAX_ROWS: u64 = 10_000;
+
+/// Latency histogram bucket upper bounds in milliseconds,
+/// log-spaced. Bucket `i` counts samples in `(bound[i-1], bound[i]]`
+/// (bucket 0 is `<= bound[0]`, including any corrupt negative); the
+/// final bucket `h23` is the overflow above the last bound. A
+/// histogram percentile reports the containing bucket's upper bound
+/// — an overestimate by less than the bucket width — except in the
+/// overflow bucket, where it reports the last bound (an
+/// underestimate: the true sample was slower than 300s).
+const LATENCY_BUCKET_BOUNDS_MS: [i64; 23] = [
+    1, 2, 5, 10, 25, 50, 100, 150, 250, 400, 600, 1_000, 1_500, 2_500, 4_000, 6_000, 10_000,
+    15_000, 25_000, 40_000, 60_000, 120_000, 300_000,
+];
+
+/// Outcome of one retention prune.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsagePruneReport {
+    /// Raw rows folded into the rollup and deleted.
+    pub pruned_rows: u64,
+    /// The cutoff applied (`ts` strictly below this was eligible),
+    /// or `None` when retention is keep-forever and nothing ran.
+    pub cutoff_ts: Option<i64>,
+}
 
 /// Bounded writer queue. The sync `append` path uses `try_send` so a response
 /// never blocks on disk; the async path applies backpressure via `send`.
@@ -133,6 +274,10 @@ pub struct SqliteStore {
     /// operator rate, then declared price, then the embedded
     /// frontier default.
     declared_rates: RwLock<Arc<HashMap<String, Rates>>>,
+    /// Raw-usage retention in days; 0 = keep forever. Shared with
+    /// the writer thread, which prunes on its cadence; the server
+    /// sets it from config at build and on reload.
+    retention_days: Arc<AtomicI64>,
     path: String,
 }
 
@@ -156,6 +301,23 @@ impl SqliteStore {
         // brief lock contention.
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(|e| BackendError::Query(e.to_string()))?;
+        // Incremental auto-vacuum lets a prune hand freed pages back
+        // to the OS a few at a time. It can only be chosen before
+        // the first table exists — and before `journal_mode=WAL`
+        // writes the header page — so check emptiness and set it
+        // first, on a brand-new database only. An existing database
+        // keeps its mode: the prune's `incremental_vacuum` is then
+        // a no-op and freed pages are reused internally —
+        // reclaiming the file needs a one-off manual `VACUUM` by
+        // the operator, which we never force on startup (it
+        // rewrites the whole file under the connection mutex).
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        if page_count == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+        }
         if !is_memory {
             // WAL: the writer commits without blocking readers. NORMAL sync is
             // the standard WAL pairing; usage rows are analytics, not a ledger.
@@ -168,13 +330,16 @@ impl SqliteStore {
 
         let persisted_rates = load_persisted_rates(&conn)?;
         let conn = Arc::new(Mutex::new(conn));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let retention_days = Arc::new(AtomicI64::new(DEFAULT_USAGE_RETENTION_DAYS as i64));
         let (tx, rx) = mpsc::channel::<Message>(WRITER_CAPACITY);
-        spawn_writer(conn.clone(), rx);
+        spawn_writer(conn.clone(), rx, dirty.clone(), retention_days.clone());
 
         Ok(Self {
             conn,
             tx,
-            dirty: Arc::new(AtomicBool::new(false)),
+            dirty,
+            retention_days,
             snapshot_lock: Arc::new(Mutex::new(())),
             persisted_rates: RwLock::new(Arc::new(persisted_rates)),
             declared_rates: RwLock::new(Arc::new(HashMap::new())),
@@ -231,6 +396,49 @@ impl SqliteStore {
 
     fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Set the raw-usage retention window. `Some(days)` folds rows
+    /// older than `days` into the rollup on the writer thread's
+    /// prune cadence (hourly or every 1,000 inserts); `None` and
+    /// `Some(0)` both mean keep raw rows forever. Whatever is set,
+    /// rows younger than 48 hours and the newest 5,000 rows are
+    /// never folded. Takes effect at the next prune check — the
+    /// server calls this at build and on every config reload, so a
+    /// retention change never needs a restart.
+    pub fn set_usage_retention_days(&self, days: Option<u32>) {
+        self.retention_days
+            .store(days.unwrap_or(0) as i64, Ordering::Relaxed);
+    }
+
+    /// The configured retention: `None` = keep forever.
+    pub fn usage_retention_days(&self) -> Option<u32> {
+        match self.retention_days.load(Ordering::Relaxed) {
+            days if days > 0 => Some(days as u32),
+            _ => None,
+        }
+    }
+
+    /// Run one retention prune now, as of `now_secs` (epoch
+    /// seconds). The writer thread calls the same code on its
+    /// cadence; this entry point exists for tests and operators.
+    /// Fold-then-delete per batch in one transaction, so a crash
+    /// mid-prune can neither double-count nor lose a row: either
+    /// the batch is fully in the rollup and gone from raw, or it
+    /// is untouched.
+    pub fn prune_expired_usage_at(&self, now_secs: i64) -> BackendResult<UsagePruneReport> {
+        prune_expired_usage(
+            &self.conn,
+            &self.dirty,
+            self.retention_days.load(Ordering::Relaxed),
+            now_secs,
+            PRUNE_MAX_BATCHES,
+        )
+    }
+
+    /// [`Self::prune_expired_usage_at`] as of the wall clock.
+    pub fn prune_expired_usage(&self) -> BackendResult<UsagePruneReport> {
+        self.prune_expired_usage_at(now_secs())
     }
 
     /// Wait until every record queued so far is committed. Tests and graceful
@@ -424,186 +632,194 @@ impl SqliteStore {
         }
     }
 
+    /// Aggregate metrics over all recorded history: rollup sums +
+    /// raw sums in a single query, so a dashboard poll costs one
+    /// pass over the (retention-bounded) raw table plus the small
+    /// rollup — never a materialized latency vector. Counts, sums,
+    /// costs, and the mean latency are exact forever; percentiles
+    /// are exact only while no rollup row contributes and the raw
+    /// table is small (see the module docs), and otherwise report
+    /// the histogram bucket bound containing the rank.
     async fn usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
         let conn = self.conn.lock();
+        let sql = usage_metrics_sql();
         let mut stmt = conn
-            .prepare(
-                "SELECT COUNT(*),
-                        COALESCE(SUM(status BETWEEN 200 AND 299), 0),
-                        COALESCE(SUM(status >= 400), 0),
-                        COALESCE(SUM(prompt_tokens), 0),
-                        COALESCE(SUM(completion_tokens), 0),
-                        COALESCE(SUM(cost_micros), 0),
-                        COALESCE(SUM(usage_estimated), 0),
-                        COALESCE(SUM(streamed), 0),
-                        COALESCE(SUM(failovers), 0)
-                 FROM usage",
-            )
+            .prepare(&sql)
             .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut summary = stmt
+        let (mut summary, latency_sum, raw_requests, rollup_requests, hist) = stmt
             .query_row([], |r| {
-                Ok(UsageMetricsSummary {
-                    requests: r.get::<_, i64>(0)? as u64,
-                    succeeded: r.get::<_, i64>(1)? as u64,
-                    failed: r.get::<_, i64>(2)? as u64,
-                    prompt_tokens: r.get::<_, i64>(3)? as u64,
-                    completion_tokens: r.get::<_, i64>(4)? as u64,
-                    total_cost_micros: r.get::<_, i64>(5)? as u64,
-                    estimated_rows: r.get::<_, i64>(6)? as u64,
-                    streamed_requests: r.get::<_, i64>(7)? as u64,
-                    failovers: r.get::<_, i64>(8)? as u64,
-                    avg_latency_ms: 0,
-                    p50_latency_ms: 0,
-                    p95_latency_ms: 0,
-                    p99_latency_ms: 0,
-                })
+                let mut hist = [0u64; 24];
+                for (i, bucket) in hist.iter_mut().enumerate() {
+                    *bucket = r.get::<_, i64>(12 + i)? as u64;
+                }
+                Ok((
+                    UsageMetricsSummary {
+                        requests: r.get::<_, i64>(0)? as u64,
+                        succeeded: r.get::<_, i64>(1)? as u64,
+                        failed: r.get::<_, i64>(2)? as u64,
+                        prompt_tokens: r.get::<_, i64>(3)? as u64,
+                        completion_tokens: r.get::<_, i64>(4)? as u64,
+                        total_cost_micros: r.get::<_, i64>(5)? as u64,
+                        estimated_rows: r.get::<_, i64>(6)? as u64,
+                        streamed_requests: r.get::<_, i64>(7)? as u64,
+                        failovers: r.get::<_, i64>(8)? as u64,
+                        avg_latency_ms: 0,
+                        p50_latency_ms: 0,
+                        p95_latency_ms: 0,
+                        p99_latency_ms: 0,
+                    },
+                    r.get::<_, i64>(9)? as u64,
+                    r.get::<_, i64>(10)? as u64,
+                    r.get::<_, i64>(11)? as u64,
+                    hist,
+                ))
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
-
-        let mut latencies: Vec<u64> = {
+        drop(stmt);
+        summary.avg_latency_ms = latency_sum.checked_div(summary.requests).unwrap_or(0);
+        if rollup_requests == 0 && raw_requests > 0 && raw_requests <= EXACT_LATENCY_MAX_ROWS {
+            // Exact percentiles from the samples, bounded by
+            // EXACT_LATENCY_MAX_ROWS so the vector stays small.
             let mut stmt = conn
                 .prepare("SELECT latency_ms FROM usage")
                 .map_err(|e| BackendError::Query(e.to_string()))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, i64>(0).map(|v| v as u64))
+                .query_map([], |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64))
                 .map_err(|e| BackendError::Query(e.to_string()))?;
-            let mut v = Vec::new();
+            let mut latencies = Vec::with_capacity(raw_requests as usize);
             for row in rows {
-                v.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
+                latencies.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
             }
-            v
-        };
-        if !latencies.is_empty() {
             latencies.sort_unstable();
-            summary.avg_latency_ms = latencies.iter().sum::<u64>() / latencies.len() as u64;
             summary.p50_latency_ms = percentile(&latencies, 0.50);
             summary.p95_latency_ms = percentile(&latencies, 0.95);
             summary.p99_latency_ms = percentile(&latencies, 0.99);
+        } else if summary.requests > 0 {
+            summary.p50_latency_ms = hist_percentile(&hist, summary.requests, 0.50);
+            summary.p95_latency_ms = hist_percentile(&hist, summary.requests, 0.95);
+            summary.p99_latency_ms = hist_percentile(&hist, summary.requests, 0.99);
         }
         Ok(summary)
     }
 
+    /// Cost breakdown over all recorded history. The raw part is a
+    /// SQL `GROUP BY` (one grouped row per dimension combination
+    /// crosses into Rust, not every usage row); the rollup part is
+    /// the same grouping over the folded days. Merging the two
+    /// preserves the historical semantics exactly: lines count only
+    /// 2xx rows as `requests` but accumulate tokens, cost, and
+    /// estimated rows from every row, and empty combo/role produce
+    /// no line.
     async fn cost_breakdown(&self) -> BackendResult<CostBreakdown> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT provider, served_model, COALESCE(combo, ''), COALESCE(role, ''), status,
-                        prompt_tokens, completion_tokens, cost_micros, usage_estimated, unpriced
-                 FROM usage",
-            )
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)? as u64,
-                    r.get::<_, i64>(6)? as u64,
-                    r.get::<_, i64>(7)? as u64,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                ))
-            })
-            .map_err(|e| BackendError::Query(e.to_string()))?;
+        // One statement, one snapshot: a prune committing in
+        // another process (CLI reader vs server writer) can never
+        // be half-seen as raw + rollup double-count.
+        let groups: Vec<CostGroup> = {
+            let conn = self.conn.lock();
+            let sql = format!("{COST_GROUPS_RAW_SQL} UNION ALL {COST_GROUPS_ROLLUP_SQL}");
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(CostGroup {
+                        provider: r.get(0)?,
+                        served_model: r.get(1)?,
+                        combo: r.get(2)?,
+                        role: r.get(3)?,
+                        counted_requests: r.get::<_, i64>(4)? as u64,
+                        prompt_tokens: r.get::<_, i64>(5)? as u64,
+                        completion_tokens: r.get::<_, i64>(6)? as u64,
+                        cost_micros: r.get::<_, i64>(7)? as u64,
+                        estimated_rows: r.get::<_, i64>(8)? as u64,
+                        unpriced_rows: r.get::<_, i64>(9)? as u64,
+                        priced_cost_micros: r.get::<_, i64>(10)? as u64,
+                    })
+                })
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let mut groups = Vec::new();
+            for row in rows {
+                groups.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
+            }
+            groups
+        };
 
-        let mut by_provider: BTreeMap<String, CostLine> = BTreeMap::new();
-        let mut by_model: BTreeMap<String, CostLine> = BTreeMap::new();
-        let mut by_combo: BTreeMap<String, CostLine> = BTreeMap::new();
-        let mut by_role: BTreeMap<String, CostLine> = BTreeMap::new();
-        let mut total = 0u64;
-        let mut unpriced_rows = 0u64;
-
-        for row in rows {
-            let (
-                provider,
-                model,
-                combo,
-                role,
-                status,
-                prompt,
-                completion,
-                cost,
-                estimated,
-                unpriced,
-            ) = row.map_err(|e| BackendError::Query(e.to_string()))?;
-            if unpriced != 0 {
-                unpriced_rows += 1;
+        let mut breakdown = CostBreakdown::default();
+        for group in &groups {
+            breakdown.total_micros += group.priced_cost_micros;
+            breakdown.unpriced_rows += group.unpriced_rows;
+            accumulate_group(&mut breakdown.by_provider, &group.provider, group);
+            accumulate_group(&mut breakdown.by_model, &group.served_model, group);
+            if !group.combo.is_empty() {
+                accumulate_group(&mut breakdown.by_combo, &group.combo, group);
             }
-            let counted = (200..300).contains(&status);
-            let priced = cost > 0 || (prompt == 0 && completion == 0);
-            accumulate(
-                &mut by_provider,
-                &provider,
-                counted,
-                prompt,
-                completion,
-                cost,
-                estimated,
-            );
-            accumulate(
-                &mut by_model,
-                &model,
-                counted,
-                prompt,
-                completion,
-                cost,
-                estimated,
-            );
-            if !combo.is_empty() {
-                accumulate(
-                    &mut by_combo,
-                    &combo,
-                    counted,
-                    prompt,
-                    completion,
-                    cost,
-                    estimated,
-                );
-            }
-            if !role.is_empty() {
-                accumulate(
-                    &mut by_role,
-                    &role,
-                    counted,
-                    prompt,
-                    completion,
-                    cost,
-                    estimated,
-                );
-            }
-            if priced {
-                total += cost;
+            if !group.role.is_empty() {
+                accumulate_group(&mut breakdown.by_role, &group.role, group);
             }
         }
-
-        Ok(CostBreakdown {
-            total_micros: total,
-            by_provider,
-            by_model,
-            by_combo,
-            by_role,
-            unpriced_rows,
-        })
+        Ok(breakdown)
     }
 }
 
 /// Spawn the single background writer on the current runtime, or on a dedicated
 /// thread when opened outside one (CLI inspection commands).
-fn spawn_writer(conn: Arc<Mutex<rusqlite::Connection>>, mut rx: mpsc::Receiver<Message>) {
+///
+/// The writer also owns retention pruning: hourly or every
+/// [`PRUNE_EVERY_INSERTS`] usage inserts it folds expired raw rows
+/// into the rollup (see the module docs). Pruning here — not on a
+/// dashboard read, not at open — keeps it off every latency path;
+/// each batch holds the connection mutex only for its own
+/// transaction, exactly like a write.
+fn spawn_writer(
+    conn: Arc<Mutex<rusqlite::Connection>>,
+    mut rx: mpsc::Receiver<Message>,
+    dirty: Arc<AtomicBool>,
+    retention_days: Arc<AtomicI64>,
+) {
     let run = async move {
-        while let Some(msg) = rx.recv().await {
+        let mut inserts_since_prune: u64 = 0;
+        let mut next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
+        loop {
+            let wait = next_prune.saturating_duration_since(tokio::time::Instant::now());
+            let msg = match tokio::time::timeout(wait, rx.recv()).await {
+                Ok(Some(msg)) => Some(msg),
+                Ok(None) => break,
+                Err(_elapsed) => None,
+            };
             match msg {
-                Message::Usage(record) => {
+                Some(Message::Usage(record)) => {
                     if let Err(e) = write_usage(&conn, &record) {
                         tracing::warn!("usage write failed: {e}");
                     }
+                    inserts_since_prune += 1;
+                    if inserts_since_prune < PRUNE_EVERY_INSERTS {
+                        continue;
+                    }
                 }
-                Message::Flush(reply) => {
+                Some(Message::Flush(reply)) => {
                     let _ = reply.send(());
+                    continue;
                 }
+                None => {}
+            }
+            // Hourly tick, or the insert threshold was reached.
+            inserts_since_prune = 0;
+            next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
+            match prune_expired_usage(
+                &conn,
+                &dirty,
+                retention_days.load(Ordering::Relaxed),
+                now_secs(),
+                PRUNE_WRITER_MAX_BATCHES,
+            ) {
+                Ok(report) if report.pruned_rows > 0 => {
+                    tracing::info!(
+                        pruned_rows = report.pruned_rows,
+                        "folded expired usage rows into the rollup"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("usage retention prune failed: {e}"),
             }
         }
     };
@@ -655,16 +871,34 @@ impl UsageStore for SqliteStore {
     }
 
     fn totals(&self) -> StorageResult<Totals> {
+        // Rollup sums + raw sums: identical before and after a
+        // retention prune, by construction.
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare_cached(
-                "SELECT COUNT(*),
-                        COALESCE(SUM(status BETWEEN 200 AND 299), 0),
-                        COALESCE(SUM(status >= 400), 0),
+                "SELECT COALESCE(SUM(requests), 0),
+                        COALESCE(SUM(succeeded), 0),
+                        COALESCE(SUM(failed), 0),
                         COALESCE(SUM(prompt_tokens), 0),
                         COALESCE(SUM(completion_tokens), 0),
-                        COALESCE(SUM(usage_estimated), 0)
-                 FROM usage",
+                        COALESCE(SUM(estimated_sum), 0)
+                 FROM (
+                    SELECT COUNT(*) AS requests,
+                           COALESCE(SUM(status BETWEEN 200 AND 299), 0) AS succeeded,
+                           COALESCE(SUM(status >= 400), 0) AS failed,
+                           COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                           COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                           COALESCE(SUM(usage_estimated), 0) AS estimated_sum
+                    FROM usage
+                    UNION ALL
+                    SELECT COALESCE(SUM(requests), 0),
+                           COALESCE(SUM(succeeded), 0),
+                           COALESCE(SUM(failed), 0),
+                           COALESCE(SUM(prompt_tokens), 0),
+                           COALESCE(SUM(completion_tokens), 0),
+                           COALESCE(SUM(estimated_sum), 0)
+                    FROM usage_rollup
+                 )",
             )
             .map_err(sqlite_err)?;
         stmt.query_row([], |r| {
@@ -1172,28 +1406,335 @@ fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<St
     Ok(out)
 }
 
-fn accumulate(
-    map: &mut BTreeMap<String, CostLine>,
-    key: &str,
-    counted: bool,
-    prompt: u64,
-    completion: u64,
-    cost: u64,
-    estimated: i64,
-) {
+/// One dimension combination of the cost breakdown, already
+/// aggregated in SQL (raw `GROUP BY` or rollup `GROUP BY`).
+struct CostGroup {
+    provider: String,
+    served_model: String,
+    /// `''` when the row had no combo (or an empty one).
+    combo: String,
+    /// `''` when the row had no role (or an empty one).
+    role: String,
+    /// 2xx rows only — the historical `requests` semantics.
+    counted_requests: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost_micros: u64,
+    estimated_rows: u64,
+    unpriced_rows: u64,
+    /// Cost of priced rows (cost > 0, or a zero-token row): the
+    /// breakdown total. Kept separate from `cost_micros` so the
+    /// total stays exact even for a corrupt negative-cost row.
+    priced_cost_micros: u64,
+}
+
+/// Raw cost groups. Positional `GROUP BY` so the coalesced
+/// combo/role expressions group NULL and `''` together.
+const COST_GROUPS_RAW_SQL: &str = "SELECT provider, served_model,
+        COALESCE(combo, ''), COALESCE(role, ''),
+        COALESCE(SUM(status BETWEEN 200 AND 299), 0),
+        COALESCE(SUM(prompt_tokens), 0),
+        COALESCE(SUM(completion_tokens), 0),
+        COALESCE(SUM(cost_micros), 0),
+        COALESCE(SUM(usage_estimated != 0), 0),
+        COALESCE(SUM(unpriced != 0), 0),
+        COALESCE(SUM(CASE WHEN cost_micros > 0
+                           OR (prompt_tokens + completion_tokens) = 0
+                          THEN cost_micros ELSE 0 END), 0)
+ FROM usage GROUP BY 1, 2, 3, 4";
+
+/// The same grouping over the folded rollup days.
+const COST_GROUPS_ROLLUP_SQL: &str = "SELECT provider, served_model, combo, role,
+        COALESCE(SUM(succeeded), 0),
+        COALESCE(SUM(prompt_tokens), 0),
+        COALESCE(SUM(completion_tokens), 0),
+        COALESCE(SUM(cost_micros), 0),
+        COALESCE(SUM(estimated_rows), 0),
+        COALESCE(SUM(unpriced_rows), 0),
+        COALESCE(SUM(priced_cost_micros), 0)
+ FROM usage_rollup GROUP BY 1, 2, 3, 4";
+
+fn accumulate_group(map: &mut BTreeMap<String, CostLine>, key: &str, group: &CostGroup) {
     let line = map.entry(key.to_string()).or_insert_with(|| CostLine {
         key: key.to_string(),
         ..Default::default()
     });
-    if counted {
-        line.requests += 1;
+    line.requests += group.counted_requests;
+    line.prompt_tokens += group.prompt_tokens;
+    line.completion_tokens += group.completion_tokens;
+    line.cost_micros += group.cost_micros;
+    line.estimated_rows += group.estimated_rows;
+}
+
+/// SQL condition for histogram bucket `i` over a raw `latency_ms`.
+fn latency_bucket_condition(bucket: usize) -> String {
+    match bucket {
+        0 => format!("latency_ms <= {}", LATENCY_BUCKET_BOUNDS_MS[0]),
+        i if i < LATENCY_BUCKET_BOUNDS_MS.len() => format!(
+            "latency_ms > {} AND latency_ms <= {}",
+            LATENCY_BUCKET_BOUNDS_MS[i - 1],
+            LATENCY_BUCKET_BOUNDS_MS[i]
+        ),
+        _ => format!(
+            "latency_ms > {}",
+            LATENCY_BUCKET_BOUNDS_MS[LATENCY_BUCKET_BOUNDS_MS.len() - 1]
+        ),
     }
-    line.prompt_tokens += prompt;
-    line.completion_tokens += completion;
-    line.cost_micros += cost;
-    if estimated != 0 {
-        line.estimated_rows += 1;
+}
+
+/// `COALESCE(SUM(CASE WHEN <bucket> THEN 1 ELSE 0 END), 0)` for
+/// every bucket, over raw rows.
+fn latency_hist_raw_exprs() -> Vec<String> {
+    (0..=LATENCY_BUCKET_BOUNDS_MS.len())
+        .map(|bucket| {
+            format!(
+                "COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0)",
+                latency_bucket_condition(bucket)
+            )
+        })
+        .collect()
+}
+
+/// The metrics aggregate: one row of rollup sums + raw sums.
+/// Column order is the contract `usage_metrics` reads:
+/// requests, succeeded, failed, prompt, completion, cost,
+/// estimated_sum, streamed_sum, failovers, latency_sum,
+/// raw_requests, rollup_requests, then the 24 histogram buckets.
+fn usage_metrics_sql() -> String {
+    let raw_hist = latency_hist_raw_exprs()
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| format!("{expr} AS h{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rollup_hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
+        .map(|i| format!("COALESCE(SUM(h{i}), 0) AS h{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let outer_hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
+        .map(|i| format!("COALESCE(SUM(h{i}), 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(succeeded), 0),
+                COALESCE(SUM(failed), 0), COALESCE(SUM(prompt_tokens), 0),
+                COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost_micros), 0),
+                COALESCE(SUM(estimated_sum), 0), COALESCE(SUM(streamed_sum), 0),
+                COALESCE(SUM(failovers), 0), COALESCE(SUM(latency_sum_ms), 0),
+                COALESCE(SUM(raw_requests), 0), COALESCE(SUM(rollup_requests), 0),
+                {outer_hist}
+         FROM (
+            SELECT COUNT(*) AS requests,
+                   COALESCE(SUM(status BETWEEN 200 AND 299), 0) AS succeeded,
+                   COALESCE(SUM(status >= 400), 0) AS failed,
+                   COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                   COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                   COALESCE(SUM(cost_micros), 0) AS cost_micros,
+                   COALESCE(SUM(usage_estimated), 0) AS estimated_sum,
+                   COALESCE(SUM(streamed), 0) AS streamed_sum,
+                   COALESCE(SUM(failovers), 0) AS failovers,
+                   COALESCE(SUM(MAX(latency_ms, 0)), 0) AS latency_sum_ms,
+                   COUNT(*) AS raw_requests,
+                   0 AS rollup_requests,
+                   {raw_hist}
+            FROM usage
+            UNION ALL
+            SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(succeeded), 0),
+                   COALESCE(SUM(failed), 0), COALESCE(SUM(prompt_tokens), 0),
+                   COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost_micros), 0),
+                   COALESCE(SUM(estimated_sum), 0), COALESCE(SUM(streamed_sum), 0),
+                   COALESCE(SUM(failovers), 0), COALESCE(SUM(latency_sum_ms), 0),
+                   0, COALESCE(SUM(requests), 0),
+                   {rollup_hist}
+            FROM usage_rollup
+         )"
+    )
+}
+
+/// Nearest-rank percentile from the latency histogram: the upper
+/// bound of the bucket containing the rank (the last bound for the
+/// overflow bucket). Same rank rule as the exact [`percentile`]:
+/// `round((n - 1) * p)`, zero-based.
+fn hist_percentile(hist: &[u64; 24], total: u64, p: f64) -> u64 {
+    if total == 0 {
+        return 0;
     }
+    let rank = ((total as f64 - 1.0) * p).round() as u64;
+    let mut cumulative = 0u64;
+    for (bucket, count) in hist.iter().enumerate() {
+        cumulative += count;
+        if cumulative > rank {
+            let bound = LATENCY_BUCKET_BOUNDS_MS
+                .get(bucket)
+                .copied()
+                .unwrap_or(LATENCY_BUCKET_BOUNDS_MS[LATENCY_BUCKET_BOUNDS_MS.len() - 1]);
+            return bound.max(0) as u64;
+        }
+    }
+    // Histogram counts sum to `total` by construction; reaching
+    // here means corrupt rollup data. Report the overflow bound
+    // rather than fabricating a sample.
+    LATENCY_BUCKET_BOUNDS_MS[LATENCY_BUCKET_BOUNDS_MS.len() - 1] as u64
+}
+
+/// Fold-then-delete SQL for one prune batch: aggregate the batch
+/// into `usage_rollup` (upserting on the day × dimension key).
+/// Parameters: `?1` cutoff ts (exclusive), `?2` smallest kept id
+/// (exclusive). The day is the UTC day start; the double-modulo
+/// keeps even a corrupt pre-1970 `ts` in its true UTC day.
+/// Positional `GROUP BY` groups NULL and `''` combo/role together.
+fn prune_fold_sql() -> String {
+    let hist = latency_hist_raw_exprs().join(", ");
+    let hist_cols = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
+        .map(|i| format!("h{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut updates = [
+        "requests",
+        "succeeded",
+        "failed",
+        "prompt_tokens",
+        "completion_tokens",
+        "cost_micros",
+        "priced_cost_micros",
+        "estimated_sum",
+        "estimated_rows",
+        "unpriced_rows",
+        "streamed_sum",
+        "failovers",
+        "latency_sum_ms",
+    ]
+    .iter()
+    .map(|col| format!("{col} = usage_rollup.{col} + excluded.{col}"))
+    .collect::<Vec<_>>();
+    updates.extend(
+        (0..=LATENCY_BUCKET_BOUNDS_MS.len())
+            .map(|i| format!("h{i} = usage_rollup.h{i} + excluded.h{i}")),
+    );
+    format!(
+        "INSERT INTO usage_rollup (
+            day, provider, served_model, combo, role, requests, succeeded,
+            failed, prompt_tokens, completion_tokens, cost_micros,
+            priced_cost_micros, estimated_sum, estimated_rows, unpriced_rows,
+            streamed_sum, failovers, latency_sum_ms, {hist_cols})
+         SELECT ts - ((ts % 86400) + 86400) % 86400,
+                provider, served_model, COALESCE(combo, ''), COALESCE(role, ''),
+                COUNT(*),
+                COALESCE(SUM(status BETWEEN 200 AND 299), 0),
+                COALESCE(SUM(status >= 400), 0),
+                COALESCE(SUM(prompt_tokens), 0),
+                COALESCE(SUM(completion_tokens), 0),
+                COALESCE(SUM(cost_micros), 0),
+                COALESCE(SUM(CASE WHEN cost_micros > 0
+                                   OR (prompt_tokens + completion_tokens) = 0
+                                  THEN cost_micros ELSE 0 END), 0),
+                COALESCE(SUM(usage_estimated), 0),
+                COALESCE(SUM(usage_estimated != 0), 0),
+                COALESCE(SUM(unpriced != 0), 0),
+                COALESCE(SUM(streamed), 0),
+                COALESCE(SUM(failovers), 0),
+                COALESCE(SUM(MAX(latency_ms, 0)), 0),
+                {hist}
+         FROM usage
+         WHERE id IN (SELECT id FROM usage
+                      WHERE ts < ?1 AND id < ?2
+                      ORDER BY ts, id LIMIT {PRUNE_BATCH_ROWS})
+         GROUP BY 1, 2, 3, 4, 5
+         ON CONFLICT(day, provider, served_model, combo, role)
+         DO UPDATE SET {}",
+        updates.join(", ")
+    )
+}
+
+/// One retention prune. `retention_days <= 0` is keep-forever.
+/// Otherwise the cutoff is `now - max(retention, 48h)`: the floor
+/// is applied here, in the one place every caller (writer cadence,
+/// explicit entry point) shares, so no configuration or skewed
+/// clock can fold rows the budget/trailing aggregates still read.
+/// The newest [`KEEP_NEWEST_ROWS`] rows are excluded by id — the
+/// same order `recent` reads — however old they are.
+///
+/// Each batch is one transaction (fold, then delete the identical
+/// id set; the connection mutex makes the set identical by
+/// construction) and the mutex is released between batches.
+fn prune_expired_usage(
+    conn: &Mutex<rusqlite::Connection>,
+    dirty: &AtomicBool,
+    retention_days: i64,
+    now_secs: i64,
+    max_batches: usize,
+) -> BackendResult<UsagePruneReport> {
+    if retention_days <= 0 {
+        return Ok(UsagePruneReport::default());
+    }
+    let retention_secs = retention_days
+        .saturating_mul(24 * 60 * 60)
+        .max(RETENTION_FLOOR_SECS);
+    let cutoff = now_secs.saturating_sub(retention_secs);
+    let fold_sql = prune_fold_sql();
+    let mut pruned_rows = 0u64;
+    for _ in 0..max_batches {
+        let deleted = {
+            let mut conn = conn.lock();
+            // Smallest id among the newest KEEP_NEWEST_ROWS; rows
+            // at or above it are never folded. No such row means
+            // the whole table is within the keep window.
+            let keep_from: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM usage ORDER BY id DESC LIMIT 1 OFFSET ?1",
+                    [KEEP_NEWEST_ROWS - 1],
+                    |r| r.get(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let Some(keep_from) = keep_from else {
+                break;
+            };
+            let tx = conn
+                .transaction()
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            tx.execute(&fold_sql, rusqlite::params![cutoff, keep_from])
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let deleted = tx
+                .execute(
+                    &format!(
+                        "DELETE FROM usage
+                         WHERE id IN (SELECT id FROM usage
+                                      WHERE ts < ?1 AND id < ?2
+                                      ORDER BY ts, id LIMIT {PRUNE_BATCH_ROWS})"
+                    ),
+                    rusqlite::params![cutoff, keep_from],
+                )
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            deleted as u64
+        };
+        pruned_rows += deleted;
+        if deleted < PRUNE_BATCH_ROWS as u64 {
+            break;
+        }
+    }
+    if pruned_rows > 0 {
+        // Portable mode must snapshot the folded state.
+        dirty.store(true, Ordering::Relaxed);
+        // Hand freed pages back when the database was created with
+        // incremental auto-vacuum; a no-op otherwise (see
+        // `open_sync`). Best-effort: the fold already committed,
+        // and a vacuum hiccup must not report the prune as failed.
+        let conn = conn.lock();
+        if let Err(e) = conn.execute_batch("PRAGMA incremental_vacuum(1024)") {
+            tracing::warn!("incremental_vacuum after usage prune failed: {e}");
+        }
+    }
+    Ok(UsagePruneReport {
+        pruned_rows,
+        cutoff_ts: Some(cutoff),
+    })
 }
 
 /// Create any missing tables, migrate/validate what is there, then
@@ -1264,6 +1805,53 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
             "failovers",
             "cost_micros",
             "role",
+        ],
+    ),
+    (
+        "usage_rollup",
+        &[
+            "day",
+            "provider",
+            "served_model",
+            "combo",
+            "role",
+            "requests",
+            "succeeded",
+            "failed",
+            "prompt_tokens",
+            "completion_tokens",
+            "cost_micros",
+            "priced_cost_micros",
+            "estimated_sum",
+            "estimated_rows",
+            "unpriced_rows",
+            "streamed_sum",
+            "failovers",
+            "latency_sum_ms",
+            "h0",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "h7",
+            "h8",
+            "h9",
+            "h10",
+            "h11",
+            "h12",
+            "h13",
+            "h14",
+            "h15",
+            "h16",
+            "h17",
+            "h18",
+            "h19",
+            "h20",
+            "h21",
+            "h22",
+            "h23",
         ],
     ),
 ];
@@ -1357,7 +1945,13 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
         }
     }
 
-    if version < SCHEMA_VERSION {
+    if version < 1 {
+        // The unpriced backfill runs exactly once, on the way to
+        // version 1: re-running it at a later version would flip
+        // rows that carry the exact flag from pricing time (a
+        // stated-free row looks identical to a pre-stamp unpriced
+        // one). Gated on the stamp, not on the column existing, so
+        // a crash between ALTER and UPDATE is retried.
         conn.execute(
             "UPDATE usage SET unpriced = 1
              WHERE cached = 0 AND cost_micros = 0
@@ -1365,6 +1959,25 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
             [],
         )
         .map_err(|e| BackendError::Query(e.to_string()))?;
+    }
+    if version < 2 {
+        // Version 2: the rollup table itself is created by SCHEMA
+        // (additive, empty — no row moves at migration time; the
+        // writer's first prune folds what has expired). Drop the
+        // per-dimension indexes no query used; the covering
+        // `(ts, cost_micros)` index is created by SCHEMA_INDEXES
+        // right after this returns. Dropping an index is not data
+        // loss, and IF EXISTS keeps a partial earlier attempt
+        // retryable.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_usage_ts;
+             DROP INDEX IF EXISTS idx_usage_provider;
+             DROP INDEX IF EXISTS idx_usage_model;
+             DROP INDEX IF EXISTS idx_usage_role;",
+        )
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    }
+    if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| BackendError::Query(e.to_string()))?;
     }
@@ -2107,6 +2720,449 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[tokio::test]
+    async fn aggregate_semantics_characterized() {
+        // Characterization (batch 4b, written before the rollup):
+        // the exact shapes totals / usage_metrics / cost_breakdown
+        // must preserve when part of the history lives in the
+        // rollup. Notably: cost lines count only 2xx rows as
+        // `requests` but accumulate tokens/cost/estimated from
+        // *every* row; empty combo/role produce no line; a 3xx row
+        // is neither succeeded nor failed.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let row = |provider: &str,
+                   served: &str,
+                   combo: Option<&str>,
+                   role: Option<&str>,
+                   status: u16,
+                   prompt: u32,
+                   completion: u32,
+                   cost: u64,
+                   latency_ms: u64| UsageRecord {
+            requested_model: served.into(),
+            served_model: served.into(),
+            provider: provider.into(),
+            combo: combo.map(str::to_string),
+            role: role.map(str::to_string),
+            status,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cost_micros: cost,
+            latency: Duration::from_millis(latency_ms),
+            ..UsageRecord::default()
+        };
+        let mut r1 = row(
+            "p1",
+            "p1/m1",
+            Some("chain"),
+            Some("boss"),
+            200,
+            10,
+            5,
+            500,
+            100,
+        );
+        r1.usage_estimated = true;
+        r1.streamed = true;
+        r1.failovers = 2;
+        let mut r2 = row(
+            "p1",
+            "p1/m1",
+            Some("chain"),
+            Some("boss"),
+            500,
+            20,
+            0,
+            300,
+            300,
+        );
+        r2.failovers = 1;
+        let r3 = row("p2", "p2/m2", None, None, 302, 0, 0, 0, 200);
+        let mut r4 = row("p2", "p2/m2", Some(""), Some(""), 200, 7, 3, 0, 400);
+        r4.unpriced = true;
+        for r in [r1, r2, r3, r4] {
+            store.append(r);
+        }
+        store.flush().await;
+
+        let t = store.totals().unwrap();
+        assert_eq!((t.requests, t.succeeded, t.failed), (4, 2, 1));
+        assert_eq!((t.prompt_tokens, t.completion_tokens), (37, 8));
+        assert_eq!(t.estimated_usage_rows, 1);
+
+        let m = store.get_usage_metrics().await.unwrap();
+        assert_eq!((m.requests, m.succeeded, m.failed), (4, 2, 1));
+        assert_eq!((m.prompt_tokens, m.completion_tokens), (37, 8));
+        assert_eq!(m.total_cost_micros, 800);
+        assert_eq!(m.estimated_rows, 1);
+        assert_eq!(m.streamed_requests, 1);
+        assert_eq!(m.failovers, 3);
+        assert_eq!(m.avg_latency_ms, 250);
+        // Nearest-rank over [100, 200, 300, 400]: rank round(3*p).
+        assert_eq!(
+            (m.p50_latency_ms, m.p95_latency_ms, m.p99_latency_ms),
+            (300, 400, 400)
+        );
+
+        let b = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(b.total_micros, 800);
+        assert_eq!(b.unpriced_rows, 1);
+        let p1 = &b.by_provider["p1"];
+        assert_eq!(p1.requests, 1, "only the 2xx row counts as a request");
+        assert_eq!((p1.prompt_tokens, p1.completion_tokens), (30, 5));
+        assert_eq!(p1.cost_micros, 800, "failed row cost still accumulates");
+        assert_eq!(p1.estimated_rows, 1);
+        let p2 = &b.by_provider["p2"];
+        assert_eq!(p2.requests, 1, "3xx is not a counted request");
+        assert_eq!((p2.prompt_tokens, p2.completion_tokens), (7, 3));
+        assert_eq!(b.by_model["p1/m1"].cost_micros, p1.cost_micros);
+        assert_eq!(b.by_model["p1/m1"].requests, p1.requests);
+        assert_eq!(b.by_model["p2/m2"].prompt_tokens, p2.prompt_tokens);
+        assert_eq!(b.by_combo.len(), 1, "empty combo produces no line");
+        assert_eq!(b.by_combo["chain"].requests, 1);
+        assert_eq!(b.by_combo["chain"].cost_micros, 800);
+        assert_eq!(b.by_role.len(), 1, "empty role produces no line");
+        assert_eq!(b.by_role["boss"].cost_micros, 800);
+    }
+
+    // -- retention / rollup (batch 4b) ------------------------------
+
+    /// Insert one raw usage row directly, bypassing pricing: the
+    /// prune tests seed history with exact stored values (old
+    /// timestamps, stated costs, unpriced flags).
+    #[allow(clippy::too_many_arguments)]
+    fn insert_raw_row(
+        store: &SqliteStore,
+        ts: i64,
+        variant: i64,
+        status: i64,
+        prompt: i64,
+        completion: i64,
+        estimated: bool,
+        latency_ms: i64,
+        failovers: i64,
+        cost: i64,
+        streamed: bool,
+        unpriced: bool,
+    ) {
+        let (provider, served, combo, role): (&str, &str, Option<&str>, Option<&str>) =
+            match variant.rem_euclid(4) {
+                0 => ("p1", "p1/m1", Some("chain"), Some("boss")),
+                1 => ("p1", "p1/m2", Some("chain"), Some("code")),
+                2 => ("p2", "p2/m1", None, None),
+                _ => ("p2", "p2/m2", Some(""), Some("")),
+            };
+        let conn = store.conn.lock();
+        conn.execute(
+            "INSERT INTO usage (ts, requested_model, served_model, provider, combo, status,
+                                streamed, prompt_tokens, completion_tokens, usage_estimated,
+                                latency_ms, failovers, cost_micros, role, cached, error_code,
+                                unpriced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, NULL, ?15)",
+            rusqlite::params![
+                ts,
+                served,
+                served,
+                provider,
+                combo,
+                status,
+                streamed as i64,
+                prompt,
+                completion,
+                estimated as i64,
+                latency_ms,
+                failovers,
+                cost,
+                role,
+                unpriced as i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn totals_tuple(t: &Totals) -> (u64, u64, u64, u64, u64, u64) {
+        (
+            t.requests,
+            t.succeeded,
+            t.failed,
+            t.prompt_tokens,
+            t.completion_tokens,
+            t.estimated_usage_rows,
+        )
+    }
+
+    #[tokio::test]
+    async fn prune_folds_expired_rows_and_aggregates_are_identical() {
+        // 10,000 expired rows (91-100 days old, spread over days,
+        // providers, models, combos, roles, statuses) + 600 recent
+        // rows. The newest 5,000 stay raw, so exactly 5,600 fold.
+        // Every aggregate must be identical before and after:
+        // counts/sums/costs exact, and percentiles too here because
+        // every latency sits on a histogram bucket bound.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let day = 24 * 60 * 60;
+        let latencies = [10, 50, 100, 250, 600, 1_000, 2_500, 10_000];
+        for i in 0..10_000i64 {
+            let status = match i % 10 {
+                9 => 500,
+                8 => 302,
+                _ => 200,
+            };
+            insert_raw_row(
+                &store,
+                now - 100 * day + (i % 10) * day,
+                i,
+                status,
+                i % 7,
+                i % 5,
+                i % 3 == 0,
+                latencies[(i % 8) as usize],
+                i % 2,
+                (i % 11) * 10,
+                i % 2 == 0,
+                i % 11 == 0,
+            );
+        }
+        for i in 0..600i64 {
+            let ts = if i < 300 { now - 3_600 } else { now };
+            insert_raw_row(
+                &store,
+                ts,
+                i,
+                200,
+                10,
+                5,
+                false,
+                latencies[(i % 8) as usize],
+                0,
+                100,
+                false,
+                false,
+            );
+        }
+
+        let totals_before = totals_tuple(&store.totals().unwrap());
+        let metrics_before = store.get_usage_metrics().await.unwrap();
+        let breakdown_before = store.get_cost_breakdown().await.unwrap();
+        let day_start = now - now.rem_euclid(day);
+        let spend_before = store.get_spend_micros_since(day_start).await.unwrap();
+        let aggregates_before = store
+            .get_model_usage_aggregates(Duration::from_secs(24 * 60 * 60))
+            .await
+            .unwrap();
+        let recent_before: Vec<i64> = store.recent(500).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(metrics_before.requests, 10_600);
+        assert!(spend_before > 0, "today's spend is recorded");
+
+        store.set_usage_retention_days(Some(90));
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 5_600);
+        assert_eq!(report.cutoff_ts, Some(now - 90 * day));
+
+        assert_eq!(
+            store.recent(100_000).unwrap().len(),
+            5_000,
+            "raw table drops to the keep-newest window"
+        );
+        assert_eq!(totals_tuple(&store.totals().unwrap()), totals_before);
+        assert_eq!(store.get_usage_metrics().await.unwrap(), metrics_before);
+        assert_eq!(store.get_cost_breakdown().await.unwrap(), breakdown_before);
+        assert_eq!(
+            store.get_spend_micros_since(day_start).await.unwrap(),
+            spend_before,
+            "UTC-day budget spend unchanged"
+        );
+        assert_eq!(
+            store
+                .get_model_usage_aggregates(Duration::from_secs(24 * 60 * 60))
+                .await
+                .unwrap(),
+            aggregates_before,
+            "trailing-24h aggregates unchanged"
+        );
+        let recent_after: Vec<i64> = store.recent(500).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(recent_after, recent_before, "recent(500) still newest");
+
+        // Idempotent: what remains expired is inside the
+        // keep-newest window, so a second prune folds nothing and
+        // cannot double-count.
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 0);
+        assert_eq!(store.get_usage_metrics().await.unwrap(), metrics_before);
+        assert!(store.is_dirty(), "prune marks portable state dirty");
+    }
+
+    #[tokio::test]
+    async fn prune_floor_protects_rows_younger_than_48h() {
+        // Retention of 1 day must still never fold rows younger
+        // than 48h: the budget day and trailing-24h aggregates
+        // read raw. The 24h-old rows are seeded *before* the
+        // filler so the keep-newest window cannot mask the floor.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        for _ in 0..100 {
+            insert_raw_row(
+                &store,
+                now - 49 * 3_600,
+                0,
+                200,
+                1,
+                1,
+                false,
+                100,
+                0,
+                10,
+                false,
+                false,
+            );
+        }
+        for _ in 0..100 {
+            insert_raw_row(
+                &store,
+                now - 24 * 3_600,
+                0,
+                200,
+                1,
+                1,
+                false,
+                100,
+                0,
+                10,
+                false,
+                false,
+            );
+        }
+        for _ in 0..5_100 {
+            insert_raw_row(&store, now, 0, 200, 1, 1, false, 100, 0, 10, false, false);
+        }
+        store.set_usage_retention_days(Some(1));
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.cutoff_ts, Some(now - 48 * 3_600), "48h floor wins");
+        assert_eq!(report.pruned_rows, 100, "only the 49h-old rows fold");
+        assert_eq!(store.recent(100_000).unwrap().len(), 5_200);
+        assert_eq!(store.totals().unwrap().requests, 5_300);
+    }
+
+    #[tokio::test]
+    async fn keep_forever_retention_prunes_nothing() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        for _ in 0..5_100 {
+            insert_raw_row(
+                &store,
+                now - 365 * 24 * 3_600,
+                0,
+                200,
+                1,
+                1,
+                false,
+                100,
+                0,
+                10,
+                false,
+                false,
+            );
+        }
+        for retention in [Some(0), None] {
+            store.set_usage_retention_days(retention);
+            assert_eq!(store.usage_retention_days(), None);
+            let report = store.prune_expired_usage_at(now).unwrap();
+            assert_eq!(report.pruned_rows, 0);
+            assert_eq!(report.cutoff_ts, None);
+        }
+        assert_eq!(store.recent(100_000).unwrap().len(), 5_100);
+        // Default is 90 days.
+        let fresh = SqliteStore::open_in_memory().await.unwrap();
+        assert_eq!(
+            fresh.usage_retention_days(),
+            Some(DEFAULT_USAGE_RETENTION_DAYS)
+        );
+    }
+
+    #[tokio::test]
+    async fn percentiles_become_bucket_bounds_once_rollup_contributes() {
+        // Documented approximation: exact while raw-only and small;
+        // once folded rows contribute, p50 reports the containing
+        // bucket's upper bound. Counts and the mean stay exact.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        for _ in 0..6_000 {
+            insert_raw_row(
+                &store,
+                now - 100 * 24 * 3_600,
+                0,
+                200,
+                1,
+                1,
+                false,
+                123,
+                0,
+                10,
+                false,
+                false,
+            );
+        }
+        for _ in 0..100 {
+            insert_raw_row(&store, now, 0, 200, 1, 1, false, 123, 0, 10, false, false);
+        }
+        let before = store.get_usage_metrics().await.unwrap();
+        assert_eq!(before.p50_latency_ms, 123, "exact from raw samples");
+        assert_eq!(before.avg_latency_ms, 123);
+
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 1_100);
+        let after = store.get_usage_metrics().await.unwrap();
+        assert_eq!(after.requests, before.requests);
+        assert_eq!(after.avg_latency_ms, 123, "mean stays exact");
+        assert_eq!(
+            after.p50_latency_ms, 150,
+            "123ms sits in the (100, 150] bucket"
+        );
+        assert_eq!(after.p95_latency_ms, 150);
+        assert_eq!(after.p99_latency_ms, 150);
+    }
+
+    #[tokio::test]
+    async fn budget_spend_query_uses_covering_index() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let conn = store.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COALESCE(SUM(cost_micros), 0) FROM usage WHERE ts >= 0",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("COVERING INDEX idx_usage_ts_cost")),
+            "spend sum must be a covering-index scan: {plan:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_database_gets_incremental_auto_vacuum() {
+        let (path, dir) = temp_db("auto-vacuum");
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{path}{suffix}")).ok();
+        }
+        let store = SqliteStore::open(&path).await.unwrap();
+        store.flush().await;
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 2, "2 = INCREMENTAL on a brand-new database");
+        drop(conn);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Write a raw fixture database at `path`, replacing any leftover
     /// from a previous failed run (temp dirs are keyed by thread id,
     /// which repeats across processes).
@@ -2297,6 +3353,99 @@ mod tests {
             );
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[tokio::test]
+    async fn v1_database_migrates_to_v2_additively() {
+        // Golden v1 fixture (batch 4b): schema as batch 4a left it
+        // — user_version=1, additive columns present, the four old
+        // usage indexes, a priced row and a stated-free row
+        // (tokens, zero cost, exact unpriced=0). Opening must add
+        // the empty rollup, drop the unused indexes, create the
+        // covering index, stamp version 2, keep every row, and NOT
+        // re-run the v1 unpriced backfill over the stated-free row.
+        let (path, dir) = temp_db("v1-to-v2");
+        raw_fixture(
+            &path,
+            "CREATE TABLE usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL, requested_model TEXT NOT NULL,
+                served_model TEXT NOT NULL, provider TEXT NOT NULL,
+                combo TEXT, status INTEGER NOT NULL, streamed INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                usage_estimated INTEGER NOT NULL, latency_ms INTEGER NOT NULL,
+                failovers INTEGER NOT NULL, cost_micros INTEGER NOT NULL DEFAULT 0,
+                role TEXT, cached INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT, unpriced INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX idx_usage_ts ON usage (ts DESC);
+            CREATE INDEX idx_usage_provider ON usage (provider);
+            CREATE INDEX idx_usage_model ON usage (served_model);
+            CREATE INDEX idx_usage_role ON usage (role);
+            INSERT INTO usage (ts, requested_model, served_model, provider, combo, status,
+                streamed, prompt_tokens, completion_tokens, usage_estimated,
+                latency_ms, failovers, cost_micros, role, cached, error_code, unpriced) VALUES
+                (1700000001, 'p/m1', 'p/m1', 'p', 'chain', 200, 0, 10, 5, 0, 42, 0, 500, 'chat', 0, NULL, 0),
+                (1700000002, 'free/m', 'free/m', 'free', NULL, 200, 0, 10, 5, 0, 42, 0, 0, NULL, 0, NULL, 0);
+            PRAGMA user_version = 1;",
+        );
+        let store = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(store.recent(10).unwrap().len(), 2, "no row moves or dies");
+        let totals = store.totals().unwrap();
+        assert_eq!(totals.requests, 2);
+        assert_eq!((totals.prompt_tokens, totals.completion_tokens), (20, 10));
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.total_micros, 500);
+        assert_eq!(
+            breakdown.unpriced_rows, 0,
+            "v1 backfill must not re-run over exact rows"
+        );
+        assert_eq!(store.get_usage_metrics().await.unwrap().requests, 2);
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name",
+            )
+            .unwrap();
+        let indexes: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(indexes, vec!["idx_usage_ts_cost".to_string()]);
+        drop(stmt);
+        let rollup_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_rollup", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            rollup_rows, 0,
+            "rollup starts empty; nothing folded at open"
+        );
+        // Existing database: auto-vacuum mode is not forced (that
+        // would need a full VACUUM we never run on startup).
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 0, "existing DB keeps its auto_vacuum mode");
+        drop(conn);
+
+        // Writes and a reopen both work on the migrated schema.
+        store.append(record("p/m1"));
+        store.flush().await;
+        assert_eq!(store.recent(10).unwrap().len(), 3);
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(reopened.totals().unwrap().requests, 3);
+        assert_eq!(
+            reopened.get_cost_breakdown().await.unwrap().total_micros,
+            500
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

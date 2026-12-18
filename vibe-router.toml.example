@@ -67,6 +67,12 @@ auto_combos = true
 # process logs go to stderr. An empty path "" uses an in-memory store
 # (nothing persists across restarts).
 sqlite_path = "vibe-router.db"
+# Raw usage-row retention in days: older rows fold into a per-day
+# rollup (counts/tokens/costs stay exact forever; per-row detail
+# and exact latency percentiles age out). Omit for the 90-day
+# default; 0 keeps raw rows forever. Rows younger than 48 hours
+# and the newest 5,000 rows are never folded. Reload applies live.
+# usage_retention_days = 90
 
 [cache]
 enabled = true

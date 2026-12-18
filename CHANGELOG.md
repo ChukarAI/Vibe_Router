@@ -6,6 +6,14 @@ such change is called out below.
 
 ## Unreleased
 
+- Usage history is retention-bounded: raw rows older than
+  `storage.usage_retention_days` (default 90; `0` keeps forever)
+  fold into a per-day rollup, so the database stops growing
+  without limit while totals, cost breakdowns, and mean latency
+  stay exact. Latency percentiles become histogram bucket bounds
+  once folded rows contribute. Rows younger than 48 hours and the
+  newest 5,000 rows are never folded.
+
 - HTML upstream error bodies are sanitized in client-facing errors.
 - `config validate` now reports the full error chain and rejects invalid
   `server.host`, provider `base_url`, and `key_strategy` values.

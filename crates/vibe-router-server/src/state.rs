@@ -545,6 +545,15 @@ impl AppState {
         } else {
             Arc::new(SqliteStore::open_sync(path).map_err(|e| e.to_string())?)
         };
+        // Raw-usage retention from config (absent = the storage
+        // default of 90 days; 0 = keep forever). Applied before any
+        // traffic: the writer's first prune check is an hour (or
+        // 1,000 inserts) after open, so it never races this.
+        sqlite.set_usage_retention_days(Some(
+            cfg.storage
+                .usage_retention_days
+                .unwrap_or(vibe_router_storage::DEFAULT_USAGE_RETENTION_DAYS),
+        ));
         let store: Arc<dyn Store> = sqlite.clone();
         let backend: Arc<dyn StorageBackend> = sqlite.clone();
 
@@ -894,6 +903,14 @@ impl AppState {
             Ordering::Relaxed,
         );
         self.budget.set_cap(cfg.limits.daily_budget_micros);
+        // Retention applies live: the writer reads it at each prune
+        // check, so a reload can shorten, lengthen, or disable
+        // (0 = keep forever) folding without a restart.
+        self.sqlite.set_usage_retention_days(Some(
+            cfg.storage
+                .usage_retention_days
+                .unwrap_or(vibe_router_storage::DEFAULT_USAGE_RETENTION_DAYS),
+        ));
         // Cache flags apply on reload; TTL/capacity are baked into
         // the LRU at construction, so a reload changing them warns
         // (restart-only) instead of silently no-oping.
@@ -1384,6 +1401,37 @@ mod tests {
             state.cache.stats().max_memory_bytes,
             4 * 1024 * 1024,
             "None must defer to the VPS profile's 4 MB cache capacity"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_retention_applies_at_build_and_on_reload() {
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c.storage.usage_retention_days = Some(30);
+        c.router.storage.usage_retention_days = Some(30);
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert_eq!(state.sqlite.usage_retention_days(), Some(30));
+
+        // Reload to keep-forever (0), then back to absent (the
+        // 90-day default): both apply live, no restart.
+        let mut c2 = c.clone();
+        c2.storage.usage_retention_days = Some(0);
+        c2.router.storage.usage_retention_days = Some(0);
+        state.swap_config(&c2).unwrap();
+        assert_eq!(state.sqlite.usage_retention_days(), None);
+        let mut c3 = c.clone();
+        c3.storage.usage_retention_days = None;
+        c3.router.storage.usage_retention_days = None;
+        state.swap_config(&c3).unwrap();
+        assert_eq!(
+            state.sqlite.usage_retention_days(),
+            Some(vibe_router_storage::DEFAULT_USAGE_RETENTION_DAYS)
         );
     }
 

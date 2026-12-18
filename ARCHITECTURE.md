@@ -322,7 +322,17 @@ envelope: `{"error": {"message", "type", "code"}}`.
   Health/cooldown state is in-memory only and resets on restart. There
   is no request-log file: usage lives in SQLite, process logs go to
   stderr via tracing (`server.log_dir` is accepted for compatibility
-  and ignored).
+  and ignored). Raw usage rows are retention-bounded
+  (`storage.usage_retention_days`, default 90, `0` = keep forever):
+  the writer folds expired rows into a per-UTC-day `usage_rollup`
+  (provider × served model × combo × role) in bounded
+  fold-then-delete transactions, so aggregates stay exact while the
+  raw table stops growing. Rows younger than 48 hours (the budget
+  day and trailing-24h aggregates read raw) and the newest 5,000
+  rows are never folded; latency percentiles are exact while no
+  folded row contributes and histogram bucket bounds afterwards.
+  New databases use incremental auto-vacuum so prunes return pages;
+  existing ones keep their mode until an operator runs `VACUUM`.
 
 ---
 

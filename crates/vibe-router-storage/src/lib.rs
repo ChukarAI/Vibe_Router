@@ -27,10 +27,10 @@ mod types;
 
 pub use backend::{BackendError, BackendResult, StorageBackend};
 pub use memory::MemoryStore;
-pub use sqlite::SqliteStore;
 /// Backwards-compatible name: the async backend and the sync store are now the
 /// same single owner ([`SqliteStore`]).
 pub use sqlite::SqliteStore as SqliteAsyncBackend;
+pub use sqlite::{SqliteStore, UsagePruneReport, DEFAULT_USAGE_RETENTION_DAYS};
 pub use types::{
     Combo, CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros, Provider,
     ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
@@ -298,7 +298,8 @@ pub trait Store: UsageStore + ComboStore + ProviderStore {}
 impl<T: UsageStore + ComboStore + ProviderStore> Store for T {}
 
 /// Open the configured synchronous backend: SQLite at `path`, or in-memory
-/// when empty.
+/// when empty. The SQLite store starts at the default usage
+/// retention (90 days); the server overrides it from config.
 pub fn open(path: &str) -> StorageResult<Arc<dyn Store>> {
     if path.trim().is_empty() {
         return Ok(Arc::new(MemoryStore::default()));
