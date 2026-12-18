@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
@@ -106,21 +105,84 @@ fn anthropic_error_for(err: &RouterError) -> Response {
     resp
 }
 
-/// Map an axum JSON rejection onto the client's envelope: a body that is
-/// not JSON, has the wrong content type, or exceeds the 32 MiB limit gets a
-/// proper status (400/415/413) in the envelope the client parses, instead
-/// of axum's default plain-text 400.
-fn json_rejection_response(rej: JsonRejection, anthropic: bool) -> Response {
-    let (status, message) = match &rej {
-        JsonRejection::MissingJsonContentType(_) => (
+/// Why a strict-JSON body was rejected, before envelope shaping.
+enum StrictJsonError {
+    MissingContentType,
+    TooLarge,
+    Parse(serde_json::Error),
+}
+
+/// `application/json` or `application/*+json`, parameters allowed —
+/// the same rule axum's `Json` extractor applies.
+fn has_json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mut parts = raw.split(';');
+    let essence = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let essence_ok = essence == "application/json"
+        || essence
+            .strip_prefix("application/")
+            .and_then(|sub| sub.strip_suffix("+json"))
+            .is_some_and(|sub| {
+                !sub.is_empty()
+                    && sub
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-".contains(c))
+            });
+    // Parameters must be `name=value`; a malformed parameter list is
+    // not a JSON content type (axum's mime parse rejects it too).
+    essence_ok
+        && parts.all(|param| {
+            let param = param.trim();
+            param
+                .split_once('=')
+                .is_some_and(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
+        })
+}
+
+/// Read and parse a JSON body strictly. Axum's `Json` extractor
+/// deserializes from a stream and never checks for end-of-input, so
+/// `{"model": ...} garbage` — or a whole second JSON value — used
+/// to be silently accepted and routed. `serde_json::from_slice`
+/// rejects trailing non-whitespace. The body still flows through
+/// the `Bytes` extractor, so the 32 MiB `DefaultBodyLimit` applies
+/// exactly as before.
+async fn strict_json<T, S>(req: Request, state: &S) -> Result<T, StrictJsonError>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    if !has_json_content_type(req.headers()) {
+        return Err(StrictJsonError::MissingContentType);
+    }
+    let bytes = axum::body::Bytes::from_request(req, state)
+        .await
+        .map_err(|_| StrictJsonError::TooLarge)?;
+    serde_json::from_slice(&bytes).map_err(StrictJsonError::Parse)
+}
+
+/// Map a strict-JSON rejection onto the client's envelope: a body
+/// that is not JSON, has the wrong content type, or exceeds the
+/// 32 MiB limit gets a proper status (400/415/413) in the envelope
+/// the client parses, instead of axum's default plain-text 400.
+fn json_rejection_response(rej: StrictJsonError, anthropic: bool) -> Response {
+    let (status, message) = match rej {
+        StrictJsonError::MissingContentType => (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "requests must carry Content-Type: application/json".to_string(),
         ),
-        JsonRejection::BytesRejection(_) => (
+        StrictJsonError::TooLarge => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body exceeds the 32 MiB limit".to_string(),
         ),
-        _ => (StatusCode::BAD_REQUEST, format!("invalid JSON body: {rej}")),
+        StrictJsonError::Parse(e) => (
+            StatusCode::BAD_REQUEST,
+            format!("invalid JSON body: Failed to parse the request body as JSON: {e}"),
+        ),
     };
     if anthropic {
         anthropic_error(status, "invalid_request_error", &message)
@@ -141,10 +203,10 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match axum::Json::<Value>::from_request(req, state).await {
-            Ok(Json(v)) => Ok(OpenAiJson(v)),
-            Err(rej) => Err(json_rejection_response(rej, false)),
-        }
+        strict_json(req, state)
+            .await
+            .map(OpenAiJson)
+            .map_err(|rej| json_rejection_response(rej, false))
     }
 }
 
@@ -160,16 +222,13 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match axum::Json::<Value>::from_request(req, state).await {
-            Ok(Json(v)) => Ok(AnthropicJson(v)),
-            Err(rej) => Err(json_rejection_response(rej, true)),
-        }
+        strict_json(req, state)
+            .await
+            .map(AnthropicJson)
+            .map_err(|rej| json_rejection_response(rej, true))
     }
 }
 
-/// Unix seconds, for synthesizing the `created` field OpenAI clients expect
-/// on chat completions, chunks, and model-list entries when the upstream
-/// omitted it. Never overwrites an upstream-provided value.
 /// JSON body extractor for `/api/*` admin handlers: rejections return
 /// the admin JSON envelope, not axum's plain-text default.
 pub struct AdminJson<T>(pub T);
@@ -183,20 +242,32 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match axum::Json::<T>::from_request(req, state).await {
-            Ok(Json(v)) => Ok(AdminJson(v)),
+        match strict_json(req, state).await {
+            Ok(v) => Ok(AdminJson(v)),
             Err(rej) => {
-                let (status, message) = match &rej {
-                    JsonRejection::MissingJsonContentType(_) => (
+                let (status, message) = match rej {
+                    StrictJsonError::MissingContentType => (
                         StatusCode::UNSUPPORTED_MEDIA_TYPE,
                         "requests must carry Content-Type: application/json".to_string(),
                     ),
-                    JsonRejection::BytesRejection(_) => (
+                    StrictJsonError::TooLarge => (
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "request body exceeds the 32 MiB limit".to_string(),
                     ),
-                    // Preserve axum's status (400 syntax, 422 data).
-                    _ => (rej.status(), format!("invalid JSON body: {rej}")),
+                    // Syntax/EOF is a 400; a well-formed body that
+                    // does not fit the target type is a 422 — the
+                    // statuses axum's rejection carried.
+                    StrictJsonError::Parse(e) if e.is_data() => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "invalid JSON body: Failed to deserialize the JSON body \
+                             into the target type: {e}"
+                        ),
+                    ),
+                    StrictJsonError::Parse(e) => (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid JSON body: Failed to parse the request body as JSON: {e}"),
+                    ),
                 };
                 Err(admin_error(
                     status,
@@ -284,6 +355,9 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
     }
 }
 
+/// Unix seconds, for synthesizing the `created` field OpenAI clients expect
+/// on chat completions, chunks, and model-list entries when the upstream
+/// omitted it. Never overwrites an upstream-provided value.
 fn now_unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -299,6 +373,47 @@ fn ensure_created(body: &mut Value) {
 }
 
 // ---------------------------------------------------------------- /v1
+
+/// Local shape check for an OpenAI chat body, before routing: the
+/// fields the router itself interprets (`messages`, `stream`) must
+/// have the types every dialect agrees on. Anything else used to be
+/// forwarded to an upstream to reject in its own words — burning an
+/// attempt and surfacing upstream phrasing for a client error — or,
+/// for `stream: "yes"`, silently reinterpreted as non-streaming.
+/// Deeper shape (role/content dialects) stays the upstream's call:
+/// this is a passthrough gateway. An empty `messages` array is
+/// accepted, as before; some upstreams serve it.
+fn validate_chat_shape(body: &Value) -> Option<String> {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return Some("`messages` is required and must be an array".into());
+    };
+    if let Some(i) = messages.iter().position(|m| !m.is_object()) {
+        return Some(format!("`messages[{i}]` must be an object"));
+    }
+    if body.get("stream").is_some_and(|v| !v.is_boolean()) {
+        return Some("`stream` must be a boolean".into());
+    }
+    None
+}
+
+/// Local shape check for an Anthropic messages body: `stream` and
+/// `max_tokens` when present. The translator reads both with
+/// `as_bool`/`as_u64`, so a wrong-typed value used to vanish
+/// silently — a capped request served uncapped, a stream served
+/// whole. (`messages` itself is validated by the translator, and a
+/// missing `max_tokens` stays allowed: OpenAI-format upstreams do
+/// not need one.)
+fn validate_anthropic_shape(body: &Value) -> Option<String> {
+    if body.get("stream").is_some_and(|v| !v.is_boolean()) {
+        return Some("`stream` must be a boolean".into());
+    }
+    if let Some(max_tokens) = body.get("max_tokens") {
+        if max_tokens.as_u64().is_none_or(|n| n == 0) {
+            return Some("`max_tokens` must be a positive integer".into());
+        }
+    }
+    None
+}
 
 /// `POST /v1/chat/completions` — the entire product, one endpoint.
 pub async fn chat_completions(
@@ -316,10 +431,13 @@ pub async fn chat_completions(
 
     // Auth already ran in the InferenceAuth extractor, before the
     // body was read. Supports Bearer and X-API-Key.
-    if requested_model.is_empty() {
+    if requested_model.trim().is_empty() {
         return error_response(&RouterError::BadRequest(
             "`model` is required and must be a string".into(),
         ));
+    }
+    if let Some(message) = validate_chat_shape(&body) {
+        return error_response(&RouterError::BadRequest(message));
     }
 
     let router = state.router();
@@ -649,12 +767,15 @@ pub async fn anthropic_messages(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if requested_model.is_empty() {
+    if requested_model.trim().is_empty() {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "missing `model` field",
         );
+    }
+    if let Some(message) = validate_anthropic_shape(&body) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
     }
 
     let openai_body = match vibe_router_translate::anthropic_to_openai_request(&body) {

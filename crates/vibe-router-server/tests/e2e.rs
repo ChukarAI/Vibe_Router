@@ -5637,3 +5637,91 @@ async fn early_commit_off_keeps_waiting_for_headers() {
     let v: serde_json::Value = resp.json().await.unwrap();
     assert!(v["error"]["message"].is_string(), "{v}");
 }
+
+// ---------------------------------------------------------------- fuzz sweep (wave 7)
+
+/// Malformed-edge honesty: trailing garbage after the JSON value,
+/// a second JSON value, and wrong-typed request shape must be a
+/// local 400 in the surface envelope — never silently accepted,
+/// never forwarded to (and answered by) an upstream.
+#[tokio::test]
+async fn malformed_edges_are_local_400s_never_upstream() {
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &good.url())).await;
+    let post_raw = |path: &'static str, body: String| {
+        let base = base.clone();
+        async move {
+            let resp = client()
+                .post(format!("{base}{path}"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let v: serde_json::Value = resp.json().await.unwrap();
+            (status, v)
+        }
+    };
+    let valid = r#"{"model":"good/m","messages":[{"role":"user","content":"hi"}]}"#;
+
+    // Trailing garbage / a second JSON value after a valid body.
+    for body in [format!("{valid} garbage"), format!("{valid}{valid}")] {
+        let (status, v) = post_raw("/v1/chat/completions", body).await;
+        assert_eq!(status, 400, "{v}");
+        assert!(v["error"]["message"].is_string(), "{v}");
+    }
+    // Trailing garbage on the Anthropic and admin surfaces too.
+    let (status, v) = post_raw(
+        "/v1/messages",
+        r#"{"model":"good/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]} xyz"#
+            .into(),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["type"], "error", "{v}");
+    let (status, v) = post_raw("/api/aliases", r#"{"alias":"","target":""} garbage"#.into()).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid JSON"),
+        "{v}"
+    );
+
+    // Wrong-typed OpenAI shape with a REAL model: previously
+    // forwarded upstream (or silently reinterpreted, `stream`).
+    for body in [
+        r#"{"model":"good/m"}"#,
+        r#"{"model":"good/m","messages":null}"#,
+        r#"{"model":"good/m","messages":"hi"}"#,
+        r#"{"model":"good/m","messages":[123]}"#,
+        r#"{"model":"good/m","messages":[null]}"#,
+        r#"{"model":"good/m","messages":[{"role":"user","content":"hi"}],"stream":"yes"}"#,
+        r#"{"model":"   ","messages":[{"role":"user","content":"hi"}]}"#,
+    ] {
+        let (status, v) = post_raw("/v1/chat/completions", body.into()).await;
+        assert_eq!(status, 400, "{body} -> {v}");
+        assert!(v["error"]["message"].is_string(), "{v}");
+    }
+
+    // Wrong-typed Anthropic fields the translator used to drop
+    // silently (an uncapped `max_tokens`, a non-streamed stream).
+    for body in [
+        r#"{"model":"good/m","max_tokens":"8","messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"model":"good/m","max_tokens":-1,"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"model":"good/m","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"model":"good/m","max_tokens":8,"stream":"yes","messages":[{"role":"user","content":"hi"}]}"#,
+    ] {
+        let (status, v) = post_raw("/v1/messages", body.into()).await;
+        assert_eq!(status, 400, "{body} -> {v}");
+        assert_eq!(v["type"], "error", "{v}");
+    }
+
+    // Nothing above touched the upstream; a valid request still does.
+    assert_eq!(good.request_count(), 0);
+    let (status, _v) = post_raw("/v1/chat/completions", valid.into()).await;
+    assert_eq!(status, 200);
+    assert_eq!(good.wait_for_requests(1).await, 1);
+}
