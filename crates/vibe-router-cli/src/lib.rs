@@ -345,7 +345,76 @@ pub struct ServeArgs {
 }
 
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+    dispatch(Cli::parse())
+}
+
+/// Top-level serve flags (`--host`/`--port`/`--profile` before
+/// the subcommand) only apply to the implicit-serve form
+/// (`vibe-router --port 1234`). Combined with a subcommand they
+/// used to be parsed and silently ignored — `vibe-router --port
+/// 1234 models` exited 0 having never bound anything. Refuse
+/// loudly instead; the flag belongs after `serve`.
+///
+/// `-c/--config` is subtler: `CommonArgs::config` is a clap
+/// *global* arg, so `-c other.toml models` and `models -c
+/// other.toml` both reach the subcommand (verified by test) and
+/// are fine. But `serve`, `cache`, and `relay` carry their own
+/// (or no) config arg, so a top-level `-c` before them would be
+/// silently dropped in favour of the default — refuse that.
+fn check_top_level_serve_flags(cli: &Cli) -> Result<()> {
+    let opts = &cli.serve_opts;
+    let mut present: Vec<&str> = Vec::new();
+    if opts.host.is_some() {
+        present.push("--host");
+    }
+    if opts.port.is_some() {
+        present.push("--port/-p");
+    }
+    if opts.profile.is_some() {
+        present.push("--profile");
+    }
+    let config_ignored = opts.config != Path::new(DEFAULT_CONFIG)
+        && matches!(
+            cli.command,
+            Some(Commands::Serve(_) | Commands::Cache { .. } | Commands::Relay { .. })
+        );
+    if config_ignored {
+        present.push("--config/-c");
+    }
+    if present.is_empty() {
+        return Ok(());
+    }
+    // A bogus profile value is named too, so the operator fixes
+    // both problems in one pass instead of discovering the typo
+    // after moving the flag.
+    let profile_note = match parse_profile_override(opts.profile.as_deref()) {
+        Err(e) => format!(" (also: {})", sanitize_terminal(&e.to_string())),
+        Ok(_) => String::new(),
+    };
+    anyhow::bail!(
+        "top-level serve flag(s) {} cannot be combined with a subcommand: \
+         they would be ignored. Put serve flags after `serve` \
+         (e.g. `vibe-router serve --port 1234`), or pass the subcommand's \
+         own config as `<subcommand> -c <path>`{profile_note}",
+        present.join(", ")
+    )
+}
+
+/// `--json` is global, but several commands have no JSON form;
+/// accepting and ignoring it made scripts parse human text (or
+/// shell exports) as JSON and fail far from the cause. Those
+/// commands refuse it by name.
+fn reject_json(args: &CommonArgs, what: &str) -> Result<()> {
+    if args.json {
+        anyhow::bail!("--json is not supported for {what}; remove --json");
+    }
+    Ok(())
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
+    if cli.command.is_some() {
+        check_top_level_serve_flags(&cli)?;
+    }
     match cli.command {
         Some(Commands::Serve(args)) => cmd_serve(args),
         Some(Commands::Config { command }) => match command {
@@ -446,17 +515,17 @@ fn load_config_or_default(path: &Path) -> Result<AppConfig> {
         if path != Path::new(DEFAULT_CONFIG) {
             anyhow::bail!("Config file not found: {}", path.display());
         }
-        // eprintln, not tracing: non-serve commands never init
+        // warn_line, not tracing: non-serve commands never init
         // tracing, so a tracing::warn here was invisible and the
         // command fabricated an empty-config answer silently.
-        eprintln!(
+        warn_line(&format!(
             "warning: config file {} not found; using minimal empty configuration \
              (defaults: {}:{}, database {})",
-            path.display(),
+            sanitize_terminal(&path.display().to_string()),
             vibe_router_config::ServerConfig::default().host,
             vibe_router_config::ServerConfig::default().port,
             vibe_router_config::StorageConfig::default().sqlite_path
-        );
+        ));
         Ok(AppConfig::minimal())
     }
 }
@@ -559,25 +628,28 @@ fn ensure_direct_db(cli: &CliConfig, access: DbAccess, what: &str) -> Result<()>
     let db_exists = Path::new(path).exists();
     if !cli.config_existed && !db_exists {
         anyhow::bail!(
-            "no config file and no database at {path}: refusing to {what} against \
-             invented defaults — pass -c <config> or run `serve` first"
+            "no config file and no database at {}: refusing to {what} against \
+             invented defaults — pass -c <config> or run `serve` first",
+            sanitize_terminal(path)
         );
     }
     if matches!(access, DbAccess::Read | DbAccess::WriteExisting) && !db_exists {
         anyhow::bail!(
-            "database {path} does not exist: refusing to create it for a read \
-             (an empty database would fabricate zero totals) — run `serve` first"
+            "database {} does not exist: refusing to create it for a read \
+             (an empty database would fabricate zero totals) — run `serve` first",
+            sanitize_terminal(path)
         );
     }
     if matches!(access, DbAccess::Write | DbAccess::WriteExisting)
         && cli.hardware.memory_first_storage
     {
-        eprintln!(
-            "warning: portable RAM-first mode: a running server holds {path} in RAM \
+        warn_line(&format!(
+            "warning: portable RAM-first mode: a running server holds {} in RAM \
              and snapshots it periodically — this direct write will make its next \
              snapshot refuse (portable state then stops persisting until it \
-             restarts and re-hydrates); prefer the server's admin API while it runs"
-        );
+             restarts and re-hydrates); prefer the server's admin API while it runs",
+            sanitize_terminal(path)
+        ));
     }
     Ok(())
 }
@@ -604,15 +676,25 @@ fn resolve_endpoint(explicit: Option<String>, cfg: &AppConfig) -> String {
 /// Render the serve banner box sized to its widest line (the
 /// Endpoint line used to overflow the fixed-width box whenever
 /// the bound address was longer than the assumed one).
+/// Serve banner title, versioned from the crate version so it
+/// cannot drift from `--version` (it was a hardcoded `v0.1.0`).
+fn banner_title() -> String {
+    format!("VIBE ROUTER v{}", env!("CARGO_PKG_VERSION"))
+}
+
 fn render_banner(lines: &[String]) -> String {
-    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    // Lines embed config values (storage path, profile): make
+    // them terminal-inert and measure in display cells so wide
+    // characters do not push the right border out of line.
+    let lines: Vec<String> = lines.iter().map(|l| sanitize_terminal(l)).collect();
+    let width = lines.iter().map(|l| display_width(l)).max().unwrap_or(0);
     let mut out = String::new();
     out.push_str(&format!("┌{}┐\n", "─".repeat(width + 2)));
     for (i, line) in lines.iter().enumerate() {
         if i == 1 {
             out.push_str(&format!("├{}┤\n", "─".repeat(width + 2)));
         }
-        out.push_str(&format!("│ {line:<width$} │\n"));
+        out.push_str(&format!("│ {} │\n", pad_display(line, width)));
     }
     out.push_str(&format!("└{}┘", "─".repeat(width + 2)));
     out
@@ -768,7 +850,8 @@ fn parse_profile_override(raw: Option<&str>) -> Result<Option<vibe_router_core::
             .map(Some)
             .map_err(|e| {
                 anyhow::anyhow!(
-                    "{e} (valid: auto, vps, portable, workstation; aliases: low-ram, disk-first, ram-first, usb, desktop, server)"
+                    "{} (valid: auto, vps, portable, workstation; aliases: low-ram, disk-first, ram-first, usb, desktop, server)",
+                    sanitize_terminal(&e.to_string())
                 )
             }),
     }
@@ -882,6 +965,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     } else {
         None
     };
+    let args_config_display = sanitize_terminal(&args.config.display().to_string());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -901,7 +985,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("Server failed to bind to {bind_addr}: {e}"))?;
 
         {
-            let title = "VIBE ROUTER v0.1.0";
+            let title = banner_title();
             let mut lines = vec![
                 format!("{title:^58}"),
                 format!("Endpoint:  http://{bound}/v1"),
@@ -929,22 +1013,25 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 ),
             ];
             // Center the title over the final box width.
-            let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(58);
-            lines[0] = format!("{title:^width$}");
-            println!("{}", render_banner(&lines));
+            let width = lines.iter().map(|l| display_width(l)).max().unwrap_or(58);
+            let pad = width.saturating_sub(display_width(&title)) / 2;
+            lines[0] = format!("{}{title}", " ".repeat(pad));
+            // Broken pipe on the banner must not kill the server
+            // (emit treats EPIPE as clean; other errors surface).
+            emit(&format!("{}\n", render_banner(&lines)))?;
         }
         if state.registry.provider_ids().is_empty() {
             // Zero providers can only 404/503 every model: say so
             // up front and point at the zero-key demo and the
             // commented reference config instead of letting the
             // first request discover it.
-            eprintln!(
+            warn_line(
                 "warning: no providers configured — every model request will fail.\n\
                  Try the zero-key demo: examples/demo/demo.sh (mock upstreams, no API keys),\n\
-                 or copy vibe-router.toml.example to vibe-router.toml and add a provider."
+                 or copy vibe-router.toml.example to vibe-router.toml and add a provider.",
             );
         }
-        println!("Press Ctrl+C to stop.");
+        emit("Press Ctrl+C to stop.\n")?;
 
         // RAM-first portable mode: periodically snapshot dirty in-memory state
         // back to disk so a crash loses at most one interval of writes, while
@@ -969,6 +1056,17 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             });
         }
 
+        if config_path.is_none() {
+            // First run with no config file: there is nothing to
+            // watch, so creating the file later will NOT be
+            // picked up — say so now instead of letting the
+            // operator edit a file the server never re-reads.
+            warn_line(&format!(
+                "warning: config file {} not found at startup; hot reload is off — \
+                 if you create it, restart the server to apply it",
+                args_config_display
+            ));
+        }
         // Hot reload: watch the config file's stamp (mtime +
         // content hash) and swap the router/auth/
         // registry on change. In-flight requests finish on their old snapshot;
@@ -1006,7 +1104,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                             match reload_state.swap_config(&fresh) {
                                 Ok(_) => {
                                     watcher.record_success(stamp);
-                                    tracing::info!("config hot-reloaded from {path}");
+                                    tracing::info!(
+                                        "config hot-reloaded from {}",
+                                        sanitize_terminal(&path)
+                                    );
                                 }
                                 Err(e) => {
                                     if watcher.record_failure(stamp.clone()) {
@@ -1184,19 +1285,50 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // server task is awaited with a bounded drain instead of the old
         // detached spawn + fixed 500 ms sleep: the sleep neither waited
         // for in-flight requests nor flushed anything, so a shutdown
-        // could lose queued usage rows.
-        shutdown_signal().await;
-        tracing::info!("Shutdown signal received, draining in-flight requests...");
-        match tokio::time::timeout(std::time::Duration::from_secs(10), server_handle).await {
-            Ok(Ok(())) => tracing::info!("server drained cleanly"),
-            Ok(Err(e)) => tracing::warn!("server task ended with error: {e}"),
-            Err(_) => tracing::warn!("server drain timed out after 10s; exiting anyway"),
+        // could lose queued usage rows. If the server task ends on its
+        // own (panic/error) that is a failure too — the process used to
+        // sit forever serving nothing, waiting for a signal.
+        // Every shutdown failure (server task error, drain timeout,
+        // snapshot/flush failure) is collected and turns into a
+        // nonzero exit after cleanup: exiting 0 told supervisors and
+        // scripts the drain/flush had succeeded when rows were lost.
+        let mut server_handle = server_handle;
+        let mut failures: Vec<String> = Vec::new();
+        tokio::select! {
+            _ = shutdown_signal() => {
+                tracing::info!("Shutdown signal received, draining in-flight requests...");
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    &mut server_handle,
+                )
+                .await
+                {
+                    Ok(Ok(())) => tracing::info!("server drained cleanly"),
+                    Ok(Err(e)) => {
+                        failures.push(format!("server task ended with error: {e}"));
+                    }
+                    Err(_) => failures.push(
+                        "server drain timed out after 10s; in-flight requests were cut off"
+                            .to_string(),
+                    ),
+                }
+            }
+            joined = &mut server_handle => {
+                match joined {
+                    Ok(()) => failures.push(
+                        "server exited unexpectedly without a shutdown signal".to_string(),
+                    ),
+                    Err(e) => {
+                        failures.push(format!("server task ended with error: {e}"));
+                    }
+                }
+            }
         }
 
         if portable {
             tracing::info!("Syncing in-memory SQLite state to disk...");
             if let Err(e) = state.backend.sync_to_disk(&cfg.storage.sqlite_path).await {
-                tracing::warn!("Failed to flush final snapshot to disk: {e}");
+                failures.push(format!("failed to flush final snapshot to disk: {e}"));
             }
         }
         // Flush queued usage rows unconditionally, not only in portable
@@ -1204,11 +1336,25 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // A flush error means accepted rows were dropped: say so
         // loudly at shutdown instead of exiting as if all landed.
         if let Err(e) = state.sqlite.flush().await {
-            tracing::warn!("Failed to flush queued usage rows at shutdown: {e}");
+            failures.push(format!("failed to flush queued usage rows at shutdown: {e}"));
+        }
+        if let Some(message) = shutdown_failure_message(&failures) {
+            anyhow::bail!("{message}");
         }
 
         Ok::<(), anyhow::Error>(())
     })
+}
+
+/// The nonzero-exit decision for serve shutdown: any collected
+/// failure (server task error, drain timeout, snapshot/flush
+/// failure) becomes one error message; none means clean exit.
+fn shutdown_failure_message(failures: &[String]) -> Option<String> {
+    if failures.is_empty() {
+        None
+    } else {
+        Some(format!("shutdown incomplete: {}", failures.join("; ")))
+    }
 }
 
 /// Resolve when the process is asked to stop: Ctrl-C on every platform, plus
@@ -1286,18 +1432,23 @@ fn validate_env_secrets(
     let refs = env_secret_refs(cfg);
     let mut problems = Vec::new();
     for (where_, name) in &refs {
+        // where_/name embed config-supplied provider ids, header
+        // names, and variable names: sanitize before they reach
+        // the terminal in the error below.
+        let where_ = sanitize_terminal(where_);
+        let name_shown = sanitize_terminal(name);
         if !is_valid_env_name(name) {
             problems.push(format!(
-                "{where_} names invalid environment variable `{name}`"
+                "{where_} names invalid environment variable `{name_shown}`"
             ));
         } else {
             match env_lookup(name) {
                 Some(v) if !v.trim().is_empty() => {}
-                Some(_) => {
-                    problems.push(format!("{where_} names `{name}`, which is set but empty"))
-                }
+                Some(_) => problems.push(format!(
+                    "{where_} names `{name_shown}`, which is set but empty"
+                )),
                 None => problems.push(format!(
-                    "{where_} names `{name}`, which is not set in the environment"
+                    "{where_} names `{name_shown}`, which is not set in the environment"
                 )),
             }
         }
@@ -1313,6 +1464,7 @@ fn validate_env_secrets(
 }
 
 fn cmd_config_validate(args: CommonArgs) -> Result<()> {
+    reject_json(&args, "config validate")?;
     let mut cfg = AppConfig::load(config_path_str(&args.config)?)
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
     // Same {{PORTABLE_ROOT}} expansion serve applies, so the
@@ -1322,54 +1474,98 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     let resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
 
-    println!("✓ Configuration is valid ({})", args.config.display());
-    println!("  Providers configured: {}", cfg.providers.len());
+    // Names/paths are config-supplied: sanitize before they hit
+    // the terminal, and build one string so a closed pipe is a
+    // clean exit via emit, not a println panic part-way through.
+    let mut out = String::new();
+    out.push_str(&format!(
+        "✓ Configuration is valid ({})\n",
+        sanitize_terminal(&args.config.display().to_string())
+    ));
+    out.push_str(&format!(
+        "  Providers configured: {}\n",
+        cfg.providers.len()
+    ));
     for p in &cfg.providers {
-        println!("    - {:<16} ({} declared models)", p.id, p.models.len());
+        out.push_str(&format!(
+            "    - {:<16} ({} declared models)\n",
+            sanitize_terminal(&p.id),
+            p.models.len()
+        ));
     }
-    println!("  Combos configured:    {}", cfg.combos.len());
+    out.push_str(&format!("  Combos configured:    {}\n", cfg.combos.len()));
     for c in &cfg.combos {
-        println!("    - {:<16} [{}]", c.name, c.models.join(" -> "));
+        let chain = c
+            .models
+            .iter()
+            .map(|m| sanitize_terminal(m))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        out.push_str(&format!(
+            "    - {:<16} [{}]\n",
+            sanitize_terminal(&c.name),
+            chain
+        ));
     }
-    println!("  Error rules:          {}", cfg.router.error_rules.len());
-    println!("  Storage SQLite:       {}", cfg.storage.sqlite_path);
-    println!("  Env secrets resolved: {resolved}");
-    Ok(())
+    out.push_str(&format!(
+        "  Error rules:          {}\n",
+        cfg.router.error_rules.len()
+    ));
+    out.push_str(&format!(
+        "  Storage SQLite:       {}\n",
+        sanitize_terminal(&cfg.storage.sqlite_path)
+    ));
+    out.push_str(&format!("  Env secrets resolved: {resolved}\n"));
+    emit(&out)
 }
 
-fn cmd_providers_list(args: CommonArgs) -> Result<()> {
-    let cfg = load_cli_config(&args.config)?.cfg;
-    if args.json {
-        let json_list: Vec<serde_json::Value> = cfg
-            .providers
+/// `providers list --json` payload. Query/fragment stripped
+/// from `base_url` too: `https://host/v1?api_key=…` must not
+/// echo the secret into list output (text or JSON).
+fn providers_list_json(cfg: &AppConfig) -> serde_json::Value {
+    serde_json::Value::Array(
+        cfg.providers
             .iter()
             .map(|p| {
                 serde_json::json!({
                     "id": p.id,
                     "display_name": p.display_name,
-                    "base_url": vibe_router_providers::redact_proxy_url(&p.base_url),
+                    "base_url": redact_url_display(&p.base_url),
                     "passthrough": p.passthrough,
                     "models": p.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
                 })
             })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&json_list)?);
-        return Ok(());
+            .collect(),
+    )
+}
+
+fn cmd_providers_list(args: CommonArgs) -> Result<()> {
+    let cfg = load_cli_config(&args.config)?.cfg;
+    if args.json {
+        return emit(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&providers_list_json(&cfg))?
+        ));
     }
 
     if cfg.providers.is_empty() {
-        println!("No providers configured in {}", args.config.display());
-        return Ok(());
+        return emit(&format!(
+            "No providers configured in {}\n",
+            sanitize_terminal(&args.config.display().to_string())
+        ));
     }
-    println!(
-        "{:<18} {:<10} {:<36} MODELS",
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<18} {:<10} {:<36} MODELS\n",
         "PROVIDER", "AUTH", "BASE URL"
-    );
-    println!("{}", "-".repeat(78));
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(78)));
     for p in &cfg.providers {
         let auth_str = match &p.auth.scheme {
-            vibe_router_config::AuthScheme::Bearer => "bearer",
-            vibe_router_config::AuthScheme::Custom { header_name } => header_name.as_str(),
+            vibe_router_config::AuthScheme::Bearer => "bearer".to_string(),
+            vibe_router_config::AuthScheme::Custom { header_name } => {
+                sanitize_terminal(header_name)
+            }
         };
         let models_str = if p.models.is_empty() {
             if p.passthrough {
@@ -1380,23 +1576,91 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
         } else {
             p.models
                 .iter()
-                .map(|m| m.id.as_str())
+                .map(|m| sanitize_terminal(&m.id))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let redacted = vibe_router_providers::redact_proxy_url(&p.base_url);
-        let base = if redacted.len() > 34 {
-            format!("{}...", redacted.chars().take(31).collect::<String>())
-        } else {
-            redacted
-        };
-        println!("{:<18} {:<10} {:<36} {}", p.id, auth_str, base, models_str);
+        let redacted = redact_url_display(&p.base_url);
+        let base = truncate_chars(&redacted, 34);
+        out.push_str(&format!(
+            "{} {} {} {}\n",
+            pad_display(&truncate_chars(&sanitize_terminal(&p.id), 18), 18),
+            pad_display(&truncate_chars(&auth_str, 10), 10),
+            pad_display(&base, 36),
+            models_str
+        ));
     }
-    Ok(())
+    emit(&out)
+}
+
+/// Make operator-/server-supplied text inert on a terminal:
+/// control characters (ESC above all, plus newlines, tabs, DEL
+/// and the C1 range) and bidi/zero-width format characters are
+/// replaced with `?`. Alias/provider/model names come from the
+/// config file, the database, or a live server's JSON — any of
+/// them could otherwise smuggle ANSI escapes (clear screen,
+/// fake prompt lines, OSC hyperlinks/clipboard) into every
+/// list/TUI/confirmation that prints them. JSON output does not
+/// need this (serde escapes control characters), so JSON keeps
+/// the raw values as data.
+fn sanitize_terminal(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Redact a URL for display: userinfo *and* the whole query
+/// string/fragment are stripped (either can carry a credential:
+/// `https://user:pass@host/?api_key=…`), then the result is
+/// made terminal-inert. Every URL the CLI prints — provider and
+/// proxy lists (text and JSON), admin endpoints in headers,
+/// errors and confirmations — goes through here; the stored /
+/// requested URL itself is never altered.
+fn redact_url_display(url: &str) -> String {
+    sanitize_terminal(&vibe_router_providers::redact_url_for_log(url))
+}
+
+/// Recursively redact URL-shaped string values in a JSON body
+/// about to be printed (live `models`/`combos`/`rates`/cache
+/// payloads are server-supplied and may embed credentialed
+/// `base_url`/`endpoint` fields). Keys naming a URL are
+/// redacted; everything else is data and passes through.
+fn redact_json_urls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                if lower.contains("url") || lower == "endpoint" {
+                    if let serde_json::Value::String(text) = v {
+                        *text = vibe_router_providers::redact_url_for_log(text);
+                    }
+                }
+                redact_json_urls(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_urls(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Write to stdout, treating a closed pipe (`| head`) as a clean
-/// exit instead of the `println!` panic on EPIPE.
+/// exit instead of the `println!` panic on EPIPE (which exited
+/// 101 with a panic message). Chosen exit behaviour: EPIPE is
+/// success (exit 0) — the downstream consumer asked for no more
+/// output, which is not a failure of this command. All stdout
+/// output routes through here (or [`emit_closed`]).
 fn emit(text: &str) -> Result<()> {
     emit_closed(text).map(|_| ())
 }
@@ -1405,25 +1669,96 @@ fn emit(text: &str) -> Result<()> {
 /// so looping callers (TUI refresh) exit instead of spinning
 /// forever writing into the void.
 fn emit_closed(text: &str) -> Result<bool> {
-    use std::io::Write;
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    match lock.write_all(text.as_bytes()).and_then(|()| lock.flush()) {
+    emit_to(&mut lock, text)
+}
+
+/// [`emit_closed`] against an arbitrary writer (unit-testable
+/// broken-pipe behaviour without a subprocess).
+fn emit_to(writer: &mut impl std::io::Write, text: &str) -> Result<bool> {
+    match writer
+        .write_all(text.as_bytes())
+        .and_then(|()| writer.flush())
+    {
         Ok(()) => Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
         Err(e) => Err(e.into()),
     }
 }
 
-/// Truncate to `width` chars with an ellipsis marker.
+/// One warning line to stderr, ignoring write errors: a closed
+/// stderr pipe must not panic (`eprintln!` does) or fail a
+/// command whose stdout answer was fine.
+fn warn_line(text: &str) {
+    use std::io::Write;
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = writeln!(lock, "{text}");
+}
+
+/// Display width of one character in terminal cells, without a
+/// unicode-width dependency: combining marks and zero-width
+/// format characters are 0, East-Asian wide/fullwidth and the
+/// common emoji blocks are 2, everything else is 1. Approximate
+/// by design — it keeps box borders aligned for CJK/emoji names
+/// where a char count visibly overflows.
+fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if c.is_control()
+        || matches!(cp, 0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd
+            | 0x0610..=0x061a | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06dc
+            | 0x0e31 | 0x0e34..=0x0e3a | 0x0e47..=0x0e4e | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff | 0x200b..=0x200f | 0x202a..=0x202e
+            | 0x2060..=0x2064 | 0x20d0..=0x20ff | 0xfe00..=0xfe0f
+            | 0xfe20..=0xfe2f | 0xfeff)
+    {
+        return 0;
+    }
+    if matches!(cp, 0x1100..=0x115f | 0x2329..=0x232a | 0x2e80..=0xa4cf
+        | 0xac00..=0xd7a3 | 0xf900..=0xfaff | 0xfe10..=0xfe19
+        | 0xfe30..=0xfe6f | 0xff00..=0xff60 | 0xffe0..=0xffe6
+        | 0x1f300..=0x1f64f | 0x1f900..=0x1f9ff | 0x1f680..=0x1f6ff
+        | 0x20000..=0x3fffd)
+    {
+        return 2;
+    }
+    1
+}
+
+/// Terminal-cell width of a string (see [`char_display_width`]).
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
+}
+
+/// Pad with spaces to a display width (format's `{:<width$}`
+/// pads by char count, misaligning wide characters).
+fn pad_display(text: &str, width: usize) -> String {
+    let mut out = text.to_string();
+    for _ in display_width(text)..width {
+        out.push(' ');
+    }
+    out
+}
+
+/// Truncate to `width` terminal cells with an ellipsis marker.
 fn truncate_chars(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    if display_width(text) <= width {
         return text.to_string();
     }
     if width == 0 {
         return String::new();
     }
-    let mut out: String = text.chars().take(width - 1).collect();
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = char_display_width(c);
+        if used + w > width - 1 {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
     out.push('…');
     out
 }
@@ -1460,7 +1795,7 @@ fn admin_error_detail(body: &serde_json::Value) -> String {
     body.get("error")
         .and_then(|e| e.get("message"))
         .and_then(serde_json::Value::as_str)
-        .map(|d| format!(": {d}"))
+        .map(|d| format!(": {}", sanitize_terminal(d)))
         .unwrap_or_default()
 }
 
@@ -1499,6 +1834,10 @@ async fn fetch_live(
     path: &str,
     explicit: bool,
 ) -> Result<LiveFetch> {
+    // Display form only: the endpoint may carry credentials in
+    // userinfo/query (refused by admin_command_target, but this
+    // function must never echo them regardless of caller).
+    let shown = redact_url_display(endpoint);
     let url = format!("{endpoint}{path}");
     let resp = match admin_req(&admin_client(2), reqwest::Method::GET, &url, admin_key)
         .send()
@@ -1507,7 +1846,7 @@ async fn fetch_live(
         Ok(resp) => resp,
         Err(e) if e.is_timeout() || is_connection_refused(&e) => {
             return Ok(LiveFetch::Fallback(format!(
-                "cannot reach {endpoint} ({})",
+                "cannot reach {shown} ({})",
                 if e.is_timeout() {
                     "timed out after 2s"
                 } else {
@@ -1516,9 +1855,8 @@ async fn fetch_live(
             )));
         }
         Err(e) => {
-            return Err(
-                anyhow::Error::new(e).context(format!("cannot reach Vibe Router at {endpoint}"))
-            );
+            return Err(anyhow::Error::new(e.without_url())
+                .context(format!("cannot reach Vibe Router at {shown}")));
         }
     };
     let status = resp.status();
@@ -1527,21 +1865,21 @@ async fn fetch_live(
         Err(e) => {
             if explicit {
                 return Err(anyhow::anyhow!(
-                    "server at {endpoint} returned {status} with an unparseable body: {e}"
+                    "server at {shown} returned {status} with an unparseable body: {e}"
                 ));
             }
             return Ok(LiveFetch::Fallback(format!(
-                "server at {endpoint} returned {status} with an unparseable body"
+                "server at {shown} returned {status} with an unparseable body"
             )));
         }
     };
     if !status.is_success() {
         let detail = admin_error_detail(&body);
         if explicit {
-            anyhow::bail!("server at {endpoint} returned {status}{detail}");
+            anyhow::bail!("server at {shown} returned {status}{detail}");
         }
         return Ok(LiveFetch::Fallback(format!(
-            "server at {endpoint} returned {status}{detail}"
+            "server at {shown} returned {status}{detail}"
         )));
     }
     Ok(LiveFetch::Live(body))
@@ -1621,8 +1959,8 @@ fn render_models_table(entries: &[serde_json::Value]) -> String {
         return out;
     }
     for m in entries {
-        let id = m["id"].as_str().unwrap_or("?");
-        let owner = m["owned_by"].as_str().unwrap_or("?");
+        let id = sanitize_terminal(m["id"].as_str().unwrap_or("?"));
+        let owner = sanitize_terminal(m["owned_by"].as_str().unwrap_or("?"));
         let price = match (
             m["price_micros"]["prompt"].as_u64(),
             m["price_micros"]["completion"].as_u64(),
@@ -1640,11 +1978,11 @@ fn render_models_table(entries: &[serde_json::Value]) -> String {
             (Some(u), None) => format!("{u}/—"),
             _ => "—".to_string(),
         };
-        let tier = m["tier"].as_str().unwrap_or("—");
+        let tier = sanitize_terminal(m["tier"].as_str().unwrap_or("—"));
         out.push_str(&format!(
             "{:<38} {:<14} {:<22} {:<6} {:<12} {}\n",
-            truncate_chars(id, 38),
-            truncate_chars(owner, 14),
+            truncate_chars(&id, 38),
+            truncate_chars(&owner, 14),
             price,
             free,
             rpm,
@@ -1666,8 +2004,8 @@ fn render_combos_table(entries: &[serde_json::Value]) -> String {
         return out;
     }
     for c in entries {
-        let name = c["name"].as_str().unwrap_or("?");
-        let origin = c["origin"].as_str().unwrap_or("?");
+        let name = sanitize_terminal(c["name"].as_str().unwrap_or("?"));
+        let origin = sanitize_terminal(c["origin"].as_str().unwrap_or("?"));
         let auto = if c["auto"].as_bool() == Some(true) {
             "yes"
         } else {
@@ -1683,17 +2021,18 @@ fn render_combos_table(entries: &[serde_json::Value]) -> String {
             .map(|ms| {
                 ms.iter()
                     .filter_map(serde_json::Value::as_str)
+                    .map(sanitize_terminal)
                     .collect::<Vec<_>>()
                     .join(" -> ")
             })
             .unwrap_or_default();
         let desc = c["description"]
             .as_str()
-            .map(|d| format!(" ({d})"))
+            .map(|d| format!(" ({})", sanitize_terminal(d)))
             .unwrap_or_default();
         out.push_str(&format!(
             "{:<24} {:<9} {:<6} {:<10} {}{}\n",
-            truncate_chars(name, 24),
+            truncate_chars(&name, 24),
             origin,
             auto,
             shadowed,
@@ -1719,7 +2058,8 @@ fn cmd_live_or_config(
     render: fn(&[serde_json::Value]) -> String,
 ) -> Result<String> {
     let cfg = load_cli_config(&args.config)?.cfg;
-    let (endpoint, admin_key, explicit) = admin_command_target(endpoint_flag, &cfg);
+    let (endpoint, admin_key, explicit) = admin_command_target(endpoint_flag, &cfg)?;
+    let shown_endpoint = redact_url_display(&endpoint);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1730,37 +2070,42 @@ fn cmd_live_or_config(
             Some(entries) => ("live", entries),
             None if explicit => {
                 anyhow::bail!(
-                    "server at {endpoint} returned an unexpected {path} shape; \
+                    "server at {shown_endpoint} returned an unexpected {path} shape; \
                      is it a Vibe Router server?"
                 );
             }
             None => {
-                eprintln!(
-                    "warning: server at {endpoint} returned an unexpected {path} shape; \
+                warn_line(&format!(
+                    "warning: server at {shown_endpoint} returned an unexpected {path} shape; \
                      showing config-only {noun} (runtime/catalog entries and aliases \
                      are not included)"
-                );
+                ));
                 ("config", config_entries(&cfg))
             }
         },
         LiveFetch::Fallback(reason) => {
-            eprintln!(
-                "warning: {reason}; showing config-only {noun} \
-                 (runtime/catalog entries and aliases are not included)"
-            );
+            warn_line(&format!(
+                "warning: {}; showing config-only {noun} \
+                 (runtime/catalog entries and aliases are not included)",
+                sanitize_terminal(&reason)
+            ));
             ("config", config_entries(&cfg))
         }
     };
     if args.json {
+        let mut entries = entries;
+        for entry in &mut entries {
+            redact_json_urls(entry);
+        }
         let wrapped = serde_json::json!({
             "source": source,
-            "endpoint": endpoint,
+            "endpoint": shown_endpoint,
             noun: entries,
         });
         return Ok(format!("{}\n", serde_json::to_string_pretty(&wrapped)?));
     }
     let header = if source == "live" {
-        format!("{} (live from {endpoint}):\n", capitalize(noun))
+        format!("{} (live from {shown_endpoint}):\n", capitalize(noun))
     } else {
         format!(
             "{} (config-only; live server not used):\n",
@@ -1837,7 +2182,8 @@ fn rates_admin_call(
     body: Option<serde_json::Value>,
 ) -> Result<(String, u16, serde_json::Value)> {
     let cfg = load_cli_config(&args.config)?.cfg;
-    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint_flag, &cfg);
+    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint_flag, &cfg)?;
+    let shown = redact_url_display(&endpoint);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1848,17 +2194,17 @@ fn rates_admin_call(
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("cannot reach Vibe Router at {endpoint}"))?;
+        let resp = req.send().await.map_err(|e| {
+            anyhow::Error::new(e.without_url())
+                .context(format!("cannot reach Vibe Router at {shown}"))
+        })?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         let parsed: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         if !status.is_success() {
             anyhow::bail!(
-                "server at {endpoint} returned {status}{}",
+                "server at {shown} returned {status}{}",
                 admin_error_detail(&parsed)
             );
         }
@@ -1878,12 +2224,12 @@ fn render_rates_table(entries: &[serde_json::Value]) -> String {
         return out;
     }
     for r in entries {
-        let id = r["id"].as_str().unwrap_or("?");
+        let id = sanitize_terminal(r["id"].as_str().unwrap_or("?"));
         // Frontier figures are estimates that gate the daily
         // budget, not stated prices: flag them every time.
         let source = match r["source"].as_str().unwrap_or("?") {
-            "frontier" => "~frontier-estimate",
-            other => other,
+            "frontier" => "~frontier-estimate".to_string(),
+            other => sanitize_terminal(other),
         };
         let effective = match (
             r["effective"]["prompt_micros"].as_u64(),
@@ -1894,7 +2240,7 @@ fn render_rates_table(entries: &[serde_json::Value]) -> String {
         };
         out.push_str(&format!(
             "{:<38} {:<20} {}\n",
-            truncate_chars(id, 38),
+            truncate_chars(&id, 38),
             source,
             effective
         ));
@@ -1903,14 +2249,16 @@ fn render_rates_table(entries: &[serde_json::Value]) -> String {
 }
 
 fn cmd_rates_list(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
-    let (endpoint, _status, body) =
+    let (endpoint, _status, mut body) =
         rates_admin_call(endpoint, &args, reqwest::Method::GET, "/api/rates", None)?;
     if args.json {
+        redact_json_urls(&mut body);
         return emit(&format!("{}\n", serde_json::to_string_pretty(&body)?));
     }
     let entries = body["rates"].as_array().cloned().unwrap_or_default();
     emit(&format!(
-        "Rates (live from {endpoint}; ~frontier-estimate = embedded estimate, not a stated price):\n{}",
+        "Rates (live from {}; ~frontier-estimate = embedded estimate, not a stated price):\n{}",
+        redact_url_display(&endpoint),
         render_rates_table(&entries)
     ))
 }
@@ -1932,7 +2280,7 @@ fn cmd_rates_set(
     }
     .validate()
     .map_err(|e| anyhow::anyhow!(e))?;
-    let (_endpoint, _status, body) = rates_admin_call(
+    let (_endpoint, _status, mut body) = rates_admin_call(
         endpoint,
         &args,
         reqwest::Method::POST,
@@ -1944,10 +2292,12 @@ fn cmd_rates_set(
         })),
     )?;
     if args.json {
+        redact_json_urls(&mut body);
         return emit(&format!("{}\n", serde_json::to_string_pretty(&body)?));
     }
     emit(&format!(
-        "✓ Persisted rate for `{model}`: {prompt_micros}/{completion_micros} µ$/1M prompt/completion{}\n",
+        "✓ Persisted rate for `{}`: {prompt_micros}/{completion_micros} µ$/1M prompt/completion{}\n",
+        sanitize_terminal(&model),
         if prompt_micros == 0 && completion_micros == 0 {
             " (explicitly free)"
         } else {
@@ -1966,7 +2316,8 @@ fn cmd_rates_unset(model: String, endpoint: Option<String>, args: CommonArgs) ->
         ));
     }
     emit(&format!(
-        "✓ Removed persisted rate for `{model}` (falls back to declared, then ~frontier-estimate)\n"
+        "✓ Removed persisted rate for `{}` (falls back to declared, then ~frontier-estimate)\n",
+        sanitize_terminal(&model)
     ))
 }
 
@@ -1991,39 +2342,56 @@ fn cmd_status(args: CommonArgs) -> Result<()> {
             "completion_tokens": totals.completion_tokens,
             "estimated_usage_rows": totals.estimated_usage_rows,
         });
-        println!("{}", serde_json::to_string_pretty(&json_status)?);
-        return Ok(());
+        return emit(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json_status)?
+        ));
     }
 
-    println!("Database:          {}", cfg.storage.sqlite_path);
-    println!("Requests total:    {}", totals.requests);
-    println!("  Succeeded (2xx): {}", totals.succeeded);
-    println!("  Failed (4xx/5xx):{}", totals.failed);
-    println!(
-        "Tokens:            {} prompt / {} completion",
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Database:          {}\n",
+        sanitize_terminal(&cfg.storage.sqlite_path)
+    ));
+    out.push_str(&format!("Requests total:    {}\n", totals.requests));
+    out.push_str(&format!("  Succeeded (2xx): {}\n", totals.succeeded));
+    out.push_str(&format!("  Failed (4xx/5xx):{}\n", totals.failed));
+    out.push_str(&format!(
+        "Tokens:            {} prompt / {} completion\n",
         totals.prompt_tokens, totals.completion_tokens
-    );
+    ));
     if totals.estimated_usage_rows > 0 {
-        println!("  (estimated rows: {})", totals.estimated_usage_rows);
+        out.push_str(&format!(
+            "  (estimated rows: {})\n",
+            totals.estimated_usage_rows
+        ));
     }
-    Ok(())
+    emit(&out)
 }
 
-/// Mask a key for display: keep a short prefix and suffix only.
+/// Mask a key for display. Short keys reveal nothing (a fixed
+/// eight stars, so not even the length leaks — the old mask
+/// showed 4+4 characters of a 9-character key, i.e. nearly all
+/// of it, and the exact length of shorter ones). Medium keys
+/// show 2+2, long keys 4+4. `env:`/`file:` references are shown
+/// as references (never resolved), terminal-sanitized.
 fn mask_key(key: &str) -> String {
     if let Some(rest) = key.strip_prefix("env:") {
-        return format!("env:{rest}");
+        return format!("env:{}", sanitize_terminal(rest));
     }
     if let Some(rest) = key.strip_prefix("file:") {
-        return format!("file:{rest}");
+        return format!("file:{}", sanitize_terminal(rest));
     }
     let chars: Vec<char> = key.chars().collect();
-    if chars.len() <= 8 {
-        return "*".repeat(chars.len());
-    }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{head}…{tail}")
+    let reveal = match chars.len() {
+        0 => return String::new(),
+        1..=12 => return "********".to_string(),
+        13..=24 => 2,
+        _ => 4,
+    };
+    let head: String = chars[..reveal].iter().collect();
+    let tail: String = chars[chars.len() - reveal..].iter().collect();
+    format!("{}…{}", sanitize_terminal(&head), sanitize_terminal(&tail))
 }
 
 /// The key pool that actually serves for a provider id, under
@@ -2053,7 +2421,41 @@ fn serving_keys(
     Some((keys, "runtime store", false))
 }
 
+/// Outcome of merging a key into a runtime provider's pool, so
+/// the confirmation can say honestly whether anything changed
+/// (a duplicate add used to print "✓ Added" for a no-op).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAddOutcome {
+    Added,
+    AlreadyExists,
+}
+
+/// Merge `api_key` into `rp`'s pool, folding a lone
+/// `auth_secret` into the pool so nothing is silently dropped
+/// when the pool takes over.
+fn merge_provider_key(
+    rp: &mut vibe_router_storage::RuntimeProvider,
+    api_key: &str,
+) -> KeyAddOutcome {
+    let already =
+        rp.api_keys.iter().any(|k| k == api_key) || rp.auth_secret.as_deref() == Some(api_key);
+    if !rp.api_keys.iter().any(|k| k == api_key) {
+        rp.api_keys.push(api_key.to_string());
+    }
+    if let Some(secret) = rp.auth_secret.take() {
+        if !secret.trim().is_empty() && !rp.api_keys.contains(&secret) {
+            rp.api_keys.push(secret);
+        }
+    }
+    if already {
+        KeyAddOutcome::AlreadyExists
+    } else {
+        KeyAddOutcome::Added
+    }
+}
+
 fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs) -> Result<()> {
+    reject_json(&args, "providers keys add")?;
     if api_key.trim().is_empty() {
         anyhow::bail!("api_key cannot be empty");
     }
@@ -2067,9 +2469,10 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
     // database — behind a success message. Refuse, like the API.
     if cfg.providers.iter().any(|p| p.id == provider_id) {
         anyhow::bail!(
-            "provider `{provider_id}` is declared in the config file and cannot be \
+            "provider `{}` is declared in the config file and cannot be \
              overridden at runtime; add the key to its `api_keys` in vibe-router.toml \
-             (a runtime copy would be shadowed by the file provider and never serve)"
+             (a runtime copy would be shadowed by the file provider and never serve)",
+            sanitize_terminal(&provider_id)
         );
     }
     ensure_direct_db(&cli, DbAccess::WriteExisting, "add a provider key")?;
@@ -2088,33 +2491,32 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
             .find(|p| p.id == provider_id)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "no provider `{provider_id}` in the runtime store; \
-                     add it first via `POST /api/providers`, or declare it in vibe-router.toml"
+                    "no provider `{}` in the runtime store; \
+                     add it first via `POST /api/providers`, or declare it in vibe-router.toml",
+                    sanitize_terminal(&provider_id)
                 )
             })?;
-        if !rp.api_keys.contains(&api_key) {
-            rp.api_keys.push(api_key.clone());
-        }
-        // If the single-secret field held the only key, fold it into the pool
-        // so nothing is silently dropped when the pool takes over.
-        if let Some(secret) = rp.auth_secret.take() {
-            if !secret.trim().is_empty() && !rp.api_keys.contains(&secret) {
-                rp.api_keys.push(secret);
-            }
-        }
+        let outcome = merge_provider_key(&mut rp, &api_key);
         store.upsert_provider(&rp)?;
 
-        println!(
-            "✓ Added key {} to provider `{}` ({} keys total)",
-            mask_key(&api_key),
-            provider_id,
-            rp.api_keys.len()
-        );
-        println!(
-            "  Persisted to {}. Restart the server to apply.",
-            cfg.storage.sqlite_path
-        );
-        Ok(())
+        let shown_id = sanitize_terminal(&provider_id);
+        let headline = match outcome {
+            KeyAddOutcome::Added => format!(
+                "✓ Added key {} to provider `{shown_id}` ({} keys total)",
+                mask_key(&api_key),
+                rp.api_keys.len()
+            ),
+            KeyAddOutcome::AlreadyExists => format!(
+                "Key {} already exists for provider `{shown_id}` — no change \
+                 ({} keys total)",
+                mask_key(&api_key),
+                rp.api_keys.len()
+            ),
+        };
+        emit(&format!(
+            "{headline}\n  Persisted to {}. Restart the server to apply.\n",
+            sanitize_terminal(&cfg.storage.sqlite_path)
+        ))
     })
 }
 
@@ -2129,10 +2531,10 @@ fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
         ensure_direct_db(&cli, DbAccess::Read, "list provider keys")?;
     }
     if !db_readable {
-        eprintln!(
+        warn_line(&format!(
             "warning: database {} not readable; showing config-file keys only",
-            cli.cfg.storage.sqlite_path
-        );
+            sanitize_terminal(&cli.cfg.storage.sqlite_path)
+        ));
     }
     let cfg = cli.cfg;
     let file = cfg.providers.iter().find(|p| p.id == provider_id);
@@ -2150,10 +2552,11 @@ fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
         {
             Ok(providers) => providers.into_iter().find(|p| p.id == provider_id),
             Err(e) if file.is_some() => {
-                eprintln!(
-                    "warning: database {} not readable ({e}); showing config-file keys only",
-                    cfg.storage.sqlite_path
-                );
+                warn_line(&format!(
+                    "warning: database {} not readable ({}); showing config-file keys only",
+                    sanitize_terminal(&cfg.storage.sqlite_path),
+                    sanitize_terminal(&e.to_string())
+                ));
                 None
             }
             Err(e) => return Err(e.into()),
@@ -2162,13 +2565,13 @@ fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
         None
     };
     let Some((keys, source, shadowed_runtime)) = serving_keys(file, runtime.as_ref()) else {
-        anyhow::bail!("no provider `{provider_id}` found");
+        anyhow::bail!("no provider `{}` found", sanitize_terminal(&provider_id));
     };
 
     if args.json {
         let masked: Vec<String> = keys.iter().map(|k| mask_key(k)).collect();
-        println!(
-            "{}",
+        return emit(&format!(
+            "{}\n",
             serde_json::to_string_pretty(&serde_json::json!({
                 "provider": provider_id,
                 "count": keys.len(),
@@ -2176,29 +2579,32 @@ fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
                 "source": source,
                 "shadowed_runtime": shadowed_runtime,
             }))?
-        );
-        return Ok(());
+        ));
     }
 
+    let shown_id = sanitize_terminal(&provider_id);
+    let mut out = String::new();
     if keys.is_empty() {
-        println!("Provider `{provider_id}` has no keys configured ({source}).");
+        out.push_str(&format!(
+            "Provider `{shown_id}` has no keys configured ({source}).\n"
+        ));
     } else {
-        println!(
-            "Provider `{provider_id}` — {} key(s) serving from {source}:",
+        out.push_str(&format!(
+            "Provider `{shown_id}` — {} key(s) serving from {source}:\n",
             keys.len()
-        );
+        ));
         for k in &keys {
-            println!("  - {}", mask_key(k));
+            out.push_str(&format!("  - {}\n", mask_key(k)));
         }
     }
     if shadowed_runtime {
-        println!(
-            "  note: a runtime registration of `{provider_id}` also exists but is \
+        out.push_str(&format!(
+            "  note: a runtime registration of `{shown_id}` also exists but is \
              shadowed by the config file and does not serve; delete it via \
-             DELETE /api/providers/{provider_id} or remove the file provider."
-        );
+             DELETE /api/providers/{shown_id} or remove the file provider.\n"
+        ));
     }
-    Ok(())
+    emit(&out)
 }
 
 /// The cache is per-process, so the CLI reaches the *running* server's cache
@@ -2237,26 +2643,141 @@ fn configured_admin_key(cfg: &AppConfig) -> Option<String> {
     admin_key_from_config(cfg, |name| std::env::var(name).ok())
 }
 
+/// True for hosts that never leave this machine: `localhost`
+/// (and `*.localhost`), loopback IPs, and the unspecified
+/// addresses (connecting to them reaches the local stack).
+/// Hostnames that merely *resolve* to loopback are not trusted —
+/// the CLI cannot know that without a DNS lookup an attacker
+/// could influence, so they count as remote (fail closed).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => false,
+    }
+}
+
+/// Normalized origin `(scheme, host, effective port)` of an
+/// endpoint URL, for config-origin comparison.
+fn endpoint_origin(url: &reqwest::Url) -> (String, String, u16) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        url.port_or_known_default().unwrap_or(0),
+    )
+}
+
+/// Admin-endpoint policy. The configured admin key is a bearer
+/// secret for the whole `/api` surface; an explicit `--endpoint`
+/// used to receive it over plain HTTP at any host the operator
+/// (or a copied command line) named, and the endpoint was echoed
+/// back with any embedded credentials. Chosen policy:
+///
+/// * the endpoint must be an `http(s)` URL with no userinfo,
+///   query, or fragment (credentials do not belong in it, and
+///   a query would corrupt the appended API path);
+/// * HTTPS anywhere, and plain HTTP to loopback, may carry the
+///   key;
+/// * plain HTTP to a non-loopback host may carry the key only
+///   when the endpoint's origin matches the config's own
+///   origin (the operator configured that server there), and
+///   then with a plaintext warning;
+/// * otherwise — explicit remote plain-HTTP endpoint that does
+///   not match the config — refuse to send the key at all
+///   (error, nothing is sent). With no key configured the call
+///   proceeds with a plaintext warning.
+///
+/// Returns an optional warning line for the caller to print.
+/// All endpoint mentions are redacted (userinfo/query stripped).
+fn check_admin_endpoint(
+    endpoint: &str,
+    cfg: &AppConfig,
+    has_admin_key: bool,
+) -> Result<Option<String>> {
+    let shown = redact_url_display(endpoint);
+    if endpoint.chars().any(char::is_control) {
+        anyhow::bail!("--endpoint contains control characters; refusing to use it");
+    }
+    let url = reqwest::Url::parse(endpoint).map_err(|_| {
+        anyhow::anyhow!(
+            "--endpoint `{shown}` is not a valid URL; expected e.g. http://127.0.0.1:20128"
+        )
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "--endpoint `{shown}` must use http:// or https:// (got {}://)",
+            sanitize_terminal(url.scheme())
+        );
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        anyhow::bail!(
+            "--endpoint `{shown}` embeds credentials in the URL; remove the userinfo \
+             (the admin key comes from the config, never the endpoint)"
+        );
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        anyhow::bail!("--endpoint `{shown}` must not carry a query string or fragment");
+    }
+    if url.scheme() == "https" {
+        return Ok(None);
+    }
+    let host = url.host_str().unwrap_or_default();
+    if is_loopback_host(host) {
+        return Ok(None);
+    }
+    let config_endpoint = resolve_endpoint(None, cfg);
+    let config_origin = reqwest::Url::parse(&config_endpoint)
+        .map(|u| endpoint_origin(&u))
+        .ok();
+    if config_origin.as_ref() == Some(&endpoint_origin(&url)) {
+        return Ok(Some(format!(
+            "warning: sending the admin key over plain HTTP to {shown} \
+             (matches the configured server origin; anyone on the path can read it — \
+             prefer https or loopback)"
+        )));
+    }
+    if has_admin_key {
+        anyhow::bail!(
+            "refusing to send the configured admin key over plain HTTP to \
+             non-loopback endpoint {shown}: it does not match the configured \
+             server origin {}. Use an https:// endpoint, a loopback endpoint, \
+             or point the config at that server first",
+            redact_url_display(&config_endpoint)
+        );
+    }
+    Ok(Some(format!(
+        "warning: plain HTTP to non-loopback endpoint {shown} \
+         (no admin key configured, but traffic is unencrypted)"
+    )))
+}
+
 /// Resolve an admin/live command's target from the loaded
 /// config: explicit `--endpoint` wins, else the config's
 /// host/port. Returns `(endpoint, admin_key, explicit)` — the
 /// explicit flag drives the models/combos fallback policy (an
 /// explicitly named server that answers 401/500 is an error).
+/// The endpoint is checked against [`check_admin_endpoint`]
+/// before any key is attached to it.
 fn admin_command_target(
     endpoint: Option<String>,
     cfg: &AppConfig,
-) -> (String, Option<String>, bool) {
+) -> Result<(String, Option<String>, bool)> {
     let explicit = endpoint.is_some();
-    (
-        resolve_endpoint(endpoint, cfg),
-        configured_admin_key(cfg),
-        explicit,
-    )
+    let endpoint = resolve_endpoint(endpoint, cfg);
+    let admin_key = configured_admin_key(cfg);
+    if let Some(warning) = check_admin_endpoint(&endpoint, cfg, admin_key.is_some())? {
+        warn_line(&warning);
+    }
+    Ok((endpoint, admin_key, explicit))
 }
 
 fn cmd_cache_purge(endpoint: Option<String>, config: PathBuf) -> Result<()> {
     let cfg = load_cli_config(&config)?.cfg;
-    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint, &cfg);
+    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint, &cfg)?;
+    let shown = redact_url_display(&endpoint);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2264,21 +2785,21 @@ fn cmd_cache_purge(endpoint: Option<String>, config: PathBuf) -> Result<()> {
     rt.block_on(async {
         let url = format!("{endpoint}/api/cache/purge");
         let req = admin_req(&admin_client(5), reqwest::Method::POST, &url, &admin_key);
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("cannot reach Vibe Router at {endpoint}"))?;
+        let resp = req.send().await.map_err(|e| {
+            anyhow::Error::new(e.without_url())
+                .context(format!("cannot reach Vibe Router at {shown}"))
+        })?;
         if !resp.status().is_success() {
-            anyhow::bail!("server returned {}", resp.status());
+            anyhow::bail!("server returned {} at {shown}", resp.status());
         }
-        println!("✓ Prompt cache purged ({url})");
-        Ok(())
+        emit(&format!("✓ Prompt cache purged ({shown})\n"))
     })
 }
 
 fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Result<()> {
     let cfg = load_cli_config(&config)?.cfg;
-    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint, &cfg);
+    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint, &cfg)?;
+    let shown = redact_url_display(&endpoint);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2286,60 +2807,43 @@ fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Res
     rt.block_on(async {
         let url = format!("{endpoint}/api/cache/stats");
         let req = admin_req(&admin_client(5), reqwest::Method::GET, &url, &admin_key);
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("cannot reach Vibe Router at {endpoint}"))?;
+        let resp = req.send().await.map_err(|e| {
+            anyhow::Error::new(e.without_url())
+                .context(format!("cannot reach Vibe Router at {shown}"))
+        })?;
         let status = resp.status();
-        let body: serde_json::Value = resp
+        let mut body: serde_json::Value = resp
             .json()
             .await
-            .with_context(|| format!("server returned {status}"))?;
+            .with_context(|| format!("server at {shown} returned {status}"))?;
         // A 401/500 error envelope parses as JSON just fine; the
         // old code then printed it (or zeros derived from it) and
         // exited 0. Non-2xx is a failure, full stop.
         if !status.is_success() {
-            let detail = body
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
             anyhow::bail!(
-                "server returned {status}{}",
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {detail}")
-                }
+                "server returned {status} at {shown}{}",
+                admin_error_detail(&body)
             );
         }
 
         if json {
-            println!("{}", serde_json::to_string_pretty(&body)?);
-            return Ok(());
+            redact_json_urls(&mut body);
+            return emit(&format!("{}\n", serde_json::to_string_pretty(&body)?));
         }
 
         let g = |k: &str| body.get(k).cloned().unwrap_or(serde_json::Value::Null);
         let hits = g("hits").as_u64().unwrap_or(0);
         let misses = g("misses").as_u64().unwrap_or(0);
         let rate = g("hit_rate").as_f64().unwrap_or(0.0) * 100.0;
-        println!("Cache statistics ({url})");
-        println!("  Hits:          {hits}");
-        println!("  Misses:        {misses}");
-        println!("  Hit rate:      {rate:.1}%");
-        println!("  Evictions:     {}", g("evictions").as_u64().unwrap_or(0));
-        println!(
-            "  Cached prompts:{}",
-            g("cached_prompts").as_u64().unwrap_or(0)
-        );
-        let used = g("memory_bytes").as_u64().unwrap_or(0);
-        let max = g("max_memory_bytes").as_u64().unwrap_or(0);
-        println!(
-            "  Memory:        {:.2} MB / {:.2} MB",
-            used as f64 / 1_048_576.0,
-            max as f64 / 1_048_576.0
-        );
-        Ok(())
+        emit(&format!(
+            "Cache statistics ({shown})\n  Hits:          {hits}\n  Misses:        {misses}\n  \
+             Hit rate:      {rate:.1}%\n  Evictions:     {}\n  Cached prompts:{}\n  \
+             Memory:        {:.2} MB / {:.2} MB\n",
+            g("evictions").as_u64().unwrap_or(0),
+            g("cached_prompts").as_u64().unwrap_or(0),
+            g("memory_bytes").as_u64().unwrap_or(0) as f64 / 1_048_576.0,
+            g("max_memory_bytes").as_u64().unwrap_or(0) as f64 / 1_048_576.0
+        ))
     })
 }
 
@@ -2375,57 +2879,60 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
             "by_model": breakdown.by_model,
             "unpriced_rows": breakdown.unpriced_rows,
         });
-        println!("{}", serde_json::to_string_pretty(&json_costs)?);
-        return Ok(());
+        return emit(&format!("{}\n", serde_json::to_string_pretty(&json_costs)?));
     }
 
-    println!("Database:   {}", cfg.storage.sqlite_path);
-    println!(
-        "Total Cost: ${:.4} ({} µ$)",
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Database:   {}\n",
+        sanitize_terminal(&cfg.storage.sqlite_path)
+    ));
+    out.push_str(&format!(
+        "Total Cost: ${:.4} ({} µ$)\n",
         (breakdown.total_micros as f64) / 1_000_000.0,
         breakdown.total_micros
-    );
-    println!(
-        "Requests:   {} ({} succeeded, {} failed)",
+    ));
+    out.push_str(&format!(
+        "Requests:   {} ({} succeeded, {} failed)\n",
         metrics.requests, metrics.succeeded, metrics.failed
-    );
-    println!(
-        "Tokens:     {} total ({} prompt, {} completion)",
+    ));
+    out.push_str(&format!(
+        "Tokens:     {} total ({} prompt, {} completion)\n",
         metrics.total_tokens(),
         metrics.prompt_tokens,
         metrics.completion_tokens
-    );
-    println!(
-        "Latency:    avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms",
+    ));
+    out.push_str(&format!(
+        "Latency:    avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms\n",
         metrics.avg_latency_ms,
         metrics.p50_latency_ms,
         metrics.p95_latency_ms,
         metrics.p99_latency_ms
-    );
+    ));
     if breakdown.unpriced_rows > 0 {
-        println!(
-            "Unpriced:   {} requests served without declared pricing rate",
+        out.push_str(&format!(
+            "Unpriced:   {} requests served without declared pricing rate\n",
             breakdown.unpriced_rows
-        );
+        ));
     }
 
     if !breakdown.by_provider.is_empty() {
-        println!(
-            "\n{:<20} {:<10} {:<14} {:<12}",
+        out.push_str(&format!(
+            "\n{:<20} {:<10} {:<14} {:<12}\n",
             "PROVIDER", "REQUESTS", "TOKENS", "COST (USD)"
-        );
-        println!("{}", "-".repeat(60));
-        for (p, line) in &breakdown.by_provider {
-            println!(
-                "{:<20} {:<10} {:<14} ${:.4}",
-                p,
+        ));
+        out.push_str(&format!("{}\n", "-".repeat(60)));
+        for (provider, line) in &breakdown.by_provider {
+            out.push_str(&format!(
+                "{} {:<10} {:<14} ${:.4}\n",
+                pad_display(&truncate_chars(&sanitize_terminal(provider), 20), 20),
                 line.requests,
                 line.prompt_tokens + line.completion_tokens,
                 (line.cost_micros as f64) / 1_000_000.0
-            );
+            ));
         }
     }
-    Ok(())
+    emit(&out)
 }
 
 /// Shared alias validation for the CLI and MCP surfaces, mirroring
@@ -2453,6 +2960,16 @@ fn validate_alias_input(
     if alias.is_empty() || target.is_empty() {
         return Err("alias and target cannot be empty".into());
     }
+    // Control characters (ESC, newline, …) in a stored alias
+    // would inject terminal escapes into every later list/TUI
+    // render. Reject at write time (renderers sanitize too, for
+    // rows stored before this check or via other surfaces).
+    // The offending value is not echoed back.
+    if alias.chars().any(char::is_control) || target.chars().any(char::is_control) {
+        return Err(
+            "alias and target must not contain control characters (ESC, newline, …)".into(),
+        );
+    }
     if alias.contains('/') {
         return Err("alias names cannot contain `/`".into());
     }
@@ -2464,36 +2981,110 @@ fn validate_alias_input(
     registry.validate_alias(&alias, &target)?;
     if registry.resolve(&target).is_err() {
         return Err(format!(
-            "alias target `{target}` does not resolve to a known model or combo \
+            "alias target `{}` does not resolve to a known model or combo \
              in the config file (config-only check: catalog/runtime/daily-free \
              models known only to a running server cannot be targeted here — \
-             use POST /api/aliases against the server for those)"
+             use POST /api/aliases against the server for those)",
+            sanitize_terminal(&target)
         ));
     }
     Ok((alias, target))
 }
 
+/// Honest outcome wording for an alias write against the
+/// previously stored target, if any.
+fn alias_write_outcome(previous: Option<&str>, target: &str) -> &'static str {
+    match previous {
+        None => "Saved",
+        Some(prev) if prev == target => "Alias already set (unchanged):",
+        Some(_) => "Updated",
+    }
+}
+
+/// Derive a proxy id from a URL's host, port, and path only —
+/// never userinfo or query/fragment. The old derivation ran
+/// over the raw URL, so `proxy add https://user:PASS@host/p`
+/// minted (and then printed, listed, and persisted) an id
+/// containing the password, and `?token=…` likewise. Non-
+/// alphanumeric runs collapse to single dashes.
+fn derive_proxy_id(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    // Host/port only: drop any userinfo before the last '@'.
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let path = if authority_end < rest.len() && rest.as_bytes()[authority_end] == b'/' {
+        let path_end = rest[authority_end..]
+            .find(['?', '#'])
+            .map(|i| authority_end + i)
+            .unwrap_or(rest.len());
+        &rest[authority_end..path_end]
+    } else {
+        ""
+    };
+    let mut id = String::new();
+    for c in host_port.chars().chain(path.chars()) {
+        if c.is_ascii_alphanumeric() {
+            id.push(c);
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let id = id.trim_end_matches('-').to_string();
+    if id.is_empty() {
+        "proxy".to_string()
+    } else {
+        id
+    }
+}
+
+/// Honest outcome wording for a proxy write against the
+/// previously stored record with the same id, if any.
+fn proxy_write_outcome(
+    previous: Option<&vibe_router_storage::ProxyRecord>,
+    record: &vibe_router_storage::ProxyRecord,
+) -> &'static str {
+    match previous {
+        None => "Added",
+        Some(prev) if prev.url == record.url && prev.tag == record.tag => {
+            "Proxy already exists (unchanged):"
+        }
+        Some(_) => "Updated",
+    }
+}
+
 /// Shared proxy validation for the CLI and MCP surfaces, mirroring
 /// `POST /api/proxies`: tag parses, id/url trimmed and non-empty,
 /// and the URL passes the SSRF policy for this config
-/// (`server.allow_local_upstreams`).
+/// (`server.allow_local_upstreams`). A generated id derives from
+/// host/port/path only (see [`derive_proxy_id`]); an explicit id
+/// must not carry control characters.
 async fn validate_proxy_input(
     cfg: &AppConfig,
     url: &str,
     tag: &str,
     id: Option<&str>,
 ) -> std::result::Result<(String, String, vibe_router_providers::ProxyTag), String> {
-    let tag: vibe_router_providers::ProxyTag = tag.parse()?;
+    let tag: vibe_router_providers::ProxyTag =
+        tag.parse().map_err(|e: String| sanitize_terminal(&e))?;
     let url = url.trim().to_string();
     let id = match id {
-        Some(id) => id.trim().to_string(),
-        None => url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .replace(['/', ':', '.'], "-"),
+        Some(id) => {
+            let id = id.trim().to_string();
+            if id.chars().any(char::is_control) {
+                return Err(
+                    "proxy id must not contain control characters (ESC, newline, …)".into(),
+                );
+            }
+            id
+        }
+        None => derive_proxy_id(&url),
     };
     if id.is_empty() {
         return Err("proxy id is required".into());
+    }
+    if url.is_empty() {
+        return Err("proxy url is required".into());
     }
     vibe_router_server::guard::validate_upstream_url(&url, cfg.server.allow_local_upstreams)
         .await?;
@@ -2501,6 +3092,7 @@ async fn validate_proxy_input(
 }
 
 fn cmd_alias_set(alias: String, target: String, args: CommonArgs) -> Result<()> {
+    reject_json(&args, "alias set")?;
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Write, "save an alias")?;
     let cfg = cli.cfg;
@@ -2512,14 +3104,20 @@ fn cmd_alias_set(alias: String, target: String, args: CommonArgs) -> Result<()> 
             vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
         // Same validation as POST /api/aliases and the MCP tool.
         let stored = backend.get_aliases().await.map_err(|e| e.to_string());
+        let previous = stored
+            .as_ref()
+            .ok()
+            .and_then(|m| m.get(alias.trim()).cloned());
         let (alias, target) =
             validate_alias_input(&cfg, stored, &alias, &target).map_err(|e| anyhow::anyhow!(e))?;
         backend.save_alias(&alias, &target).await?;
-        println!(
-            "Saved alias `{alias}` -> `{target}` in {}",
-            cfg.storage.sqlite_path
-        );
-        Ok(())
+        emit(&format!(
+            "{} alias `{}` -> `{}` in {}\n",
+            alias_write_outcome(previous.as_deref(), &target),
+            sanitize_terminal(&alias),
+            sanitize_terminal(&target),
+            sanitize_terminal(&cfg.storage.sqlite_path)
+        ))
     })
 }
 
@@ -2531,22 +3129,32 @@ fn cmd_alias_list(args: CommonArgs) -> Result<()> {
     let backend = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
     let aliases = backend.aliases()?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&aliases)?);
-        return Ok(());
+        // JSON is data: serde escapes control characters, so a
+        // stored ESC stays inert in the terminal and exact for
+        // parsers. Text rendering below sanitizes.
+        return emit(&format!("{}\n", serde_json::to_string_pretty(&aliases)?));
     }
     if aliases.is_empty() {
-        println!("No model aliases configured in {}", cfg.storage.sqlite_path);
-        return Ok(());
+        return emit(&format!(
+            "No model aliases configured in {}\n",
+            sanitize_terminal(&cfg.storage.sqlite_path)
+        ));
     }
-    println!("{:<24} TARGET", "ALIAS");
-    println!("{}", "-".repeat(60));
+    let mut out = String::new();
+    out.push_str(&format!("{:<24} TARGET\n", "ALIAS"));
+    out.push_str(&format!("{}\n", "-".repeat(60)));
     for (a, target) in &aliases {
-        println!("{:<24} {}", a, target);
+        out.push_str(&format!(
+            "{} {}\n",
+            pad_display(&truncate_chars(&sanitize_terminal(a), 24), 24),
+            sanitize_terminal(target)
+        ));
     }
-    Ok(())
+    emit(&out)
 }
 
 fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonArgs) -> Result<()> {
+    reject_json(&args, "proxy add")?;
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Write, "add a proxy")?;
     let cfg = cli.cfg;
@@ -2568,17 +3176,35 @@ fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonA
             enabled: true,
             weight: 1,
         };
+        let previous = backend
+            .get_proxies()
+            .await?
+            .into_iter()
+            .find(|p| p.id == proxy_id);
+        let outcome = proxy_write_outcome(previous.as_ref(), &record);
         backend.save_proxy(&record).await?;
-        println!(
-            "✓ Added proxy `{proxy_id}` [{tag}] -> `{}`",
-            vibe_router_providers::redact_proxy_url(&url)
-        );
-        println!(
-            "  Persisted to {}. Restart the server to load it.",
-            cfg.storage.sqlite_path
-        );
-        Ok(())
+        emit(&format!(
+            "✓ {outcome} proxy `{}` [{tag}] -> `{}`\n  Persisted to {}. Restart the server to load it.\n",
+            sanitize_terminal(&proxy_id),
+            redact_url_display(&url),
+            sanitize_terminal(&cfg.storage.sqlite_path)
+        ))
     })
+}
+
+/// `proxy list --json` payload: proxy URLs embed credentials
+/// (userinfo and/or query), so the JSON surface redacts exactly
+/// like the text table does. Stored records are untouched.
+fn proxies_list_json(proxies: &[vibe_router_storage::ProxyRecord]) -> serde_json::Value {
+    let redacted: Vec<_> = proxies
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            p.url = redact_url_display(&p.url);
+            p
+        })
+        .collect();
+    serde_json::to_value(redacted).unwrap_or(serde_json::Value::Null)
 }
 
 fn cmd_proxy_list(args: CommonArgs) -> Result<()> {
@@ -2590,38 +3216,33 @@ fn cmd_proxy_list(args: CommonArgs) -> Result<()> {
     let backend = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
     let proxies = backend.proxies()?;
     if args.json {
-        // Proxy URLs embed credentials; the JSON surface must
-        // redact userinfo exactly like the text table does.
-        let redacted: Vec<_> = proxies
-            .iter()
-            .map(|p| {
-                let mut p = p.clone();
-                p.url = vibe_router_providers::redact_proxy_url(&p.url);
-                p
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&redacted)?);
-        return Ok(());
+        return emit(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&proxies_list_json(&proxies))?
+        ));
     }
     if proxies.is_empty() {
-        println!("No proxies registered in {}", cfg.storage.sqlite_path);
-        println!("(Add proxies via `vibe-router proxy add <URL> --tag <TAG>`)");
-        return Ok(());
+        return emit(&format!(
+            "No proxies registered in {}\n(Add proxies via `vibe-router proxy add <URL> --tag <TAG>`)\n",
+            sanitize_terminal(&cfg.storage.sqlite_path)
+        ));
     }
-    println!("{:<20} {:<14} URL", "ID", "TAG");
-    println!("{}", "-".repeat(60));
+    let mut out = String::new();
+    out.push_str(&format!("{:<20} {:<14} URL\n", "ID", "TAG"));
+    out.push_str(&format!("{}\n", "-".repeat(60)));
     for p in proxies {
-        println!(
-            "{:<20} {:<14} {}",
-            p.id,
-            p.tag,
-            vibe_router_providers::redact_proxy_url(&p.url)
-        );
+        out.push_str(&format!(
+            "{} {} {}\n",
+            pad_display(&truncate_chars(&sanitize_terminal(&p.id), 20), 20),
+            pad_display(&truncate_chars(&sanitize_terminal(&p.tag), 14), 14),
+            redact_url_display(&p.url)
+        ));
     }
-    Ok(())
+    emit(&out)
 }
 
 fn cmd_proxy_remove(id: String, args: CommonArgs) -> Result<()> {
+    reject_json(&args, "proxy remove")?;
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::WriteExisting, "remove a proxy")?;
     let cfg = cli.cfg;
@@ -2632,17 +3253,22 @@ fn cmd_proxy_remove(id: String, args: CommonArgs) -> Result<()> {
         let backend =
             vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
         if backend.delete_proxy(&id).await? {
-            println!("✓ Removed proxy `{id}`");
+            emit(&format!("✓ Removed proxy `{}`\n", sanitize_terminal(&id)))
         } else {
-            anyhow::bail!("no proxy `{id}` found in {}", cfg.storage.sqlite_path);
+            anyhow::bail!(
+                "no proxy `{}` found in {}",
+                sanitize_terminal(&id),
+                sanitize_terminal(&cfg.storage.sqlite_path)
+            )
         }
-        Ok(())
     })
 }
 
 fn cmd_relay_worker_script() -> Result<()> {
-    println!("{}", vibe_router_providers::CLOUDFLARE_WORKER_SCRIPT);
-    Ok(())
+    emit(&format!(
+        "{}\n",
+        vibe_router_providers::CLOUDFLARE_WORKER_SCRIPT
+    ))
 }
 
 /// Escape a value for a POSIX-shell double-quoted string: `\`, `"`,
@@ -2684,9 +3310,35 @@ fn is_valid_env_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn cmd_env_claude_code(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
-    let cfg = load_cli_config(&args.config)?.cfg;
-    let endpoint = resolve_endpoint(endpoint, &cfg);
+/// Render the Claude Code export block. Pure (env lookup
+/// injected) so the key/model matrix is unit-testable without
+/// mutating process env.
+///
+/// Key choice, in order:
+/// * a valid `server.api_key_env` name (the first *valid* one —
+///   an invalid earlier name is skipped with a warning, not
+///   allowed to shadow a usable later one) is referenced as
+///   `$NAME` / `$env:NAME` **whether or not it is set in the
+///   invoking shell**: the exports are pasted into the shell
+///   that runs `claude`, which is where the variable must live.
+///   The old code resolved the key through `Auth::from_config`,
+///   which errors when the variable is unset here, so the one
+///   command meant to wire up a fresh shell failed in exactly
+///   that shell. An unset/empty variable earns a warning, not
+///   a failure, and the literal secret is never printed.
+/// * literal `server.api_keys` only: a placeholder the operator
+///   substitutes (the secret itself is never echoed).
+/// * neither: open mode, any placeholder value works.
+///
+/// Model choice: first combo with members, else first declared
+/// provider/model. With neither, `ANTHROPIC_MODEL` is omitted
+/// *with a warning* (Claude Code's `claude-*` names will not
+/// resolve) instead of silently emitting an incomplete block.
+fn render_env_claude_code(
+    cfg: &AppConfig,
+    endpoint: &str,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(String, Vec<String>)> {
     let clean_endpoint = endpoint.trim_end_matches('/');
     // The endpoint/model are interpolated into shell lines the
     // operator pastes: control characters (a newline above all)
@@ -2694,45 +3346,95 @@ fn cmd_env_claude_code(endpoint: Option<String>, args: CommonArgs) -> Result<()>
     if clean_endpoint.chars().any(char::is_control) {
         anyhow::bail!("endpoint contains control characters; refusing to emit shell exports");
     }
-    let auth = vibe_router_server::Auth::from_config(&cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    // Emit a key expression that actually authenticates. Never echo a literal
-    // secret: reference the configured env var, or instruct the operator to
-    // substitute their configured key. Open mode accepts any placeholder.
-    let (bash_key, ps_key, note) = if !auth.enabled() {
-        (
-            "vibe-router".to_string(),
-            "vibe-router".to_string(),
-            "Server is open (no API key required); any value works.",
-        )
-    } else if let Some(envname) = cfg
-        .server
-        .api_key_env
-        .first()
-        .filter(|name| is_valid_env_name(name))
+    let mut warnings: Vec<String> = Vec::new();
+    if clean_endpoint.contains('@') || clean_endpoint.contains('?') || clean_endpoint.contains('#')
     {
+        warnings.push(
+            "endpoint embeds userinfo/query/fragment; it is emitted verbatim into the \
+             exports below — check nothing secret is in it before sharing this output"
+                .to_string(),
+        );
+    }
+
+    let env_names = &cfg.server.api_key_env;
+    let valid_env_name = env_names.iter().find(|name| is_valid_env_name(name));
+    let invalid_env_names = env_names.iter().filter(|n| !is_valid_env_name(n)).count();
+    if invalid_env_names > 0 {
+        // Names are config-supplied and may carry control
+        // characters: count them, never echo them.
+        warnings.push(format!(
+            "{invalid_env_names} server.api_key_env name(s) are not valid environment \
+             variable names and were skipped"
+        ));
+    }
+    let has_literal_key = cfg.server.api_keys.iter().any(|k| !k.trim().is_empty());
+
+    let (bash_key, ps_key, note) = if let Some(envname) = valid_env_name {
+        match env_lookup(envname) {
+            Some(v) if !v.trim().is_empty() => {}
+            _ => warnings.push(format!(
+                "{envname} is not set (or empty) in this shell; the exports reference \
+                 ${envname}, so set it in the shell that runs `claude` (and the server) \
+                 before use"
+            )),
+        }
         (
             format!("${envname}"),
             format!("$env:{envname}"),
-            "Using the configured server.api_key_env reference.",
+            "Using the configured server.api_key_env reference.".to_string(),
         )
-    } else {
+    } else if has_literal_key {
         (
             "<your-configured-api-key>".to_string(),
             "<your-configured-api-key>".to_string(),
-            "Server requires a key: substitute a configured server.api_keys value (not printed here).",
+            "Server requires a key: substitute a configured server.api_keys value \
+             (not printed here)."
+                .to_string(),
+        )
+    } else if !env_names.is_empty() {
+        // Auth is configured but every env name is unusable and
+        // there is no literal key: the server itself would fail
+        // to start, so say that instead of claiming open mode.
+        warnings.push(
+            "server.api_key_env names no valid variable and no literal \
+             server.api_keys are configured; the server will refuse to start \
+             until this is fixed"
+                .to_string(),
+        );
+        (
+            "<your-configured-api-key>".to_string(),
+            "<your-configured-api-key>".to_string(),
+            "Server auth is misconfigured (see warning); substitute a key once fixed.".to_string(),
+        )
+    } else {
+        (
+            "vibe-router".to_string(),
+            "vibe-router".to_string(),
+            "Server is open (no API key required); any value works.".to_string(),
         )
     };
 
     // Claude Code asks for claude-* model names; without ANTHROPIC_MODEL
     // (or an alias for those names) requests 404. Point it at the first
     // configured combo, else the first declared provider/model.
-    let model = cfg.combos.first().map(|c| c.name.clone()).or_else(|| {
-        cfg.providers
-            .iter()
-            .find_map(|p| p.models.first().map(|m| format!("{}/{}", p.id, m.id)))
-    });
-
+    let model = cfg
+        .combos
+        .iter()
+        .find(|c| !c.models.is_empty())
+        .map(|c| c.name.clone())
+        .or_else(|| {
+            cfg.providers
+                .iter()
+                .find_map(|p| p.models.first().map(|m| format!("{}/{}", p.id, m.id)))
+        });
+    if model.is_none() {
+        warnings.push(
+            "no combo or declared provider model exists, so ANTHROPIC_MODEL is \
+             omitted: Claude Code's claude-* model names will not resolve until \
+             you configure a provider/combo (or set ANTHROPIC_MODEL yourself)"
+                .to_string(),
+        );
+    }
     if model
         .as_deref()
         .is_some_and(|m| m.chars().any(char::is_control))
@@ -2740,29 +3442,50 @@ fn cmd_env_claude_code(endpoint: Option<String>, args: CommonArgs) -> Result<()>
         anyhow::bail!("model name contains control characters; refusing to emit shell exports");
     }
 
-    println!("# Vibe Router Environment for Claude Code");
-    println!("# {note}");
-    println!("# Run these commands in your shell before starting `claude`:\n");
-    println!("# Bash / Zsh");
-    println!(
-        "export ANTHROPIC_BASE_URL=\"{}\"",
+    let mut out = String::new();
+    out.push_str("# Vibe Router Environment for Claude Code\n");
+    out.push_str(&format!("# {note}\n"));
+    for warning in &warnings {
+        out.push_str(&format!("# WARNING: {warning}\n"));
+    }
+    out.push_str("# Run these commands in your shell before starting `claude`:\n\n");
+    out.push_str("# Bash / Zsh\n");
+    out.push_str(&format!(
+        "export ANTHROPIC_BASE_URL=\"{}\"\n",
         sh_dq_escape(clean_endpoint)
-    );
-    println!("export ANTHROPIC_API_KEY=\"{bash_key}\"");
+    ));
+    out.push_str(&format!("export ANTHROPIC_API_KEY=\"{bash_key}\"\n"));
     if let Some(model) = &model {
-        println!("export ANTHROPIC_MODEL=\"{}\"", sh_dq_escape(model));
+        out.push_str(&format!(
+            "export ANTHROPIC_MODEL=\"{}\"\n",
+            sh_dq_escape(model)
+        ));
     }
-    println!();
-    println!("# Windows PowerShell");
-    println!(
-        "$env:ANTHROPIC_BASE_URL = \"{}\"",
+    out.push('\n');
+    out.push_str("# Windows PowerShell\n");
+    out.push_str(&format!(
+        "$env:ANTHROPIC_BASE_URL = \"{}\"\n",
         ps_dq_escape(clean_endpoint)
-    );
-    println!("$env:ANTHROPIC_API_KEY = \"{ps_key}\"");
+    ));
+    out.push_str(&format!("$env:ANTHROPIC_API_KEY = \"{ps_key}\"\n"));
     if let Some(model) = &model {
-        println!("$env:ANTHROPIC_MODEL = \"{}\"", ps_dq_escape(model));
+        out.push_str(&format!(
+            "$env:ANTHROPIC_MODEL = \"{}\"\n",
+            ps_dq_escape(model)
+        ));
     }
-    Ok(())
+    Ok((out, warnings))
+}
+
+fn cmd_env_claude_code(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
+    reject_json(&args, "env claude-code")?;
+    let cfg = load_cli_config(&args.config)?.cfg;
+    let endpoint = resolve_endpoint(endpoint, &cfg);
+    let (out, warnings) = render_env_claude_code(&cfg, &endpoint, |name| std::env::var(name).ok())?;
+    for warning in &warnings {
+        warn_line(&format!("warning: {warning}"));
+    }
+    emit(&out)
 }
 
 /// One dashboard snapshot, rendered as text box or JSON.
@@ -2826,7 +3549,11 @@ fn tui_json(state: &TuiState) -> serde_json::Value {
 /// the terminal and truncating long lines so borders always
 /// align instead of overflowing a fixed 72-char box).
 fn render_tui(state: &TuiState, width: usize) -> String {
-    let width = width.clamp(40, 160);
+    // Minimum 24, not 40: on a narrower terminal (phone split,
+    // tmux pane) a 40-cell box simply overflowed and wrapped,
+    // destroying the borders it exists to align. Lines truncate
+    // to whatever inner width remains.
+    let width = width.clamp(24, 160);
     let inner = width - 4; // "│ " + content + " │"
     let mut lines: Vec<Option<String>> = Vec::new(); // None = separator
     let title = "VIBE ROUTER DASHBOARD";
@@ -2899,8 +3626,11 @@ fn render_tui(state: &TuiState, width: usize) -> String {
         match line {
             None => out.push_str(&format!("├{}┤\n", "─".repeat(width - 2))),
             Some(text) => {
-                let text = truncate_chars(&text, inner);
-                out.push_str(&format!("│ {text:<inner$} │\n"));
+                // Provider/alias/storage strings are config- or
+                // DB-supplied: sanitize (ESC/newline injection)
+                // and measure in display cells (wide chars).
+                let text = truncate_chars(&sanitize_terminal(&text), inner);
+                out.push_str(&format!("│ {} │\n", pad_display(&text, inner)));
             }
         }
     }
@@ -2919,6 +3649,13 @@ fn tui_width() -> usize {
         .unwrap_or(80)
 }
 
+/// Bounded TUI snapshot retries before exiting nonzero.
+const TUI_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+fn tui_should_exit(consecutive_failures: u32) -> bool {
+    consecutive_failures >= TUI_MAX_CONSECUTIVE_FAILURES
+}
+
 fn cmd_tui(args: TuiArgs) -> Result<()> {
     let cli = load_cli_config(&args.args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "render the dashboard")?;
@@ -2927,7 +3664,7 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
     // --interval 0 used to display "every 0s" while sleeping 1s.
     let interval_secs = args.interval.max(1);
     if args.interval == 0 {
-        eprintln!("warning: --interval 0 clamped to 1s (minimum refresh interval)");
+        warn_line("warning: --interval 0 clamped to 1s (minimum refresh interval)");
     }
 
     // Open the store once and reuse it across refreshes (it used
@@ -3001,9 +3738,16 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
     } else {
         ""
     };
+    // A snapshot failure (DB vanished, schema changed under us)
+    // is retried a bounded number of times, then the dashboard
+    // exits nonzero: the old loop printed the error every
+    // interval forever, so a dead dashboard looked alive to
+    // supervisors and filled logs indefinitely.
+    let mut consecutive_failures: u32 = 0;
     loop {
         match snapshot() {
             Ok(state) => {
+                consecutive_failures = 0;
                 if emit_closed(clear)? || render(&state)? {
                     return Ok(()); // stdout pipe closed (`| head`)
                 }
@@ -3015,7 +3759,18 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
                     return Ok(());
                 }
             }
-            Err(e) => eprintln!("Error rendering dashboard: {e}"),
+            Err(e) => {
+                consecutive_failures += 1;
+                warn_line(&format!(
+                    "Error rendering dashboard: {}",
+                    sanitize_terminal(&e.to_string())
+                ));
+                if tui_should_exit(consecutive_failures) {
+                    anyhow::bail!(
+                        "dashboard failed {consecutive_failures} times in a row; exiting"
+                    );
+                }
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(interval_secs));
     }
@@ -3133,7 +3888,8 @@ fn validate_mcp_arguments(
 ) -> std::result::Result<(), String> {
     let Some(schema) = mcp_tool_schema(tool_name) else {
         return Err(format!(
-            "unknown tool `{tool_name}` (known: {})",
+            "unknown tool `{}` (known: {})",
+            sanitize_terminal(tool_name),
             MCP_TOOLS
                 .iter()
                 .map(|(name, _)| *name)
@@ -3141,16 +3897,28 @@ fn validate_mcp_arguments(
                 .join(", ")
         ));
     };
-    let Some(obj) = arguments.as_object() else {
-        return Err(format!(
-            "arguments for tool `{tool_name}` must be a JSON object (got {})",
-            json_type_name(arguments)
-        ));
+    // `arguments: null` is how several MCP clients call a
+    // no-argument tool: treat it as `{}` (required arguments
+    // are then reported missing by name, below) instead of a
+    // type error on a call that meant "no arguments".
+    let empty = serde_json::Map::new();
+    let obj = match arguments {
+        serde_json::Value::Null => &empty,
+        serde_json::Value::Object(obj) => obj,
+        other => {
+            return Err(format!(
+                "arguments for tool `{}` must be a JSON object (got {})",
+                sanitize_terminal(tool_name),
+                json_type_name(other)
+            ));
+        }
     };
     for key in obj.keys() {
         if !schema.iter().any(|(name, _, _)| name == key) {
             return Err(format!(
-                "unknown argument `{key}` for tool `{tool_name}` (allowed: {})",
+                "unknown argument `{}` for tool `{}` (allowed: {})",
+                sanitize_terminal(key),
+                sanitize_terminal(tool_name),
                 if schema.is_empty() {
                     "none".to_string()
                 } else {
@@ -3167,12 +3935,14 @@ fn validate_mcp_arguments(
         match obj.get(*name) {
             None if *required => {
                 return Err(format!(
-                    "missing required argument `{name}` for tool `{tool_name}`"
+                    "missing required argument `{name}` for tool `{}`",
+                    sanitize_terminal(tool_name)
                 ));
             }
             Some(value) if json_type_name(value) != *ty => {
                 return Err(format!(
-                    "argument `{name}` for tool `{tool_name}` must be a {ty} (got {})",
+                    "argument `{name}` for tool `{}` must be a {ty} (got {})",
+                    sanitize_terminal(tool_name),
                     json_type_name(value)
                 ));
             }
@@ -3252,8 +4022,39 @@ fn handle_mcp_request(
             "Invalid Request: expected a JSON-RPC request object".into(),
         ));
     };
-    let is_notification = !obj.contains_key("id");
+    // No `id` member — or an explicit `id: null` — is a
+    // notification: JSON-RPC reserves null ids for error
+    // responses, and MCP clients that send `id: null` expect no
+    // response (the old code answered them, and worse, executed
+    // write tools for them as if they were requests).
+    let is_notification = matches!(obj.get("id"), None | Some(serde_json::Value::Null));
     let id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    if !is_notification
+        && !matches!(
+            id,
+            serde_json::Value::String(_) | serde_json::Value::Number(_)
+        )
+    {
+        return Some(mcp_error_response(
+            serde_json::Value::Null,
+            -32600,
+            "Invalid Request: `id` must be a string or number".into(),
+        ));
+    }
+    // The `jsonrpc` member must be exactly "2.0": silently
+    // accepting a missing/wrong version lets a client speaking
+    // another protocol believe it negotiated this one.
+    // Notifications get no response either way.
+    if obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        if is_notification {
+            return None;
+        }
+        return Some(mcp_error_response(
+            id,
+            -32600,
+            "Invalid Request: `jsonrpc` must be \"2.0\"".into(),
+        ));
+    }
     let Some(method) = obj.get("method").and_then(serde_json::Value::as_str) else {
         if is_notification {
             return None;
@@ -3296,8 +4097,8 @@ fn handle_mcp_request(
                 .unwrap_or(serde_json::Value::Null);
             let Some(tool_name) = params.get("name").and_then(serde_json::Value::as_str) else {
                 if is_notification {
-                    eprintln!(
-                        "vibe-router mcp: ignoring tools/call notification without a string `name`"
+                    warn_line(
+                        "vibe-router mcp: ignoring tools/call notification without a string `name`",
                     );
                     return None;
                 }
@@ -3314,10 +4115,11 @@ fn handle_mcp_request(
                 // No id = no result channel: never execute tools
                 // as notifications. Writes especially must not
                 // land invisibly.
-                eprintln!(
-                    "vibe-router mcp: refusing {} tool `{tool_name}` sent as a notification (no id); resend as a request",
-                    if mcp_is_write_tool(tool_name) { "write" } else { "read" }
-                );
+                warn_line(&format!(
+                    "vibe-router mcp: refusing {} tool `{}` sent as a notification (no id); resend as a request",
+                    if mcp_is_write_tool(tool_name) { "write" } else { "read" },
+                    sanitize_terminal(tool_name)
+                ));
                 return None;
             }
             let (tool_result_text, is_error) = match validate_mcp_arguments(tool_name, &arguments) {
@@ -3336,7 +4138,7 @@ fn handle_mcp_request(
                 Some(mcp_error_response(
                     id,
                     -32601,
-                    format!("Method not found: {method}"),
+                    format!("Method not found: {}", sanitize_terminal(method)),
                 ))
             }
         }
@@ -3381,6 +4183,7 @@ fn handle_mcp_message(
 const MCP_MAX_LINE_BYTES: usize = 1024 * 1024;
 
 fn cmd_mcp(args: CommonArgs) -> Result<()> {
+    reject_json(&args, "mcp")?;
     let cli = load_cli_config(&args.config)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3436,7 +4239,9 @@ fn run_mcp_loop(
                     break;
                 }
             }
-            eprintln!("vibe-router mcp: ignoring line over the {MCP_MAX_LINE_BYTES}-byte limit");
+            warn_line(&format!(
+                "vibe-router mcp: ignoring line over the {MCP_MAX_LINE_BYTES}-byte limit"
+            ));
             respond!(mcp_parse_error_response(&format!(
                 "line exceeds the {MCP_MAX_LINE_BYTES}-byte limit"
             )));
@@ -3447,7 +4252,9 @@ fn run_mcp_loop(
             Err(e) => {
                 // Never silently exit: log + parse-error response,
                 // then keep serving.
-                eprintln!("vibe-router mcp: ignoring invalid UTF-8 line: {e}");
+                warn_line(&format!(
+                    "vibe-router mcp: ignoring invalid UTF-8 line: {e}"
+                ));
                 respond!(mcp_parse_error_response("invalid UTF-8"));
                 continue;
             }
@@ -3462,7 +4269,10 @@ fn run_mcp_loop(
                 // Never silently skip: log to stderr (stdout is the
                 // protocol channel) and answer with a JSON-RPC parse
                 // error so the client sees the failure.
-                eprintln!("vibe-router mcp: ignoring malformed JSON line: {e}");
+                warn_line(&format!(
+                    "vibe-router mcp: ignoring malformed JSON line: {}",
+                    sanitize_terminal(&e.to_string())
+                ));
                 respond!(mcp_parse_error_response(&e.to_string()));
                 continue;
             }
@@ -3481,7 +4291,10 @@ async fn execute_mcp_tool(
     let cfg = &cli.cfg;
     // Unknown tools fail before any storage is opened.
     if mcp_tool_schema(tool_name).is_none() {
-        return (format!("Error: unknown tool `{tool_name}`"), true);
+        return (
+            format!("Error: unknown tool `{}`", sanitize_terminal(tool_name)),
+            true,
+        );
     }
     // Health is config-only: it must not open (and thereby
     // create) the database.
@@ -3490,7 +4303,11 @@ async fn execute_mcp_tool(
         // has no live health tracker, and runtime/catalog
         // providers registered on a running server are absent.
         // ("Tracked providers" overclaimed both.)
-        let providers: Vec<_> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
+        let providers: Vec<_> = cfg
+            .providers
+            .iter()
+            .map(|p| sanitize_terminal(&p.id))
+            .collect();
         return (
             format!(
                 "Config-file providers ({}): {}. Live tracked models/circuits: GET /api/health on a running server.",
@@ -3513,7 +4330,11 @@ async fn execute_mcp_tool(
         }
         _ => DbAccess::Read,
     };
-    if let Err(e) = ensure_direct_db(cli, access, &format!("run MCP tool `{tool_name}`")) {
+    if let Err(e) = ensure_direct_db(
+        cli,
+        access,
+        &format!("run MCP tool `{}`", sanitize_terminal(tool_name)),
+    ) {
         return (format!("Error: {e}"), true);
     }
     // Read tools open truly read-only, per call: a status/costs
@@ -3604,10 +4425,17 @@ async fn execute_mcp_tool(
             // Same validation as POST /api/aliases and the CLI
             // (config-only target scope; storage errors fail).
             let stored = backend.get_aliases().await.map_err(|e| e.to_string());
+            let previous = stored
+                .as_ref()
+                .ok()
+                .and_then(|m| m.get(alias.trim()).cloned());
             match validate_alias_input(cfg, stored, alias, target) {
                 Ok((alias, target)) => match backend.save_alias(&alias, &target).await {
                     Ok(_) => format!(
-                        "Success: set alias `{alias}` -> `{target}` (restart the server to apply)"
+                        "Success: {} alias `{}` -> `{}` (restart the server to apply)",
+                        alias_write_outcome(previous.as_deref(), &target).to_lowercase(),
+                        sanitize_terminal(&alias),
+                        sanitize_terminal(&target)
                     ),
                     Err(e) => format!("Error saving alias: {e}"),
                 },
@@ -3635,9 +4463,17 @@ async fn execute_mcp_tool(
                         enabled: true,
                         weight: 1,
                     };
+                    let previous = backend
+                        .get_proxies()
+                        .await
+                        .ok()
+                        .and_then(|ps| ps.into_iter().find(|p| p.id == record.id));
+                    let outcome = proxy_write_outcome(previous.as_ref(), &record);
                     match backend.save_proxy(&record).await {
                         Ok(_) => format!(
-                            "Success: proxy `{id}` [{tag}] persisted (restart the server to apply)"
+                            "Success: {} proxy `{}` [{tag}] persisted (restart the server to apply)",
+                            outcome.to_lowercase(),
+                            sanitize_terminal(&id)
                         ),
                         Err(e) => format!("Error saving proxy: {e}"),
                     }
@@ -3645,7 +4481,7 @@ async fn execute_mcp_tool(
                 Err(e) => format!("Error: {e}"),
             }
         }
-        _ => format!("Error: unknown tool `{tool_name}`"),
+        _ => format!("Error: unknown tool `{}`", sanitize_terminal(tool_name)),
     };
     let is_error = text.starts_with("Error");
     (text, is_error)
@@ -3723,9 +4559,14 @@ mod tests {
     #[test]
     fn mask_key_masks_secrets_but_shows_references() {
         assert_eq!(mask_key(""), "");
-        assert_eq!(mask_key("abc"), "***");
+        // Short keys: fixed mask, neither content nor length leaks.
+        assert_eq!(mask_key("abc"), "********");
         assert_eq!(mask_key("12345678"), "********");
-        assert_eq!(mask_key("sk-1234567890abcd"), "sk-1…abcd");
+        assert_eq!(mask_key("123456789012"), "********");
+        // Medium keys reveal only 2+2.
+        assert_eq!(mask_key("sk-1234567890abcd"), "sk…cd");
+        // Long keys reveal 4+4.
+        assert_eq!(mask_key("sk-1234567890abcdefghijkl"), "sk-1…ijkl");
         // References are shown as references, never resolved.
         assert_eq!(mask_key("env:GROQ_KEY"), "env:GROQ_KEY");
         assert_eq!(mask_key("file:/run/secrets/k"), "file:/run/secrets/k");
@@ -4945,7 +5786,7 @@ models = ["deepseek/deepseek-chat"]
             "url": "https://feed.example/catalog.json",
             "generated_at": 1_700_000_000,
             "providers": [
-                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                {"id":"catpub","base_url":"https://93.184.216.50/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ],
             "daily_free_chain": ["catpub/m1"]
@@ -5029,7 +5870,7 @@ models = ["deepseek/deepseek-chat"]
                 "url": embedded,
                 "generated_at": 1_700_000_000,
                 "providers": [
-                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                    {"id":"catpub","base_url":"https://93.184.216.50/v1/chat/completions",
                      "models":[{"id":"m1"}]}
                 ]
             })
@@ -5129,7 +5970,7 @@ models = ["deepseek/deepseek-chat"]
         let small_payload = serde_json::json!({
             "url": url,
             "providers": [
-                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                {"id":"catpub","base_url":"https://93.184.216.50/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ]
         })
@@ -5160,7 +6001,7 @@ models = ["deepseek/deepseek-chat"]
         for doc in [
             serde_json::json!({"url": url, "providers": [
                 {"id":"catpub","display_name":big.as_str(),
-                 "base_url":"https://api.catpub.example/v1/chat/completions",
+                 "base_url":"https://93.184.216.50/v1/chat/completions",
                  "models":[{"id":"m1"}]}]}),
             serde_json::json!({"url": url, "daily_free_chain": [big.as_str()]}),
             serde_json::json!({"url": url, "provider_models": [{"id": big.as_str()}]}),
@@ -5213,5 +6054,520 @@ models = ["deepseek/deepseek-chat"]
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn proxy_id_never_embeds_url_credentials() {
+        // Generated id: host/port/path only, never userinfo/query.
+        let id = derive_proxy_id("https://user:PASS@host.example:8443/p?token=TOK#frag");
+        assert_eq!(id, "host-example-8443-p");
+        assert!(!id.contains("PASS") && !id.contains("TOK") && !id.contains("user"));
+        assert_eq!(derive_proxy_id("https://93.184.216.34"), "93-184-216-34");
+        assert_eq!(derive_proxy_id("http://a:b@h.test/x/y?k=v"), "h-test-x-y");
+    }
+
+    #[test]
+    fn proxy_add_generated_id_and_list_outputs_hide_credentials() {
+        let dir = temp_dir("proxy-creds");
+        let db = dir.join("router.db");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            format!("[storage]\nsqlite_path = {:?}\n", db.to_string_lossy()),
+        )
+        .unwrap();
+        // Public IP literal: SSRF validation needs no DNS.
+        cmd_proxy_add(
+            "https://user:PASS@93.184.216.34:8443/p?token=TOK".into(),
+            "direct".into(),
+            None,
+            CommonArgs {
+                config: config.clone(),
+                json: false,
+            },
+        )
+        .unwrap();
+        let backend = vibe_router_storage::open_readonly(&db).unwrap();
+        let proxies = backend.proxies().unwrap();
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0].id, "93-184-216-34-8443-p");
+        assert!(!proxies[0].id.contains("PASS") && !proxies[0].id.contains("TOK"));
+        // JSON list output: neither password nor query token.
+        let json = proxies_list_json(&proxies).to_string();
+        assert!(!json.contains("PASS"), "{json}");
+        assert!(!json.contains("TOK"), "{json}");
+        assert!(json.contains("93.184.216.34:8443/p"), "{json}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn url_redaction_strips_query_and_userinfo_everywhere() {
+        assert_eq!(
+            redact_url_display("https://user:PASS@h.test:8443/v1?api_key=TOK#x"),
+            "https://***@h.test:8443/v1"
+        );
+        assert_eq!(
+            redact_url_display("https://h.test/v1?token=TOK"),
+            "https://h.test/v1"
+        );
+        // Provider JSON list.
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://user:PASS@h.test/v1?api_key=TOK\"\n",
+        )
+        .unwrap();
+        let json = providers_list_json(&cfg).to_string();
+        assert!(!json.contains("PASS") && !json.contains("TOK"), "{json}");
+        // Nested live-payload URL fields.
+        let mut body = serde_json::json!({
+            "endpoint": "http://user:PASS@h.test:1/?token=TOK",
+            "data": [{"base_url": "https://h.test/v1?key=TOK", "id": "m"}],
+            "note": "https://h.test/?token=keep-me-not-a-url-field"
+        });
+        redact_json_urls(&mut body);
+        let text = body.to_string();
+        assert!(!text.contains("PASS"), "{text}");
+        assert_eq!(body["endpoint"], "http://***@h.test:1/");
+        assert_eq!(body["data"][0]["base_url"], "https://h.test/v1");
+    }
+
+    #[test]
+    fn emit_broken_pipe_is_clean_not_panic() {
+        struct Failing(std::io::ErrorKind);
+        impl std::io::Write for Failing {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(self.0))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // EPIPE: clean (closed=true), which callers turn into exit 0.
+        assert!(emit_to(&mut Failing(std::io::ErrorKind::BrokenPipe), "hello\n").unwrap());
+        // Other write errors still surface.
+        assert!(emit_to(&mut Failing(std::io::ErrorKind::StorageFull), "x").is_err());
+        let mut sink: Vec<u8> = Vec::new();
+        assert!(!emit_to(&mut sink, "hi\n").unwrap());
+        assert_eq!(sink, b"hi\n");
+    }
+
+    #[test]
+    fn env_claude_code_key_and_model_matrix() {
+        let combo = |cfg: &mut AppConfig| {
+            cfg.combos.push(vibe_router_config::ComboConfig {
+                name: "fast".into(),
+                description: None,
+                models: vec!["p/m".into()],
+            });
+        };
+        // api_key_env set in config, unset in invoking shell:
+        // still emit the $VAR reference, with a warning.
+        let mut cfg = AppConfig::minimal();
+        cfg.server.api_key_env = vec!["MY_KEY".into()];
+        combo(&mut cfg);
+        let (out, warnings) =
+            render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| None).unwrap();
+        assert!(
+            out.contains("export ANTHROPIC_API_KEY=\"$MY_KEY\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("$env:ANTHROPIC_API_KEY = \"$env:MY_KEY\""),
+            "{out}"
+        );
+        assert!(out.contains("export ANTHROPIC_MODEL=\"fast\""), "{out}");
+        assert!(
+            warnings.iter().any(|w| w.contains("MY_KEY is not set")),
+            "{warnings:?}"
+        );
+        // Set in shell: same export, no unset warning.
+        let (out, warnings) =
+            render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| Some("sekrit".into()))
+                .unwrap();
+        assert!(out.contains("\"$MY_KEY\""), "{out}");
+        assert!(!out.contains("sekrit"), "secret never printed: {out}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Invalid first name must not shadow a later valid one.
+        cfg.server.api_key_env = vec!["BAD-NAME".into(), "GOOD_KEY".into()];
+        let (out, warnings) =
+            render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| Some("v".into())).unwrap();
+        assert!(out.contains("\"$GOOD_KEY\""), "{out}");
+        assert!(!out.contains("BAD-NAME"), "{out}");
+        assert!(
+            warnings.iter().any(|w| w.contains("skipped")),
+            "{warnings:?}"
+        );
+
+        // Literal key only: placeholder, secret never echoed.
+        let mut cfg = AppConfig::minimal();
+        cfg.server.api_keys = vec!["sk-literal-secret".into()];
+        combo(&mut cfg);
+        let (out, _) = render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| None).unwrap();
+        assert!(out.contains("<your-configured-api-key>"), "{out}");
+        assert!(!out.contains("sk-literal-secret"), "{out}");
+
+        // Literal + env reference: the reference wins.
+        cfg.server.api_key_env = vec!["MY_KEY".into()];
+        let (out, _) =
+            render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| Some("v".into())).unwrap();
+        assert!(out.contains("\"$MY_KEY\""), "{out}");
+
+        // Open mode.
+        let mut cfg = AppConfig::minimal();
+        combo(&mut cfg);
+        let (out, warnings) =
+            render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| None).unwrap();
+        assert!(
+            out.contains("export ANTHROPIC_API_KEY=\"vibe-router\""),
+            "{out}"
+        );
+        assert!(out.contains("Server is open"), "{out}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // No combo/model: ANTHROPIC_MODEL omitted WITH a warning.
+        let cfg = AppConfig::minimal();
+        let (out, warnings) =
+            render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| None).unwrap();
+        assert!(!out.contains("ANTHROPIC_MODEL="), "{out}");
+        assert!(
+            warnings.iter().any(|w| w.contains("ANTHROPIC_MODEL is")),
+            "{warnings:?}"
+        );
+        assert!(out.contains("# WARNING:"), "{out}");
+
+        // Provider/model fallback.
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"good\"\nbase_url = \"https://example.test/v1\"\n\n[[providers.models]]\nid = \"m\"\n",
+        )
+        .unwrap();
+        let (out, _) = render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| None).unwrap();
+        assert!(out.contains("export ANTHROPIC_MODEL=\"good/m\""), "{out}");
+    }
+
+    #[test]
+    fn terminal_escape_injection_is_sanitized_and_rejected() {
+        assert_eq!(sanitize_terminal("a\x1b[31mred\nnext\t"), "a?[31mred?next?");
+        assert!(!sanitize_terminal("\x1b]8;;http://evil\x07x").contains('\x1b'));
+        // Alias validation rejects control characters at write time.
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"good\"\nbase_url = \"https://example.test/v1\"\n\n[[providers.models]]\nid = \"m\"\n",
+        )
+        .unwrap();
+        for bad in ["evil\x1b[2J", "evil\nname"] {
+            let err =
+                validate_alias_input(&cfg, Ok(std::collections::HashMap::new()), bad, "good/m")
+                    .unwrap_err();
+            assert!(err.contains("control characters"), "{err}");
+            assert!(!err.contains('\x1b'), "{err}");
+        }
+        // Stored hostile names render inert in tables and the TUI.
+        let table = render_models_table(&[serde_json::json!({
+            "id": "m\x1b[31m\nfake", "owned_by": "p\x1b[2J", "tier": "t\n"
+        })]);
+        assert!(!table.contains('\x1b'), "{table:?}");
+        let mut state = tui_fixture();
+        state.aliases = vec![("a\x1b[31m".into(), "t\ninjected".into())];
+        state.providers = vec![("p\x1b]8;;x\x07".into(), 1)];
+        let out = render_tui(&state, 60);
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(!out.contains("\ninjected"), "{out}");
+        let widths: std::collections::HashSet<usize> = out.lines().map(display_width).collect();
+        assert_eq!(widths.len(), 1, "borders still align:\n{out}");
+    }
+
+    #[test]
+    fn top_level_serve_flags_with_subcommand_error() {
+        use clap::Parser as _;
+        for argv in [
+            vec!["vibe-router", "--port", "1234", "models"],
+            vec!["vibe-router", "--host", "0.0.0.0", "status"],
+            vec!["vibe-router", "-c", "other.toml", "serve"],
+            vec!["vibe-router", "-c", "other.toml", "cache", "stats"],
+            vec!["vibe-router", "--port", "1234", "serve"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            let err = dispatch(cli).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot be combined with a subcommand"),
+                "{argv:?}: {err}"
+            );
+        }
+        // Bogus profile is named in the same error.
+        let cli = Cli::try_parse_from(["vibe-router", "--profile", "bogus", "models"]).unwrap();
+        let err = dispatch(cli).unwrap_err().to_string();
+        assert!(err.contains("--profile"), "{err}");
+        assert!(err.contains("bogus"), "{err}");
+        // -c is a global arg for CommonArgs subcommands: both
+        // positions reach the subcommand and are accepted.
+        for argv in [
+            vec!["vibe-router", "-c", "other.toml", "models"],
+            vec!["vibe-router", "models", "-c", "other.toml"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            check_top_level_serve_flags(&cli).unwrap();
+            match &cli.command {
+                Some(Commands::Models { args, .. }) => {
+                    assert_eq!(args.config, Path::new("other.toml"), "{argv:?}");
+                }
+                _ => panic!("expected models for {argv:?}"),
+            }
+        }
+        // --json where unsupported errors clearly instead of being ignored.
+        for argv in [
+            vec!["vibe-router", "env", "claude-code", "--json"],
+            vec!["vibe-router", "config", "validate", "--json"],
+            vec!["vibe-router", "mcp", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            let err = dispatch(cli).unwrap_err();
+            assert!(
+                err.to_string().contains("--json is not supported"),
+                "{argv:?}: {err}"
+            );
+        }
+        // cache purge has no --json at all: clap rejects it.
+        assert!(
+            Cli::try_parse_from(["vibe-router", "cache", "purge", "--json"]).is_err(),
+            "cache purge --json must not be silently accepted"
+        );
+        assert!(
+            Cli::try_parse_from(["vibe-router", "relay", "worker-script", "--json"]).is_err(),
+            "relay worker-script --json must not be silently accepted"
+        );
+    }
+
+    #[test]
+    fn admin_key_never_sent_to_remote_plain_http_endpoint() {
+        let mut cfg = AppConfig::minimal();
+        cfg.server.host = "127.0.0.1".into();
+        cfg.server.port = 20128;
+        cfg.server.admin_keys = vec!["sk-admin-secret".into()];
+        // Explicit remote plain-HTTP, not the config origin: refuse.
+        let err = admin_command_target(Some("http://203.0.113.9:8080".into()), &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refusing to send the configured admin key"),
+            "{err}"
+        );
+        assert!(!err.contains("sk-admin-secret"), "{err}");
+        // HTTPS remote and loopback HTTP may carry the key.
+        assert!(check_admin_endpoint("https://203.0.113.9:8443", &cfg, true)
+            .unwrap()
+            .is_none());
+        assert!(check_admin_endpoint("http://127.0.0.1:20128", &cfg, true)
+            .unwrap()
+            .is_none());
+        assert!(check_admin_endpoint("http://[::1]:20128", &cfg, true)
+            .unwrap()
+            .is_none());
+        assert!(check_admin_endpoint("http://localhost:20128", &cfg, true)
+            .unwrap()
+            .is_none());
+        // Matching config origin over plain HTTP: allowed, warned.
+        cfg.server.host = "203.0.113.9".into();
+        cfg.server.port = 8080;
+        let warning = check_admin_endpoint("http://203.0.113.9:8080", &cfg, true)
+            .unwrap()
+            .expect("plaintext warning");
+        assert!(warning.contains("plain HTTP"), "{warning}");
+        // No key configured: proceeds with a plaintext warning.
+        let warning = check_admin_endpoint("http://198.51.100.7:9000", &cfg, false)
+            .unwrap()
+            .expect("plaintext warning");
+        assert!(warning.contains("no admin key"), "{warning}");
+        // Credentials/query in the endpoint are refused and redacted.
+        for bad in [
+            "http://user:PASS@127.0.0.1:20128",
+            "http://127.0.0.1:20128/?token=TOK",
+            "ftp://127.0.0.1:20128",
+        ] {
+            let err = check_admin_endpoint(bad, &cfg, true)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("PASS") && !err.contains("TOK"), "{err}");
+        }
+    }
+
+    #[test]
+    fn serve_and_tui_failure_exit_decisions() {
+        assert!(shutdown_failure_message(&[]).is_none());
+        let msg = shutdown_failure_message(&[
+            "server drain timed out after 10s".into(),
+            "failed to flush queued usage rows".into(),
+        ])
+        .unwrap();
+        assert!(msg.contains("drain timed out"), "{msg}");
+        assert!(msg.contains("flush"), "{msg}");
+        assert!(!tui_should_exit(0));
+        assert!(!tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES - 1));
+        assert!(tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES));
+    }
+
+    #[test]
+    fn mcp_null_arguments_null_id_and_jsonrpc_validation() {
+        let cli = mcp_cli();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // arguments: null accepted for a no-arg tool.
+        let resp = handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": "vibe_router_health", "arguments": null}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        // arguments: null with required args names the missing one.
+        let resp = handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                "params": {"name": "vibe_router_set_alias", "arguments": null}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("missing required argument `alias`"),
+            "{resp}"
+        );
+        // id: null is a notification: no response, and a write
+        // tool sent that way must not execute.
+        assert!(handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+        )
+        .is_none());
+        assert!(handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "tools/call",
+                                "params": {"name": "vibe_router_set_alias",
+                                           "arguments": {"alias": "sneaky2", "target": "good/m"}}}),
+        )
+        .is_none());
+        let aliases = rt.block_on(async {
+            let backend =
+                vibe_router_storage::SqliteAsyncBackend::open(&cli.cfg.storage.sqlite_path)
+                    .await
+                    .unwrap();
+            backend.get_aliases().await.unwrap()
+        });
+        assert!(!aliases.contains_key("sneaky2"), "{aliases:?}");
+        // jsonrpc field validated.
+        for bad in [
+            serde_json::json!({"id": 3, "method": "ping"}),
+            serde_json::json!({"jsonrpc": "1.0", "id": 3, "method": "ping"}),
+            serde_json::json!({"jsonrpc": 2.0, "id": 3, "method": "ping"}),
+        ] {
+            let resp = handle_mcp_message(&cli, &rt, &bad).unwrap();
+            assert_eq!(resp["error"]["code"], -32600, "{resp}");
+            assert_eq!(resp["id"], 3, "{resp}");
+        }
+        // …but a notification with a bad jsonrpc still gets no response.
+        assert!(handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "1.0", "method": "ping"}),
+        )
+        .is_none());
+        // Non-string/number id is an Invalid Request with id null.
+        let resp = handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
+        )
+        .unwrap();
+        assert_eq!(resp["error"]["code"], -32600, "{resp}");
+        assert!(resp["id"].is_null(), "{resp}");
+    }
+
+    #[test]
+    fn duplicate_write_outcomes_are_honest() {
+        // Keys: added once, already-exists the second time
+        // (including when the key was the lone auth_secret).
+        let mut rp = vibe_router_storage::RuntimeProvider {
+            id: "p".into(),
+            display_name: None,
+            base_url: "https://example.test".into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: Some("sk-one".into()),
+            api_keys: Vec::new(),
+            key_strategy: None,
+            headers: Vec::new(),
+            models: Vec::new(),
+            passthrough: false,
+            enabled: Some(true),
+            last_health_check: None,
+        };
+        assert_eq!(
+            merge_provider_key(&mut rp, "sk-one"),
+            KeyAddOutcome::AlreadyExists
+        );
+        assert_eq!(rp.api_keys, vec!["sk-one".to_string()]);
+        assert_eq!(merge_provider_key(&mut rp, "sk-two"), KeyAddOutcome::Added);
+        assert_eq!(
+            merge_provider_key(&mut rp, "sk-two"),
+            KeyAddOutcome::AlreadyExists
+        );
+        assert_eq!(rp.api_keys.len(), 2);
+
+        // Proxies and aliases.
+        let record = vibe_router_storage::ProxyRecord {
+            id: "x".into(),
+            url: "https://h.test".into(),
+            tag: "direct".into(),
+            enabled: true,
+            weight: 1,
+        };
+        assert_eq!(proxy_write_outcome(None, &record), "Added");
+        assert_eq!(
+            proxy_write_outcome(Some(&record), &record),
+            "Proxy already exists (unchanged):"
+        );
+        let changed = vibe_router_storage::ProxyRecord {
+            url: "https://other.test".into(),
+            ..record.clone()
+        };
+        assert_eq!(proxy_write_outcome(Some(&record), &changed), "Updated");
+        assert_eq!(alias_write_outcome(None, "p/m"), "Saved");
+        assert_eq!(
+            alias_write_outcome(Some("p/m"), "p/m"),
+            "Alias already set (unchanged):"
+        );
+        assert_eq!(alias_write_outcome(Some("p/m"), "p/n"), "Updated");
+    }
+
+    #[test]
+    fn banner_version_and_tui_narrow_wide_rendering() {
+        assert_eq!(
+            banner_title(),
+            format!("VIBE ROUTER v{}", env!("CARGO_PKG_VERSION"))
+        );
+        // Narrow terminal: box fits the requested width.
+        let state = tui_fixture();
+        let out = render_tui(&state, 30);
+        assert!(
+            out.lines().all(|l| display_width(l) == 30),
+            "narrow box aligns at 30:\n{out}"
+        );
+        // Wide (CJK) names: borders align in display cells.
+        let mut state = tui_fixture();
+        state.providers = vec![("模型模型模型".into(), 2)];
+        let out = render_tui(&state, 40);
+        assert!(
+            out.lines().all(|l| display_width(l) == 40),
+            "wide-char box aligns at 40:\n{out}"
+        );
+        assert_eq!(display_width("模型a"), 5);
+        assert_eq!(truncate_chars("模型模型", 5), "模型…");
     }
 }
