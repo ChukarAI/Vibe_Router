@@ -90,7 +90,9 @@ fn anthropic_error(status: StatusCode, err_type: &str, message: &str) -> Respons
 /// `Retry-After` on both surfaces.
 fn anthropic_error_type(status: u16) -> &'static str {
     match status {
-        400 => "invalid_request_error",
+        // 408/415 are local body rejections (slow trickle, wrong
+        // content type): client-fixable, like a 400.
+        400 | 408 | 415 => "invalid_request_error",
         401 => "authentication_error",
         403 => "permission_error",
         404 => "not_found_error",
@@ -123,7 +125,54 @@ fn anthropic_error_for(err: &RouterError) -> Response {
 enum StrictJsonError {
     MissingContentType,
     TooLarge,
+    /// Body collection outlived `server.body_read_timeout_ms`
+    /// (slow-loris trickle / unfinished Content-Length).
+    Timeout(std::time::Duration),
     Parse(serde_json::Error),
+}
+
+impl StrictJsonError {
+    /// Status, message, and machine code for the rejection.
+    /// `data_is_422` preserves the admin surface's split: syntax
+    /// errors are 400 everywhere, but a well-formed body that
+    /// does not fit the target type is 422 there (the status
+    /// axum's rejection carried) while the inference surfaces
+    /// parse into `Value`, where that case cannot arise.
+    fn into_parts(self, data_is_422: bool) -> (StatusCode, String, &'static str) {
+        match self {
+            StrictJsonError::MissingContentType => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "requests must carry Content-Type: application/json".to_string(),
+                "invalid_request",
+            ),
+            StrictJsonError::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds the 32 MiB limit".to_string(),
+                "invalid_request",
+            ),
+            StrictJsonError::Timeout(deadline) => (
+                StatusCode::REQUEST_TIMEOUT,
+                format!(
+                    "request body was not fully received within {} ms",
+                    deadline.as_millis()
+                ),
+                "request_timeout",
+            ),
+            StrictJsonError::Parse(e) if data_is_422 && e.is_data() => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "invalid JSON body: Failed to deserialize the JSON body \
+                     into the target type: {e}"
+                ),
+                "invalid_request",
+            ),
+            StrictJsonError::Parse(e) => (
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON body: Failed to parse the request body as JSON: {e}"),
+                "invalid_request",
+            ),
+        }
+    }
 }
 
 /// `application/json` or `application/*+json`, parameters allowed —
@@ -165,43 +214,41 @@ fn has_json_content_type(headers: &axum::http::HeaderMap) -> bool {
 /// rejects trailing non-whitespace. The body still flows through
 /// the `Bytes` extractor, so the 32 MiB `DefaultBodyLimit` applies
 /// exactly as before.
-async fn strict_json<T, S>(req: Request, state: &S) -> Result<T, StrictJsonError>
+///
+/// Collection — and only collection — runs under the
+/// `server.body_read_timeout_ms` deadline: a client trickling a
+/// body, or declaring a `Content-Length` it never finishes,
+/// answers 408 instead of holding the connection and handler
+/// task indefinitely. The deadline ends when the body is fully
+/// read; it never touches response streaming, so a long SSE
+/// answer is unaffected (a whole-request timeout layer would
+/// kill exactly those).
+async fn strict_json<T>(req: Request, state: &Arc<AppState>) -> Result<T, StrictJsonError>
 where
     T: serde::de::DeserializeOwned,
-    S: Send + Sync,
 {
     if !has_json_content_type(req.headers()) {
         return Err(StrictJsonError::MissingContentType);
     }
-    let bytes = axum::body::Bytes::from_request(req, state)
+    let deadline = state.body_read_timeout();
+    let bytes = tokio::time::timeout(deadline, axum::body::Bytes::from_request(req, state))
         .await
+        .map_err(|_| StrictJsonError::Timeout(deadline))?
         .map_err(|_| StrictJsonError::TooLarge)?;
     serde_json::from_slice(&bytes).map_err(StrictJsonError::Parse)
 }
 
 /// Map a strict-JSON rejection onto the client's envelope: a body
-/// that is not JSON, has the wrong content type, or exceeds the
-/// 32 MiB limit gets a proper status (400/415/413) in the envelope
-/// the client parses, instead of axum's default plain-text 400.
+/// that is not JSON, has the wrong content type, exceeds the
+/// 32 MiB limit, or arrives too slowly gets a proper status
+/// (400/415/413/408) in the envelope the client parses, instead
+/// of axum's default plain-text 400.
 fn json_rejection_response(rej: StrictJsonError, anthropic: bool) -> Response {
-    let (status, message) = match rej {
-        StrictJsonError::MissingContentType => (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "requests must carry Content-Type: application/json".to_string(),
-        ),
-        StrictJsonError::TooLarge => (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body exceeds the 32 MiB limit".to_string(),
-        ),
-        StrictJsonError::Parse(e) => (
-            StatusCode::BAD_REQUEST,
-            format!("invalid JSON body: Failed to parse the request body as JSON: {e}"),
-        ),
-    };
+    let (status, message, code) = rej.into_parts(false);
     if anthropic {
-        anthropic_error(status, "invalid_request_error", &message)
+        anthropic_error(status, anthropic_error_type(status.as_u16()), &message)
     } else {
-        openai_error(status, &message)
+        openai_error_code(status, &message, code)
     }
 }
 
@@ -210,13 +257,10 @@ fn json_rejection_response(rej: StrictJsonError, anthropic: bool) -> Response {
 pub struct OpenAiJson(pub Value);
 
 #[async_trait]
-impl<S> FromRequest<S> for OpenAiJson
-where
-    S: Send + Sync,
-{
+impl FromRequest<Arc<AppState>> for OpenAiJson {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
         strict_json(req, state)
             .await
             .map(OpenAiJson)
@@ -229,13 +273,10 @@ where
 pub struct AnthropicJson(pub Value);
 
 #[async_trait]
-impl<S> FromRequest<S> for AnthropicJson
-where
-    S: Send + Sync,
-{
+impl FromRequest<Arc<AppState>> for AnthropicJson {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
         strict_json(req, state)
             .await
             .map(AnthropicJson)
@@ -248,47 +289,18 @@ where
 pub struct AdminJson<T>(pub T);
 
 #[async_trait]
-impl<S, T> FromRequest<S> for AdminJson<T>
+impl<T> FromRequest<Arc<AppState>> for AdminJson<T>
 where
-    S: Send + Sync,
     T: serde::de::DeserializeOwned,
 {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
         match strict_json(req, state).await {
             Ok(v) => Ok(AdminJson(v)),
             Err(rej) => {
-                let (status, message) = match rej {
-                    StrictJsonError::MissingContentType => (
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "requests must carry Content-Type: application/json".to_string(),
-                    ),
-                    StrictJsonError::TooLarge => (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "request body exceeds the 32 MiB limit".to_string(),
-                    ),
-                    // Syntax/EOF is a 400; a well-formed body that
-                    // does not fit the target type is a 422 — the
-                    // statuses axum's rejection carried.
-                    StrictJsonError::Parse(e) if e.is_data() => (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        format!(
-                            "invalid JSON body: Failed to deserialize the JSON body \
-                             into the target type: {e}"
-                        ),
-                    ),
-                    StrictJsonError::Parse(e) => (
-                        StatusCode::BAD_REQUEST,
-                        format!("invalid JSON body: Failed to parse the request body as JSON: {e}"),
-                    ),
-                };
-                Err(admin_error(
-                    status,
-                    &message,
-                    "invalid_request_error",
-                    "invalid_request",
-                ))
+                let (status, message, code) = rej.into_parts(true);
+                Err(admin_error(status, &message, "invalid_request_error", code))
             }
         }
     }

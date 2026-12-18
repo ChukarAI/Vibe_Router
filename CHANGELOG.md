@@ -6,6 +6,15 @@ such change is called out below.
 
 ## Unreleased
 
+- **Body-read deadline** (`server.body_read_timeout_ms`, default
+  60s, hot-reloadable, `0` rejected): collecting a request body
+  on the inference and admin surfaces is timed, so a slow-loris
+  trickle or an unfinished `Content-Length` answers `408`
+  (`request_timeout`) in the surface envelope instead of holding
+  the connection and handler task indefinitely. Only collection
+  is timed — SSE response streaming is never cut by it. A local
+  Anthropic-surface `413` now also carries the
+  `request_too_large` type, matching upstream passthrough.
 - **Panic guard:** a panic in any handler, extractor, or fallback
   now answers a clean `500` in the surface's error envelope
   (`internal_error` / Anthropic `api_error`) instead of dropping

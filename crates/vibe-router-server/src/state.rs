@@ -74,6 +74,11 @@ pub struct AppState {
     /// `0` = disabled (config validation rejects an explicit 0,
     /// so 0 unambiguously means absent).
     stream_early_commit_ms: AtomicU64,
+    /// Request-body collection deadline
+    /// (`server.body_read_timeout_ms`), reload-updated. Config
+    /// validation rejects an explicit 0 and the default is 60s,
+    /// so there is no disabled state to encode.
+    body_read_timeout_ms: AtomicU64,
     /// Cache TTL / capacity the live cache was built with. Both are
     /// baked into the LRU at construction, so a reload changing
     /// them is restart-only — `swap_config` warns instead of
@@ -715,6 +720,7 @@ impl AppState {
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
+            body_read_timeout_ms: AtomicU64::new(cfg.server.body_read_timeout_ms),
             cache_built_ttl_seconds: cfg.cache.ttl_seconds,
             cache_built_capacity_mb: cache_mb,
             restart_only: RestartOnlyConfig::from_config(cfg),
@@ -832,6 +838,14 @@ impl AppState {
             0 => None,
             ms => Some(Duration::from_millis(ms)),
         }
+    }
+
+    /// Deadline for collecting one request body
+    /// (`server.body_read_timeout_ms`, reload-updated). Bounds
+    /// body collection only; response streaming is never timed
+    /// by it.
+    pub fn body_read_timeout(&self) -> Duration {
+        Duration::from_millis(self.body_read_timeout_ms.load(Ordering::Relaxed))
     }
 
     /// Purge the prompt cache iff the registry's routing identity
@@ -1179,6 +1193,8 @@ impl AppState {
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             Ordering::Relaxed,
         );
+        self.body_read_timeout_ms
+            .store(cfg.server.body_read_timeout_ms, Ordering::Relaxed);
         let capacity_mb = cfg
             .cache
             .max_memory_mb

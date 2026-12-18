@@ -506,6 +506,12 @@ impl RouterConfig {
                 )));
             }
         }
+        if self.server.body_read_timeout_ms == 0 {
+            return Err(ConfigError::invalid(
+                "server.body_read_timeout_ms must be > 0 (there is no off switch: \
+                 an unbounded body read is the slow-loris hole it closes)",
+            ));
+        }
         if s.stream_early_commit_ms == Some(0) {
             return Err(ConfigError::invalid(
                 "strategy.stream_early_commit_ms must be > 0 when set (omit it to disable early commit)",
@@ -870,6 +876,21 @@ pub struct ServerConfig {
     /// treated as absent and declared order stands.
     #[serde(default)]
     pub combo_latency_ordering: bool,
+    /// Deadline for collecting one request body on the inference
+    /// and admin surfaces, in milliseconds. The 32 MiB size limit
+    /// bounds memory; this bounds time, so a client trickling a
+    /// body byte by byte (or declaring a `Content-Length` it
+    /// never finishes sending) cannot hold a connection and a
+    /// handler task indefinitely — it answers `408` in the
+    /// surface envelope. Only body collection is timed: response
+    /// streaming (SSE) is never cut by it. Default 60s, which
+    /// still admits a full 32 MiB vision payload at ~4.5 Mbit/s;
+    /// raise it for slower links. Applies on config reload
+    /// without a restart. Zero is a config error, not "no
+    /// deadline" — an unbounded body read is the hole this
+    /// closes, so there is no off switch.
+    #[serde(default = "default_body_read_timeout_ms")]
+    pub body_read_timeout_ms: u64,
 }
 
 fn default_host() -> String {
@@ -883,6 +904,9 @@ fn default_log_dir() -> String {
 }
 fn default_remote_catalog_interval() -> u64 {
     900
+}
+fn default_body_read_timeout_ms() -> u64 {
+    60_000
 }
 
 impl Default for ServerConfig {
@@ -902,6 +926,7 @@ impl Default for ServerConfig {
             remote_catalog_interval_secs: default_remote_catalog_interval(),
             auto_combos: true,
             combo_latency_ordering: false,
+            body_read_timeout_ms: default_body_read_timeout_ms(),
         }
     }
 }
@@ -1705,6 +1730,29 @@ id = "gpt-plain:free"
         let toml = format!("[server]\ncombo_latency_ordering = true\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(cfg.server.combo_latency_ordering);
+    }
+
+    #[test]
+    fn body_read_timeout_defaults_60s_and_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(
+            cfg.server.body_read_timeout_ms, 60_000,
+            "absent = 60s body-collection deadline"
+        );
+        let toml = format!("[server]\nbody_read_timeout_ms = 5000\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(cfg.server.body_read_timeout_ms, 5_000);
+    }
+
+    #[test]
+    fn zero_body_read_timeout_is_rejected() {
+        let toml = format!("[server]\nbody_read_timeout_ms = 0\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("zero deadline is not a policy");
+        assert!(
+            err.to_string()
+                .contains("server.body_read_timeout_ms must be > 0"),
+            "{err}"
+        );
     }
 
     #[test]

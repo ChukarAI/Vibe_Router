@@ -171,6 +171,17 @@ it fails fast with the terminal 429/503 + `Retry-After` instead of sleeping
 inside the request for a whole cooldown, which queued every request behind
 the block under load.
 
+On the client edge, request-body collection (the three strict-JSON
+extractors, 32 MiB limit) runs under `server.body_read_timeout_ms`
+(default 60s, hot-reloadable, no off switch): a trickling or unfinished
+body answers `408` in the surface envelope instead of holding the
+connection indefinitely. The deadline covers collection only, never
+response streaming. An outermost panic guard likewise turns a handler
+panic into a `500` surface envelope (`internal_error`, payload logged
+server-side only) instead of a dropped connection; a panic inside an
+already-committed streaming body still aborts that stream, since no
+envelope is possible after the `200` head.
+
 ### Failover, retry, and rate limits — separated
 
 Three distinct layers, because conflating them is what makes 9Router's cooldown

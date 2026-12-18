@@ -5725,3 +5725,127 @@ async fn malformed_edges_are_local_400s_never_upstream() {
     assert_eq!(status, 200);
     assert_eq!(good.wait_for_requests(1).await, 1);
 }
+
+// ---------------------------------------------------------------- body-read deadline
+
+/// Send headers plus a partial body, then hold the rest forever
+/// (slow-loris / unfinished Content-Length) and read whatever
+/// the server answers. Returns (elapsed, raw response).
+async fn trickle_and_read(base: &str, path: &str) -> (Duration, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let started = std::time::Instant::now();
+    sock.write_all(
+        format!(
+            "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\
+             content-length: 100\r\n\r\n{{\"model\":"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    // Never send the remaining ~90 bytes. The server must answer
+    // at its body deadline instead of waiting on us forever.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), sock.read(&mut chunk)).await {
+            Ok(Ok(0)) => break, // server closed after answering
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains("\r\n\r\n") && text.contains("request_timeout") {
+                    break;
+                }
+                if text.contains("\r\n\r\n") && text.contains("invalid_request_error") {
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+            Err(_) => panic!("no answer within 5s to a trickling body on {path}"),
+        }
+    }
+    (
+        started.elapsed(),
+        String::from_utf8_lossy(&buf).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn trickling_body_answers_408_in_surface_envelope_fast_body_unaffected() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.body_read_timeout_ms = 300;
+    cfg.router.server.body_read_timeout_ms = 300;
+    let (base, _state) = spawn_server(&cfg).await;
+
+    // OpenAI surface.
+    let (elapsed, resp) = trickle_and_read(&base, "/v1/chat/completions").await;
+    assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
+    assert!(resp.contains("\"code\":\"request_timeout\""), "{resp}");
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(3),
+        "answered at the 300ms deadline, not instantly and not never: {elapsed:?}"
+    );
+
+    // Anthropic surface: same verdict, Anthropic envelope.
+    let (_elapsed, resp) = trickle_and_read(&base, "/v1/messages").await;
+    assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
+    assert!(resp.contains("\"type\":\"error\""), "{resp}");
+    assert!(resp.contains("invalid_request_error"), "{resp}");
+
+    // Admin surface.
+    let (_elapsed, resp) = trickle_and_read(&base, "/api/providers").await;
+    assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
+    assert!(resp.contains("\"code\":\"request_timeout\""), "{resp}");
+
+    // The trickles never reached the upstream, and a normal fast
+    // body under the same deadline is unaffected.
+    assert_eq!(mock.request_count(), 0);
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn body_read_deadline_never_cuts_response_streaming() {
+    // The deadline times body *collection* only: a stream whose
+    // total lifetime far exceeds it must still deliver every
+    // chunk. (A whole-request timeout layer would kill this.)
+    let mock = MockUpstream::sse_trickle(sse_chunks(), Duration::from_millis(200)).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.body_read_timeout_ms = 300;
+    cfg.router.server.body_read_timeout_ms = 300;
+    let (base, _state) = spawn_server(&cfg).await;
+
+    let started = std::time::Instant::now();
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(10), resp.text())
+        .await
+        .expect("stream completes")
+        .unwrap();
+    assert!(text.contains("[DONE]"), "full stream delivered: {text}");
+    assert!(
+        started.elapsed() > Duration::from_millis(300),
+        "stream outlived the body deadline: {:?}",
+        started.elapsed()
+    );
+}

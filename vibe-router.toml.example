@@ -77,6 +77,13 @@ auto_combos = true
 # Stats refresh every 60s in the background while this or auto_combos is
 # on; stats older than 2h are treated as absent. Opt-in; default false.
 # combo_latency_ordering = false
+# Deadline for collecting one request body (inference + admin
+# surfaces), in milliseconds. Bounds slow-loris trickle and
+# unfinished Content-Length bodies, which answer 408 in the
+# surface envelope; response streaming is never timed by it.
+# Default 60000 (a full 32 MiB payload at ~4.5 Mbit/s); raise
+# for slower links. Hot-reloadable. 0 is rejected — no off switch.
+# body_read_timeout_ms = 60000
 
 [storage]
 # SQLite database for usage metrics and runtime-authored state
