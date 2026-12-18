@@ -734,21 +734,33 @@ fn openai_user_content_to_anthropic(content: &Value) -> Result<Vec<Value>, Strin
                     })?
                 }
                 "input_image" => {
-                    if let Some(file_id) = part.get("file_id").and_then(Value::as_str) {
-                        json!({"type": "image", "source": {"type": "file", "file_id": file_id}})
-                    } else {
-                        let url = part
-                            .get("image_url")
-                            .and_then(|u| {
-                                u.as_str().or_else(|| u.get("url").and_then(Value::as_str))
-                            })
-                            .unwrap_or_default();
-                        image_block_from_url(url).ok_or_else(|| {
-                            "input_image part without a usable URL or file_id cannot be \
-                             expressed in Anthropic shape"
-                                .to_string()
-                        })?
+                    // A `file_id` here is always OpenAI-client
+                    // origin (an Anthropic client's file image is
+                    // verbatim-preserved and never reaches this
+                    // converter): forwarding it into Anthropic's
+                    // Files namespace earns an upstream 400, so fail
+                    // loudly and let the combo fail over. An empty
+                    // file_id is absent, not a shadow over a usable
+                    // image_url in the same part.
+                    if part
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|file_id| !file_id.is_empty())
+                    {
+                        return Err("input_image `file_id` cannot be expressed in Anthropic \
+                             shape (an OpenAI file id is meaningless in Anthropic's \
+                             Files namespace)"
+                            .to_string());
                     }
+                    let url = part
+                        .get("image_url")
+                        .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
+                        .unwrap_or_default();
+                    image_block_from_url(url).ok_or_else(|| {
+                        "input_image part without a usable URL cannot be expressed \
+                         in Anthropic shape"
+                            .to_string()
+                    })?
                 }
                 "file" | "input_file" => document_block_from_file_part(part)?,
                 // Anthropic-shaped blocks a client may send verbatim
@@ -805,14 +817,24 @@ fn document_block_from_file_part(part: &Value) -> Result<Value, String> {
     // Chat shape nests under `file`; Responses shape is flat.
     let file = part.get("file").unwrap_or(part);
     let filename = file.get("filename").and_then(Value::as_str);
-    let mut block = if let Some(file_id) = file.get("file_id").and_then(Value::as_str) {
-        if file_id.is_empty() {
-            return Err("file part with an empty file_id cannot be expressed \
-                        in Anthropic shape"
-                .to_string());
-        }
-        json!({"type": "document", "source": {"type": "file", "file_id": file_id}})
-    } else if let Some(file_data) = file.get("file_data").and_then(Value::as_str) {
+    // A `file_id` here is always OpenAI-client origin (an
+    // Anthropic client's file document is verbatim-preserved and
+    // never reaches this converter): forwarding it into
+    // Anthropic's Files namespace earns an upstream 400, so fail
+    // loudly and let the combo fail over. An empty file_id is
+    // absent, not a shadow over usable file_data in the same part.
+    if file
+        .get("file_id")
+        .and_then(Value::as_str)
+        .is_some_and(|file_id| !file_id.is_empty())
+    {
+        return Err(
+            "file part `file_id` cannot be expressed in Anthropic shape \
+             (an OpenAI file id is meaningless in Anthropic's Files namespace)"
+                .to_string(),
+        );
+    }
+    let mut block = if let Some(file_data) = file.get("file_data").and_then(Value::as_str) {
         if let Some(rest) = file_data.strip_prefix("data:") {
             let Some((meta, data)) = rest.split_once(";base64,") else {
                 return Err(
@@ -864,11 +886,9 @@ fn document_block_from_file_part(part: &Value) -> Result<Value, String> {
             );
         }
     } else {
-        return Err(
-            "file part without file_data or file_id cannot be expressed \
+        return Err("file part without file_data cannot be expressed \
              in Anthropic shape"
-                .to_string(),
-        );
+            .to_string());
     };
     if let Some(filename) = filename {
         if !filename.is_empty() && filename != "document.pdf" && filename != "document.txt" {
@@ -1967,6 +1987,60 @@ mod tests {
         });
         let err = openai_to_anthropic_request(&audio).unwrap_err();
         assert!(err.contains("input_audio"), "{err}");
+    }
+
+    #[test]
+    fn openai_file_id_parts_fail_loudly_toward_anthropic() {
+        // Wave 25: an OpenAI-client `file_id` was forwarded
+        // verbatim into Anthropic's Files namespace, earning an
+        // upstream 400 instead of a loud local Err the combo can
+        // fail over from. Anthropic-client file blocks never reach
+        // these branches (verbatim preservation carries them), so
+        // every file_id here is OpenAI-origin and inexpressible.
+        for part in [
+            json!({"type": "input_image", "file_id": "file-openai-1"}),
+            json!({"type": "file", "file": {"filename": "a.pdf",
+                                            "file_id": "file-openai-1"}}),
+            json!({"type": "input_file", "filename": "a.pdf",
+                   "file_id": "file-openai-1"}),
+        ] {
+            let openai = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [part]}]
+            });
+            let err = openai_to_anthropic_request(&openai).unwrap_err();
+            assert!(err.contains("file_id"), "{err}");
+        }
+
+        // An empty file_id is absent, not a shadow: a usable
+        // image_url / file_data in the same part still serves.
+        let openai = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "input_image", "file_id": "",
+                 "image_url": "https://example.test/x.png"},
+                {"type": "file", "file": {"filename": "a.pdf", "file_id": "",
+                    "file_data": "data:application/pdf;base64,JVBERi0="}}
+            ]}]
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        let blocks = anth["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "image", "{blocks:?}");
+        assert_eq!(blocks[0]["source"]["type"], "url", "{blocks:?}");
+        assert_eq!(blocks[1]["type"], "document", "{blocks:?}");
+        assert_eq!(blocks[1]["source"]["type"], "base64", "{blocks:?}");
+
+        // Empty file_id with nothing usable behind it still Errs.
+        for part in [
+            json!({"type": "input_image", "file_id": ""}),
+            json!({"type": "file", "file": {"filename": "a.pdf", "file_id": ""}}),
+        ] {
+            let openai = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [part]}]
+            });
+            assert!(openai_to_anthropic_request(&openai).is_err(), "{part}");
+        }
     }
 
     #[test]

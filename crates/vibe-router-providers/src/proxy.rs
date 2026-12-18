@@ -258,6 +258,20 @@ impl ProxyPool {
         list.push(proxy);
     }
 
+    /// Add a proxy entry only when no entry with its id exists,
+    /// returning whether it was inserted. Discovery uses this so
+    /// a stored/configured entry (including one the operator
+    /// disabled or reweighted) always wins over a rediscovered
+    /// candidate with the same id.
+    pub fn add_if_absent(&self, proxy: ProxyEntry) -> bool {
+        let mut list = self.proxies.write();
+        if list.iter().any(|p| p.id == proxy.id) {
+            return false;
+        }
+        list.push(proxy);
+        true
+    }
+
     /// Delete a proxy entry by id.
     pub fn remove(&self, id: &str) -> bool {
         let mut list = self.proxies.write();
@@ -281,6 +295,11 @@ impl ProxyPool {
     }
 
     /// Auto-discover host environment proxies and local VPN ports (`10808`, `10809`, `7890`, `2080`).
+    ///
+    /// Discovery only fills gaps: an entry already registered
+    /// under a discovered id (restored from storage, or
+    /// configured) is kept as-is, so restarting never re-enables
+    /// a proxy the operator disabled or resets its weight.
     pub fn auto_discover_local_proxies(&self) {
         // 1. Host proxy environment variables
         let env_keys = [
@@ -295,18 +314,19 @@ impl ProxyPool {
             if let Ok(val) = std::env::var(key) {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
-                    self.add(ProxyEntry {
+                    if self.add_if_absent(ProxyEntry {
                         id: format!("env-{key}"),
                         url: trimmed.to_string(),
                         tag: ProxyTag::Direct,
                         enabled: true,
                         weight: 1,
-                    });
-                    tracing::info!(
-                        env = key,
-                        url = %redact_proxy_url(trimmed),
-                        "discovered host proxy from env"
-                    );
+                    }) {
+                        tracing::info!(
+                            env = key,
+                            url = %redact_proxy_url(trimmed),
+                            "discovered host proxy from env"
+                        );
+                    }
                     break;
                 }
             }
@@ -324,14 +344,14 @@ impl ProxyPool {
             if let Ok(addr) = addr_str.parse() {
                 if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50))
                     .is_ok()
-                {
-                    self.add(ProxyEntry {
+                    && self.add_if_absent(ProxyEntry {
                         id: id.to_string(),
                         url: format!("http://{addr_str}"),
                         tag: ProxyTag::Direct,
                         enabled: true,
                         weight: 1,
-                    });
+                    })
+                {
                     tracing::info!(
                         id = id,
                         addr = addr_str,
@@ -686,14 +706,68 @@ mod tests {
         assert!(CLOUDFLARE_WORKER_SCRIPT.contains("export default"));
     }
 
+    /// Env-mutating discovery tests share `HTTPS_PROXY`; serialize
+    /// them so they cannot interleave.
+    static ENV_PROXY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_proxy_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_PROXY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn test_auto_discover_local_proxies_from_env() {
+        let _guard = env_proxy_test_guard();
         std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9999");
         let pool = ProxyPool::new();
         pool.auto_discover_local_proxies();
         let list = pool.list();
         assert!(list.iter().any(|p| p.url == "http://127.0.0.1:9999"));
         std::env::remove_var("HTTPS_PROXY");
+    }
+
+    #[test]
+    fn discovery_does_not_overwrite_stored_proxy() {
+        // Wave 25: startup discovery ran after stored proxies were
+        // restored and `add` replaced by id, so a stored proxy the
+        // operator had disabled (or reweighted) came back enabled
+        // with weight 1 on every restart. The stored layer wins.
+        let _guard = env_proxy_test_guard();
+        let pool = ProxyPool::new();
+        pool.add(ProxyEntry {
+            id: "env-HTTPS_PROXY".to_string(),
+            url: "http://stored.example:8080".to_string(),
+            tag: ProxyTag::Datacenter,
+            enabled: false,
+            weight: 7,
+        });
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9999");
+        pool.auto_discover_local_proxies();
+        std::env::remove_var("HTTPS_PROXY");
+        let stored: Vec<_> = pool
+            .list()
+            .into_iter()
+            .filter(|p| p.id == "env-HTTPS_PROXY")
+            .collect();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_eq!(stored[0].url, "http://stored.example:8080");
+        assert!(!stored[0].enabled, "disabled stored proxy re-enabled");
+        assert_eq!(stored[0].weight, 7);
+        assert_eq!(stored[0].tag, ProxyTag::Datacenter);
+
+        // The mechanism both discovery paths share: first writer
+        // wins, later candidates with the same id are refused.
+        assert!(!pool.add_if_absent(ProxyEntry::new(
+            "env-HTTPS_PROXY",
+            "http://other.example:8080",
+            ProxyTag::Direct,
+        )));
+        assert!(pool.add_if_absent(ProxyEntry::new(
+            "discovered-candidate",
+            "http://127.0.0.1:7890",
+            ProxyTag::Direct,
+        )));
     }
 
     #[test]

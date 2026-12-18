@@ -489,7 +489,8 @@ pub(crate) fn ensure_object_schema(schema: &mut Value) {
 /// base64 data-URI field), and — in an assistant turn — any
 /// image/document block (assistant translation drops them; only the
 /// verbatim preservation carries them). Recurses into
-/// `tool_result.content`. Self-contained sources (base64/text
+/// `tool_result.content` and into a content-source document's
+/// nested blocks. Self-contained sources (base64/text/content
 /// documents, base64/url images) translate faithfully and do not
 /// mark.
 fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> bool {
@@ -500,11 +501,24 @@ fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> bo
                 if assistant_turn {
                     return true;
                 }
-                let source_type = block
-                    .get("source")
+                let source = block.get("source");
+                let source_type = source
                     .and_then(|src| src.get("type"))
                     .and_then(Value::as_str);
-                source_type == Some("file") || (kind == "document" && source_type == Some("url"))
+                if source_type == Some("file") || (kind == "document" && source_type == Some("url"))
+                {
+                    return true;
+                }
+                // Media nested in a content-source document is
+                // extracted canonically, but a nested Files-API
+                // or url-document block degrades exactly like a
+                // top-level one: gate it too.
+                kind == "document"
+                    && source_type == Some("content")
+                    && source
+                        .and_then(|src| src.get("content"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| blocks_require_anthropic_format(parts, false))
             }
             "tool_result" => block
                 .get("content")
@@ -545,9 +559,20 @@ fn translate_system(system: &Value, verbatim: &mut Option<Value>) -> Option<Valu
             }
             _ => {
                 has_non_text = true;
+                // A document's `context` is prompt text an
+                // OpenAI-shaped upstream should still see, exactly
+                // as in a user turn.
+                if block.get("type").and_then(Value::as_str) == Some("document") {
+                    if let Some(context) = block.get("context").and_then(Value::as_str) {
+                        if !context.is_empty() {
+                            parts.push(json!({"type": "text", "text": context}));
+                        }
+                    }
+                }
                 if let Some(part) = translate_user_block(block) {
                     parts.push(part);
                 }
+                nested_document_media_parts(block, &mut parts);
             }
         }
     }
@@ -792,7 +817,10 @@ fn translate_user_message(role: &str, blocks: &[Value], out: &mut Vec<Value>) {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let result_content = block.get("content").unwrap_or(&Value::Null);
-                let result_text = extract_text_content(result_content);
+                // Base64 documents below are extracted as file
+                // parts, so their text form must not also leave a
+                // "[document]" placeholder behind.
+                let result_text = extract_text_content_inner(result_content, true);
                 let mut tool_msg = json!({
                     "role": "tool",
                     "tool_call_id": tool_call_id,
@@ -803,21 +831,43 @@ fn translate_user_message(role: &str, blocks: &[Value], out: &mut Vec<Value>) {
                 }
                 copy_cache_control(block, &mut tool_msg);
                 out.push(tool_msg);
-                // Images inside a tool_result (e.g. a screenshot tool)
-                // must not be dropped: an OpenAI tool message cannot
-                // carry image_url parts, so they ride in the following
-                // user segment. This also makes them visible to the
-                // vision capability filter, which scans user content
-                // parts.
+                // Images and base64 documents inside a tool_result
+                // (e.g. a screenshot or report tool) must not be
+                // dropped: an OpenAI tool message cannot carry
+                // image_url/file parts, so they ride in the
+                // following user segment. This also makes images
+                // visible to the vision capability filter, which
+                // scans user content parts. File/url documents stay
+                // gated to Anthropic format (their text form keeps
+                // the placeholder); media nested in a content-source
+                // document extracts the same way.
                 if let Some(parts) = result_content.as_array() {
+                    let before = user_parts.len();
                     for part in parts {
-                        if part.get("type").and_then(Value::as_str) == Some("image") {
-                            if let Some(image) = translate_image_block(part) {
-                                user_parts.push(image);
-                                has_non_text = true;
+                        match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "image" => {
+                                if let Some(image) = translate_image_block(part) {
+                                    user_parts.push(image);
+                                }
                             }
+                            "document"
+                                if part
+                                    .get("source")
+                                    .and_then(|src| src.get("type"))
+                                    .and_then(Value::as_str)
+                                    == Some("base64") =>
+                            {
+                                let mut file = translate_document_block(part);
+                                copy_cache_control(part, &mut file);
+                                user_parts.push(file);
+                            }
+                            "document" => {
+                                nested_document_media_parts(part, &mut user_parts);
+                            }
+                            _ => {}
                         }
                     }
+                    has_non_text |= user_parts.len() > before;
                 }
             }
             _ => {
@@ -835,10 +885,58 @@ fn translate_user_message(role: &str, blocks: &[Value], out: &mut Vec<Value>) {
                         || part.get("cache_control").is_some();
                     user_parts.push(part);
                 }
+                // Media nested in a content-source document cannot
+                // ride in its text part; extract it alongside.
+                let before = user_parts.len();
+                nested_document_media_parts(block, &mut user_parts);
+                has_non_text |= user_parts.len() > before;
             }
         }
     }
     flush(role, &mut user_parts, &mut has_non_text, out);
+}
+
+/// Media nested inside a content-source document, extracted as
+/// canonical parts. The document itself translates to a text part
+/// (its nested text), which cannot carry an image or a base64
+/// document; without extraction they would silently drop toward
+/// an OpenAI-shaped upstream. Nested file/url documents are not
+/// extracted — the require-Anthropic gate covers them, exactly
+/// like top-level ones in a tool_result — and a nested text
+/// document's data already rides in the text part. No-op for any
+/// block that is not a content-source document.
+fn nested_document_media_parts(block: &Value, out: &mut Vec<Value>) {
+    let Some(content) = block
+        .get("source")
+        .filter(|src| src.get("type").and_then(Value::as_str) == Some("content"))
+        .and_then(|src| src.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for part in content {
+        match part.get("type").and_then(Value::as_str).unwrap_or("") {
+            "image" => {
+                if let Some(image) = translate_image_block(part) {
+                    out.push(image);
+                }
+            }
+            "document" => match part
+                .get("source")
+                .and_then(|src| src.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("base64") => {
+                    let mut file = translate_document_block(part);
+                    copy_cache_control(part, &mut file);
+                    out.push(file);
+                }
+                Some("content") => nested_document_media_parts(part, out),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
 }
 
 /// One non-tool Anthropic content block → canonical OpenAI part.
@@ -931,8 +1029,12 @@ fn translate_document_block(block: &Value) -> Value {
         }
         "content" => {
             // A document whose content is itself blocks: surface the
-            // text so an OpenAI-shaped upstream can read it.
-            let text = extract_text_content(source.get("content").unwrap_or(&Value::Null));
+            // text so an OpenAI-shaped upstream can read it. Every
+            // caller extracts the nested media alongside this part
+            // (`nested_document_media_parts`), so a nested base64
+            // document leaves no "[document]" placeholder here.
+            let text =
+                extract_text_content_inner(source.get("content").unwrap_or(&Value::Null), true);
             json!({"type": "text", "text": text})
         }
         _ => json!({
@@ -2356,6 +2458,16 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
 }
 
 fn extract_text_content(val: &Value) -> String {
+    extract_text_content_inner(val, false)
+}
+
+/// `base64_documents_extracted`: the caller extracts base64
+/// documents in this block array (and, recursively, in
+/// content-source documents) as canonical file parts, so their
+/// text form keeps title/context but leaves no "[document]"
+/// placeholder duplicating the extracted file. Extraction does
+/// not enter `search_result` content, so the flag resets there.
+fn extract_text_content_inner(val: &Value, base64_documents_extracted: bool) -> String {
     match val {
         Value::String(s) => s.clone(),
         Value::Array(arr) => {
@@ -2387,8 +2499,9 @@ fn extract_text_content(val: &Value) -> String {
                                     }
                                 }
                                 "content" => {
-                                    let text = extract_text_content(
+                                    let text = extract_text_content_inner(
                                         source.get("content").unwrap_or(&Value::Null),
+                                        base64_documents_extracted,
                                     );
                                     if !text.is_empty() {
                                         parts.push(text);
@@ -2398,6 +2511,11 @@ fn extract_text_content(val: &Value) -> String {
                                     if let Some(url) = source.get("url").and_then(Value::as_str) {
                                         parts.push(format!("[document: {url}]"));
                                     }
+                                }
+                                "base64" if base64_documents_extracted => {
+                                    // Extracted as a file part by the
+                                    // caller; title/context above
+                                    // already orient the model.
                                 }
                                 _ => parts.push("[document]".to_string()),
                             }
@@ -2987,6 +3105,201 @@ mod tests {
         let parts = user["content"].as_array().unwrap();
         assert_eq!(parts[0]["type"], "image_url");
         assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn tool_result_base64_document_rides_in_following_user_message() {
+        // Wave 25: a base64 document inside a tool_result degraded
+        // to the literal text "[document]" toward OpenAI upstreams
+        // (only images were extracted, and the gate does not mark
+        // self-contained base64 documents). Like a tool-result
+        // image, it must ride in the following user segment as a
+        // file part, with no placeholder left in the tool text.
+        let req = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "fetch", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": [
+                        {"type": "text", "text": "report attached"},
+                        {"type": "document", "title": "q3.pdf", "context": "Q3 report",
+                         "source": {"type": "base64", "media_type": "application/pdf",
+                                    "data": "JVBERi0="}}
+                    ]}
+                ]}
+            ]
+        });
+        let out = anthropic_to_openai_request(&req).unwrap();
+        assert!(
+            out.get("_vibe_require_anthropic_format").is_none(),
+            "base64 documents translate faithfully, no gate: {out}"
+        );
+        let msgs = out["messages"].as_array().unwrap();
+        let tool_pos = msgs.iter().position(|m| m["role"] == "tool").unwrap();
+        let tool_text = msgs[tool_pos]["content"].as_str().unwrap();
+        assert!(tool_text.contains("report attached"), "{tool_text}");
+        assert!(tool_text.contains("Q3 report"), "{tool_text}");
+        assert!(
+            !tool_text.contains("[document]"),
+            "placeholder must not duplicate the extracted file: {tool_text}"
+        );
+        let user = &msgs[tool_pos + 1];
+        assert_eq!(user["role"], "user");
+        let parts = user["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "file", "{parts:?}");
+        assert_eq!(parts[0]["file"]["filename"], "q3.pdf");
+        assert_eq!(
+            parts[0]["file"]["file_data"],
+            "data:application/pdf;base64,JVBERi0="
+        );
+        // Anthropic upstreams still get the verbatim turn: the
+        // document stays inside the tool_result.
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&out).unwrap();
+        let back_text = back.to_string();
+        assert!(back_text.contains("\"tool_result\""), "{back}");
+        assert!(back_text.contains("JVBERi0="), "{back}");
+    }
+
+    #[test]
+    fn content_document_nested_media_is_extracted_and_gated() {
+        // Wave 25: media nested in a content-source document was
+        // dropped toward OpenAI upstreams (only the text survived)
+        // and a nested Files-API image was not gated either.
+        let nested_image = anthropic_to_openai_request(&json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "content", "content": [
+                    {"type": "text", "text": "see figure"},
+                    {"type": "image", "source": {"type": "base64",
+                        "media_type": "image/png", "data": "AAAA"}}
+                ]}}
+            ]}]
+        }))
+        .unwrap();
+        assert!(
+            nested_image.get("_vibe_require_anthropic_format").is_none(),
+            "{nested_image}"
+        );
+        let parts = nested_image["messages"][0]["content"].as_array().unwrap();
+        assert!(
+            parts.iter().any(|p| p["type"] == "image_url"
+                && p["image_url"]["url"] == "data:image/png;base64,AAAA"),
+            "nested image extracted: {parts:?}"
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|p| p["type"] == "text" && p["text"] == "see figure"),
+            "{parts:?}"
+        );
+
+        // A nested base64 document extracts as a file part too,
+        // with no "[document]" placeholder left behind.
+        let nested_doc = anthropic_to_openai_request(&json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "content", "content": [
+                    {"type": "text", "text": "appendix"},
+                    {"type": "document", "title": "a.pdf",
+                     "source": {"type": "base64", "media_type": "application/pdf",
+                                "data": "JVBERi0="}}
+                ]}}
+            ]}]
+        }))
+        .unwrap();
+        let parts = nested_doc["messages"][0]["content"].as_array().unwrap();
+        assert!(
+            parts.iter().any(|p| p["type"] == "file"
+                && p["file"]["file_data"] == "data:application/pdf;base64,JVBERi0="),
+            "nested document extracted: {parts:?}"
+        );
+        assert!(
+            !serde_json::to_string(parts).unwrap().contains("[document]"),
+            "no placeholder duplication: {parts:?}"
+        );
+
+        // Nested media inside a tool_result's content document
+        // rides in the following user segment, like a direct
+        // tool-result image.
+        let in_tool = anthropic_to_openai_request(&json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "fetch", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": [
+                        {"type": "document", "source": {"type": "content", "content": [
+                            {"type": "text", "text": "figure"},
+                            {"type": "image", "source": {"type": "base64",
+                                "media_type": "image/png", "data": "BBBB"}}
+                        ]}}
+                    ]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let msgs = in_tool["messages"].as_array().unwrap();
+        let tool_pos = msgs.iter().position(|m| m["role"] == "tool").unwrap();
+        let user_parts = msgs[tool_pos + 1]["content"].as_array().unwrap();
+        assert!(
+            user_parts.iter().any(|p| p["type"] == "image_url"
+                && p["image_url"]["url"] == "data:image/png;base64,BBBB"),
+            "tool-result nested image extracted: {msgs:?}"
+        );
+
+        // A nested Files-API image cannot translate: the gate
+        // must recurse into the document content and mark.
+        let nested_file = anthropic_to_openai_request(&json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "content", "content": [
+                    {"type": "image", "source": {"type": "file", "file_id": "file_1"}}
+                ]}}
+            ]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            nested_file["_vibe_require_anthropic_format"],
+            json!(true),
+            "nested file image must gate: {nested_file}"
+        );
+    }
+
+    #[test]
+    fn system_document_context_reaches_openai_shape() {
+        // Wave 25: a system-turn document's `context` was dropped
+        // toward OpenAI upstreams (user turns and tool results
+        // already surfaced it).
+        let req = json!({
+            "model": "m",
+            "system": [
+                {"type": "text", "text": "You are helpful."},
+                {"type": "document", "title": "policy.pdf", "context": "Company policy",
+                 "source": {"type": "base64", "media_type": "application/pdf",
+                            "data": "JVBERi0="}}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = anthropic_to_openai_request(&req).unwrap();
+        let system = &out["messages"][0];
+        assert_eq!(system["role"], "system");
+        let parts = system["content"].as_array().unwrap();
+        assert!(
+            parts
+                .iter()
+                .any(|p| p["type"] == "text" && p["text"] == "Company policy"),
+            "context surfaced: {parts:?}"
+        );
+        assert!(
+            parts.iter().any(|p| p["type"] == "file"),
+            "document still present: {parts:?}"
+        );
+        // Verbatim system blocks still win toward Anthropic.
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&out).unwrap();
+        assert_eq!(back["system"][1]["context"], "Company policy", "{back}");
     }
 
     #[test]
