@@ -47,7 +47,11 @@
 //! client-supplied via `x-vibe-role`, so an uncapped fold would keep
 //! every label a client ever sent, forever); further roles fold
 //! into the `__other__` bucket with counts and costs exact. Raw
-//! rows keep their exact role until they fold.
+//! rows keep their exact role until they fold. The served-model
+//! dimension is capped the same way (`MAX_ROLLUP_MODELS`):
+//! passthrough model names are client-minted, so an uncapped fold
+//! would retain every distinct name forever; further models fold
+//! into the `__other__` served-model bucket, totals exact.
 //!
 //! # File permissions
 //!
@@ -275,6 +279,19 @@ const MAX_ROLLUP_ROLES: i64 = 64;
 /// Rollup bucket for roles beyond [`MAX_ROLLUP_ROLES`]. Reserved:
 /// a client literally sending this role merges into the bucket.
 const ROLLUP_OVERFLOW_ROLE: &str = "__other__";
+
+/// Distinct named served models retained in the rollup; further
+/// models fold into [`ROLLUP_OVERFLOW_MODEL`]. Passthrough model
+/// names are client-minted, so this is the bound that keeps the
+/// rollup key space finite forever. Generous against real
+/// catalogs (hundreds of models across providers); a legacy
+/// rollup already past the cap keeps its existing models (they
+/// cannot be un-folded) but admits no new named model.
+const MAX_ROLLUP_MODELS: i64 = 512;
+
+/// Rollup bucket for served models beyond [`MAX_ROLLUP_MODELS`].
+/// Reserved: a model literally named this merges into the bucket.
+const ROLLUP_OVERFLOW_MODEL: &str = "__other__";
 
 /// At or below this many raw rows (and with no rollup contribution)
 /// latency percentiles are computed exactly from the samples;
@@ -3132,14 +3149,15 @@ fn hist_percentile(hist: &[u64; 24], total: u64, p: f64) -> u64 {
 /// keeps even a corrupt pre-1970 `ts` in its true UTC day.
 /// Positional `GROUP BY` groups NULL and `''` combo/role together.
 ///
-/// Role cardinality is capped at the fold (see
-/// [`MAX_ROLLUP_ROLES`]): the batch is grouped by exact role
-/// first, then roles already retained in the rollup — plus new
-/// roles, in name order, up to the cap — keep their name and
-/// every further role remaps to [`ROLLUP_OVERFLOW_ROLE`] in an
-/// outer re-aggregation, so counts/costs stay exact while the
-/// rollup key space stays finite however many distinct
-/// client-supplied roles arrive.
+/// Role and served-model cardinality are capped at the fold
+/// (see [`MAX_ROLLUP_ROLES`] / [`MAX_ROLLUP_MODELS`]): the batch
+/// is grouped by exact dimensions first, then values already
+/// retained in the rollup — plus new values, in name order, up
+/// to each cap — keep their name and every further value remaps
+/// to its `__other__` bucket in an outer re-aggregation, so
+/// counts/costs stay exact while the rollup key space stays
+/// finite however many distinct client-supplied roles or
+/// passthrough model names arrive.
 fn prune_fold_sql() -> String {
     // Saturating aggregate for the fold: `total()` (float)
     // clamped into the i64 column range, so folding absurd or
@@ -3266,13 +3284,35 @@ fn prune_fold_sql() -> String {
             SELECT role FROM new_roles
             WHERE rn <= MAX(0, {MAX_ROLLUP_ROLES}
                                - (SELECT COUNT(*) FROM existing_roles))
+         ),
+         existing_models AS (
+            SELECT DISTINCT served_model FROM usage_rollup
+            WHERE served_model != '' AND served_model != '{ROLLUP_OVERFLOW_MODEL}'
+         ),
+         new_models AS (
+            SELECT served_model, ROW_NUMBER() OVER (ORDER BY served_model) AS rn
+            FROM (SELECT DISTINCT served_model FROM grouped
+                  WHERE served_model != ''
+                    AND served_model != '{ROLLUP_OVERFLOW_MODEL}'
+                    AND served_model NOT IN (SELECT served_model FROM existing_models))
+         ),
+         allowed_models AS (
+            SELECT served_model FROM new_models
+            WHERE rn <= MAX(0, {MAX_ROLLUP_MODELS}
+                               - (SELECT COUNT(*) FROM existing_models))
          )
          INSERT INTO usage_rollup (
             day, provider, served_model, combo, role, requests, succeeded,
             failed, prompt_tokens, completion_tokens, cost_micros,
             priced_cost_micros, estimated_sum, estimated_rows, unpriced_rows,
             streamed_sum, failovers, latency_sum_ms, {hist_cols})
-         SELECT day, provider, served_model, combo,
+         SELECT day, provider,
+                CASE WHEN served_model = ''
+                          OR served_model = '{ROLLUP_OVERFLOW_MODEL}'
+                          OR served_model IN (SELECT served_model FROM existing_models)
+                          OR served_model IN (SELECT served_model FROM allowed_models)
+                     THEN served_model ELSE '{ROLLUP_OVERFLOW_MODEL}' END,
+                combo,
                 CASE WHEN role = '' OR role = '{ROLLUP_OVERFLOW_ROLE}'
                           OR role IN (SELECT role FROM existing_roles)
                           OR role IN (SELECT role FROM allowed_roles)
@@ -7177,6 +7217,67 @@ mod tests {
         assert_eq!(breakdown.total_micros, 1_000);
         assert_eq!(breakdown.by_role["__other__"].cost_micros, 360);
         assert_eq!(store.get_usage_metrics().await.unwrap().requests, 5_100);
+    }
+
+    #[tokio::test]
+    async fn audit_rollup_served_model_cardinality_is_capped() {
+        // Batch C audit: served_model was the uncapped rollup
+        // dimension (passthrough model names are client-minted, so
+        // folding retained every distinct name forever). Beyond
+        // the cap, models fold into the __other__ bucket and every
+        // count/cost stays exact, like roles.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let old = now - 100 * 86_400;
+        {
+            let conn = store.conn.lock();
+            for i in 0..600 {
+                conn.execute(
+                    "INSERT INTO usage (ts, requested_model, served_model, provider, combo,
+                        status, streamed, prompt_tokens, completion_tokens, usage_estimated,
+                        latency_ms, failovers, cost_micros, role, cached, error_code, unpriced)
+                     VALUES (?1, ?2, ?2, 'p', NULL, 200, 0, 1, 1, 0, 10, 0, 10,
+                             NULL, 0, NULL, 0)",
+                    rusqlite::params![old, format!("p/model-{i:04}")],
+                )
+                .unwrap();
+            }
+        }
+        insert_filler_rows(&store, now, 5_000);
+        let before = store.get_usage_metrics().await.unwrap();
+        assert_eq!(before.requests, 5_600);
+        assert_eq!(before.total_cost_micros, 6_000);
+
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 600);
+
+        let (distinct, other_requests, total_requests, total_cost): (i64, i64, i64, i64) = {
+            let conn = store.conn.lock();
+            conn.query_row(
+                "SELECT COUNT(DISTINCT served_model),
+                        COALESCE(SUM(CASE WHEN served_model = '__other__'
+                                          THEN requests END), 0),
+                        COALESCE(SUM(requests), 0),
+                        COALESCE(SUM(priced_cost_micros), 0)
+                 FROM usage_rollup",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(total_requests, 600, "no folded row is lost");
+        assert_eq!(total_cost, 6_000, "folded cost is exact");
+        assert!(
+            distinct <= 513,
+            "rollup retains at most 512 named models + __other__, got {distinct}"
+        );
+        assert_eq!(other_requests, 88, "overflow models fold into __other__");
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.total_micros, 6_000);
+        assert_eq!(breakdown.by_model["__other__"].cost_micros, 880);
+        let after = store.get_usage_metrics().await.unwrap();
+        assert_eq!(after.requests, before.requests);
+        assert_eq!(after.total_cost_micros, before.total_cost_micros);
     }
 
     #[tokio::test]

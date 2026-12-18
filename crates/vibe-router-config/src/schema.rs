@@ -465,6 +465,16 @@ impl RouterConfig {
         }
         for p in &self.providers {
             if let Some(v) = p.auth.auth_cooldown_ms {
+                // Zero is rejected like every other explicit
+                // duration: it used to pass validation and then
+                // silently mean "use the default" downstream.
+                if v == 0 {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` auth.auth_cooldown_ms must be > 0 when set \
+                         (omit it for the default cooldown)",
+                        p.id
+                    )));
+                }
                 if v > MAX_DURATION_MS {
                     return Err(ConfigError::invalid(format!(
                         "provider `{}` auth.auth_cooldown_ms {v} exceeds the maximum {MAX_DURATION_MS} (7 days)",
@@ -2511,5 +2521,25 @@ id = "gpt-x"
         // The bound itself is still accepted.
         let toml = "[limits.cooldown]\nmax_ms = 604800000\n";
         RouterConfig::parse_str(toml).expect("7 days is within the bound");
+    }
+
+    #[test]
+    fn zero_auth_cooldown_is_rejected() {
+        // Batch C audit: auth_cooldown_ms = 0 was the one duration
+        // validation accepted at zero (every other cooldown/
+        // timeout rejects it); it silently meant "use the
+        // default" downstream instead of failing at load.
+        let toml = "[[providers]]\nid = \"openai\"\n\
+                    base_url = \"https://api.openai.com/v1\"\n\
+                    auth = { auth_cooldown_ms = 0 }\n\
+                    [[providers.models]]\nid = \"gpt-x\"\n";
+        let err = RouterConfig::parse_str(toml).expect_err("zero must reject");
+        assert!(
+            err.to_string().contains("auth_cooldown_ms"),
+            "error names the field: {err}"
+        );
+        // A positive value still parses.
+        let toml = toml.replace("auth_cooldown_ms = 0", "auth_cooldown_ms = 1000");
+        RouterConfig::parse_str(&toml).expect("positive cooldown parses");
     }
 }

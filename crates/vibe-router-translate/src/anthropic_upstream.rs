@@ -821,7 +821,19 @@ fn document_block_from_file_part(part: &Value) -> Result<Value, String> {
                         .to_string(),
                 );
             };
-            if meta == "text/plain" {
+            // Normalize the media type (case, parameters) exactly
+            // like the image path: `Text/Plain;charset=utf-8` is a
+            // text document, and forwarding any other meta verbatim
+            // as the Anthropic media_type earns an upstream 400
+            // instead of a loud local Err. Anthropic base64
+            // documents are PDF-only.
+            let media_type = meta
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if media_type == "text/plain" {
                 // Anthropic text documents carry the plain text.
                 let decoded = base64_decode(data)
                     .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -831,10 +843,16 @@ fn document_block_from_file_part(part: &Value) -> Result<Value, String> {
                 json!({"type": "document", "source": {
                     "type": "text", "media_type": "text/plain", "data": decoded
                 }})
-            } else {
+            } else if media_type == "application/pdf" {
                 json!({"type": "document", "source": {
-                    "type": "base64", "media_type": meta, "data": data
+                    "type": "base64", "media_type": media_type, "data": data
                 }})
+            } else {
+                return Err(format!(
+                    "file_data document of media type `{media_type}` cannot be \
+                     expressed in Anthropic shape (base64 documents are \
+                     application/pdf, or text/plain)"
+                ));
             }
         } else if file_data.starts_with("http://") || file_data.starts_with("https://") {
             json!({"type": "document", "source": {"type": "url", "url": file_data}})
@@ -1268,7 +1286,25 @@ impl AnthropicToOpenAiStream {
                     kind if is_server_tool_block(kind) => {
                         // Verbatim through canonical form; never a
                         // callable tool_call. `_vibe_index` keys
-                        // later deltas to this block.
+                        // later deltas to this block. Distinct
+                        // indices retained are capped like
+                        // tool_indices: exceeding the cap fails the
+                        // stream with the same OpenAI error payload
+                        // instead of growing the set.
+                        if !self.server_blocks.contains(&block_idx)
+                            && self.server_blocks.len() >= MAX_TOOL_CALLS_PER_STREAM
+                        {
+                            self.finished = true;
+                            out.push(
+                                json!({"error": {
+                                    "message": "upstream exceeded the per-stream server-tool block limit",
+                                    "type": "api_error",
+                                    "code": "api_error"
+                                }})
+                                .to_string(),
+                            );
+                            return out;
+                        }
                         self.server_blocks.insert(block_idx);
                         let mut verbatim = block.clone();
                         verbatim["_vibe_index"] = json!(block_idx);
@@ -1929,6 +1965,53 @@ mod tests {
     }
 
     #[test]
+    fn document_media_type_is_normalized_and_validated() {
+        // Batch C audit: the document path compared the raw data-URI
+        // meta to "text/plain" and forwarded any other meta verbatim
+        // as the Anthropic media_type, unlike the image path.
+        let request = |file_data: &str| {
+            json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "file", "file": {"filename": "a.txt",
+                        "file_data": file_data}}
+                ]}]
+            })
+        };
+        // Charset parameter (and case) must not defeat text/plain
+        // detection: this is a text document, not a base64 blob
+        // with media_type "Text/Plain;charset=utf-8".
+        let anth =
+            openai_to_anthropic_request(&request("data:Text/Plain;charset=utf-8;base64,aGVsbG8="))
+                .unwrap();
+        let source = &anth["messages"][0]["content"][0]["source"];
+        assert_eq!(source["type"], "text", "{source}");
+        assert_eq!(source["media_type"], "text/plain");
+        assert_eq!(source["data"], "hello");
+
+        // PDF with parameters normalizes to application/pdf.
+        let anth = openai_to_anthropic_request(&request(
+            "data:Application/PDF;name=a.pdf;base64,JVBERi0=",
+        ))
+        .unwrap();
+        let source = &anth["messages"][0]["content"][0]["source"];
+        assert_eq!(source["type"], "base64", "{source}");
+        assert_eq!(source["media_type"], "application/pdf");
+
+        // Any other base64 document media type is not expressible
+        // as an Anthropic document: loud Err, not a verbatim
+        // media_type the upstream 400s on.
+        let err = openai_to_anthropic_request(&request("data:image/png;base64,iVBORw0KGgo="))
+            .unwrap_err();
+        assert!(err.contains("image/png"), "{err}");
+
+        // Padding outside the final base64 chunk is invalid: the
+        // decoder used to accept AB==CD== as two padded groups.
+        assert_eq!(base64_decode("AB==CD=="), None);
+        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+    }
+
+    #[test]
     fn cache_control_on_parts_tools_and_system_preserved() {
         // Item 5, OpenAI-client side.
         let openai = json!({
@@ -2234,6 +2317,40 @@ mod tests {
             "oversized id fails cleanly: {out:?}"
         );
         assert!(s.tool_indices.is_empty());
+    }
+
+    #[test]
+    fn stream_server_block_state_is_capped() {
+        // Batch C audit: server_blocks (distinct verbatim
+        // server-tool block indices) grew without bound, unlike
+        // tool_indices. Past the cap the stream fails with the
+        // same OpenAI error payload instead of retaining more.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let mut errored = false;
+        for i in 0..=MAX_TOOL_CALLS_PER_STREAM {
+            let ev = json!({"type": "content_block_start", "index": i,
+                            "content_block": {"type": "server_tool_use",
+                                              "id": format!("srv_{i}"),
+                                              "name": "web_search",
+                                              "input": {}}})
+            .to_string();
+            let out = s.push(&ev);
+            if out.iter().any(|c| c.contains("\"error\"")) {
+                assert_eq!(
+                    i, MAX_TOOL_CALLS_PER_STREAM,
+                    "cap binds exactly at the limit"
+                );
+                errored = true;
+            }
+        }
+        assert!(errored, "stream failed at the server-block cap");
+        assert!(s.server_blocks.len() <= MAX_TOOL_CALLS_PER_STREAM);
+        let ev = json!({"type": "content_block_start", "index": 9999,
+                        "content_block": {"type": "server_tool_use",
+                                          "id": "srv_x", "name": "web_search",
+                                          "input": {}}})
+        .to_string();
+        assert!(s.push(&ev).is_empty(), "nothing after the terminal error");
     }
 
     // -- wave 14 translate audit -------------------------------------------

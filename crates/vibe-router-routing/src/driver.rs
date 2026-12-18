@@ -213,6 +213,11 @@ struct ReservationGuard<H: HealthView> {
     /// Window generation of the pending send's booked slot,
     /// while it is still refundable.
     refundable: Option<u64>,
+    /// True when `refundable` is an extra send's slot
+    /// (`charge_additional`), which refunds RPM-only: it never
+    /// incremented the attempt's in-flight count, so its refund
+    /// must not decrement it. False for the initial reserve.
+    refundable_is_additional: bool,
     /// Dispatch signal of the pending send, set just before
     /// `execute` and marked by the transport at dispatch.
     contact: Option<ContactSignal>,
@@ -235,7 +240,11 @@ impl<H: HealthView> Drop for ReservationGuard<H> {
                 .as_ref()
                 .is_some_and(|signal| signal.is_contacted());
             if !dispatched {
-                self.health.refund_reservation(&self.candidate, generation);
+                if self.refundable_is_additional {
+                    self.health.refund_additional(&self.candidate, generation);
+                } else {
+                    self.health.refund_reservation(&self.candidate, generation);
+                }
             }
         }
         if self.release_claim {
@@ -831,6 +840,7 @@ where
             health: self.health.clone(),
             candidate: cand.clone(),
             refundable: gate.rpm_generation,
+            refundable_is_additional: false,
             contact: None,
             claim: gate.claim,
             release_claim: true,
@@ -1008,7 +1018,10 @@ where
                     }
                 }
                 match self.health.charge_additional(cand) {
-                    Ok(generation) => guard.refundable = Some(generation),
+                    Ok(generation) => {
+                        guard.refundable = Some(generation);
+                        guard.refundable_is_additional = true;
+                    }
                     Err(reopen) => {
                         blocked_until = Some(reopen);
                         break;

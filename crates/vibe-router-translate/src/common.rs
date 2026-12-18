@@ -145,9 +145,16 @@ pub(crate) fn base64_decode(data: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
+    let chunk_count = bytes.len() / 4;
+    for (i, chunk) in bytes.chunks(4).enumerate() {
         let padding = chunk.iter().filter(|&&b| b == b'=').count();
-        if padding > 2 || (padding > 0 && chunk[4 - padding..].iter().any(|&b| b != b'=')) {
+        // Padding terminates the encoding: `=` anywhere but the
+        // final chunk (`AB==CD==`) is invalid, not two padded
+        // groups concatenated.
+        if padding > 2
+            || (padding > 0 && i + 1 != chunk_count)
+            || (padding > 0 && chunk[4 - padding..].iter().any(|&b| b != b'='))
+        {
             return None;
         }
         let mut n: u32 = 0;

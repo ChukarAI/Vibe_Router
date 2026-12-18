@@ -101,9 +101,23 @@ impl SseDecoder {
     /// awaiting a blank-line dispatch). The cap applies to this total, not
     /// just the raw buffer: `data:` lines are drained out of `buf` into
     /// `data_lines`, so capping `buf` alone let a no-blank-line stream grow
-    /// without bound.
+    /// without bound. Each retained line is charged a fixed per-line
+    /// overhead on top of its payload (the `String` header, its heap
+    /// allocation's rounding, and the vec slot): charging payload alone
+    /// let a `data: a\n` flood retain millions of tiny Strings under a
+    /// 4 MiB cap. The assembled `event:` field is charged the same way.
     fn buffered_bytes(&self) -> usize {
-        self.buf.len() + self.data_lines.iter().map(String::len).sum::<usize>()
+        const PER_LINE_OVERHEAD: usize = 48;
+        self.buf.len()
+            + self
+                .event
+                .as_ref()
+                .map_or(0, |e| e.len() + PER_LINE_OVERHEAD)
+            + self
+                .data_lines
+                .iter()
+                .map(|l| l.len() + PER_LINE_OVERHEAD)
+                .sum::<usize>()
     }
 
     fn fail(&mut self, kind: SseFailure) {
@@ -182,9 +196,16 @@ impl SseDecoder {
     }
 
     /// Flush any trailing event at end-of-stream (a final block not followed
-    /// by a blank line).
+    /// by a blank line). A trailing line that is not valid UTF-8 fails
+    /// the stream (see [`SseDecoder::failure`]) and the partially
+    /// assembled event is NOT dispatched: the caller must see the
+    /// failure, not a clean-looking truncated event.
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
+        if self.overflow {
+            // Already failed mid-stream: nothing further dispatches.
+            return out;
+        }
         if self.at_start && b"\xef\xbb\xbf".starts_with(&self.buf) {
             // Nothing but a (partial) BOM ever arrived.
             self.buf.clear();
@@ -192,7 +213,12 @@ impl SseDecoder {
         }
         if !self.buf.is_empty() {
             let line = std::mem::take(&mut self.buf);
-            let _ = self.consume_line(&line, &mut out);
+            if let Err(kind) = self.consume_line(&line, &mut out) {
+                self.fail(kind);
+                self.event = None;
+                self.data_lines.clear();
+                return out;
+            }
         }
         if let Some(ev) = self.take_event() {
             out.push(ev);
@@ -694,5 +720,45 @@ mod tests {
             "completion estimated, not zeroed"
         );
         assert!(usage.estimated, "mixed reported/estimated is flagged");
+    }
+
+    #[test]
+    fn tiny_data_line_flood_trips_cap_on_per_line_overhead() {
+        // Batch C audit: buffered_bytes counted only the 1-byte
+        // payload of each `data: a` line, so a 4 KiB cap needed
+        // >4,096 retained Strings (each far larger than 1 byte)
+        // and a 4 MiB cap needed millions. Per-line overhead is
+        // charged now: the cap trips after ~cap/49 lines.
+        let mut d = SseDecoder::new(4096);
+        let mut lines = 0usize;
+        while !d.overflowed() && lines < 64_000 {
+            d.push(b"data: a\n");
+            lines += 1;
+        }
+        assert!(d.overflowed(), "tiny-line flood never tripped the cap");
+        assert_eq!(d.failure(), Some(SseFailure::Overflow));
+        assert!(
+            lines < 1_000,
+            "cap tripped only after {lines} tiny lines (overhead not charged)"
+        );
+        // The `event:` field is buffered state too and counts
+        // against the same cap.
+        let mut d = SseDecoder::new(64);
+        d.push(format!("event: {}\n", "x".repeat(200)).as_bytes());
+        assert!(d.overflowed(), "oversized event field not charged");
+        assert_eq!(d.failure(), Some(SseFailure::Overflow));
+    }
+
+    #[test]
+    fn finish_with_invalid_utf8_trailing_line_fails_without_dispatch() {
+        // Batch C audit: finish() swallowed the trailing line's
+        // InvalidUtf8 and dispatched the partial event as clean.
+        let mut d = SseDecoder::default();
+        assert!(d.push(b"data: partial\n").is_empty());
+        assert!(d.push(b"data: \xff\xfe").is_empty());
+        let out = d.finish();
+        assert!(out.is_empty(), "partial event dispatched: {out:?}");
+        assert!(d.overflowed());
+        assert_eq!(d.failure(), Some(SseFailure::InvalidUtf8));
     }
 }

@@ -705,15 +705,18 @@ impl HealthState {
         }
     }
 
-    /// Give back the RPM slot booked under `generation` (from
-    /// `reserve_claim` / `charge_additional`) for a send that
-    /// never reached an upstream (local refusal, deadline/budget
-    /// stop before contact, cancellation before dispatch). The
-    /// generation must still be the current window's — a stale
-    /// refund after rollover is a no-op, never a decrement of
-    /// the new window. No cooldown/breaker state moves: the
-    /// attempt produced no upstream evidence. Unknown models
-    /// are a no-op — a refund must not mint a health entry.
+    /// Give back the RPM slot booked under `generation` by
+    /// `reserve_claim` for an attempt that never reached an
+    /// upstream (local refusal, deadline/budget stop before
+    /// contact, cancellation before dispatch), and release the
+    /// attempt's `in_flight` count. The generation must still be
+    /// the current window's — a stale refund after rollover does
+    /// not decrement the new window's RPM count. No
+    /// cooldown/breaker state moves: the attempt produced no
+    /// upstream evidence. Unknown models are a no-op — a refund
+    /// must not mint a health entry. Extra sends booked by
+    /// `charge_additional` refund via
+    /// [`Self::refund_additional`], NOT here.
     pub fn refund_reservation(&self, model: &str, generation: u64) {
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
@@ -722,13 +725,29 @@ impl HealthState {
         }
     }
 
+    /// Give back only the RPM slot booked under `generation` by
+    /// `charge_additional`, for an extra send inside an admitted
+    /// attempt that never dispatched. `charge_additional` does
+    /// not increment `in_flight` (the attempt is already
+    /// counted), so this refund must not decrement it — refunding
+    /// through `refund_reservation` stripped the still-running
+    /// attempt of its prune protection. Unknown models are a
+    /// no-op, as with `refund_reservation`.
+    pub fn refund_additional(&self, model: &str, generation: u64) {
+        let mut g = self.inner.write();
+        if let Some(e) = g.get_mut(model) {
+            e.rpm.refund(generation);
+        }
+    }
+
     /// Book one *additional* RPM slot for an extra upstream send
     /// inside an already-admitted attempt (same-candidate retry,
     /// multi-key rotation): every actual send is charged, not
     /// just the first. Cooldown/breaker are not re-checked — the
     /// attempt was admitted and its verdict is not yet recorded.
-    /// `Ok(generation)` = charged (carry the generation into a
-    /// refund if the send never dispatches); `Err(reopen)` =
+    /// `Ok(generation)` = charged (carry the generation into
+    /// [`Self::refund_additional`] if the send never
+    /// dispatches); `Err(reopen)` =
     /// window full, the extra send must not happen.
     pub fn charge_additional(&self, model: &str) -> Result<u64, Instant> {
         self.maybe_prune();
@@ -1510,8 +1529,8 @@ pub trait HealthView: Send + Sync {
     fn release_probe_claim(&self, candidate: &Candidate, _claim: Option<u64>) {
         self.release_probe(candidate);
     }
-    /// Give back the RPM slot booked under `generation` for a
-    /// send that never contacted an upstream (see
+    /// Give back the RPM slot booked under `generation` for an
+    /// attempt that never contacted an upstream (see
     /// [`HealthState::refund_reservation`]). Default no-op for
     /// views without accounting.
     fn refund_reservation(&self, _candidate: &Candidate, _generation: u64) {}
@@ -1522,6 +1541,13 @@ pub trait HealthView: Send + Sync {
     fn charge_additional(&self, _candidate: &Candidate) -> Result<u64, Instant> {
         Ok(0)
     }
+    /// Give back only the RPM slot an extra send booked via
+    /// `charge_additional` (see
+    /// [`HealthState::refund_additional`]): unlike
+    /// `refund_reservation` it must not release the attempt's
+    /// in-flight count. Default no-op for views without
+    /// accounting.
+    fn refund_additional(&self, _candidate: &Candidate, _generation: u64) {}
 }
 
 impl HealthView for HealthState {
@@ -1563,6 +1589,9 @@ impl HealthView for HealthState {
     }
     fn charge_additional(&self, candidate: &Candidate) -> Result<u64, Instant> {
         self.charge_additional(&candidate.model)
+    }
+    fn refund_additional(&self, candidate: &Candidate, generation: u64) {
+        self.refund_additional(&candidate.model, generation)
     }
 }
 
@@ -1858,6 +1887,37 @@ mod tests {
         assert!(reset > 0 && reset <= 60_000, "reset {reset}");
         // Refunding an unknown model mints no entry.
         h.refund_reservation("p/never-seen", 1);
+        assert!(h.snapshot().iter().all(|s| s.model != "p/never-seen"));
+    }
+
+    #[test]
+    fn refund_additional_returns_rpm_slot_without_touching_in_flight() {
+        // Batch C audit: charge_additional books an RPM slot but
+        // does not increment in_flight (the admitted attempt
+        // already counted), yet extra-send guards refunded via
+        // refund_reservation, which decrements in_flight — the
+        // still-running attempt lost its prune protection.
+        let h = HealthState::default();
+        h.set_rpm("p/m", 2, 100);
+        let (usability, _reservation) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
+        assert_eq!(h.inner.read()["p/m"].in_flight, 1);
+        let extra = h.charge_additional("p/m").expect("extra slot charged");
+        assert_eq!(h.inner.read()["p/m"].in_flight, 1);
+        // The extra send never dispatched: refunding it frees
+        // the RPM slot and leaves the attempt counted.
+        h.refund_additional("p/m", extra);
+        assert_eq!(
+            h.inner.read()["p/m"].in_flight,
+            1,
+            "extra-send refund must not decrement in_flight"
+        );
+        assert!(
+            h.charge_additional("p/m").is_ok(),
+            "refunded RPM slot is reusable"
+        );
+        // Refunding an unknown model mints no entry.
+        h.refund_additional("p/never-seen", 1);
         assert!(h.snapshot().iter().all(|s| s.model != "p/never-seen"));
     }
 

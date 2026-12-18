@@ -330,7 +330,56 @@ impl<T: Clone> LRUInner<T> {
         if dropped > 0 {
             evictions.fetch_add(dropped as u64, Ordering::Relaxed);
         }
+        self.release_peak_capacity();
         dropped
+    }
+
+    /// Release container capacity retained from a past peak.
+    /// Expiry/eviction free entries but not the containers: the
+    /// map kept its peak bucket array, `nodes` kept every slot
+    /// ever allocated (dead slots ride the free list), so a
+    /// one-off fill pinned that heap for the life of the process
+    /// while stats read near-empty — only `purge` released it.
+    /// When live entries fall well below the retained size,
+    /// shrink the map/free-list and compact `nodes`, remapping
+    /// every index (map values, prev/next, head/tail). Runs from
+    /// the throttled prune sweep, so the O(slots) compaction is
+    /// bounded like the sweep itself and only fires on a real
+    /// collapse (live < a quarter of retained, past a floor so
+    /// small caches never thrash).
+    fn release_peak_capacity(&mut self) {
+        const FLOOR: usize = 64;
+        let live = self.map.len();
+        if self.nodes.len() > FLOOR && live.saturating_mul(4) < self.nodes.len() {
+            let mut remap = vec![usize::MAX; self.nodes.len()];
+            let mut nodes: Vec<Option<Node<T>>> = Vec::with_capacity(live);
+            for (old_idx, slot) in self.nodes.iter_mut().enumerate() {
+                if let Some(node) = slot.take() {
+                    remap[old_idx] = nodes.len();
+                    nodes.push(Some(node));
+                }
+            }
+            for node in nodes.iter_mut().flatten() {
+                node.prev = node.prev.map(|i| remap[i]);
+                node.next = node.next.map(|i| remap[i]);
+            }
+            self.head = self.head.map(|i| remap[i]);
+            self.tail = self.tail.map(|i| remap[i]);
+            for idx in self.map.values_mut() {
+                *idx = remap[*idx];
+            }
+            self.nodes = nodes;
+            self.free_indices.clear();
+            self.free_indices.shrink_to_fit();
+        }
+        if self.map.capacity() > FLOOR && live.saturating_mul(4) < self.map.capacity() {
+            self.map.shrink_to_fit();
+        }
+        if self.free_indices.capacity() > FLOOR
+            && self.free_indices.len().saturating_mul(4) < self.free_indices.capacity()
+        {
+            self.free_indices.shrink_to_fit();
+        }
     }
 
     fn remove_node(&mut self, idx: usize) {
@@ -1005,6 +1054,68 @@ mod tests {
         assert!(g.json.last_stats_prune.is_none(), "stats stamp not reset");
         assert!(g.stream.last_prune.is_none());
         assert_eq!(g.json.current_memory_bytes, 0);
+    }
+
+    #[test]
+    fn prune_expired_releases_peak_container_capacity() {
+        // Batch C audit: expiry left the map/nodes/free-list at
+        // peak capacity forever (only purge released it), so a
+        // one-off fill pinned its container heap for the life of
+        // the process while stats read near-empty.
+        let cache = PromptCache::new(64 * 1024 * 1024, Duration::from_secs(60));
+        for i in 0..2000 {
+            cache.put(format!("key-{i:064}"), test_body("small"), None);
+        }
+        let (peak_map, peak_nodes) = {
+            let mut g = cache.inner.lock();
+            let peak = (g.json.map.capacity(), g.json.nodes.capacity());
+            // Expire everything except three survivors.
+            let old = Instant::now()
+                .checked_sub(Duration::from_secs(120))
+                .expect("monotonic clock past 120s");
+            for node in g.json.nodes.iter_mut().flatten() {
+                if !matches!(
+                    node.key.as_str(),
+                    k if k == format!("key-{:064}", 0)
+                        || k == format!("key-{:064}", 1)
+                        || k == format!("key-{:064}", 2)
+                ) {
+                    node.created_at = old;
+                }
+            }
+            peak
+        };
+        assert!(peak_map >= 2000 && peak_nodes >= 2000, "filled to peak");
+
+        let stats = cache.stats(); // sweeps expired entries
+        assert_eq!(stats.cached_prompts, 3);
+        {
+            let g = cache.inner.lock();
+            assert!(
+                g.json.map.capacity() < peak_map / 4,
+                "map capacity {} retained near peak {peak_map}",
+                g.json.map.capacity()
+            );
+            assert!(
+                g.json.nodes.capacity() <= 16,
+                "nodes capacity {} retained near peak {peak_nodes}",
+                g.json.nodes.capacity()
+            );
+            assert!(
+                g.json.free_indices.capacity() <= 16,
+                "free-list capacity {} retained",
+                g.json.free_indices.capacity()
+            );
+        }
+        // Survivors still resolve after the collapse (indices
+        // remapped consistently), expired entries miss.
+        for i in 0..3 {
+            assert!(
+                cache.get(&format!("key-{i:064}")).is_some(),
+                "survivor {i} lost"
+            );
+        }
+        assert!(cache.get(&format!("key-{:064}", 1999)).is_none());
     }
 
     #[test]

@@ -96,8 +96,10 @@ pub struct AnthropicStreamState {
     finish_pending: bool,
     saw_tool_calls: bool,
     /// Verbatim Anthropic blocks (server tools) by upstream block
-    /// index → this stream's block index.
-    verbatim_blocks: HashMap<u64, usize>,
+    /// index. Distinct indices retained are capped like tool
+    /// calls (see `MAX_TOOL_CALLS_PER_STREAM`); the start block is
+    /// kept so an interleaved delta can reopen the block.
+    verbatim_blocks: HashMap<u64, VerbatimBlockState>,
     /// Container / usage extras preserved from the canonical
     /// stream for the terminal message_delta.
     container: Option<Value>,
@@ -105,6 +107,19 @@ pub struct AnthropicStreamState {
     cache_creation_breakdown: Option<Value>,
     /// True once an error event has been emitted for this stream.
     pub errored: bool,
+}
+
+/// One verbatim (server-tool) block: this stream's current block
+/// index for it, and — for `server_tool_use`, the only kind that
+/// receives later deltas — its `content_block_start` payload,
+/// retained so a delta arriving after another block closed it
+/// can reopen it under a fresh index (the same semantics as an
+/// interleaved tool call) instead of delta-ing into a stopped
+/// index. `Value::Null` for result blocks: nothing retained.
+#[derive(Debug, Clone)]
+struct VerbatimBlockState {
+    index: usize,
+    start_block: Value,
 }
 
 /// One streamed tool call: identity being assembled, argument text
@@ -1477,19 +1492,51 @@ pub fn openai_chunk_to_anthropic_events(
     // canonical form: replay start/delta/stop as themselves.
     if let Some(delta) = delta {
         if let Some(block) = delta.get("_vibe_anthropic_block") {
-            flush_pending_tools(state, &mut out);
-            close_open_block(state, &mut out);
             let upstream_index = block
                 .get("_vibe_index")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            // Bound upstream-controlled verbatim-block state like
+            // tool calls: exceeding the cap fails the stream with
+            // an error event instead of retaining more blocks.
+            if !state.verbatim_blocks.contains_key(&upstream_index)
+                && state.verbatim_blocks.len() >= MAX_TOOL_CALLS_PER_STREAM
+            {
+                out.extend(anthropic_stream_error_events(
+                    state,
+                    "upstream exceeded the per-stream server-tool block limit",
+                ));
+                return out;
+            }
+            flush_pending_tools(state, &mut out);
+            close_open_block(state, &mut out);
             let mut start_block = block.clone();
             if let Some(obj) = start_block.as_object_mut() {
                 obj.remove("_vibe_index");
             }
+            let kind = start_block
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let idx = state.next_block_index;
             state.next_block_index += 1;
-            state.verbatim_blocks.insert(upstream_index, idx);
+            state.verbatim_blocks.insert(
+                upstream_index,
+                VerbatimBlockState {
+                    index: idx,
+                    // Only a server_tool_use can receive later
+                    // input deltas and need reopening; a result
+                    // block is complete at start and may carry
+                    // large content, so retain nothing for it
+                    // (Null = no reopen payload).
+                    start_block: if kind == "server_tool_use" {
+                        start_block.clone()
+                    } else {
+                        Value::Null
+                    },
+                },
+            );
             out.push(frame(
                 "content_block_start",
                 json!({"type": "content_block_start", "index": idx, "content_block": start_block}),
@@ -1498,10 +1545,6 @@ pub fn openai_chunk_to_anthropic_events(
             // A server-tool result is complete at start; a
             // server_tool_use may still receive input deltas, so
             // only the result closes immediately.
-            let kind = start_block
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("");
             if kind.ends_with("_tool_result") {
                 close_open_block(state, &mut out);
             }
@@ -1511,19 +1554,45 @@ pub fn openai_chunk_to_anthropic_events(
                 .get("index")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            if let (Some(&idx), Some(inner)) = (
-                state.verbatim_blocks.get(&upstream_index),
+            if let (Some(entry), Some(inner)) = (
+                state.verbatim_blocks.get(&upstream_index).cloned(),
                 block_delta.get("delta"),
             ) {
-                if state.current_open_block != Some(idx) {
-                    // Reopen verbatim block for its delta.
+                // A delta for a block with no retained start
+                // payload (a result block, complete at start)
+                // arriving after it closed cannot reopen: drop it
+                // rather than delta into a stopped index.
+                let idx = if state.current_open_block == Some(entry.index) {
+                    Some(entry.index)
+                } else if entry.start_block.is_null() {
+                    None
+                } else {
+                    // Another block closed this one since its start:
+                    // reopen it under a fresh index with the start
+                    // re-emitted, like an interleaved tool call.
+                    // Delta-ing into the stopped index (the old
+                    // behaviour) is a protocol violation strict
+                    // clients reject.
                     close_open_block(state, &mut out);
+                    let idx = state.next_block_index;
+                    state.next_block_index += 1;
+                    if let Some(stored) = state.verbatim_blocks.get_mut(&upstream_index) {
+                        stored.index = idx;
+                    }
+                    out.push(frame(
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": idx,
+                               "content_block": entry.start_block}),
+                    ));
                     state.current_open_block = Some(idx);
+                    Some(idx)
+                };
+                if let Some(idx) = idx {
+                    out.push(frame(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": idx, "delta": inner}),
+                    ));
                 }
-                out.push(frame(
-                    "content_block_delta",
-                    json!({"type": "content_block_delta", "index": idx, "delta": inner}),
-                ));
             }
         }
         if let Some(citation) = delta.get("_vibe_citation") {
@@ -3324,6 +3393,114 @@ mod tests {
             state.tool_calls[&0].buffered_args.len() <= MAX_BUFFERED_ARGS_BYTES_PER_CALL,
             "buffer never grew past the cap"
         );
+    }
+
+    #[test]
+    fn stream_verbatim_block_state_is_capped() {
+        // Batch C audit: verbatim_blocks (distinct upstream
+        // server-tool block indices) grew without bound, unlike
+        // tool_calls. Past the cap the stream fails with an error
+        // event instead of retaining more state.
+        let mut state = AnthropicStreamState::new("m");
+        let mut errored = false;
+        for i in 0..=MAX_TOOL_CALLS_PER_STREAM {
+            let chunk = json!({"choices": [{"delta": {
+                "_vibe_anthropic_block": {"type": "server_tool_use",
+                    "id": format!("srv_{i}"), "name": "web_search",
+                    "input": {}, "_vibe_index": i}
+            }, "finish_reason": null}]})
+            .to_string();
+            let evs = openai_chunk_to_anthropic_events(&chunk, &mut state);
+            if evs.iter().any(|e| e.contains("event: error")) {
+                assert_eq!(
+                    i, MAX_TOOL_CALLS_PER_STREAM,
+                    "cap binds exactly at the limit"
+                );
+                errored = true;
+            }
+        }
+        assert!(errored, "stream failed at the verbatim-block cap");
+        assert!(state.errored && state.finished);
+        assert!(state.verbatim_blocks.len() <= MAX_TOOL_CALLS_PER_STREAM);
+    }
+
+    #[test]
+    fn verbatim_delta_after_interleaving_reopens_block() {
+        // Batch C audit: a verbatim delta arriving after another
+        // block had closed the verbatim block was emitted against
+        // the stopped index with no new content_block_start — a
+        // protocol violation strict clients reject. Like an
+        // interleaved tool call (and text/thinking), the block
+        // reopens under a fresh index with its start re-emitted.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all: Vec<String> = Vec::new();
+        let start = json!({"choices": [{"delta": {
+            "_vibe_anthropic_block": {"type": "server_tool_use",
+                "id": "srv_1", "name": "web_search", "input": {},
+                "_vibe_index": 0}
+        }, "finish_reason": null}]})
+        .to_string();
+        all.extend(openai_chunk_to_anthropic_events(&start, &mut state));
+        // Text interleaves: closes the verbatim block (index 0),
+        // opens a text block (index 1).
+        let text = json!({"choices": [{"delta": {"content": "hi"},
+                                       "finish_reason": null}]})
+        .to_string();
+        all.extend(openai_chunk_to_anthropic_events(&text, &mut state));
+        // The verbatim block's input delta resumes.
+        let delta = json!({"choices": [{"delta": {
+            "_vibe_anthropic_block_delta": {"index": 0, "delta": {
+                "type": "input_json_delta",
+                "partial_json": "{\"query\":\"rust\"}"}}
+        }, "finish_reason": null}]})
+        .to_string();
+        all.extend(openai_chunk_to_anthropic_events(&delta, &mut state));
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+
+        // Parse the frames and check the block lifecycle: every
+        // delta targets a block that is currently open (started
+        // and not yet stopped), and the resumed delta rides a
+        // re-emitted server_tool_use start at a fresh index.
+        let mut open: Option<u64> = None;
+        let mut server_starts: Vec<u64> = Vec::new();
+        let mut resumed_at: Option<u64> = None;
+        for ev in &all {
+            let data = ev
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .expect("frame carries data");
+            let v: Value = serde_json::from_str(data).unwrap();
+            match v["type"].as_str() {
+                Some("content_block_start") => {
+                    let idx = v["index"].as_u64().unwrap();
+                    assert!(open.is_none(), "start {idx} while {open:?} open: {all:?}");
+                    open = Some(idx);
+                    if v["content_block"]["type"] == "server_tool_use" {
+                        server_starts.push(idx);
+                    }
+                }
+                Some("content_block_delta") => {
+                    let idx = v["index"].as_u64().unwrap();
+                    assert_eq!(
+                        open,
+                        Some(idx),
+                        "delta for stopped/unopened block {idx}: {all:?}"
+                    );
+                    if v["delta"]["partial_json"] == "{\"query\":\"rust\"}" {
+                        resumed_at = Some(idx);
+                    }
+                }
+                Some("content_block_stop") => {
+                    let idx = v["index"].as_u64().unwrap();
+                    assert_eq!(open, Some(idx), "stop for unopened block {idx}");
+                    open = None;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(server_starts.len(), 2, "start re-emitted: {all:?}");
+        assert_ne!(server_starts[0], server_starts[1], "fresh index on reopen");
+        assert_eq!(resumed_at, Some(server_starts[1]));
     }
 
     // -- wave 14 translate audit -------------------------------------------

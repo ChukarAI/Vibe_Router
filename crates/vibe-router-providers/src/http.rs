@@ -61,7 +61,9 @@ use crate::{ConfigProvider, Registry};
 /// (its contact signal unmarked): an unusable secret, or
 /// cancellation before dispatch. A dispatched send — including
 /// one abandoned by a client disconnect mid-flight — keeps its
-/// charge, exactly like the driver's first-send slot.
+/// charge, exactly like the driver's first-send slot. The refund
+/// is RPM-only (`refund_additional`): the extra charge never
+/// incremented the attempt's in-flight count.
 struct ExtraSendGuard {
     health: Option<Arc<HealthState>>,
     model_id: String,
@@ -73,7 +75,7 @@ impl Drop for ExtraSendGuard {
     fn drop(&mut self) {
         if let (Some(health), Some(generation)) = (&self.health, self.generation) {
             if !self.contact.is_contacted() {
-                health.refund_reservation(&self.model_id, generation);
+                health.refund_additional(&self.model_id, generation);
             }
         }
     }
