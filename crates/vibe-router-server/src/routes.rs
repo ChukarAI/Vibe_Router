@@ -479,6 +479,33 @@ fn capped_role(headers: &axum::http::HeaderMap) -> Result<Option<String>, ()> {
     }
 }
 
+/// Judge-retry ordinal from `x-vibe-retry`: `"1"`/`"true"` mean
+/// rotate by one (the original boolean form); a larger number
+/// rotates by that many, so successive judge retries advance
+/// past candidate 2 instead of re-trying it. Absent, `"0"`,
+/// `"false"`, or garbage means no rotation.
+fn retry_ordinal(headers: &axum::http::HeaderMap) -> Option<usize> {
+    let raw = headers.get("x-vibe-retry")?.to_str().ok()?.trim();
+    let ordinal = match raw {
+        "true" => 1,
+        other => other.parse::<usize>().ok()?,
+    };
+    (ordinal > 0).then_some(ordinal)
+}
+
+/// `Cache-Control: no-cache` / `no-store` bypasses the prompt
+/// cache. It is NOT a judge retry: it must not rotate
+/// candidates past the primary.
+fn cache_bypass_requested(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            s.split(',')
+                .any(|directive| matches!(directive.trim(), "no-cache" | "no-store"))
+        })
+}
+
 /// Local shape check for an OpenAI chat body, before routing: the
 /// fields the router itself interprets (`messages`, `stream`) must
 /// have the types every dialect agrees on. Anything else used to be
@@ -562,23 +589,18 @@ pub async fn chat_completions(
             )));
         }
     };
-    let is_retry = headers
-        .get("x-vibe-retry")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s == "1" || s == "true")
-        .unwrap_or(false)
-        || headers
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.contains("no-cache") || s.contains("no-store"))
-            .unwrap_or(false);
+    // Judge retry (rotate candidates) and cache bypass are
+    // separate signals: a retry also bypasses the cache, but
+    // Cache-Control alone never rotates.
+    let retry_ordinal = retry_ordinal(&headers);
+    let bypass_cache = retry_ordinal.is_some() || cache_bypass_requested(&headers);
 
     // Transparent virtual model alias resolution:
     // e.g. "gpt-4o" resolves to "openai/gpt-4o-mini" or a combo chain.
     let effective_model = state.registry.resolve_alias(&requested_model);
 
     // Cache lookup keyed by the full response-shaping surface of the request.
-    // Bypassed if X-Vibe-Retry: 1 or Cache-Control: no-cache.
+    // Bypassed on a judge retry or Cache-Control: no-cache/no-store.
     // The keys are computed on the PRISTINE body, before the
     // alias/retry/beta mutations below: the key hashes the body's
     // own `model` field (the requested name, so two aliases onto
@@ -594,7 +616,7 @@ pub async fn chat_completions(
     // Purge generation at request start: the completion put is
     // discarded if a purge lands while routing.
     let cache_generation = state.cache.generation();
-    let cache_key = if !streaming && state.cache_enabled() && !is_retry {
+    let cache_key = if !streaming && state.cache_enabled() && !bypass_cache {
         Some(vibe_router_cache::compute_request_cache_key(
             &effective_model,
             &requested_model,
@@ -605,7 +627,7 @@ pub async fn chat_completions(
     };
 
     let stream_cache_key =
-        if streaming && state.cache_enabled() && state.stream_cache_enabled() && !is_retry {
+        if streaming && state.cache_enabled() && state.stream_cache_enabled() && !bypass_cache {
             Some(vibe_router_cache::compute_request_cache_key(
                 &effective_model,
                 &requested_model,
@@ -658,8 +680,8 @@ pub async fn chat_completions(
     // rotate candidates: the rotated fallback's answer would
     // then be cached under the normal key (fell_back_past == 0
     // for the rotated-first candidate).
-    if is_retry {
-        routed_body["_vibe_retry"] = Value::Bool(true);
+    if let Some(ordinal) = retry_ordinal {
+        routed_body["_vibe_retry"] = Value::from(ordinal);
     } else if let Some(obj) = routed_body.as_object_mut() {
         obj.remove("_vibe_retry");
     }
@@ -959,24 +981,18 @@ pub async fn anthropic_messages(
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
-    let is_retry = headers
-        .get("x-vibe-retry")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s == "1" || s == "true")
-        .unwrap_or(false)
-        || headers
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.contains("no-cache") || s.contains("no-store"))
-            .unwrap_or(false);
+    // Judge retry (rotate) vs cache bypass: separate signals,
+    // as on the OpenAI route.
+    let retry_ordinal = retry_ordinal(&headers);
+    let bypass_cache = retry_ordinal.is_some() || cache_bypass_requested(&headers);
 
     // `_vibe_retry` is a router-internal marker set only from
     // the retry headers. A client-supplied body field must not
     // rotate candidates: the rotated fallback's answer would
     // then be cached under the normal key (fell_back_past == 0
     // for the rotated-first candidate).
-    if is_retry {
-        routed_body["_vibe_retry"] = Value::Bool(true);
+    if let Some(ordinal) = retry_ordinal {
+        routed_body["_vibe_retry"] = Value::from(ordinal);
     } else if let Some(obj) = routed_body.as_object_mut() {
         obj.remove("_vibe_retry");
     }
@@ -1003,7 +1019,7 @@ pub async fn anthropic_messages(
     }
 
     let cache_generation = state.cache.generation();
-    let cache_key = if !streaming && state.cache_enabled() && !is_retry {
+    let cache_key = if !streaming && state.cache_enabled() && !bypass_cache {
         Some(vibe_router_cache::compute_request_cache_key(
             &effective_model,
             &requested_model,

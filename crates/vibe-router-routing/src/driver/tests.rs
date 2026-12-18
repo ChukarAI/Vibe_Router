@@ -1788,3 +1788,538 @@ async fn blocked_reopen_beyond_budget_is_503_not_upstream_504() {
     let retry = err.retry_after_secs().expect("reopen advertised");
     assert!((1..=30).contains(&retry), "retry-after {retry}");
 }
+
+// -- wave 14 routing audit --------------------------------------------------
+
+#[tokio::test]
+async fn blocked_primary_served_by_fallback_is_not_cacheable() {
+    // Primary cooling, fallback serves: fell_back_past must be
+    // nonzero or the server caches the fallback answer as the
+    // primary's for the whole TTL.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("a/x", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = health_router(chains, scripts, health);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(routed.fell_back_past, 1, "blocked primary counts");
+}
+
+#[tokio::test]
+async fn capability_skipped_primary_served_by_fallback_is_not_cacheable() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let routed = r.route(tools_body()).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(
+        routed.fell_back_past, 1,
+        "capability-skipped primary counts"
+    );
+}
+
+#[tokio::test]
+async fn budget_skipped_primary_served_by_fallback_is_not_cacheable() {
+    let (r, _upstream) = chain_router(&["a/x", "c/z", "b/y"], budget_metadata(), quick_policy());
+    let r = r.with_budget_gate(Arc::new(FixedBudget(true)));
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(
+        routed.fell_back_past, 2,
+        "both budget-skipped candidates ahead of the server count"
+    );
+}
+
+#[tokio::test]
+async fn all_keys_cooling_wait_primary_serves_with_zero_fallbacks() {
+    // Both members' keys cooling, wait pass, primary serves:
+    // nothing was fallen back past, so the answer is cacheable.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::LocalCooling(Duration::from_millis(50)),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    scripts.insert(
+        "y".to_string(),
+        vec![
+            Script::LocalCooling(Duration::from_millis(50)),
+            Script::Json(200, ok_body("y")),
+        ],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a", "primary serves after the wait");
+    assert_eq!(routed.fell_back_past, 0);
+}
+
+#[tokio::test]
+async fn capability_filter_demotes_not_drops() {
+    // Stated-incapable a/x is a last resort, not dropped: when
+    // the capable candidate fails, a/x still gets its attempt.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let routed = r.route(tools_body()).await.unwrap();
+    assert_eq!(
+        routed.provider, "a",
+        "demoted candidate serves as last resort"
+    );
+    assert_eq!(routed.fell_back_past, 1, "capable candidate failed first");
+}
+
+#[tokio::test]
+async fn judge_retry_ordinal_rotates_past_second_candidate() {
+    for (marker, want) in [
+        (serde_json::json!(true), "b"),
+        (serde_json::json!(1), "b"),
+        (serde_json::json!(2), "c"),
+        (serde_json::json!("2"), "c"),
+    ] {
+        let (r, _upstream) = chain_router(&["a/x", "b/y", "c/z"], HashMap::new(), quick_policy());
+        let body = serde_json::json!({"model": "chain", "messages": [], "_vibe_retry": marker});
+        let routed = r.route(body).await.unwrap();
+        assert_eq!(routed.provider, want, "marker {marker}");
+    }
+}
+
+#[tokio::test]
+async fn mixed_blocked_terminal_retry_after_is_earliest_reopen() {
+    // b/y blocked locally (all keys cooling, reopen ~5s), a/x
+    // contacted and 429s: the terminal 429 must advertise the
+    // earliest known reopen across blocked candidates.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["b/y".to_string(), "a/x".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::LocalCooling(Duration::from_secs(5))],
+    );
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(429, err_body("slow down"))],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 429, "{}", err.message());
+    let retry = err.retry_after_secs().expect("earliest reopen advertised");
+    assert!((1..=5).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn budget_blocked_mixed_chain_retry_after_is_earliest_reopen() {
+    // Budget trips between route start and the first attempt:
+    // paid a/x is budget-blocked, free b/y is cooling ~30s. The
+    // budget error's Retry-After is the cooling reopen (when a
+    // free candidate can serve), not next UTC midnight.
+    use std::sync::atomic::AtomicUsize as Counter;
+    struct TripBudget(Counter);
+    impl BudgetGate for TripBudget {
+        fn over_budget(&self) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst) > 0
+        }
+    }
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("b/y", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(false)));
+    metadata.insert("b/y".to_string(), (None, None, Some(true)));
+    let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+    let r = Router::new(
+        registry,
+        health,
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(HashMap::new())),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(TripBudget(Counter::new(0))));
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.code(), "daily_budget_exceeded", "{}", err.message());
+    let retry = err.retry_after_secs().expect("reopen advertised");
+    assert!(
+        (1..=30).contains(&retry),
+        "retry-after {retry}, not midnight"
+    );
+}
+
+#[tokio::test]
+async fn wait_pass_retries_immediately_when_reopen_already_elapsed() {
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::LocalCooling(Duration::ZERO),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(routed.fell_back_past, 0);
+}
+
+#[tokio::test]
+async fn wait_pass_keeps_waiting_for_staggered_reopens_within_cap() {
+    // a reopens at +50ms but its keys are still cooling for
+    // another 50ms; b's reopen moves closer. One wait is not
+    // enough: keep waiting (within the cap) until a serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::LocalCooling(Duration::from_millis(50)),
+            Script::LocalCooling(Duration::from_millis(50)),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    scripts.insert(
+        "y".to_string(),
+        vec![
+            Script::LocalCooling(Duration::from_millis(500)),
+            Script::LocalCooling(Duration::from_millis(10)),
+            Script::Json(200, ok_body("y")),
+        ],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(routed.fell_back_past, 0);
+}
+
+#[tokio::test]
+async fn upstream_402_surfaces_as_402_not_generic_503() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(402, err_body("payment required"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = router_with(chains.clone(), scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 402, "got {}: {}", err.status(), err.message());
+
+    // 429 still outranks 402.
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(402, err_body("payment required"))],
+    );
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(429, err_body("slow down"))],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 429, "got {}: {}", err.status(), err.message());
+}
+
+#[tokio::test]
+async fn latency_ordering_demotes_known_bad_without_latency_evidence() {
+    // Known-bad (rate < 0.5 on enough total samples) demotes
+    // below unknown even with too few success samples or no p50.
+    for bad in [
+        MeasuredStats {
+            success_rate: 0.2,
+            latency_p50_ms: None,
+            samples: 10,
+            success_samples: 2,
+        },
+        MeasuredStats {
+            success_rate: 0.4,
+            latency_p50_ms: Some(10),
+            samples: 10,
+            success_samples: 4,
+        },
+    ] {
+        let mut stats = HashMap::new();
+        stats.insert("a/x".to_string(), bad);
+        let r = latency_router(&["a/x", "b/y"], stats, true);
+        let body = serde_json::json!({"model": "chain", "messages": []});
+        let routed = r.route(body).await.unwrap();
+        assert_eq!(
+            routed.provider, "b",
+            "known-bad a/x demoted below unknown b/y"
+        );
+    }
+}
+
+#[tokio::test]
+async fn same_candidate_retry_rechecks_health_gate() {
+    // A concurrent failure cools a/x during the retry delay:
+    // the retry must not send into the cooldown; fall over.
+    struct CoolingUpstream {
+        health: Arc<vibe_router_health::HealthState>,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl UpstreamClient for CoolingUpstream {
+        async fn execute(&self, req: UpstreamRequest) -> UpstreamResponse {
+            req.contact.mark_contacted();
+            if req.model == "x" {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.health.record("a/x", Outcome::fallback(503));
+                    return UpstreamResponse::Json {
+                        status: 502,
+                        body: err_body("bad gateway"),
+                        usage: None,
+                    };
+                }
+                return UpstreamResponse::Json {
+                    status: 200,
+                    body: ok_body("x"),
+                    usage: None,
+                };
+            }
+            UpstreamResponse::Json {
+                status: 200,
+                body: ok_body("y"),
+                usage: None,
+            }
+        }
+    }
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    let upstream = Arc::new(CoolingUpstream {
+        health: health.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health,
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.provider, "b",
+        "retry into a fresh cooldown is refused"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1, "a/x sent once");
+}
+
+#[tokio::test]
+async fn canary_retry_is_not_blocked_by_its_own_claim() {
+    // Half-open canary: peek reports the busy probe as cooling,
+    // but the claim owner may still retry its own candidate.
+    use vibe_router_health::{CircuitState, HealthState};
+    let health = Arc::new(HealthState::with_circuit_breaker(
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        2,
+        Duration::from_millis(40),
+    ));
+    health.record("a/x", Outcome::fallback(500));
+    health.record("a/x", Outcome::fallback(500));
+    assert_eq!(health.circuit_state("a"), CircuitState::Open);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(health.circuit_state("a"), CircuitState::HalfOpen);
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let r = health_router(chains, scripts, health);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a", "canary retry proceeds");
+}
+
+#[tokio::test]
+async fn duplicate_local_cooling_member_attempted_once_per_pass() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::LocalCooling(Duration::from_secs(30))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(routed.fell_back_past, 1, "duplicate counts once");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "a/x attempted once, then b/y"
+    );
+}
+
+#[tokio::test]
+async fn classifier_success_on_failure_falls_over_without_panic() {
+    struct SuccessClassifier;
+    impl ErrorClassifier for SuccessClassifier {
+        fn classify(&self, _status: u16, _body: &str, _prev: u32) -> Outcome {
+            Outcome::Success
+        }
+        fn retry_for(&self, _status: u16) -> Option<RetryHint> {
+            None
+        }
+    }
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(SuccessClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.provider, "b",
+        "bogus Success is a fallback, not a panic"
+    );
+    assert!(
+        !health.peek("a/x").is_ready(),
+        "bogus Success must not book a success verdict for a/x"
+    );
+}
+
+#[tokio::test]
+async fn huge_request_budget_and_retry_delay_do_not_panic() {
+    // Instant + Duration overflow must saturate, never panic.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::Json(200, ok_body("m"))]);
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            request_budget: Duration::from_secs(u64::MAX / 2),
+            ..Policy::default()
+        },
+    );
+    let routed = route_ok(&r).await;
+    assert_eq!(routed.provider, "p");
+
+    struct HugeDelayClassifier;
+    impl ErrorClassifier for HugeDelayClassifier {
+        fn classify(&self, status: u16, _body: &str, _prev: u32) -> Outcome {
+            Outcome::fallback(status)
+        }
+        fn retry_for(&self, _status: u16) -> Option<RetryHint> {
+            Some(RetryHint {
+                attempts: 1,
+                delay: Duration::MAX,
+            })
+        }
+    }
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        Arc::new(NoopHealth),
+        Arc::new(HugeDelayClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 503, "huge delay overruns budget, 503 stands");
+}

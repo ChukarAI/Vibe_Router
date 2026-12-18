@@ -129,6 +129,7 @@ mod tests {
         let err = RouterError::BudgetExceeded {
             requested: "m".into(),
             detail: "cap reached".into(),
+            retry_after_secs: None,
         };
         let resp = into_response(&err);
         assert_eq!(resp.status().as_u16(), 429);

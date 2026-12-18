@@ -94,9 +94,10 @@ struct TerminalFailure {
 
 /// How informative a terminal status is, most first: 429 (the
 /// client can act: wait `Retry-After`), then 401/403 (the
-/// operator can act: fix the credential), then 504 (the upstream
-/// never answered), then everything else (502/503-class, where
-/// the last failure wins as before). A malformed member ranks
+/// operator can act: fix the credential), then 402 (the
+/// operator can act: pay), then 504 (the upstream never
+/// answered), then everything else (502/503-class, where the
+/// last failure wins as before). A malformed member ranks
 /// below every real attempt — it only surfaces when *every*
 /// attempt was malformed, as a 404. Single-candidate chains are
 /// unaffected: the only failure is trivially the best.
@@ -111,8 +112,9 @@ fn terminal_rank(f: &TerminalFailure) -> i32 {
         return 0;
     }
     match f.status {
-        429 => 4,
-        401 | 403 => 3,
+        429 => 5,
+        401 | 403 => 4,
+        402 => 3,
         504 => 2,
         _ => 0,
     }
@@ -148,8 +150,40 @@ fn record_failure(
 /// a `Retry-After: 0` invites an immediate retry into it.
 fn secs_until(t: Instant) -> u32 {
     let d = t.saturating_duration_since(Instant::now());
-    let ceil = d.as_secs() + u64::from(d.subsec_nanos() > 0);
-    ceil.max(1) as u32
+    let ceil = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
+    ceil.clamp(1, u64::from(u32::MAX)) as u32
+}
+
+/// `t + d`, saturating instead of panicking on overflow: a
+/// config or upstream value near `Duration::MAX` must degrade
+/// to "effectively never", not crash the request task. The
+/// fallback cap (a year out) is beyond every real budget,
+/// cooldown, and retry delay.
+fn instant_plus(t: Instant, d: std::time::Duration) -> Instant {
+    t.checked_add(d)
+        .or_else(|| t.checked_add(std::time::Duration::from_secs(365 * 24 * 60 * 60)))
+        .unwrap_or(t)
+}
+
+/// Judge-retry ordinal from the internal `_vibe_retry` marker:
+/// `true`/`"true"`/`1`/`"1"` mean rotate by one (the original
+/// boolean form), a larger number rotates by that many so
+/// successive judge retries advance past candidate 2. Anything
+/// else (absent, false, 0, garbage) means no rotation. The
+/// marker is set only by the server from the `x-vibe-retry`
+/// header; client body fields are neutralized there.
+fn retry_ordinal(body: &serde_json::Value) -> usize {
+    match body.get("_vibe_retry") {
+        Some(serde_json::Value::Bool(true)) => 1,
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX)),
+        Some(serde_json::Value::String(s)) => match s.trim() {
+            "true" => 1,
+            other => other.parse::<usize>().unwrap_or(0),
+        },
+        _ => 0,
+    }
 }
 
 /// RAII owner of one attempt's RPM booking(s) and canary claim.
@@ -291,40 +325,59 @@ where
             Resolution::Chain(cs) => (cs, true),
         };
 
+        // Original positions, for `fell_back_past` accounting:
+        // a candidate passed over before the serving one —
+        // capability-demoted, budget-filtered, blocked, or
+        // failed — counts, so a fallback answer is never cached
+        // as the primary's. The registry's own index should
+        // already say this; restamp it so the accounting does
+        // not depend on every registry remembering to.
+        for (i, cand) in candidates.iter_mut().enumerate() {
+            cand.index = i;
+        }
+        // Original indices of candidates removed or demoted
+        // ahead of where they stood (capability / budget). At
+        // success, those ahead of the serving candidate count
+        // toward `fell_back_past`.
+        let mut pre_skipped: Vec<(usize, String)> = Vec::new();
+
         // Capability filter: a request that carries tools (or image
         // content) must not burn an attempt on a candidate *stated*
-        // incapable of serving it. Only `Some(false)` is skipped —
-        // unknown metadata is never treated as incapable. Safety
-        // valve: if filtering would empty the list, the original
-        // list stands; stated metadata alone never makes routing
-        // stricter than it was before the filter existed.
+        // incapable of serving it while a capable one remains.
+        // Only `Some(false)` is demoted — unknown metadata is
+        // never treated as incapable. Demoted, not dropped: the
+        // stated-incapable candidates stay as last resort behind
+        // every capable one, so stated metadata alone never makes
+        // routing stricter than it was before the filter existed
+        // (the old safety valve, generalised: if all are stated
+        // incapable the original order stands).
         let needs_tools = request_needs_tools(&body);
         let has_image = request_has_image(&body);
         if needs_tools || has_image {
-            let filtered: Vec<Candidate> = candidates
-                .iter()
-                .filter(|c| {
-                    !(needs_tools && c.supports_tools == Some(false))
-                        && !(has_image && c.supports_vision == Some(false))
-                })
-                .cloned()
-                .collect();
-            if filtered.is_empty() {
+            let incapable = |c: &Candidate| {
+                (needs_tools && c.supports_tools == Some(false))
+                    || (has_image && c.supports_vision == Some(false))
+            };
+            let (capable, demoted): (Vec<Candidate>, Vec<Candidate>) =
+                candidates.into_iter().partition(|c| !incapable(c));
+            if capable.is_empty() {
                 tracing::warn!(
                     model = %requested,
                     needs_tools,
                     has_image,
-                    "capability filter would empty the candidate list; keeping the original list"
+                    "every candidate is stated-incapable; keeping the original list"
                 );
+                candidates = demoted;
             } else {
-                if filtered.len() < candidates.len() {
+                if !demoted.is_empty() {
                     tracing::info!(
                         model = %requested,
-                        skipped = candidates.len() - filtered.len(),
-                        "capability filter skipped stated-incapable candidates"
+                        demoted = demoted.len(),
+                        "capability filter demoted stated-incapable candidates to last resort"
                     );
+                    pre_skipped.extend(demoted.iter().map(|c| (c.index, c.model.clone())));
                 }
-                candidates = filtered;
+                candidates = capable.into_iter().chain(demoted).collect();
             }
         }
 
@@ -334,16 +387,15 @@ where
         // silent spend. Unlike the capability filter there is no
         // safety valve here: the operator set a hard cap.
         if self.budget.over_budget() {
-            let free: Vec<Candidate> = candidates
-                .into_iter()
-                .filter(|c| c.free == Some(true))
-                .collect();
+            let (free, skipped): (Vec<Candidate>, Vec<Candidate>) =
+                candidates.into_iter().partition(|c| c.free == Some(true));
             if free.is_empty() {
                 return Err(RouterError::BudgetExceeded {
                     requested,
                     detail: "daily spend cap reached and no known-free candidate can serve \
                              this request; the budget resets at UTC midnight"
                         .into(),
+                    retry_after_secs: None,
                 });
             }
             tracing::info!(
@@ -351,29 +403,29 @@ where
                 free_candidates = free.len(),
                 "daily budget reached; restricting to known-free candidates"
             );
+            pre_skipped.extend(skipped.iter().map(|c| (c.index, c.model.clone())));
             candidates = free;
         }
 
         // Latency ordering (opt-in): combo chains only, measured
         // candidates (≥5 success samples with a p50) first by ascending p50,
-        // unmeasured candidates keep their relative order after them.
-        // Ordering never drops a candidate.
+        // unmeasured candidates keep their relative order after them,
+        // known-bad candidates last. Ordering never drops a candidate.
         if self.policy.combo_latency_ordering && is_chain && candidates.len() > 1 {
             candidates =
                 order_by_measured_latency(candidates, |model| self.registry.measured_stats(model));
         }
 
-        // Vibe-Link Judge Retry: rotate candidates so retry attempts the next fallback candidate
-        if body
-            .get("_vibe_retry")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-            && candidates.len() > 1
-        {
-            candidates.rotate_left(1);
+        // Vibe-Link Judge Retry: rotate by the retry ordinal so
+        // successive judge retries advance through the chain
+        // (1 = second candidate, 2 = third, wrapping).
+        let ordinal = retry_ordinal(&body);
+        if ordinal > 0 && candidates.len() > 1 {
+            let shift = ordinal % candidates.len();
+            candidates.rotate_left(shift);
         }
 
-        let deadline = Instant::now() + self.policy.request_budget;
+        let deadline = instant_plus(Instant::now(), self.policy.request_budget);
         // Terminal-status honesty. Two different ways a chain can
         // end without an attempt succeeding, and they must not be
         // conflated:
@@ -394,7 +446,20 @@ where
         let mut blocked_rate_limited: Option<Instant> = None;
         let mut blocked_cooldown: Option<Instant> = None;
         let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut fell_back_past = 0usize;
+        // `fell_back_past` accounting, computed at success from
+        // distinct models passed over: candidates that failed
+        // (any pass), candidates blocked-skipped in the serving
+        // pass, and capability/budget-skipped candidates that
+        // stood ahead of the server. Blocked-skipped resets per
+        // pass, so a primary that waits out its cooldown and
+        // then serves counts 0, while a fallback serving past a
+        // still-blocked primary counts it — the server caches
+        // only at 0, so undercounting caches a fallback answer
+        // as the primary's.
+        let mut passed_over: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Total time slept waiting for blocked candidates,
+        // bounded by `max_blocked_wait` across all wait passes.
+        let mut waited_total = std::time::Duration::ZERO;
         // Any contacted attempt across both passes: a budget
         // that runs out while *waiting* for blocked candidates
         // (nothing ever contacted) must surface as the blocked
@@ -402,7 +467,14 @@ where
         // upstream was ever asked anything.
         let mut contacted_ever = false;
 
-        for pass in 0..2u32 {
+        // Bounded wait passes: staggered reopens may need more
+        // than one wait (the earliest reopen can move, or a
+        // candidate can still be blocked when its turn comes),
+        // but never an unbounded loop — the pass cap plus the
+        // total-wait cap below bound it, and an already-elapsed
+        // reopen retries immediately instead of failing.
+        const MAX_PASSES: u32 = 8;
+        for pass in 0..MAX_PASSES {
             // The previous pass's blocked state, kept so a budget
             // that expires before this pass re-derives it (the
             // wait pass slept right up to the deadline) still
@@ -415,6 +487,15 @@ where
             // says nothing about the rate-limited members behind
             // it, and waiting for their reopen is still right.
             let mut contacted_any = false;
+            let mut blocked_this_pass: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            // One attempt (or block verdict) per distinct model
+            // per pass: a duplicate combo member that is locally
+            // cooling must not be re-attempted later in the same
+            // pass just because blocked candidates leave
+            // `attempted` for the wait pass.
+            let mut seen_this_pass: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
 
             for cand in &candidates {
                 if Instant::now() >= deadline {
@@ -456,6 +537,9 @@ where
                 if attempted.contains(&cand.model) {
                     continue;
                 }
+                if !seen_this_pass.insert(cand.model.clone()) {
+                    continue;
+                }
                 // A malformed candidate (stored combo member that
                 // is a combo/alias name, no `provider/model` slash)
                 // is rejected before reserving: no RPM slot charged,
@@ -463,7 +547,7 @@ where
                 // will never be contacted.
                 if split_model(&cand.model).is_none() {
                     attempted.insert(cand.model.clone());
-                    fell_back_past += 1;
+                    passed_over.insert(cand.model.clone());
                     record_failure(
                         &mut best_failure,
                         &mut failures,
@@ -488,10 +572,12 @@ where
                     Usability::Ready => {}
                     Usability::Cooldown(t) => {
                         blocked_cooldown = Some(blocked_cooldown.map_or(t, |x| x.min(t)));
+                        blocked_this_pass.insert(cand.model.clone());
                         continue;
                     }
                     Usability::RateLimited(t) => {
                         blocked_rate_limited = Some(blocked_rate_limited.map_or(t, |x| x.min(t)));
+                        blocked_this_pass.insert(cand.model.clone());
                         continue;
                     }
                 }
@@ -514,7 +600,18 @@ where
                     .await
                 {
                     Ok(mut routed) => {
-                        routed.fell_back_past = fell_back_past;
+                        let mut past: std::collections::HashSet<&str> = passed_over
+                            .iter()
+                            .chain(blocked_this_pass.iter())
+                            .map(String::as_str)
+                            .collect();
+                        for (index, model) in &pre_skipped {
+                            if *index < cand.index {
+                                past.insert(model.as_str());
+                            }
+                        }
+                        past.remove(cand.model.as_str());
+                        routed.fell_back_past = past.len();
                         return Ok(routed);
                     }
                     // A client error stops the chain: the next provider would
@@ -532,9 +629,12 @@ where
                                 // this candidate once it reopens,
                                 // exactly like a health cooldown.
                                 attempted.remove(&cand.model);
+                                blocked_this_pass.insert(cand.model.clone());
                             }
                         }
-                        fell_back_past += 1;
+                        if f.contacted || f.blocked_until.is_none() {
+                            passed_over.insert(cand.model.clone());
+                        }
                         tracing::warn!(candidate = %cand, "falling over: {}", f.err);
                         // A pre-contact budget exhaustion (the
                         // wait pass slept to the deadline, then
@@ -577,34 +677,45 @@ where
             // Nothing succeeded. Only wait-and-retry when *no*
             // candidate could be attempted (all blocked), the
             // earliest reopen is inside the remaining budget, and
-            // the wait is within `max_blocked_wait` — "wait
-            // instead of provoking", but capped: sleeping inside
-            // the request for a whole 30s cooldown (the old
+            // the total wait stays within `max_blocked_wait` —
+            // "wait instead of provoking", but capped: sleeping
+            // inside the request for a whole 30s cooldown (the old
             // behaviour, bounded only by the 180s budget) queued
             // every request behind the block and collapsed
             // throughput under load. Beyond the cap, fail fast:
             // the terminal reporting below answers the honest
             // 429/503 + Retry-After and the client decides.
-            if pass == 0 && !contacted_any {
+            // Staggered reopens get further passes while the cap
+            // allows: the earliest reopen may pass with its
+            // candidate still blocked (keys reopen one by one),
+            // and a reopen that already elapsed during the pass
+            // retries immediately rather than failing terminally.
+            if !contacted_any && pass + 1 < MAX_PASSES {
                 let reopen = [blocked_rate_limited, blocked_cooldown]
                     .into_iter()
                     .flatten()
                     .min();
                 if let Some(until) = reopen {
                     let now = Instant::now();
-                    let wait = until.saturating_duration_since(now);
-                    let remaining = deadline.saturating_duration_since(now);
-                    if !wait.is_zero() && wait <= self.policy.max_blocked_wait && wait < remaining {
-                        tracing::info!("all candidates blocked; waiting {wait:?}");
-                        sleep(wait).await;
+                    if until <= now {
                         continue;
                     }
-                    if !wait.is_zero() {
-                        tracing::info!(
-                            "all candidates blocked; reopen in {wait:?} exceeds                              max_blocked_wait {:?} or the remaining budget;                              failing fast",
-                            self.policy.max_blocked_wait
-                        );
+                    let wait = until.saturating_duration_since(now);
+                    let remaining = deadline.saturating_duration_since(now);
+                    if waited_total.saturating_add(wait) <= self.policy.max_blocked_wait
+                        && wait < remaining
+                    {
+                        tracing::info!("all candidates blocked; waiting {wait:?}");
+                        sleep(wait).await;
+                        waited_total = waited_total.saturating_add(wait);
+                        continue;
                     }
+                    tracing::info!(
+                        "all candidates blocked; reopen in {wait:?} exceeds \
+                         max_blocked_wait {:?} or the remaining budget; \
+                         failing fast",
+                        self.policy.max_blocked_wait
+                    );
                 }
             }
             break;
@@ -625,23 +736,37 @@ where
                         detail: best.detail,
                     });
                 }
+                // Earliest reopen across every blocked
+                // candidate, whatever blocked it (health
+                // cooldown, RPM window, all-keys-cooling): the
+                // terminal Retry-After is when *something* can
+                // serve again, not one candidate kind's reopen.
+                let earliest_blocked = [blocked_rate_limited, blocked_cooldown]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 if best.budget {
                     return Err(RouterError::BudgetExceeded {
                         requested,
                         detail: best.detail,
+                        retry_after_secs: earliest_blocked.map(secs_until),
                     });
                 }
                 return Err(match best.status {
                     429 => RouterError::RateLimited {
                         requested,
-                        retry_after_secs: self
-                            .retry_after(&candidates)
-                            .or_else(|| blocked_rate_limited.map(secs_until)),
+                        retry_after_secs: [self.earliest_reopen(&candidates), earliest_blocked]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .map(secs_until),
                         detail: best.detail,
                     },
                     // Preserve account-scoped terminal statuses
                     // instead of masking them behind a later 503.
-                    401 | 403 => RouterError::Upstream {
+                    // 402 included: payment-required is the
+                    // operator's to fix, not a generic 503.
+                    401..=403 => RouterError::Upstream {
                         status: best.status,
                         message: best.detail,
                     },
@@ -655,11 +780,7 @@ where
                     _ => RouterError::AllUnavailable {
                         requested,
                         detail: best.detail,
-                        retry_after_secs: [blocked_rate_limited, blocked_cooldown]
-                            .into_iter()
-                            .flatten()
-                            .min()
-                            .map(secs_until),
+                        retry_after_secs: earliest_blocked.map(secs_until),
                     },
                 });
             }
@@ -846,6 +967,7 @@ where
                                 requested: cand.model.clone(),
                                 detail: "daily spend cap reached and this candidate is not                                          known-free; the budget resets at UTC midnight"
                                     .into(),
+                                retry_after_secs: None,
                             },
                             budget: true,
                             contacted: false,
@@ -867,6 +989,24 @@ where
             // exists to avoid. (Multi-key rotation inside one
             // execute charges the same way in the transport.)
             if failures > 0 {
+                // Re-check the health gate after the retry delay:
+                // a concurrent failure may have cooled this
+                // candidate (or opened its breaker) while we
+                // slept, and the retry must not send into that
+                // cooldown. The last contacted verdict stands,
+                // exactly as when the RPM window refuses. The
+                // canary claim owner is exempt: peek reports its
+                // own busy probe as cooling, and the probe must
+                // be allowed to finish judging the provider.
+                if gate.claim.is_none() {
+                    match self.health.peek(cand) {
+                        Usability::Ready => {}
+                        Usability::Cooldown(t) | Usability::RateLimited(t) => {
+                            blocked_until = Some(t);
+                            break;
+                        }
+                    }
+                }
                 match self.health.charge_additional(cand) {
                     Ok(generation) => guard.refundable = Some(generation),
                     Err(reopen) => {
@@ -961,14 +1101,14 @@ where
                                 requested: cand.model.clone(),
                                 detail: format!("{}: {}", cand.model, truncate(&message)),
                                 retry_after_secs: retry_after
-                                    .map(|d| secs_until(Instant::now() + d)),
+                                    .map(|d| secs_until(instant_plus(Instant::now(), d))),
                             },
                             budget: false,
                             contacted: false,
-                            blocked_until: retry_after.map(|d| Instant::now() + d),
+                            blocked_until: retry_after.map(|d| instant_plus(Instant::now(), d)),
                         });
                     }
-                    blocked_until = retry_after.map(|d| Instant::now() + d);
+                    blocked_until = retry_after.map(|d| instant_plus(Instant::now(), d));
                     break;
                 }
             }
@@ -978,7 +1118,7 @@ where
             if let Some(hint) = self.classifier.retry_for(status) {
                 if failures <= hint.attempts {
                     let delay = hint.delay;
-                    if Instant::now() + delay >= deadline {
+                    if delay >= deadline.saturating_duration_since(Instant::now()) {
                         // The retry would overrun the budget, so stop
                         // retrying — but this is not a timeout of the last
                         // attempt: the 503 (say) that triggered the retry
@@ -1003,7 +1143,14 @@ where
             Outcome::TimedOut
         } else {
             let prev_level = self.health.backoff_level(&cand.model);
-            self.classifier.classify(status, &detail, prev_level)
+            match self.classifier.classify(status, &detail, prev_level) {
+                // A classifier claiming Success for a contacted
+                // failure is broken; never book a success verdict
+                // (it would clear cooldowns) and never panic —
+                // fall over with the failure's own status.
+                Outcome::Success => Outcome::fallback(status),
+                other => other,
+            }
         };
         self.health
             .record_since_claim(cand, outcome.clone(), attempt_started, gate.claim);
@@ -1019,6 +1166,7 @@ where
                     requested: cand.model.clone(),
                     detail: "daily spend cap reached during failover and this candidate is                              not known-free; the budget resets at UTC midnight"
                         .into(),
+                    retry_after_secs: blocked_until.map(secs_until),
                 },
                 budget: true,
                 contacted: true,
@@ -1066,12 +1214,43 @@ where
                 contacted: true,
                 blocked_until,
             }),
-            Outcome::Success => unreachable!("a success returns before classification"),
+            // Account-scoped fault: fail over without cooling
+            // (health already recorded it that way). The error
+            // shape matches Fallback's so terminal ranking sees
+            // the upstream status (401/403) if the chain ends.
+            Outcome::FailoverNoCooldown { status } => Err(AttemptFailure {
+                status,
+                err: RouterError::BadGateway {
+                    provider: provider.to_string(),
+                    detail: format!(
+                        "{} (upstream {}): {}",
+                        cand.model,
+                        status,
+                        truncate(&detail)
+                    ),
+                },
+                budget: false,
+                contacted: true,
+                blocked_until,
+            }),
+            // Converted to a fallback above; kept total so no
+            // classifier output can panic the request task.
+            Outcome::Success => Err(AttemptFailure {
+                status,
+                err: RouterError::BadGateway {
+                    provider: provider.to_string(),
+                    detail: format!("{}: {}", cand.model, truncate(&detail)),
+                },
+                budget: false,
+                contacted: true,
+                blocked_until,
+            }),
         }
     }
 
-    /// The soonest any candidate reopens, reported honestly to the client.
-    fn retry_after(&self, candidates: &[Candidate]) -> Option<u32> {
+    /// The soonest any candidate reopens per health, reported
+    /// honestly to the client.
+    fn earliest_reopen(&self, candidates: &[Candidate]) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         for cand in candidates {
             match self.health.peek(cand) {
@@ -1084,7 +1263,7 @@ where
                 Usability::Ready => {}
             }
         }
-        earliest.map(secs_until)
+        earliest
     }
 }
 
@@ -1147,13 +1326,16 @@ const LATENCY_ORDER_MIN_SUCCESS_SAMPLES: u64 = 5;
 /// Stable latency ordering: healthy measured candidates (enough
 /// success samples and a p50) first by ascending p50 — equal
 /// p50s keep declared order — then every unmeasured candidate in
-/// its original relative order, then measured-but-unhealthy
-/// candidates by ascending p50. Unhealthy mirrors the
+/// its original relative order, then known-bad candidates by
+/// ascending p50 (no p50 last). Known-bad mirrors the
 /// assignment chat ranking: a success rate below 0.5 on at
-/// least [`LATENCY_ORDER_MIN_SUCCESS_SAMPLES`] total samples is
-/// known-bad, and known-bad ranks below unknown — a fast p50
-/// must not promote a candidate that usually fails. Below the
-/// sample floor the rate is anecdote and does not demote.
+/// least [`LATENCY_ORDER_MIN_SUCCESS_SAMPLES`] total samples,
+/// and known-bad ranks below unknown — a fast p50 must not
+/// promote a candidate that usually fails, and the demotion
+/// does not wait for latency evidence: a candidate failing
+/// most of the time has few success samples and maybe no p50
+/// precisely because it is bad. Below the total-sample floor
+/// the rate is anecdote and does not demote.
 fn order_by_measured_latency(
     candidates: Vec<Candidate>,
     stats: impl Fn(&str) -> Option<vibe_router_core::MeasuredStats>,
@@ -1163,14 +1345,11 @@ fn order_by_measured_latency(
     let mut unhealthy: Vec<(u64, Candidate)> = Vec::new();
     for cand in candidates {
         match stats(&cand.model) {
+            Some(s) if s.samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES && s.success_rate < 0.5 => {
+                unhealthy.push((s.latency_p50_ms.unwrap_or(u64::MAX), cand))
+            }
             Some(s) if s.success_samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES => {
                 match s.latency_p50_ms {
-                    Some(p50)
-                        if s.samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES
-                            && s.success_rate < 0.5 =>
-                    {
-                        unhealthy.push((p50, cand))
-                    }
                     Some(p50) => measured.push((p50, cand)),
                     None => unmeasured.push(cand),
                 }

@@ -48,6 +48,9 @@ impl ConfigClassifier {
     }
 
     fn verdict(&self, rule: &ErrorRule, status: u16, prev_level: u32) -> Outcome {
+        if rule.failover_without_cooldown {
+            return Outcome::FailoverNoCooldown { status };
+        }
         if !rule.fallback {
             return Outcome::ClientError { status };
         }
@@ -78,7 +81,13 @@ impl ConfigClassifier {
     fn builtin(&self, status: u16) -> Outcome {
         // Account-scoped 4xx keep their configured rules (401/402/403/429);
         // a bare 4xx that matched nothing is the caller's problem.
-        if (400..500).contains(&status) && !matches!(status, 401 | 402 | 403 | 429) {
+        // Unmatched 401/403 (defaults replaced) still fail over
+        // without cooling, matching the default rules: a dead key
+        // is never a reason to stop the chain or cool the model.
+        if matches!(status, 401 | 403) {
+            return Outcome::FailoverNoCooldown { status };
+        }
+        if (400..500).contains(&status) && !matches!(status, 402 | 429) {
             return Outcome::ClientError { status };
         }
         Outcome::Fallback(
@@ -159,18 +168,21 @@ mod tests {
                 fallback: true,
                 backoff: true,
                 cooldown_ms: None,
+                failover_without_cooldown: false,
             },
             ErrorRule {
                 match_: ErrorRuleMatch::Status(401),
                 fallback: true,
                 backoff: false,
                 cooldown_ms: Some(120_000),
+                failover_without_cooldown: false,
             },
             ErrorRule {
                 match_: ErrorRuleMatch::Status(503),
                 fallback: true,
                 backoff: false,
                 cooldown_ms: Some(5_000),
+                failover_without_cooldown: false,
             },
         ]
     }
@@ -238,10 +250,37 @@ mod tests {
             fallback: false,
             backoff: false,
             cooldown_ms: None,
+            failover_without_cooldown: false,
         }]);
         assert_eq!(
             c.classify(404, "model not found", 0),
             Outcome::ClientError { status: 404 }
+        );
+    }
+
+    #[test]
+    fn default_401_403_fail_over_without_cooldown() {
+        // The real default rule table: 401/403 are key faults —
+        // fail over, never cool, never stop the chain. A genuine
+        // request error (400) still stops it.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for status in [401, 403] {
+            assert_eq!(
+                c.classify(status, "invalid api key", 0),
+                Outcome::FailoverNoCooldown { status },
+                "default {status}"
+            );
+        }
+        assert_eq!(
+            c.classify(400, "bad params", 0),
+            Outcome::ClientError { status: 400 }
+        );
+        // Defaults replaced and no 401 rule: builtin agrees.
+        let c = classifier(vec![]);
+        assert_eq!(
+            c.classify(401, "invalid api key", 0),
+            Outcome::FailoverNoCooldown { status: 401 }
         );
     }
 }

@@ -800,6 +800,12 @@ impl HealthState {
             Outcome::ClientError { status } => {
                 e.last_error = Some(LastError { status, at: now });
             }
+            // Fail over without cooling: record the error for
+            // observability, leave cooldown and backoff untouched
+            // so the candidate's healthy keys stay in rotation.
+            Outcome::FailoverNoCooldown { status } => {
+                e.last_error = Some(LastError { status, at: now });
+            }
             Outcome::TimedOut => {
                 extend_cooldown(e, now + capped(self.transient, self.max_cooldown), now);
                 e.last_error = Some(LastError {

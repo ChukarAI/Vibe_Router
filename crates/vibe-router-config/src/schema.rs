@@ -410,6 +410,26 @@ impl RouterConfig {
                 return Err(ConfigError::invalid(format!("{name} must be > 0")));
             }
         }
+        // Magnitude bounds: an absurd budget/delay (extra zeros
+        // are the usual cause) would overflow Instant arithmetic
+        // or pin a request far beyond any sane horizon. A week
+        // is generous for both; the driver also saturates, so
+        // this is a config-typo guard, not the only defence.
+        const MAX_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+        if s.request_budget_ms > MAX_DURATION_MS {
+            return Err(ConfigError::invalid(format!(
+                "strategy.request_budget_ms {} exceeds the maximum {MAX_DURATION_MS} (7 days)",
+                s.request_budget_ms
+            )));
+        }
+        for (status, entry) in &s.retry.by_status {
+            if entry.delay_ms > MAX_DURATION_MS {
+                return Err(ConfigError::invalid(format!(
+                    "strategy.retry.by_status.{status}.delay_ms {} exceeds the maximum {MAX_DURATION_MS} (7 days)",
+                    entry.delay_ms
+                )));
+            }
+        }
         let l = &self.limits;
         for (name, v) in [
             ("limits.cooldown.transient_ms", l.cooldown.transient_ms),
@@ -743,64 +763,77 @@ fn default_error_rules() -> Vec<ErrorRule> {
             fallback: true,
             backoff: true,
             cooldown_ms: None,
+            failover_without_cooldown: false,
         },
         ErrorRule {
             match_: ErrorRuleMatch::Text("too many requests".into()),
             fallback: true,
             backoff: true,
             cooldown_ms: None,
+            failover_without_cooldown: false,
         },
         ErrorRule {
             match_: ErrorRuleMatch::Text("quota exceeded".into()),
             fallback: true,
             backoff: true,
             cooldown_ms: None,
+            failover_without_cooldown: false,
         },
         ErrorRule {
             match_: ErrorRuleMatch::Text("overloaded".into()),
             fallback: true,
             backoff: true,
             cooldown_ms: None,
+            failover_without_cooldown: false,
         },
         ErrorRule {
             match_: ErrorRuleMatch::Text("capacity".into()),
             fallback: true,
             backoff: true,
             cooldown_ms: None,
+            failover_without_cooldown: false,
         },
         // Then status rules. 401/403 are key faults: the transport rotates to
         // the next healthy key and cools the offending key (long auth cooldown).
         // They must NOT cool the whole candidate/model, or a single dead key
-        // would lock out healthy keys in the same pool and trigger the wait loop.
+        // would lock out healthy keys in the same pool and trigger the wait loop
+        // — but they DO fail over: a dead-key candidate must not stop the
+        // chain when a healthy member sits behind it. Hence
+        // failover_without_cooldown, not a plain non-fallback client error.
         ErrorRule {
             match_: ErrorRuleMatch::Status(401),
             fallback: false,
             backoff: false,
             cooldown_ms: None,
+            failover_without_cooldown: true,
         },
         ErrorRule {
             match_: ErrorRuleMatch::Status(403),
             fallback: false,
             backoff: false,
             cooldown_ms: None,
+            failover_without_cooldown: true,
         },
         ErrorRule {
             match_: ErrorRuleMatch::Status(429),
             fallback: true,
             backoff: true,
             cooldown_ms: None,
+            failover_without_cooldown: false,
         },
         ErrorRule {
             match_: ErrorRuleMatch::Status(503),
             fallback: true,
             backoff: false,
             cooldown_ms: Some(5_000),
+            failover_without_cooldown: false,
         },
         ErrorRule {
             match_: ErrorRuleMatch::Status(502),
             fallback: true,
             backoff: false,
             cooldown_ms: Some(3_000),
+            failover_without_cooldown: false,
         },
     ]
 }
@@ -1322,6 +1355,14 @@ pub struct ErrorRule {
     pub backoff: bool,
     /// Fixed cooldown when `backoff` is false.
     pub cooldown_ms: Option<u64>,
+    /// Fail over to the next candidate WITHOUT cooling this one
+    /// (account-scoped faults like a dead key, 401/403): the
+    /// chain continues, but the candidate stays in rotation for
+    /// its healthy keys. Takes precedence over `fallback`;
+    /// `fallback = false` alone still stops the chain as a
+    /// client error.
+    #[serde(default)]
+    pub failover_without_cooldown: bool,
 }
 
 fn default_true() -> bool {
@@ -2125,12 +2166,14 @@ id = "gpt-x"
                 fallback: false,
                 backoff: false,
                 cooldown_ms: Some(1),
+                failover_without_cooldown: false,
             },
             ErrorRule {
                 match_: ErrorRuleMatch::Text("custom".into()),
                 fallback: true,
                 backoff: false,
                 cooldown_ms: None,
+                failover_without_cooldown: false,
             },
         ];
         let merged = merge_error_rules(custom, false);
@@ -2159,6 +2202,7 @@ id = "gpt-x"
             fallback: true,
             backoff: true,
             cooldown_ms: None,
+            failover_without_cooldown: false,
         }];
         let replaced = merge_error_rules(custom, true);
         assert_eq!(replaced.len(), 1);
@@ -2300,6 +2344,8 @@ id = "gpt-x"
             ("not an HTTP status", "[strategy.retry.by_status.999]\nattempts = 1\ndelay_ms = 1\n"),
             ("attempts", "[strategy.retry.by_status.503]\nattempts = 0\ndelay_ms = 1\n"),
             ("attempts", "[strategy.retry.by_status.503]\nattempts = 99\ndelay_ms = 1\n"),
+            ("request_budget_ms", "[strategy]\nrequest_budget_ms = 999999999999\n"),
+            ("delay_ms", "[strategy.retry.by_status.503]\nattempts = 1\ndelay_ms = 999999999999\n"),
             ("text match is empty", "[[error_rules]]\nmatch = { Text = \"  \" }\n"),
             ("not an HTTP status", "[[error_rules]]\nmatch = { Status = 0 }\n"),
             ("cooldown_ms must be > 0", "[[error_rules]]\nmatch = { Status = 503 }\ncooldown_ms = 0\n"),

@@ -366,10 +366,12 @@ class = "fast"
 # defaults; set replace_default_error_rules = true (top level) to use
 # ONLY the rules below. 401/403 are key faults: the transport rotates
 # to the next healthy key and cools the offending key, so they must
-# NOT cool the whole candidate (fallback = false) — the defaults
-# already encode that; do not add fallback = true rules for them.
+# NOT cool the whole candidate — but they DO fail over to the next
+# combo member. The defaults encode that as
+# failover_without_cooldown = true; do not add fallback = true
+# rules for them (that would cool the whole candidate).
 # Rule keys: match ({ Text = "..." } or { Status = 503 }), fallback,
-# backoff, cooldown_ms.
+# backoff, cooldown_ms, failover_without_cooldown.
 # (The replace_default_error_rules switch itself lives at the very
 # top of this file: it is a top-level key and cannot sit here.)
 # ============================================================================

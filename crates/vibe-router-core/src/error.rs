@@ -33,7 +33,15 @@ pub enum RouterError {
     /// known-free candidate can serve the request. Distinct from
     /// [`Self::RateLimited`]: waiting seconds will not help, the
     /// budget resets at the UTC day boundary (or the cap is raised).
-    BudgetExceeded { requested: String, detail: String },
+    BudgetExceeded {
+        requested: String,
+        detail: String,
+        /// Earlier reopen of a blocked candidate that could serve
+        /// once it reopens (e.g. a cooling known-free member):
+        /// advertised instead of the UTC-midnight reset when it
+        /// is sooner. `None` = the budget reset is the reopen.
+        retry_after_secs: Option<u32>,
+    },
     /// 502 — an upstream returned something we could not parse.
     BadGateway { provider: String, detail: String },
     /// 503 — all candidates failed or were blocked (cooldown,
@@ -136,7 +144,9 @@ impl RouterError {
             RouterError::RateLimited {
                 requested, detail, ..
             } => format!("Model `{requested}` is rate-limited: {detail}"),
-            RouterError::BudgetExceeded { requested, detail } => {
+            RouterError::BudgetExceeded {
+                requested, detail, ..
+            } => {
                 format!("Daily budget exceeded for `{requested}`: {detail}")
             }
             RouterError::BadGateway { provider, detail } => {
@@ -175,12 +185,15 @@ impl RouterError {
             // Saturation drains as in-flight requests finish; 1s
             // is the honest fixed hint (no queue to estimate).
             RouterError::Overloaded { .. } => Some(1),
-            RouterError::BudgetExceeded { .. } => {
+            RouterError::BudgetExceeded {
+                retry_after_secs, ..
+            } => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                Some(secs_until_utc_midnight(now))
+                let midnight = secs_until_utc_midnight(now);
+                Some(retry_after_secs.map_or(midnight, |s| s.min(midnight).max(1)))
             }
             _ => None,
         }
@@ -228,6 +241,13 @@ pub enum Outcome {
     Fallback(Fallback),
     /// Request-scoped error: the provider is fine, hand this back.
     ClientError { status: u16 },
+    /// Account-scoped error (dead key, 401/403): step aside and
+    /// try the next candidate, but do NOT cool this candidate —
+    /// the fault is the credential the transport already rotated
+    /// past, and cooling the whole model would lock out its
+    /// healthy keys. Distinct from [`Outcome::ClientError`],
+    /// which stops the chain because the *request* is bad.
+    FailoverNoCooldown { status: u16 },
     /// No usable response within the timeout budget.
     TimedOut,
 }
@@ -279,6 +299,7 @@ impl Outcome {
             Outcome::Success => 200,
             Outcome::Fallback(f) => f.status,
             Outcome::ClientError { status } => *status,
+            Outcome::FailoverNoCooldown { status } => *status,
             Outcome::TimedOut => 504,
         }
     }

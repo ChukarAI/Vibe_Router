@@ -6243,3 +6243,161 @@ async fn stream_permit_held_until_stream_ends() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+// ------------------------------------------------- wave 14 routing audit
+
+fn ok_body_content(content: &str) -> String {
+    format!(
+        r#"{{"id":"c1","object":"chat.completion","model":"m","choices":[{{"index":0,"message":{{"role":"assistant","content":"{content}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":7,"completion_tokens":5}}}}"#
+    )
+}
+
+#[tokio::test]
+async fn dead_key_401_fails_over_without_cooling_the_candidate() {
+    // Default classifier: 401 is a key fault — fail over to the
+    // healthy member, but do not cool the whole candidate (its
+    // other keys may be fine) and do not stop the chain.
+    let bad = MockUpstream::json(
+        401,
+        "Unauthorized",
+        r#"{"error":{"message":"invalid api key"}}"#,
+    )
+    .await;
+    let good = MockUpstream::json(200, "OK", &ok_body_content("from good")).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "401 must fail over, not stop the chain");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "from good");
+    assert!(
+        state.health.peek("bad/m").is_ready(),
+        "401 must not cool the candidate"
+    );
+
+    // A genuine request error still stops the chain.
+    let bad = MockUpstream::json(400, "Bad Request", r#"{"error":{"message":"bad params"}}"#).await;
+    let good = MockUpstream::json(200, "OK", &ok_body_content("from good")).await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "400 stops the chain");
+    assert_eq!(good.request_count(), 0, "healthy member never contacted");
+}
+
+#[tokio::test]
+async fn cache_control_no_cache_bypasses_cache_without_rotating() {
+    // Cache-Control bypasses the cache; it is not a judge retry
+    // and must not rotate past the primary candidate.
+    let bad = MockUpstream::json(200, "OK", &ok_body_content("from primary")).await;
+    let good = MockUpstream::json(200, "OK", &ok_body_content("from fallback")).await;
+    let (base, _state) = spawn_server(&cached_cfg(&good.url(), &bad.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "from primary");
+
+    for cc in ["no-cache", "no-store"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("cache-control", cc)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("x-vr-cache").unwrap(),
+            "MISS",
+            "{cc} bypasses the cache"
+        );
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            v["choices"][0]["message"]["content"], "from primary",
+            "{cc} must not rotate candidates"
+        );
+    }
+    assert_eq!(good.request_count(), 0, "fallback never contacted");
+}
+
+#[tokio::test]
+async fn anthropic_cache_control_no_cache_does_not_rotate() {
+    let bad = MockUpstream::json(200, "OK", &ok_body_content("from primary")).await;
+    let good = MockUpstream::json(200, "OK", &ok_body_content("from fallback")).await;
+    let (base, _state) = spawn_server(&cached_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .header("cache-control", "no-cache")
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["content"][0]["text"], "from primary");
+    assert_eq!(good.request_count(), 0, "fallback never contacted");
+}
+
+#[tokio::test]
+async fn judge_retry_header_ordinal_advances_past_second_candidate() {
+    // Successive judge retries: X-Vibe-Retry: 1 tries candidate
+    // 2, : 2 tries candidate 3 (not candidate 2 again).
+    let first = MockUpstream::json(200, "OK", &ok_body_content("first")).await;
+    let second = MockUpstream::json(200, "OK", &ok_body_content("second")).await;
+    let third = MockUpstream::json(200, "OK", &ok_body_content("third")).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    cfg.providers = vec![
+        provider("one", &first.url()),
+        provider("two", &second.url()),
+        provider("three", &third.url()),
+    ];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = vec![ComboConfig {
+        name: "trio".into(),
+        description: None,
+        models: vec!["one/m".into(), "two/m".into(), "three/m".into()],
+    }];
+    cfg.router.combos = cfg.combos.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    for (header, want) in [("true", "second"), ("1", "second"), ("2", "third")] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-retry", header)
+            .json(&serde_json::json!({"model": "trio", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            v["choices"][0]["message"]["content"], want,
+            "x-vibe-retry: {header}"
+        );
+    }
+}
