@@ -577,6 +577,16 @@ pub async fn chat_completions(
     if let Some(message) = validate_chat_shape(&body) {
         return error_response(&RouterError::BadRequest(message));
     }
+    // `_vibe_*` fields are router-internal canonical extensions,
+    // set only by this server (from headers) or by the Anthropic
+    // translator. Strip every client-supplied one at ingress —
+    // top level, messages, content parts, tool calls, tool
+    // definitions — or a forged `_vibe_anthropic_blocks` /
+    // `_vibe_thinking` / `_vibe_anthropic_tool` would be honoured
+    // verbatim by an Anthropic-shaped upstream. Before the cache
+    // key, so forged markers cannot mint distinct entries either.
+    let mut body = body;
+    vibe_router_translate::strip_canonical_extensions(&mut body);
 
     let router = state.router();
 
@@ -604,8 +614,7 @@ pub async fn chat_completions(
     // The keys are computed on the PRISTINE body, before the
     // alias/retry/beta mutations below: the key hashes the body's
     // own `model` field (the requested name, so two aliases onto
-    // one target keep separate entries) and any client-supplied
-    // `_vibe_anthropic_beta` field. Computing after mutation would
+    // one target keep separate entries). Computing after mutation would
     // silently change every key. Doing it first also lets the
     // body be mutated in place and moved into routing instead of
     // cloned, so no second full Value tree lives through the send.

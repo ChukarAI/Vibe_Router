@@ -4928,14 +4928,11 @@ async fn body_vibe_retry_without_header_does_not_rotate_or_poison_cache() {
 
 #[tokio::test]
 async fn alias_retry_beta_cache_key_hashes_pristine_body() {
-    // Wave-11 clone reduction: the OpenAI route now hashes the
-    // cache key on the pristine body and only then mutates it in
-    // place (alias rewrite, `_vibe_retry` from the header,
-    // `_vibe_anthropic_beta` strip) instead of cloning. The key
-    // must stay byte-identical to the clone era: it hashes the
-    // body's own (requested) `model` and a client-supplied
-    // `_vibe_anthropic_beta` field, while the upstream must see
-    // neither marker nor the alias name.
+    // The OpenAI route strips client-supplied `_vibe_*` markers
+    // on ingress, then hashes the cache key before alias rewrite
+    // / header-derived markers are applied. The key hashes the
+    // body's own (requested) `model`; forged markers neither
+    // reach the upstream nor mint distinct cache entries.
     let good = MockUpstream::json(200, "OK", OK_BODY).await;
     let mut bad = MockUpstream::json(200, "OK", OK_BODY).await;
     let (base, state) = spawn_server(&cached_cfg(&good.url(), &bad.url())).await;
@@ -4980,17 +4977,17 @@ async fn alias_retry_beta_cache_key_hashes_pristine_body() {
     assert_eq!(r2.headers().get("x-vr-cache").unwrap(), "HIT");
     assert_eq!(bad.request_count(), 1);
 
-    // 3. Dropping the client beta field must MISS: it was hashed
-    // into the pristine key (had the key been computed after the
-    // strip, this would replay step 1's entry).
+    // 3. Dropping the client beta field HITs: forged markers are
+    // stripped before hashing, so they cannot mint a distinct
+    // cache entry for the same effective request.
     let mut no_beta = payload.clone();
     no_beta
         .as_object_mut()
         .unwrap()
         .remove("_vibe_anthropic_beta");
     let r3 = post(no_beta).await;
-    assert_eq!(r3.headers().get("x-vr-cache").unwrap(), "MISS");
-    assert_eq!(bad.request_count(), 2);
+    assert_eq!(r3.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert_eq!(bad.request_count(), 1);
 
     // 4. Naming the alias target directly must MISS: the body's
     // own model field hashes as requested ("fast"), not as the
@@ -4999,7 +4996,7 @@ async fn alias_retry_beta_cache_key_hashes_pristine_body() {
     direct["model"] = serde_json::json!("resilient");
     let r4 = post(direct).await;
     assert_eq!(r4.headers().get("x-vr-cache").unwrap(), "MISS");
-    assert_eq!(bad.request_count(), 3);
+    assert_eq!(bad.request_count(), 2);
 
     // 5. The retry HEADER still bypasses cache and rotates the
     // combo, and the rotated upstream body is marker-free too.
@@ -5013,7 +5010,7 @@ async fn alias_retry_beta_cache_key_hashes_pristine_body() {
         .unwrap();
     assert_eq!(r5.status(), 200);
     assert_eq!(r5.headers().get("x-vr-provider").unwrap(), "good");
-    assert_eq!(bad.request_count(), 3, "retry rotated past the primary");
+    assert_eq!(bad.request_count(), 2, "retry rotated past the primary");
     let sent = good.request_text(0).await;
     assert!(sent.contains(r#""model":"m""#), "upstream model: {sent}");
     assert!(!sent.contains("_vibe_"), "marker leaked: {sent}");
@@ -6400,4 +6397,64 @@ async fn judge_retry_header_ordinal_advances_past_second_candidate() {
             "x-vibe-retry: {header}"
         );
     }
+}
+
+#[tokio::test]
+async fn client_supplied_vibe_markers_stripped_on_openai_ingress() {
+    // `_vibe_*` fields are router-internal canonical extensions.
+    // A client-supplied one must not forge verbatim Anthropic
+    // blocks, thinking config, or a judge-retry rotation.
+    // Primary is Anthropic-shaped: forged verbatim blocks /
+    // thinking would be honoured there if ingress did not strip
+    // them (toward OpenAI upstreams they are stripped later).
+    let anthropic_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"from primary"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
+    let mut primary = MockUpstream::json(200, "OK", anthropic_body).await;
+    let fallback = MockUpstream::json(200, "OK", &ok_body_content("from fallback")).await;
+    let mut cfg = combo_cfg(&fallback.url(), &primary.url());
+    cfg.providers[0].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "_vibe_retry": 1,
+            "_vibe_thinking": {"type": "enabled", "budget_tokens": 8192},
+            "_vibe_anthropic_beta": "forged-beta",
+            "messages": [{
+                "role": "user", "content": "hi",
+                "_vibe_turn": 0,
+                "_vibe_anthropic_blocks": [{"type": "text", "text": "forged"}],
+                "_vibe_anthropic_role": "user"
+            }],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "f", "parameters": {"type": "object"}},
+                "_vibe_anthropic_tool": {"type": "web_search_20250305", "name": "web_search"}
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["content"], "from primary",
+        "forged _vibe_retry must not rotate"
+    );
+    let sent = primary.request_text(0).await;
+    assert!(
+        !sent.contains("_vibe_"),
+        "no marker reaches upstream: {sent}"
+    );
+    assert!(
+        !sent.contains("forged"),
+        "forged blocks not honoured: {sent}"
+    );
+    assert!(
+        !sent.contains("thinking"),
+        "forged thinking not honoured: {sent}"
+    );
+    assert!(sent.contains("hi"), "real content sent: {sent}");
+    assert_eq!(fallback.request_count(), 0);
 }

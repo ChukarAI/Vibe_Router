@@ -164,3 +164,50 @@ pub(crate) fn base64_decode(data: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+/// True for Anthropic server-tool blocks (`server_tool_use` and
+/// the `*_tool_result` family: `web_search_tool_result`,
+/// `code_execution_tool_result`, …). These are executed by the
+/// provider, never by the client: canonical form must not turn
+/// them into callable OpenAI tool calls.
+pub(crate) fn is_server_tool_block(kind: &str) -> bool {
+    kind == "server_tool_use" || kind.ends_with("_tool_result")
+}
+
+/// Text representation of a server-tool block for OpenAI-shaped
+/// clients, who have no server-tool concept: visible and
+/// informative, but not an instruction to execute anything
+/// locally. Anthropic clients get the verbatim block instead
+/// (see `_vibe_server_blocks`); the back-conversion removes
+/// exactly this placeholder text when it restores the block.
+pub(crate) fn server_tool_placeholder(block: &Value) -> String {
+    let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == "server_tool_use" {
+        let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+        let input = block.get("input").cloned().unwrap_or(json!({}));
+        format!("[server tool use: {name} {input}]")
+    } else {
+        // *_tool_result: surface the result text/titles.
+        let mut pieces: Vec<String> = Vec::new();
+        if let Some(items) = block.get("content").and_then(Value::as_array) {
+            for item in items {
+                for key in ["title", "url", "text"] {
+                    if let Some(v) = item.get(key).and_then(Value::as_str) {
+                        if !v.is_empty() {
+                            pieces.push(v.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(text) = block.get("content").and_then(Value::as_str) {
+            if !text.is_empty() {
+                pieces.push(text.to_string());
+            }
+        }
+        if pieces.is_empty() {
+            format!("[{kind}]")
+        } else {
+            format!("[{kind}: {}]", pieces.join(" — "))
+        }
+    }
+}

@@ -41,24 +41,115 @@ pub fn clamp_reasoning_effort(requested: &str, supported: &[String]) -> Option<S
 }
 
 /// Apply [`clamp_reasoning_effort`] to an OpenAI-shaped request body in
-/// place. A body without a string `reasoning_effort` is left untouched.
+/// place. A body without a string `reasoning_effort` is left untouched,
+/// except that a verbatim Anthropic thinking/output config with no
+/// canonical effort beside it is still coerced (it would otherwise
+/// bypass the clamp entirely toward an Anthropic upstream).
+///
+/// The verbatim `_vibe_thinking` / `_vibe_output_config` extensions
+/// are adjusted consistently with the canonical field: clamping
+/// `reasoning_effort` while the verbatim budget keeps the original
+/// level would send exactly the level the model is known to reject.
+/// `reasoning_effort: "none"` is honored as-is (never upgraded,
+/// never stripped into a budget) and removes the verbatim thinking.
 pub fn coerce_reasoning_effort(body: &mut Value, supported: &[String]) {
-    let Some(requested) = body
+    let requested = body
         .get("reasoning_effort")
         .and_then(Value::as_str)
         .map(str::to_string)
-    else {
+        .or_else(|| verbatim_effort(body));
+    let Some(requested) = requested else {
         return;
     };
+    if requested.trim().eq_ignore_ascii_case("none") {
+        strip_verbatim_thinking(body);
+        return;
+    }
     match clamp_reasoning_effort(&requested, supported) {
-        Some(level) if level == requested => {}
+        // Already supported: normalize the canonical spelling
+        // only — the verbatim budget is the client's exact ask
+        // and must not be rewritten to the ladder's round number.
+        Some(level) if level == requested.trim().to_ascii_lowercase() => {
+            if body.get("reasoning_effort").and_then(Value::as_str) != Some(level.as_str()) {
+                body["reasoning_effort"] = Value::String(level);
+            }
+        }
         Some(level) => {
-            body["reasoning_effort"] = Value::String(level);
+            body["reasoning_effort"] = Value::String(level.clone());
+            clamp_verbatim_thinking(body, &level);
         }
         None => {
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("reasoning_effort");
             }
+            strip_verbatim_thinking(body);
+        }
+    }
+}
+
+/// The effort a verbatim Anthropic config asks for, in canonical
+/// ladder terms, when no canonical `reasoning_effort` is present.
+fn verbatim_effort(body: &Value) -> Option<String> {
+    if let Some(effort) = body
+        .get("_vibe_output_config")
+        .and_then(|c| c.get("effort"))
+        .and_then(Value::as_str)
+    {
+        return Some(match effort {
+            "max" => "xhigh".to_string(),
+            other => other.to_string(),
+        });
+    }
+    let thinking = body.get("_vibe_thinking")?;
+    match thinking.get("type").and_then(Value::as_str) {
+        Some("disabled") => Some("none".to_string()),
+        Some("enabled") => thinking
+            .get("budget_tokens")
+            .and_then(Value::as_u64)
+            .map(|b| crate::common::budget_to_effort(b).to_string()),
+        _ => None,
+    }
+}
+
+/// Remove verbatim thinking and the effort half of the verbatim
+/// output config (its structured-output format is unrelated to
+/// effort and survives).
+fn strip_verbatim_thinking(body: &mut Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("_vibe_thinking");
+        if let Some(config) = obj
+            .get_mut("_vibe_output_config")
+            .and_then(Value::as_object_mut)
+        {
+            config.remove("effort");
+        }
+    }
+}
+
+/// Bring the verbatim config down to `level` (canonical ladder):
+/// thinking budget and output-config effort both move.
+fn clamp_verbatim_thinking(body: &mut Value, level: &str) {
+    if let Some(thinking) = body
+        .get_mut("_vibe_thinking")
+        .and_then(Value::as_object_mut)
+    {
+        if thinking.get("type").and_then(Value::as_str) == Some("enabled") {
+            if let Some(budget) = crate::common::effort_to_budget(level) {
+                thinking.insert("budget_tokens".to_string(), Value::from(budget));
+            }
+        }
+    }
+    if let Some(config) = body
+        .get_mut("_vibe_output_config")
+        .and_then(Value::as_object_mut)
+    {
+        if config.contains_key("effort") {
+            // Anthropic's effort vocabulary has no `minimal`.
+            let anthropic_level = if level == "minimal" { "low" } else { level };
+            config.insert(
+                "effort".to_string(),
+                Value::String(anthropic_level.to_string()),
+            );
         }
     }
 }
@@ -154,5 +245,52 @@ mod tests {
         let mut body = json!({"model": "m", "reasoning_effort": 3});
         coerce_reasoning_effort(&mut body, &supported);
         assert_eq!(body["reasoning_effort"], json!(3));
+    }
+
+    #[test]
+    fn coerce_also_clamps_verbatim_thinking_and_output_config() {
+        // The verbatim Anthropic config must not bypass coercion:
+        // clamping reasoning_effort while _vibe_thinking keeps the
+        // original budget would send the unclamped level upstream.
+        let supported = levels(&["low", "medium"]);
+        let mut body = json!({
+            "model": "m", "reasoning_effort": "xhigh",
+            "_vibe_thinking": {"type": "enabled", "budget_tokens": 32768},
+            "_vibe_output_config": {"effort": "max", "format": {"type": "json_schema", "schema": {}}}
+        });
+        coerce_reasoning_effort(&mut body, &supported);
+        assert_eq!(body["reasoning_effort"], "medium");
+        assert_eq!(body["_vibe_thinking"]["budget_tokens"], 8192, "{body}");
+        assert_eq!(body["_vibe_output_config"]["effort"], "medium", "{body}");
+        assert_eq!(
+            body["_vibe_output_config"]["format"]["type"], "json_schema",
+            "format survives clamping: {body}"
+        );
+
+        // Stripping (nothing supported) removes the verbatim
+        // thinking too, keeping only the output format.
+        let mut body = json!({
+            "model": "m", "reasoning_effort": "high",
+            "_vibe_thinking": {"type": "enabled", "budget_tokens": 16384},
+            "_vibe_output_config": {"effort": "high", "format": {"type": "json_schema", "schema": {}}}
+        });
+        coerce_reasoning_effort(&mut body, &levels(&[]));
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        assert!(body.get("_vibe_thinking").is_none(), "{body}");
+        assert!(
+            body["_vibe_output_config"].get("effort").is_none(),
+            "{body}"
+        );
+        assert_eq!(body["_vibe_output_config"]["format"]["type"], "json_schema");
+
+        // reasoning_effort "none" is honored, never upgraded or
+        // stripped into a thinking budget.
+        let mut body = json!({
+            "model": "m", "reasoning_effort": "none",
+            "_vibe_thinking": {"type": "enabled", "budget_tokens": 8192}
+        });
+        coerce_reasoning_effort(&mut body, &levels(&["low", "high"]));
+        assert_eq!(body["reasoning_effort"], "none", "{body}");
+        assert!(body.get("_vibe_thinking").is_none(), "{body}");
     }
 }

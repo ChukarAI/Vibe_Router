@@ -25,7 +25,12 @@
 //! * `_vibe_thinking_blocks` on an assistant message (response side);
 //! * `_vibe_thinking`, `_vibe_output_config`, `_vibe_system_blocks`
 //!   at the top level; `_vibe_anthropic_tool` on a tool definition;
-//! * `_vibe_is_error` on a tool message; `_vibe_anthropic_beta`
+//! * `_vibe_is_error` on a tool message; `_vibe_server_blocks` /
+//!   `_vibe_text_blocks` on a response message (server-tool and
+//!   cited-text blocks), `_vibe_container` on a response, and
+//!   `_vibe_service_tier` / `_vibe_container` / `_vibe_mcp_servers`
+//!   / `_vibe_context_management` on a request;
+//! * `_vibe_anthropic_beta`
 //!   carries the client's `anthropic-beta` header value to the
 //!   transport (extracted by the routing driver, never sent in a
 //!   body).
@@ -52,12 +57,15 @@ mod sse;
 
 pub use anthropic::{
     anthropic_response_to_stream_events, anthropic_stream_error_events,
-    anthropic_stream_finish_events, anthropic_to_openai_request, openai_chunk_to_anthropic_events,
-    openai_to_anthropic_response, AnthropicStreamState,
+    anthropic_stream_error_events_typed, anthropic_stream_finish_events,
+    anthropic_to_openai_request, openai_chunk_to_anthropic_events, openai_to_anthropic_response,
+    AnthropicStreamState,
 };
 pub use anthropic_upstream::{
     anthropic_to_openai_response, openai_to_anthropic_request, AnthropicToOpenAiStream,
 };
-pub use chat::{translate_request, translator_for, Translator, OPENAI_IDENTITY};
+pub use chat::{
+    strip_canonical_extensions, translate_request, translator_for, Translator, OPENAI_IDENTITY,
+};
 pub use effort::{clamp_reasoning_effort, coerce_reasoning_effort};
 pub use sse::{encode_frame, SseDecoder, SseEvent, SseFailure, UsageAccumulator, DONE_TOKEN};

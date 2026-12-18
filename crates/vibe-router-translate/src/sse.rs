@@ -291,6 +291,8 @@ pub fn encode_frame(data: &str) -> Vec<u8> {
 pub struct UsageAccumulator {
     prompt: u32,
     completion: u32,
+    cache_read: u32,
+    cache_creation: u32,
     /// Characters of assistant text seen, for the fallback estimate.
     content_chars: usize,
     reasoning_chars: usize,
@@ -375,6 +377,28 @@ impl UsageAccumulator {
             if c > 0 {
                 self.completion = c;
             }
+            // Cache tokens ride the same usage object (Anthropic
+            // spelling, or OpenAI's prompt_tokens_details): record
+            // them instead of dropping the cached share.
+            let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+            let read = u
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .max(
+                    u.get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+            if read > 0 {
+                self.cache_read = sat(read);
+            }
+            if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                if v > 0 {
+                    self.cache_creation = sat(v);
+                }
+            }
         }
     }
 
@@ -383,21 +407,35 @@ impl UsageAccumulator {
     /// flag carries which one it was — an estimate is never silently passed
     /// off as provider-reported.
     pub fn finish(&self) -> vibe_router_core::Usage {
-        if self.prompt > 0 || self.completion > 0 {
-            return vibe_router_core::Usage::reported(self.prompt, self.completion);
+        let est = ((self.content_chars + self.reasoning_chars) / 4) as u32;
+        // A prompt-only usage report must not zero the completion
+        // estimate: the provider told us the prompt cost, not
+        // that the reply was free. Mixed reported/estimated is
+        // flagged estimated — never passed off as fully reported.
+        let completion = if self.completion > 0 {
+            self.completion
+        } else {
+            est
+        };
+        let estimated = self.completion == 0 && est > 0 || self.prompt == 0 && self.completion == 0;
+        vibe_router_core::Usage {
+            prompt_tokens: self.prompt,
+            completion_tokens: completion,
+            estimated,
+            cache_read_input_tokens: self.cache_read,
+            cache_creation_input_tokens: self.cache_creation,
         }
-        let est = (self.content_chars + self.reasoning_chars) / 4;
-        vibe_router_core::Usage::estimated(0, est as u32)
     }
 
     pub fn estimated(&self) -> bool {
-        self.prompt == 0 && self.completion == 0
+        self.finish().estimated
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn decode_all(chunks: &[&str]) -> Vec<SseEvent> {
         let mut d = SseDecoder::default();
@@ -622,5 +660,39 @@ mod tests {
             r#"{"choices":[{"delta":{"reasoning_content":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reasoning":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}"#,
         );
         assert_eq!(u.finish().completion_tokens, 8);
+    }
+
+    #[test]
+    fn streamed_usage_records_cache_tokens() {
+        let mut acc = UsageAccumulator::new();
+        acc.observe(&json!({"choices": [{"delta": {"content": "hello world hello"}}]}).to_string());
+        acc.observe(
+            &json!({"choices": [], "usage": {
+                "prompt_tokens": 100, "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 40},
+                "cache_creation_input_tokens": 10
+            }})
+            .to_string(),
+        );
+        let usage = acc.finish();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.cache_read_input_tokens, 40);
+        assert_eq!(usage.cache_creation_input_tokens, 10);
+        assert!(!usage.estimated);
+    }
+
+    #[test]
+    fn prompt_only_usage_does_not_zero_completion_estimate() {
+        let mut acc = UsageAccumulator::new();
+        acc.observe(&json!({"choices": [{"delta": {"content": "x".repeat(400)}}]}).to_string());
+        acc.observe(&json!({"choices": [], "usage": {"prompt_tokens": 50}}).to_string());
+        let usage = acc.finish();
+        assert_eq!(usage.prompt_tokens, 50, "reported prompt kept");
+        assert_eq!(
+            usage.completion_tokens, 100,
+            "completion estimated, not zeroed"
+        );
+        assert!(usage.estimated, "mixed reported/estimated is flagged");
     }
 }

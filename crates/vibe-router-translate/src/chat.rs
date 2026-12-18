@@ -42,7 +42,14 @@ pub fn translate_request(
 /// messages, content parts, tool calls, tool definitions — so a
 /// tool's parameter schema that legitimately names a `_vibe_*`
 /// property is not mutilated.
-fn strip_canonical_extensions(body: &mut Value) {
+/// Strip `_vibe_*` canonical extensions from a client-supplied
+/// OpenAI-shaped body at ingress. The markers are router-internal:
+/// a client forging `_vibe_anthropic_blocks` / `_vibe_thinking` /
+/// `_vibe_anthropic_tool` would otherwise have them honoured
+/// verbatim by an Anthropic-shaped upstream. The server sets the
+/// legitimate markers (judge retry, anthropic-beta) only after
+/// this strip, from headers.
+pub fn strip_canonical_extensions(body: &mut Value) {
     fn strip_obj(value: &mut Value) {
         if let Some(obj) = value.as_object_mut() {
             obj.retain(|key, _| !key.starts_with("_vibe_"));
