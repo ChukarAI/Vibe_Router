@@ -4021,3 +4021,200 @@ async fn catalog_fetch_error_redacts_credentialed_feed_url() {
         "redacted form named: {err}"
     );
 }
+
+#[tokio::test]
+async fn providers_catalog_unchanged_url_refresh_skips_ssrf_recheck() {
+    // Steady state: an owned registration whose stored base_url
+    // equals the feed's normalized URL was vetted at registration
+    // and the transport re-checks per request, so the refresh must
+    // not re-resolve/re-check DNS every sync (legacy already skips
+    // unchanged URLs). Simulate "the check would now fail" by
+    // pointing the owned registration at a blocked literal and
+    // stating that same URL in the feed: pre-fix the refresh was
+    // rejected and the model list stayed stale; the refresh must
+    // apply. A *changed* URL is still checked.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("steady", "truly_free", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert!(registry.provider("steady").is_some());
+
+    let blocked = "http://127.0.0.1:20129/v1/chat/completions";
+    let mut p = (*registry.provider("steady").unwrap()).clone();
+    p.transport.base_url = blocked.to_string();
+    registry.set_runtime_provider(p);
+
+    // Same URL (feed form normalizes to the stored form), new model.
+    let mut entry = catalog_entry("steady", "truly_free", false, "openai_compat");
+    entry["base_url"] = serde_json::json!("http://127.0.0.1:20129/v1");
+    entry["models"] = serde_json::json!([{"id": "model-b"}]);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers_catalog": [entry] }),
+    )
+    .await;
+    let p = registry
+        .provider("steady")
+        .expect("unchanged-URL registration kept");
+    assert_eq!(p.transport.base_url, blocked);
+    assert_eq!(
+        p.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["model-b"],
+        "unchanged URL refresh must apply without an SSRF re-check"
+    );
+
+    // Changed URL to another blocked host: still checked, previous
+    // registration kept whole.
+    let mut entry = catalog_entry("steady", "truly_free", false, "openai_compat");
+    entry["base_url"] = serde_json::json!("http://127.0.0.2:20129/v1");
+    entry["models"] = serde_json::json!([{"id": "model-c"}]);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers_catalog": [entry] }),
+    )
+    .await;
+    let p = registry.provider("steady").expect("previous kept");
+    assert_eq!(
+        p.transport.base_url, blocked,
+        "changed blocked URL rejected"
+    );
+    assert_eq!(p.models[0].id, "model-b", "rejected refresh keeps models");
+}
+
+#[tokio::test]
+async fn keyless_unchanged_url_refresh_skips_ssrf_recheck() {
+    // Same steady-state skip for keyless endpoints (see
+    // providers_catalog_unchanged_url_refresh_skips_ssrf_recheck).
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "keyless_endpoints": [
+                {"name": "Steady End", "base_url": "https://93.184.216.34/v1",
+                 "models": ["m1"]}
+            ]
+        }),
+    )
+    .await;
+    assert!(registry.provider("radar-steady-end").is_some());
+
+    let blocked = "http://127.0.0.1:20129/v1/chat/completions";
+    let mut p = (*registry.provider("radar-steady-end").unwrap()).clone();
+    p.transport.base_url = blocked.to_string();
+    registry.set_runtime_provider(p);
+
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "keyless_endpoints": [
+                {"name": "Steady End", "base_url": "http://127.0.0.1:20129/v1",
+                 "models": ["m2"]}
+            ]
+        }),
+    )
+    .await;
+    let p = registry
+        .provider("radar-steady-end")
+        .expect("unchanged-URL registration kept");
+    assert_eq!(p.transport.base_url, blocked);
+    assert_eq!(
+        p.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m2"],
+        "unchanged URL refresh must apply without an SSRF re-check"
+    );
+
+    // Changed URL to another blocked host: still checked.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "keyless_endpoints": [
+                {"name": "Steady End", "base_url": "http://127.0.0.2:20129/v1",
+                 "models": ["m3"]}
+            ]
+        }),
+    )
+    .await;
+    let p = registry
+        .provider("radar-steady-end")
+        .expect("previous kept");
+    assert_eq!(
+        p.transport.base_url, blocked,
+        "changed blocked URL rejected"
+    );
+    assert_eq!(p.models[0].id, "m2", "rejected refresh keeps models");
+}
+
+#[tokio::test]
+async fn rotating_truncated_feed_retention_is_capped() {
+    // Truncation retention must be bounded: each truncated sync
+    // retains the previous head's registrations and adds a fresh
+    // head, so a rotating feed grew the retained runtime set (and
+    // the registry) without bound for the life of the process.
+    // Retention is capped at twice the per-feed provider cap with
+    // least-recently-seen eviction; evicted anonymous registrations
+    // are deregistered. A later non-truncated sync still cleans up
+    // fully.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let ip = "https://93.184.216.34/v1/chat/completions";
+    for prefix in ["a", "b", "c"] {
+        let mut providers: Vec<serde_json::Value> = (0..2000)
+            .map(|i| {
+                serde_json::json!({"id": format!("{prefix}{i}"), "base_url": ip,
+                    "models": [{"id": "m0"}]})
+            })
+            .collect();
+        // One entry past the cap makes the collection truncated,
+        // so the previous head is retained instead of delisted.
+        providers.push(
+            serde_json::json!({"id": format!("tail{prefix}"), "base_url": ip,
+            "models": [{"id": "m0"}]}),
+        );
+        sync_feed(
+            &registry,
+            &mut tracked,
+            serde_json::json!({ "providers": providers }),
+        )
+        .await;
+    }
+    assert!(
+        tracked.len() <= 4000,
+        "retained runtime set capped at 2x feed cap, got {}",
+        tracked.len()
+    );
+    assert!(
+        registry.provider("a0").is_none(),
+        "least-recently-seen retained registration evicted + deregistered"
+    );
+    assert!(
+        registry.provider("b0").is_some(),
+        "more recently seen retained registration survives"
+    );
+    assert!(registry.provider("c0").is_some(), "fresh head registered");
+
+    // Non-truncated sync: full cleanup of everything not listed.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [{"id": "c0", "base_url": ip, "models": [{"id": "m0"}]}]
+        }),
+    )
+    .await;
+    assert_eq!(tracked.len(), 1, "non-truncated sync cleans up fully");
+    assert!(registry.provider("b0").is_none());
+    assert!(registry.provider("c1").is_none());
+    assert!(registry.provider("c0").is_some());
+}

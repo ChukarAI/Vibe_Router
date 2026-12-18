@@ -18,7 +18,10 @@
 //!     [`CatalogTracked`]). A collection truncated at its count
 //!     cap is present for additions/refresh but absent for
 //!     deletions: entries in the truncated tail are retained, not
-//!     delisted, and a provider whose nested model list was cut
+//!     delisted (retention is capped at twice the feed cap with
+//!     least-recently-seen eviction, so a rotating truncated feed
+//!     cannot grow the retained sets without bound), and a
+//!     provider whose nested model list was cut
 //!     by the shared model budget keeps its previous registration
 //!     or overlay whole instead of being replaced by the partial
 //!     list.
@@ -730,6 +733,21 @@ pub struct CatalogTracked {
     legacy_overlays: HashMap<String, Vec<ModelSpec>>,
     provider_model_overlays: HashMap<String, Vec<ModelSpec>>,
     catalog_overlays: HashMap<String, Vec<ModelSpec>>,
+    /// Monotonic count of applied syncs, and per-collection
+    /// last-seen stamps (the sync counter at which an id last
+    /// appeared in that collection's feed head) for the runtime
+    /// and overlay ids above; `provider_model_seen` stamps model
+    /// ids inside the provider_models overlay. Truncation
+    /// retention is capped (see `cap_retention`): when a rotating
+    /// truncated feed would grow a retained set past twice its
+    /// feed cap, the least-recently-seen ids are evicted. The
+    /// stamp maps are pruned to ids still tracked after every
+    /// sync, so they cannot grow unboundedly themselves.
+    sync_counter: u64,
+    legacy_seen: HashMap<String, u64>,
+    catalog_seen: HashMap<String, u64>,
+    keyless_seen: HashMap<String, u64>,
+    provider_model_seen: HashMap<String, u64>,
     daily_chain: Vec<String>,
     daily_provider_models: Vec<String>,
     daily_keyless: Vec<String>,
@@ -775,6 +793,17 @@ pub struct CatalogTracked {
     snapshot_updated_at: Option<Box<str>>,
 }
 
+/// Which collections were present in the applied feed, for
+/// [`CatalogTracked::cap_retention`]: only a present collection's
+/// retained set can have grown, and only it is capped.
+#[derive(Debug, Clone, Copy, Default)]
+struct RetentionPresent {
+    legacy: bool,
+    catalog: bool,
+    keyless: bool,
+    provider_models: bool,
+}
+
 impl CatalogTracked {
     /// True when `id` is a runtime registration this sync state owns
     /// (under any collection).
@@ -795,6 +824,211 @@ impl CatalogTracked {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Bound truncation retention. A truncated collection retains
+    /// its unseen tail, so a rotating truncated feed (a fresh
+    /// head every sync, the previous head retained) grew the
+    /// runtime ownership sets, the overlay maps, and the
+    /// provider_models overlay without bound for the life of the
+    /// process — the daily-free candidate lists were already
+    /// capped (`cap_retained`), these were not. Each present
+    /// collection's retained set is capped at twice its feed cap
+    /// (a full head plus a full retained tail); excess evicts
+    /// least-recently-seen first (per-id last-seen sync stamps),
+    /// logging when the cap bites. Evicted anonymous runtime
+    /// registrations are deregistered (a registration another
+    /// collection still owns, or one the operator took over with
+    /// credentials, is only untracked, never removed), their
+    /// daily-free candidates are pruned, and evicted overlays are
+    /// removed from the registry (recomputed from any remaining
+    /// overlay source). Absent collections are not capped: their
+    /// contribution is retained verbatim and cannot grow while
+    /// absent. A non-truncated present collection has already
+    /// cleaned up fully, so the cap does not bite there.
+    fn cap_retention(
+        &mut self,
+        registry: &Registry,
+        present: RetentionPresent,
+        provider_cap: usize,
+        model_cap: usize,
+    ) {
+        // One atomic publish for every eviction below (nests
+        // inside the reconcile batch when called from it).
+        let _batch = registry.batch();
+
+        // Runtime ownership sets.
+        let evict_legacy = if present.legacy {
+            lru_evictions(
+                self.legacy_runtime.iter(),
+                &self.legacy_seen,
+                provider_cap,
+                "legacy runtime",
+            )
+        } else {
+            Vec::new()
+        };
+        let evict_catalog = if present.catalog {
+            lru_evictions(
+                self.catalog_runtime.iter(),
+                &self.catalog_seen,
+                provider_cap,
+                "providers_catalog runtime",
+            )
+        } else {
+            Vec::new()
+        };
+        let evict_keyless = if present.keyless {
+            lru_evictions(
+                self.keyless_runtime.iter(),
+                &self.keyless_seen,
+                provider_cap,
+                "keyless runtime",
+            )
+        } else {
+            Vec::new()
+        };
+        for id in &evict_legacy {
+            self.legacy_runtime.remove(id);
+        }
+        for id in &evict_catalog {
+            self.catalog_runtime.remove(id);
+        }
+        for id in &evict_keyless {
+            self.keyless_runtime.remove(id);
+        }
+        let mut deregistered: Vec<String> = Vec::new();
+        for id in evict_legacy
+            .into_iter()
+            .chain(evict_catalog)
+            .chain(evict_keyless)
+        {
+            if self.contains(&id) {
+                // Another collection still owns this registration.
+                continue;
+            }
+            // Conditional removal, as in stale cleanup: only a
+            // still-anonymous catalog registration is removed; a
+            // credentialed takeover is merely untracked (above).
+            if registry.remove_runtime_provider_if(&id, |current| {
+                current.is_some_and(is_anonymous_catalog_shape)
+            }) {
+                deregistered.push(id);
+            }
+        }
+        if !deregistered.is_empty() {
+            // Candidates naming a deregistered provider can never
+            // resolve again; prune them so they do not crowd the
+            // retained daily-free lists.
+            let gone: HashSet<&str> = deregistered.iter().map(String::as_str).collect();
+            for list in [
+                &mut self.daily_chain,
+                &mut self.daily_provider_models,
+                &mut self.daily_keyless,
+                &mut self.daily_catalog,
+            ] {
+                list.retain(|candidate| {
+                    candidate
+                        .split_once('/')
+                        .is_none_or(|(provider, _)| !gone.contains(provider))
+                });
+            }
+        }
+
+        // Overlay maps. provider_model_overlays is keyed by the
+        // single openrouter id by construction, so its growth is
+        // the spec list, capped per model id.
+        let mut affected_overlays: HashSet<String> = HashSet::new();
+        if present.legacy {
+            for id in lru_evictions(
+                self.legacy_overlays.keys(),
+                &self.legacy_seen,
+                provider_cap,
+                "legacy overlays",
+            ) {
+                self.legacy_overlays.remove(&id);
+                affected_overlays.insert(id);
+            }
+        }
+        if present.catalog {
+            for id in lru_evictions(
+                self.catalog_overlays.keys(),
+                &self.catalog_seen,
+                provider_cap,
+                "providers_catalog overlays",
+            ) {
+                self.catalog_overlays.remove(&id);
+                affected_overlays.insert(id);
+            }
+        }
+        if present.provider_models {
+            for (id, specs) in self.provider_model_overlays.iter_mut() {
+                let evicted: HashSet<String> = lru_evictions(
+                    specs.iter().map(|m| &m.id),
+                    &self.provider_model_seen,
+                    model_cap,
+                    "provider_models overlay models",
+                )
+                .into_iter()
+                .collect();
+                if !evicted.is_empty() {
+                    specs.retain(|m| !evicted.contains(&m.id));
+                    affected_overlays.insert(id.clone());
+                }
+            }
+        }
+        // The merged overlays were already applied to the
+        // registry this sync, and truncation suppresses the
+        // ordinary overlay-removal pass — so an eviction must
+        // explicitly recompute (or drop) the registry overlay
+        // from the sources that remain.
+        for id in affected_overlays {
+            let mut merged: Vec<ModelSpec> = Vec::new();
+            for source in [
+                &self.legacy_overlays,
+                &self.provider_model_overlays,
+                &self.catalog_overlays,
+            ] {
+                if let Some(specs) = source.get(&id) {
+                    merged.extend(specs.iter().cloned());
+                }
+            }
+            if merged.is_empty() {
+                registry.remove_catalog_models(&id);
+            } else {
+                registry.set_catalog_models(&id, merged);
+            }
+        }
+
+        // Prune the last-seen stamps to ids still tracked, so
+        // the stamp maps stay bounded by the sets they describe
+        // (ids seen in a head but never retained drop out here).
+        let keep_legacy: HashSet<&str> = self
+            .legacy_runtime
+            .iter()
+            .map(String::as_str)
+            .chain(self.legacy_overlays.keys().map(String::as_str))
+            .collect();
+        self.legacy_seen
+            .retain(|id, _| keep_legacy.contains(id.as_str()));
+        let keep_catalog: HashSet<&str> = self
+            .catalog_runtime
+            .iter()
+            .map(String::as_str)
+            .chain(self.catalog_overlays.keys().map(String::as_str))
+            .collect();
+        self.catalog_seen
+            .retain(|id, _| keep_catalog.contains(id.as_str()));
+        let keep_keyless: HashSet<&str> = self.keyless_runtime.iter().map(String::as_str).collect();
+        self.keyless_seen
+            .retain(|id, _| keep_keyless.contains(id.as_str()));
+        let keep_models: HashSet<&str> = self
+            .provider_model_overlays
+            .values()
+            .flat_map(|specs| specs.iter().map(|m| m.id.as_str()))
+            .collect();
+        self.provider_model_seen
+            .retain(|id, _| keep_models.contains(id.as_str()));
     }
 
     /// Newest feed `generated_at` applied so far (epoch seconds),
@@ -1141,6 +1375,9 @@ async fn apply_catalog_doc(
             ));
         }
     }
+    // This feed will be applied: advance the sync counter the
+    // retention last-seen stamps are taken from.
+    tracked.sync_counter = tracked.sync_counter.wrapping_add(1);
     let (mut providers, malformed_legacy) = parse_entries(doc, "providers", &["id"]);
     let (mut provider_models, malformed_provider_models) =
         parse_entries(doc, "provider_models", &["id"]);
@@ -1858,9 +2095,17 @@ async fn apply_catalog_doc(
                 // moved base_url — SSRF-guarded like a fresh entry.
                 // A rejected refresh keeps the previous registration
                 // (protected), it does not deregister a good provider
-                // because the feed stated a bad URL once.
+                // because the feed stated a bad URL once. An
+                // unchanged URL was vetted at registration and the
+                // transport re-checks per request, so only a move
+                // pays the DNS check (mirroring the legacy loop) —
+                // steady-state syncs must not re-resolve every
+                // owned provider's host.
                 let base_url = normalize_radar_base_url(entry.base_url.as_deref().unwrap_or(""));
-                if !catalog_url_is_safe(&base_url).await {
+                let unchanged_url = runtime_existing.as_deref().is_some_and(|previous| {
+                    normalize_radar_base_url(&previous.transport.base_url) == base_url
+                });
+                if !unchanged_url && !catalog_url_is_safe(&base_url).await {
                     tracing::warn!(
                         provider = %id,
                         "providers_catalog refresh rejected: base_url is not a public http(s) host; keeping previous registration"
@@ -2111,8 +2356,13 @@ async fn apply_catalog_doc(
         // operator's, credentialed or not — is never overwritten
         // or deregistered by the feed.
         let keyless_owned = tracked.keyless_runtime.contains(&id);
+        // The owned registration's stored base_url, for the
+        // unchanged-URL SSRF-check skip below.
+        let mut owned_base_url: Option<String> = None;
         if let Some(existing) = registry.runtime_provider(&id) {
-            if !(keyless_owned && is_anonymous_catalog_shape(&existing)) {
+            if keyless_owned && is_anonymous_catalog_shape(&existing) {
+                owned_base_url = Some(existing.transport.base_url.clone());
+            } else {
                 tracing::warn!(
                     provider = %id,
                     "catalog keyless endpoint skipped: id is owned by an operator runtime provider"
@@ -2166,7 +2416,14 @@ async fn apply_catalog_doc(
             continue;
         }
         let base_url = normalize_radar_base_url(&endpoint.base_url);
-        if !catalog_url_is_safe(&base_url).await {
+        // Unchanged URL on an owned registration: vetted at
+        // registration, transport re-checks per request — skip
+        // the DNS check, as the legacy loop does. Only a move
+        // (or a fresh endpoint) is checked.
+        let unchanged_url = owned_base_url
+            .as_deref()
+            .is_some_and(|stored| normalize_radar_base_url(stored) == base_url);
+        if !unchanged_url && !catalog_url_is_safe(&base_url).await {
             tracing::warn!(
                 provider = %id,
                 "catalog keyless endpoint rejected: base_url is not a public http(s) host; keeping any previous registration"
@@ -2424,6 +2681,45 @@ async fn apply_catalog_doc(
     tracked.daily_provider_models = daily_provider_models;
     tracked.daily_keyless = daily_keyless;
     tracked.daily_catalog = daily_catalog;
+    // Stamp last-seen for every id this feed's heads actually
+    // listed (malformed-but-readable entries included: they were
+    // stated, and their registrations are protected), then bound
+    // truncation retention of the runtime/overlay sets the same
+    // way the daily-free lists above are bounded. Ids retained
+    // from a truncated tail keep their older stamp and evict
+    // first when the cap bites.
+    let stamp = tracked.sync_counter;
+    for id in seen_providers.iter().chain(&malformed_legacy) {
+        tracked.legacy_seen.insert(id.clone(), stamp);
+    }
+    for id in seen_catalog_ids.iter().chain(&malformed_catalog) {
+        tracked.catalog_seen.insert(id.clone(), stamp);
+    }
+    for id in &seen_keyless_ids {
+        tracked.keyless_seen.insert(id.clone(), stamp);
+    }
+    for name in &malformed_keyless {
+        if let Some(slug) = radar_provider_slug(name) {
+            tracked.keyless_seen.insert(format!("radar-{slug}"), stamp);
+        }
+    }
+    for entry in &catalog.provider_models {
+        tracked.provider_model_seen.insert(entry.id.clone(), stamp);
+    }
+    for id in &malformed_provider_models {
+        tracked.provider_model_seen.insert(id.clone(), stamp);
+    }
+    tracked.cap_retention(
+        registry,
+        RetentionPresent {
+            legacy: providers_present,
+            catalog: providers_catalog_present,
+            keyless: keyless_present,
+            provider_models: provider_models_present,
+        },
+        2 * MAX_FEED_PROVIDERS,
+        2 * MAX_FEED_MODELS,
+    );
     let registered = current.len();
 
     // Publish the reconcile atomically, then build daily-free from
@@ -2675,11 +2971,41 @@ async fn apply_catalog_doc(
     Ok(registered)
 }
 
-/// Truncate `v` to `cap`, logging the truncation: a capped feed
-/// must be visible in the log, never a silent partial sync.
-/// Returns whether truncation happened, so the caller can
-/// suppress deletions for the collection (its tail entries are
-/// retained, not delisted).
+/// Ids to evict so `ids` fits `cap`, least-recently-seen first
+/// (unstamped ids count as oldest; ties break by id so eviction
+/// is deterministic). Logs when the cap bites: eviction delists
+/// retained entries and must never be silent.
+fn lru_evictions<'a>(
+    ids: impl Iterator<Item = &'a String>,
+    seen: &HashMap<String, u64>,
+    cap: usize,
+    what: &str,
+) -> Vec<String> {
+    let mut ids: Vec<&String> = ids.collect();
+    if ids.len() <= cap {
+        return Vec::new();
+    }
+    ids.sort_by(|a, b| {
+        seen.get(*a)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&seen.get(*b).copied().unwrap_or(0))
+            .then_with(|| a.cmp(b))
+    });
+    let evicted: Vec<String> = ids[..ids.len() - cap]
+        .iter()
+        .map(|id| (*id).clone())
+        .collect();
+    tracing::warn!(
+        collection = what,
+        entries = ids.len(),
+        cap,
+        evicted = evicted.len(),
+        "retained catalog entries evicted at retention cap (least-recently-seen first)"
+    );
+    evicted
+}
+
 /// Bound a retained candidate list (see the daily-free retention
 /// cap at the assignment site), logging when the bound bites.
 fn cap_retained(v: &mut Vec<String>, cap: usize, what: &str) {
@@ -2694,6 +3020,11 @@ fn cap_retained(v: &mut Vec<String>, cap: usize, what: &str) {
     }
 }
 
+/// Truncate `v` to `cap`, logging the truncation: a capped feed
+/// must be visible in the log, never a silent partial sync.
+/// Returns whether truncation happened, so the caller can
+/// suppress deletions for the collection (its tail entries are
+/// retained, not delisted).
 fn truncate_logged<T>(v: &mut Vec<T>, cap: usize, what: &str) -> bool {
     if v.len() > cap {
         tracing::warn!(
@@ -2992,5 +3323,189 @@ mod zero_limit_tests {
         let spec = real.to_spec().unwrap();
         assert_eq!(spec.context, Some(128000));
         assert_eq!(spec.max_output, Some(4096));
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use vibe_router_config::AppConfig;
+    use vibe_router_core::SecretRef;
+
+    fn spec(id: &str) -> ModelSpec {
+        let model: CatalogModel = serde_json::from_value(serde_json::json!({ "id": id })).unwrap();
+        model.to_spec().unwrap()
+    }
+
+    fn provider(id: &str, credentialed: bool) -> ConfigProvider {
+        ConfigProvider {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            transport: Transport {
+                base_url: "https://93.184.216.34/v1/chat/completions".to_string(),
+                format: WireFormat::OpenAi,
+                headers: Vec::new(),
+            },
+            auth: if credentialed {
+                Auth::bearer_single(SecretRef::Literal("operator-key".to_string()))
+            } else {
+                Auth::None
+            },
+            models: vec![spec("m0")],
+            passthrough: true,
+            key_pool: Arc::new(ProviderKeyPool::empty()),
+            discovery_claim_base: None,
+        }
+    }
+
+    #[test]
+    fn cap_retention_evicts_least_recently_seen() {
+        // Small caps stand in for 2x the feed caps: every retained
+        // set (runtime ownership, overlays, provider_models specs)
+        // evicts least-recently-seen first; evicted anonymous
+        // registrations deregister, credentialed takeovers and
+        // registrations another collection still owns do not, and
+        // an absent collection is not capped.
+        let registry = Registry::from_config(&AppConfig::minimal());
+        for (id, credentialed) in [
+            ("cred", true),
+            ("old", false),
+            ("shared", false),
+            ("new", false),
+            ("catmid", false),
+            ("catnew", false),
+        ] {
+            registry.set_runtime_provider(provider(id, credentialed));
+        }
+        for id in [
+            "ov-old", "ov-mid", "ov-new", "cov-old", "cov-mid", "cov-new",
+        ] {
+            registry.set_catalog_models(id, vec![spec("m0")]);
+        }
+        registry.set_catalog_models(
+            "openrouter",
+            vec![spec("m-old"), spec("m-mid"), spec("m-new")],
+        );
+
+        let mut tracked = CatalogTracked {
+            legacy_runtime: ["cred", "old", "shared", "new"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            catalog_runtime: ["shared", "catmid", "catnew"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            keyless_runtime: ["k1", "k2", "k3"].iter().map(|s| s.to_string()).collect(),
+            legacy_overlays: ["ov-old", "ov-mid", "ov-new"]
+                .iter()
+                .map(|s| (s.to_string(), vec![spec("m0")]))
+                .collect(),
+            catalog_overlays: ["cov-old", "cov-mid", "cov-new"]
+                .iter()
+                .map(|s| (s.to_string(), vec![spec("m0")]))
+                .collect(),
+            provider_model_overlays: [(
+                "openrouter".to_string(),
+                vec![spec("m-old"), spec("m-mid"), spec("m-new")],
+            )]
+            .into_iter()
+            .collect(),
+            legacy_seen: [
+                ("cred".to_string(), 1),
+                ("old".to_string(), 1),
+                ("shared".to_string(), 2),
+                ("new".to_string(), 3),
+                ("ov-old".to_string(), 1),
+                ("ov-mid".to_string(), 2),
+                ("ov-new".to_string(), 3),
+                // Seen in a head but never retained: pruned.
+                ("ghost".to_string(), 9),
+            ]
+            .into_iter()
+            .collect(),
+            catalog_seen: [
+                ("shared".to_string(), 1),
+                ("catmid".to_string(), 2),
+                ("catnew".to_string(), 3),
+                ("cov-old".to_string(), 1),
+                ("cov-mid".to_string(), 2),
+                ("cov-new".to_string(), 3),
+            ]
+            .into_iter()
+            .collect(),
+            provider_model_seen: [
+                ("m-old".to_string(), 1),
+                ("m-mid".to_string(), 2),
+                ("m-new".to_string(), 3),
+            ]
+            .into_iter()
+            .collect(),
+            daily_chain: vec!["old/m0".to_string(), "new/m0".to_string()],
+            daily_catalog: vec!["old/m0".to_string()],
+            ..Default::default()
+        };
+
+        tracked.cap_retention(
+            &registry,
+            RetentionPresent {
+                legacy: true,
+                catalog: true,
+                keyless: false,
+                provider_models: true,
+            },
+            2,
+            2,
+        );
+
+        // Runtime: oldest evicted; anonymous deregistered,
+        // credentialed takeover and cross-collection ownership kept.
+        assert_eq!(tracked.legacy_runtime.len(), 2);
+        assert!(
+            registry.provider("old").is_none(),
+            "evicted anon deregistered"
+        );
+        assert!(
+            registry.provider("cred").is_some(),
+            "credentialed takeover never deregistered"
+        );
+        assert!(!tracked.contains("cred"), "takeover untracked");
+        assert!(
+            registry.provider("shared").is_some(),
+            "still owned by legacy, catalog eviction must not deregister"
+        );
+        assert!(!tracked.catalog_runtime.contains("shared"));
+        assert!(tracked.legacy_runtime.contains("shared"));
+        assert_eq!(
+            tracked.keyless_runtime.len(),
+            3,
+            "absent collection retained verbatim, not capped"
+        );
+        // Daily-free candidates of the deregistered provider pruned.
+        assert_eq!(tracked.daily_chain, vec!["new/m0".to_string()]);
+        assert!(tracked.daily_catalog.is_empty());
+
+        // Overlays: oldest evicted from tracked and registry.
+        assert_eq!(tracked.legacy_overlays.len(), 2);
+        assert!(!tracked.legacy_overlays.contains_key("ov-old"));
+        assert_eq!(tracked.catalog_overlays.len(), 2);
+        assert!(!tracked.catalog_overlays.contains_key("cov-old"));
+        let overlay_ids = registry.catalog_overlay_ids();
+        assert!(!overlay_ids.contains(&"ov-old".to_string()));
+        assert!(!overlay_ids.contains(&"cov-old".to_string()));
+        assert!(overlay_ids.contains(&"ov-new".to_string()));
+
+        // provider_models specs capped per model id, registry
+        // overlay recomputed without the evicted model.
+        let specs = &tracked.provider_model_overlays["openrouter"];
+        assert_eq!(
+            specs.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m-mid", "m-new"]
+        );
+
+        // Last-seen stamps pruned to tracked ids.
+        assert!(!tracked.legacy_seen.contains_key("ghost"));
+        assert!(!tracked.legacy_seen.contains_key("old"));
+        assert!(!tracked.provider_model_seen.contains_key("m-old"));
     }
 }

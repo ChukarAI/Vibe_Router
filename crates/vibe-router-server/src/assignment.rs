@@ -312,24 +312,27 @@ pub async fn get_assignment(
         r.boss.is_none() || r.code.is_none() || r.debug.is_none() || r.chat.is_none()
     });
     let mut fetched_aggregates: Option<Arc<HashMap<String, ModelUsageAggregate>>> = None;
-    let aggregates: HashMap<String, ModelUsageAggregate> = if any_unconfigured {
+    // Borrow the cached aggregates through their Arc: ranking
+    // only reads them, so cloning the whole map per poll (the
+    // old `(*aggregates).clone()`) was pure waste.
+    let aggregates: Arc<HashMap<String, ModelUsageAggregate>> = if any_unconfigured {
         // TTL-cached + single-flight in AppState: this scan is
         // O(24h rows) and assignment is polled by orchestrators.
         match state.model_aggregates_cached().await {
             Ok(aggregates) => {
                 fetched_aggregates = Some(aggregates.clone());
-                (*aggregates).clone()
+                aggregates
             }
             // Ranking falls back to the heuristic, but the empty
             // map must not be fed to the registry below: an
             // error-shaped empty feed would wipe measured stats.
             Err(e) => {
                 tracing::warn!("assignment aggregates unavailable, using heuristic picks: {e}");
-                HashMap::new()
+                Arc::new(HashMap::new())
             }
         }
     } else {
-        HashMap::new()
+        Arc::new(HashMap::new())
     };
     // The aggregates just fetched are also the registry's measured
     // stats feed (auto-combo member ordering + combo latency

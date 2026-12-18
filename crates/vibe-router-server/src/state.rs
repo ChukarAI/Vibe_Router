@@ -1330,6 +1330,12 @@ impl AppState {
     /// `GET /v1/assignment`, the periodic background refresh) so
     /// the surfaces cannot drift. Throttled inside the registry.
     pub fn feed_measured_stats(&self, aggregates: &HashMap<String, ModelUsageAggregate>) {
+        // Throttle check before converting: polls inside the
+        // registry's 60s window used to clone/convert the whole
+        // aggregates map only for the refresh to discard it.
+        if !self.registry.should_feed_measured_stats() {
+            return;
+        }
         self.registry.refresh_measured_stats(
             aggregates
                 .iter()
@@ -1351,14 +1357,17 @@ impl AppState {
     /// Request-path variant: the registry remerge behind an
     /// accepted feed is O(models) CPU that used to run inline in
     /// `GET /v1/models` / `GET /v1/assignment`. Spawn it so the
-    /// response does not wait for ordering bookkeeping (the
-    /// registry throttles accepted feeds to one per minute, so
-    /// this spawns at most a cheap no-op most calls). Must be
-    /// called from within the tokio runtime.
+    /// response does not wait for ordering bookkeeping. The
+    /// throttle is checked before spawning, so a poll inside the
+    /// registry's 60s window spawns nothing and converts
+    /// nothing. Must be called from within the tokio runtime.
     pub fn feed_measured_stats_deferred(
         self: &Arc<Self>,
         aggregates: Arc<HashMap<String, ModelUsageAggregate>>,
     ) {
+        if !self.registry.should_feed_measured_stats() {
+            return;
+        }
         let state = self.clone();
         tokio::spawn(async move {
             state.feed_measured_stats(&aggregates);

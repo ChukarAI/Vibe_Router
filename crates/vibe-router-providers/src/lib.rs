@@ -123,6 +123,10 @@ pub struct ConfigProvider {
 /// that has substantially rolled over and ordering falls back to
 /// declared order instead of acting on stale evidence.
 const MEASURED_STATS_MAX_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+/// Minimum interval between accepted measured-stats feeds:
+/// ordering is a preference, not a correctness input, and
+/// callers may offer fresh aggregates on every models listing.
+const MEASURED_STATS_FEED_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Registry {
@@ -764,13 +768,29 @@ impl Registry {
     pub fn refresh_measured_stats(&self, stats: HashMap<String, MeasuredStats>) {
         {
             let mut refreshed = self.measured_refreshed.write();
-            if refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            if refreshed.is_some_and(|t| t.elapsed() < MEASURED_STATS_FEED_INTERVAL) {
                 return;
             }
             *refreshed = Some(Instant::now());
         }
         *self.measured.write() = stats;
         self.remerge();
+    }
+
+    /// True when a measured-stats feed offered now would be
+    /// accepted (never fed, or the last accepted feed is at
+    /// least [`MEASURED_STATS_FEED_INTERVAL`] old). Callers that
+    /// must build/convert the stats map check this first, so a
+    /// poll inside the throttle window does not clone/convert
+    /// the whole aggregates map only for
+    /// [`Self::refresh_measured_stats`] to discard it. Advisory:
+    /// the refresh re-checks under its lock, so a race between
+    /// the check and the feed still accepts at most one feed
+    /// per interval.
+    pub fn should_feed_measured_stats(&self) -> bool {
+        self.measured_refreshed
+            .read()
+            .is_none_or(|t| t.elapsed() >= MEASURED_STATS_FEED_INTERVAL)
     }
 
     /// True when stats have been fed and are within
@@ -2586,6 +2606,45 @@ mod tests {
             vec!["a/deepseek-chat", "b/deepseek-chat"],
             "stale stats no longer order auto-combo members"
         );
+    }
+
+    #[test]
+    fn should_feed_measured_stats_tracks_throttle() {
+        // The predicate callers check before building/converting
+        // a stats map: due when never fed, not due inside the
+        // 60s throttle window after an accepted feed, due again
+        // once the window passes. A feed offered inside the
+        // window is still discarded by the refresh itself.
+        let r = Registry::from_config(&cfg(
+            vec![provider("a", vec!["deepseek-chat"], false)],
+            vec![],
+        ));
+        assert!(r.should_feed_measured_stats(), "never fed: due");
+        let stats = |samples: u64| {
+            HashMap::from([(
+                "a/deepseek-chat".to_string(),
+                MeasuredStats {
+                    success_rate: 0.99,
+                    latency_p50_ms: Some(50),
+                    samples,
+                    success_samples: samples,
+                },
+            )])
+        };
+        r.refresh_measured_stats(stats(10));
+        assert!(
+            !r.should_feed_measured_stats(),
+            "inside the throttle window: not due"
+        );
+        r.refresh_measured_stats(stats(99));
+        assert_eq!(
+            r.measured_stats("a/deepseek-chat").unwrap().samples,
+            10,
+            "throttled feed discarded, previous stats stand"
+        );
+        *r.measured_refreshed.write() =
+            Some(Instant::now() - MEASURED_STATS_FEED_INTERVAL - Duration::from_secs(1));
+        assert!(r.should_feed_measured_stats(), "window passed: due again");
     }
 
     #[test]
