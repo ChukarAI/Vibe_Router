@@ -41,6 +41,35 @@
 //! and the trailing-24h model aggregates read raw rows), and the
 //! newest 5,000 rows are always kept raw (so `recent` never empties
 //! on a quiet router).
+//!
+//! The rollup's role dimension is capped: at most
+//! `MAX_ROLLUP_ROLES` distinct named roles are retained (role is
+//! client-supplied via `x-vibe-role`, so an uncapped fold would keep
+//! every label a client ever sent, forever); further roles fold
+//! into the `__other__` bucket with counts and costs exact. Raw
+//! rows keep their exact role until they fold.
+//!
+//! # File permissions
+//!
+//! Provider payloads hold plaintext API keys, so on Unix the
+//! database file is always mode `0600`: a fresh file is created
+//! `0600` whatever the umask, an existing file is re-restricted to
+//! `0600` on open (a looser operator chmod is not preserved — this
+//! is a secrets file), portable snapshot temp files are created
+//! `0600` so the rename lands `0600`, and `-wal`/`-shm`/`-journal`
+//! sidecars are restricted where they exist at open/snapshot time
+//! (SQLite creates later sidecars with the database file's mode).
+//! Restriction is best-effort with a warning on filesystems that
+//! cannot represent it (e.g. FAT portable media); the read-only
+//! store never chmods what it reads.
+//!
+//! # Cost totals
+//!
+//! Every cost total (budget spend, usage metrics, cost breakdown
+//! total and lines, rollup `priced_cost_micros`) sums the same
+//! priced case — `cost_micros` when positive, else 0 — so a
+//! corrupt/legacy negative-cost row can never cancel real spend
+//! or make the totals disagree.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -222,12 +251,30 @@ const PRUNE_MAX_BATCHES: usize = 1_000;
 const PRUNE_WRITER_MAX_BATCHES: usize = 20;
 
 /// Writer-thread prune cadence: hourly, or every this many usage
-/// inserts, whichever comes first. The first check is one interval
-/// (or that many inserts) after open, never at open itself — the
-/// server applies the configured retention right after opening, and
-/// a prune must not race ahead of it with the default.
+/// inserts, whichever comes first.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PRUNE_EVERY_INSERTS: u64 = 1_000;
+
+/// Delay before the writer's *first* prune check after open. Short
+/// — a router restarted more often than hourly (or serving fewer
+/// than [`PRUNE_EVERY_INSERTS`] requests between restarts) must
+/// still prune eventually — but not zero: the server applies the
+/// configured retention synchronously right after opening, and a
+/// prune must not race ahead of it with the default. Embedders
+/// must likewise set retention promptly after open (the server
+/// does, before any traffic).
+const PRUNE_FIRST_DELAY: Duration = Duration::from_secs(60);
+
+/// Distinct named roles retained in the rollup; further roles fold
+/// into [`ROLLUP_OVERFLOW_ROLE`]. Role is client-supplied, so this
+/// is the bound that keeps the rollup key space finite forever.
+/// A legacy rollup already past the cap keeps its existing roles
+/// (they cannot be un-folded) but admits no new named role.
+const MAX_ROLLUP_ROLES: i64 = 64;
+
+/// Rollup bucket for roles beyond [`MAX_ROLLUP_ROLES`]. Reserved:
+/// a client literally sending this role merges into the bucket.
+const ROLLUP_OVERFLOW_ROLE: &str = "__other__";
 
 /// At or below this many raw rows (and with no rollup contribution)
 /// latency percentiles are computed exactly from the samples;
@@ -652,9 +699,125 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 /// two stores in one process flushing the same target would
 /// share.
 fn snapshot_tmp_path(disk_path: &Path) -> PathBuf {
+    sidecar_path(disk_path, &format!(".tmp.{}", unique_suffix()))
+}
+
+/// Process-unique suffix for snapshot temp / sidecar-aside names:
+/// pid alone would collide between two stores in one process.
+fn unique_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    sidecar_path(disk_path, &format!(".tmp.{}.{n}", std::process::id()))
+    format!("{}.{n}", std::process::id())
+}
+
+/// Create `path` as a new empty file, mode `0600` on Unix
+/// whatever the umask (provider payloads hold plaintext API keys;
+/// see the module docs). `create_new`: an existing file is an
+/// error, never a truncation.
+fn create_private_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map(|_| ())
+}
+
+/// Restrict an existing database/sidecar file to `0600` on Unix.
+/// Best-effort with a warning: a filesystem that cannot represent
+/// the mode (FAT portable media) must not refuse the open/flush,
+/// but a silent failure on a normal filesystem would leave API
+/// keys group/world-readable, so it is never silent. A missing
+/// file is fine (sidecars come and go). Non-Unix: no-op — the
+/// platform ACL is the operator's to set.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(
+            path = %path.display(),
+            "could not restrict database file to 0600: {e};              it may hold plaintext API keys"
+        ),
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) {}
+
+/// [`restrict_to_owner`] for a database file and its sidecars.
+fn restrict_database_files(path: &Path) {
+    restrict_to_owner(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        restrict_to_owner(&sidecar_path(path, suffix));
+    }
+}
+
+/// Rename a finished snapshot temp file over `disk_path`,
+/// preserving the target's sidecars until the rename succeeds:
+/// `-wal`/`-shm`/`-journal` move aside first (deleting them
+/// before the rename lost committed WAL data when the rename
+/// then failed), the temp renames in, and only then are the
+/// asides deleted. On rename failure the asides roll back to
+/// their original names. The temp file is left for the caller
+/// to clean up on error.
+fn rename_snapshot_into_place(tmp_path: &Path, disk_path: &Path) -> std::io::Result<()> {
+    let mut asides: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let rollback = |asides: &[(PathBuf, PathBuf)]| {
+        for (original, aside) in asides {
+            // A peer may have recreated the sidecar while it was
+            // aside; renaming over it would lose that peer's WAL
+            // instead. Leave the aside in place and warn.
+            if original.exists() {
+                tracing::warn!(
+                    path = %original.display(),
+                    aside = %aside.display(),
+                    "snapshot sidecar was recreated during a failed rename; \
+                     leaving the aside file in place rather than \
+                     overwriting the new sidecar"
+                );
+                continue;
+            }
+            if let Err(e) = std::fs::rename(aside, original) {
+                tracing::warn!(
+                    path = %original.display(),
+                    aside = %aside.display(),
+                    "could not roll back snapshot sidecar after a failed                      rename: {e}; committed WAL data may be stranded                      in the aside file"
+                );
+            }
+        }
+    };
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let original = sidecar_path(disk_path, suffix);
+        let aside = sidecar_path(disk_path, &format!("{suffix}.aside.{}", unique_suffix()));
+        match std::fs::rename(&original, &aside) {
+            Ok(()) => asides.push((original, aside)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                // A sidecar we cannot move aside might hold
+                // committed data the renamed snapshot would
+                // orphan: abort before touching the target.
+                rollback(&asides);
+                return Err(e);
+            }
+        }
+    }
+    if let Err(e) = std::fs::rename(tmp_path, disk_path) {
+        rollback(&asides);
+        return Err(e);
+    }
+    for (_, aside) in &asides {
+        if let Err(e) = std::fs::remove_file(aside) {
+            tracing::warn!(
+                path = %aside.display(),
+                "could not delete superseded snapshot sidecar: {e}"
+            );
+        }
+    }
+    Ok(())
 }
 
 impl SqliteStore {
@@ -668,7 +831,13 @@ impl SqliteStore {
     /// explicitly (the server already special-cases an empty
     /// configured path before reaching this).
     pub fn open_sync(path: impl AsRef<Path>) -> BackendResult<Self> {
-        let path = path.as_ref();
+        Self::open_sync_inner(path.as_ref(), PRUNE_FIRST_DELAY)
+    }
+
+    /// [`Self::open_sync`] with an explicit first-prune delay, so
+    /// tests can prove the writer prunes soon after open without
+    /// waiting out [`PRUNE_FIRST_DELAY`].
+    fn open_sync_inner(path: &Path, first_prune_delay: Duration) -> BackendResult<Self> {
         if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
             return Err(BackendError::Invalid(
                 "empty database path: pass a file path, or \":memory:\"                  for an explicit in-memory store"
@@ -683,6 +852,18 @@ impl SqliteStore {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| BackendError::Io(format!("{}: {e}", parent.display())))?;
                 }
+            }
+            // A fresh database file is created 0600 before SQLite
+            // opens it, whatever the umask: letting SQLite create
+            // it would leave a window (and, pre-fix, a permanent
+            // state) where the secrets file is group/world
+            // readable. Errors are ignored here — an existing file
+            // (race) is restricted after the schema applies, and a
+            // genuinely uncreatable path errors properly at the
+            // SQLite open below.
+            if matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                let _ = create_private_file(path);
             }
         }
         let conn = rusqlite::Connection::open(path)
@@ -740,6 +921,12 @@ impl SqliteStore {
                 .map_err(|e| BackendError::Query(e.to_string()))?;
         }
         apply_schema(&conn)?;
+        if !is_memory {
+            // 0600 always (see module docs), enforced only after
+            // the schema applied: a refused open (newer schema,
+            // incompatible table) leaves the file exactly as found.
+            restrict_database_files(path);
+        }
 
         let persisted_rates = load_persisted_rates(&conn)?;
         let conn = Arc::new(Mutex::new(conn));
@@ -753,6 +940,7 @@ impl SqliteStore {
             dirty.clone(),
             retention_days.clone(),
             writer_health.clone(),
+            first_prune_delay,
         )?;
 
         Ok(Self {
@@ -930,8 +1118,9 @@ impl SqliteStore {
 
     /// Set the raw-usage retention window. `Some(days)` folds rows
     /// older than `days` into the rollup on the writer thread's
-    /// prune cadence (hourly or every 1,000 inserts); `None` and
-    /// `Some(0)` both mean keep raw rows forever. Whatever is set,
+    /// prune cadence (first check shortly after open — see
+    /// `PRUNE_FIRST_DELAY` — then hourly or every 1,000 inserts);
+    /// `None` and `Some(0)` both mean keep raw rows forever. Whatever is set,
     /// rows younger than 48 hours and the newest 5,000 rows are
     /// never folded. Takes effect at the next prune check — the
     /// server calls this at build and on every config reload, so a
@@ -1060,6 +1249,15 @@ impl SqliteStore {
         // backing up into a larger stale image could leave
         // trailing pages from the old snapshot in the new one.
         remove_tmp(&tmp_path);
+        // The temp snapshot is created 0600 so the rename lands a
+        // 0600 target: letting SQLite create it at the umask mode
+        // stripped an operator's chmod 600 on every flush.
+        if let Err(e) = create_private_file(&tmp_path) {
+            return Err(BackendError::Io(format!(
+                "{}: could not create snapshot temp file: {e}",
+                tmp_path.display()
+            )));
+        }
         let backup_result = (|| -> BackendResult<()> {
             let mut tmp_conn = rusqlite::Connection::open(&tmp_path)
                 .map_err(|e| BackendError::Io(format!("{}: {e}", tmp_path.display())))?;
@@ -1085,6 +1283,9 @@ impl SqliteStore {
             remove_tmp(&tmp_path);
             return Err(e);
         }
+        // Temp sidecars SQLite created during the backup get the
+        // same restriction before anything becomes the database.
+        restrict_database_files(&tmp_path);
         // Fsync the temp snapshot before it becomes the database:
         // the rename alone is atomic against process crashes, but
         // without this a power loss could rename a file whose
@@ -1140,15 +1341,15 @@ impl SqliteStore {
                 }
             }
         }
-        // Remove any stale sidecar files belonging to the old target so the
-        // renamed snapshot is the single source of truth. Appended
-        // to the whole file name (`usage.data-wal`), never derived
-        // from an assumed `.db` extension.
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(sidecar_path(disk_path, suffix));
+        // Rename the snapshot in, moving the old target's
+        // sidecars aside first and deleting them only once the
+        // rename has landed (see `rename_snapshot_into_place`):
+        // deleting them first lost committed WAL data whenever
+        // the rename then failed.
+        if let Err(e) = rename_snapshot_into_place(&tmp_path, disk_path) {
+            remove_tmp(&tmp_path);
+            return Err(BackendError::Io(format!("atomic rename failed: {e}")));
         }
-        std::fs::rename(&tmp_path, disk_path)
-            .map_err(|e| BackendError::Io(format!("atomic rename failed: {e}")))?;
         // The snapshot landed: re-stamp from the new file so the
         // next flush compares against our own state. A capture
         // failure leaves the old baseline in place, so the next
@@ -1503,10 +1704,9 @@ fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdo
                     counted_requests: saturating_u64(r.get::<_, f64>(4)?),
                     prompt_tokens: saturating_u64(r.get::<_, f64>(5)?),
                     completion_tokens: saturating_u64(r.get::<_, f64>(6)?),
-                    cost_micros: saturating_u64(r.get::<_, f64>(7)?),
-                    estimated_rows: saturating_u64(r.get::<_, f64>(8)?),
-                    unpriced_rows: saturating_u64(r.get::<_, f64>(9)?),
-                    priced_cost_micros: saturating_u64(r.get::<_, f64>(10)?),
+                    estimated_rows: saturating_u64(r.get::<_, f64>(7)?),
+                    unpriced_rows: saturating_u64(r.get::<_, f64>(8)?),
+                    priced_cost_micros: saturating_u64(r.get::<_, f64>(9)?),
                 })
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1854,12 +2054,21 @@ impl ReadOnlyStore {
 /// until every sender is dropped, i.e. until the store itself
 /// is gone, whatever runtime opened or later uses the store.
 ///
-/// The writer also owns retention pruning: hourly or every
-/// [`PRUNE_EVERY_INSERTS`] usage inserts it folds expired raw rows
-/// into the rollup (see the module docs). Pruning here — not on a
-/// dashboard read, not at open — keeps it off every latency path;
-/// each batch holds the connection mutex only for its own
-/// transaction, exactly like a write.
+/// The writer also owns retention pruning: first shortly after
+/// open ([`PRUNE_FIRST_DELAY`], so frequent restarts cannot starve
+/// it), then hourly or every [`PRUNE_EVERY_INSERTS`] usage inserts
+/// it folds expired raw rows into the rollup (see the module
+/// docs). Pruning here — not on a dashboard read, not at open —
+/// keeps it off every latency path; each batch holds the
+/// connection mutex only for its own transaction, exactly like a
+/// write.
+///
+/// Known trade (head-of-line blocking): one FIFO writer means a
+/// slow insert (bounded retries against an external lock) or a
+/// prune batch delays later rows and flushes behind it. That is
+/// deliberate — a single writer is what makes flush ordering and
+/// the portable dirty flag exact — and bounded by
+/// [`WRITER_RETRY_DELAYS`] and the writer prune batch cap.
 ///
 /// A failing insert is retried with bounded backoff
 /// ([`WRITER_RETRY_DELAYS`]); a row that still cannot commit is
@@ -1871,6 +2080,7 @@ fn spawn_writer(
     dirty: Arc<AtomicBool>,
     retention_days: Arc<AtomicI64>,
     health: Arc<WriterHealth>,
+    first_prune_delay: Duration,
 ) -> BackendResult<()> {
     std::thread::Builder::new()
         .name("vibe-router-sqlite-writer".into())
@@ -1892,7 +2102,7 @@ fn spawn_writer(
             };
             rt.block_on(async move {
                 let mut inserts_since_prune: u64 = 0;
-                let mut next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
+                let mut next_prune = tokio::time::Instant::now() + first_prune_delay;
                 loop {
                     let wait = next_prune.saturating_duration_since(tokio::time::Instant::now());
                     let msg = match tokio::time::timeout(wait, rx.recv()).await {
@@ -1906,13 +2116,13 @@ fn spawn_writer(
                             // waits out the busy timeout inside
                             // SQLite; the sleeps between attempts
                             // hold no lock.
-                            let mut attempt = write_usage(&conn, &record);
+                            let mut attempt = write_usage(&conn, &dirty, &record);
                             for delay in WRITER_RETRY_DELAYS {
                                 if attempt.is_ok() {
                                     break;
                                 }
                                 tokio::time::sleep(delay).await;
-                                attempt = write_usage(&conn, &record);
+                                attempt = write_usage(&conn, &dirty, &record);
                             }
                             if let Err(e) = attempt {
                                 health.record_drop(format!(
@@ -2336,9 +2546,15 @@ impl StorageBackend for SqliteStore {
         // below 2^53 micros. The upper bound keeps future-dated
         // rows (clock skew, a peer's bad ts) out of today's
         // spend until their time actually arrives.
+        // Priced-case sum, the same case every other cost total
+        // uses (see module docs): a corrupt/legacy negative-cost
+        // row must never cancel real spend and disarm the budget
+        // gate. Still a covering-index scan — the case reads only
+        // `cost_micros`, which rides in `idx_usage_ts_cost`.
         let total: f64 = conn
             .query_row(
-                "SELECT total(cost_micros) FROM usage
+                "SELECT total(CASE WHEN cost_micros > 0 THEN cost_micros ELSE 0 END)
+                 FROM usage
                  WHERE ts >= ?1 AND ts <= ?2",
                 rusqlite::params![since_unix_secs, now_secs()],
                 |r| r.get(0),
@@ -2693,12 +2909,12 @@ struct CostGroup {
     counted_requests: u64,
     prompt_tokens: u64,
     completion_tokens: u64,
-    cost_micros: u64,
     estimated_rows: u64,
     unpriced_rows: u64,
-    /// Cost of priced rows (cost > 0, or a zero-token row): the
-    /// breakdown total. Kept separate from `cost_micros` so the
-    /// total stays exact even for a corrupt negative-cost row.
+    /// Priced-case cost (`cost_micros` when positive, else 0 —
+    /// the same case spend/metrics sum): the breakdown total and
+    /// every line, so a corrupt negative-cost row can neither
+    /// cancel real spend nor make lines disagree with the total.
     priced_cost_micros: u64,
 }
 
@@ -2709,11 +2925,9 @@ const COST_GROUPS_RAW_SQL: &str = "SELECT provider, served_model,
         COALESCE(total(status BETWEEN 200 AND 299), 0),
         COALESCE(total(prompt_tokens), 0),
         COALESCE(total(completion_tokens), 0),
-        COALESCE(total(cost_micros), 0),
         COALESCE(total(usage_estimated != 0), 0),
         COALESCE(total(unpriced != 0), 0),
         COALESCE(total(CASE WHEN cost_micros > 0
-                           OR (prompt_tokens = 0 AND completion_tokens = 0)
                           THEN cost_micros ELSE 0 END), 0)
  FROM usage GROUP BY 1, 2, 3, 4";
 
@@ -2722,7 +2936,6 @@ const COST_GROUPS_ROLLUP_SQL: &str = "SELECT provider, served_model, combo, role
         COALESCE(total(succeeded), 0),
         COALESCE(total(prompt_tokens), 0),
         COALESCE(total(completion_tokens), 0),
-        COALESCE(total(cost_micros), 0),
         COALESCE(total(estimated_rows), 0),
         COALESCE(total(unpriced_rows), 0),
         COALESCE(total(priced_cost_micros), 0)
@@ -2736,7 +2949,7 @@ fn accumulate_group(map: &mut BTreeMap<String, CostLine>, key: &str, group: &Cos
     line.requests = saturating_add_capped(line.requests, group.counted_requests);
     line.prompt_tokens = saturating_add_capped(line.prompt_tokens, group.prompt_tokens);
     line.completion_tokens = saturating_add_capped(line.completion_tokens, group.completion_tokens);
-    line.cost_micros = saturating_add_capped(line.cost_micros, group.cost_micros);
+    line.cost_micros = saturating_add_capped(line.cost_micros, group.priced_cost_micros);
     line.estimated_rows = saturating_add_capped(line.estimated_rows, group.estimated_rows);
 }
 
@@ -2862,7 +3075,8 @@ fn usage_metrics_sql() -> String {
                    COALESCE(total(status >= 400 AND status != 499), 0) AS failed,
                    COALESCE(total(prompt_tokens), 0) AS prompt_tokens,
                    COALESCE(total(completion_tokens), 0) AS completion_tokens,
-                   COALESCE(total(cost_micros), 0) AS cost_micros,
+                   COALESCE(total(CASE WHEN cost_micros > 0
+                                       THEN cost_micros ELSE 0 END), 0) AS cost_micros,
                    COALESCE(total(usage_estimated), 0) AS estimated_sum,
                    COALESCE(total(streamed), 0) AS streamed_sum,
                    COALESCE(total(failovers), 0) AS failovers,
@@ -2874,7 +3088,8 @@ fn usage_metrics_sql() -> String {
             UNION ALL
             SELECT COALESCE(total(requests), 0), COALESCE(total(succeeded), 0),
                    COALESCE(total(failed), 0), COALESCE(total(prompt_tokens), 0),
-                   COALESCE(total(completion_tokens), 0), COALESCE(total(cost_micros), 0),
+                   COALESCE(total(completion_tokens), 0),
+                   COALESCE(total(priced_cost_micros), 0),
                    COALESCE(total(estimated_sum), 0), COALESCE(total(streamed_sum), 0),
                    COALESCE(total(failovers), 0), COALESCE(total(latency_sum_ms), 0),
                    0, COALESCE(total(requests), 0),
@@ -2916,6 +3131,15 @@ fn hist_percentile(hist: &[u64; 24], total: u64, p: f64) -> u64 {
 /// (exclusive). The day is the UTC day start; the double-modulo
 /// keeps even a corrupt pre-1970 `ts` in its true UTC day.
 /// Positional `GROUP BY` groups NULL and `''` combo/role together.
+///
+/// Role cardinality is capped at the fold (see
+/// [`MAX_ROLLUP_ROLES`]): the batch is grouped by exact role
+/// first, then roles already retained in the rollup — plus new
+/// roles, in name order, up to the cap — keep their name and
+/// every further role remaps to [`ROLLUP_OVERFLOW_ROLE`] in an
+/// outer re-aggregation, so counts/costs stay exact while the
+/// rollup key space stays finite however many distinct
+/// client-supplied roles arrive.
 fn prune_fold_sql() -> String {
     // Saturating aggregate for the fold: `total()` (float)
     // clamped into the i64 column range, so folding absurd or
@@ -2944,14 +3168,39 @@ fn prune_fold_sql() -> String {
     };
     let hist = latency_hist_raw_exprs()
         .iter()
-        .map(|expr| {
+        .enumerate()
+        .map(|(i, expr)| {
             // Histogram exprs are COALESCE(total(...), 0) counts;
-            // clamp them into i64 range the same way.
+            // clamp them into i64 range the same way. Aliased so
+            // the outer role-remap aggregation can sum them by name.
             format!(
                 "CAST(MIN(MAX({expr}, -9223372036854775808), \
-                 9223372036854775807) AS INTEGER)"
+                 9223372036854775807) AS INTEGER) AS h{i}"
             )
         })
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Outer re-aggregation over the grouped batch (after the role
+    // remap): saturating sums of the already-saturated group sums.
+    let sum_cols = [
+        "requests",
+        "succeeded",
+        "failed",
+        "prompt_tokens",
+        "completion_tokens",
+        "cost_micros",
+        "priced_cost_micros",
+        "estimated_sum",
+        "estimated_rows",
+        "unpriced_rows",
+        "streamed_sum",
+        "failovers",
+        "latency_sum_ms",
+    ];
+    let outer_sums = sum_cols
+        .iter()
+        .map(|col| sat(col))
+        .chain((0..=LATENCY_BUCKET_BOUNDS_MS.len()).map(|i| sat(&format!("h{i}"))))
         .collect::<Vec<_>>()
         .join(", ");
     let hist_cols = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
@@ -2978,31 +3227,58 @@ fn prune_fold_sql() -> String {
     .collect::<Vec<_>>();
     updates.extend((0..=LATENCY_BUCKET_BOUNDS_MS.len()).map(|i| sat_add(&format!("h{i}"))));
     format!(
-        "INSERT INTO usage_rollup (
+        "WITH grouped AS (
+            SELECT ts - ((ts % 86400) + 86400) % 86400 AS day,
+                   provider, served_model,
+                   COALESCE(combo, '') AS combo,
+                   COALESCE(role, '') AS role,
+                   COUNT(*) AS requests,
+                   {succeeded} AS succeeded,
+                   {failed} AS failed,
+                   {prompt_tokens} AS prompt_tokens,
+                   {completion_tokens} AS completion_tokens,
+                   {cost_micros} AS cost_micros,
+                   {priced_cost_micros} AS priced_cost_micros,
+                   {estimated_sum} AS estimated_sum,
+                   {estimated_rows} AS estimated_rows,
+                   {unpriced_rows} AS unpriced_rows,
+                   {streamed_sum} AS streamed_sum,
+                   {failovers} AS failovers,
+                   {latency_sum_ms} AS latency_sum_ms,
+                   {hist}
+            FROM usage
+            WHERE id IN (SELECT id FROM usage
+                         WHERE ts < ?1 AND id < ?2
+                         ORDER BY ts, id LIMIT {PRUNE_BATCH_ROWS})
+            GROUP BY 1, 2, 3, 4, 5
+         ),
+         existing_roles AS (
+            SELECT DISTINCT role FROM usage_rollup
+            WHERE role != '' AND role != '{ROLLUP_OVERFLOW_ROLE}'
+         ),
+         new_roles AS (
+            SELECT role, ROW_NUMBER() OVER (ORDER BY role) AS rn
+            FROM (SELECT DISTINCT role FROM grouped
+                  WHERE role != '' AND role != '{ROLLUP_OVERFLOW_ROLE}'
+                    AND role NOT IN (SELECT role FROM existing_roles))
+         ),
+         allowed_roles AS (
+            SELECT role FROM new_roles
+            WHERE rn <= MAX(0, {MAX_ROLLUP_ROLES}
+                               - (SELECT COUNT(*) FROM existing_roles))
+         )
+         INSERT INTO usage_rollup (
             day, provider, served_model, combo, role, requests, succeeded,
             failed, prompt_tokens, completion_tokens, cost_micros,
             priced_cost_micros, estimated_sum, estimated_rows, unpriced_rows,
             streamed_sum, failovers, latency_sum_ms, {hist_cols})
-         SELECT ts - ((ts % 86400) + 86400) % 86400,
-                provider, served_model, COALESCE(combo, ''), COALESCE(role, ''),
-                COUNT(*),
-                {succeeded},
-                {failed},
-                {prompt_tokens},
-                {completion_tokens},
-                {cost_micros},
-                {priced_cost_micros},
-                {estimated_sum},
-                {estimated_rows},
-                {unpriced_rows},
-                {streamed_sum},
-                {failovers},
-                {latency_sum_ms},
-                {hist}
-         FROM usage
-         WHERE id IN (SELECT id FROM usage
-                      WHERE ts < ?1 AND id < ?2
-                      ORDER BY ts, id LIMIT {PRUNE_BATCH_ROWS})
+         SELECT day, provider, served_model, combo,
+                CASE WHEN role = '' OR role = '{ROLLUP_OVERFLOW_ROLE}'
+                          OR role IN (SELECT role FROM existing_roles)
+                          OR role IN (SELECT role FROM allowed_roles)
+                     THEN role ELSE '{ROLLUP_OVERFLOW_ROLE}' END,
+                {outer_sums}
+         FROM grouped
          GROUP BY 1, 2, 3, 4, 5
          ON CONFLICT(day, provider, served_model, combo, role)
          DO UPDATE SET {}",
@@ -3013,7 +3289,6 @@ fn prune_fold_sql() -> String {
         completion_tokens = sat("completion_tokens"),
         cost_micros = sat("cost_micros"),
         priced_cost_micros = sat("CASE WHEN cost_micros > 0 \
-                  OR (prompt_tokens = 0 AND completion_tokens = 0) \
                  THEN cost_micros ELSE 0 END"),
         estimated_sum = sat("usage_estimated"),
         estimated_rows = sat("usage_estimated != 0"),
@@ -3358,6 +3633,86 @@ const ADDITIVE_USAGE_COLUMNS: &[(&str, &str, &str)] = &[
 /// indistinguishable in rows written before the stamp existed and
 /// may be counted — that ambiguity is inherent to the old rows, and
 /// the stamp bounds it to the one migration pass.
+/// `usage.id` must be a rowid alias: inserts omit `id` and rely on
+/// SQLite assigning it, and `recent`/prune order by it. Affinity
+/// and primary-key checks alone pass three traps that are *not*
+/// aliases — `INT PRIMARY KEY` (only the exact type `INTEGER`
+/// aliases), inline `INTEGER PRIMARY KEY DESC` (the DESC quirk),
+/// and `WITHOUT ROWID` — under which inserts store NULL ids (or
+/// fail NOT NULL) and recent/prune break forever. Validate the
+/// exact declared type plus the DDL traps. (A table-level
+/// `PRIMARY KEY (id DESC)` *is* an alias and stays accepted.)
+fn validate_usage_rowid_alias(ddl: Option<&str>, columns: &[ColumnInfo]) -> BackendResult<()> {
+    let reject = |why: String| {
+        Err(BackendError::Query(format!(
+            "incompatible database schema: `usage.id` must be declared \
+             exactly `INTEGER PRIMARY KEY` (a rowid alias) in a rowid \
+             table — {why}; refusing to open rather than lose writes"
+        )))
+    };
+    let Some(id) = columns.iter().find(|c| c.name == "id") else {
+        return reject("the column is missing".into());
+    };
+    if !id.declared_type.trim().eq_ignore_ascii_case("INTEGER") {
+        return reject(format!("it is declared `{}`", id.declared_type.trim()));
+    }
+    let Some(ddl) = ddl else {
+        return reject("the table DDL is unavailable to verify".into());
+    };
+    // Tokenize identifiers/keywords, dropping quoting and
+    // punctuation, for the WITHOUT ROWID check.
+    let tokens: Vec<String> = ddl
+        .to_ascii_uppercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tokens
+        .windows(2)
+        .any(|pair| pair[0] == "WITHOUT" && pair[1] == "ROWID")
+    {
+        return reject("the table is WITHOUT ROWID".into());
+    }
+    // Inline DESC on the id column definition: split the column
+    // list at top-level commas and inspect the `id` segment.
+    if let (Some(open), Some(close)) = (ddl.find('('), ddl.rfind(')')) {
+        if open < close {
+            let mut depth = 0i32;
+            let mut segment = String::new();
+            let mut segments = Vec::new();
+            for c in ddl[open + 1..close].chars() {
+                match c {
+                    '(' => {
+                        depth += 1;
+                        segment.push(c);
+                    }
+                    ')' => {
+                        depth -= 1;
+                        segment.push(c);
+                    }
+                    ',' if depth == 0 => segments.push(std::mem::take(&mut segment)),
+                    _ => segment.push(c),
+                }
+            }
+            segments.push(segment);
+            for segment in segments {
+                let seg_tokens: Vec<String> = segment
+                    .to_ascii_uppercase()
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if seg_tokens.first().is_some_and(|t| t == "ID")
+                    && seg_tokens.iter().any(|t| t == "DESC")
+                {
+                    return reject("it is declared with DESC".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
     let version = check_schema_version(conn)?;
 
@@ -3366,15 +3721,15 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
         // A view (or index/trigger) squatting on the table name:
         // CREATE TABLE IF NOT EXISTS no-ops over it and every
         // write then fails. Name it at open instead.
-        let object_type: Option<String> = conn
+        let (object_type, object_sql): (Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT type FROM sqlite_master WHERE name = ?1",
+                "SELECT type, sql FROM sqlite_master WHERE name = ?1",
                 [table],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map(Some)
+            .map(|(ty, sql)| (Some(ty), sql))
             .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                rusqlite::Error::QueryReturnedNoRows => Ok((None, None)),
                 other => Err(other),
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -3450,6 +3805,9 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
                 actual_pk.join(", "),
                 expected_pk.join(", ")
             )));
+        }
+        if table == "usage" {
+            validate_usage_rowid_alias(object_sql.as_deref(), &columns)?;
         }
         // An unknown NOT NULL column with no default (e.g. from a
         // newer schema sharing this file) would reject every
@@ -3547,7 +3905,18 @@ fn existing_combo(conn: &rusqlite::Connection, name: &str) -> Option<Combo> {
     serde_json::from_str(&payload).ok()
 }
 
-fn write_usage(conn: &Arc<Mutex<rusqlite::Connection>>, record: &UsageRecord) -> BackendResult<()> {
+/// Insert one usage row, marking the store dirty *after* the
+/// commit. The enqueue-side marks in `append`/`record_usage` are
+/// not sufficient for portable mode: `flush_to_disk` clears dirty
+/// before its backup, so a row inserted after that snapshot was
+/// taken would never be re-snapshotted unless the insert itself
+/// re-marks dirty. A failed insert does not mark — the drop is
+/// surfaced through [`WriterHealth`] instead.
+fn write_usage(
+    conn: &Arc<Mutex<rusqlite::Connection>>,
+    dirty: &AtomicBool,
+    record: &UsageRecord,
+) -> BackendResult<()> {
     let c = conn.lock();
     c.execute(
         "INSERT INTO usage (ts, requested_model, served_model, provider, combo, status,
@@ -3575,6 +3944,7 @@ fn write_usage(conn: &Arc<Mutex<rusqlite::Connection>>, record: &UsageRecord) ->
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
+    dirty.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -4102,7 +4472,7 @@ mod tests {
         let mut rec = priced_record("paid", "paid/m");
         rec.ts = now_secs();
         rec.cost_micros = u64::MAX;
-        write_usage(&store.conn, &rec).unwrap();
+        write_usage(&store.conn, &store.dirty, &rec).unwrap();
         assert_eq!(
             store.get_spend_micros_since(0).await.unwrap(),
             i64::MAX as u64
@@ -4944,7 +5314,8 @@ mod tests {
         let mut stmt = conn
             .prepare(
                 "EXPLAIN QUERY PLAN
-                 SELECT total(cost_micros) FROM usage
+                 SELECT total(CASE WHEN cost_micros > 0 THEN cost_micros ELSE 0 END)
+                 FROM usage
                  WHERE ts >= 0 AND ts <= 9999999999",
             )
             .unwrap();
@@ -6547,5 +6918,311 @@ mod tests {
         let metrics = store.get_usage_metrics().await.unwrap();
         assert_eq!(metrics.requests, 6000);
         assert_eq!(metrics.total_cost_micros, i64::MAX as u64);
+    }
+    // ---- storage audit fix batch regressions ----
+
+    fn insert_cost_row(
+        store: &SqliteStore,
+        ts: i64,
+        cost_micros: i64,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        role: Option<&str>,
+    ) {
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO usage (ts, requested_model, served_model, provider, combo,
+                    status, streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros, role, cached, error_code, unpriced)
+                 VALUES (?1, 'p/m', 'p/m', 'p', NULL, 200, 0, ?2, ?3, 0, 10, 0, ?4, ?5,
+                         0, NULL, 0)",
+                rusqlite::params![ts, prompt_tokens, completion_tokens, cost_micros, role],
+            )
+            .unwrap();
+    }
+
+    fn insert_filler_rows(store: &SqliteStore, ts: i64, count: i64) {
+        store
+            .conn
+            .lock()
+            .execute(
+                "WITH RECURSIVE seq(n) AS (
+                     SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?2
+                 )
+                 INSERT INTO usage (ts, requested_model, served_model, provider, combo,
+                     status, streamed, prompt_tokens, completion_tokens, usage_estimated,
+                     latency_ms, failovers, cost_micros, role, cached, error_code, unpriced)
+                 SELECT ?1, 'p/m', 'p/m', 'p', NULL, 200, 0, 1, 1, 0, 10, 0, 0,
+                        NULL, 0, NULL, 0
+                 FROM seq",
+                rusqlite::params![ts, count],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_writer_insert_marks_dirty_after_commit() {
+        // MED1: append/record_usage mark dirty *before* enqueue and
+        // flush_to_disk clears it before the backup, so a row the
+        // writer inserts after the snapshot was taken must re-mark
+        // dirty itself or it is never re-snapshotted.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.dirty.store(false, Ordering::Relaxed);
+        write_usage(&store.conn, &store.dirty, &record("m")).unwrap();
+        assert!(
+            store.is_dirty(),
+            "a committed usage insert must mark the store dirty"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_database_files_are_owner_only() {
+        // MED2: provider payloads hold plaintext API keys, so the
+        // database file (fresh, pre-existing, and portable snapshot
+        // alike) is 0600 regardless of umask or a prior chmod.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let (path, dir) = temp_db("audit-perms");
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{path}{suffix}")).ok();
+        }
+        let store = SqliteStore::open(&path).await.unwrap();
+        store.append(record("m"));
+        store.flush().await.unwrap();
+        assert_eq!(mode(Path::new(&path)), 0o600, "fresh database is 0600");
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = format!("{path}{suffix}");
+            if Path::new(&sidecar).exists() {
+                assert_eq!(mode(Path::new(&sidecar)), 0o600, "{suffix} is 0600");
+            }
+        }
+        // An operator-loosened (or pre-fix created) file is
+        // re-restricted on open: 0600 always for a secrets file.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(mode(Path::new(&path)), 0o600, "reopen re-restricts to 0600");
+        drop(reopened);
+        drop(store);
+
+        // Portable snapshot: the rename must not strip protection —
+        // flushing over a 0644 target lands a 0600 file.
+        let target = dir.join("snapshot.db");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mem = SqliteStore::open_in_memory().await.unwrap();
+        mem.append(record("m"));
+        mem.flush().await.unwrap();
+        mem.flush_to_disk(&target).unwrap();
+        assert_eq!(mode(&target), 0o600, "snapshot target is 0600");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_negative_legacy_cost_never_offsets_spend() {
+        // MED3: a corrupt/legacy negative cost row must not cancel
+        // real spend in any total — spend, metrics, breakdown total
+        // and breakdown lines all agree, before and after the rows
+        // fold into the rollup.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let old = now - 100 * 86_400;
+        insert_cost_row(&store, old, 1_000, 10, 5, None);
+        insert_cost_row(&store, old, -400, 10, 5, None);
+        insert_cost_row(&store, old, -300, 0, 0, None);
+        insert_cost_row(&store, old, 200, 0, 0, None);
+        insert_filler_rows(&store, now, 5_000);
+
+        assert_eq!(store.get_spend_micros_since(0).await.unwrap(), 1_200);
+        assert_eq!(
+            store.get_usage_metrics().await.unwrap().total_cost_micros,
+            1_200
+        );
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.total_micros, 1_200);
+        assert_eq!(breakdown.by_provider["p"].cost_micros, 1_200);
+
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 4);
+        assert_eq!(
+            store.get_usage_metrics().await.unwrap().total_cost_micros,
+            1_200,
+            "metrics total unchanged by the fold"
+        );
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.total_micros, 1_200);
+        assert_eq!(breakdown.by_provider["p"].cost_micros, 1_200);
+    }
+
+    #[tokio::test]
+    async fn audit_failed_snapshot_rename_preserves_target_sidecars() {
+        // LOW6: the snapshot rename must not delete the target's
+        // -wal/-shm before it succeeds — a failed rename would lose
+        // committed WAL data. Sidecars move aside and roll back.
+        let dir = std::env::temp_dir().join(format!(
+            "vr-audit-rename-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Target is a directory: renaming a file over it fails.
+        let target = dir.join("target.db");
+        std::fs::create_dir_all(&target).unwrap();
+        let wal = dir.join("target.db-wal");
+        let shm = dir.join("target.db-shm");
+        std::fs::write(&wal, b"committed-wal").unwrap();
+        std::fs::write(&shm, b"shm-index").unwrap();
+
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.append(record("m"));
+        store.flush().await.unwrap();
+        assert!(store.flush_to_disk(&target).is_err());
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"committed-wal",
+            "failed rename must not lose the target WAL"
+        );
+        assert_eq!(std::fs::read(&shm).unwrap(), b"shm-index");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_usage_id_must_be_rowid_alias() {
+        // LOW7: `INT PRIMARY KEY`, `INTEGER PRIMARY KEY DESC`, and
+        // WITHOUT ROWID are not rowid aliases — inserts omitting id
+        // store NULL (or fail), breaking recent()/prune forever.
+        // Open must refuse them, naming the rowid-alias requirement.
+        let columns = |id_ddl: &str| {
+            format!(
+                "{id_ddl}, ts INTEGER NOT NULL, requested_model TEXT NOT NULL,
+                 served_model TEXT NOT NULL, provider TEXT NOT NULL, combo TEXT,
+                 status INTEGER NOT NULL, streamed INTEGER NOT NULL,
+                 prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                 usage_estimated INTEGER NOT NULL, latency_ms INTEGER NOT NULL,
+                 failovers INTEGER NOT NULL, cost_micros INTEGER NOT NULL DEFAULT 0,
+                 role TEXT, cached INTEGER NOT NULL DEFAULT 0, error_code TEXT,
+                 unpriced INTEGER NOT NULL DEFAULT 0"
+            )
+        };
+        for (name, ddl) in [
+            (
+                "audit-int-pk",
+                format!("CREATE TABLE usage ({});", columns("id INT PRIMARY KEY")),
+            ),
+            (
+                "audit-int-pk-desc",
+                format!(
+                    "CREATE TABLE usage ({});",
+                    columns("id INTEGER PRIMARY KEY DESC")
+                ),
+            ),
+            (
+                "audit-without-rowid",
+                format!(
+                    "CREATE TABLE usage ({}) WITHOUT ROWID;",
+                    columns("id INTEGER PRIMARY KEY")
+                ),
+            ),
+        ] {
+            let (path, dir) = temp_db(name);
+            raw_fixture(&path, &ddl);
+            let err = SqliteStore::open_sync(&path)
+                .err()
+                .unwrap_or_else(|| panic!("open must reject {name}"));
+            assert!(
+                err.to_string().contains("rowid"),
+                "{name}: error names the rowid-alias requirement: {err}"
+            );
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_rollup_role_cardinality_is_capped() {
+        // LOW9a: role is client-supplied (x-vibe-role); folding must
+        // not retain unbounded distinct roles in the rollup forever.
+        // Beyond the cap, roles fold into the __other__ bucket and
+        // every count/cost stays exact.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let old = now - 100 * 86_400;
+        for i in 0..100 {
+            insert_cost_row(&store, old, 10, 1, 1, Some(&format!("role-{i:03}")));
+        }
+        insert_filler_rows(&store, now, 5_000);
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 100);
+
+        let (distinct, other_requests, total_requests): (i64, i64, i64) = {
+            let conn = store.conn.lock();
+            conn.query_row(
+                "SELECT COUNT(DISTINCT role),
+                        COALESCE(SUM(CASE WHEN role = '__other__' THEN requests END), 0),
+                        COALESCE(SUM(requests), 0)
+                 FROM usage_rollup",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(total_requests, 100, "no folded row is lost");
+        assert!(
+            distinct <= 65,
+            "rollup retains at most 64 named roles + __other__, got {distinct}"
+        );
+        assert_eq!(other_requests, 36, "overflow roles fold into __other__");
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.total_micros, 1_000);
+        assert_eq!(breakdown.by_role["__other__"].cost_micros, 360);
+        assert_eq!(store.get_usage_metrics().await.unwrap().requests, 5_100);
+    }
+
+    #[tokio::test]
+    async fn audit_first_prune_check_runs_soon_after_open() {
+        // MED4: the first prune check used to be open+1h (or 1,000
+        // inserts), so a frequently restarted quiet router might
+        // never prune. It is now PRUNE_FIRST_DELAY after open —
+        // still after the server synchronously applies config
+        // retention — proven here with an injected short delay.
+        assert_eq!(PRUNE_FIRST_DELAY, Duration::from_secs(60));
+        let (path, dir) = temp_db("audit-first-prune");
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::remove_file(format!("{path}{suffix}")).ok();
+        }
+        let now = now_secs();
+        {
+            let seed = SqliteStore::open_sync(&path).unwrap();
+            insert_cost_row(&seed, now - 100 * 86_400, 10, 1, 1, None);
+            insert_filler_rows(&seed, now, 5_000);
+            seed.flush().await.unwrap();
+        }
+        let store =
+            SqliteStore::open_sync_inner(Path::new(&path), Duration::from_millis(50)).unwrap();
+        store.set_usage_retention_days(Some(90));
+        // Poll for the writer's first prune to fold the expired row.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let rollup_requests: i64 = store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT COALESCE(SUM(requests), 0) FROM usage_rollup",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if rollup_requests == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first prune check did not fold the expired row soon after open"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(store.totals().unwrap().requests, 5_001);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

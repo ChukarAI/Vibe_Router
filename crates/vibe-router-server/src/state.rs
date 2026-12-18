@@ -904,9 +904,10 @@ impl AppState {
             Arc::new(SqliteStore::open_sync(path).map_err(|e| e.to_string())?)
         };
         // Raw-usage retention from config (absent = the storage
-        // default of 90 days; 0 = keep forever). Applied before any
-        // traffic: the writer's first prune check is an hour (or
-        // 1,000 inserts) after open, so it never races this.
+        // default of 90 days; 0 = keep forever). Applied
+        // synchronously right after open, before any traffic: the
+        // writer's first prune check is shortly after open (60s),
+        // so it never races this.
         sqlite.set_usage_retention_days(Some(
             cfg.storage
                 .usage_retention_days

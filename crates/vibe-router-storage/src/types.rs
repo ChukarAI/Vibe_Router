@@ -491,13 +491,18 @@ impl Rates {
         }
     }
 
-    /// Cost in micro-dollars for a request.
+    /// Cost in micro-dollars for a request, rounded to the
+    /// nearest micro (half up) over the *combined* prompt +
+    /// completion numerator. Flooring each side separately priced
+    /// tiny requests at 0 while counting them priced; a combined
+    /// cost below half a micro still rounds to 0 — integer micros
+    /// cannot represent it, and the row is priced, not unpriced.
     pub fn cost_micros(&self, prompt_tokens: u32, completion_tokens: u32) -> u64 {
         // Work in u128: `tokens * rate` overflows u64 for absurd token counts,
         // and a router must not panic on a hostile upstream's usage report.
-        let p = (prompt_tokens as u128 * self.prompt_micros as u128) / 1_000_000;
-        let c = (completion_tokens as u128 * self.completion_micros as u128) / 1_000_000;
-        let total = p + c;
+        let numerator = prompt_tokens as u128 * self.prompt_micros as u128
+            + completion_tokens as u128 * self.completion_micros as u128;
+        let total = (numerator + 500_000) / 1_000_000;
         total.min(u64::MAX as u128) as u64
     }
 
@@ -693,9 +698,9 @@ mod tests {
         assert_eq!(r.cost_micros(1_000_000, 0), 1_000_000);
         assert_eq!(r.cost_micros(0, 1_000_000), 2_000_000);
         assert_eq!(r.cost_micros(500_000, 500_000), 1_500_000);
-        // Sub-million requests still cost real money: the u128 intermediate
-        // means we round to the nearest micro-dollar instead of truncating a
-        // small request to zero.
+        // Sub-million requests still cost real money: the combined
+        // numerator rounds to the nearest micro-dollar instead of
+        // truncating a small request to zero.
         assert_eq!(r.cost_micros(1, 1), 3);
     }
 
@@ -708,5 +713,37 @@ mod tests {
         // Would overflow u64 if computed naively; must saturate instead.
         let cost = r.cost_micros(u32::MAX, u32::MAX);
         assert!(cost > 0);
+    }
+
+    #[test]
+    fn rate_cost_rounds_combined_sides_to_nearest_micro() {
+        // LOW5: flooring each side separately priced tiny requests
+        // at 0 while counting them priced. The combined numerator
+        // rounds to the nearest micro-dollar (half up).
+        let r = Rates {
+            prompt_micros: 400_000,
+            completion_micros: 400_000,
+        };
+        // Each side alone is 0.4 micros (floored to 0 before);
+        // combined 0.8 rounds to 1.
+        assert_eq!(r.cost_micros(1, 1), 1);
+        // Exactly half a micro rounds up; below half stays 0
+        // (integer micros cannot represent it).
+        let half = Rates {
+            prompt_micros: 500_000,
+            completion_micros: 0,
+        };
+        assert_eq!(half.cost_micros(1, 0), 1);
+        let under = Rates {
+            prompt_micros: 499_999,
+            completion_micros: 0,
+        };
+        assert_eq!(under.cost_micros(1, 0), 0);
+        // Rounding never inflates an exact price.
+        let exact = Rates {
+            prompt_micros: 1_000_000,
+            completion_micros: 2_000_000,
+        };
+        assert_eq!(exact.cost_micros(3, 7), 17);
     }
 }
