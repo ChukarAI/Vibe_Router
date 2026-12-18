@@ -2236,6 +2236,20 @@ impl StorageBackend for SqliteStore {
         Ok(())
     }
 
+    async fn delete_catalog_snapshot(&self) -> BackendResult<()> {
+        let changed = {
+            let conn = self.conn.lock();
+            conn.execute("DELETE FROM catalog_snapshot WHERE id = 1", [])
+                .map_err(|e| BackendError::Query(e.to_string()))?
+        };
+        if changed > 0 {
+            // Portable mode must drop the catalog row on disk too,
+            // or the deleted snapshot resurrects on restart.
+            self.mark_dirty();
+        }
+        Ok(())
+    }
+
     async fn sync_to_disk(&self, path: &str) -> BackendResult<()> {
         self.flush().await;
         self.flush_to_disk(path)
@@ -4833,6 +4847,34 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn catalog_snapshot_delete_removes_row_and_is_idempotent() {
+        // The over-cap snapshot path deletes the prior row so a
+        // restart cannot replay it and resurrect delisted
+        // providers; deleting with no row saved is a no-op.
+        let (path, dir) = temp_db("catalog-snapshot-delete");
+        let store = SqliteStore::open(&path).await.unwrap();
+        store.delete_catalog_snapshot().await.unwrap();
+        assert_eq!(store.get_catalog_snapshot().await.unwrap(), None);
+        let snap = CatalogSnapshot {
+            url: "https://feed.example/catalog.json".to_string(),
+            generated_at: Some(1_700_000_000),
+            saved_at: 1_700_000_100,
+            payload: "{\"providers\":[]}".to_string(),
+        };
+        store.save_catalog_snapshot(&snap).await.unwrap();
+        assert!(store.get_catalog_snapshot().await.unwrap().is_some());
+        store.delete_catalog_snapshot().await.unwrap();
+        assert!(store.is_dirty(), "portable mode must flush the deletion");
+        assert_eq!(store.get_catalog_snapshot().await.unwrap(), None);
+        store.delete_catalog_snapshot().await.unwrap();
+        drop(store);
+        // The deletion survives reopen: restart replay is empty.
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(reopened.get_catalog_snapshot().await.unwrap(), None);
         std::fs::remove_dir_all(dir).ok();
     }
 

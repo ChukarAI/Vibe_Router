@@ -148,6 +148,17 @@ pub trait StorageBackend: Send + Sync {
         Ok(())
     }
 
+    /// Delete the persisted remote-catalog snapshot, if any.
+    /// Idempotent: deleting when no snapshot is saved succeeds.
+    /// Called when the live snapshot grows over its payload cap
+    /// and cannot be saved — leaving the previous row in place
+    /// would let a restart replay it and resurrect providers
+    /// the live catalog has since delisted. Default: no-op,
+    /// matching [`Self::get_catalog_snapshot`].
+    async fn delete_catalog_snapshot(&self) -> BackendResult<()> {
+        Ok(())
+    }
+
     /// Sync in-memory state to disk (for RAM-first zero-wear portable mode).
     async fn sync_to_disk(&self, _path: &str) -> BackendResult<()> {
         Ok(())

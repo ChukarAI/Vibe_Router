@@ -15,7 +15,13 @@
 //!   * **Stale entries are removed** when they disappear from a
 //!     collection explicitly present in the feed; an absent
 //!     collection retains its previous contribution (see
-//!     [`CatalogTracked`]).
+//!     [`CatalogTracked`]). A collection truncated at its count
+//!     cap is present for additions/refresh but absent for
+//!     deletions: entries in the truncated tail are retained, not
+//!     delisted, and a provider whose nested model list was cut
+//!     by the shared model budget keeps its previous registration
+//!     or overlay whole instead of being replaced by the partial
+//!     list.
 //!   * **Operator takeover ends catalog ownership.** Refresh,
 //!     deregistration, and keyless overwrite apply only while a
 //!     registration is still in anonymous catalog shape (no auth,
@@ -68,8 +74,11 @@ pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 /// per-collection snapshot can exceed one feed body (collections
 /// retained across partial feeds accumulate), so it gets its own,
 /// larger bound: over it, saving is skipped with a warning and
-/// the next restart simply starts from the first fetch again —
-/// never a truncated, half-replayable payload. The storage
+/// the caller deletes any previously saved snapshot, so the
+/// next restart simply starts from the first fetch again —
+/// never a truncated, half-replayable payload, and never a
+/// stale row resurrecting providers the live catalog has since
+/// delisted. The storage
 /// crate's load-side cap is the same value; a CLI test pins the
 /// two together so they cannot drift.
 pub const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
@@ -779,8 +788,24 @@ impl CatalogTracked {
     /// [`MAX_SNAPSHOT_PAYLOAD_BYTES`], in which case saving is
     /// skipped (with a warning) rather than persisting a
     /// truncated document that would replay as a partial feed
-    /// and deregister the rest.
+    /// and deregister the rest. Callers persisting the snapshot
+    /// should use [`CatalogTracked::snapshot_payload_checked`]:
+    /// the over-cap case must delete any previously saved
+    /// snapshot, or a restart would replay the stale row and
+    /// resurrect providers delisted since it was saved.
     pub fn snapshot_payload(&self, url: &str) -> Option<String> {
+        match self.snapshot_payload_checked(url) {
+            CatalogSnapshotPayload::Payload(payload) => Some(payload),
+            CatalogSnapshotPayload::NothingApplied | CatalogSnapshotPayload::OverCap => None,
+        }
+    }
+
+    /// [`CatalogTracked::snapshot_payload`] with the two `None`
+    /// cases distinguished: nothing applied yet (leave any saved
+    /// snapshot alone) versus over the payload cap (the caller
+    /// must delete the saved snapshot — see
+    /// [`CatalogSnapshotPayload::OverCap`]).
+    pub fn snapshot_payload_checked(&self, url: &str) -> CatalogSnapshotPayload {
         // Assembled by concatenation from the serialized retained
         // collections, in the sorted key order the previous
         // `serde_json::Map` assembly produced, so payload bytes
@@ -810,7 +835,7 @@ impl CatalogTracked {
             && self.snapshot_keyless_endpoints.is_none()
             && self.snapshot_providers_catalog.is_none()
         {
-            return None;
+            return CatalogSnapshotPayload::NothingApplied;
         }
         let url_json = serde_json::Value::String(url.to_string()).to_string();
         let mut payload = String::from("{");
@@ -839,10 +864,27 @@ impl CatalogTracked {
                 cap = MAX_SNAPSHOT_PAYLOAD_BYTES,
                 "catalog snapshot exceeds payload cap; skipping save"
             );
-            return None;
+            return CatalogSnapshotPayload::OverCap;
         }
-        Some(payload)
+        CatalogSnapshotPayload::Payload(payload)
     }
+}
+
+/// Outcome of assembling a replayable catalog snapshot payload
+/// (see [`CatalogTracked::snapshot_payload_checked`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogSnapshotPayload {
+    /// No collection has been applied yet: nothing to save, and
+    /// any previously saved snapshot is left alone.
+    NothingApplied,
+    /// A replayable payload within the cap: save it.
+    Payload(String),
+    /// The assembled payload exceeds
+    /// [`MAX_SNAPSHOT_PAYLOAD_BYTES`]: saving is skipped, and
+    /// the caller must delete any previously saved snapshot so a
+    /// restart starts from the first fetch instead of replaying
+    /// a stale row that resurrects delisted providers.
+    OverCap,
 }
 
 /// The shape of a catalog-owned anonymous registration: no auth, no
@@ -867,7 +909,11 @@ fn is_anonymous_catalog_shape(p: &ConfigProvider) -> bool {
 /// contribution untouched; an explicitly present empty collection
 /// authorizes its cleanup. A malformed entry with a readable id
 /// counts as present for cleanup purposes: its previous registration
-/// is kept rather than deregistered for a parse error.
+/// is kept rather than deregistered for a parse error. A collection
+/// truncated at its count cap is present for additions/refresh but
+/// absent for deletions: tail entries are retained, not delisted,
+/// and a provider whose nested model list was cut by the shared
+/// model budget keeps its previous registration or overlay whole.
 ///
 /// The reconcile body runs as one registry batch: readers keep the
 /// pre-sync snapshot until the whole sync publishes atomically (one
@@ -1037,38 +1083,58 @@ async fn apply_catalog_doc(
         parse_entries(doc, "keyless_endpoints", &["name"]);
     let (mut providers_catalog, malformed_catalog) =
         parse_entries(doc, "providers_catalog", &["provider_id"]);
-    truncate_logged(&mut providers, MAX_FEED_PROVIDERS, "providers");
-    truncate_logged(
+    // Truncation is recorded per collection: a truncated
+    // collection is present for additions/refresh but absent
+    // for deletions, so its tail entries are retained rather
+    // than delisted (stale cleanup, overlay removal, and
+    // daily-free candidates all key off these flags below).
+    let providers_truncated = truncate_logged(&mut providers, MAX_FEED_PROVIDERS, "providers");
+    let providers_catalog_truncated = truncate_logged(
         &mut providers_catalog,
         MAX_FEED_PROVIDERS,
         "providers_catalog",
     );
-    truncate_logged(
+    let keyless_truncated = truncate_logged(
         &mut keyless_endpoints,
         MAX_FEED_PROVIDERS,
         "keyless_endpoints",
     );
-    truncate_logged(&mut provider_models, MAX_FEED_MODELS, "provider_models");
-    // One shared model budget across every collection.
+    let provider_models_truncated =
+        truncate_logged(&mut provider_models, MAX_FEED_MODELS, "provider_models");
+    // One shared model budget across every collection. The cut
+    // flags are parallel to each collection: a provider whose
+    // nested model list was cut keeps its previous registration
+    // or overlay whole (the partial list never replaces it).
     let mut model_budget = MAX_FEED_MODELS;
-    cap_nested_models(
+    let providers_models_cut = cap_nested_models(
         &mut providers,
         &mut model_budget,
         "providers",
         |p: &mut CatalogProvider| &mut p.models,
     );
-    cap_nested_models(
+    let catalog_models_cut = cap_nested_models(
         &mut providers_catalog,
         &mut model_budget,
         "providers_catalog",
         |p: &mut RadarCatalogProvider| &mut p.models,
     );
-    cap_nested_models(
+    let keyless_models_cut = cap_nested_models(
         &mut keyless_endpoints,
         &mut model_budget,
         "keyless_endpoints",
         |e: &mut RadarKeylessEndpoint| &mut e.models,
     );
+    let mut daily_free_chain: Vec<String> = doc
+        .get("daily_free_chain")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let chain_truncated =
+        truncate_logged(&mut daily_free_chain, MAX_FEED_CHAIN, "daily_free_chain");
     let catalog = RemoteCatalog {
         updated_at: doc
             .get("updated_at")
@@ -1078,18 +1144,7 @@ async fn apply_catalog_doc(
         provider_models,
         keyless_endpoints,
         providers_catalog,
-        daily_free_chain: doc
-            .get("daily_free_chain")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                let mut chain: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
-                truncate_logged(&mut chain, MAX_FEED_CHAIN, "daily_free_chain");
-                chain
-            })
-            .unwrap_or_default(),
+        daily_free_chain,
     };
 
     // Per-source contributions: fresh for present collections,
@@ -1099,21 +1154,39 @@ async fn apply_catalog_doc(
     } else {
         tracked.legacy_overlays.clone()
     };
-    let mut provider_model_overlays: HashMap<String, Vec<ModelSpec>> = if provider_models_present {
-        HashMap::new()
-    } else {
-        tracked.provider_model_overlays.clone()
-    };
+    // Truncated provider_models retains the previous overlay
+    // until the fresh (merged-with-tail) specs replace it below;
+    // if OpenRouter turns out not to persist, the retained
+    // overlay survives this sync instead of being delisted.
+    let mut provider_model_overlays: HashMap<String, Vec<ModelSpec>> =
+        if provider_models_present && !provider_models_truncated {
+            HashMap::new()
+        } else {
+            tracked.provider_model_overlays.clone()
+        };
     let mut catalog_overlays: HashMap<String, Vec<ModelSpec>> = if providers_catalog_present {
         HashMap::new()
     } else {
         tracked.catalog_overlays.clone()
     };
-    let daily_chain: Vec<String> = if daily_chain_present {
+    let mut daily_chain: Vec<String> = if daily_chain_present {
         catalog.daily_free_chain.clone()
     } else {
         tracked.daily_chain.clone()
     };
+    if chain_truncated {
+        // Tail members were stated, just past the cap: retain
+        // previous members the truncated head does not list
+        // instead of dropping them from daily-free.
+        let fresh: HashSet<&str> = daily_chain.iter().map(String::as_str).collect();
+        let retained: Vec<String> = tracked
+            .daily_chain
+            .iter()
+            .filter(|entry| !fresh.contains(entry.as_str()))
+            .cloned()
+            .collect();
+        daily_chain.extend(retained);
+    }
     let mut daily_provider_models: Vec<String> = if provider_models_present {
         Vec::new()
     } else {
@@ -1163,7 +1236,7 @@ async fn apply_catalog_doc(
     let batch = registry.batch();
 
     let mut seen_providers: HashSet<String> = HashSet::new();
-    for cp in &catalog.providers {
+    for (cp_index, cp) in catalog.providers.iter().enumerate() {
         // Same id rule as providers_catalog: empty, padded, or
         // `/`-carrying ids break the provider/model namespace.
         if cp.id.trim().is_empty() || cp.id != cp.id.trim() || cp.id.contains('/') {
@@ -1216,6 +1289,37 @@ async fn apply_catalog_doc(
                 "catalog provider skipped: disabled by operator"
             );
             continue;
+        }
+        if providers_models_cut[cp_index] {
+            // The shared model budget cut this provider's model
+            // list: the partial list must not replace the
+            // previous registration or overlay (that delisted
+            // the cut models). An existing provider keeps its
+            // previous state whole; a new provider cut to no
+            // models does not register as a model-less
+            // passthrough. A new provider with a partial list
+            // still registers — an addition delists nothing.
+            if existing.is_some() {
+                protected_legacy.insert(cp.id.clone());
+                if let Some(specs) = tracked.legacy_overlays.get(&cp.id) {
+                    legacy_overlays
+                        .entry(cp.id.clone())
+                        .or_default()
+                        .extend(specs.iter().cloned());
+                }
+                if !is_file
+                    && runtime_existing
+                        .as_deref()
+                        .is_some_and(|p| !is_anonymous_catalog_shape(p))
+                {
+                    untracked.insert(cp.id.clone());
+                }
+                current.insert(cp.id.clone());
+                continue;
+            }
+            if cp.models.is_empty() {
+                continue;
+            }
         }
         match existing {
             Some(_) if owned_anonymous => {
@@ -1365,15 +1469,40 @@ async fn apply_catalog_doc(
                 .extend(specs.iter().cloned());
         }
     }
+    if providers_truncated {
+        // Overlay entries in the truncated tail retain their
+        // previous contribution; only ids the head actually
+        // listed get their overlay replaced this sync.
+        for (id, specs) in &tracked.legacy_overlays {
+            if !seen_providers.contains(id) && !legacy_overlays.contains_key(id) {
+                legacy_overlays.insert(id.clone(), specs.clone());
+            }
+        }
+    }
 
     // OpenRouter overlay from `provider_models`: only while an
     // openrouter provider will still exist after cleanup — a file
     // provider, an externally authored runtime one, one refreshed
     // this sync, or a catalog registration retained because its
     // owning collection is absent from this feed.
-    let openrouter_retained = (tracked.legacy_runtime.contains("openrouter") && !providers_present)
-        || (tracked.catalog_runtime.contains("openrouter") && !providers_catalog_present)
-        || (tracked.keyless_runtime.contains("openrouter") && !keyless_present);
+    // A truncated owning collection retains its tail
+    // registrations (see stale cleanup), so an openrouter in
+    // the tail persists exactly as under an absent collection.
+    // A nested-model cut of the openrouter catalog entry also
+    // retains it (refresh skipped below, after this section).
+    let openrouter_catalog_cut = catalog
+        .providers_catalog
+        .iter()
+        .zip(&catalog_models_cut)
+        .any(|(entry, cut)| *cut && entry.provider_id == "openrouter");
+    let openrouter_retained = (tracked.legacy_runtime.contains("openrouter")
+        && (!providers_present || providers_truncated))
+        || (tracked.catalog_runtime.contains("openrouter")
+            && (!providers_catalog_present
+                || providers_catalog_truncated
+                || openrouter_catalog_cut))
+        || (tracked.keyless_runtime.contains("openrouter")
+            && (!keyless_present || keyless_truncated));
     // Protection counts only from the collection that owns the
     // registration: a legacy overlay mention must not make a
     // catalog-owned openrouter look persistent while
@@ -1409,25 +1538,42 @@ async fn apply_catalog_doc(
                 daily_provider_models.push(candidate);
             }
         }
+        if provider_models_truncated {
+            // Tail models were stated, just past the cap: retain
+            // previous candidates the truncated head does not
+            // list instead of dropping them from daily-free.
+            let fresh: HashSet<&str> = daily_provider_models.iter().map(String::as_str).collect();
+            let retained: Vec<String> = tracked
+                .daily_provider_models
+                .iter()
+                .filter(|candidate| !fresh.contains(candidate.as_str()))
+                .cloned()
+                .collect();
+            daily_provider_models.extend(retained);
+        }
         if !catalog.provider_models.is_empty() && openrouter_is_persistent {
             let mut specs: Vec<ModelSpec> = catalog
                 .provider_models
                 .iter()
                 .map(RadarProviderModel::to_spec)
                 .collect();
-            if !malformed_provider_models.is_empty() {
+            if provider_models_truncated || !malformed_provider_models.is_empty() {
                 if let Some(previous) = tracked.provider_model_overlays.get("openrouter") {
                     let fresh_ids: HashSet<String> = specs.iter().map(|m| m.id.clone()).collect();
                     // Only the malformed entries' own models are
                     // protected from delisting; retaining every
                     // previous model let one bad entry keep
-                    // delisted models serving indefinitely.
+                    // delisted models serving indefinitely. Under
+                    // truncation every previous model the head
+                    // does not list may be in the tail, so all of
+                    // them are retained.
                     specs.extend(
                         previous
                             .iter()
                             .filter(|m| {
                                 !fresh_ids.contains(&m.id)
-                                    && malformed_provider_models.contains(&m.id)
+                                    && (provider_models_truncated
+                                        || malformed_provider_models.contains(&m.id))
                             })
                             .cloned(),
                     );
@@ -1459,7 +1605,7 @@ async fn apply_catalog_doc(
     // exists; it never registers and never shadows configured
     // transport/auth.
     let mut seen_catalog_ids: HashSet<String> = HashSet::new();
-    for entry in &catalog.providers_catalog {
+    for (entry_index, entry) in catalog.providers_catalog.iter().enumerate() {
         let id = entry.provider_id.clone();
         if id.trim().is_empty() || id != id.trim() || id.contains('/') {
             tracing::warn!(
@@ -1528,12 +1674,63 @@ async fn apply_catalog_doc(
         if current.contains(&id) {
             // Already handled this sync (legacy `providers` or the
             // OpenRouter overlay): metadata overlay only, so the two
-            // collections cannot fight over one registration.
-            catalog_overlays
-                .entry(id.clone())
-                .or_default()
-                .extend(overlay_specs());
+            // collections cannot fight over one registration. A
+            // model list cut by the shared budget contributes its
+            // previous overlay instead of the partial list.
+            if catalog_models_cut[entry_index] {
+                if let Some(specs) = tracked.catalog_overlays.get(&id) {
+                    catalog_overlays
+                        .entry(id.clone())
+                        .or_default()
+                        .extend(specs.iter().cloned());
+                }
+                daily_catalog.extend(
+                    tracked
+                        .daily_catalog
+                        .iter()
+                        .filter(|c| c.starts_with(&format!("{id}/")))
+                        .cloned(),
+                );
+            } else {
+                catalog_overlays
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(overlay_specs());
+            }
             protected_catalog.insert(id);
+            continue;
+        }
+        if catalog_models_cut[entry_index] && existing.is_some() {
+            // The shared model budget cut this entry's model
+            // list: skip refresh/replacement and keep the
+            // previous registration, overlay, and daily-free
+            // candidates whole (the partial list delisted the
+            // cut models). A new entry with a partial list
+            // still registers below — an addition delists
+            // nothing — and one cut to no models does not
+            // qualify, as before.
+            protected_catalog.insert(id.clone());
+            current.insert(id.clone());
+            if let Some(specs) = tracked.catalog_overlays.get(&id) {
+                catalog_overlays
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(specs.iter().cloned());
+            }
+            daily_catalog.extend(
+                tracked
+                    .daily_catalog
+                    .iter()
+                    .filter(|c| c.starts_with(&format!("{id}/")))
+                    .cloned(),
+            );
+            if !is_file
+                && runtime_existing
+                    .as_deref()
+                    .is_some_and(|p| !is_anonymous_catalog_shape(p))
+            {
+                untracked.insert(id);
+            }
             continue;
         }
         match existing {
@@ -1720,9 +1917,31 @@ async fn apply_catalog_doc(
                 .cloned(),
         );
     }
+    if providers_catalog_truncated {
+        // Tail entries retain their previous overlay and
+        // daily-free candidates; only ids the head actually
+        // listed get theirs replaced this sync.
+        for (id, specs) in &tracked.catalog_overlays {
+            if !seen_catalog_ids.contains(id) && !catalog_overlays.contains_key(id) {
+                catalog_overlays.insert(id.clone(), specs.clone());
+            }
+        }
+        let fresh: HashSet<&str> = daily_catalog.iter().map(String::as_str).collect();
+        let retained: Vec<String> = tracked
+            .daily_catalog
+            .iter()
+            .filter(|candidate| {
+                let provider_id = candidate.split('/').next().unwrap_or("");
+                !seen_catalog_ids.contains(provider_id) && !fresh.contains(candidate.as_str())
+            })
+            .cloned()
+            .collect();
+        daily_catalog.extend(retained);
+    }
 
     let mut used_radar_ids: HashSet<String> = HashSet::new();
-    for endpoint in &catalog.keyless_endpoints {
+    let mut seen_keyless_ids: HashSet<String> = HashSet::new();
+    for (endpoint_index, endpoint) in catalog.keyless_endpoints.iter().enumerate() {
         let Some(slug) = radar_provider_slug(&endpoint.name) else {
             continue;
         };
@@ -1741,6 +1960,7 @@ async fn apply_catalog_doc(
             id = format!("{base_id}-{n}");
             n += 1;
         }
+        seen_keyless_ids.insert(id.clone());
         if registry.is_file_provider(&id) {
             tracing::warn!(
                 provider = %id,
@@ -1785,6 +2005,31 @@ async fn apply_catalog_doc(
                         .filter(|c| c.starts_with(&format!("{id}/")))
                         .cloned(),
                 );
+                continue;
+            }
+        }
+        if keyless_models_cut[endpoint_index] {
+            // The shared model budget cut this endpoint's model
+            // list: an existing owned registration keeps its
+            // previous models and daily-free candidates whole
+            // (the partial list delisted the cut models), and a
+            // new endpoint cut to no models does not register
+            // as a model-less passthrough. A new endpoint with
+            // a partial list still registers below.
+            if registry.runtime_provider(&id).is_some() {
+                protected_keyless.insert(id.clone());
+                used_radar_ids.insert(id.clone());
+                current.insert(id.clone());
+                daily_keyless.extend(
+                    tracked
+                        .daily_keyless
+                        .iter()
+                        .filter(|c| c.starts_with(&format!("{id}/")))
+                        .cloned(),
+                );
+                continue;
+            }
+            if endpoint.models.is_empty() {
                 continue;
             }
         }
@@ -1871,6 +2116,22 @@ async fn apply_catalog_doc(
             );
         }
     }
+    if keyless_truncated {
+        // Tail endpoints retain their previous daily-free
+        // candidates; only ids the head actually listed get
+        // theirs replaced this sync.
+        let fresh: HashSet<&str> = daily_keyless.iter().map(String::as_str).collect();
+        let retained: Vec<String> = tracked
+            .daily_keyless
+            .iter()
+            .filter(|candidate| {
+                let provider_id = candidate.split('/').next().unwrap_or("");
+                !seen_keyless_ids.contains(provider_id) && !fresh.contains(candidate.as_str())
+            })
+            .cloned()
+            .collect();
+        daily_keyless.extend(retained);
+    }
 
     // Apply merged overlays (legacy, then provider_models, then
     // providers_catalog — feed order within each source, as before).
@@ -1892,11 +2153,23 @@ async fn apply_catalog_doc(
     }
     // Remove overlays no source contributes any more. An overlay of
     // unknown provenance (not in the tracked state) is only removed
-    // when every overlay source was present to authorize it.
-    let all_overlay_sources_present =
-        providers_present && provider_models_present && providers_catalog_present;
+    // when every overlay source was present to authorize it. Any
+    // truncation in an overlay source (count cap or nested-model
+    // cut) suppresses overlay removal entirely this sync: the
+    // missing contribution may be in the truncated tail, and the
+    // next complete sync authorizes the removal.
+    let overlay_source_truncated = providers_truncated
+        || provider_models_truncated
+        || providers_catalog_truncated
+        || providers_models_cut.iter().any(|cut| *cut)
+        || catalog_models_cut.iter().any(|cut| *cut);
+    let all_overlay_sources_present = providers_present
+        && provider_models_present
+        && providers_catalog_present
+        && !overlay_source_truncated;
     for id in &previous_registry_overlays {
         if !merged_overlays.contains_key(id)
+            && !overlay_source_truncated
             && (previous_state_overlays.contains(id) || all_overlay_sources_present)
         {
             registry.remove_catalog_models(id);
@@ -1907,7 +2180,12 @@ async fn apply_catalog_doc(
     tracked.catalog_overlays = catalog_overlays;
 
     // Stale runtime cleanup, per collection: only a present
-    // collection authorizes removing its previous registrations.
+    // collection authorizes removing its previous registrations,
+    // and a truncated collection authorizes removing only ids
+    // its head actually listed (seen but no longer current —
+    // disabled, disqualified): ids absent from the head may be
+    // in the truncated tail and are retained, mirroring
+    // absent-collection semantics for deletions.
     // Ownership transfers to whichever collection registered the id
     // this sync; protected and operator-taken-over ids survive.
     let current_any_runtime: HashSet<String> = current_legacy_runtime
@@ -1916,15 +2194,21 @@ async fn apply_catalog_doc(
         .cloned()
         .collect();
     let cleanup = |present: bool,
+                   truncated: bool,
+                   seen: &HashSet<String>,
                    previous: &HashSet<String>,
                    current_set: &HashSet<String>,
                    protected: &HashSet<String>|
      -> HashSet<String> {
         let mut final_set: HashSet<String> = if present {
-            current_set
+            let mut set: HashSet<String> = current_set
                 .union(&previous.intersection(protected).cloned().collect())
                 .cloned()
-                .collect()
+                .collect();
+            if truncated {
+                set.extend(previous.difference(seen).cloned());
+            }
+            set
         } else {
             previous.clone()
         };
@@ -1964,18 +2248,24 @@ async fn apply_catalog_doc(
     };
     tracked.legacy_runtime = cleanup(
         providers_present,
+        providers_truncated,
+        &seen_providers,
         &tracked.legacy_runtime.clone(),
         &current_legacy_runtime,
         &protected_legacy,
     );
     tracked.catalog_runtime = cleanup(
         providers_catalog_present,
+        providers_catalog_truncated,
+        &seen_catalog_ids,
         &tracked.catalog_runtime.clone(),
         &current_catalog_runtime,
         &protected_catalog,
     );
     tracked.keyless_runtime = cleanup(
         keyless_present,
+        keyless_truncated,
+        &seen_keyless_ids,
         &tracked.keyless_runtime.clone(),
         &current_keyless_runtime,
         &protected_keyless,
@@ -2167,28 +2457,36 @@ async fn apply_catalog_doc(
     // Retain this feed's present collections for the persisted
     // snapshot, per collection: an absent collection keeps its
     // previously retained snapshot, mirroring the provenance
-    // rule for ownership state. Only reached on a successful
-    // apply — a rejected (stale / collection-less) feed never
-    // overwrites the snapshot a restart would replay.
-    if providers_present {
+    // rule for ownership state. A truncated collection (count
+    // cap or nested-model cut) likewise keeps its previously
+    // retained snapshot: replaying the truncated document on
+    // restart would delist the tail entries this sync retained
+    // live, so head additions persist on the next complete
+    // sync instead. Only reached on a successful apply — a
+    // rejected (stale / collection-less) feed never overwrites
+    // the snapshot a restart would replay.
+    if providers_present && !providers_truncated && !providers_models_cut.iter().any(|c| *c) {
         tracked.snapshot_providers = doc.get("providers").map(|v| v.to_string().into_boxed_str());
     }
-    if daily_chain_present {
+    if daily_chain_present && !chain_truncated {
         tracked.snapshot_daily_free_chain = doc
             .get("daily_free_chain")
             .map(|v| v.to_string().into_boxed_str());
     }
-    if provider_models_present {
+    if provider_models_present && !provider_models_truncated {
         tracked.snapshot_provider_models = doc
             .get("provider_models")
             .map(|v| v.to_string().into_boxed_str());
     }
-    if keyless_present {
+    if keyless_present && !keyless_truncated && !keyless_models_cut.iter().any(|c| *c) {
         tracked.snapshot_keyless_endpoints = doc
             .get("keyless_endpoints")
             .map(|v| v.to_string().into_boxed_str());
     }
-    if providers_catalog_present {
+    if providers_catalog_present
+        && !providers_catalog_truncated
+        && !catalog_models_cut.iter().any(|c| *c)
+    {
         tracked.snapshot_providers_catalog = doc
             .get("providers_catalog")
             .map(|v| v.to_string().into_boxed_str());
@@ -2206,7 +2504,10 @@ async fn apply_catalog_doc(
 
 /// Truncate `v` to `cap`, logging the truncation: a capped feed
 /// must be visible in the log, never a silent partial sync.
-fn truncate_logged<T>(v: &mut Vec<T>, cap: usize, what: &str) {
+/// Returns whether truncation happened, so the caller can
+/// suppress deletions for the collection (its tail entries are
+/// retained, not delisted).
+fn truncate_logged<T>(v: &mut Vec<T>, cap: usize, what: &str) -> bool {
     if v.len() > cap {
         tracing::warn!(
             collection = what,
@@ -2215,17 +2516,23 @@ fn truncate_logged<T>(v: &mut Vec<T>, cap: usize, what: &str) {
             "catalog feed collection truncated at cap"
         );
         v.truncate(cap);
+        true
+    } else {
+        false
     }
 }
 
 /// Apply the shared per-feed model budget to one collection's
-/// nested model lists, in feed order.
+/// nested model lists, in feed order. Returns per-item cut
+/// flags parallel to `items`: a cut provider's partial list
+/// must not replace its previous registration or overlay.
 fn cap_nested_models<T, M>(
     items: &mut [T],
     budget: &mut usize,
     what: &str,
     models: impl Fn(&mut T) -> &mut Vec<M>,
-) {
+) -> Vec<bool> {
+    let mut cut = Vec::with_capacity(items.len());
     for item in items {
         let list = models(item);
         if list.len() > *budget {
@@ -2235,9 +2542,13 @@ fn cap_nested_models<T, M>(
                 "catalog feed model budget exhausted; truncating model lists"
             );
             list.truncate(*budget);
+            cut.push(true);
+        } else {
+            cut.push(false);
         }
         *budget -= list.len();
     }
+    cut
 }
 
 /// Parse a feed timestamp to epoch seconds: a number (seconds, or

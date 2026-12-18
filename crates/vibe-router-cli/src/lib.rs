@@ -692,16 +692,31 @@ async fn replay_catalog_snapshot(
 /// Persist the catalog snapshot for the next restart, only when
 /// the payload changed since the last save/replay. A save failure
 /// is warn-only: the live sync already succeeded, and the next
-/// changed payload retries the save. An over-cap payload is
-/// skipped inside `snapshot_payload` (with its own warning).
+/// changed payload retries the save. An over-cap payload cannot
+/// be saved, so any previously saved snapshot is deleted instead
+/// of left in place: a restart replaying the stale row would
+/// resurrect providers the live catalog has since delisted,
+/// where starting from the first fetch is the documented
+/// over-cap behaviour. The saved hash resets on a successful
+/// delete so a later under-cap payload saves again even when it
+/// equals the pre-delete payload. Nothing applied yet leaves
+/// any saved snapshot alone.
 async fn save_catalog_snapshot_if_changed(
     state: &AppState,
     url: &str,
     tracked: &vibe_router_providers::CatalogTracked,
     saved_payload_hash: &mut Option<u64>,
 ) {
-    let Some(payload) = tracked.snapshot_payload(url) else {
-        return;
+    let payload = match tracked.snapshot_payload_checked(url) {
+        vibe_router_providers::CatalogSnapshotPayload::Payload(payload) => payload,
+        vibe_router_providers::CatalogSnapshotPayload::NothingApplied => return,
+        vibe_router_providers::CatalogSnapshotPayload::OverCap => {
+            match state.backend.delete_catalog_snapshot().await {
+                Ok(()) => *saved_payload_hash = None,
+                Err(e) => tracing::warn!("remote catalog snapshot delete failed: {e}"),
+            }
+            return;
+        }
     };
     let hash = catalog_payload_hash(&payload);
     if *saved_payload_hash == Some(hash) {
@@ -5058,5 +5073,108 @@ models = ["deepseek/deepseek-chat"]
             None
         );
         assert!(state.registry.provider("catpub").is_none());
+    }
+
+    #[tokio::test]
+    async fn over_cap_snapshot_deletes_prior_row_and_resets_saved_hash() {
+        // Regression (audit): when the retained snapshot grew over
+        // the payload cap, saving was skipped but the previous row
+        // stayed — a restart replayed it and resurrected providers
+        // the live catalog had since delisted. Over-cap must delete
+        // the row (restart starts from the first fetch) and reset
+        // the saved hash so a later under-cap payload saves again
+        // even when it equals the pre-delete payload.
+        let url = "https://feed.example/catalog.json";
+        let cfg = AppConfig::parse_str("[storage]\nsqlite_path = \"\"\n").expect("fixture");
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+
+        // A small snapshot saves and records its hash.
+        let small_payload = serde_json::json!({
+            "url": url,
+            "providers": [
+                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ]
+        })
+        .to_string();
+        let mut small_tracked = vibe_router_providers::CatalogTracked::default();
+        vibe_router_providers::apply_catalog_snapshot(
+            &state.registry,
+            &mut small_tracked,
+            &small_payload,
+            url,
+        )
+        .await
+        .expect("small snapshot applies");
+        let mut saved_hash: Option<u64> = None;
+        save_catalog_snapshot_if_changed(&state, url, &small_tracked, &mut saved_hash).await;
+        assert!(saved_hash.is_some(), "small snapshot saved");
+        assert!(state
+            .backend
+            .get_catalog_snapshot()
+            .await
+            .unwrap()
+            .is_some());
+
+        // Retained collections accumulate across partial feeds past
+        // the 8 MiB cap (each apply stays under it).
+        let big = "x".repeat(1_800_000);
+        let mut big_tracked = vibe_router_providers::CatalogTracked::default();
+        for doc in [
+            serde_json::json!({"url": url, "providers": [
+                {"id":"catpub","display_name":big.as_str(),
+                 "base_url":"https://api.catpub.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}]}),
+            serde_json::json!({"url": url, "daily_free_chain": [big.as_str()]}),
+            serde_json::json!({"url": url, "provider_models": [{"id": big.as_str()}]}),
+            serde_json::json!({"url": url, "keyless_endpoints": [
+                {"name":big.as_str(),"base_url":"https://foo.example/v1","models":["a"]}]}),
+            serde_json::json!({"url": url, "providers_catalog": [
+                {"provider_id":"freeprov","name":big.as_str(),
+                 "base_url":"https://api.freeprov.example/v1",
+                 "access_section":"truly_free","requires_key":false,
+                 "wire_format":"openai_compat","models":[{"id":"model-a"}]}]}),
+        ] {
+            vibe_router_providers::apply_catalog_snapshot(
+                &state.registry,
+                &mut big_tracked,
+                &doc.to_string(),
+                url,
+            )
+            .await
+            .expect("partial snapshot applies");
+        }
+        assert_eq!(
+            big_tracked.snapshot_payload(url),
+            None,
+            "accumulated snapshot is over cap"
+        );
+
+        save_catalog_snapshot_if_changed(&state, url, &big_tracked, &mut saved_hash).await;
+        assert_eq!(
+            state.backend.get_catalog_snapshot().await.unwrap(),
+            None,
+            "over-cap snapshot must delete the prior row, not leave it to resurrect"
+        );
+        assert_eq!(saved_hash, None, "saved hash reset after delete");
+
+        // Restart replay finds nothing.
+        let mut replay_tracked = vibe_router_providers::CatalogTracked::default();
+        assert_eq!(
+            replay_catalog_snapshot(&state, url, &mut replay_tracked).await,
+            None,
+            "restart replay is empty after over-cap delete"
+        );
+
+        // A later under-cap payload identical to the pre-delete one
+        // saves again (the hash reset is what allows this).
+        save_catalog_snapshot_if_changed(&state, url, &small_tracked, &mut saved_hash).await;
+        assert!(saved_hash.is_some(), "under-cap payload saves again");
+        assert!(state
+            .backend
+            .get_catalog_snapshot()
+            .await
+            .unwrap()
+            .is_some());
     }
 }

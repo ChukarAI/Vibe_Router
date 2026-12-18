@@ -2666,6 +2666,363 @@ async fn feed_count_caps_truncate_providers_and_chain() {
 }
 
 #[tokio::test]
+async fn truncated_providers_tail_survives_and_new_tail_does_not_register() {
+    // Regression (audit): a provider pushed past the count cap by
+    // fillers was treated as delisted — stale cleanup deregistered
+    // it and overlay removal stripped its overlay, even though the
+    // feed still listed it in the truncated tail. Truncation must
+    // suppress deletions for that collection (additions in the head
+    // still apply; new tail entries still do not register).
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "fileprov",
+        "https://fileprov.example/v1/chat/completions",
+        "env:FILEPROV_KEY",
+        vec!["declared"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    let ip = "https://93.184.216.34/v1/chat/completions";
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"tailprov","base_url":ip,"models":[{"id":"m0"}]},
+                {"id":"fileprov","base_url":ip,"models":[{"id":"ov1"}]}
+            ],
+            "daily_free_chain": ["tailprov/m0"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("tailprov").is_some());
+    assert!(registry
+        .provider("fileprov")
+        .unwrap()
+        .models
+        .iter()
+        .any(|m| m.id == "ov1"));
+
+    // 2000 fillers fill the cap exactly; tailprov, a brand-new
+    // provider, and the fileprov overlay entry all land in the
+    // truncated tail.
+    let mut providers: Vec<serde_json::Value> = (0..2000)
+        .map(|i| {
+            serde_json::json!({"id": format!("filler{i}"), "base_url": ip,
+                "models": [{"id": "m0"}]})
+        })
+        .collect();
+    providers.push(serde_json::json!({"id":"tailprov","base_url":ip,"models":[{"id":"m0"}]}));
+    providers.push(serde_json::json!({"id":"newtail","base_url":ip,"models":[{"id":"m0"}]}));
+    providers.push(serde_json::json!({"id":"fileprov","base_url":ip,"models":[{"id":"ov1"}]}));
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": providers,
+            "daily_free_chain": ["tailprov/m0"]
+        }),
+    )
+    .await;
+    let tail = registry
+        .provider("tailprov")
+        .expect("tail provider must survive truncation, not be delisted");
+    assert_eq!(tail.models.len(), 1);
+    assert!(tracked.contains("tailprov"), "ownership retained");
+    assert!(
+        registry.provider("newtail").is_none(),
+        "new tail entries do not register"
+    );
+    assert!(
+        registry.provider("filler1999").is_some(),
+        "head additions still apply"
+    );
+    assert!(
+        registry
+            .provider("fileprov")
+            .unwrap()
+            .models
+            .iter()
+            .any(|m| m.id == "ov1"),
+        "tail overlay must survive truncation"
+    );
+    assert!(
+        registry
+            .combo("daily-free")
+            .expect("daily-free")
+            .models
+            .contains(&"tailprov/m0".to_string()),
+        "daily-free keeps the tail provider's model"
+    );
+}
+
+#[tokio::test]
+async fn truncated_providers_catalog_tail_survives_and_new_tail_does_not_register() {
+    // Same truncation-delisting regression for providers_catalog,
+    // including its daily-free candidates.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let entry = |id: &str| {
+        serde_json::json!({
+            "provider_id": id,
+            "base_url": "https://93.184.216.34/v1",
+            "access_section": "truly_free",
+            "requires_key": false,
+            "wire_format": "openai_compat",
+            "models": [{"id": "model-a"}]
+        })
+    };
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"providers_catalog": [entry("tailcat")]}),
+    )
+    .await;
+    assert!(registry.provider("tailcat").is_some());
+
+    let mut entries: Vec<serde_json::Value> =
+        (0..2000).map(|i| entry(&format!("filler{i}"))).collect();
+    entries.push(entry("tailcat"));
+    entries.push(entry("newcat"));
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"providers_catalog": entries}),
+    )
+    .await;
+    assert!(
+        registry.provider("tailcat").is_some(),
+        "tail catalog provider must survive truncation"
+    );
+    assert!(tracked.contains("tailcat"));
+    assert!(
+        registry.provider("newcat").is_none(),
+        "new tail entries do not register"
+    );
+    assert!(
+        registry
+            .combo("daily-free")
+            .expect("daily-free")
+            .models
+            .contains(&"tailcat/model-a".to_string()),
+        "daily-free keeps the tail provider's candidate"
+    );
+}
+
+#[tokio::test]
+async fn truncated_keyless_tail_survives_and_new_tail_does_not_register() {
+    // Same truncation-delisting regression for keyless_endpoints.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let endpoint = |name: &str| {
+        serde_json::json!({
+            "name": name,
+            "base_url": "https://93.184.216.34/v1",
+            "models": ["a"]
+        })
+    };
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"keyless_endpoints": [endpoint("Tail End")]}),
+    )
+    .await;
+    assert!(registry.provider("radar-tail-end").is_some());
+
+    let mut endpoints: Vec<serde_json::Value> = (0..2000)
+        .map(|i| endpoint(&format!("Filler {i}")))
+        .collect();
+    endpoints.push(endpoint("Tail End"));
+    endpoints.push(endpoint("New End"));
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"keyless_endpoints": endpoints}),
+    )
+    .await;
+    assert!(
+        registry.provider("radar-tail-end").is_some(),
+        "tail keyless endpoint must survive truncation"
+    );
+    assert!(tracked.contains("radar-tail-end"));
+    assert!(
+        registry.provider("radar-new-end").is_none(),
+        "new tail entries do not register"
+    );
+    assert!(
+        registry
+            .combo("daily-free")
+            .expect("daily-free")
+            .models
+            .contains(&"radar-tail-end/a".to_string()),
+        "daily-free keeps the tail endpoint's candidate"
+    );
+}
+
+#[tokio::test]
+async fn truncated_provider_models_tail_model_survives() {
+    // provider_models truncation must not delist the tail model
+    // from the OpenRouter overlay or from daily-free.
+    let registry = Registry::from_config(&snapshot_cfg());
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"provider_models": [{"id": "keep-me"}]}),
+    )
+    .await;
+    assert!(registry
+        .provider("openrouter")
+        .unwrap()
+        .models
+        .iter()
+        .any(|m| m.id == "keep-me"));
+
+    let mut models: Vec<serde_json::Value> = (0..20000)
+        .map(|i| serde_json::json!({"id": format!("f{i}")}))
+        .collect();
+    models.push(serde_json::json!({"id": "keep-me"}));
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"provider_models": models}),
+    )
+    .await;
+    assert!(
+        registry
+            .provider("openrouter")
+            .unwrap()
+            .models
+            .iter()
+            .any(|m| m.id == "keep-me"),
+        "tail model must survive provider_models truncation"
+    );
+    assert!(
+        registry
+            .combo("daily-free")
+            .expect("daily-free")
+            .models
+            .contains(&"openrouter/keep-me".to_string()),
+        "daily-free keeps the tail candidate"
+    );
+}
+
+#[tokio::test]
+async fn truncated_daily_chain_tail_member_survives() {
+    // daily_free_chain truncation must not drop the tail member
+    // from the combo: it was stated, just past the cap.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let ip = "https://93.184.216.34/v1/chat/completions";
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [{"id":"catpub","base_url":ip,"models":[{"id":"m0"}]}],
+            "daily_free_chain": ["catpub/m0"]
+        }),
+    )
+    .await;
+    assert!(registry
+        .combo("daily-free")
+        .unwrap()
+        .models
+        .contains(&"catpub/m0".to_string()));
+
+    let mut chain: Vec<String> = (0..2000).map(|i| format!("ghost{i}/m0")).collect();
+    chain.push("catpub/m0".to_string());
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [{"id":"catpub","base_url":ip,"models":[{"id":"m0"}]}],
+            "daily_free_chain": chain
+        }),
+    )
+    .await;
+    assert!(
+        registry
+            .combo("daily-free")
+            .expect("daily-free survives chain truncation")
+            .models
+            .contains(&"catpub/m0".to_string()),
+        "tail chain member retained"
+    );
+}
+
+#[tokio::test]
+async fn nested_model_truncation_skips_refresh_and_overlay_replacement() {
+    // Regression (audit): when the shared model budget cut a
+    // provider's nested model list, the truncated list replaced
+    // the previous registration/overlay wholesale, delisting the
+    // cut models. A cut provider keeps its previous state whole.
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "fileprov",
+        "https://fileprov.example/v1/chat/completions",
+        "env:FILEPROV_KEY",
+        vec!["declared"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    let ip = "https://93.184.216.34/v1/chat/completions";
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"victim","base_url":ip,
+                 "models":[{"id":"m0"},{"id":"m1"},{"id":"m2"}]},
+                {"id":"fileprov","base_url":ip,"models":[{"id":"ov1"}]}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(registry.provider("victim").unwrap().models.len(), 3);
+
+    // The hog consumes the entire 20000-model budget; victim's and
+    // fileprov's lists are cut to nothing.
+    let hog_models: Vec<serde_json::Value> = (0..20000)
+        .map(|i| serde_json::json!({"id": format!("h{i}")}))
+        .collect();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"hog","base_url":ip,"models":hog_models},
+                {"id":"victim","base_url":ip,
+                 "models":[{"id":"m0"},{"id":"m1"},{"id":"m2"},{"id":"m3"}]},
+                {"id":"fileprov","base_url":ip,"models":[{"id":"ov2"}]}
+            ]
+        }),
+    )
+    .await;
+    let victim = registry.provider("victim").expect("victim kept");
+    let victim_ids: Vec<&str> = victim.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        victim_ids,
+        vec!["m0", "m1", "m2"],
+        "cut refresh skipped: previous models kept, partial list not installed"
+    );
+    let file_ids: Vec<String> = registry
+        .provider("fileprov")
+        .unwrap()
+        .models
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    assert!(
+        file_ids.contains(&"ov1".to_string()),
+        "cut overlay replacement skipped: previous overlay kept: {file_ids:?}"
+    );
+    assert!(
+        !file_ids.contains(&"ov2".to_string()),
+        "partial overlay not installed: {file_ids:?}"
+    );
+}
+
+#[tokio::test]
 async fn catalog_redirect_is_a_sync_error_not_followed() {
     // The production catalog client never follows redirects: a 3xx
     // from the feed host is a sync error (fast-retry backoff), not
