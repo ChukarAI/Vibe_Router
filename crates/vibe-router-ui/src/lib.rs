@@ -157,6 +157,13 @@ mod tests {
             "safeStorageSet",
             "safeStorageRemove",
             "statusLoadInFlight",
+            // Wave 19: prompt-cache token subsets display in the
+            // status token card and the spend tables (the fields
+            // ride /api/costs metrics + breakdown lines).
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "stat-tokens-cache-read",
+            "stat-tokens-cache-creation",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
@@ -205,6 +212,14 @@ mod tests {
         // L2: the costs breakdown counts only 2xx rows as
         // requests, so the column says so.
         assert!(html.contains("<th>Successful requests</th>"));
+        // Wave 19: both spend tables carry the cache columns,
+        // labelled as prompt subsets so they are not read as
+        // additional tokens.
+        assert_eq!(html.matches("<th>Cache Read Tokens</th>").count(), 2);
+        assert_eq!(html.matches("<th>Cache Creation Tokens</th>").count(), 2);
+        assert!(html.contains("subsets of prompt tokens"));
+        assert!(html.contains("id=\"stat-tokens-cache-read\""));
+        assert!(html.contains("id=\"stat-tokens-cache-creation\""));
         let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
         assert!(
             css.contains("overflow-x: auto"),

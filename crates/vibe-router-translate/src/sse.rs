@@ -245,7 +245,9 @@ impl SseDecoder {
             return Ok(()); // comment
         }
         let (field, value) = match text.split_once(':') {
-            Some((f, v)) => (f, v.trim_start_matches(' ')),
+            // The spec removes a single leading space after the
+            // colon; any further spaces are part of the value.
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
             None => (text, ""),
         };
         match field {
@@ -296,13 +298,31 @@ fn find_line_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Write one SSE frame. `data` is sent verbatim (already JSON-encoded by the
-/// caller or the literal [`DONE_TOKEN`]).
+/// Write one SSE frame. `data` is already JSON-encoded by the
+/// caller or the literal [`DONE_TOKEN`]. A payload containing
+/// line breaks — exactly what [`SseDecoder`] produces from an
+/// upstream event split across several `data:` lines — is
+/// written as one `data:` line per payload line, so the client
+/// reassembles the same payload instead of reading the tail as
+/// bare field lines (or, after a blank line, a phantom event).
+/// `\r\n` / lone `\r` breaks normalize to `\n`, the join the
+/// decoder performs.
 pub fn encode_frame(data: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 8);
-    out.extend_from_slice(b"data: ");
-    out.extend_from_slice(data.as_bytes());
-    out.extend_from_slice(b"\n\n");
+    if !data.contains(['\n', '\r']) {
+        let mut out = Vec::with_capacity(data.len() + 8);
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(data.as_bytes());
+        out.extend_from_slice(b"\n\n");
+        return out;
+    }
+    let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::with_capacity(normalized.len() + 8);
+    for line in normalized.split('\n') {
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    out.push(b'\n');
     out
 }
 
@@ -747,6 +767,68 @@ mod tests {
         d.push(format!("event: {}\n", "x".repeat(200)).as_bytes());
         assert!(d.overflowed(), "oversized event field not charged");
         assert_eq!(d.failure(), Some(SseFailure::Overflow));
+    }
+
+    #[test]
+    fn multi_line_data_comments_and_leading_space_follow_spec() {
+        // Wave 19 deferred sweep: an event split across several
+        // `data:` lines joins with `\n`, comment/heartbeat lines
+        // inside the event neither dispatch nor corrupt it, an
+        // empty `data:` line contributes an empty line, and only
+        // ONE leading space after the colon is stripped (the SSE
+        // spec removes a single U+0020; further spaces are data).
+        let evs = decode_all(&[
+            ": heartbeat\n",
+            "data: {\"a\":\n",
+            ": mid-event ping\n",
+            "data:  1}\n",
+            "data:\n",
+            "data: tail\n",
+            "\n",
+            ": keep-alive\n\n",
+            "data: next\n\n",
+        ]);
+        assert_eq!(evs.len(), 2, "{evs:?}");
+        assert_eq!(evs[0].data, "{\"a\":\n 1}\n\ntail");
+        assert_eq!(evs[1].data, "next");
+        // No space after the colon is equally valid, and a bare
+        // `data` line is a field with an empty value.
+        let evs = decode_all(&["data:x\ndata\n\ndata: y\n\n"]);
+        assert_eq!(evs.len(), 2, "{evs:?}");
+        assert_eq!(evs[0].data, "x\n");
+        assert_eq!(evs[1].data, "y");
+    }
+
+    #[test]
+    fn encode_frame_splits_multi_line_data_into_data_lines() {
+        // Wave 19 deferred sweep: encode_frame wrote the payload
+        // verbatim after one `data: ` prefix, so a payload with
+        // embedded newlines (exactly what the decoder produces
+        // from a multi-`data:`-line upstream event) reached the
+        // client as one data line plus bare field lines — the
+        // tail was dropped or, with a blank line, dispatched as
+        // a phantom extra event. Each payload line must get its
+        // own `data:` prefix so the frame round-trips.
+        for payload in [
+            "one\ntwo",
+            "one\n\ntwo",
+            "trailing\n",
+            "x\n\ndata: evil",
+            "crlf\r\nlines",
+            "lone\rcr",
+        ] {
+            let frame = encode_frame(payload);
+            let text = String::from_utf8(frame).unwrap();
+            let evs = decode_all(&[&text]);
+            assert_eq!(evs.len(), 1, "payload {payload:?} framed as {text:?}");
+            assert_eq!(
+                evs[0].data,
+                payload.replace("\r\n", "\n").replace('\r', "\n"),
+                "payload {payload:?} framed as {text:?}"
+            );
+        }
+        // Single-line framing is byte-identical to before.
+        assert_eq!(encode_frame("x"), b"data: x\n\n");
     }
 
     #[test]

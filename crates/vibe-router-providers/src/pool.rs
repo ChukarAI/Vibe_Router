@@ -771,6 +771,44 @@ mod tests {
     }
 
     #[test]
+    fn least_loaded_never_picks_a_blocked_key_over_a_healthy_one() {
+        // Wave 19 deferred sweep (cooldown parity): selection
+        // filters blocked keys before any strategy runs, so
+        // LeastLoaded must not pick a cooling / paced /
+        // auth-retired key even when it is the least loaded by
+        // both in_flight and lifetime calls and the only healthy
+        // key is heavily loaded. (The provider circuit breaker
+        // sits upstream in health, before key selection, so no
+        // key strategy can route to a broken provider either.)
+        let pool = ProviderKeyPool::new(
+            vec![
+                SecretRef::Literal("cooling".into()),
+                SecretRef::Literal("paced".into()),
+                SecretRef::Literal("retired".into()),
+                SecretRef::Literal("healthy".into()),
+            ],
+            KeySelectionStrategy::LeastLoaded,
+        );
+        pool.mark_cooldown(0, Some(Duration::from_secs(60)));
+        pool.mark_proactive_cooldown(1, Duration::from_secs(60));
+        pool.mark_auth_fault(2);
+        {
+            let mut slots = pool.slots.lock();
+            slots[3].in_flight = 5;
+            slots[3].total_calls = 100;
+        }
+        for _ in 0..3 {
+            let (idx, _) = pool.select_healthy_except(&[]).unwrap();
+            assert_eq!(idx, 3, "blocked key picked over the healthy one");
+            pool.release_in_flight(idx);
+        }
+        // With the healthy key excluded, no blocked key is a
+        // fallback either.
+        assert!(pool.select_healthy_except(&[3]).is_none());
+        assert!(!pool.has_healthy_except(&[3]));
+    }
+
+    #[test]
     fn least_loaded_new_key_joins_at_parity_not_at_zero() {
         // The tie-break is lifetime total_calls: a key added to
         // an established pool at 0 won every tie until it had

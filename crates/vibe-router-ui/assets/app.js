@@ -272,6 +272,10 @@ async function loadStatus() {
       $("stat-total-spend").textContent = fmtUsd(totalMicros);
       $("stat-avg-latency").textContent = `${m.avg_latency_ms || 0} ms`;
       $("stat-percentiles").textContent = `${m.p50_latency_ms || 0} / ${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms`;
+      // Prompt-cache subsets of the prompt total (from the
+      // costs metrics: /api/usage/totals does not carry them).
+      $("stat-tokens-cache-read").textContent = fmtTokens(m.cache_read_input_tokens || 0);
+      $("stat-tokens-cache-creation").textContent = fmtTokens(m.cache_creation_input_tokens || 0);
       const unpriced = costsData.breakdown?.unpriced_rows || 0;
       const unpricedBadge = $("unpriced-badge");
       unpricedBadge.hidden = unpriced === 0;
@@ -283,6 +287,8 @@ async function loadStatus() {
       // code left the initial zeros standing, indistinguishable
       // from a fresh install with no spend.
       $("stat-total-spend").textContent = "unavailable";
+      $("stat-tokens-cache-read").textContent = "unavailable";
+      $("stat-tokens-cache-creation").textContent = "unavailable";
       $("stat-avg-latency").textContent = "unavailable";
       $("stat-percentiles").textContent = "unavailable";
       const unpricedBadge = $("unpriced-badge");
@@ -916,6 +922,8 @@ async function loadCosts() {
         tr.appendChild(td("mono font-bold", name));
         tr.appendChild(td("", fmtTokens(line.requests)));
         tr.appendChild(td("", fmtTokens(line.prompt_tokens)));
+        tr.appendChild(td("", fmtTokens(line.cache_read_input_tokens)));
+        tr.appendChild(td("", fmtTokens(line.cache_creation_input_tokens)));
         tr.appendChild(td("", fmtTokens(line.completion_tokens)));
         tr.appendChild(td("right mono font-bold ok", fmtUsd(line.cost_micros)));
         tbody.appendChild(tr);

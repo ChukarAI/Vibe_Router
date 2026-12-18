@@ -98,6 +98,9 @@
             <span class="token-sub">Prompt: <b id="stat-tokens-prompt">—</b></span>
             <span class="token-sub">Completion: <b id="stat-tokens-completion">—</b></span>
           </div>
+          <div class="token-stat">
+            <span class="token-sub">Prompt cache (of prompt): read <b id="stat-tokens-cache-read">—</b> · created <b id="stat-tokens-cache-creation">—</b></span>
+          </div>
           <span class="token-total" id="stat-tokens-reported-total">loading…</span>
         </div>
         <div class="token-divider"></div>
@@ -347,6 +350,7 @@
     </div>
 
     <p class="muted" id="costs-unpriced-note" hidden></p>
+    <p class="muted">Cache read/creation tokens are subsets of prompt tokens, priced at cache rates — not additional tokens.</p>
     <h3>Spend by Provider</h3>
     <table style="margin-bottom: 28px;">
       <thead>
@@ -354,6 +358,8 @@
           <th>Provider</th>
           <th>Successful requests</th>
           <th>Prompt Tokens</th>
+          <th>Cache Read Tokens</th>
+          <th>Cache Creation Tokens</th>
           <th>Completion Tokens</th>
           <th class="right">Cost (USD)</th>
         </tr>
@@ -368,6 +374,8 @@
           <th>Model</th>
           <th>Successful requests</th>
           <th>Prompt Tokens</th>
+          <th>Cache Read Tokens</th>
+          <th>Cache Creation Tokens</th>
           <th>Completion Tokens</th>
           <th class="right">Cost (USD)</th>
         </tr>
