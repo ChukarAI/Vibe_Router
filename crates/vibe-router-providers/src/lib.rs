@@ -1223,6 +1223,17 @@ impl ModelRegistry for Registry {
                 };
                 if malformed || data.combos.contains_key(m) || aliases.contains_key(m) {
                     invalid.push(m);
+                } else if members.contains(&m) {
+                    // Duplicate stored member (validation rejects
+                    // these at write time; a hand-edited store can
+                    // still carry one): keep the first occurrence
+                    // only, or one request would charge/contact
+                    // the same candidate twice in one pass.
+                    tracing::warn!(
+                        combo = %combo.name,
+                        member = %m,
+                        "stored combo lists a member twice; keeping the first"
+                    );
                 } else {
                     members.push(m);
                 }
@@ -2302,6 +2313,13 @@ mod tests {
                 assert_eq!(cs.len(), 1);
                 assert_eq!(cs[0].model, "a/x");
             }
+            _ => panic!("expected chain"),
+        }
+        // Duplicate stored member: resolved once, first wins —
+        // one request must not charge/contact it twice.
+        r.set_runtime_combo(Combo::new("dup", vec!["a/x".into(), "a/x".into()]));
+        match r.resolve("dup").unwrap() {
+            Resolution::Chain(cs) => assert_eq!(cs.len(), 1),
             _ => panic!("expected chain"),
         }
         // Stored alias cycle: honest 404 naming the cycle.

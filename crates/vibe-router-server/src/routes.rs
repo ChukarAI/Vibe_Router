@@ -1114,7 +1114,8 @@ fn tokio_stream_from_receiver(
 /// instead — measured always wins, whole-block, never merged
 /// field-by-field; `success_samples` is measured-only and stays
 /// null for stated figures), and
-/// `rpm_used` / `rpm_limit` / `observed_limit` (live rate-limit state,
+/// `rpm_used` / `rpm_limit` / `rpm_reset_after_ms` / `observed_limit`
+/// (live rate-limit state,
 /// previously admin-only). `effort_levels` and combo `models` keep their
 /// established present-when-known shape.
 pub async fn models(
@@ -1297,10 +1298,22 @@ pub async fn models(
                 // router does. Measured-only: deriving it from a
                 // stated rate would fabricate a count.
                 "success_samples": success_samples,
-                "rpm_used": model_health.map(|h| h.rpm_used),
+                // Concrete models always report a number: 0 when
+                // untracked (no health entry yet, or no configured
+                // limit — the unbounded tracker's raw count is not
+                // usage against anything). Combos stay null:
+                // member quotas are separate (see above).
+                "rpm_used": health_key.map(|_| {
+                    model_health
+                        .filter(|h| h.rpm_limit > 0)
+                        .map_or(0, |h| h.rpm_used)
+                }),
                 // 0 in the tracker means "no configured limit": unknown
                 // on the wire, not a limit of zero.
                 "rpm_limit": model_health.map(|h| h.rpm_limit).filter(|l| *l > 0),
+                // Additive: ms until the RPM window resets, when
+                // a finite limit's window is running; else null.
+                "rpm_reset_after_ms": model_health.and_then(|h| h.rpm_reset_after_ms),
                 "observed_limit": model_health
                     .and_then(|h| h.observed_limit.as_ref())
                     .and_then(|o| serde_json::to_value(o).ok()),
@@ -1392,10 +1405,14 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
                     t.checked_duration_since(now).map(|d| d.as_millis()).unwrap_or(0)
                 }),
                 "backoff_level": h.backoff_level,
-                "rpm_used": h.rpm_used,
+                // Untracked (no configured limit) reports 0, not
+                // the unbounded tracker's raw count — consistent
+                // with GET /v1/models.
+                "rpm_used": if h.rpm_limit > 0 { h.rpm_used } else { 0 },
                 // 0 means "no configured limit": null on the wire,
                 // consistent with GET /v1/models.
                 "rpm_limit": (h.rpm_limit > 0).then_some(h.rpm_limit),
+                "rpm_reset_after_ms": h.rpm_reset_after_ms,
                 "last_error_status": h.last_error.as_ref().map(|e| e.status),
             })
         })

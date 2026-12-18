@@ -209,7 +209,25 @@ pub async fn get_assignment(
         // Off the request path: the remerge is O(models) CPU.
         state.feed_measured_stats_deferred(aggregates);
     }
-    let ready = |id: &str| get_model_status(id, &state) == "ready";
+    // Snapshot health once per assignment call: the ranked-pick
+    // comparator used to re-read live health on every comparison,
+    // so a model cooling mid-scan compared as ready against one
+    // neighbour and cooling against another — the pick depended
+    // on comparison order, not on a consistent state. First read
+    // per id wins for the whole call, role statuses included.
+    let status_snapshot: std::cell::RefCell<HashMap<String, String>> =
+        std::cell::RefCell::new(HashMap::new());
+    let status_of = |id: &str| -> String {
+        if let Some(cached) = status_snapshot.borrow().get(id) {
+            return cached.clone();
+        }
+        let status = get_model_status(id, &state);
+        status_snapshot
+            .borrow_mut()
+            .insert(id.to_string(), status.clone());
+        status
+    };
+    let ready = |id: &str| status_of(id) == "ready";
 
     // 1. Boss role (flagship)
     let boss_cfg = roles_cfg.as_ref().and_then(|r| r.boss.clone());
@@ -235,7 +253,7 @@ pub async fn get_assignment(
         .and_then(|c| c.context_window)
         .or_else(|| resolve_context_window(&boss_model, &state));
     let boss_context = boss_context_known.unwrap_or(131072);
-    let boss_status = get_model_status(&boss_model, &state);
+    let boss_status = status_of(&boss_model);
 
     // 2. Code role (coder)
     let code_cfg = roles_cfg.as_ref().and_then(|r| r.code.clone());
@@ -260,7 +278,7 @@ pub async fn get_assignment(
         .as_ref()
         .and_then(|c| c.recommended_ticket_size.clone())
         .unwrap_or_else(|| if code_context >= 128000 { "M" } else { "S" }.to_string());
-    let code_status = get_model_status(&code_model, &state);
+    let code_status = status_of(&code_model);
 
     // 3. Debug role (reasoner)
     let debug_cfg = roles_cfg.as_ref().and_then(|r| r.debug.clone());
@@ -276,7 +294,7 @@ pub async fn get_assignment(
         .as_ref()
         .and_then(|c| c.class.clone())
         .unwrap_or_else(|| "reasoner".to_string());
-    let debug_status = get_model_status(&debug_model, &state);
+    let debug_status = status_of(&debug_model);
 
     // 4. Chat role (fast)
     let chat_cfg = roles_cfg.as_ref().and_then(|r| r.chat.clone());
@@ -292,7 +310,7 @@ pub async fn get_assignment(
         .as_ref()
         .and_then(|c| c.class.clone())
         .unwrap_or_else(|| "fast".to_string());
-    let chat_status = get_model_status(&chat_model, &state);
+    let chat_status = status_of(&chat_model);
 
     // Offline fallback recommended if both core roles (boss and code) are down,
     // or if every single role is non-ready.

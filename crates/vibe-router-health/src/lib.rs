@@ -354,6 +354,13 @@ impl Default for HealthState {
     }
 }
 
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn provider_of(model: &str) -> &str {
     model.split_once('/').map(|(p, _)| p).unwrap_or(model)
 }
@@ -542,6 +549,42 @@ impl HealthState {
             return Usability::Cooldown(until);
         }
         e.rpm.peek()
+    }
+
+    /// Give back `count` RPM slots booked by `reserve_claim` for
+    /// sends that never reached an upstream (local refusal,
+    /// deadline/budget stop before contact, cancelled future).
+    /// No cooldown/breaker state moves: the attempt produced no
+    /// upstream evidence. Unknown models are a no-op — a refund
+    /// must not mint a health entry.
+    pub fn refund_reservation(&self, model: &str, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let mut g = self.inner.write();
+        if let Some(e) = g.get_mut(model) {
+            for _ in 0..count {
+                e.rpm.refund();
+            }
+        }
+    }
+
+    /// Book one *additional* RPM slot for an extra upstream send
+    /// inside an already-admitted attempt (same-candidate retry,
+    /// multi-key rotation): every actual send is charged, not
+    /// just the first. Cooldown/breaker are not re-checked — the
+    /// attempt was admitted and its verdict is not yet recorded.
+    /// `None` = charged; `Some(reopen)` = window full, the extra
+    /// send must not happen.
+    pub fn charge_additional(&self, model: &str) -> Option<Instant> {
+        let mut g = self.inner.write();
+        let e = g.entry(model.to_string()).or_default();
+        e.last_touched = Instant::now();
+        match e.rpm.reserve() {
+            Usability::Ready => None,
+            Usability::RateLimited(t) => Some(t),
+            Usability::Cooldown(t) => Some(t),
+        }
     }
 
     /// Record the outcome of an attempted candidate.
@@ -740,9 +783,17 @@ impl HealthState {
         e.observed_limit = Some(limit);
     }
 
-    /// The latest observed limit for a model, if any was ever recorded.
+    /// The latest observed limit for a model, unless its stated
+    /// window has already reset (see
+    /// [`ObservedLimit::is_expired`]): an expired observation is
+    /// history, not current state.
     pub fn observed_limit(&self, model: &str) -> Option<ObservedLimit> {
-        self.inner.read().get(model)?.observed_limit.clone()
+        self.inner
+            .read()
+            .get(model)?
+            .observed_limit
+            .clone()
+            .filter(|o| !o.is_expired(now_unix_ms()))
     }
 
     /// Cool a model down until `now + duration` without touching its error
@@ -856,8 +907,12 @@ impl HealthState {
                     u32::MAX => 0,
                     limit => limit,
                 },
+                rpm_reset_after_ms: e.rpm.reset_after().map(|d| d.as_millis() as u64),
                 last_error: e.last_error.clone(),
-                observed_limit: e.observed_limit.clone(),
+                observed_limit: e
+                    .observed_limit
+                    .clone()
+                    .filter(|o| !o.is_expired(now_unix_ms())),
             })
             .collect()
     }
@@ -1068,6 +1123,9 @@ pub struct ModelHealth {
     pub backoff_level: u32,
     pub rpm_used: u32,
     pub rpm_limit: u32,
+    /// Milliseconds until the RPM window resets, when a finite
+    /// limit is configured and the window is running.
+    pub rpm_reset_after_ms: Option<u64>,
     pub last_error: Option<LastError>,
     /// Latest provider-reported rate limit for this model, when the
     /// upstream has ever sent rate-limit headers.
@@ -1118,6 +1176,17 @@ pub trait HealthView: Send + Sync {
     fn release_probe_claim(&self, candidate: &Candidate, _claim: Option<u64>) {
         self.release_probe(candidate);
     }
+    /// Give back RPM slots for sends that never contacted an
+    /// upstream (see [`HealthState::refund_reservation`]).
+    /// Default no-op for views without accounting.
+    fn refund_reservation(&self, _candidate: &Candidate, _count: u32) {}
+    /// Book one additional RPM slot for an extra send inside an
+    /// admitted attempt (see [`HealthState::charge_additional`]).
+    /// `None` = charged (or no accounting); `Some(reopen)` =
+    /// window full, do not send.
+    fn charge_additional(&self, _candidate: &Candidate) -> Option<Instant> {
+        None
+    }
 }
 
 impl HealthView for HealthState {
@@ -1153,6 +1222,12 @@ impl HealthView for HealthState {
     }
     fn release_probe_claim(&self, candidate: &Candidate, claim: Option<u64>) {
         self.release_probe_claim(&candidate.model, claim)
+    }
+    fn refund_reservation(&self, candidate: &Candidate, count: u32) {
+        self.refund_reservation(&candidate.model, count)
+    }
+    fn charge_additional(&self, candidate: &Candidate) -> Option<Instant> {
+        self.charge_additional(&candidate.model)
     }
 }
 
@@ -1371,7 +1446,7 @@ mod tests {
                 ("x-ratelimit-remaining-requests", "0"),
                 ("x-ratelimit-reset-requests", "30s"),
             ],
-            1_795_780_800_000,
+            now_unix_ms(),
         )
         .unwrap();
         h.record_observed_limit("p/m", limit.clone());
@@ -1399,6 +1474,48 @@ mod tests {
         // No configured RPM limit reports the 0 sentinel, never the
         // tracker's internal unbounded value.
         assert_eq!(other.rpm_limit, 0);
+    }
+
+    #[test]
+    fn expired_observed_limit_is_not_advertised() {
+        // Observed an hour ago with a 30s reset: the window has
+        // long reset, so remaining=0 must not be advertised as
+        // current state forever.
+        let h = HealthState::default();
+        let stale = ObservedLimit::from_headers(
+            vec![
+                ("x-ratelimit-remaining-requests", "0"),
+                ("x-ratelimit-reset-requests", "30s"),
+            ],
+            now_unix_ms().saturating_sub(3_600_000),
+        )
+        .unwrap();
+        h.record_observed_limit("p/m", stale);
+        assert_eq!(h.observed_limit("p/m"), None);
+        let entry = h.snapshot().into_iter().find(|s| s.model == "p/m").unwrap();
+        assert!(entry.observed_limit.is_none());
+    }
+
+    #[test]
+    fn refund_and_charge_additional_account_per_send() {
+        let h = HealthState::default();
+        h.set_rpm("p/m", 2, 100);
+        assert!(h.reserve("p/m").is_ready());
+        // Extra send inside the admitted attempt charges again.
+        assert_eq!(h.charge_additional("p/m"), None);
+        // Window full: a third send must not happen.
+        assert!(h.charge_additional("p/m").is_some());
+        // Refund (a send that never contacted) frees a slot.
+        h.refund_reservation("p/m", 1);
+        assert_eq!(h.charge_additional("p/m"), None);
+        let entry = h.snapshot().into_iter().find(|s| s.model == "p/m").unwrap();
+        assert_eq!(entry.rpm_used, 2);
+        assert_eq!(entry.rpm_limit, 2);
+        let reset = entry.rpm_reset_after_ms.expect("window phase knowable");
+        assert!(reset > 0 && reset <= 60_000, "reset {reset}");
+        // Refunding an unknown model mints no entry.
+        h.refund_reservation("p/never-seen", 1);
+        assert!(h.snapshot().iter().all(|s| s.model != "p/never-seen"));
     }
 
     #[test]

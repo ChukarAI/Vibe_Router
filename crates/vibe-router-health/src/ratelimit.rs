@@ -46,10 +46,21 @@ impl Usability {
 pub trait RateLimiter: Send + Sync {
     /// Book one slot. Implementations must not book when capacity is full.
     fn reserve(&mut self) -> Usability;
+    /// Give back one previously booked slot that never reached an
+    /// upstream (local refusal, deadline/budget stop before
+    /// contact, cancelled future). A refund after the window has
+    /// rolled over must not decrement the new window's count —
+    /// that slot belongs to a different request.
+    fn refund(&mut self);
     /// Read usability without booking (for honest `Retry-After`).
     fn peek(&self) -> Usability;
     fn used(&self) -> u32;
     fn limit(&self) -> u32;
+    /// Time until the current window resets, when a window is
+    /// actually running (a slot is booked and the limit is
+    /// finite). `None` when untracked or idle: there is no phase
+    /// to report.
+    fn reset_after(&self) -> Option<Duration>;
 }
 
 /// Fixed-window requests-per-minute.
@@ -107,12 +118,28 @@ impl RateLimiter for FixedWindowRpm {
         let now = Instant::now();
         self.rollover(now);
         if self.count < self.effective_limit {
+            if self.count == 0 {
+                // Anchor the window on the first booking, not on
+                // tracker construction / config application: a
+                // limit applied at T with the first request at
+                // T+50s must not reopen at T+60s after one slot.
+                self.window_start = now;
+            }
             self.count += 1;
             return Usability::Ready;
         }
         // Window is full. Report when it rolls over so the caller can decide
         // whether waiting is worthwhile.
         Usability::RateLimited(self.reopen_at())
+    }
+
+    fn refund(&mut self) {
+        // Only refund inside the window the slot was booked in.
+        // After rollover the count is the new window's, and
+        // decrementing it would refund a stranger's slot.
+        if Instant::now().duration_since(self.window_start) < WINDOW {
+            self.count = self.count.saturating_sub(1);
+        }
     }
 
     fn peek(&self) -> Usability {
@@ -139,6 +166,13 @@ impl RateLimiter for FixedWindowRpm {
 
     fn limit(&self) -> u32 {
         self.effective_limit
+    }
+
+    fn reset_after(&self) -> Option<Duration> {
+        if self.effective_limit == u32::MAX || self.count == 0 {
+            return None;
+        }
+        self.reopen_at().checked_duration_since(Instant::now())
     }
 }
 
@@ -196,6 +230,54 @@ mod tests {
         assert_eq!(r.used(), 1);
         r.window_start = Instant::now() - WINDOW;
         assert_eq!(r.used(), 0);
+    }
+
+    #[test]
+    fn refund_returns_the_slot() {
+        let mut r = FixedWindowRpm::with_margin(1, 100);
+        assert!(r.reserve().is_ready());
+        assert!(!r.reserve().is_ready(), "window full");
+        r.refund();
+        assert_eq!(r.used(), 0);
+        assert!(r.reserve().is_ready(), "refunded slot is bookable again");
+    }
+
+    #[test]
+    fn refund_after_rollover_does_not_touch_the_new_window() {
+        let mut r = FixedWindowRpm::with_margin(2, 100);
+        assert!(r.reserve().is_ready());
+        // Window rolls; a new request books in the fresh window.
+        r.window_start = Instant::now() - WINDOW;
+        assert!(r.reserve().is_ready());
+        assert_eq!(r.used(), 1);
+        // A late refund for the old window's slot must not
+        // decrement the new window's count.
+        r.window_start = Instant::now() - WINDOW;
+        r.refund();
+        r.window_start = Instant::now();
+        assert_eq!(r.used(), 1, "new window's slot survives a stale refund");
+    }
+
+    #[test]
+    fn window_anchors_on_first_reserve_not_construction() {
+        let mut r = FixedWindowRpm::with_margin(1, 100);
+        // Simulate a limit applied 50s before the first request.
+        r.window_start = Instant::now() - Duration::from_secs(50);
+        assert!(r.reserve().is_ready());
+        let reset = r.reset_after().expect("window running");
+        assert!(
+            reset > Duration::from_secs(59),
+            "reopen is a full window after the first booking, got {reset:?}"
+        );
+    }
+
+    #[test]
+    fn reset_after_is_none_when_untracked_or_idle() {
+        let mut r = FixedWindowRpm::default();
+        assert!(r.reserve().is_ready());
+        assert_eq!(r.reset_after(), None, "unbounded: no phase to report");
+        let r = FixedWindowRpm::with_margin(10, 100);
+        assert_eq!(r.reset_after(), None, "idle: window not running");
     }
 
     #[test]

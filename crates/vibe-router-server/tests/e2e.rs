@@ -230,12 +230,15 @@ async fn models_advertise_intelligence_fields_known_and_null_e2e() {
         "latency_p50_ms",
         "success_rate",
         "samples",
-        "rpm_used",
         "rpm_limit",
+        "rpm_reset_after_ms",
         "observed_limit",
     ] {
         assert!(good[field].is_null(), "{field} must be null: {good}");
     }
+    // Concrete models always report rpm_used as a number: 0 when
+    // untracked, never null-then-number as health entries appear.
+    assert_eq!(good["rpm_used"], 0);
 
     let bad = model_entry(&v, "bad/m");
     assert_eq!(bad["price_micros"]["prompt"], 300);
@@ -302,6 +305,10 @@ async fn models_measured_aggregates_and_rate_limit_state_e2e() {
     assert!(entry["latency_p50_ms"].is_number(), "{entry}");
     assert_eq!(entry["rpm_used"], 1);
     assert_eq!(entry["rpm_limit"], 10);
+    let reset = entry["rpm_reset_after_ms"]
+        .as_u64()
+        .expect("window phase advertised");
+    assert!(reset > 0 && reset <= 60_000, "rpm_reset_after_ms {reset}");
     assert_eq!(entry["observed_limit"]["limit_requests"], 10);
     assert_eq!(entry["observed_limit"]["remaining_requests"], 9);
     assert_eq!(entry["observed_limit"]["reset_after_ms"], 45_000);

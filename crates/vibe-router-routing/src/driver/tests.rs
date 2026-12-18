@@ -111,6 +111,9 @@ pub enum Script {
     /// Local/no-contact failure (vanished provider, SSRF block,
     /// all keys cooling, missing secret).
     Local(String),
+    /// Local no-contact block with a known reopen (all keys
+    /// cooling until the earliest key cooldown expires).
+    LocalCooling(Duration),
 }
 
 impl ScriptedUpstream {
@@ -153,10 +156,17 @@ impl UpstreamClient for ScriptedUpstream {
                     TransportErrorKind::Connect
                 },
                 message: msg,
+                retry_after: None,
             }),
             Script::Local(msg) => UpstreamResponse::Transport(TransportError {
                 kind: TransportErrorKind::NotContacted,
                 message: msg,
+                retry_after: None,
+            }),
+            Script::LocalCooling(d) => UpstreamResponse::Transport(TransportError {
+                kind: TransportErrorKind::NoCredential,
+                message: "all API keys in the pool are cooling down or exhausted".into(),
+                retry_after: Some(d),
             }),
         }
     }
@@ -1265,4 +1275,296 @@ async fn over_budget_free_candidate_carries_require_free_to_execute() {
         [true],
         "execute must re-validate free state for over-budget requests"
     );
+}
+
+// -- RPM accounting: refund on no-contact, charge per send -----------------
+
+fn rpm_health(limit: u32, models: &[&str]) -> Arc<vibe_router_health::HealthState> {
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    for m in models {
+        health.set_rpm(m, limit, 100);
+    }
+    health
+}
+
+fn rpm_used(health: &vibe_router_health::HealthState, model: &str) -> u32 {
+    health
+        .snapshot()
+        .into_iter()
+        .find(|s| s.model == model)
+        .map_or(0, |s| s.rpm_used)
+}
+
+#[tokio::test]
+async fn local_refusal_refunds_the_rpm_slot() {
+    // Vanished provider / SSRF block / missing secret: reserved,
+    // never sent, must not be charged. Limit 1: after the local
+    // refusal the slot is bookable again.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Local("provider vanished".into())],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let health = rpm_health(1, &["a/x"]);
+    let r = health_router(chains, scripts, health.clone());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    assert_eq!(r.route(body).await.unwrap().provider, "b");
+    assert_eq!(rpm_used(&health, "a/x"), 0, "never sent, never charged");
+    assert!(health.reserve("a/x").is_ready(), "slot refunded");
+}
+
+#[tokio::test]
+async fn same_candidate_retry_charges_per_send() {
+    // 502 (retryable) then 200: two upstream sends, two slots.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let health = rpm_health(2, &["a/x"]);
+    let r = health_router(chains, scripts, health.clone());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    assert_eq!(r.route(body).await.unwrap().provider, "a");
+    assert_eq!(rpm_used(&health, "a/x"), 2, "one charge per actual send");
+}
+
+#[tokio::test]
+async fn retry_refused_when_rpm_window_is_full() {
+    // Limit 1: the first send books the window; the retry would
+    // be an uncharged second send, so it must not happen — the
+    // contacted 502 verdict stands.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let health = rpm_health(1, &["a/x"]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 503, "contacted verdict stands: {err:?}");
+    assert!(err.message().contains("upstream 502"), "{}", err.message());
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "no uncharged retry"
+    );
+    assert_eq!(rpm_used(&health, "a/x"), 1);
+    assert_eq!(
+        err.retry_after_secs(),
+        Some(60),
+        "full window reopen is advertised (ceiled)"
+    );
+}
+
+#[tokio::test]
+async fn all_keys_cooling_waits_for_reopen_and_retries() {
+    // The transport reports the earliest key reopen; the driver
+    // waits for it inside the budget and retries the same
+    // candidate instead of a bare 503.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::LocalCooling(Duration::from_millis(50)),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let health = rpm_health(1, &["a/x"]);
+    let r = health_router(chains, scripts, health.clone());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    assert_eq!(r.route(body).await.unwrap().provider, "a");
+    assert_eq!(
+        rpm_used(&health, "a/x"),
+        1,
+        "first booking refunded, retry charged once"
+    );
+}
+
+#[tokio::test]
+async fn all_keys_cooling_terminal_is_503_with_retry_after() {
+    // Reopen beyond the request budget: no wait, but the 503
+    // carries an honest Retry-After and the slot is refunded.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::LocalCooling(Duration::from_secs(30))],
+    );
+    let health = rpm_health(1, &["a/x"]);
+    let r = health_router(chains, scripts, health.clone());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 503, "{}", err.message());
+    let retry = err.retry_after_secs().expect("earliest reopen advertised");
+    assert!((29..=30).contains(&retry), "retry-after {retry}");
+    assert_eq!(rpm_used(&health, "a/x"), 0, "never sent, never charged");
+}
+
+#[tokio::test]
+async fn malformed_member_does_not_suppress_the_wait_pass() {
+    // A malformed stored member is not a contacted attempt: the
+    // genuinely blocked member behind it still gets its
+    // wait-and-retry.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["malformed".to_string(), "a/x".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::LocalCooling(Duration::from_millis(50)),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    let r = health_router(chains, scripts, health);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    assert_eq!(r.route(body).await.unwrap().provider, "a");
+}
+
+#[tokio::test]
+async fn duplicate_member_is_attempted_and_charged_once() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/x".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let health = rpm_health(10, &["a/x"]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    assert!(r.route(body).await.is_err());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1, "one attempt");
+    assert_eq!(rpm_used(&health, "a/x"), 1, "one charge");
+}
+
+#[test]
+fn retry_after_seconds_ceil_not_floor() {
+    // 59.9s must advertise 60: flooring invites a retry into
+    // the still-closed window.
+    let t = std::time::Instant::now() + Duration::from_millis(59_900);
+    assert_eq!(super::secs_until(t), 60);
+    let t = std::time::Instant::now() + Duration::from_millis(100);
+    assert_eq!(super::secs_until(t), 1, "never zero");
+}
+
+#[tokio::test]
+async fn latency_ordering_demotes_known_unhealthy_candidates() {
+    // a/x is fast but fails 60% of the time on 20 samples: a
+    // fast p50 must not promote it over healthy b/y (mirrors
+    // the assignment chat ranking's success_ok demotion).
+    let mut stats = HashMap::new();
+    stats.insert(
+        "a/x".to_string(),
+        MeasuredStats {
+            success_rate: 0.4,
+            latency_p50_ms: Some(10),
+            samples: 20,
+            success_samples: 8,
+        },
+    );
+    stats.insert("b/y".to_string(), measured(900, 10));
+    let r = latency_router(&["a/x", "b/y"], stats, true);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b", "known-bad demoted below healthy");
+
+    // Below the sample floor the rate is anecdote: a/x with a
+    // 0.4 rate on 4 total samples (but 5 success samples is
+    // impossible there, so use success_samples=5, samples=5,
+    // rate 0.4 -> demotes; the anecdote case is samples<5 with
+    // success_samples>=5, which cannot occur from real
+    // aggregates) — instead verify rate exactly 0.5 is not
+    // demoted (the rule is strictly below).
+    let mut stats = HashMap::new();
+    stats.insert(
+        "a/x".to_string(),
+        MeasuredStats {
+            success_rate: 0.5,
+            latency_p50_ms: Some(10),
+            samples: 10,
+            success_samples: 5,
+        },
+    );
+    stats.insert("b/y".to_string(), measured(900, 10));
+    let r = latency_router(&["a/x", "b/y"], stats, true);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a", "0.5 is not below 0.5");
+}
+
+#[tokio::test]
+async fn cancelled_route_refunds_the_rpm_slot() {
+    // Client disconnect / task abort mid-execute: the guard
+    // drops with the future and refunds the booking instead of
+    // leaking it for the rest of the window.
+    struct SlowUpstream;
+    #[async_trait::async_trait]
+    impl UpstreamClient for SlowUpstream {
+        async fn execute(&self, _req: UpstreamRequest) -> UpstreamResponse {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            unreachable!("aborted long before this")
+        }
+    }
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let health = rpm_health(1, &["a/x"]);
+    let router = Arc::new(Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(TestClassifier),
+        Arc::new(SlowUpstream),
+        quick_policy(),
+    ));
+    let task = {
+        let router = router.clone();
+        tokio::spawn(async move {
+            router
+                .route(serde_json::json!({"model": "chain", "messages": []}))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rpm_used(&health, "a/x"), 1, "slot booked while in flight");
+    task.abort();
+    let _ = task.await;
+    assert_eq!(rpm_used(&health, "a/x"), 0, "cancellation refunds");
+    assert!(health.reserve("a/x").is_ready());
 }

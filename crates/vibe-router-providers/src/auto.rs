@@ -23,9 +23,11 @@
 //!   * Member ordering, best first: known-free, then unknown-free,
 //!     then known-paid; stated tier (strong → weak, unknown last);
 //!     stated quality score (higher first, unknown last); measured
-//!     success rate (higher first) and p50 latency (lower first) when
-//!     samples exist; finally the qualified id, so the order is fully
-//!     deterministic.
+//!     success rate (higher first, ≥5 total samples) and p50 latency
+//!     (lower first, ≥5 success samples — the same evidence floors
+//!     the latency ordering and assignment ranking use; below them
+//!     the figures are anecdote and the member ranks as unmeasured);
+//!     finally the qualified id, so the order is fully deterministic.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -162,23 +164,32 @@ fn member_order(
         })
         .then_with(|| {
             let (ma, mb) = (measured.get(&a.qualified), measured.get(&b.qualified));
-            let sampled = |m: Option<&MeasuredStats>| m.is_some_and(|s| s.samples > 0);
-            match (sampled(ma), sampled(mb)) {
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (true, true) => {
-                    let (ma, mb) = (ma.expect("sampled"), mb.expect("sampled"));
-                    mb.success_rate.total_cmp(&ma.success_rate).then_with(|| {
-                        match (ma.latency_p50_ms, mb.latency_p50_ms) {
-                            (Some(x), Some(y)) => x.cmp(&y),
-                            (Some(_), None) => Ordering::Less,
-                            (None, Some(_)) => Ordering::Greater,
-                            (None, None) => Ordering::Equal,
-                        }
-                    })
-                }
-                (false, false) => Ordering::Equal,
-            }
+            // Evidence floors, mirroring the driver/assignment:
+            // success rate needs ≥5 total samples, the p50 (over
+            // successes only) needs ≥5 success samples. One lucky
+            // sample must not outrank a proven member.
+            const MIN_SAMPLES: u64 = 5;
+            let rate = |m: Option<&MeasuredStats>| {
+                m.filter(|s| s.samples >= MIN_SAMPLES)
+                    .map(|s| s.success_rate)
+            };
+            let p50 = |m: Option<&MeasuredStats>| {
+                m.filter(|s| s.success_samples >= MIN_SAMPLES)
+                    .and_then(|s| s.latency_p50_ms)
+            };
+            let desc = |x: Option<f64>, y: Option<f64>| match (x, y) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            let asc = |x: Option<u64>, y: Option<u64>| match (x, y) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            desc(rate(ma), rate(mb)).then_with(|| asc(p50(ma), p50(mb)))
         })
         .then_with(|| a.qualified.cmp(&b.qualified))
 }
@@ -352,6 +363,64 @@ mod tests {
                 "c/deepseek-chat", // same rate as a, faster
                 "a/deepseek-chat",
                 "d/deepseek-chat", // no samples
+            ]
+        );
+    }
+
+    #[test]
+    fn measured_ordering_requires_evidence_floors() {
+        // a: one lucky sample (rate 1.0, p50 10) — anecdote.
+        // b: proven (10 samples, rate 0.9, p50 500).
+        // c: rate proven (10 samples, 0.9) but p50 rests on 1
+        //    success — latency is anecdote, rate is evidence.
+        // d: no samples.
+        // Rate evidence first (b, c tie at 0.9; b's proven p50
+        // beats c's unproven one), then unmeasured a, d by id.
+        // The old 1-sample floor ordered a first.
+        let members = vec![
+            free_member("a", "deepseek-chat"),
+            free_member("b", "deepseek-chat"),
+            free_member("c", "deepseek-chat"),
+            free_member("d", "deepseek-chat"),
+        ];
+        let measured: HashMap<String, MeasuredStats> = [
+            (
+                "a/deepseek-chat".into(),
+                MeasuredStats {
+                    success_rate: 1.0,
+                    latency_p50_ms: Some(10),
+                    samples: 1,
+                    success_samples: 1,
+                },
+            ),
+            (
+                "b/deepseek-chat".into(),
+                MeasuredStats {
+                    success_rate: 0.9,
+                    latency_p50_ms: Some(500),
+                    samples: 10,
+                    success_samples: 9,
+                },
+            ),
+            (
+                "c/deepseek-chat".into(),
+                MeasuredStats {
+                    success_rate: 0.9,
+                    latency_p50_ms: Some(10),
+                    samples: 10,
+                    success_samples: 1,
+                },
+            ),
+        ]
+        .into();
+        let (combos, _) = generate_auto_combos(&members, &HashSet::new(), &measured);
+        assert_eq!(
+            combos[0].models,
+            vec![
+                "b/deepseek-chat",
+                "c/deepseek-chat",
+                "a/deepseek-chat",
+                "d/deepseek-chat",
             ]
         );
     }

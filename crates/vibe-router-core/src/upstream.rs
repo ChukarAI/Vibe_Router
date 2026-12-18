@@ -169,6 +169,13 @@ pub enum StreamEvent {
 pub struct TransportError {
     pub kind: TransportErrorKind,
     pub message: String,
+    /// For a no-contact refusal that reopens at a known time
+    /// (every key in the pool cooling down): how long until the
+    /// earliest reopen. The driver feeds this into the same
+    /// wait-and-retry / `Retry-After` machinery as a health
+    /// cooldown instead of surfacing a bare 503. `None` when no
+    /// reopen is known.
+    pub retry_after: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

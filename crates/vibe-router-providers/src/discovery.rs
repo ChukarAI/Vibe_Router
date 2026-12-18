@@ -54,6 +54,19 @@ const MAX_NODE_MODELS: usize = 512;
 /// userinfo, paths, queries — so a malformed claim is skipped here
 /// instead of failing (or worse, panicking) inside reqwest's
 /// request builder at fetch time.
+/// FNV-1a 64-bit, low 16 bits: a stable, specified hash for
+/// discovery id suffixes (see the collision handling in
+/// `discover_nodes`). Not cryptographic — it only disambiguates
+/// sanitized host spellings.
+fn fnv1a_16(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash & 0xffff
+}
+
 fn parse_claimed_base(base: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(base).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -296,7 +309,13 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
     // punctuation) gets a stable hash suffix from its base URL
     // instead of silently overwriting the first node in
     // reconcile.
-    nodes.sort_by(|a, b| a.base_url.cmp(&b.base_url));
+    // Tiebreak on provider_id so equal base URLs (same node
+    // answering under two spellings) still order deterministically.
+    nodes.sort_by(|a, b| {
+        a.base_url
+            .cmp(&b.base_url)
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
+    });
     let mut seen_canonical = false;
     nodes.retain(|node| {
         if node.provider_id == "vibe-local" {
@@ -310,14 +329,15 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
     let mut used: HashSet<String> = HashSet::new();
     for node in &mut nodes {
         if used.contains(&node.provider_id) {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            node.base_url.hash(&mut hasher);
-            let mut candidate = format!("{}-{:x}", node.provider_id, hasher.finish() & 0xffff);
+            // FNV-1a, inline: the suffix must be identical across
+            // restarts and Rust versions so a rediscovered node
+            // keeps its provider id. `DefaultHasher` promises
+            // neither (its algorithm is unspecified).
+            let suffix = fnv1a_16(node.base_url.as_bytes());
+            let mut candidate = format!("{}-{suffix:x}", node.provider_id);
             let mut n = 2;
             while used.contains(&candidate) {
-                candidate = format!("{}-{:x}-{n}", node.provider_id, hasher.finish() & 0xffff);
+                candidate = format!("{}-{suffix:x}-{n}", node.provider_id);
                 n += 1;
             }
             node.provider_id = candidate;
@@ -697,8 +717,8 @@ fn provider_id_for(base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        claimed_base_is_local, claimed_base_is_local_peer, parse_claimed_base, provider_id_for,
-        select_bases,
+        claimed_base_is_local, claimed_base_is_local_peer, fnv1a_16, parse_claimed_base,
+        provider_id_for, select_bases,
     };
 
     #[test]
@@ -818,5 +838,15 @@ mod tests {
             1,
             "duplicates deduped before the cap"
         );
+    }
+
+    #[test]
+    fn fnv1a_suffix_is_stable_across_restarts() {
+        // Published FNV-1a 64-bit test vectors, low 16 bits.
+        // A rediscovered node must keep its provider id, so the
+        // suffix algorithm is specified, not hasher-dependent.
+        assert_eq!(fnv1a_16(b""), 0x2325);
+        assert_eq!(fnv1a_16(b"a"), 0xec8c);
+        assert_eq!(fnv1a_16(b"foobar"), 0x67e8);
     }
 }

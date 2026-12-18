@@ -890,6 +890,23 @@ impl UpstreamClient for HttpUpstream {
         // every key is exhausted does the last key-fault status surface.
         let mut attempted: Vec<usize> = Vec::new();
         let mut last_key_error: Option<UpstreamResponse> = None;
+        // Per-send RPM accounting: the driver's reserve booked
+        // the first send. Once a send has actually contacted the
+        // upstream, every rotation to another key is another
+        // send and books another slot (refunded if that key's
+        // secret turns out unusable and nothing was sent). A
+        // full window stops rotation with the last contacted
+        // verdict instead of an uncharged send. Without wired
+        // health (standalone transport) there is no accounting
+        // to charge — the server always wires it.
+        let mut contacted = false;
+        // Last error from a send that actually contacted the
+        // upstream. Terminal returns prefer it over a later
+        // no-contact key fault: returning the local fault would
+        // tell the driver nothing was sent (refund + no verdict)
+        // when a 429/401 already happened.
+        let mut last_contacted_error: Option<UpstreamResponse> = None;
+        let model_id = format!("{}/{}", req.provider_id, req.model);
 
         loop {
             // The rotation loop itself is deadline-bound: without
@@ -900,7 +917,7 @@ impl UpstreamClient for HttpUpstream {
             // execute_json/execute_stream; this check stops starting
             // a fresh key with nothing left.
             if remaining_budget(&req).is_some_and(|r| r.is_zero()) {
-                return last_key_error.unwrap_or_else(|| {
+                return last_contacted_error.or(last_key_error).unwrap_or_else(|| {
                     UpstreamResponse::Transport(transport(
                         TransportErrorKind::Timeout,
                         "request budget exhausted before key attempt",
@@ -909,14 +926,36 @@ impl UpstreamClient for HttpUpstream {
             }
             let Some((idx, secret_ref)) = provider.key_pool.select_healthy_except(&attempted)
             else {
-                return last_key_error.unwrap_or_else(|| {
-                    UpstreamResponse::Transport(transport(
+                return last_contacted_error.or(last_key_error).unwrap_or_else(|| {
+                    // Every key is cooling: surface the earliest
+                    // reopen so the driver can wait for it /
+                    // advertise Retry-After, instead of a bare
+                    // 503 with the wait pass suppressed.
+                    UpstreamResponse::Transport(transport_after(
                         TransportErrorKind::NoCredential,
                         "all API keys in the pool are cooling down or exhausted".to_string(),
+                        provider.key_pool.earliest_cooldown(),
                     ))
                 });
             };
             attempted.push(idx);
+            // Charge this send if a previous key already
+            // contacted the upstream (see `contacted` above).
+            let mut extra_charged = false;
+            if contacted {
+                if let Some(health) = &self.health {
+                    if health.charge_additional(&model_id).is_some() {
+                        tracing::debug!(
+                            provider = %provider.id,
+                            "RPM window full: stopping key rotation instead of an uncharged send"
+                        );
+                        return last_contacted_error
+                            .or(last_key_error)
+                            .expect("contacted implies a contacted error was kept");
+                    }
+                    extra_charged = true;
+                }
+            }
             let started = Instant::now();
             // RAII slot owner from selection on: dropped at the end
             // of this iteration for non-streaming, transferred to
@@ -962,6 +1001,19 @@ impl UpstreamClient for HttpUpstream {
                 )
                 .await;
 
+            if is_no_credential(&resp) {
+                // Nothing was sent with this key: refund the
+                // extra slot booked for it, if any. The detailed
+                // rotation handling is below.
+                if extra_charged {
+                    if let Some(health) = &self.health {
+                        health.refund_reservation(&model_id, 1);
+                    }
+                }
+            } else {
+                contacted = true;
+            }
+
             if is_rate_limited(&resp) {
                 // Server-guided cooldown: when the 429 carries a valid
                 // Retry-After / reset hint, wait at least that long
@@ -977,7 +1029,7 @@ impl UpstreamClient for HttpUpstream {
                     server_hint = ?hint,
                     "upstream 429: key cooled down, retrying with next key"
                 );
-                last_key_error = Some(resp);
+                last_contacted_error = Some(resp);
                 continue;
             }
 
@@ -990,7 +1042,7 @@ impl UpstreamClient for HttpUpstream {
                     key_index = idx,
                     "upstream auth fault (401/403): key retired, retrying with next key"
                 );
-                last_key_error = Some(resp);
+                last_contacted_error = Some(resp);
                 continue;
             }
 
@@ -1852,6 +1904,22 @@ fn transport(kind: TransportErrorKind, message: impl Into<String>) -> TransportE
     TransportError {
         kind,
         message: message.into(),
+        retry_after: None,
+    }
+}
+
+/// A no-contact refusal with a known reopen (all keys cooling):
+/// the driver waits / advertises `Retry-After` from it instead
+/// of surfacing a bare 503.
+fn transport_after(
+    kind: TransportErrorKind,
+    message: impl Into<String>,
+    retry_after: Option<Duration>,
+) -> TransportError {
+    TransportError {
+        kind,
+        message: message.into(),
+        retry_after,
     }
 }
 

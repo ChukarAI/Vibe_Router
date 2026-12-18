@@ -41,6 +41,20 @@ impl ObservedLimit {
         self.retry_after_ms.or(self.reset_after_ms)
     }
 
+    /// True when this observation's stated window has passed:
+    /// `observed_at_ms + reset_after_ms <= now_ms`. An observation
+    /// with no stated reset has no knowable expiry and never
+    /// expires by this rule — the limit/remaining figures are
+    /// still the latest word until a newer observation replaces
+    /// them. Advertising a reset that already passed (remaining
+    /// stuck at 0 forever) is the dishonesty this prevents.
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        match self.reset_after_ms {
+            Some(reset) => self.observed_at_ms.saturating_add(reset) <= now_ms,
+            None => false,
+        }
+    }
+
     /// Parse an `ObservedLimit` from response headers. Header names are
     /// matched case-insensitively. Returns `None` when no recognized header
     /// parses cleanly.
@@ -501,6 +515,21 @@ mod tests {
         )])
         .unwrap();
         assert!(o.reset_after_ms.is_some());
+    }
+
+    #[test]
+    fn expiry_after_observed_at_plus_reset() {
+        let o = parse(vec![
+            ("x-ratelimit-remaining-requests", "0"),
+            ("x-ratelimit-reset-requests", "30"),
+        ])
+        .unwrap();
+        assert!(!o.is_expired(NOW));
+        assert!(!o.is_expired(NOW + 29_999));
+        assert!(o.is_expired(NOW + 30_000), "window has reset");
+        // No stated reset: no knowable expiry.
+        let o = parse(vec![("x-ratelimit-remaining-requests", "0")]).unwrap();
+        assert!(!o.is_expired(NOW + 86_400_000));
     }
 
     #[test]

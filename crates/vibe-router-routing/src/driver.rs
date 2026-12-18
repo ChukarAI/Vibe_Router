@@ -46,6 +46,17 @@ pub struct Routed {
 struct AttemptFailure {
     status: u16,
     err: RouterError,
+    /// An upstream was actually contacted during this attempt.
+    /// Local refusals (vanished provider, SSRF block, all keys
+    /// cooling, missing secret) and pre-contact deadline/budget
+    /// stops are not contact: they must not suppress the
+    /// wait-and-retry pass for genuinely blocked members.
+    contacted: bool,
+    /// Known reopen instant for a no-contact block (all keys
+    /// cooling, or an extra send refused by a full RPM window).
+    /// Feeds the wait pass and `Retry-After` like a health
+    /// cooldown.
+    blocked_until: Option<Instant>,
     /// The daily-budget gate blocked this attempt before contact
     /// (paid candidate, cap reached mid-chain). Terminal
     /// selection surfaces it as `BudgetExceeded`, not a generic
@@ -125,10 +136,55 @@ fn record_failure(
     }
 }
 
-/// Whole seconds until `t`, at least 1 (a `Retry-After: 0` would
-/// invite an immediate retry into the same block).
+/// Whole seconds until `t`, rounded *up*, at least 1: flooring
+/// 59.9s to 59 invites a retry 0.9s before the block lifts, and
+/// a `Retry-After: 0` invites an immediate retry into it.
 fn secs_until(t: Instant) -> u32 {
-    t.saturating_duration_since(Instant::now()).as_secs().max(1) as u32
+    let d = t.saturating_duration_since(Instant::now());
+    let ceil = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+    ceil.max(1) as u32
+}
+
+/// RAII owner of one attempt's RPM booking(s) and canary claim.
+///
+/// The initial reserve books one slot before the attempt runs.
+/// That slot is *refundable* until a send actually contacts an
+/// upstream; each extra send (same-candidate retry) books
+/// another refundable slot the same way. Dropping the guard —
+/// local refusal, deadline/budget stop before contact, or the
+/// whole `route()` future being cancelled mid-await — refunds
+/// whatever is still refundable and neutrally releases a canary
+/// claim no verdict was recorded for, instead of leaking the
+/// slot (and stranding the probe until its lease) for a request
+/// that never reached the provider. Contacted sends clear the
+/// refundable count; a recorded verdict (or a stream handed to
+/// the pump, which owns the claim from there) clears the claim
+/// release.
+struct ReservationGuard<H: HealthView> {
+    health: Arc<H>,
+    candidate: Candidate,
+    refundable: u32,
+    claim: Option<u64>,
+    release_claim: bool,
+}
+
+impl<H: HealthView> ReservationGuard<H> {
+    /// The pending send contacted an upstream: its slot is spent.
+    fn contacted(&mut self) {
+        self.refundable = 0;
+    }
+}
+
+impl<H: HealthView> Drop for ReservationGuard<H> {
+    fn drop(&mut self) {
+        if self.refundable > 0 {
+            self.health
+                .refund_reservation(&self.candidate, self.refundable);
+        }
+        if self.release_claim {
+            self.health.release_probe_claim(&self.candidate, self.claim);
+        }
+    }
 }
 
 /// The router. Generic over the concrete implementations the server wires in.
@@ -320,7 +376,11 @@ where
         for pass in 0..2u32 {
             blocked_rate_limited = None;
             blocked_cooldown = None;
-            let mut attempted_any = false;
+            // Only a *contacted* attempt suppresses the wait pass:
+            // a malformed member or a local no-contact refusal
+            // says nothing about the rate-limited members behind
+            // it, and waiting for their reopen is still right.
+            let mut contacted_any = false;
 
             for cand in &candidates {
                 if Instant::now() >= deadline {
@@ -337,9 +397,12 @@ where
                     );
                     break;
                 }
-                // On the retry pass, skip candidates already attempted so an
-                // RPM slot is never charged twice for the same request.
-                if pass > 0 && attempted.contains(&cand.model) {
+                // Skip candidates already attempted in this request
+                // — on every pass, so a duplicate stored combo
+                // member is never charged (or contacted) twice in
+                // one pass either. Blocked candidates are not in
+                // `attempted`, so the wait pass still retries them.
+                if attempted.contains(&cand.model) {
                     continue;
                 }
                 // A malformed candidate (stored combo member that
@@ -349,7 +412,6 @@ where
                 // will never be contacted.
                 if split_model(&cand.model).is_none() {
                     attempted.insert(cand.model.clone());
-                    attempted_any = true;
                     fell_back_past += 1;
                     record_failure(
                         &mut best_failure,
@@ -384,7 +446,6 @@ where
                 }
 
                 attempted.insert(cand.model.clone());
-                attempted_any = true;
                 match self
                     .attempt(
                         cand,
@@ -408,6 +469,18 @@ where
                     // see the same bad request, so do not punish them for it.
                     Err(f) if matches!(f.err, RouterError::Upstream { .. }) => return Err(f.err),
                     Err(f) => {
+                        contacted_any = contacted_any || f.contacted;
+                        if let Some(until) = f.blocked_until {
+                            blocked_cooldown =
+                                Some(blocked_cooldown.map_or(until, |x| x.min(until)));
+                            if !f.contacted {
+                                // Blocked, not attempted (all keys
+                                // cooling): the wait pass may retry
+                                // this candidate once it reopens,
+                                // exactly like a health cooldown.
+                                attempted.remove(&cand.model);
+                            }
+                        }
                         fell_back_past += 1;
                         tracing::warn!(candidate = %cand, "falling over: {}", f.err);
                         record_failure(
@@ -428,7 +501,7 @@ where
             // Nothing succeeded. Only wait-and-retry when *no* candidate could
             // be attempted (all blocked) and a window reopens inside the budget
             // — "wait instead of provoking", scoped to the remaining budget.
-            if pass == 0 && !attempted_any {
+            if pass == 0 && !contacted_any {
                 let reopen = [blocked_rate_limited, blocked_cooldown]
                     .into_iter()
                     .flatten()
@@ -446,52 +519,58 @@ where
         }
 
         if let Some(best) = best_failure {
-            // Every attempt was a malformed stored member: that is
-            // a configuration/not-found error (404), not an
-            // availability failure (503).
-            if all_malformed {
-                return Err(RouterError::ModelNotFound {
-                    requested,
-                    detail: best.detail,
+            // Malformed members plus genuinely blocked members:
+            // the block (429/cooldown with Retry-After) is the
+            // actionable verdict, not the config error — fall
+            // through to the blocked reporting below.
+            if !(all_malformed && (blocked_rate_limited.is_some() || blocked_cooldown.is_some())) {
+                // Every attempt was a malformed stored member: that is
+                // a configuration/not-found error (404), not an
+                // availability failure (503).
+                if all_malformed {
+                    return Err(RouterError::ModelNotFound {
+                        requested,
+                        detail: best.detail,
+                    });
+                }
+                if best.budget {
+                    return Err(RouterError::BudgetExceeded {
+                        requested,
+                        detail: best.detail,
+                    });
+                }
+                return Err(match best.status {
+                    429 => RouterError::RateLimited {
+                        requested,
+                        retry_after_secs: self
+                            .retry_after(&candidates)
+                            .or_else(|| blocked_rate_limited.map(secs_until)),
+                        detail: best.detail,
+                    },
+                    // Preserve account-scoped terminal statuses
+                    // instead of masking them behind a later 503.
+                    401 | 403 => RouterError::Upstream {
+                        status: best.status,
+                        message: best.detail,
+                    },
+                    // Propagate a chain-wide timeout as 504 — masking
+                    // it as 503 would hide "the upstream never
+                    // answered" behind "try another provider".
+                    504 => RouterError::Timeout {
+                        requested,
+                        detail: best.detail,
+                    },
+                    _ => RouterError::AllUnavailable {
+                        requested,
+                        detail: best.detail,
+                        retry_after_secs: [blocked_rate_limited, blocked_cooldown]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .map(secs_until),
+                    },
                 });
             }
-            if best.budget {
-                return Err(RouterError::BudgetExceeded {
-                    requested,
-                    detail: best.detail,
-                });
-            }
-            return Err(match best.status {
-                429 => RouterError::RateLimited {
-                    requested,
-                    retry_after_secs: self
-                        .retry_after(&candidates)
-                        .or_else(|| blocked_rate_limited.map(secs_until)),
-                    detail: best.detail,
-                },
-                // Preserve account-scoped terminal statuses
-                // instead of masking them behind a later 503.
-                401 | 403 => RouterError::Upstream {
-                    status: best.status,
-                    message: best.detail,
-                },
-                // Propagate a chain-wide timeout as 504 — masking
-                // it as 503 would hide "the upstream never
-                // answered" behind "try another provider".
-                504 => RouterError::Timeout {
-                    requested,
-                    detail: best.detail,
-                },
-                _ => RouterError::AllUnavailable {
-                    requested,
-                    detail: best.detail,
-                    retry_after_secs: [blocked_rate_limited, blocked_cooldown]
-                        .into_iter()
-                        .flatten()
-                        .min()
-                        .map(secs_until),
-                },
-            });
         }
         // No attempt was made: report why the chain was blocked.
         if let Some(until) = blocked_rate_limited {
@@ -530,15 +609,26 @@ where
         attempt_started: Instant,
         gate: AttemptGate,
     ) -> Result<Routed, AttemptFailure> {
+        // Owns the reserve's RPM slot (refundable until contact)
+        // and the canary claim until a verdict is recorded. Every
+        // early return below — and cancellation of the whole
+        // route future — drops it, refunding/releasing instead
+        // of leaking.
+        let mut guard = ReservationGuard {
+            health: self.health.clone(),
+            candidate: cand.clone(),
+            refundable: 1,
+            claim: gate.claim,
+            release_claim: true,
+        };
         let (provider, upstream_model) = match split_model(&cand.model) {
             Some(parts) => parts,
             None => {
                 // Unreachable via `route` (it pre-checks before
-                // reserving), kept as defense for other callers:
-                // release any canary claim neutrally — the
-                // provider was never contacted, so no outcome is
-                // recorded against it.
-                self.health.release_probe_claim(cand, gate.claim);
+                // reserving), kept as defense for other callers.
+                // The guard refunds the slot and releases any
+                // canary claim neutrally — the provider was never
+                // contacted, so no outcome is recorded against it.
                 return Err(AttemptFailure {
                     status: 404,
                     err: RouterError::ModelNotFound {
@@ -546,6 +636,8 @@ where
                         detail: "malformed `provider/model` id".into(),
                     },
                     budget: false,
+                    contacted: false,
+                    blocked_until: None,
                 });
             }
         };
@@ -615,14 +707,17 @@ where
         // the retry is blocked: record the contacted verdict,
         // then surface the budget error.
         let mut budget_blocked = false;
+        // Known reopen when a no-contact block ended the attempt
+        // after a contacted failure, or a full RPM window refused
+        // an extra send: surfaced for `Retry-After`.
+        let mut blocked_until: Option<Instant> = None;
 
         loop {
             if Instant::now() >= deadline {
                 if failures == 0 {
                     // Never contacted this candidate: no health
-                    // verdict, and a canary claim is released
-                    // neutrally for the next probe.
-                    self.health.release_probe_claim(cand, gate.claim);
+                    // verdict; the guard refunds the RPM slot and
+                    // releases a canary claim neutrally.
                     return Err(AttemptFailure {
                         status: 504,
                         err: RouterError::Timeout {
@@ -630,6 +725,8 @@ where
                             detail: "request budget exhausted".into(),
                         },
                         budget: false,
+                        contacted: false,
+                        blocked_until: None,
                     });
                 }
                 timed_out = true;
@@ -646,7 +743,7 @@ where
             if self.budget.over_budget() {
                 if cand.free != Some(true) {
                     if failures == 0 {
-                        self.health.release_probe_claim(cand, gate.claim);
+                        // Guard refunds/releases: never contacted.
                         return Err(AttemptFailure {
                             status: 429,
                             err: RouterError::BudgetExceeded {
@@ -655,6 +752,8 @@ where
                                     .into(),
                             },
                             budget: true,
+                            contacted: false,
+                            blocked_until: None,
                         });
                     }
                     budget_blocked = true;
@@ -663,12 +762,33 @@ where
                 req.require_free = true;
             }
 
+            // Per-send RPM accounting: the reserve booked the
+            // first send; every same-candidate retry is another
+            // upstream send and books another slot, refundable
+            // until it contacts. A full window refuses the extra
+            // send — the last contacted verdict stands instead of
+            // an uncharged retry provoking the very 429 the limit
+            // exists to avoid. (Multi-key rotation inside one
+            // execute charges the same way in the transport.)
+            if failures > 0 {
+                if let Some(reopen) = self.health.charge_additional(cand) {
+                    blocked_until = Some(reopen);
+                    break;
+                }
+                guard.refundable = 1;
+            }
+
             let remaining = deadline.saturating_duration_since(Instant::now());
             req.connect_timeout = self.policy.connect_timeout.min(remaining);
             req.first_chunk_timeout = self.policy.first_chunk_timeout.min(remaining);
             let response = self.upstream.execute(req.clone()).await;
             match classify_response(&response) {
                 ResponseClass::Ok => {
+                    guard.contacted();
+                    // Verdict recorded below (JSON) or owned by
+                    // the stream pump from here (Stream): the
+                    // guard must not release the claim.
+                    guard.release_claim = false;
                     let usage = match &response {
                         UpstreamResponse::Json { usage, .. } => *usage,
                         _ => None,
@@ -696,18 +816,26 @@ where
                     });
                 }
                 ResponseClass::Fail { status: s, body: m } => {
+                    guard.contacted();
                     status = s;
                     detail = m;
                     timed_out = false;
                     transport_failure = false;
                 }
                 ResponseClass::Transport { timeout, message } => {
+                    // Connect/DNS/timeout: the send happened (or
+                    // was attempted against the network) — its
+                    // slot is spent, unlike a local refusal.
+                    guard.contacted();
                     status = if timeout { 504 } else { 502 };
                     detail = message;
                     timed_out = timeout;
                     transport_failure = true;
                 }
-                ResponseClass::Local { message } => {
+                ResponseClass::Local {
+                    message,
+                    retry_after,
+                } => {
                     // No upstream was contacted (vanished
                     // provider, SSRF block, all keys cooling,
                     // missing secret, re-validation refusal):
@@ -716,18 +844,25 @@ where
                     // must not cool the candidate or trip the
                     // breaker. After a contacted failure, keep
                     // that verdict instead.
+                    // The guard refunds this send's slot (and
+                    // releases the claim when nothing was ever
+                    // contacted): a request never sent is never
+                    // charged.
                     if failures == 0 {
-                        self.health.release_probe_claim(cand, gate.claim);
                         return Err(AttemptFailure {
                             status: 503,
                             err: RouterError::AllUnavailable {
                                 requested: cand.model.clone(),
                                 detail: format!("{}: {}", cand.model, truncate(&message)),
-                                retry_after_secs: None,
+                                retry_after_secs: retry_after
+                                    .map(|d| secs_until(Instant::now() + d)),
                             },
                             budget: false,
+                            contacted: false,
+                            blocked_until: retry_after.map(|d| Instant::now() + d),
                         });
                     }
+                    blocked_until = retry_after.map(|d| Instant::now() + d);
                     break;
                 }
             }
@@ -766,6 +901,11 @@ where
         };
         self.health
             .record_since_claim(cand, outcome.clone(), attempt_started, gate.claim);
+        // The verdict moved (or deliberately did not move) the
+        // breaker; the guard's neutral release no longer applies.
+        // A still-refundable extra slot (local refusal after a
+        // contacted failure) is refunded on drop.
+        guard.release_claim = false;
         if budget_blocked {
             return Err(AttemptFailure {
                 status: 429,
@@ -775,6 +915,8 @@ where
                         .into(),
                 },
                 budget: true,
+                contacted: true,
+                blocked_until,
             });
         }
 
@@ -786,6 +928,8 @@ where
                     message: truncate(&detail),
                 },
                 budget: false,
+                contacted: true,
+                blocked_until,
             }),
             Outcome::TimedOut => Err(AttemptFailure {
                 status: 504,
@@ -794,6 +938,8 @@ where
                     detail: truncate(&detail),
                 },
                 budget: false,
+                contacted: true,
+                blocked_until,
             }),
             Outcome::Fallback(f) => Err(AttemptFailure {
                 status: f.status,
@@ -811,6 +957,8 @@ where
                     },
                 },
                 budget: false,
+                contacted: true,
+                blocked_until,
             }),
             Outcome::Success => unreachable!("a success returns before classification"),
         }
@@ -830,7 +978,7 @@ where
                 Usability::Ready => {}
             }
         }
-        earliest.map(|t| t.saturating_duration_since(Instant::now()).as_secs().max(1) as u32)
+        earliest.map(secs_until)
     }
 }
 
@@ -890,20 +1038,33 @@ fn request_has_image(body: &serde_json::Value) -> bool {
 /// this the figure is anecdote, not evidence.
 const LATENCY_ORDER_MIN_SUCCESS_SAMPLES: u64 = 5;
 
-/// Stable latency ordering: measured candidates (enough success
-/// samples and a p50) first by ascending p50 — equal p50s keep
-/// declared order — then every unmeasured candidate in its
-/// original relative order.
+/// Stable latency ordering: healthy measured candidates (enough
+/// success samples and a p50) first by ascending p50 — equal
+/// p50s keep declared order — then every unmeasured candidate in
+/// its original relative order, then measured-but-unhealthy
+/// candidates by ascending p50. Unhealthy mirrors the
+/// assignment chat ranking: a success rate below 0.5 on at
+/// least [`LATENCY_ORDER_MIN_SUCCESS_SAMPLES`] total samples is
+/// known-bad, and known-bad ranks below unknown — a fast p50
+/// must not promote a candidate that usually fails. Below the
+/// sample floor the rate is anecdote and does not demote.
 fn order_by_measured_latency(
     candidates: Vec<Candidate>,
     stats: impl Fn(&str) -> Option<vibe_router_core::MeasuredStats>,
 ) -> Vec<Candidate> {
     let mut measured: Vec<(u64, Candidate)> = Vec::new();
     let mut unmeasured: Vec<Candidate> = Vec::new();
+    let mut unhealthy: Vec<(u64, Candidate)> = Vec::new();
     for cand in candidates {
         match stats(&cand.model) {
             Some(s) if s.success_samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES => {
                 match s.latency_p50_ms {
+                    Some(p50)
+                        if s.samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES
+                            && s.success_rate < 0.5 =>
+                    {
+                        unhealthy.push((p50, cand))
+                    }
                     Some(p50) => measured.push((p50, cand)),
                     None => unmeasured.push(cand),
                 }
@@ -913,10 +1074,12 @@ fn order_by_measured_latency(
     }
     // `sort_by_key` is stable: equal latencies keep declared order.
     measured.sort_by_key(|(p50, _)| *p50);
+    unhealthy.sort_by_key(|(p50, _)| *p50);
     measured
         .into_iter()
         .map(|(_, cand)| cand)
         .chain(unmeasured)
+        .chain(unhealthy.into_iter().map(|(_, cand)| cand))
         .collect()
 }
 
@@ -938,8 +1101,12 @@ enum ResponseClass {
     /// Never got a parseable HTTP response.
     Transport { timeout: bool, message: String },
     /// Never contacted an upstream for a local reason; no
-    /// health verdict may be booked for it.
-    Local { message: String },
+    /// health verdict may be booked for it. `retry_after` is
+    /// the known reopen (all keys cooling), when stated.
+    Local {
+        message: String,
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
 fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
@@ -963,6 +1130,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
         {
             ResponseClass::Local {
                 message: e.message.clone(),
+                retry_after: e.retry_after,
             }
         }
         UpstreamResponse::Transport(e) => ResponseClass::Transport {

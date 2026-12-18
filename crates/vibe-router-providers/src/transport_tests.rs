@@ -2010,3 +2010,93 @@ async fn untranslatable_request_to_anthropic_is_not_contacted() {
     }
     assert_eq!(mock.request_count(), 0);
 }
+
+// ---------------------------------------------------------------- RPM per-send accounting
+
+#[tokio::test]
+async fn all_keys_cooling_surfaces_earliest_reopen() {
+    // Both keys cooling before any send: NoCredential carrying
+    // the earliest reopen, so the driver can wait / advertise
+    // Retry-After instead of a bare 503.
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["sk-a", "sk-b"]));
+    let pool = registry.provider("mock").unwrap().key_pool.clone();
+    pool.mark_cooldown(0, Some(Duration::from_secs(120)));
+    pool.mark_cooldown(1, Some(Duration::from_secs(30)));
+    let upstream = HttpUpstream::new(registry);
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NoCredential);
+            let retry = e.retry_after.expect("earliest reopen surfaced");
+            assert!(
+                retry > Duration::from_secs(25) && retry <= Duration::from_secs(31),
+                "earliest key reopens in ~30s, got {retry:?}"
+            );
+        }
+        other => panic!("expected Transport, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0, "nothing was sent");
+}
+
+#[tokio::test]
+async fn key_rotation_charges_rpm_per_send() {
+    // Driver reserve books send 1; rotation to the second key is
+    // send 2 and books another slot.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(429, r#"{"error":{"message":"rate limit"}}"#.into()),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    health.set_rpm("mock/m1", 2, 100);
+    assert!(health.reserve("mock/m1").is_ready(), "driver books send 1");
+    let upstream = HttpUpstream::new(registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-a", "sk-b"],
+    )))
+    .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let used = health
+        .snapshot()
+        .into_iter()
+        .find(|s| s.model == "mock/m1")
+        .unwrap()
+        .rpm_used;
+    assert_eq!(used, 2, "one charge per actual send");
+}
+
+#[tokio::test]
+async fn key_rotation_stops_when_rpm_window_is_full() {
+    // Limit 1 already booked by the reserve: rotating after the
+    // 429 would be an uncharged second send, so rotation stops
+    // and the contacted 429 surfaces.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(429, r#"{"error":{"message":"rate limit"}}"#.into()),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    health.set_rpm("mock/m1", 1, 100);
+    assert!(health.reserve("mock/m1").is_ready());
+    let upstream = HttpUpstream::new(registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-a", "sk-b"],
+    )))
+    .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 429, .. }),
+        "contacted 429 surfaces: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 1, "no uncharged rotation send");
+}
