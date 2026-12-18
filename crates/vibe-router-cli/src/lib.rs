@@ -178,8 +178,10 @@ pub enum ProxyCommands {
     Add {
         url: String,
         /// Tier tag: cf-worker, datacenter, residential, direct
-        #[arg(long, default_value = "cf-worker")]
-        tag: String,
+        /// (default cf-worker for a new proxy; an existing proxy
+        /// keeps its tag when omitted)
+        #[arg(long)]
+        tag: Option<String>,
         /// Optional proxy id (generated if omitted)
         #[arg(long)]
         id: Option<String>,
@@ -556,6 +558,13 @@ struct CliConfig {
     cfg: AppConfig,
     config_existed: bool,
     hardware: vibe_router_core::HardwareProfile,
+    /// Where the config was loaded from, and the file's stamp at
+    /// load time: the long-lived MCP process compares stamps per
+    /// tool call and reloads on change instead of serving the
+    /// startup snapshot forever. Empty path in test fixtures
+    /// disables reloading.
+    config_path: PathBuf,
+    config_stamp: Option<ConfigStamp>,
 }
 
 /// Expand `{{PORTABLE_ROOT}}` in a config-declared path. The detected
@@ -580,6 +589,10 @@ fn expand_config_path(
 }
 
 fn load_cli_config(path: &Path) -> Result<CliConfig> {
+    // Stamp BEFORE the load (like serve): an edit landing during
+    // the load then differs from the stamp and is picked up on
+    // the next MCP tool call instead of being silently absorbed.
+    let config_stamp = ConfigStamp::read(path);
     let config_existed = path.exists();
     let mut cfg = load_config_or_default(path)?;
     let hardware = vibe_router_core::HardwareProfile::detect(None);
@@ -588,6 +601,8 @@ fn load_cli_config(path: &Path) -> Result<CliConfig> {
         cfg,
         config_existed,
         hardware,
+        config_path: path.to_path_buf(),
+        config_stamp,
     })
 }
 
@@ -658,18 +673,31 @@ fn ensure_direct_db(cli: &CliConfig, access: DbAccess, what: &str) -> Result<()>
             sanitize_terminal(path)
         );
     }
+    if let Some(warning) = portable_write_warning(cli, access) {
+        warn_line(&warning);
+    }
+    Ok(())
+}
+
+/// The portable RAM-first clobber warning for a direct write, if
+/// it applies. Returned as a value so the MCP surface can append
+/// it to the tool result — stderr alone is invisible to MCP
+/// clients, which then believed the write was unconditionally
+/// safe while a running server's next snapshot would refuse.
+fn portable_write_warning(cli: &CliConfig, access: DbAccess) -> Option<String> {
     if matches!(access, DbAccess::Write | DbAccess::WriteExisting)
         && cli.hardware.memory_first_storage
     {
-        warn_line(&format!(
+        Some(format!(
             "warning: portable RAM-first mode: a running server holds {} in RAM \
              and snapshots it periodically — this direct write will make its next \
              snapshot refuse (portable state then stops persisting until it \
              restarts and re-hydrates); prefer the server's admin API while it runs",
-            sanitize_terminal(path)
-        ));
+            sanitize_terminal(cli.cfg.storage.sqlite_path.trim())
+        ))
+    } else {
+        None
     }
-    Ok(())
 }
 
 /// Client endpoint for cache/env commands: the explicit flag wins,
@@ -3209,17 +3237,62 @@ fn derive_proxy_id(url: &str) -> String {
 }
 
 /// Honest outcome wording for a proxy write against the
-/// previously stored record with the same id, if any.
+/// previously stored record with the same id, if any. Compares
+/// the FULL record: the old url+tag comparison claimed
+/// "unchanged" while the write silently re-enabled a disabled
+/// proxy and reset its weight to 1.
 fn proxy_write_outcome(
     previous: Option<&vibe_router_storage::ProxyRecord>,
     record: &vibe_router_storage::ProxyRecord,
 ) -> &'static str {
     match previous {
         None => "Added",
-        Some(prev) if prev.url == record.url && prev.tag == record.tag => {
-            "Proxy already exists (unchanged):"
+        Some(prev) if prev == record => "Proxy already exists (unchanged):",
+        Some(prev)
+            if !prev.enabled
+                && record.enabled
+                && prev.url == record.url
+                && prev.tag == record.tag
+                && prev.weight == record.weight =>
+        {
+            "Re-enabled"
         }
         Some(_) => "Updated",
+    }
+}
+
+/// Build the record an add-proxy write persists: re-adding an
+/// existing id preserves its enabled flag, weight, and (when no
+/// tag was explicitly given) tag, instead of silently
+/// re-enabling a disabled proxy and resetting its weight. A new
+/// proxy defaults to enabled, weight 1, tag `cf-worker`.
+fn proxy_record_preserving(
+    previous: Option<&vibe_router_storage::ProxyRecord>,
+    id: String,
+    url: String,
+    explicit_tag: Option<String>,
+) -> vibe_router_storage::ProxyRecord {
+    vibe_router_storage::ProxyRecord {
+        id,
+        url,
+        tag: explicit_tag
+            .or_else(|| previous.map(|p| p.tag.clone()))
+            .unwrap_or_else(|| "cf-worker".to_string()),
+        enabled: previous.map(|p| p.enabled).unwrap_or(true),
+        weight: previous.map(|p| p.weight).unwrap_or(1),
+    }
+}
+
+/// State the caller must not have to guess after an add: a
+/// preserved disabled proxy is still disabled.
+fn proxy_state_note(record: &vibe_router_storage::ProxyRecord) -> String {
+    if record.enabled {
+        String::new()
+    } else {
+        format!(
+            " — note: proxy remains disabled (weight {}); enable it via the server admin API",
+            record.weight
+        )
     }
 }
 
@@ -3323,7 +3396,12 @@ fn cmd_alias_list(args: CommonArgs) -> Result<()> {
     emit(&out)
 }
 
-fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonArgs) -> Result<()> {
+fn cmd_proxy_add(
+    url: String,
+    tag_str: Option<String>,
+    id: Option<String>,
+    args: CommonArgs,
+) -> Result<()> {
     reject_json(&args, "proxy add")?;
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Write, "add a proxy")?;
@@ -3334,29 +3412,38 @@ fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonA
     rt.block_on(async {
         // Same validation as POST /api/proxies and the MCP tool
         // (tag, trimmed id/url, SSRF policy).
-        let (proxy_id, url, tag) = validate_proxy_input(&cfg, &url, &tag_str, id.as_deref())
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
+        let (proxy_id, url, tag) = validate_proxy_input(
+            &cfg,
+            &url,
+            tag_str.as_deref().unwrap_or("cf-worker"),
+            id.as_deref(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
         let backend =
             vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
-        let record = vibe_router_storage::ProxyRecord {
-            id: proxy_id.clone(),
-            url: url.clone(),
-            tag: tag.to_string(),
-            enabled: true,
-            weight: 1,
-        };
         let previous = backend
             .get_proxies()
             .await?
             .into_iter()
             .find(|p| p.id == proxy_id);
+        // Preserve enabled/weight (and tag when --tag was not
+        // given): re-adding must not silently re-enable a
+        // disabled proxy or reset its weight.
+        let record = proxy_record_preserving(
+            previous.as_ref(),
+            proxy_id.clone(),
+            url.clone(),
+            tag_str.as_ref().map(|_| tag.to_string()),
+        );
         let outcome = proxy_write_outcome(previous.as_ref(), &record);
         backend.save_proxy(&record).await?;
         emit(&format!(
-            "✓ {outcome} proxy `{}` [{tag}] -> `{}`\n  Persisted to {}. Restart the server to load it.\n",
+            "✓ {outcome} proxy `{}` [{}] -> `{}`{}\n  Persisted to {}. Restart the server to load it.\n",
             sanitize_terminal(&proxy_id),
+            sanitize_terminal(&record.tag),
             redact_url_display(&url),
+            proxy_state_note(&record),
             sanitize_terminal(&cfg.storage.sqlite_path)
         ))
     })
@@ -4152,7 +4239,7 @@ fn mcp_tools_list() -> serde_json::Value {
         },
         {
             "name": "vibe_router_set_alias",
-            "description": "Register or update a virtual model alias.",
+            "description": "Register or update a virtual model alias. Persisted to the database; restart the server to apply.",
             "inputSchema": schema(
                 serde_json::json!({
                     "alias": { "type": "string" },
@@ -4163,7 +4250,7 @@ fn mcp_tools_list() -> serde_json::Value {
         },
         {
             "name": "vibe_router_add_proxy",
-            "description": "Register a tagged proxy endpoint (cf-worker, datacenter, residential, direct).",
+            "description": "Register a tagged proxy endpoint (cf-worker, datacenter, residential, direct). Persisted to the database; restart the server to apply. Re-adding an existing id preserves its enabled flag, weight, and tag (when tag is omitted).",
             "inputSchema": schema(
                 serde_json::json!({
                     "url": { "type": "string" },
@@ -4176,12 +4263,89 @@ fn mcp_tools_list() -> serde_json::Value {
     ])
 }
 
+/// Long-lived MCP state: the current config plus the stamp it
+/// was loaded from. The MCP process used to load config once at
+/// startup and serve that snapshot forever — provider list,
+/// `allow_local_upstreams` SSRF policy, and `sqlite_path` all
+/// frozen, so an operator tightening the SSRF policy or moving
+/// the database saw no effect (and writes landed in an orphaned
+/// DB) until the MCP client restarted the process. Now every
+/// tools/call re-stamps the config file and reloads on change.
+struct McpSession {
+    cli: CliConfig,
+    watcher: ReloadWatcher,
+    /// `sqlite_path` as loaded at MCP startup. Reloading picks
+    /// up a changed path for this process, but a running server
+    /// keeps its own startup database (restart-only there), so
+    /// tool results warn while the two differ.
+    startup_sqlite_path: String,
+}
+
+impl McpSession {
+    fn new(cli: CliConfig) -> Self {
+        let watcher = ReloadWatcher::new(cli.config_stamp.clone());
+        let startup_sqlite_path = cli.cfg.storage.sqlite_path.clone();
+        Self {
+            cli,
+            watcher,
+            startup_sqlite_path,
+        }
+    }
+
+    /// Reload the config if the file changed since the live
+    /// copy was loaded. On parse failure the tool call fails:
+    /// serving the stale snapshot silently is exactly the bug
+    /// this fixes, and the failed stamp is retried on the next
+    /// call (fixing the file recovers without a restart).
+    /// Returns warnings to append to the tool result.
+    fn refresh(&mut self) -> std::result::Result<Vec<String>, String> {
+        if !self.cli.config_path.as_os_str().is_empty() {
+            let stamp = ConfigStamp::read(&self.cli.config_path);
+            if self.watcher.should_attempt(&stamp) {
+                match load_cli_config(&self.cli.config_path) {
+                    Ok(reloaded) => {
+                        self.watcher.record_success(stamp);
+                        self.cli = reloaded;
+                    }
+                    Err(e) => {
+                        self.watcher.record_failure(stamp);
+                        return Err(format!(
+                            "config file {} changed but failed to reload ({e}); \
+                             refusing to serve the stale startup config — fix the \
+                             config and retry",
+                            sanitize_terminal(&self.cli.config_path.display().to_string())
+                        ));
+                    }
+                }
+            }
+        }
+        let mut warnings = Vec::new();
+        if self.cli.cfg.storage.sqlite_path != self.startup_sqlite_path {
+            warnings.push(format!(
+                "warning: storage.sqlite_path changed since MCP startup ({} -> {}); \
+                 this MCP process now uses the new path, but a running server keeps \
+                 its startup database until restarted — restart the server to match",
+                sanitize_terminal(&self.startup_sqlite_path),
+                sanitize_terminal(&self.cli.cfg.storage.sqlite_path)
+            ));
+        }
+        Ok(warnings)
+    }
+}
+
+impl std::ops::Deref for McpSession {
+    type Target = CliConfig;
+    fn deref(&self) -> &CliConfig {
+        &self.cli
+    }
+}
+
 /// Handle one JSON-RPC request object. `None` means notification
 /// (no `id` member): no response is sent, per JSON-RPC. A missing
 /// or non-string `method` is an Invalid Request (-32600), not
 /// "method not found" for the empty string.
 fn handle_mcp_request(
-    cli: &CliConfig,
+    session: &mut McpSession,
     rt: &tokio::runtime::Runtime,
     req: &serde_json::Value,
 ) -> Option<serde_json::Value> {
@@ -4293,7 +4457,12 @@ fn handle_mcp_request(
                 return None;
             }
             let (tool_result_text, is_error) = match validate_mcp_arguments(tool_name, &arguments) {
-                Ok(()) => rt.block_on(async { execute_mcp_tool(cli, tool_name, &arguments).await }),
+                Ok(()) => match session.refresh() {
+                    Ok(warnings) => rt.block_on(async {
+                        execute_mcp_tool(&session.cli, tool_name, &arguments, &warnings).await
+                    }),
+                    Err(e) => (format!("Error: {e}"), true),
+                },
                 Err(e) => (format!("Error: {e}"), true),
             };
             respond(serde_json::json!({
@@ -4320,7 +4489,7 @@ fn handle_mcp_request(
 /// non-notification responses; an empty batch is one -32600).
 /// Returns the value to write, or `None` for pure notifications.
 fn handle_mcp_message(
-    cli: &CliConfig,
+    session: &mut McpSession,
     rt: &tokio::runtime::Runtime,
     req: &serde_json::Value,
 ) -> Option<serde_json::Value> {
@@ -4334,7 +4503,7 @@ fn handle_mcp_message(
         }
         let responses: Vec<serde_json::Value> = batch
             .iter()
-            .filter_map(|item| handle_mcp_request(cli, rt, item))
+            .filter_map(|item| handle_mcp_request(session, rt, item))
             .collect();
         if responses.is_empty() {
             None
@@ -4342,7 +4511,7 @@ fn handle_mcp_message(
             Some(serde_json::Value::Array(responses))
         }
     } else {
-        handle_mcp_request(cli, rt, req)
+        handle_mcp_request(session, rt, req)
     }
 }
 
@@ -4354,17 +4523,17 @@ const MCP_MAX_LINE_BYTES: usize = 1024 * 1024;
 
 fn cmd_mcp(args: CommonArgs) -> Result<()> {
     reject_json(&args, "mcp")?;
-    let cli = load_cli_config(&args.config)?;
+    let mut session = McpSession::new(load_cli_config(&args.config)?);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    run_mcp_loop(&cli, &rt, stdin.lock(), stdout.lock())
+    run_mcp_loop(&mut session, &rt, stdin.lock(), stdout.lock())
 }
 
 fn run_mcp_loop(
-    cli: &CliConfig,
+    session: &mut McpSession,
     rt: &tokio::runtime::Runtime,
     mut input: impl std::io::BufRead,
     mut output: impl std::io::Write,
@@ -4447,9 +4616,20 @@ fn run_mcp_loop(
                 continue;
             }
         };
-        if let Some(resp) = handle_mcp_message(cli, rt, &req) {
+        if let Some(resp) = handle_mcp_message(session, rt, &req) {
             respond!(resp);
         }
+    }
+}
+
+/// Append session warnings (e.g. sqlite_path moved since MCP
+/// startup) to a tool result so they reach the MCP client, not
+/// just stderr.
+fn append_mcp_warnings(text: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        text
+    } else {
+        format!("{text}\n{}", warnings.join("\n"))
     }
 }
 
@@ -4457,6 +4637,7 @@ async fn execute_mcp_tool(
     cli: &CliConfig,
     tool_name: &str,
     arguments: &serde_json::Value,
+    warnings: &[String],
 ) -> (String, bool) {
     let cfg = &cli.cfg;
     // Unknown tools fail before any storage is opened.
@@ -4479,14 +4660,17 @@ async fn execute_mcp_tool(
             .map(|p| sanitize_terminal(&p.id))
             .collect();
         return (
-            format!(
-                "Config-file providers ({}): {}. Live tracked models/circuits: GET /api/health on a running server.",
-                providers.len(),
-                if providers.is_empty() {
-                    "none".to_string()
-                } else {
-                    providers.join(", ")
-                }
+            append_mcp_warnings(
+                format!(
+                    "Config-file providers ({}): {}. Live tracked models/circuits: GET /api/health on a running server.",
+                    providers.len(),
+                    if providers.is_empty() {
+                        "none".to_string()
+                    } else {
+                        providers.join(", ")
+                    }
+                ),
+                warnings,
             ),
             false,
         );
@@ -4505,7 +4689,7 @@ async fn execute_mcp_tool(
         access,
         &format!("run MCP tool `{}`", sanitize_terminal(tool_name)),
     ) {
-        return (format!("Error: {e}"), true);
+        return (append_mcp_warnings(format!("Error: {e}"), warnings), true);
     }
     // Read tools open truly read-only, per call: a status/costs
     // poll must never create the file, run migrations/DDL,
@@ -4518,7 +4702,12 @@ async fn execute_mcp_tool(
     ) {
         let backend = match vibe_router_storage::open_readonly(&cfg.storage.sqlite_path) {
             Ok(b) => b,
-            Err(e) => return (format!("Storage error: {e}"), true),
+            Err(e) => {
+                return (
+                    append_mcp_warnings(format!("Storage error: {e}"), warnings),
+                    true,
+                )
+            }
         };
         let text = match tool_name {
             "vibe_router_status" | "vr_status" => {
@@ -4553,14 +4742,21 @@ async fn execute_mcp_tool(
                     Ok(m) => m,
                     Err(e) => return (format!("Storage error: {e}"), true),
                 };
+                // Zero requests: the stored percentiles are 0 by
+                // construction, not measured 0ms latencies.
+                let latencies = if m.requests == 0 {
+                    "n/a (no requests)".to_string()
+                } else {
+                    format!(
+                        "avg {}ms, p50: {}ms, p95: {}ms, p99: {}ms",
+                        m.avg_latency_ms, m.p50_latency_ms, m.p95_latency_ms, m.p99_latency_ms
+                    )
+                };
                 format!(
-                    "Total cost: ${:.4} ({} µ$), Latencies: avg {}ms, p50: {}ms, p95: {}ms, p99: {}ms{}",
+                    "Total cost: ${:.4} ({} µ$), Latencies: {}{}",
                     (b.total_micros as f64) / 1_000_000.0,
                     b.total_micros,
-                    m.avg_latency_ms,
-                    m.p50_latency_ms,
-                    m.p95_latency_ms,
-                    m.p99_latency_ms,
+                    latencies,
                     if b.unpriced_rows > 0 {
                         format!(
                             " — warning: {} unpriced requests served without a declared pricing rate; spend is understated",
@@ -4574,12 +4770,17 @@ async fn execute_mcp_tool(
             _ => unreachable!("read tools matched above"),
         };
         let is_error = text.starts_with("Error");
-        return (text, is_error);
+        return (append_mcp_warnings(text, warnings), is_error);
     }
     let backend =
         match vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await {
             Ok(b) => b,
-            Err(e) => return (format!("Storage error: {e}"), true),
+            Err(e) => {
+                return (
+                    append_mcp_warnings(format!("Storage error: {e}"), warnings),
+                    true,
+                )
+            }
         };
 
     let text = match tool_name {
@@ -4617,35 +4818,40 @@ async fn execute_mcp_tool(
                 .get("url")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            let tag = arguments
-                .get("tag")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("cf-worker");
+            let tag_arg = arguments.get("tag").and_then(serde_json::Value::as_str);
             let id = arguments.get("id").and_then(serde_json::Value::as_str);
             // Same validation as POST /api/proxies and the CLI
             // (tag parses, SSRF policy, trimmed id/url).
-            match validate_proxy_input(cfg, url, tag, id).await {
+            match validate_proxy_input(cfg, url, tag_arg.unwrap_or("cf-worker"), id).await {
                 Ok((id, url, tag)) => {
-                    let record = vibe_router_storage::ProxyRecord {
-                        id: id.clone(),
-                        url: url.clone(),
-                        tag: tag.to_string(),
-                        enabled: true,
-                        weight: 1,
-                    };
-                    let previous = backend
-                        .get_proxies()
-                        .await
-                        .ok()
-                        .and_then(|ps| ps.into_iter().find(|p| p.id == record.id));
-                    let outcome = proxy_write_outcome(previous.as_ref(), &record);
-                    match backend.save_proxy(&record).await {
-                        Ok(_) => format!(
-                            "Success: {} proxy `{}` [{tag}] persisted (restart the server to apply)",
-                            outcome.to_lowercase(),
-                            sanitize_terminal(&id)
-                        ),
-                        Err(e) => format!("Error saving proxy: {e}"),
+                    // A storage read failure (e.g. corrupt proxy
+                    // row) must fail the call, not be swallowed
+                    // into "no previous record" and overwritten.
+                    match backend.get_proxies().await {
+                        Ok(proxies) => {
+                            let previous = proxies.into_iter().find(|p| p.id == id);
+                            // Preserve enabled/weight (and tag
+                            // when omitted): re-adding must not
+                            // silently re-enable a disabled proxy.
+                            let record = proxy_record_preserving(
+                                previous.as_ref(),
+                                id.clone(),
+                                url,
+                                tag_arg.map(|_| tag.to_string()),
+                            );
+                            let outcome = proxy_write_outcome(previous.as_ref(), &record);
+                            match backend.save_proxy(&record).await {
+                                Ok(_) => format!(
+                                    "Success: {} proxy `{}` [{}] persisted (restart the server to apply){}",
+                                    outcome.to_lowercase(),
+                                    sanitize_terminal(&id),
+                                    sanitize_terminal(&record.tag),
+                                    proxy_state_note(&record)
+                                ),
+                                Err(e) => format!("Error saving proxy: {e}"),
+                            }
+                        }
+                        Err(e) => format!("Error reading existing proxies: {e}"),
                     }
                 }
                 Err(e) => format!("Error: {e}"),
@@ -4654,7 +4860,15 @@ async fn execute_mcp_tool(
         _ => format!("Error: unknown tool `{}`", sanitize_terminal(tool_name)),
     };
     let is_error = text.starts_with("Error");
-    (text, is_error)
+    let mut all_warnings: Vec<String> = warnings.to_vec();
+    // Portable RAM-first clobber warning reaches the MCP client
+    // in the result, not only stderr (which MCP clients discard).
+    if !is_error {
+        if let Some(warning) = portable_write_warning(cli, access) {
+            all_warnings.push(warning);
+        }
+    }
+    (append_mcp_warnings(text, &all_warnings), is_error)
 }
 
 #[cfg(test)]
@@ -4820,6 +5034,8 @@ mod tests {
             cfg,
             config_existed: true,
             hardware: vibe_router_core::HardwareProfile::detect(None),
+            config_path: PathBuf::new(),
+            config_stamp: None,
         }
     }
 
@@ -4829,7 +5045,7 @@ mod tests {
         let call = |args: serde_json::Value| {
             let cli = cli.clone();
             async move {
-                execute_mcp_tool(&cli, "vibe_router_set_alias", &args)
+                execute_mcp_tool(&cli, "vibe_router_set_alias", &args, &[])
                     .await
                     .0
             }
@@ -4850,7 +5066,7 @@ mod tests {
         let call = |args: serde_json::Value| {
             let cli = cli.clone();
             async move {
-                execute_mcp_tool(&cli, "vibe_router_add_proxy", &args)
+                execute_mcp_tool(&cli, "vibe_router_add_proxy", &args, &[])
                     .await
                     .0
             }
@@ -5001,6 +5217,8 @@ id = "m"
             cfg,
             config_existed,
             hardware: vibe_router_core::HardwareProfile::detect(None),
+            config_path: PathBuf::new(),
+            config_stamp: None,
         }
     }
 
@@ -5158,7 +5376,7 @@ id = "m"
         let cli = load_cli_config(&config).unwrap();
         for tool in ["vibe_router_status", "vibe_router_costs"] {
             let (text, is_error) =
-                rt.block_on(execute_mcp_tool(&cli, tool, &serde_json::json!({})));
+                rt.block_on(execute_mcp_tool(&cli, tool, &serde_json::json!({}), &[]));
             assert!(!is_error, "{tool}: {text}");
             assert!(
                 text.contains("Requests: 1") || text.contains("Total cost:"),
@@ -5227,7 +5445,7 @@ id = "m"
             .unwrap();
         for tool in ["vibe_router_status", "vibe_router_costs"] {
             let (text, is_error) =
-                rt.block_on(execute_mcp_tool(&cli, tool, &serde_json::json!({})));
+                rt.block_on(execute_mcp_tool(&cli, tool, &serde_json::json!({}), &[]));
             assert!(is_error, "{tool} on missing DB must error: {text}");
             assert!(text.contains("does not exist"), "{tool}: {text}");
             assert!(!db.exists(), "{tool} must not create the database");
@@ -5329,7 +5547,7 @@ id = "m"
 
     #[test]
     fn mcp_batch_missing_method_and_version_negotiation() {
-        let cli = mcp_cli();
+        let mut cli = McpSession::new(mcp_cli());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -5341,21 +5559,25 @@ id = "m"
             {"jsonrpc": "2.0", "id": 2, "method": "initialize",
              "params": {"protocolVersion": "2025-03-26"}}
         ]);
-        let resp = handle_mcp_message(&cli, &rt, &batch).unwrap();
+        let resp = handle_mcp_message(&mut cli, &rt, &batch).unwrap();
         let arr = resp.as_array().unwrap();
         assert_eq!(arr.len(), 2, "{resp}");
         assert_eq!(arr[1]["result"]["protocolVersion"], "2025-03-26", "echoed");
         // Empty batch: single -32600.
-        let resp = handle_mcp_message(&cli, &rt, &serde_json::json!([])).unwrap();
+        let resp = handle_mcp_message(&mut cli, &rt, &serde_json::json!([])).unwrap();
         assert_eq!(resp["error"]["code"], -32600);
         // Missing method: -32600, not -32601 for "".
-        let resp =
-            handle_mcp_message(&cli, &rt, &serde_json::json!({"jsonrpc": "2.0", "id": 7})).unwrap();
+        let resp = handle_mcp_message(
+            &mut cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 7}),
+        )
+        .unwrap();
         assert_eq!(resp["error"]["code"], -32600);
         assert_eq!(resp["id"], 7);
         // Unsupported version: answer newest supported.
         let resp = handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "initialize",
                                 "params": {"protocolVersion": "1999-01-01"}}),
@@ -5364,7 +5586,7 @@ id = "m"
         assert_eq!(resp["result"]["protocolVersion"], "2025-06-18");
         // Unknown tool argument rejected; schema says so too.
         let resp = handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                                 "params": {"name": "vibe_router_status",
@@ -5388,10 +5610,11 @@ id = "m"
             );
         }
         // Ephemeral storage: MCP write refuses.
-        let mut ephemeral = mcp_cli();
-        ephemeral.cfg.storage.sqlite_path = ":memory:".into();
+        let mut ephemeral_cfg = mcp_cli();
+        ephemeral_cfg.cfg.storage.sqlite_path = ":memory:".into();
+        let mut ephemeral = McpSession::new(ephemeral_cfg);
         let resp = handle_mcp_message(
-            &ephemeral,
+            &mut ephemeral,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call",
                                 "params": {"name": "vibe_router_set_alias",
@@ -5834,7 +6057,7 @@ models = ["deepseek/deepseek-chat"]
             validate_mcp_arguments("vibe_router_status", &serde_json::json!([1])).unwrap_err();
         assert!(err.contains("must be a JSON object (got array)"), "{err}");
 
-        let cli = mcp_cli();
+        let mut cli = McpSession::new(mcp_cli());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -5842,7 +6065,7 @@ models = ["deepseek/deepseek-chat"]
         // Unknown tool via dispatch: error result, no DB created
         // side effect needed to prove ordering — validation text.
         let resp = handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                 "params": {"name": "nope_tool", "arguments": {}}}),
@@ -5858,7 +6081,7 @@ models = ["deepseek/deepseek-chat"]
         );
         // Write tool as notification: refused, nothing persisted.
         let resp = handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "method": "tools/call",
                                 "params": {"name": "vibe_router_set_alias",
@@ -5881,6 +6104,7 @@ models = ["deepseek/deepseek-chat"]
             &cli,
             "vibe_router_health",
             &serde_json::json!({}),
+            &[],
         ));
         assert!(!is_error);
         assert!(text.contains("Config-file providers (1): good"), "{text}");
@@ -5911,7 +6135,7 @@ models = ["deepseek/deepseek-chat"]
 
     #[test]
     fn mcp_loop_caps_lines_and_survives_invalid_utf8() {
-        let cli = mcp_cli();
+        let mut cli = McpSession::new(mcp_cli());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -5922,7 +6146,7 @@ models = ["deepseek/deepseek-chat"]
         input.push(b'\n');
         input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n");
         let mut output: Vec<u8> = Vec::new();
-        run_mcp_loop(&cli, &rt, std::io::Cursor::new(input), &mut output).unwrap();
+        run_mcp_loop(&mut cli, &rt, std::io::Cursor::new(input), &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
         let lines: Vec<serde_json::Value> = text
             .lines()
@@ -6301,7 +6525,7 @@ models = ["deepseek/deepseek-chat"]
         // Public IP literal: SSRF validation needs no DNS.
         cmd_proxy_add(
             "https://user:PASS@93.184.216.34:8443/p?token=TOK".into(),
-            "direct".into(),
+            Some("direct".into()),
             None,
             CommonArgs {
                 config: config.clone(),
@@ -6629,14 +6853,14 @@ models = ["deepseek/deepseek-chat"]
 
     #[test]
     fn mcp_null_arguments_null_id_and_jsonrpc_validation() {
-        let cli = mcp_cli();
+        let mut cli = McpSession::new(mcp_cli());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         // arguments: null accepted for a no-arg tool.
         let resp = handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                 "params": {"name": "vibe_router_health", "arguments": null}}),
@@ -6645,7 +6869,7 @@ models = ["deepseek/deepseek-chat"]
         assert_eq!(resp["result"]["isError"], false, "{resp}");
         // arguments: null with required args names the missing one.
         let resp = handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                                 "params": {"name": "vibe_router_set_alias", "arguments": null}}),
@@ -6662,13 +6886,13 @@ models = ["deepseek/deepseek-chat"]
         // id: null is a notification: no response, and a write
         // tool sent that way must not execute.
         assert!(handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
         )
         .is_none());
         assert!(handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "tools/call",
                                 "params": {"name": "vibe_router_set_alias",
@@ -6689,20 +6913,20 @@ models = ["deepseek/deepseek-chat"]
             serde_json::json!({"jsonrpc": "1.0", "id": 3, "method": "ping"}),
             serde_json::json!({"jsonrpc": 2.0, "id": 3, "method": "ping"}),
         ] {
-            let resp = handle_mcp_message(&cli, &rt, &bad).unwrap();
+            let resp = handle_mcp_message(&mut cli, &rt, &bad).unwrap();
             assert_eq!(resp["error"]["code"], -32600, "{resp}");
             assert_eq!(resp["id"], 3, "{resp}");
         }
         // …but a notification with a bad jsonrpc still gets no response.
         assert!(handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "1.0", "method": "ping"}),
         )
         .is_none());
         // Non-string/number id is an Invalid Request with id null.
         let resp = handle_mcp_message(
-            &cli,
+            &mut cli,
             &rt,
             &serde_json::json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
         )
@@ -6760,6 +6984,27 @@ models = ["deepseek/deepseek-chat"]
             ..record.clone()
         };
         assert_eq!(proxy_write_outcome(Some(&record), &changed), "Updated");
+        // Full-record comparison: a disabled, weighted previous
+        // record is not "unchanged" against an enabled weight-1
+        // write, and a pure re-enable is named as such.
+        let disabled = vibe_router_storage::ProxyRecord {
+            enabled: false,
+            weight: 5,
+            ..record.clone()
+        };
+        assert_eq!(proxy_write_outcome(Some(&disabled), &record), "Updated");
+        let re_enabled = vibe_router_storage::ProxyRecord {
+            enabled: true,
+            ..disabled.clone()
+        };
+        assert_eq!(
+            proxy_write_outcome(Some(&disabled), &re_enabled),
+            "Re-enabled"
+        );
+        assert_eq!(
+            proxy_write_outcome(Some(&disabled), &disabled),
+            "Proxy already exists (unchanged):"
+        );
         assert_eq!(alias_write_outcome(None, "p/m"), "Saved");
         assert_eq!(
             alias_write_outcome(Some("p/m"), "p/m"),
@@ -6791,5 +7036,379 @@ models = ["deepseek/deepseek-chat"]
         );
         assert_eq!(display_width("模型a"), 5);
         assert_eq!(truncate_chars("模型模型", 5), "模型…");
+    }
+
+    /// Regression (wave 22B): the MCP process loaded config once
+    /// and served the startup snapshot forever — provider list,
+    /// alias target scope, SSRF policy, and sqlite_path frozen.
+    /// Each tools/call now re-stamps and reloads on change; a
+    /// broken edit fails the call instead of serving stale.
+    #[test]
+    fn mcp_reloads_config_between_tool_calls() {
+        let dir = temp_dir("mcp-reload");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("router.db");
+        let db2 = dir.join("moved.db");
+        let config = dir.join("vibe-router.toml");
+        let write_cfg = |db_path: &Path, allow_local: bool, extra_provider: bool| {
+            let extra = if extra_provider {
+                "\n[[providers]]\nid = \"second\"\nbase_url = \"https://example.test/v1\"\n\n[[providers.models]]\nid = \"m2\"\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                &config,
+                format!(
+                    "[server]\nallow_local_upstreams = {allow_local}\n\n[storage]\nsqlite_path = {:?}\n\n[[providers]]\nid = \"good\"\nbase_url = \"https://example.test/v1\"\n\n[[providers.models]]\nid = \"m\"\n{extra}",
+                    db_path.to_string_lossy()
+                ),
+            )
+            .unwrap();
+        };
+        write_cfg(&db, false, false);
+        let mut session = McpSession::new(load_cli_config(&config).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut next_id = 0u64;
+        let mut call = |session: &mut McpSession, name: &str, args: serde_json::Value| {
+            next_id += 1;
+            let resp = handle_mcp_message(
+                session,
+                &rt,
+                &serde_json::json!({"jsonrpc": "2.0", "id": next_id, "method": "tools/call",
+                                    "params": {"name": name, "arguments": args}}),
+            )
+            .unwrap();
+            (
+                resp["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                resp["result"]["isError"].as_bool().unwrap(),
+            )
+        };
+
+        let (text, is_error) = call(&mut session, "vibe_router_health", serde_json::json!({}));
+        assert!(
+            !is_error && text.contains("good") && !text.contains("second"),
+            "{text}"
+        );
+        // Alias to a not-yet-configured provider fails; loopback
+        // proxy is SSRF-blocked under the startup policy.
+        let (text, is_error) = call(
+            &mut session,
+            "vibe_router_set_alias",
+            serde_json::json!({"alias": "fast", "target": "second/m2"}),
+        );
+        assert!(is_error, "{text}");
+        let (text, is_error) = call(
+            &mut session,
+            "vibe_router_add_proxy",
+            serde_json::json!({"url": "http://127.0.0.1:9999"}),
+        );
+        assert!(is_error && text.contains("loopback"), "{text}");
+
+        // Edit the config: new provider + local upstreams allowed.
+        // No MCP restart — the next calls must see both.
+        write_cfg(&db, true, true);
+        let (text, is_error) = call(&mut session, "vibe_router_health", serde_json::json!({}));
+        assert!(
+            !is_error && text.contains("second"),
+            "stale providers: {text}"
+        );
+        let (text, is_error) = call(
+            &mut session,
+            "vibe_router_set_alias",
+            serde_json::json!({"alias": "fast", "target": "second/m2"}),
+        );
+        assert!(!is_error, "stale alias scope: {text}");
+        let (text, is_error) = call(
+            &mut session,
+            "vibe_router_add_proxy",
+            serde_json::json!({"url": "http://127.0.0.1:9999"}),
+        );
+        assert!(!is_error, "stale SSRF policy: {text}");
+
+        // A broken edit fails the call (never stale silently),
+        // and fixing the file recovers without a restart.
+        std::fs::write(&config, "[[[broken").unwrap();
+        let (text, is_error) = call(&mut session, "vibe_router_health", serde_json::json!({}));
+        assert!(is_error && text.contains("failed to reload"), "{text}");
+        assert!(text.contains("stale"), "{text}");
+        write_cfg(&db, true, true);
+        let (text, is_error) = call(&mut session, "vibe_router_health", serde_json::json!({}));
+        assert!(!is_error && text.contains("second"), "{text}");
+
+        // sqlite_path move: this process follows the new path,
+        // but results warn that a running server keeps its
+        // startup database until restarted.
+        write_cfg(&db2, true, true);
+        let (text, is_error) = call(&mut session, "vibe_router_status", serde_json::json!({}));
+        assert!(is_error && text.contains("does not exist"), "{text}");
+        assert!(
+            text.contains("sqlite_path changed since MCP startup"),
+            "{text}"
+        );
+        assert!(text.contains("restart the server"), "{text}");
+        let (text, is_error) = call(
+            &mut session,
+            "vibe_router_set_alias",
+            serde_json::json!({"alias": "fast", "target": "second/m2"}),
+        );
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains("sqlite_path changed since MCP startup"),
+            "{text}"
+        );
+        assert!(db2.exists(), "write landed in the reloaded database");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression (wave 22B): MCP add_proxy hardcoded
+    /// enabled/weight/tag, silently re-enabling a disabled proxy
+    /// and resetting its weight while claiming "unchanged"; a
+    /// corrupt stored row was swallowed (.ok()) and overwritten.
+    #[tokio::test]
+    async fn mcp_add_proxy_preserves_disabled_weight_and_tag() {
+        let cli = mcp_cli();
+        let backend = vibe_router_storage::SqliteAsyncBackend::open(&cli.cfg.storage.sqlite_path)
+            .await
+            .unwrap();
+        backend
+            .save_proxy(&vibe_router_storage::ProxyRecord {
+                id: "93-184-216-34".into(),
+                url: "https://93.184.216.34".into(),
+                tag: "residential".into(),
+                enabled: false,
+                weight: 5,
+            })
+            .await
+            .unwrap();
+        drop(backend);
+
+        // Re-add same URL, no tag: truly unchanged, still disabled.
+        let (text, is_error) = execute_mcp_tool(
+            &cli,
+            "vibe_router_add_proxy",
+            &serde_json::json!({"url": "https://93.184.216.34"}),
+            &[],
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("unchanged"), "{text}");
+        assert!(text.contains("remains disabled"), "{text}");
+        assert!(text.contains("[residential]"), "{text}");
+
+        // Explicit tag updates the tag only.
+        let (text, is_error) = execute_mcp_tool(
+            &cli,
+            "vibe_router_add_proxy",
+            &serde_json::json!({"url": "https://93.184.216.34", "tag": "direct"}),
+            &[],
+        )
+        .await;
+        assert!(!is_error && text.contains("updated"), "{text}");
+
+        let backend = vibe_router_storage::SqliteAsyncBackend::open(&cli.cfg.storage.sqlite_path)
+            .await
+            .unwrap();
+        let proxies = backend.get_proxies().await.unwrap();
+        assert_eq!(proxies.len(), 1);
+        assert!(!proxies[0].enabled, "must stay disabled: {proxies:?}");
+        assert_eq!(proxies[0].weight, 5);
+        assert_eq!(proxies[0].tag, "direct");
+    }
+
+    #[tokio::test]
+    async fn mcp_add_proxy_corrupt_row_errors_and_writes_nothing() {
+        let cli = mcp_cli();
+        let db_path = cli.cfg.storage.sqlite_path.clone();
+        let backend = vibe_router_storage::SqliteAsyncBackend::open(&db_path)
+            .await
+            .unwrap();
+        backend
+            .save_proxy(&vibe_router_storage::ProxyRecord {
+                id: "corruptme".into(),
+                url: "https://93.184.216.34".into(),
+                tag: "direct".into(),
+                enabled: true,
+                weight: 1,
+            })
+            .await
+            .unwrap();
+        drop(backend);
+        // Wait for the writer thread's connection to close and
+        // checkpoint the WAL into the main file, then byte-patch
+        // the stored JSON payload into invalid JSON.
+        let wal = format!("{db_path}-wal");
+        for _ in 0..500 {
+            if !Path::new(&wal).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!Path::new(&wal).exists(), "WAL never checkpointed away");
+        let mut bytes = std::fs::read(&db_path).unwrap();
+        let needle = b"{\"id\":\"corruptme\"";
+        let pos = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("payload in db file");
+        bytes[pos] = b'!';
+        std::fs::write(&db_path, &bytes).unwrap();
+        assert!(
+            vibe_router_storage::open_readonly(&db_path)
+                .unwrap()
+                .proxies()
+                .is_err(),
+            "precondition: corrupt row must fail to read"
+        );
+
+        let (text, is_error) = execute_mcp_tool(
+            &cli,
+            "vibe_router_add_proxy",
+            &serde_json::json!({"url": "https://93.184.216.35", "tag": "direct"}),
+            &[],
+        )
+        .await;
+        assert!(is_error, "corrupt row must error, not write: {text}");
+        // Nothing was written over/around the corrupt row.
+        assert!(
+            vibe_router_storage::open_readonly(&db_path)
+                .unwrap()
+                .proxies()
+                .is_err(),
+            "corrupt row untouched"
+        );
+        let bytes_after = std::fs::read(&db_path).unwrap();
+        assert!(
+            !bytes_after
+                .windows(b"93.184.216.35".len())
+                .any(|w| w == b"93.184.216.35"),
+            "no new proxy persisted"
+        );
+    }
+
+    /// Regression (wave 22B): CLI `proxy add` had the same
+    /// hardcoded enabled/weight/tag reset as the MCP tool.
+    #[test]
+    fn cli_proxy_add_preserves_disabled_weight_and_tag() {
+        let dir = temp_dir("proxy-preserve");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("router.db");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            format!("[storage]\nsqlite_path = {:?}\n", db.to_string_lossy()),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let backend = vibe_router_storage::SqliteAsyncBackend::open(&db)
+                .await
+                .unwrap();
+            backend
+                .save_proxy(&vibe_router_storage::ProxyRecord {
+                    id: "93-184-216-34".into(),
+                    url: "https://93.184.216.34".into(),
+                    tag: "residential".into(),
+                    enabled: false,
+                    weight: 5,
+                })
+                .await
+                .unwrap();
+        });
+        // Re-add without --tag: nothing changes.
+        cmd_proxy_add(
+            "https://93.184.216.34".into(),
+            None,
+            None,
+            CommonArgs {
+                config: config.clone(),
+                json: false,
+            },
+        )
+        .unwrap();
+        let proxies = vibe_router_storage::open_readonly(&db)
+            .unwrap()
+            .proxies()
+            .unwrap();
+        assert_eq!(proxies.len(), 1);
+        assert!(!proxies[0].enabled, "must stay disabled: {proxies:?}");
+        assert_eq!(proxies[0].weight, 5);
+        assert_eq!(proxies[0].tag, "residential");
+        // Explicit --tag updates the tag only.
+        cmd_proxy_add(
+            "https://93.184.216.34".into(),
+            Some("direct".into()),
+            None,
+            CommonArgs {
+                config: config.clone(),
+                json: false,
+            },
+        )
+        .unwrap();
+        let proxies = vibe_router_storage::open_readonly(&db)
+            .unwrap()
+            .proxies()
+            .unwrap();
+        assert!(!proxies[0].enabled && proxies[0].weight == 5);
+        assert_eq!(proxies[0].tag, "direct");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression (wave 22B): costs on an empty DB printed the
+    /// by-construction zero percentiles as measured 0ms.
+    #[tokio::test]
+    async fn mcp_costs_empty_db_reports_latency_na() {
+        let cli = mcp_cli();
+        let backend = vibe_router_storage::SqliteAsyncBackend::open(&cli.cfg.storage.sqlite_path)
+            .await
+            .unwrap();
+        drop(backend);
+        let (text, is_error) =
+            execute_mcp_tool(&cli, "vibe_router_costs", &serde_json::json!({}), &[]).await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("n/a (no requests)"), "{text}");
+        assert!(!text.contains("0ms"), "{text}");
+    }
+
+    /// Regression (wave 22B): write-tool descriptions omitted the
+    /// restart-to-apply clause, and the portable RAM-first
+    /// warning went to stderr only, invisible to MCP clients.
+    #[tokio::test]
+    async fn mcp_write_honesty_descriptions_and_portable_warning() {
+        for tool in mcp_tools_list().as_array().unwrap() {
+            if matches!(
+                tool["name"].as_str(),
+                Some("vibe_router_set_alias" | "vibe_router_add_proxy")
+            ) {
+                assert!(
+                    tool["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("restart the server to apply"),
+                    "{tool}"
+                );
+            }
+        }
+        let mut cli = mcp_cli();
+        cli.hardware.memory_first_storage = true;
+        let (text, is_error) = execute_mcp_tool(
+            &cli,
+            "vibe_router_set_alias",
+            &serde_json::json!({"alias": "fast", "target": "good/m"}),
+            &[],
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("portable RAM-first"), "{text}");
     }
 }
