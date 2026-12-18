@@ -170,7 +170,11 @@ pub struct AppState {
     /// formed by two racing creates, an `enabled` preservation
     /// read overtaken by a disable, or a delete publishing
     /// before the create it raced. Held across storage awaits,
-    /// hence a tokio mutex. Read paths never take it.
+    /// hence a tokio mutex. Read paths never take it. Config
+    /// hot-reload takes it too (see
+    /// [`AppState::swap_config_serialized`]): a swap is a
+    /// mutation of the same registry/auth/flags the admin
+    /// handlers validate against.
     pub admin_mutations: tokio::sync::Mutex<()>,
     /// Process start (unix seconds): the stable `created` value
     /// advertised on `GET /v1/models`. It used to be `now` on
@@ -1497,8 +1501,10 @@ impl AppState {
     /// Record a usage row off the response path, bounded.
     ///
     /// For records whose response carries no priced cost — cache
-    /// hits (cost header hardcoded 0) and routed errors (no cost
-    /// header) — awaiting storage only adds store latency (or a
+    /// hits (cost header hardcoded 0), routed errors (no cost
+    /// header), and client-disconnect 499s (zero-cost, booked
+    /// from drop guards that cannot await) — awaiting storage
+    /// only adds store latency (or a
     /// wedged store's hang) to a response that is already fully
     /// determined. The record spawns instead; at most
     /// [`MAX_DEFERRED_RECORDS`] may be in flight, beyond which
@@ -1522,7 +1528,7 @@ impl AppState {
                     tracing::warn!(
                         dropped,
                         bound = MAX_DEFERRED_RECORDS,
-                        "deferred usage records at bound (storage slow or wedged?); dropping cache-hit/error rows"
+                        "deferred usage records at bound (storage slow or wedged?); dropping deferred rows"
                     );
                 }
                 return;
@@ -1536,7 +1542,7 @@ impl AppState {
     }
 
     /// Shutdown barrier for deferred usage records: wait until
-    /// every spawned cache-hit/error record has landed.
+    /// every spawned cache-hit/error/disconnect record has landed.
     ///
     /// Acquiring all [`MAX_DEFERRED_RECORDS`] permits succeeds
     /// only when none are held by an in-flight record, so the
@@ -1562,9 +1568,22 @@ impl AppState {
             Ok(Err(_)) => Err("deferred usage record semaphore closed before drain".to_string()),
             Err(_) => Err(format!(
                 "deferred usage records did not drain within {timeout:?}; \
-                 cache-hit/error rows may be lost"
+                 deferred rows may be lost"
             )),
         }
+    }
+
+    /// Test observability for the deferred-record bound: the
+    /// semaphore itself (so a test can saturate it) and the
+    /// dropped-at-bound count.
+    #[cfg(test)]
+    pub(crate) fn deferred_records_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        self.deferred_records.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_records_dropped_total(&self) -> u64 {
+        self.deferred_records_dropped.load(Ordering::Relaxed)
     }
 
     /// Count one authentication failure on `surface`
@@ -1744,6 +1763,28 @@ impl AppState {
                 tracing::warn!("measured-stats refresh failed, keeping previous stats: {e}")
             }
         }
+    }
+
+    /// [`AppState::swap_config`] serialized against admin
+    /// mutations: the hot-reload path must use this, never the
+    /// bare swap. An admin create validates against live state
+    /// (file-provider ownership, `allow_local_upstreams`) and
+    /// then awaits — DNS SSRF validation for up to seconds,
+    /// storage saves — before persist+publish; a reload
+    /// swapping mid-await made those verdicts stale (a local
+    /// upstream persisted after the reload forbade it, a
+    /// runtime provider shadowing a just-declared file
+    /// provider). Taking `admin_mutations` here makes
+    /// validate+persist+publish and the swap mutually atomic.
+    /// Lock ordering is the same one admin handlers already
+    /// use — `admin_mutations` first, then the std locks
+    /// inside the swap/handlers — and no holder of those std
+    /// locks ever waits on `admin_mutations`, so this cannot
+    /// deadlock; the cost is a reload delayed by an in-flight
+    /// admin mutation (bounded by its DNS/storage awaits).
+    pub async fn swap_config_serialized(&self, cfg: &AppConfig) -> Result<(), String> {
+        let _mutation = self.admin_mutations.lock().await;
+        self.swap_config(cfg)
     }
 
     /// Rebuild from fresh config: auth re-resolved, rate limits re-applied,
@@ -2345,6 +2386,56 @@ mod tests {
         let parsed = url::Url::parse(&state.endpoint_url).expect("valid URL");
         assert_eq!(parsed.host_str(), Some("[::1]"));
         assert_eq!(parsed.port(), Some(20128));
+    }
+
+    #[tokio::test]
+    async fn swap_config_serialized_waits_for_admin_mutation() {
+        // Regression: hot-reload swapped config without taking
+        // `admin_mutations`, so a reload could land between an
+        // admin create's validation (file ownership,
+        // allow_local_upstreams) and its persist+publish,
+        // making the verdicts stale. The serialized swap must
+        // not apply while an admin mutation holds the lock,
+        // and must apply once it releases.
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c.server.allow_local_upstreams = true;
+        c.router.server.allow_local_upstreams = true;
+        let state = Arc::new(
+            AppState::build(&c, Some(RuntimeProfile::Vps))
+                .await
+                .unwrap(),
+        );
+        assert!(state.allow_local_upstreams());
+
+        let mut tightened = c.clone();
+        tightened.server.allow_local_upstreams = false;
+        tightened.router.server.allow_local_upstreams = false;
+
+        // An admin mutation in flight (its DNS/storage await).
+        let mutation = state.admin_mutations.lock().await;
+        let swap = {
+            let state = state.clone();
+            tokio::spawn(async move { state.swap_config_serialized(&tightened).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!swap.is_finished(), "swap waits for the admin mutation");
+        assert!(
+            state.allow_local_upstreams(),
+            "no partial swap while the mutation holds the lock"
+        );
+
+        drop(mutation);
+        swap.await
+            .expect("swap task ok")
+            .expect("swap applies after release");
+        assert!(
+            !state.allow_local_upstreams(),
+            "tightened flag live after the serialized swap"
+        );
     }
 
     #[tokio::test]

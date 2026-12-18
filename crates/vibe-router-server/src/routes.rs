@@ -1462,6 +1462,34 @@ struct DisconnectBooking {
     streamed: bool,
 }
 
+impl DisconnectBooking {
+    /// Book the 499 row from a drop guard. The handler future
+    /// is being cancelled, so this cannot await storage — and
+    /// must not spawn an unbounded detached task awaiting it
+    /// either: each disconnect releases its concurrency
+    /// permit, so a client cycling disconnects against a
+    /// wedged store would accumulate parked booking tasks
+    /// without bound, and shutdown's deferred-record drain
+    /// would not cover the rows. The bounded deferred path
+    /// caps in-flight bookings (dropping, counted, at the
+    /// cap) and the shutdown barrier waits for them. A 499
+    /// row is zero-cost, so deferring it has no budget effect.
+    /// Outside a runtime there is nowhere to book to; the row
+    /// is lost with the process that is already gone.
+    fn book(self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _entered = handle.enter();
+            record_committed_disconnect(
+                &self.state,
+                &self.requested_model,
+                self.role,
+                self.started,
+                self.streamed,
+            );
+        }
+    }
+}
+
 /// Abort-free drop guard for the default (non-early-commit)
 /// path, where `route()` is awaited inline in the handler: a
 /// client disconnect cancels the handler future at that await,
@@ -1474,8 +1502,8 @@ struct DisconnectBooking {
 /// books its own row, 499 included), and the early-commit
 /// hand-off (whose [`RouteTaskGuard`] / committed-stream task
 /// owns the booking from there). Dropping it still armed —
-/// handler cancellation — books the 499 row exactly once from
-/// a detached task, like [`RouteTaskGuard`].
+/// handler cancellation — books the 499 row exactly once via
+/// the bounded deferred-record path, like [`RouteTaskGuard`].
 struct HandlerDisconnectGuard {
     booking: Option<DisconnectBooking>,
 }
@@ -1502,20 +1530,7 @@ impl HandlerDisconnectGuard {
 impl Drop for HandlerDisconnectGuard {
     fn drop(&mut self) {
         if let Some(booking) = self.booking.take() {
-            // The handler future is being cancelled; book from
-            // a detached task on the same runtime.
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    record_committed_disconnect(
-                        &booking.state,
-                        &booking.requested_model,
-                        booking.role,
-                        booking.started,
-                        booking.streamed,
-                    )
-                    .await;
-                });
-            }
+            booking.book();
         }
     }
 }
@@ -1541,20 +1556,7 @@ impl Drop for RouteTaskGuard {
         if let Some(task) = self.task.take() {
             task.abort();
             if let Some(booking) = self.booking.take() {
-                // The handler future is being cancelled; book
-                // from a detached task on the same runtime.
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        record_committed_disconnect(
-                            &booking.state,
-                            &booking.requested_model,
-                            booking.role,
-                            booking.started,
-                            booking.streamed,
-                        )
-                        .await;
-                    });
-                }
+                booking.book();
             }
         }
     }
@@ -1650,8 +1652,10 @@ async fn wait_committed(
 /// terminal row existed: during committed silence, during the
 /// early-commit grace, or — via [`HandlerDisconnectGuard`] —
 /// while the default path awaited routing inline (either
-/// surface).
-async fn record_committed_disconnect(
+/// surface). Deferred (bounded, shutdown-drained; see
+/// [`DisconnectBooking::book`]): the client is gone, so no
+/// response waits on this row's priced cost — it is zero.
+fn record_committed_disconnect(
     state: &Arc<AppState>,
     requested_model: &str,
     role: Option<String>,
@@ -1670,7 +1674,7 @@ async fn record_committed_disconnect(
         role,
     );
     rec.error_code = Some("client_disconnected".to_string());
-    let _ = state.record_usage(rec).await;
+    state.record_usage_deferred(rec);
 }
 
 /// Book the real terminal status for a route that failed after
@@ -1723,7 +1727,7 @@ fn openai_committed_stream(
         let _permit = permit;
         let routed = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started, true).await;
+                record_committed_disconnect(&state, &requested_model, role, started, true);
                 return;
             }
             CommittedWait::Routed(routed) => routed,
@@ -1878,7 +1882,7 @@ fn anthropic_committed_stream(
         let _permit = permit;
         let routed = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started, true).await;
+                record_committed_disconnect(&state, &requested_model, role, started, true);
                 return;
             }
             CommittedWait::Routed(routed) => routed,
@@ -3408,9 +3412,39 @@ pub async fn api_provider_create(
     // disable-only update could block disabling a provider
     // whose host stopped resolving).
     if input.base_url.is_some() {
-        if let Err(e) = validate_upstream_url(&rp.base_url, state.allow_local_upstreams()).await {
-            return bad_request(&e);
+        // Same re-validation loop as the proxy create: a config
+        // reload can tighten `allow_local_upstreams` while DNS
+        // validation awaits, and the verdict under the old,
+        // looser setting must not persist a local upstream the
+        // new config forbids. Loosening needs no re-check — a
+        // pass under the stricter setting stands. At most one
+        // extra pass: the re-validation runs with
+        // `allow_local == false`. (The reload watcher also
+        // serializes its swap against this lock — see
+        // `AppState::swap_config_serialized` — so this loop is
+        // the belt to that brace, covering any future swap
+        // caller that forgets the lock.)
+        let mut allow_local = state.allow_local_upstreams();
+        loop {
+            if let Err(e) = validate_upstream_url(&rp.base_url, allow_local).await {
+                return bad_request(&e);
+            }
+            let now = state.allow_local_upstreams();
+            if now == allow_local || now {
+                break;
+            }
+            allow_local = now;
         }
+    }
+    // Re-check file ownership after the DNS await, immediately
+    // before persist: a reload landing during validation may
+    // have declared this id in the config file, and persisting
+    // a runtime shadow of it would silently not take effect
+    // (file wins) while reporting 201.
+    if state.registry.is_file_provider(&id) {
+        return file_managed_error(format!(
+            "provider `{id}` is declared in the config file and cannot be overridden at runtime"
+        ));
     }
 
     // Effective enabled: explicit input wins, an absent field
@@ -5911,6 +5945,71 @@ mod early_commit_guard_tests {
         assert!(
             dropped.load(Ordering::SeqCst),
             "guard drop aborted the route task instead of detaching it"
+        );
+    }
+
+    async fn guard_state() -> Arc<AppState> {
+        let cfg = vibe_router_config::AppConfig::parse_str("[storage]\nsqlite_path = \"\"\n")
+            .expect("fixture config");
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    fn booking(state: &Arc<AppState>) -> DisconnectBooking {
+        DisconnectBooking {
+            state: state.clone(),
+            requested_model: "m".into(),
+            role: None,
+            started: Instant::now(),
+            streamed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_guard_books_exactly_one_499_and_disarm_books_none() {
+        let state = guard_state().await;
+        // Disarmed (terminal row exists): no 499 beside it.
+        let mut guard = HandlerDisconnectGuard::armed(booking(&state));
+        guard.disarm();
+        drop(guard);
+        state
+            .drain_deferred_records(std::time::Duration::from_secs(5))
+            .await
+            .expect("drain");
+        assert_eq!(state.totals_cached().await.unwrap().requests, 0);
+
+        // Armed drop (handler cancelled): exactly one 499 row,
+        // landed by the time the deferred drain returns.
+        drop(HandlerDisconnectGuard::armed(booking(&state)));
+        state
+            .drain_deferred_records(std::time::Duration::from_secs(5))
+            .await
+            .expect("drain");
+        let totals = state.totals_cached().await.unwrap();
+        assert_eq!(totals.requests, 1, "exactly one disconnect row");
+        assert_eq!(totals.succeeded, 0, "the row is the 499, not a success");
+    }
+
+    #[tokio::test]
+    async fn disconnect_booking_is_bounded_by_the_deferred_record_cap() {
+        // Regression: guard drops used to spawn a detached task
+        // awaiting `record_usage` directly, so a client cycling
+        // disconnects against a wedged store accumulated parked
+        // tasks without bound (each disconnect freed its
+        // concurrency permit). The 499 must ride the bounded
+        // deferred path: at the cap it drops (counted) instead
+        // of queueing another parked task.
+        let state = guard_state().await;
+        let semaphore = state.deferred_records_semaphore();
+        let _permits = semaphore
+            .clone()
+            .acquire_many_owned(semaphore.available_permits() as u32)
+            .await
+            .unwrap();
+        drop(HandlerDisconnectGuard::armed(booking(&state)));
+        assert_eq!(
+            state.deferred_records_dropped_total(),
+            1,
+            "disconnect row dropped at the deferred bound, not parked unbounded"
         );
     }
 }
