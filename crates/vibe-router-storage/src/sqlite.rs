@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -256,6 +256,21 @@ pub struct UsagePruneReport {
 /// never blocks on disk; the async path applies backpressure via `send`.
 const WRITER_CAPACITY: usize = 4096;
 
+/// How long a backup (portable hydration / disk snapshot) may
+/// make no progress — consecutive `Busy`/`Locked` steps — before
+/// giving up with an error. `run_to_completion` retries those
+/// states forever, and both callers hold a connection mutex
+/// while backing up, so a wedged peer would spin (and stall
+/// every reader behind the mutex) without bound. Progress
+/// (`More`) resets the clock: a large database may copy for as
+/// long as it keeps advancing, only a stall is bounded.
+const BACKUP_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Busy timeout shared by every connection this module opens
+/// (writable, read-only, hydration source, snapshot temp): a
+/// peer may hold the write lock briefly; wait rather than fail.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
 enum Message {
     Usage(Box<UsageRecord>),
     /// Reply once every write queued before this message is committed.
@@ -293,6 +308,62 @@ pub struct SqliteStore {
     path: String,
 }
 
+/// Whether a `PRAGMA journal_mode` result reports WAL. SQLite
+/// returns the mode name lower-case (`wal`, `delete`, `memory`,
+/// …); compare case-insensitively so a future spelling change
+/// cannot turn a healthy WAL database into a false warning.
+fn journal_mode_is_wal(mode: &str) -> bool {
+    mode.eq_ignore_ascii_case("wal")
+}
+
+/// Run `backup` to completion, bounding how long it may stall:
+/// consecutive `Busy`/`Locked` steps past `stall_timeout` are an
+/// error naming `what`, never an infinite retry (see
+/// [`BACKUP_STALL_TIMEOUT`]). Split from the `Backup` handle so
+/// the stall logic is testable without a genuinely wedged peer.
+fn run_backup_bounded_with<F>(mut step: F, stall_timeout: Duration, what: &str) -> BackendResult<()>
+where
+    F: FnMut() -> rusqlite::Result<rusqlite::backup::StepResult>,
+{
+    use rusqlite::backup::StepResult;
+    let mut stalled_since: Option<Instant> = None;
+    loop {
+        // `StepResult` is non-exhaustive: anything that is not
+        // Done/More (Busy, Locked, or a future variant) counts
+        // against the stall budget rather than spinning.
+        match step().map_err(|e| BackendError::Query(format!("{what}: {e}")))? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => {
+                stalled_since = None;
+                // Yield briefly so a live source can process
+                // queries between page batches (the cadence
+                // `run_to_completion` was called with).
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            _busy_or_locked => {
+                let since = *stalled_since.get_or_insert_with(Instant::now);
+                let stalled = since.elapsed();
+                if stalled >= stall_timeout {
+                    return Err(BackendError::Query(format!(
+                        "{what}: database still busy/locked after {stalled:.1?} \
+                         (limit {stall_timeout:.1?}); giving up instead of \
+                         retrying forever"
+                    )));
+                }
+                std::thread::sleep(
+                    Duration::from_millis(25).min(stall_timeout.saturating_sub(stalled)),
+                );
+            }
+        }
+    }
+}
+
+/// [`run_backup_bounded_with`] over a real backup handle, 100
+/// pages per step (the batch both callers used before).
+fn run_backup_bounded(backup: &rusqlite::backup::Backup<'_, '_>, what: &str) -> BackendResult<()> {
+    run_backup_bounded_with(|| backup.step(100), BACKUP_STALL_TIMEOUT, what)
+}
+
 impl SqliteStore {
     /// Open (creating if needed) a disk-backed store, or `:memory:`.
     pub fn open_sync(path: impl AsRef<Path>) -> BackendResult<Self> {
@@ -311,7 +382,7 @@ impl SqliteStore {
             .map_err(|e| BackendError::Io(format!("{}: {e}", path.display())))?;
         // A router shares its DB with CLI readers; wait rather than fail on a
         // brief lock contention.
-        conn.busy_timeout(Duration::from_millis(5000))
+        conn.busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| BackendError::Query(e.to_string()))?;
         // Incremental auto-vacuum lets a prune hand freed pages back
         // to the OS a few at a time. It can only be chosen before
@@ -333,8 +404,26 @@ impl SqliteStore {
         if !is_memory {
             // WAL: the writer commits without blocking readers. NORMAL sync is
             // the standard WAL pairing; usage rows are analytics, not a ledger.
-            conn.pragma_update(None, "journal_mode", "WAL")
+            // `PRAGMA journal_mode=WAL` does not error when it
+            // cannot switch (a filesystem without shared-memory
+            // support, a database another connection holds in a
+            // rollback journal, …): it quietly returns the mode
+            // still in effect. Verify the returned mode and warn
+            // loudly instead of assuming WAL — readers would
+            // otherwise block behind the writer with no hint why.
+            // Not fatal: a rollback-journal database still works,
+            // just with worse reader/writer concurrency.
+            let mode: String = conn
+                .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
                 .map_err(|e| BackendError::Query(e.to_string()))?;
+            if !journal_mode_is_wal(&mode) {
+                tracing::warn!(
+                    path = %path.display(),
+                    journal_mode = %mode,
+                    "journal_mode=WAL did not take effect; database remains in \
+                     `{mode}` mode — readers may block behind the writer"
+                );
+            }
             conn.pragma_update(None, "synchronous", "NORMAL")
                 .map_err(|e| BackendError::Query(e.to_string()))?;
         }
@@ -371,29 +460,57 @@ impl SqliteStore {
 
     /// RAM-first portable mode: hydrate existing state from `disk_path` into
     /// `:memory:` once. All subsequent traffic stays in RAM (zero flash wear).
+    ///
+    /// The disk image is opened `READ_ONLY` (never `CREATE`):
+    /// hydration must not fabricate a database file — an
+    /// `exists()`-then-open race, or a path whose parent is
+    /// missing, used to create an empty file that a later
+    /// snapshot then treated as the real image. A missing file
+    /// is a deliberate empty start (first portable run; the
+    /// first [`Self::flush_to_disk`] creates the file), while
+    /// any other open failure (permissions, a directory, a
+    /// corrupt image) is an error rather than silently starting
+    /// empty over state that exists.
     pub fn open_portable(disk_path: impl AsRef<Path>) -> BackendResult<Self> {
         let disk_path = disk_path.as_ref();
         let mem = Self::open_sync(":memory:")?;
-        if disk_path.exists() {
-            let disk_conn = rusqlite::Connection::open(disk_path)
-                .map_err(|e| BackendError::Io(format!("{}: {e}", disk_path.display())))?;
-            let mut mem_conn = mem.conn.lock();
-            {
-                let backup = rusqlite::backup::Backup::new(&disk_conn, &mut mem_conn)
-                    .map_err(|e| BackendError::Query(format!("hydration backup init: {e}")))?;
-                backup
-                    .run_to_completion(100, Duration::from_millis(1), None)
-                    .map_err(|e| BackendError::Query(format!("hydration failed: {e}")))?;
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let disk_conn = match rusqlite::Connection::open_with_flags(disk_path, flags) {
+            Ok(conn) => conn,
+            Err(e) => {
+                // Missing file (or missing parent directory):
+                // deliberate empty start, nothing created. A
+                // stat failure for any other reason (permission
+                // denied on the parent, …) must not masquerade
+                // as "no state yet" — the open error stands.
+                match std::fs::metadata(disk_path) {
+                    Err(stat) if stat.kind() == std::io::ErrorKind::NotFound => return Ok(mem),
+                    _ => return Err(BackendError::Io(format!("{}: {e}", disk_path.display()))),
+                }
             }
-            // Hydration replaced the whole image, schema included: an
-            // older disk image may lack newer tables/columns, and the
-            // rates cache was loaded from the empty pre-hydration
-            // store. Re-apply the additive schema and reload the
-            // cache from the hydrated rows.
-            apply_schema(&mem_conn)?;
-            let rates = load_persisted_rates(&mem_conn)?;
-            *mem.persisted_rates.write() = Arc::new(rates);
+        };
+        // A peer (a still-running server, a CLI reader) may hold
+        // the lock briefly; wait like every other connection
+        // here instead of failing hydration outright.
+        disk_conn
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        let mut mem_conn = mem.conn.lock();
+        {
+            let backup = rusqlite::backup::Backup::new(&disk_conn, &mut mem_conn)
+                .map_err(|e| BackendError::Query(format!("hydration backup init: {e}")))?;
+            run_backup_bounded(&backup, "hydration failed")?;
         }
+        // Hydration replaced the whole image, schema included: an
+        // older disk image may lack newer tables/columns, and the
+        // rates cache was loaded from the empty pre-hydration
+        // store. Re-apply the additive schema and reload the
+        // cache from the hydrated rows.
+        apply_schema(&mem_conn)?;
+        let rates = load_persisted_rates(&mem_conn)?;
+        *mem.persisted_rates.write() = Arc::new(rates);
+        drop(mem_conn);
         Ok(mem)
     }
 
@@ -480,13 +597,18 @@ impl SqliteStore {
         {
             let mut tmp_conn = rusqlite::Connection::open(&tmp_path)
                 .map_err(|e| BackendError::Io(format!("{}: {e}", tmp_path.display())))?;
+            // Same busy timeout as every other connection: a
+            // stale temp file another process still holds must
+            // not fail (or, via the backup retry, spin) the
+            // snapshot without bound.
+            tmp_conn
+                .busy_timeout(BUSY_TIMEOUT)
+                .map_err(|e| BackendError::Query(e.to_string()))?;
             {
                 let mem_conn = self.conn.lock();
                 let backup = rusqlite::backup::Backup::new(&mem_conn, &mut tmp_conn)
                     .map_err(|e| BackendError::Query(format!("flush backup init: {e}")))?;
-                backup
-                    .run_to_completion(100, Duration::from_millis(1), None)
-                    .map_err(|e| BackendError::Query(format!("flush to disk failed: {e}")))?;
+                run_backup_bounded(&backup, "flush to disk failed")?;
             }
             // Fold the temp WAL into the main file and release the handle
             // before the rename (the drop closes the connection).
@@ -827,12 +949,97 @@ fn aliases_conn(conn: &rusqlite::Connection) -> BackendResult<HashMap<String, St
     Ok(out)
 }
 
+/// Aggregate counters (rollup sums + raw sums, so identical
+/// before and after a retention prune). Status 499 (client
+/// disconnected mid-stream) is excluded from `failed`
+/// everywhere it is summed: the client hanging up is not a
+/// provider failure.
+fn totals_conn(conn: &rusqlite::Connection) -> BackendResult<Totals> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(requests), 0),
+                    COALESCE(SUM(succeeded), 0),
+                    COALESCE(SUM(failed), 0),
+                    COALESCE(SUM(prompt_tokens), 0),
+                    COALESCE(SUM(completion_tokens), 0),
+                    COALESCE(SUM(estimated_sum), 0)
+             FROM (
+                SELECT COUNT(*) AS requests,
+                       COALESCE(SUM(status BETWEEN 200 AND 299), 0) AS succeeded,
+                       COALESCE(SUM(status >= 400 AND status != 499), 0) AS failed,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(usage_estimated), 0) AS estimated_sum
+                FROM usage
+                UNION ALL
+                SELECT COALESCE(SUM(requests), 0),
+                       COALESCE(SUM(succeeded), 0),
+                       COALESCE(SUM(failed), 0),
+                       COALESCE(SUM(prompt_tokens), 0),
+                       COALESCE(SUM(completion_tokens), 0),
+                       COALESCE(SUM(estimated_sum), 0)
+                FROM usage_rollup
+             )",
+        )
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    stmt.query_row([], |r| {
+        Ok(Totals {
+            requests: r.get::<_, i64>(0)? as u64,
+            succeeded: r.get::<_, i64>(1)? as u64,
+            failed: r.get::<_, i64>(2)? as u64,
+            prompt_tokens: r.get::<_, i64>(3)? as u64,
+            completion_tokens: r.get::<_, i64>(4)? as u64,
+            estimated_usage_rows: r.get::<_, i64>(5)? as u64,
+        })
+    })
+    .map_err(|e| BackendError::Query(e.to_string()))
+}
+
+/// Runtime providers in id order, in the synchronous
+/// [`RuntimeProvider`] shape (the payload's own shape).
+fn list_providers_conn(conn: &rusqlite::Connection) -> BackendResult<Vec<RuntimeProvider>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT payload FROM providers ORDER BY id")
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let payload = row.map_err(|e| BackendError::Query(e.to_string()))?;
+        let provider: Provider = serde_json::from_str(&payload)
+            .map_err(|e| BackendError::Invalid(format!("corrupt provider: {e}")))?;
+        out.push(provider.into());
+    }
+    Ok(out)
+}
+
+/// Registered proxies in id order.
+fn proxies_conn(conn: &rusqlite::Connection) -> BackendResult<Vec<ProxyRecord>> {
+    let mut stmt = conn
+        .prepare("SELECT payload FROM proxies ORDER BY id")
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let payload = row.map_err(|e| BackendError::Query(e.to_string()))?;
+        let proxy: ProxyRecord = serde_json::from_str(&payload)
+            .map_err(|e| BackendError::Invalid(format!("proxy row: {e}")))?;
+        out.push(proxy);
+    }
+    Ok(out)
+}
+
 /// A truly read-only view of an existing database file, for
-/// inspection commands (the TUI dashboard) that must never mutate
-/// what they read: no directory creation, no WAL/schema setup, no
-/// writer thread. The connection is opened `READ_ONLY | NO_MUTEX`
-/// with `query_only=ON`, so even a bug in a read query cannot
-/// write. A missing file, a schema newer than this build, or a
+/// inspection commands (status, costs, keys/proxy listing, the
+/// TUI dashboard, MCP read tools) that must never mutate what
+/// they read: no directory creation, no WAL/schema setup or
+/// migration, no retention prune, no writer thread. The
+/// connection is opened `READ_ONLY | NO_MUTEX` with
+/// `query_only=ON`, so even a bug in a read query cannot write.
+/// A missing file, a schema newer than this build, or a
 /// database missing a table the read set needs is a named error —
 /// never fabricated zeros that look like a fresh install.
 pub struct ReadOnlyStore {
@@ -840,10 +1047,12 @@ pub struct ReadOnlyStore {
 }
 
 /// Tables the read-only read set (usage metrics, cost breakdown,
-/// aliases) queries. `catalog_snapshot` is deliberately not
-/// required: it is additive and older databases legitimately lack
-/// it, and nothing here reads it.
-const READONLY_REQUIRED_TABLES: &[&str] = &["usage", "usage_rollup", "aliases"];
+/// totals, aliases, providers, proxies) queries.
+/// `catalog_snapshot` is deliberately not required: it is
+/// additive and older databases legitimately lack it, and
+/// nothing here reads it.
+const READONLY_REQUIRED_TABLES: &[&str] =
+    &["usage", "usage_rollup", "aliases", "providers", "proxies"];
 
 /// Open `path` read-only (see [`ReadOnlyStore`]).
 pub fn open_readonly(path: impl AsRef<Path>) -> BackendResult<ReadOnlyStore> {
@@ -960,7 +1169,7 @@ fn open_readonly_conn(path: &Path, immutable: bool) -> BackendResult<rusqlite::C
     })?;
     // A router may hold the write lock briefly; wait rather than
     // fail, exactly like the writable store.
-    conn.busy_timeout(Duration::from_millis(5000))
+    conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| BackendError::Query(e.to_string()))?;
     conn.pragma_update(None, "query_only", "ON")
         .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1014,6 +1223,24 @@ impl ReadOnlyStore {
     /// `alias -> target` (same query as the writable store).
     pub fn aliases(&self) -> BackendResult<HashMap<String, String>> {
         aliases_conn(&self.conn.lock())
+    }
+
+    /// Aggregate counters (same query as the writable store's
+    /// `totals`).
+    pub fn totals(&self) -> BackendResult<Totals> {
+        totals_conn(&self.conn.lock())
+    }
+
+    /// Runtime providers (same query as the writable store's
+    /// `list_providers`).
+    pub fn list_providers(&self) -> BackendResult<Vec<RuntimeProvider>> {
+        list_providers_conn(&self.conn.lock())
+    }
+
+    /// Registered proxies (same query as the writable store's
+    /// `get_proxies`).
+    pub fn proxies(&self) -> BackendResult<Vec<ProxyRecord>> {
+        proxies_conn(&self.conn.lock())
     }
 }
 
@@ -1127,50 +1354,7 @@ impl UsageStore for SqliteStore {
     }
 
     fn totals(&self) -> StorageResult<Totals> {
-        // Rollup sums + raw sums: identical before and after a
-        // retention prune, by construction. Status 499 (client
-        // disconnected mid-stream) is excluded from `failed`
-        // everywhere it is summed: the client hanging up is not
-        // a provider failure.
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT COALESCE(SUM(requests), 0),
-                        COALESCE(SUM(succeeded), 0),
-                        COALESCE(SUM(failed), 0),
-                        COALESCE(SUM(prompt_tokens), 0),
-                        COALESCE(SUM(completion_tokens), 0),
-                        COALESCE(SUM(estimated_sum), 0)
-                 FROM (
-                    SELECT COUNT(*) AS requests,
-                           COALESCE(SUM(status BETWEEN 200 AND 299), 0) AS succeeded,
-                           COALESCE(SUM(status >= 400 AND status != 499), 0) AS failed,
-                           COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                           COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-                           COALESCE(SUM(usage_estimated), 0) AS estimated_sum
-                    FROM usage
-                    UNION ALL
-                    SELECT COALESCE(SUM(requests), 0),
-                           COALESCE(SUM(succeeded), 0),
-                           COALESCE(SUM(failed), 0),
-                           COALESCE(SUM(prompt_tokens), 0),
-                           COALESCE(SUM(completion_tokens), 0),
-                           COALESCE(SUM(estimated_sum), 0)
-                    FROM usage_rollup
-                 )",
-            )
-            .map_err(sqlite_err)?;
-        stmt.query_row([], |r| {
-            Ok(Totals {
-                requests: r.get::<_, i64>(0)? as u64,
-                succeeded: r.get::<_, i64>(1)? as u64,
-                failed: r.get::<_, i64>(2)? as u64,
-                prompt_tokens: r.get::<_, i64>(3)? as u64,
-                completion_tokens: r.get::<_, i64>(4)? as u64,
-                estimated_usage_rows: r.get::<_, i64>(5)? as u64,
-            })
-        })
-        .map_err(sqlite_err)
+        totals_conn(&self.conn.lock()).map_err(StorageError::from)
     }
 }
 
@@ -1231,21 +1415,7 @@ impl ComboStore for SqliteStore {
 
 impl ProviderStore for SqliteStore {
     fn list_providers(&self) -> StorageResult<Vec<RuntimeProvider>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare_cached("SELECT payload FROM providers ORDER BY id")
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(sqlite_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let payload = row.map_err(sqlite_err)?;
-            let provider: Provider = serde_json::from_str(&payload)
-                .map_err(|e| StorageError::Sqlite(format!("corrupt provider: {e}")))?;
-            out.push(provider.into());
-        }
-        Ok(out)
+        list_providers_conn(&self.conn.lock()).map_err(StorageError::from)
     }
 
     fn upsert_provider(&self, provider: &RuntimeProvider) -> StorageResult<()> {
@@ -1427,21 +1597,7 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn get_proxies(&self) -> BackendResult<Vec<ProxyRecord>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT payload FROM proxies ORDER BY id")
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let payload = row.map_err(|e| BackendError::Query(e.to_string()))?;
-            let proxy: ProxyRecord = serde_json::from_str(&payload)
-                .map_err(|e| BackendError::Invalid(format!("proxy row: {e}")))?;
-            out.push(proxy);
-        }
-        Ok(out)
+        proxies_conn(&self.conn.lock())
     }
 
     async fn save_proxy(&self, proxy: &ProxyRecord) -> BackendResult<()> {
@@ -4350,6 +4506,232 @@ mod tests {
         };
         assert!(err.to_string().contains("non-UTF-8"), "{err}");
         assert!(!db.exists(), "no lossy-named file opened or created");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn readonly_store_totals_providers_proxies_match_writable() {
+        // Regression (audit F1): totals/list_providers/proxies
+        // existed only on the writable store, so CLI/MCP read
+        // paths opened writable (migrations, writer thread) to
+        // answer pure reads. The read-only equivalents must
+        // return the same rows without touching the file.
+        let (path, dir) = temp_db("readonly-read-set");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.record_usage(&record("chain")).await.unwrap();
+            store
+                .upsert_provider(&RuntimeProvider {
+                    id: "groq".into(),
+                    display_name: None,
+                    base_url: "https://example.test/v1".into(),
+                    format: None,
+                    auth_scheme: None,
+                    auth_secret: None,
+                    api_keys: vec!["sk-test".into()],
+                    key_strategy: None,
+                    headers: vec![],
+                    models: vec![],
+                    passthrough: false,
+                    enabled: Some(true),
+                    last_health_check: None,
+                })
+                .unwrap();
+            store
+                .save_proxy(&ProxyRecord {
+                    id: "px".into(),
+                    url: "https://proxy.example.test".into(),
+                    tag: "direct".into(),
+                    enabled: true,
+                    weight: 1,
+                })
+                .await
+                .unwrap();
+            store.flush().await;
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let bytes_before = std::fs::read(&path).unwrap();
+        let ro = open_readonly(&path).expect("read-only open");
+        let totals = ro.totals().unwrap();
+        assert_eq!(totals.requests, 1);
+        assert_eq!(totals.succeeded, 1);
+        assert_eq!(totals.prompt_tokens, 10);
+        let providers = ro.list_providers().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "groq");
+        assert_eq!(providers[0].api_keys, vec!["sk-test".to_string()]);
+        let proxies = ro.proxies().unwrap();
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0].id, "px");
+        drop(ro);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes_before,
+            "read-only reads must not modify the database file"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn readonly_store_missing_provider_proxy_tables_is_named_error() {
+        // The expanded read set requires providers/proxies too:
+        // a database without them is refused by name instead of
+        // being migrated by a read (or reporting empty lists).
+        let (path, dir) = temp_db("readonly-no-providers");
+        raw_fixture(
+            &path,
+            "CREATE TABLE usage (id INTEGER PRIMARY KEY);
+             CREATE TABLE usage_rollup (day INTEGER);
+             CREATE TABLE aliases (alias TEXT PRIMARY KEY, target TEXT NOT NULL);",
+        );
+        let err = open_readonly(&path).err().expect("missing tables refused");
+        assert!(
+            err.to_string().contains("providers"),
+            "error names the missing table: {err}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn portable_hydration_missing_file_starts_empty_and_creates_nothing() {
+        // Regression (audit F3): hydration opened the disk image
+        // READ_WRITE|CREATE, so an exists()->open race (or a
+        // missing parent) fabricated an empty database file. A
+        // missing file is now a deliberate empty start and
+        // nothing is created; the first flush creates the file.
+        let (path, dir) = temp_db("portable-missing");
+        let _ = path;
+        let missing = dir.join("nope").join("usage.db");
+        let store = SqliteStore::open_portable(&missing).expect("empty start");
+        assert_eq!(store.totals().unwrap().requests, 0);
+        assert!(!missing.exists(), "hydration must not create the file");
+        assert!(
+            !missing.parent().unwrap().exists(),
+            "hydration must not create directories"
+        );
+        drop(store);
+        // An existing zero-byte file hydrates as empty too, and
+        // is left exactly as found.
+        let empty = dir.join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let store = SqliteStore::open_portable(&empty).expect("empty file hydrates");
+        assert_eq!(store.totals().unwrap().requests, 0);
+        drop(store);
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+        // A path that exists but is not a database file is an
+        // error, never a silent empty start over real state.
+        let err = SqliteStore::open_portable(&dir)
+            .err()
+            .expect("directory path refused");
+        assert!(
+            err.to_string().contains(&dir.display().to_string()),
+            "error names the path: {err}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn portable_hydration_reads_disk_without_modifying_it() {
+        let (path, dir) = temp_db("portable-readonly-hydration");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.record_usage(&record("chain")).await.unwrap();
+            store.flush().await;
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let bytes_before = std::fs::read(&path).unwrap();
+        let portable = SqliteStore::open_portable(&path).expect("hydration");
+        assert_eq!(portable.totals().unwrap().requests, 1);
+        drop(portable);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes_before,
+            "hydration is a read: the disk image must not change"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn backup_stall_is_bounded_and_progress_resets_it() {
+        // Regression (audit F3/F9): run_to_completion retries
+        // Busy/Locked forever while the caller holds a
+        // connection mutex. A permanent stall must error within
+        // the deadline; progress must reset the stall clock so
+        // a merely contended backup still completes.
+        use rusqlite::backup::StepResult;
+        use std::cell::Cell;
+
+        let calls = Cell::new(0u32);
+        let started = Instant::now();
+        let err = run_backup_bounded_with(
+            || {
+                calls.set(calls.get() + 1);
+                Ok(StepResult::Busy)
+            },
+            Duration::from_millis(60),
+            "test backup",
+        )
+        .expect_err("permanent Busy must give up");
+        assert!(err.to_string().contains("busy/locked"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "gave up promptly, not spun: {:?}",
+            started.elapsed()
+        );
+        assert!(calls.get() < 100, "bounded retries: {}", calls.get());
+
+        // Busy, progress, Locked, done: each stall is well
+        // under the deadline and More resets the clock.
+        let script = [
+            StepResult::Busy,
+            StepResult::Busy,
+            StepResult::More,
+            StepResult::Locked,
+            StepResult::Locked,
+            StepResult::Done,
+        ];
+        let idx = Cell::new(0usize);
+        run_backup_bounded_with(
+            || {
+                let r = script[idx.get().min(script.len() - 1)];
+                idx.set(idx.get() + 1);
+                Ok(r)
+            },
+            Duration::from_secs(5),
+            "test backup",
+        )
+        .expect("contended but progressing backup completes");
+    }
+
+    #[test]
+    fn journal_mode_wal_verification() {
+        // Regression (audit F6): pragma_update(journal_mode=WAL)
+        // silently leaves a rollback journal in place when the
+        // switch cannot happen; the returned mode is now
+        // checked and a non-WAL result warned about.
+        assert!(journal_mode_is_wal("wal"));
+        assert!(journal_mode_is_wal("WAL"));
+        assert!(!journal_mode_is_wal("delete"));
+        assert!(!journal_mode_is_wal("truncate"));
+        assert!(!journal_mode_is_wal("memory"));
+        // And a writable disk open really lands in WAL here.
+        let (path, dir) = temp_db("journal-wal");
+        let store = SqliteStore::open_sync(&path).unwrap();
+        let mode: String = store
+            .conn
+            .lock()
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert!(journal_mode_is_wal(&mode), "mode is {mode}");
+        drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
 }

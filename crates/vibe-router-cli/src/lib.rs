@@ -1915,41 +1915,39 @@ fn cmd_status(args: CommonArgs) -> Result<()> {
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "read status")?;
     let cfg = cli.cfg;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("Failed to start runtime for status inspection")?;
+    // Truly read-only: status must never create the file, run
+    // migrations/DDL, prune, or spawn the writer thread against
+    // a database it only inspects (a missing DB already refused
+    // above; an old/newer schema is a named error here, not
+    // fabricated zeros).
+    let store = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
+    let totals = store.totals()?;
+    if args.json {
+        let json_status = serde_json::json!({
+            "database": cfg.storage.sqlite_path,
+            "requests": totals.requests,
+            "succeeded": totals.succeeded,
+            "failed": totals.failed,
+            "prompt_tokens": totals.prompt_tokens,
+            "completion_tokens": totals.completion_tokens,
+            "estimated_usage_rows": totals.estimated_usage_rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&json_status)?);
+        return Ok(());
+    }
 
-    rt.block_on(async {
-        let store = vibe_router_storage::open(&cfg.storage.sqlite_path)?;
-        let totals = store.totals()?;
-        if args.json {
-            let json_status = serde_json::json!({
-                "database": cfg.storage.sqlite_path,
-                "requests": totals.requests,
-                "succeeded": totals.succeeded,
-                "failed": totals.failed,
-                "prompt_tokens": totals.prompt_tokens,
-                "completion_tokens": totals.completion_tokens,
-                "estimated_usage_rows": totals.estimated_usage_rows,
-            });
-            println!("{}", serde_json::to_string_pretty(&json_status)?);
-            return Ok(());
-        }
-
-        println!("Database:          {}", cfg.storage.sqlite_path);
-        println!("Requests total:    {}", totals.requests);
-        println!("  Succeeded (2xx): {}", totals.succeeded);
-        println!("  Failed (4xx/5xx):{}", totals.failed);
-        println!(
-            "Tokens:            {} prompt / {} completion",
-            totals.prompt_tokens, totals.completion_tokens
-        );
-        if totals.estimated_usage_rows > 0 {
-            println!("  (estimated rows: {})", totals.estimated_usage_rows);
-        }
-        Ok(())
-    })
+    println!("Database:          {}", cfg.storage.sqlite_path);
+    println!("Requests total:    {}", totals.requests);
+    println!("  Succeeded (2xx): {}", totals.succeeded);
+    println!("  Failed (4xx/5xx):{}", totals.failed);
+    println!(
+        "Tokens:            {} prompt / {} completion",
+        totals.prompt_tokens, totals.completion_tokens
+    );
+    if totals.estimated_usage_rows > 0 {
+        println!("  (estimated rows: {})", totals.estimated_usage_rows);
+    }
+    Ok(())
 }
 
 /// Mask a key for display: keep a short prefix and suffix only.
@@ -2078,61 +2076,70 @@ fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
         );
     }
     let cfg = cli.cfg;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("Failed to start runtime")?;
-
-    rt.block_on(async {
-        let runtime = if db_readable {
-            let store = vibe_router_storage::open(&cfg.storage.sqlite_path)?;
-            store
-                .list_providers()?
-                .into_iter()
-                .find(|p| p.id == provider_id)
-        } else {
-            None
-        };
-        let file = cfg.providers.iter().find(|p| p.id == provider_id);
-        let Some((keys, source, shadowed_runtime)) = serving_keys(file, runtime.as_ref()) else {
-            anyhow::bail!("no provider `{provider_id}` found");
-        };
-
-        if args.json {
-            let masked: Vec<String> = keys.iter().map(|k| mask_key(k)).collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "provider": provider_id,
-                    "count": keys.len(),
-                    "keys": masked,
-                    "source": source,
-                    "shadowed_runtime": shadowed_runtime,
-                }))?
-            );
-            return Ok(());
-        }
-
-        if keys.is_empty() {
-            println!("Provider `{provider_id}` has no keys configured ({source}).");
-        } else {
-            println!(
-                "Provider `{provider_id}` — {} key(s) serving from {source}:",
-                keys.len()
-            );
-            for k in &keys {
-                println!("  - {}", mask_key(k));
+    let file = cfg.providers.iter().find(|p| p.id == provider_id);
+    // Truly read-only: listing keys must never create the file,
+    // migrate, prune, or spawn the writer thread. When the
+    // serving keys come from the config file, an unreadable
+    // database (missing raced away, old/newer schema) only
+    // costs the shadowed-runtime note — warn and show the
+    // config keys, exactly like the missing-DB path above.
+    // Without a file provider the database error is the answer:
+    // never a fabricated "no provider found".
+    let runtime = if db_readable {
+        match vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)
+            .and_then(|store| store.list_providers())
+        {
+            Ok(providers) => providers.into_iter().find(|p| p.id == provider_id),
+            Err(e) if file.is_some() => {
+                eprintln!(
+                    "warning: database {} not readable ({e}); showing config-file keys only",
+                    cfg.storage.sqlite_path
+                );
+                None
             }
+            Err(e) => return Err(e.into()),
         }
-        if shadowed_runtime {
-            println!(
-                "  note: a runtime registration of `{provider_id}` also exists but is \
-                 shadowed by the config file and does not serve; delete it via \
-                 DELETE /api/providers/{provider_id} or remove the file provider."
-            );
+    } else {
+        None
+    };
+    let Some((keys, source, shadowed_runtime)) = serving_keys(file, runtime.as_ref()) else {
+        anyhow::bail!("no provider `{provider_id}` found");
+    };
+
+    if args.json {
+        let masked: Vec<String> = keys.iter().map(|k| mask_key(k)).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "provider": provider_id,
+                "count": keys.len(),
+                "keys": masked,
+                "source": source,
+                "shadowed_runtime": shadowed_runtime,
+            }))?
+        );
+        return Ok(());
+    }
+
+    if keys.is_empty() {
+        println!("Provider `{provider_id}` has no keys configured ({source}).");
+    } else {
+        println!(
+            "Provider `{provider_id}` — {} key(s) serving from {source}:",
+            keys.len()
+        );
+        for k in &keys {
+            println!("  - {}", mask_key(k));
         }
-        Ok(())
-    })
+    }
+    if shadowed_runtime {
+        println!(
+            "  note: a runtime registration of `{provider_id}` also exists but is \
+             shadowed by the config file and does not serve; delete it via \
+             DELETE /api/providers/{provider_id} or remove the file provider."
+        );
+    }
+    Ok(())
 }
 
 /// The cache is per-process, so the CLI reaches the *running* server's cache
@@ -2519,44 +2526,40 @@ fn cmd_proxy_list(args: CommonArgs) -> Result<()> {
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "list proxies")?;
     let cfg = cli.cfg;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let backend =
-            vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
-        let proxies = backend.get_proxies().await?;
-        if args.json {
-            // Proxy URLs embed credentials; the JSON surface must
-            // redact userinfo exactly like the text table does.
-            let redacted: Vec<_> = proxies
-                .iter()
-                .map(|p| {
-                    let mut p = p.clone();
-                    p.url = vibe_router_providers::redact_proxy_url(&p.url);
-                    p
-                })
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&redacted)?);
-            return Ok(());
-        }
-        if proxies.is_empty() {
-            println!("No proxies registered in {}", cfg.storage.sqlite_path);
-            println!("(Add proxies via `vibe-router proxy add <URL> --tag <TAG>`)");
-            return Ok(());
-        }
-        println!("{:<20} {:<14} URL", "ID", "TAG");
-        println!("{}", "-".repeat(60));
-        for p in proxies {
-            println!(
-                "{:<20} {:<14} {}",
-                p.id,
-                p.tag,
-                vibe_router_providers::redact_proxy_url(&p.url)
-            );
-        }
-        Ok(())
-    })
+    // Truly read-only: listing proxies must never create the
+    // file, migrate, prune, or spawn the writer thread.
+    let backend = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
+    let proxies = backend.proxies()?;
+    if args.json {
+        // Proxy URLs embed credentials; the JSON surface must
+        // redact userinfo exactly like the text table does.
+        let redacted: Vec<_> = proxies
+            .iter()
+            .map(|p| {
+                let mut p = p.clone();
+                p.url = vibe_router_providers::redact_proxy_url(&p.url);
+                p
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&redacted)?);
+        return Ok(());
+    }
+    if proxies.is_empty() {
+        println!("No proxies registered in {}", cfg.storage.sqlite_path);
+        println!("(Add proxies via `vibe-router proxy add <URL> --tag <TAG>`)");
+        return Ok(());
+    }
+    println!("{:<20} {:<14} URL", "ID", "TAG");
+    println!("{}", "-".repeat(60));
+    for p in proxies {
+        println!(
+            "{:<20} {:<14} {}",
+            p.id,
+            p.tag,
+            vibe_router_providers::redact_proxy_url(&p.url)
+        );
+    }
+    Ok(())
 }
 
 fn cmd_proxy_remove(id: String, args: CommonArgs) -> Result<()> {
@@ -3454,6 +3457,75 @@ async fn execute_mcp_tool(
     if let Err(e) = ensure_direct_db(cli, access, &format!("run MCP tool `{tool_name}`")) {
         return (format!("Error: {e}"), true);
     }
+    // Read tools open truly read-only, per call: a status/costs
+    // poll must never create the file, run migrations/DDL,
+    // prune, or spawn the writer thread (the writable open did
+    // all four on every call). Only the write tools below open
+    // the writable store.
+    if matches!(
+        tool_name,
+        "vibe_router_status" | "vr_status" | "vibe_router_costs" | "vr_costs"
+    ) {
+        let backend = match vibe_router_storage::open_readonly(&cfg.storage.sqlite_path) {
+            Ok(b) => b,
+            Err(e) => return (format!("Storage error: {e}"), true),
+        };
+        let text = match tool_name {
+            "vibe_router_status" | "vr_status" => {
+                let m = match backend.usage_metrics() {
+                    Ok(m) => m,
+                    Err(e) => return (format!("Storage error: {e}"), true),
+                };
+                format!(
+                    "Requests: {} (succeeded: {}, failed: {}), Tokens: {} (prompt: {}, comp: {}){}",
+                    m.requests,
+                    m.succeeded,
+                    m.failed,
+                    m.total_tokens(),
+                    m.prompt_tokens,
+                    m.completion_tokens,
+                    if m.estimated_rows > 0 {
+                        format!(
+                            " ({} rows estimated, not provider-reported)",
+                            m.estimated_rows
+                        )
+                    } else {
+                        String::new()
+                    }
+                )
+            }
+            "vibe_router_costs" | "vr_costs" => {
+                let b = match backend.cost_breakdown() {
+                    Ok(b) => b,
+                    Err(e) => return (format!("Storage error: {e}"), true),
+                };
+                let m = match backend.usage_metrics() {
+                    Ok(m) => m,
+                    Err(e) => return (format!("Storage error: {e}"), true),
+                };
+                format!(
+                    "Total cost: ${:.4} ({} µ$), Latencies: avg {}ms, p50: {}ms, p95: {}ms, p99: {}ms{}",
+                    (b.total_micros as f64) / 1_000_000.0,
+                    b.total_micros,
+                    m.avg_latency_ms,
+                    m.p50_latency_ms,
+                    m.p95_latency_ms,
+                    m.p99_latency_ms,
+                    if b.unpriced_rows > 0 {
+                        format!(
+                            " — warning: {} unpriced requests served without a declared pricing rate; spend is understated",
+                            b.unpriced_rows
+                        )
+                    } else {
+                        String::new()
+                    }
+                )
+            }
+            _ => unreachable!("read tools matched above"),
+        };
+        let is_error = text.starts_with("Error");
+        return (text, is_error);
+    }
     let backend =
         match vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await {
             Ok(b) => b,
@@ -3461,56 +3533,6 @@ async fn execute_mcp_tool(
         };
 
     let text = match tool_name {
-        "vibe_router_status" | "vr_status" => {
-            let m = match backend.get_usage_metrics().await {
-                Ok(m) => m,
-                Err(e) => return (format!("Storage error: {e}"), true),
-            };
-            format!(
-                "Requests: {} (succeeded: {}, failed: {}), Tokens: {} (prompt: {}, comp: {}){}",
-                m.requests,
-                m.succeeded,
-                m.failed,
-                m.total_tokens(),
-                m.prompt_tokens,
-                m.completion_tokens,
-                if m.estimated_rows > 0 {
-                    format!(
-                        " ({} rows estimated, not provider-reported)",
-                        m.estimated_rows
-                    )
-                } else {
-                    String::new()
-                }
-            )
-        }
-        "vibe_router_costs" | "vr_costs" => {
-            let b = match backend.get_cost_breakdown().await {
-                Ok(b) => b,
-                Err(e) => return (format!("Storage error: {e}"), true),
-            };
-            let m = match backend.get_usage_metrics().await {
-                Ok(m) => m,
-                Err(e) => return (format!("Storage error: {e}"), true),
-            };
-            format!(
-                "Total cost: ${:.4} ({} µ$), Latencies: avg {}ms, p50: {}ms, p95: {}ms, p99: {}ms{}",
-                (b.total_micros as f64) / 1_000_000.0,
-                b.total_micros,
-                m.avg_latency_ms,
-                m.p50_latency_ms,
-                m.p95_latency_ms,
-                m.p99_latency_ms,
-                if b.unpriced_rows > 0 {
-                    format!(
-                        " — warning: {} unpriced requests served without a declared pricing rate; spend is understated",
-                        b.unpriced_rows
-                    )
-                } else {
-                    String::new()
-                }
-            )
-        }
         "vibe_router_set_alias" | "vr_set_alias" => {
             let alias = arguments
                 .get("alias")
@@ -3955,6 +3977,176 @@ id = "m"
         let err = cmd_status(CommonArgs { config, json: true }).unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
         assert!(!db.exists(), "a read must not create the database file");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression (audit F1): status / provider-keys list /
+    /// proxy list / MCP status+costs opened the database
+    /// writable — migrations, WAL switch, writer thread — to
+    /// answer pure reads. Seed a rollback-journal image (a
+    /// portable snapshot): a writable reopen would switch it
+    /// to WAL, changing the file bytes and creating -wal/-shm
+    /// sidecars; the read-only paths must leave it untouched.
+    #[test]
+    fn read_commands_and_mcp_reads_do_not_mutate_database() {
+        use vibe_router_storage::ProviderStore as _;
+        let dir = temp_dir("reads-readonly");
+        let db = dir.join("router.db");
+        let db_str = db.to_string_lossy().into_owned();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store = vibe_router_storage::SqliteStore::open_portable(&db).unwrap();
+            let record = vibe_router_storage::UsageRecord {
+                requested_model: "chain".into(),
+                served_model: "p/m1".into(),
+                provider: "p".into(),
+                status: 200,
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                ..Default::default()
+            };
+            store.record_usage(&record).await.unwrap();
+            store
+                .save_proxy(&vibe_router_storage::ProxyRecord {
+                    id: "px".into(),
+                    url: "https://proxy.example.test".into(),
+                    tag: "direct".into(),
+                    enabled: true,
+                    weight: 1,
+                })
+                .await
+                .unwrap();
+            let runtime: vibe_router_storage::RuntimeProvider =
+                serde_json::from_value(serde_json::json!({
+                    "id": "groq",
+                    "base_url": "https://example.test/v1",
+                    "api_keys": ["sk-runtime-key"],
+                }))
+                .unwrap();
+            store.upsert_provider(&runtime).unwrap();
+            store.sync_to_disk(&db_str).await.unwrap();
+        });
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(&config, format!("[storage]\nsqlite_path = {:?}\n", db_str)).unwrap();
+        let bytes_before = std::fs::read(&db).unwrap();
+        let assert_untouched = |what: &str| {
+            assert_eq!(
+                std::fs::read(&db).unwrap(),
+                bytes_before,
+                "{what} mutated the database file"
+            );
+            for suffix in ["-wal", "-shm", "-journal"] {
+                assert!(
+                    !dir.join(format!("router.db{suffix}")).exists(),
+                    "{what} created a {suffix} sidecar"
+                );
+            }
+        };
+
+        cmd_status(CommonArgs {
+            config: config.clone(),
+            json: true,
+        })
+        .unwrap();
+        assert_untouched("status");
+
+        cmd_proxy_list(CommonArgs {
+            config: config.clone(),
+            json: true,
+        })
+        .unwrap();
+        assert_untouched("proxy list");
+
+        cmd_provider_keys_list(
+            "groq".into(),
+            CommonArgs {
+                config: config.clone(),
+                json: true,
+            },
+        )
+        .unwrap();
+        assert_untouched("provider keys list");
+
+        let cli = load_cli_config(&config).unwrap();
+        for tool in ["vibe_router_status", "vibe_router_costs"] {
+            let (text, is_error) =
+                rt.block_on(execute_mcp_tool(&cli, tool, &serde_json::json!({})));
+            assert!(!is_error, "{tool}: {text}");
+            assert!(
+                text.contains("Requests: 1") || text.contains("Total cost:"),
+                "{tool}: {text}"
+            );
+            assert_untouched(tool);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Missing database on a read is a clean error that creates
+    /// nothing — never fabricated zeros/empty lists. The one
+    /// exception stays: keys list for a file-declared provider
+    /// answers from the config (with a warning) and still
+    /// creates nothing.
+    #[test]
+    fn read_commands_missing_database_error_and_create_nothing() {
+        let dir = temp_dir("reads-missing");
+        let db = dir.join("router.db");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[storage]\nsqlite_path = {:?}\n\n[[providers]]\nid = \"groq\"\nbase_url = \"https://example.test/v1\"\napi_keys = [\"sk-file-key\"]\n\n[[providers.models]]\nid = \"m\"\n",
+                db.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let err = cmd_proxy_list(CommonArgs {
+            config: config.clone(),
+            json: true,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(!db.exists(), "proxy list must not create the database");
+
+        // Runtime-only provider: no config fallback, clean error.
+        let err = cmd_provider_keys_list(
+            "runtime-only".into(),
+            CommonArgs {
+                config: config.clone(),
+                json: true,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(!db.exists(), "keys list must not create the database");
+
+        // File-declared provider: config keys, still no file.
+        cmd_provider_keys_list(
+            "groq".into(),
+            CommonArgs {
+                config: config.clone(),
+                json: true,
+            },
+        )
+        .unwrap();
+        assert!(!db.exists(), "keys list must not create the database");
+
+        // MCP read tools likewise.
+        let cli = load_cli_config(&config).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for tool in ["vibe_router_status", "vibe_router_costs"] {
+            let (text, is_error) =
+                rt.block_on(execute_mcp_tool(&cli, tool, &serde_json::json!({})));
+            assert!(is_error, "{tool} on missing DB must error: {text}");
+            assert!(text.contains("does not exist"), "{tool}: {text}");
+            assert!(!db.exists(), "{tool} must not create the database");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
