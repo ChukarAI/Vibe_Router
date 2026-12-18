@@ -540,7 +540,13 @@ pub async fn chat_completions(
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "cache HIT");
             record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
-            let mut resp = (StatusCode::OK, Json(hit.body)).into_response();
+            // Cached bodies are stored serialized; serve as-is.
+            let mut resp = Response::new(Body::from(hit.body));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             return resp;
         }
@@ -881,8 +887,11 @@ pub async fn anthropic_messages(
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "Anthropic cache HIT");
             record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
+            // Cached bodies are stored serialized; parse for translation.
+            let hit_body: serde_json::Value =
+                serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
             let anthropic_resp =
-                vibe_router_translate::openai_to_anthropic_response(&hit.body, &requested_model);
+                vibe_router_translate::openai_to_anthropic_response(&hit_body, &requested_model);
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             return resp;
