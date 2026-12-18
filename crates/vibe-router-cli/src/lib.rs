@@ -1450,15 +1450,31 @@ fn cmd_env_claude_code(endpoint: String, args: CommonArgs) -> Result<()> {
         )
     };
 
+    // Claude Code asks for claude-* model names; without ANTHROPIC_MODEL
+    // (or an alias for those names) requests 404. Point it at the first
+    // configured combo, else the first declared provider/model.
+    let model = cfg.combos.first().map(|c| c.name.clone()).or_else(|| {
+        cfg.providers
+            .iter()
+            .find_map(|p| p.models.first().map(|m| format!("{}/{}", p.id, m.id)))
+    });
+
     println!("# Vibe Router Environment for Claude Code");
     println!("# {note}");
     println!("# Run these commands in your shell before starting `claude`:\n");
     println!("# Bash / Zsh");
     println!("export ANTHROPIC_BASE_URL=\"{clean_endpoint}\"");
-    println!("export ANTHROPIC_API_KEY=\"{bash_key}\"\n");
+    println!("export ANTHROPIC_API_KEY=\"{bash_key}\"");
+    if let Some(model) = &model {
+        println!("export ANTHROPIC_MODEL=\"{model}\"");
+    }
+    println!();
     println!("# Windows PowerShell");
     println!("$env:ANTHROPIC_BASE_URL = \"{clean_endpoint}\"");
     println!("$env:ANTHROPIC_API_KEY = \"{ps_key}\"");
+    if let Some(model) = &model {
+        println!("$env:ANTHROPIC_MODEL = \"{model}\"");
+    }
     Ok(())
 }
 

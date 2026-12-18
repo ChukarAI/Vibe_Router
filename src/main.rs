@@ -6,7 +6,10 @@
 
 fn main() {
     if let Err(err) = vibe_router_cli::run() {
-        eprintln!("error: {err}");
+        // `{err:#}` prints the full anyhow cause chain: without it every
+        // config failure collapsed to "Configuration invalid in <file>"
+        // and the actual reason (syntax, unknown key, semantic) was lost.
+        eprintln!("error: {err:#}");
         std::process::exit(1);
     }
 }

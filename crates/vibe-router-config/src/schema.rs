@@ -102,6 +102,29 @@ impl RouterConfig {
         if self.server.port == 0 {
             return Err(ConfigError::invalid("server.port must be > 0"));
         }
+        // A bind host that is neither a valid IP nor a plausible hostname
+        // only fails at listen time with an OS error; reject it here with
+        // the field named. All-numeric dotted strings must be real IPv4.
+        {
+            let host = self.server.host.trim();
+            let numeric_dotted =
+                !host.is_empty() && host.chars().all(|c| c.is_ascii_digit() || c == '.');
+            let valid = if numeric_dotted {
+                host.parse::<std::net::Ipv4Addr>().is_ok()
+            } else {
+                host.parse::<std::net::IpAddr>().is_ok()
+                    || (!host.is_empty()
+                        && host
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
+            };
+            if !valid {
+                return Err(ConfigError::invalid(format!(
+                    "server.host `{}` is not a valid IP address or hostname",
+                    self.server.host
+                )));
+            }
+        }
         // Provider ids are the namespace everything else keys off.
         let mut seen = std::collections::HashSet::new();
         for p in &self.providers {
@@ -122,6 +145,38 @@ impl RouterConfig {
                     "duplicate provider id: `{}`",
                     p.id
                 )));
+            }
+            // base_url must be an absolute http(s) URL with a host: a
+            // typo here otherwise surfaces as a connect failure on every
+            // request instead of a config error at startup.
+            {
+                let url = p.base_url.trim();
+                let rest = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"));
+                let host_ok = rest.is_some_and(|r| {
+                    let host = r.split(['/', '?', '#']).next().unwrap_or("");
+                    !host.is_empty() && !host.chars().any(char::is_whitespace)
+                });
+                if !host_ok || url.chars().any(char::is_whitespace) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` base_url `{}` is not a valid http(s) URL",
+                        p.id, p.base_url
+                    )));
+                }
+            }
+            // A key_strategy typo must not silently become round-robin.
+            if let Some(strategy) = &p.key_strategy {
+                let known = matches!(
+                    strategy.trim().to_ascii_lowercase().as_str(),
+                    "round-robin" | "round_robin" | "least-loaded" | "least_loaded" | "weighted"
+                );
+                if !known {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` declares unknown key_strategy `{strategy}` (expected `round-robin`, `least-loaded`, or `weighted`)",
+                        p.id
+                    )));
+                }
             }
             // A format typo must not silently become OpenAI: the
             // provider would speak the wrong protocol to its upstream
@@ -1389,6 +1444,32 @@ base_url = "https://api.openai.com/v1/chat/completions"
 [[providers.models]]
 id = "gpt-x"
 "#;
+
+    #[test]
+    fn invalid_base_url_host_and_key_strategy_are_rejected() {
+        let toml = "[[providers]]\nid = \"openai\"\nbase_url = \"not a url\"\n";
+        let err = RouterConfig::parse_str(toml).expect_err("must reject");
+        assert!(err.to_string().contains("not a valid http(s) URL"), "{err}");
+
+        let toml = "[server]\nhost = \"999.999.999.999\"\n";
+        let err = RouterConfig::parse_str(toml).expect_err("must reject");
+        assert!(
+            err.to_string()
+                .contains("not a valid IP address or hostname"),
+            "{err}"
+        );
+
+        let toml = "[[providers]]\nid = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nkey_strategy = \"bogus\"\n";
+        let err = RouterConfig::parse_str(toml).expect_err("must reject");
+        assert!(
+            err.to_string().contains("unknown key_strategy `bogus`"),
+            "{err}"
+        );
+
+        // Valid spellings still parse.
+        let toml = "[server]\nhost = \"0.0.0.0\"\n[[providers]]\nid = \"openai\"\nbase_url = \"https://api.openai.com/v1/chat/completions\"\nkey_strategy = \"least-loaded\"\n";
+        RouterConfig::parse_str(toml).expect("valid config parses");
+    }
 
     #[test]
     fn duplicate_model_ids_are_rejected() {

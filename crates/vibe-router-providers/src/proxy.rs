@@ -20,16 +20,41 @@ pub const CLOUDFLARE_WORKER_SCRIPT: &str = r#"/**
  * Usage:
  *   1. Create a Cloudflare Worker (Workers & Pages -> Create Application -> Quick edit).
  *   2. Paste this entire script into the Worker's code editor and deploy.
- *   3. Register the worker URL in Vibe Router as a proxy with tag `cf-worker`:
+ *   3. REQUIRED: set a Worker secret named RELAY_SECRET (Settings ->
+ *      Variables and Secrets) to a long random value, and export the same
+ *      value as VIBE_ROUTER_RELAY_SECRET in the Router's environment.
+ *      Without it this relay refuses every request - an unauthenticated
+ *      relay would be an open proxy on your Cloudflare account.
+ *   4. Register the worker URL in Vibe Router as a proxy with tag `cf-worker`:
  *      vibe-router proxy add https://your-worker.your-subdomain.workers.dev --tag cf-worker
  *
  * Supported Headers:
+ *   * X-Relay-Secret: Must match the Worker's RELAY_SECRET.
  *   * X-Target-URL: Overrides the upstream destination (e.g. https://api.openai.com/v1/chat/completions).
  *   * Authorization / X-API-Key: Forwarded directly to upstream.
  */
 
+function secretMatches(provided, expected) {
+  if (!provided || !expected || provided.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < provided.length; i++) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export default {
   async fetch(request, env, ctx) {
+    if (!env.RELAY_SECRET) {
+      return new Response(JSON.stringify({
+        error: { message: "relay not configured: set the RELAY_SECRET Worker secret", type: "relay_error" }
+      }), { status: 503, headers: { "Content-Type": "application/json" } });
+    }
+    if (!secretMatches(request.headers.get("X-Relay-Secret"), env.RELAY_SECRET)) {
+      return new Response(JSON.stringify({
+        error: { message: "unauthorized relay request", type: "relay_error" }
+      }), { status: 401, headers: { "Content-Type": "application/json" } });
+    }
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
@@ -51,6 +76,7 @@ export default {
     const upstreamUrl = new URL(target);
     const newHeaders = new Headers(request.headers);
     newHeaders.delete("X-Target-URL");
+    newHeaders.delete("X-Relay-Secret");
     newHeaders.set("Host", upstreamUrl.host);
 
     const upstreamReq = new Request(upstreamUrl.toString(), {
@@ -450,5 +476,13 @@ mod tests {
             "ht!tp://***@host"
         );
         assert_eq!(redact_proxy_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn worker_relay_script_fails_closed_without_secret() {
+        // The shipped relay must never be an unauthenticated open proxy.
+        assert!(CLOUDFLARE_WORKER_SCRIPT.contains("env.RELAY_SECRET"));
+        assert!(CLOUDFLARE_WORKER_SCRIPT.contains("X-Relay-Secret"));
+        assert!(CLOUDFLARE_WORKER_SCRIPT.contains("unauthorized relay request"));
     }
 }

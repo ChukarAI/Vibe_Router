@@ -1,0 +1,16 @@
+# Security
+
+Vibe Router is pre-1.0 software. Please report vulnerabilities privately
+to the ChukarAI maintainers via GitHub (Security tab → Report a
+vulnerability) rather than opening a public issue.
+
+Deployment notes:
+
+- Bind to loopback or a trusted private network unless you terminate TLS
+  in front of it; the router itself serves plain HTTP.
+- Set `server.api_keys` (inference) and distinct `server.admin_keys`
+  (dashboard/`/api/*`) before exposing it beyond loopback.
+- Never commit `vibe-router.toml` with literal keys — it is git-ignored;
+  prefer `env:` secret references.
+- The Cloudflare Worker relay requires a `RELAY_SECRET`; never deploy it
+  unauthenticated.

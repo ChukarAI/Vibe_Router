@@ -16,3 +16,6 @@ portable_data/
 9router-master/
 graphify-out/
 *.zip
+
+# Operator config copied from vibe-router.toml.example; may hold literal keys.
+vibe-router.toml

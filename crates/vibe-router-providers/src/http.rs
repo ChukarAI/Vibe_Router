@@ -304,6 +304,14 @@ impl HttpUpstream {
         }
         if let Some(target) = relay_target {
             builder = set_header(builder, "X-Target-URL", target)?;
+            // The relay script fails closed without a shared secret; the
+            // operator sets the same value as the Worker's RELAY_SECRET
+            // and this process's VIBE_ROUTER_RELAY_SECRET.
+            if let Ok(secret) = std::env::var("VIBE_ROUTER_RELAY_SECRET") {
+                if !secret.is_empty() {
+                    builder = set_header(builder, "X-Relay-Secret", &secret)?;
+                }
+            }
         }
 
         let (secret, scheme) = match (&provider.auth, key) {

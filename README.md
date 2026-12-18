@@ -1,6 +1,6 @@
 # Vibe Router
 
-A single-binary, lightweight, production-grade Rust LLM routing gateway and dashboard with health-aware failover, rate-limit management, multi-key rotation, Claude Code compatibility, and portable zero-wear execution.
+A single-binary, lightweight Rust LLM routing gateway (pre-1.0, v0.1.0) and dashboard with health-aware failover, rate-limit management, multi-key rotation, Claude Code compatibility, and portable zero-wear execution.
 
 Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) compatibility and routes requests across any combination of local and cloud providers with data-driven fallback chains (combos), automatic retries, exponential backoff, micro-dollar cost tracking, and an embedded Web UI.
 
@@ -11,13 +11,13 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
 ## Key Features
 
 - **Single Lightweight Binary**: Compiled to a ~8.5–9.5 MB standalone executable (≈8.5 MB on x86_64 Linux, ≈9.5 MB on Windows MSVC). No Node.js runtime, no Python, no external database dependencies.
-- **Tiny Memory Footprint**: Reported ~9.2 MB RSS under live traffic plus the dashboard, versus ~265 MB for Node/Next.js gateways. On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB.
+- **Tiny Memory Footprint**: Single-digit-MB RSS at idle in our local deployment (measure on your own workload; cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Minimizes RSS footprint (< 30 MB) and restricts cache to 4 MB for small $5/mo VPS instances.
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with periodic crash-safe atomic flush back to disk, providing zero flash wear on USB drives.
   - **Drive-Letter Independence**: Normalizes paths with `{{PORTABLE_ROOT}}` so changing USB drive letters on Windows never breaks the configuration.
 - **Universal Client Compatibility**:
-  - **OpenAI Compatible**: Direct drop-in for OpenAI SDK, Cursor, Cline, OpenCode, and local agents at `http://localhost:20128/v1`.
+  - **OpenAI Compatible**: OpenAI-compatible endpoint for the OpenAI SDK and tools that speak the OpenAI chat API (Cursor, Cline, OpenCode, local agents) at `http://localhost:20128/v1`.
   - **Claude Code (`/v1/messages`)**: Native Anthropic protocol adapter supporting both JSON completions and real-time SSE streaming. Run `vibe-router env claude-code` to connect Claude CLI in seconds.
 - **Native `Vibe-Link` Synergy Protocol (with Vibe Assembly)**:
   - Telemetry response headers: `X-Vibe-Router-Cost-Micros`, `X-Vibe-Router-Latency-Ms`, `X-Vibe-Router-Cache`, and `X-Vibe-Router-Provider`.
@@ -29,7 +29,7 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - A 401/403 on a pooled key is treated as a *key* fault, not a request fault: that key is retired for a long auth cooldown (`auth.auth_cooldown_ms`, default 30 minutes, cleared on successful use or config reload) and the request rotates to the next healthy key — on both non-streaming and streaming paths. Only when every key is exhausted does the last 401/403 surface, unchanged and without a candidate-level cooldown wait.
   - Request-scoped errors (400/404/422 and validation failures) fail fast: they neither rotate keys nor retry.
 - **High-Capacity In-Memory Prompt & Stream Cache**:
-  - Bounded LRU cache (256 MB default; profile-tuned) hashing the full response-shaping surface — `model`, `messages`, `tools`, `tool_choice`, `temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`, `n`, penalties, `response_format`, `logit_bias`, `reasoning_effort`, `verbosity`, `reasoning`, `logprobs`, `top_logprobs`, `parallel_tool_calls` (absent fields hash differently from explicit `null`) — via SHA-256 with sub-millisecond cache hits.
+  - Bounded LRU cache (256 MB default; profile-tuned) hashing the full response-shaping surface — `model`, `messages`, `tools`, `tool_choice`, `temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`, `n`, penalties, `response_format`, `logit_bias`, `reasoning_effort`, `verbosity`, `reasoning`, `logprobs`, `top_logprobs`, `parallel_tool_calls` (absent fields hash differently from explicit `null`) — via SHA-256; cache hits skip the upstream call entirely.
   - Opt-in stream caching (`cache.stream_cache`) buffers and replays only cleanly completed SSE streams — truncated, over-cap, or errored streams are never cached; cache hits are recorded as zero-cost usage rows.
 - **Virtual Model Aliasing**:
   - Map arbitrary model names (e.g., `gpt-4o`, `claude-3-7-sonnet`) to underlying combos or provider targets via REST, CLI, or Web UI.
@@ -47,7 +47,7 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
 - **Tagged Proxy Pools & Cloudflare Worker Relay**:
   - Support proxy tier tags (`cf-worker`, `datacenter`, `residential`, `direct`).
   - Deterministic 64-bit FNV-1a sticky IP affinity ensures an API key consistently uses the same proxy to avoid anti-fraud bans.
-  - Built-in ready-to-deploy Cloudflare Worker reverse-proxy script (`vibe-router relay worker-script`).
+  - Built-in Cloudflare Worker reverse-proxy script (`vibe-router relay worker-script`); it fails closed until you set its `RELAY_SECRET` Worker secret and export the same value as `VIBE_ROUTER_RELAY_SECRET` — never deploy it unauthenticated.
 - **Interactive Terminal UI & MCP Server**:
   - `vibe-router tui` (or `top`): Live terminal dashboard displaying RAM profile, storage, request totals, spend, latencies, configured providers, and aliases.
   - `vibe-router mcp`: Built-in stdio Model Context Protocol (MCP) server exposing tools to external AI assistants (`vibe_router_status`, `vibe_router_costs`, `vibe_router_health`, `vibe_router_set_alias`, `vibe_router_add_proxy`).
@@ -96,9 +96,11 @@ vibe-router/
 
 ### 1. Build from Source
 
-Ensure Rust 1.85+ is installed:
+Prerequisites: Rust 1.85+ and a C linker (bundled SQLite is compiled from C).
 
 ```bash
+git clone https://github.com/ChukarAI/Vibe_Router.git
+cd Vibe_Router
 cargo build --release
 ```
 
@@ -106,13 +108,9 @@ The resulting binary will be at `target/release/vibe-router` (or `target/release
 
 ### 2. Configure Providers
 
-Copy the example configuration:
-
-```bash
-cp vibe-router.toml.example vibe-router.toml
-```
-
-Edit `vibe-router.toml` with your providers and keys:
+Write `vibe-router.toml` (git-ignored; the fully commented reference is
+`vibe-router.toml.example`). This minimal config routes Groq first with a
+local Ollama backup — delete whichever provider you don't have:
 
 ```toml
 [server]
@@ -145,9 +143,10 @@ models = [
 ]
 ```
 
-Validate your configuration:
+Export the key the config references, then validate:
 
 ```bash
+export GROQ_API_KEY="gsk_..."   # the env: reference in the config above
 ./target/release/vibe-router config validate
 ```
 
@@ -173,6 +172,14 @@ Validate your configuration:
 
 Open `http://localhost:20128` in your browser to access the dashboard.
 
+Smoke-test the combo from another terminal:
+
+```bash
+curl http://127.0.0.1:20128/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"smart-fallback","messages":[{"role":"user","content":"Say OK"}]}'
+```
+
 ---
 
 ## Integration Guides
@@ -190,6 +197,7 @@ Then export the variables in your shell before launching `claude`:
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:20128"
 export ANTHROPIC_API_KEY="vibe-router"
+export ANTHROPIC_MODEL="smart-fallback"  # env claude-code emits this for you
 claude
 ```
 
@@ -322,7 +330,7 @@ Commands:
 
 ## Testing & Quality
 
-Vibe Router maintains a hermetic test suite across all crates with zero warnings:
+Vibe Router maintains a test suite across all crates with zero warnings:
 
 ```bash
 cargo test --workspace --all-features
@@ -331,7 +339,7 @@ cargo fmt --all -- --check
 cargo build --release --workspace
 ```
 
-All integration tests are hermetic and deterministic using an in-process TCP mock upstream that tests real HTTP sockets, chunked SSE streaming, timeouts, disconnects, failover chains, rate limits, and error status classification without relying on external networks or live accounts.
+Integration tests use an in-process TCP mock upstream (real HTTP sockets, chunked SSE streaming, timeouts, disconnects, failover chains, rate limits, error classification) and need no live accounts; a small number of SSRF-guard tests resolve real hostnames, so the suite is not fully offline-hermetic.
 
 ---
 
