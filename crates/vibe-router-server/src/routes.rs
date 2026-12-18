@@ -83,15 +83,24 @@ fn anthropic_error(status: StatusCode, err_type: &str, message: &str) -> Respons
 /// 429/401/403/404 must not arrive here as a generic `api_error`
 /// (clients branch on the type), and a known reopen must carry
 /// `Retry-After` on both surfaces.
-fn anthropic_error_for(err: &RouterError) -> Response {
-    let err_type = match err.status() {
+fn anthropic_error_type(status: u16) -> &'static str {
+    match status {
         400 => "invalid_request_error",
         401 => "authentication_error",
         403 => "permission_error",
         404 => "not_found_error",
+        413 => "request_too_large",
         429 => "rate_limit_error",
+        // Anthropic's own overload signal; an upstream 529 passes
+        // through with its status, so name it what Anthropic clients
+        // branch on instead of a generic api_error.
+        529 => "overloaded_error",
         _ => "api_error",
-    };
+    }
+}
+
+fn anthropic_error_for(err: &RouterError) -> Response {
+    let err_type = anthropic_error_type(err.status());
     let mut resp = anthropic_error(
         StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         err_type,
@@ -4447,5 +4456,23 @@ mod early_commit_guard_tests {
             dropped.load(Ordering::SeqCst),
             "guard drop aborted the route task instead of detaching it"
         );
+    }
+}
+
+#[cfg(test)]
+mod anthropic_error_type_tests {
+    use super::anthropic_error_type;
+
+    #[test]
+    fn status_maps_to_anthropic_vocabulary() {
+        assert_eq!(anthropic_error_type(400), "invalid_request_error");
+        assert_eq!(anthropic_error_type(401), "authentication_error");
+        assert_eq!(anthropic_error_type(403), "permission_error");
+        assert_eq!(anthropic_error_type(404), "not_found_error");
+        assert_eq!(anthropic_error_type(413), "request_too_large");
+        assert_eq!(anthropic_error_type(429), "rate_limit_error");
+        assert_eq!(anthropic_error_type(529), "overloaded_error");
+        assert_eq!(anthropic_error_type(500), "api_error");
+        assert_eq!(anthropic_error_type(503), "api_error");
     }
 }
