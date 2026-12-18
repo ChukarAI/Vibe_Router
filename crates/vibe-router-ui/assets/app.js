@@ -1006,17 +1006,29 @@ $("btn-run-test")?.addEventListener("click", async () => {
     const decoder = new TextDecoder();
     let text = "";
 
+    // SSE events: a payload may span several `data:` lines
+    // (joined with "\n"); the event ends at a blank line. Strip
+    // exactly one leading space after the colon, per spec.
+    let dataLines = [];
+    const flushSseEvent = () => {
+      if (dataLines.length === 0) return;
+      const dataStr = dataLines.join("\n");
+      dataLines = [];
+      if (dataStr === "[DONE]") return;
+      try {
+        const parsed = JSON.parse(dataStr);
+        const delta = parsed.choices?.[0]?.delta?.content || "";
+        text += delta;
+        outBox.textContent = text;
+      } catch {}
+    };
     const handleSseLine = (line) => {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("data:")) {
-        const dataStr = trimmed.slice(5).trimStart();
-        if (dataStr === "[DONE]") return;
-        try {
-          const parsed = JSON.parse(dataStr);
-          const delta = parsed.choices?.[0]?.delta?.content || "";
-          text += delta;
-          outBox.textContent = text;
-        } catch {}
+      const bare = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (bare === "") {
+        flushSseEvent();
+      } else if (bare.startsWith("data:")) {
+        const rest = bare.slice(5);
+        dataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
       }
     };
 
@@ -1034,6 +1046,7 @@ $("btn-run-test")?.addEventListener("click", async () => {
     }
     sseBuffer += decoder.decode();
     if (sseBuffer.trim()) handleSseLine(sseBuffer);
+    flushSseEvent();
     statusEl.textContent = `Completed in ${(performance.now() - t0).toFixed(0)}ms`;
     loadStatus();
   } catch (e) {

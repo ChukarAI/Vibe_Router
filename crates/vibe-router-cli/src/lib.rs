@@ -2403,15 +2403,7 @@ fn cmd_status(args: CommonArgs) -> Result<()> {
     let store = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
     let totals = store.totals()?;
     if args.json {
-        let json_status = serde_json::json!({
-            "database": cfg.storage.sqlite_path,
-            "requests": totals.requests,
-            "succeeded": totals.succeeded,
-            "failed": totals.failed,
-            "prompt_tokens": totals.prompt_tokens,
-            "completion_tokens": totals.completion_tokens,
-            "estimated_usage_rows": totals.estimated_usage_rows,
-        });
+        let json_status = status_json(&cfg.storage.sqlite_path, &totals);
         return emit(&format!(
             "{}\n",
             serde_json::to_string_pretty(&json_status)?
@@ -2430,6 +2422,12 @@ fn cmd_status(args: CommonArgs) -> Result<()> {
         "Tokens:            {} prompt / {} completion\n",
         totals.prompt_tokens, totals.completion_tokens
     ));
+    if totals.cache_read_input_tokens > 0 || totals.cache_creation_input_tokens > 0 {
+        out.push_str(&format!(
+            "  Prompt cache (of prompt): read {} / created {}\n",
+            totals.cache_read_input_tokens, totals.cache_creation_input_tokens
+        ));
+    }
     if totals.estimated_usage_rows > 0 {
         out.push_str(&format!(
             "  (estimated rows: {})\n",
@@ -2437,6 +2435,22 @@ fn cmd_status(args: CommonArgs) -> Result<()> {
         ));
     }
     emit(&out)
+}
+
+/// `status --json` payload. Cache subsets carry the same names as
+/// `/api/usage/totals` and `/api/status` so scripts see one shape.
+fn status_json(database: &str, totals: &vibe_router_storage::Totals) -> serde_json::Value {
+    serde_json::json!({
+        "database": database,
+        "requests": totals.requests,
+        "succeeded": totals.succeeded,
+        "failed": totals.failed,
+        "prompt_tokens": totals.prompt_tokens,
+        "completion_tokens": totals.completion_tokens,
+        "cache_read_input_tokens": totals.cache_read_input_tokens,
+        "cache_creation_input_tokens": totals.cache_creation_input_tokens,
+        "estimated_usage_rows": totals.estimated_usage_rows,
+    })
 }
 
 /// Mask a key for display. Short keys reveal nothing (a fixed
@@ -4932,6 +4946,21 @@ id = "m"
         let cli = cli_config(&db.to_string_lossy(), false);
         ensure_direct_db(&cli, DbAccess::Read, "test").unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn status_json_carries_cache_token_subsets() {
+        let totals = vibe_router_storage::Totals {
+            requests: 3,
+            prompt_tokens: 1000,
+            cache_read_input_tokens: 800,
+            cache_creation_input_tokens: 120,
+            ..Default::default()
+        };
+        let v = status_json("router.db", &totals);
+        assert_eq!(v["cache_read_input_tokens"], 800, "{v}");
+        assert_eq!(v["cache_creation_input_tokens"], 120, "{v}");
+        assert_eq!(v["prompt_tokens"], 1000, "{v}");
     }
 
     #[test]
