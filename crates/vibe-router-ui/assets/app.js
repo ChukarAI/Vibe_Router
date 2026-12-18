@@ -399,7 +399,7 @@ async function loadProviders() {
       if (p.models.length > 0) {
         for (const m of p.models) {
           const h = m.health || "unknown";
-          const badgeCls = h === "healthy" ? "ok" : h === "cooling" ? "cooling" : h === "rate_limited" ? "rate_limited" : "";
+          const badgeCls = h === "healthy" ? "ok" : h === "cooling" ? "cooling" : h === "degraded" ? "degraded" : h === "rate_limited" ? "rate_limited" : "";
           modelsCell.appendChild(badge(m.id, badgeCls, `status: ${h}`));
           modelsCell.appendChild(document.createTextNode(" "));
         }
@@ -435,8 +435,14 @@ async function loadProviders() {
             ? badge("circuit open", "err", "Circuit OPEN (5xx tripped)")
             : circuitState === "half-open"
               ? badge("circuit half-open", "warn", "Circuit HALF-OPEN (probing)")
-              : circuitState === "closed"
-                ? badge("circuit closed", "ok", "Circuit CLOSED (healthy)")
+              : circuitState === "closed" && circuit && circuit.consecutive_failures > 0
+                ? badge(
+                    `circuit closed · ${circuit.consecutive_failures} recent failure${circuit.consecutive_failures === 1 ? "" : "s"}`,
+                    "degraded",
+                    "Circuit CLOSED but the freshest verdicts are failures (below the trip threshold) — degraded, not healthy"
+                  )
+                : circuitState === "closed"
+                  ? badge("circuit closed", "ok", "Circuit CLOSED (no recent failures)")
                 : badge("circuit unknown", "", "No health data");
 
       tr.appendChild(td("mono font-bold", p.id));

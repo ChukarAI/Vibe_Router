@@ -981,6 +981,7 @@ impl HealthState {
                 },
                 rpm_reset_after_ms: e.rpm.reset_after().map(|d| d.as_millis() as u64),
                 last_error: e.last_error.clone(),
+                last_success_at: e.last_success_at,
                 observed_limit: e
                     .observed_limit
                     .clone()
@@ -1229,6 +1230,10 @@ pub struct ModelHealth {
     /// limit is configured and the window is running.
     pub rpm_reset_after_ms: Option<u64>,
     pub last_error: Option<LastError>,
+    /// When a success was last observed for this model by this
+    /// process, if ever. `None` means never observed succeeding —
+    /// not "healthy by default".
+    pub last_success_at: Option<Instant>,
     /// Latest provider-reported rate limit for this model, when the
     /// upstream has ever sent rate-limit headers.
     pub observed_limit: Option<ObservedLimit>,
@@ -1237,6 +1242,42 @@ pub struct ModelHealth {
 impl ModelHealth {
     pub fn is_cooling(&self) -> bool {
         self.cooling_until.is_some()
+    }
+
+    /// The honest one-word health for dashboards and
+    /// `GET /api/providers`:
+    ///
+    /// * `cooling` — a cooldown/pacing window is active now;
+    /// * `degraded` — not cooling, but the freshest verdict on
+    ///   record is a provider/account fault (5xx/timeout, 429, or
+    ///   401/402/403) with no success after it. A provider that
+    ///   just 503'd must not read `healthy` merely because its
+    ///   cooldown lapsed and its circuit never tripped;
+    /// * `healthy` — a success has been observed and no fresher
+    ///   provider fault stands (a later client error — the
+    ///   provider answered, the request was bad — does not erase
+    ///   an observed success);
+    /// * `unknown` — an entry exists (reserve/RPM bookkeeping)
+    ///   but no success and no provider fault has been observed.
+    pub fn health_word(&self) -> &'static str {
+        if self.is_cooling() {
+            return "cooling";
+        }
+        if let Some(err) = &self.last_error {
+            let provider_fault = err.status >= 500 || matches!(err.status, 401 | 402 | 403 | 429);
+            let fresher_than_success = match self.last_success_at {
+                Some(at) => err.at > at,
+                None => true,
+            };
+            if provider_fault && fresher_than_success {
+                return "degraded";
+            }
+        }
+        if self.last_success_at.is_some() {
+            "healthy"
+        } else {
+            "unknown"
+        }
     }
 }
 
@@ -2259,6 +2300,64 @@ mod tests {
             e.last_error.map(|(status, _)| status),
             Some(502),
             "the failure is still the evidence on record"
+        );
+    }
+
+    #[test]
+    fn health_word_never_calls_a_just_failed_provider_healthy() {
+        // Tiny transient so the 503 cooldown lapses within the
+        // test: the rehearsal case — one 503, circuit still
+        // closed (below threshold), cooldown expired — used to
+        // read "healthy" because an entry merely existed.
+        let h = HealthState::new(Duration::from_millis(1), Duration::from_secs(60));
+        h.record("bad/m", Outcome::fallback(503));
+        std::thread::sleep(Duration::from_millis(10));
+        let snap = h.snapshot();
+        let bad = snap.iter().find(|s| s.model == "bad/m").unwrap();
+        assert!(!bad.is_cooling(), "cooldown lapsed");
+        assert_eq!(bad.health_word(), "degraded");
+        assert_eq!(
+            h.circuit_snapshots()
+                .iter()
+                .find(|c| c.provider == "bad")
+                .map(|c| c.consecutive_failures),
+            Some(1),
+            "one failure, circuit closed — still not healthy"
+        );
+
+        // A success after the failure is what earns "healthy".
+        h.record("bad/m", Outcome::Success);
+        let snap = h.snapshot();
+        assert_eq!(
+            snap.iter()
+                .find(|s| s.model == "bad/m")
+                .unwrap()
+                .health_word(),
+            "healthy"
+        );
+
+        // Bookkeeping alone (a reserve) observes nothing.
+        let h = HealthState::default();
+        assert!(h.reserve("never/m").is_ready());
+        let snap = h.snapshot();
+        assert_eq!(
+            snap.iter()
+                .find(|s| s.model == "never/m")
+                .unwrap()
+                .health_word(),
+            "unknown"
+        );
+
+        // A client error alone is not a provider fault, and not
+        // a success either.
+        h.record("never/m", Outcome::ClientError { status: 400 });
+        let snap = h.snapshot();
+        assert_eq!(
+            snap.iter()
+                .find(|s| s.model == "never/m")
+                .unwrap()
+                .health_word(),
+            "unknown"
         );
     }
 }

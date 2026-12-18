@@ -2184,8 +2184,10 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let admin_keys_configured = state.admin_auth.lock().is_some();
     let admin_auth_required = admin_keys_configured || inference_auth_required;
     let registry = state.registry.clone();
-    // TTL-cached (10s): the dashboard polls this every 5s and
-    // the totals scan is O(all usage rows).
+    // Totals are TTL-cached but invalidated by every recorded
+    // usage row (cache hits included), so this payload's live
+    // cache counters and its totals cannot disagree about
+    // whether a request happened.
     let totals = match state.totals_cached().await {
         Ok(totals) => totals,
         Err(e) => return persistence_error(&e),
@@ -2223,6 +2225,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             json!({
                 "model": h.model,
                 "cooling": h.is_cooling(),
+                "health": h.health_word(),
                 "cooling_until_ms": h.cooling_until.map(|t| {
                     t.checked_duration_since(now).map(|d| d.as_millis()).unwrap_or(0)
                 }),
@@ -2315,9 +2318,12 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
             .map(|m| {
                 let qualified = format!("{}/{}", p.id, m.id);
                 let h = health.iter().find(|x| x.model == qualified);
+                // Never "healthy" by mere existence: a model
+                // whose freshest verdict is a 503 reads
+                // "degraded" even after its cooldown lapses
+                // (see ModelHealth::health_word).
                 let health_word = match h {
-                    Some(x) if x.is_cooling() => "cooling",
-                    Some(_) => "healthy",
+                    Some(x) => x.health_word(),
                     None => "unknown",
                 };
                 json!({"id": m.id, "health": health_word})
@@ -3330,6 +3336,7 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
             let mut entry = json!({
                 "model": m.model,
                 "cooling": m.is_cooling(),
+                "health": m.health_word(),
                 "backoff_level": m.backoff_level,
                 "rpm_used": m.rpm_used,
                 "rpm_limit": (m.rpm_limit > 0).then_some(m.rpm_limit),
@@ -4646,6 +4653,36 @@ mod batch3_tests {
         assert_eq!(body["roles"]["boss"]["context_window"], 131072);
         assert_eq!(body["roles"]["boss"]["context_window_defaulted"], true);
         assert_eq!(body["roles"]["code"]["context_window_defaulted"], true);
+    }
+
+    #[tokio::test]
+    async fn providers_health_degraded_after_503_not_healthy() {
+        // Rehearsal finding: a provider that just 503'd (one
+        // consecutive failure, circuit closed) reported model
+        // health "healthy" on /api/providers. While its
+        // cooldown runs it is "cooling"; the health-crate test
+        // covers the post-cooldown "degraded" word. Either way
+        // it must never read "healthy" without a success.
+        let state = state_from(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .await;
+        // No traffic yet: unknown, not healthy.
+        let body = body_json(api_providers(State(state.clone())).await).await;
+        assert_eq!(body[0]["models"][0]["health"], "unknown", "{body}");
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::fallback(503));
+        let body = body_json(api_providers(State(state.clone())).await).await;
+        assert_eq!(body[0]["models"][0]["health"], "cooling", "{body}");
+        state.health.clear("p/m");
+        let body = body_json(api_providers(State(state)).await).await;
+        assert_eq!(
+            body[0]["models"][0]["health"], "degraded",
+            "cooldown cleared, failure still freshest verdict: {body}"
+        );
     }
 
     #[tokio::test]

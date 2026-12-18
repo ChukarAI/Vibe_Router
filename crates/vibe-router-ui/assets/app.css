@@ -433,7 +433,7 @@ h3 {
   border-color: var(--ok);
 }
 
-.badge.cooling {
+.badge.cooling, .badge.degraded, .badge.warn {
   color: var(--warn);
   background: var(--warn-subtle);
   border-color: var(--warn);

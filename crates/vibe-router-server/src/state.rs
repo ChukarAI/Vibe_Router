@@ -139,8 +139,19 @@ pub struct AppState {
     /// 5s by the dashboard. Same single-flight/TTL discipline.
     costs_cache: tokio::sync::Mutex<Option<(Instant, CostBreakdown, UsageMetricsSummary)>>,
     /// TTL cache for usage totals (`GET /api/status`,
-    /// `GET /api/usage/totals`), same poll cadence as costs.
-    totals_cache: tokio::sync::Mutex<Option<(Instant, Totals)>>,
+    /// `GET /api/usage/totals`), same poll cadence as costs —
+    /// but keyed to `totals_generation`: every recorded usage
+    /// row (cache hits included; they are requests, recorded as
+    /// zero-cost `cached` rows and counted by the totals SQL)
+    /// bumps the generation, so a cached total can never lag a
+    /// request this process has recorded while the live cache
+    /// counters in the same payload already moved. The TTL
+    /// still bounds rescans when nothing is being recorded
+    /// (and reconciles rows written by another process).
+    totals_cache: tokio::sync::Mutex<Option<(Instant, u64, Totals)>>,
+    /// Bumped by [`AppState::record_usage`] on every successful
+    /// record; see `totals_cache`.
+    totals_generation: AtomicU64,
 }
 
 /// The shared 24h aggregates snapshot (single-flight cell).
@@ -737,6 +748,7 @@ impl AppState {
             aggregates_cache: tokio::sync::Mutex::new(None),
             costs_cache: tokio::sync::Mutex::new(None),
             totals_cache: tokio::sync::Mutex::new(None),
+            totals_generation: AtomicU64::new(0),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -905,6 +917,11 @@ impl AppState {
         match self.backend.record_usage(&rec).await {
             Ok(cost) => {
                 self.budget.note_spend(cost);
+                // Invalidate cached usage totals: the dashboard
+                // must not show a request count that lags a row
+                // already recorded (a cache hit moved the live
+                // cache counter while totals stayed put).
+                self.totals_generation.fetch_add(1, Ordering::Relaxed);
                 Some(cost)
             }
             Err(e) => {
@@ -1063,18 +1080,24 @@ impl AppState {
     /// Usage totals, TTL-cached and single-flight (see
     /// `totals_cache`). The writer queue is flushed only on a
     /// cache miss, so a fresh-enough answer costs no storage
-    /// round trip at all.
+    /// round trip at all. A generation bump from any recorded
+    /// usage row is also a miss, however fresh the entry: the
+    /// generation is read before the flush/scan, so a record
+    /// landing mid-scan bumps it past the stored value and the
+    /// next read rescans rather than serving a total that may
+    /// or may not include that row.
     pub async fn totals_cached(&self) -> Result<Totals, String> {
         let mut slot = self.totals_cache.lock().await;
-        if let Some((at, totals)) = &*slot {
-            if at.elapsed() < COSTS_CACHE_TTL {
+        let generation = self.totals_generation.load(Ordering::Relaxed);
+        if let Some((at, cached_generation, totals)) = &*slot {
+            if *cached_generation == generation && at.elapsed() < COSTS_CACHE_TTL {
                 return Ok(*totals);
             }
         }
         *slot = None;
         self.sqlite.flush().await;
         let totals = self.store.totals().map_err(|e| e.to_string())?;
-        *slot = Some((Instant::now(), totals));
+        *slot = Some((Instant::now(), generation, totals));
         Ok(totals)
     }
 
@@ -2340,6 +2363,35 @@ mod tests {
             !stub.record_entered.load(Ordering::Relaxed),
             "dropped record never reaches storage"
         );
+    }
+
+    #[tokio::test]
+    async fn totals_count_cache_hits_without_waiting_out_the_ttl() {
+        // Rehearsal finding: after the demo, a cache HIT moved
+        // the live cache counter but `/api/usage/totals`
+        // requests stayed put — the totals SQL always counted
+        // cached rows, but the 10s TTL cache served the
+        // pre-hit total. A recorded row (cache hit included:
+        // it is a request) must invalidate the cached total.
+        let mut cfg = AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        assert_eq!(state.totals_cached().await.unwrap().requests, 0);
+
+        let hit = UsageRecord {
+            requested_model: "good/m".into(),
+            served_model: "cache".into(),
+            provider: "cache".into(),
+            status: 200,
+            cached: true,
+            ..Default::default()
+        };
+        assert_eq!(state.record_usage(hit).await, Some(0), "zero-cost hit");
+        // Same instant, well inside the TTL: totals must move.
+        let totals = state.totals_cached().await.unwrap();
+        assert_eq!(totals.requests, 1, "cache hit is a request");
+        assert_eq!(totals.succeeded, 1);
     }
 
     #[tokio::test]
