@@ -22,7 +22,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vibe_router_core::Usage;
 
-/// Compute deterministic cache key: SHA-256 of `(model_id, temperature, top_p, tools, messages_json)`.
+/// Compute deterministic cache key over `(model_id, temperature,
+/// top_p, tools, messages)`. Floats key by exact bit pattern —
+/// the old `"{:.4}"` formatting collapsed distinct temperatures
+/// (0.70001 vs 0.70004) onto one entry — and tools/messages hash
+/// canonically, so object key order never splits an entry.
 pub fn compute_cache_key(
     model_id: &str,
     temperature: Option<f64>,
@@ -30,30 +34,22 @@ pub fn compute_cache_key(
     tools: Option<&serde_json::Value>,
     messages: &serde_json::Value,
 ) -> String {
+    fn float_bits(v: Option<f64>) -> serde_json::Value {
+        match v {
+            Some(f) => serde_json::Value::String(format!("{:016x}", f.to_bits())),
+            None => serde_json::Value::Null,
+        }
+    }
+    let shape = serde_json::json!([
+        model_id,
+        float_bits(temperature),
+        float_bits(top_p),
+        tools.is_some(),
+        tools.cloned().unwrap_or(serde_json::Value::Null),
+        messages,
+    ]);
     let mut hasher = Sha256::new();
-    hasher.update(model_id.as_bytes());
-    hasher.update(b":");
-    if let Some(t) = temperature {
-        hasher.update(format!("{:.4}", t).as_bytes());
-    } else {
-        hasher.update(b"default");
-    }
-    hasher.update(b":");
-    if let Some(p) = top_p {
-        hasher.update(format!("{:.4}", p).as_bytes());
-    } else {
-        hasher.update(b"default");
-    }
-    hasher.update(b":");
-    if let Some(t) = tools {
-        let tool_str = serde_json::to_string(t).unwrap_or_default();
-        hasher.update(tool_str.as_bytes());
-    } else {
-        hasher.update(b"none");
-    }
-    hasher.update(b":");
-    let msg_str = serde_json::to_string(messages).unwrap_or_default();
-    hasher.update(msg_str.as_bytes());
+    hash_canonical(&mut hasher, &shape);
     let hash = hasher.finalize();
     hash.iter().fold(String::with_capacity(64), |mut s, b| {
         use std::fmt::Write;
@@ -128,12 +124,34 @@ fn hash_canonical(hasher: &mut Sha256, value: &serde_json::Value) {
 /// Canonical cache key over a request body. `model_id` must be the
 /// *effective* model (post alias/combo resolution), not the name the
 /// client sent: retargeting an alias must not replay the old
-/// target's answer. The body's own `model` field still hashes as
-/// part of the body, so two aliases onto one target keep separate
-/// entries (their cached bodies echo different model names).
-pub fn compute_request_cache_key(model_id: &str, body: &serde_json::Value) -> String {
+/// target's answer. `echo_model` is the name the cached body
+/// echoes back (the requested name): it must key too, because the
+/// two surfaces build different bodies for the same echo — the
+/// Anthropic route keys the translated body whose `model` is the
+/// effective target while the stored body echoes the alias, so
+/// without the echo an OpenAI client asking for the target
+/// directly (identical body) would be served the alias's name
+/// verbatim. Entries still share across surfaces when both the
+/// effective model and the echo agree.
+pub fn compute_request_cache_key(
+    model_id: &str,
+    echo_model: &str,
+    body: &serde_json::Value,
+) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(model_id.as_bytes());
+    // JSON-quoted so a `|` inside either name cannot shift the
+    // boundary between them.
+    hasher.update(
+        serde_json::to_string(model_id)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    hasher.update(b"|");
+    hasher.update(
+        serde_json::to_string(echo_model)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     hasher.update(b"|");
     match body.as_object() {
         Some(map) => {
@@ -224,7 +242,16 @@ struct LRUInner<T> {
     current_memory_bytes: usize,
     max_memory_bytes: usize,
     ttl: Duration,
+    /// Last expired-entry sweep. Sweeps scan every node, so
+    /// they run at most once per `PRUNE_INTERVAL` per map —
+    /// triggered by a pressured put or a stats read, whichever
+    /// comes first. `None` until the first sweep, so the first
+    /// trigger always sweeps.
+    last_prune: Option<Instant>,
 }
+
+/// Minimum spacing between expired-entry sweeps of one map.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 impl<T: Clone> LRUInner<T> {
     fn new(max_memory_bytes: usize, ttl: Duration) -> Self {
@@ -237,7 +264,41 @@ impl<T: Clone> LRUInner<T> {
             current_memory_bytes: 0,
             max_memory_bytes,
             ttl,
+            last_prune: None,
         }
+    }
+
+    /// Drop every expired entry, wherever it sits in the LRU
+    /// order. Without this, an entry promoted by a hit and
+    /// then left to expire keeps its memory (and its place in
+    /// stats) indefinitely, and a pressured put evicts a live
+    /// tail entry instead of reclaiming the dead one.
+    /// Throttled by `PRUNE_INTERVAL`; returns entries dropped.
+    fn prune_expired(&mut self, evictions: &AtomicU64) -> usize {
+        if let Some(last) = self.last_prune {
+            if last.elapsed() < PRUNE_INTERVAL {
+                return 0;
+            }
+        }
+        self.last_prune = Some(Instant::now());
+        let expired: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.as_ref()
+                    .is_some_and(|n| n.created_at.elapsed() > self.ttl)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let dropped = expired.len();
+        for idx in expired {
+            self.detach_and_delete(idx);
+        }
+        if dropped > 0 {
+            evictions.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+        dropped
     }
 
     fn remove_node(&mut self, idx: usize) {
@@ -312,7 +373,9 @@ impl<T: Clone> LRUInner<T> {
         Some(self.nodes[idx].as_ref().unwrap().value.clone())
     }
 
-    fn put(&mut self, key: String, value: T, approx_bytes: usize, evictions: &AtomicU64) {
+    /// Insert; returns whether the entry was stored (false
+    /// only when it exceeds the whole partition).
+    fn put(&mut self, key: String, value: T, approx_bytes: usize, evictions: &AtomicU64) -> bool {
         if approx_bytes > self.max_memory_bytes {
             // Too big to store — but a stale entry under this key must
             // not survive either: it would keep serving the previous
@@ -321,14 +384,19 @@ impl<T: Clone> LRUInner<T> {
                 self.detach_and_delete(old_idx);
                 evictions.fetch_add(1, Ordering::Relaxed);
             }
-            return;
+            return false;
         }
 
         if let Some(&old_idx) = self.map.get(&key) {
             self.detach_and_delete(old_idx);
         }
 
-        while self.current_memory_bytes + approx_bytes > self.max_memory_bytes {
+        // Reclaim expired entries before evicting live ones.
+        if self.current_memory_bytes.saturating_add(approx_bytes) > self.max_memory_bytes {
+            self.prune_expired(evictions);
+        }
+
+        while self.current_memory_bytes.saturating_add(approx_bytes) > self.max_memory_bytes {
             if let Some(tail_idx) = self.tail {
                 self.detach_and_delete(tail_idx);
                 evictions.fetch_add(1, Ordering::Relaxed);
@@ -355,8 +423,9 @@ impl<T: Clone> LRUInner<T> {
         };
 
         self.push_front(idx);
-        self.current_memory_bytes += approx_bytes;
+        self.current_memory_bytes = self.current_memory_bytes.saturating_add(approx_bytes);
         self.map.insert(key, idx);
+        true
     }
 
     fn clear(&mut self) {
@@ -401,9 +470,12 @@ impl Default for PromptCache {
 
 impl PromptCache {
     pub fn new(max_memory_bytes: usize, ttl: Duration) -> Self {
-        // Split capacity 75% for JSON responses, 25% for streams
-        let json_cap = (max_memory_bytes * 3) / 4;
-        let stream_cap = max_memory_bytes - json_cap;
+        // Split capacity 75% for JSON responses, 25% for streams.
+        // Written as max - max/4: (max * 3) / 4 overflows for
+        // max > usize::MAX / 3 (panic in debug, wrapped tiny
+        // capacity in release).
+        let stream_cap = max_memory_bytes / 4;
+        let json_cap = max_memory_bytes - stream_cap;
         Self {
             inner: Arc::new(Mutex::new(CacheInner {
                 json: LRUInner::new(json_cap, ttl),
@@ -437,14 +509,42 @@ impl PromptCache {
         }
     }
 
-    /// Insert or update a cached response.
-    pub fn put(&self, key: String, body: serde_json::Value, usage: Option<Usage>) {
-        let generation = self.generation();
-        self.put_if_generation(generation, key, body, usage);
+    fn response_item(
+        key: &str,
+        body: serde_json::Value,
+        usage: Option<Usage>,
+    ) -> (CachedResponse, usize) {
+        let body_str = serde_json::to_string(&body).unwrap_or_default();
+        // Key + serialized body (capacity: spare heap is retained
+        // too) + node/map/allocator overhead.
+        let approx_bytes = key
+            .len()
+            .saturating_add(body_str.capacity())
+            .saturating_add(ENTRY_OVERHEAD_BYTES);
+        let item = CachedResponse {
+            body: body_str,
+            usage,
+            created_at: Instant::now(),
+            approx_bytes,
+        };
+        (item, approx_bytes)
+    }
+
+    /// Insert or update a cached response, unconditionally
+    /// (a racing purge does not discard it — that guard is
+    /// [`Self::put_if_generation`]'s contract, for request
+    /// completions). Returns whether the entry was stored.
+    pub fn put(&self, key: String, body: serde_json::Value, usage: Option<Usage>) -> bool {
+        let (item, approx_bytes) = Self::response_item(&key, body, usage);
+        self.inner
+            .lock()
+            .json
+            .put(key, item, approx_bytes, &self.evictions)
     }
 
     /// Insert only if no purge has landed since `generation`
-    /// was captured. Returns whether the entry was stored.
+    /// was captured. Returns whether the entry was stored —
+    /// false on a purge race and on an oversized body alike.
     pub fn put_if_generation(
         &self,
         generation: u64,
@@ -452,21 +552,12 @@ impl PromptCache {
         body: serde_json::Value,
         usage: Option<Usage>,
     ) -> bool {
-        let body_str = serde_json::to_string(&body).unwrap_or_default();
-        // Key + serialized body + node/map/allocator overhead.
-        let approx_bytes = key.len() + body_str.len() + ENTRY_OVERHEAD_BYTES;
-        let item = CachedResponse {
-            body: body_str,
-            usage,
-            created_at: Instant::now(),
-            approx_bytes,
-        };
+        let (item, approx_bytes) = Self::response_item(&key, body, usage);
         let mut g = self.inner.lock();
         if g.generation != generation {
             return false;
         }
-        g.json.put(key, item, approx_bytes, &self.evictions);
-        true
+        g.json.put(key, item, approx_bytes, &self.evictions)
     }
 
     /// Retrieve a cached SSE stream if present and unexpired.
@@ -482,10 +573,37 @@ impl PromptCache {
         }
     }
 
-    /// Cache a clean, completed SSE stream.
-    pub fn put_stream(&self, key: String, frames: Vec<Vec<u8>>, usage: Option<Usage>) {
-        let generation = self.generation();
-        self.put_stream_if_generation(generation, key, frames, usage);
+    fn stream_item(key: &str, frames: Vec<Vec<u8>>, usage: Option<Usage>) -> (CachedStream, usize) {
+        // Capacity, not length: a frame Vec's spare capacity is
+        // heap the cache retains, and counting only len let one
+        // entry hold far more than its accounted bytes. The
+        // outer Vec's spare slots count the same way.
+        let frame_bytes: usize = frames
+            .iter()
+            .map(|f| f.capacity())
+            .fold(0usize, usize::saturating_add);
+        let approx_bytes = key
+            .len()
+            .saturating_add(frame_bytes)
+            .saturating_add(frames.capacity().saturating_mul(size_of::<Vec<u8>>()))
+            .saturating_add(ENTRY_OVERHEAD_BYTES);
+        let item = CachedStream {
+            frames,
+            usage,
+            created_at: Instant::now(),
+            approx_bytes,
+        };
+        (item, approx_bytes)
+    }
+
+    /// Cache a clean, completed SSE stream, unconditionally
+    /// (see [`Self::put`]). Returns whether it was stored.
+    pub fn put_stream(&self, key: String, frames: Vec<Vec<u8>>, usage: Option<Usage>) -> bool {
+        let (item, approx_bytes) = Self::stream_item(&key, frames, usage);
+        self.inner
+            .lock()
+            .stream
+            .put(key, item, approx_bytes, &self.evictions)
     }
 
     /// Stream twin of [`Self::put_if_generation`].
@@ -496,21 +614,12 @@ impl PromptCache {
         frames: Vec<Vec<u8>>,
         usage: Option<Usage>,
     ) -> bool {
-        let frame_bytes: usize = frames.iter().map(|f| f.len()).sum();
-        // Per-frame Vec header + allocator rounding, plus entry overhead.
-        let approx_bytes = key.len() + frame_bytes + frames.len() * 32 + ENTRY_OVERHEAD_BYTES;
-        let item = CachedStream {
-            frames,
-            usage,
-            created_at: Instant::now(),
-            approx_bytes,
-        };
+        let (item, approx_bytes) = Self::stream_item(&key, frames, usage);
         let mut g = self.inner.lock();
         if g.generation != generation {
             return false;
         }
-        g.stream.put(key, item, approx_bytes, &self.evictions);
-        true
+        g.stream.put(key, item, approx_bytes, &self.evictions)
     }
 
     /// Clear all cached items (both non-streaming and streaming)
@@ -523,9 +632,14 @@ impl PromptCache {
         g.stream.clear();
     }
 
-    /// Collect current cache statistics.
+    /// Collect current cache statistics. Sweeps expired
+    /// entries first (throttled, see `PRUNE_INTERVAL`) so the
+    /// counts never include entries already past TTL that
+    /// nobody happened to access again.
     pub fn stats(&self) -> CacheStats {
-        let g = self.inner.lock();
+        let mut g = self.inner.lock();
+        g.json.prune_expired(&self.evictions);
+        g.stream.prune_expired(&self.evictions);
         let g1 = &g.json;
         let g2 = &g.stream;
         let hits = self.hits.load(Ordering::Relaxed);
@@ -542,8 +656,10 @@ impl PromptCache {
             misses,
             evictions: self.evictions.load(Ordering::Relaxed),
             stream_hits: self.stream_hits.load(Ordering::Relaxed),
-            memory_bytes: g1.current_memory_bytes + g2.current_memory_bytes,
-            max_memory_bytes: g1.max_memory_bytes + g2.max_memory_bytes,
+            memory_bytes: g1
+                .current_memory_bytes
+                .saturating_add(g2.current_memory_bytes),
+            max_memory_bytes: g1.max_memory_bytes.saturating_add(g2.max_memory_bytes),
             cached_prompts: g1.map.len(),
             cached_streams: g2.map.len(),
             hit_rate,
@@ -609,10 +725,10 @@ mod tests {
             "messages": [{"role":"user","content":"hi"}],
             "max_tokens": 5
         });
-        let k_base = compute_request_cache_key("m", &base);
+        let k_base = compute_request_cache_key("m", "m", &base);
 
         // Identical body -> identical key.
-        assert_eq!(k_base, compute_request_cache_key("m", &base.clone()));
+        assert_eq!(k_base, compute_request_cache_key("m", "m", &base.clone()));
 
         // Each response-shaping field changes the key.
         let variants = [
@@ -627,7 +743,7 @@ mod tests {
         for v in variants {
             assert_ne!(
                 k_base,
-                compute_request_cache_key("m", &v),
+                compute_request_cache_key("m", "m", &v),
                 "field must affect key: {v}"
             );
         }
@@ -636,8 +752,8 @@ mod tests {
         let a = serde_json::json!({"messages":[{"role":"user","content":"hi"}],"temperature":0.2,"top_p":0.9});
         let b = serde_json::json!({"top_p":0.9,"temperature":0.2,"messages":[{"content":"hi","role":"user"}]});
         assert_eq!(
-            compute_request_cache_key("m", &a),
-            compute_request_cache_key("m", &b)
+            compute_request_cache_key("m", "m", &a),
+            compute_request_cache_key("m", "m", &b)
         );
     }
 
@@ -651,23 +767,23 @@ mod tests {
         let low = serde_json::json!({"messages": msgs, "reasoning_effort": "low"});
         let high = serde_json::json!({"messages": msgs, "reasoning_effort": "high"});
         assert_ne!(
-            compute_request_cache_key("m", &low),
-            compute_request_cache_key("m", &high),
+            compute_request_cache_key("m", "m", &low),
+            compute_request_cache_key("m", "m", &high),
             "reasoning_effort must affect the cache key"
         );
         let plain = serde_json::json!({"messages": msgs});
         let with_logprobs =
             serde_json::json!({"messages": msgs, "logprobs": true, "top_logprobs": 3});
         assert_ne!(
-            compute_request_cache_key("m", &plain),
-            compute_request_cache_key("m", &with_logprobs),
+            compute_request_cache_key("m", "m", &plain),
+            compute_request_cache_key("m", "m", &with_logprobs),
             "logprobs must affect the cache key"
         );
         let serial = serde_json::json!({"messages": msgs, "parallel_tool_calls": true});
         let parallel = serde_json::json!({"messages": msgs, "parallel_tool_calls": false});
         assert_ne!(
-            compute_request_cache_key("m", &serial),
-            compute_request_cache_key("m", &parallel),
+            compute_request_cache_key("m", "m", &serial),
+            compute_request_cache_key("m", "m", &parallel),
             "parallel_tool_calls must affect the cache key"
         );
     }
@@ -886,7 +1002,7 @@ mod tests {
             "model": "m",
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let k_base = compute_request_cache_key("m", &base);
+        let k_base = compute_request_cache_key("m", "m", &base);
         let shaping_variants = [
             serde_json::json!({"modalities": ["text", "audio"]}),
             serde_json::json!({"audio": {"voice": "alloy", "format": "mp3"}}),
@@ -911,7 +1027,7 @@ mod tests {
             }
             assert_ne!(
                 k_base,
-                compute_request_cache_key("m", &variant),
+                compute_request_cache_key("m", "m", &variant),
                 "field must affect key: {extra}"
             );
         }
@@ -922,8 +1038,8 @@ mod tests {
         let mut with_usage = base.clone();
         with_usage["stream_options"] = serde_json::json!({"include_usage": true});
         assert_ne!(
-            compute_request_cache_key("m", &no_usage),
-            compute_request_cache_key("m", &with_usage)
+            compute_request_cache_key("m", "m", &no_usage),
+            compute_request_cache_key("m", "m", &with_usage)
         );
 
         // Cosmetic / identity-only fields do not shape the answer:
@@ -945,7 +1061,7 @@ mod tests {
             }
             assert_eq!(
                 k_base,
-                compute_request_cache_key("m", &variant),
+                compute_request_cache_key("m", "m", &variant),
                 "cosmetic field must not affect key: {extra}"
             );
         }
@@ -957,22 +1073,150 @@ mod tests {
         let absent = serde_json::json!({"messages": msgs});
         let null_temp = serde_json::json!({"messages": msgs, "temperature": null});
         assert_ne!(
-            compute_request_cache_key("m", &absent),
-            compute_request_cache_key("m", &null_temp),
+            compute_request_cache_key("m", "m", &absent),
+            compute_request_cache_key("m", "m", &null_temp),
             "absent field and explicit null must not collide"
         );
         let low = serde_json::json!({"messages": msgs, "verbosity": "low"});
         let high = serde_json::json!({"messages": msgs, "verbosity": "high"});
         assert_ne!(
-            compute_request_cache_key("m", &low),
-            compute_request_cache_key("m", &high),
+            compute_request_cache_key("m", "m", &low),
+            compute_request_cache_key("m", "m", &high),
             "verbosity must affect the cache key"
         );
         let reasoning = serde_json::json!({"messages": msgs, "reasoning": {"effort": "high"}});
         assert_ne!(
-            compute_request_cache_key("m", &absent),
-            compute_request_cache_key("m", &reasoning),
+            compute_request_cache_key("m", "m", &absent),
+            compute_request_cache_key("m", "m", &reasoning),
             "reasoning object must affect the cache key"
         );
+    }
+
+    #[test]
+    fn cross_surface_key_must_distinguish_model_echo() {
+        // Anthropic route: alias "claude-x" -> effective "prov/m";
+        // the translated+mutated body carries model="prov/m" and
+        // the cached OpenAI body echoes "claude-x". An OpenAI
+        // client asking for "prov/m" directly with the same
+        // messages/max_tokens produces the identical body — if
+        // the keys collide it is served model="claude-x" verbatim.
+        let body = serde_json::json!({
+            "model": "prov/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 100
+        });
+        let anthropic_key = compute_request_cache_key("prov/m", "claude-x", &body);
+        let openai_key = compute_request_cache_key("prov/m", "prov/m", &body);
+        assert_ne!(
+            anthropic_key, openai_key,
+            "entries echoing different model names must not share a key"
+        );
+        // Same effective model AND same echo still shares across
+        // surfaces (the Anthropic hit re-echoes the requested
+        // name during translation, so sharing is sound there).
+        assert_eq!(
+            anthropic_key,
+            compute_request_cache_key("prov/m", "claude-x", &body)
+        );
+    }
+
+    #[test]
+    fn oversized_put_reports_not_stored() {
+        // put_if_generation documents "returns whether the entry
+        // was stored" — an oversized body is dropped by the LRU,
+        // so it must report false, not true.
+        let cache = PromptCache::new(1400, Duration::from_secs(60));
+        let generation = cache.generation();
+        assert!(!cache.put_if_generation(
+            generation,
+            "k".into(),
+            test_body(&"x".repeat(1000)),
+            None
+        ));
+        assert!(cache.get("k").is_none());
+        // Stream twin: stream partition is 350 bytes here.
+        assert!(!cache.put_stream_if_generation(
+            generation,
+            "s".into(),
+            vec![vec![b'x'; 1000]],
+            None
+        ));
+        assert!(cache.get_stream("s").is_none());
+    }
+
+    #[test]
+    fn huge_capacity_does_not_overflow() {
+        // (max * 3) / 4 overflows for max > usize::MAX / 3:
+        // panic in debug, a wrapped tiny capacity in release.
+        let cache = PromptCache::new(usize::MAX, Duration::from_secs(60));
+        assert_eq!(cache.stats().max_memory_bytes, usize::MAX);
+    }
+
+    #[test]
+    fn legacy_key_temperature_is_exact() {
+        // "{:.4}" formatting collapsed distinct temperatures
+        // onto one key: a 0.70004 answer replayed for 0.70001.
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        assert_ne!(
+            compute_simple_cache_key("m", Some(0.70001), &msgs),
+            compute_simple_cache_key("m", Some(0.70004), &msgs),
+            "distinct temperatures must not share a legacy key"
+        );
+        assert_ne!(
+            compute_cache_key("m", None, Some(0.90001), None, &msgs),
+            compute_cache_key("m", None, Some(0.90004), None, &msgs),
+            "distinct top_p values must not share a legacy key"
+        );
+    }
+
+    #[test]
+    fn stream_frame_spare_capacity_is_accounted() {
+        // A frame Vec with 100 KiB of spare capacity retains
+        // that heap while cached; accounting only its length
+        // lets one entry blow past the stream partition.
+        let cache = PromptCache::new(8192, Duration::from_secs(60));
+        let mut frame = Vec::with_capacity(100 * 1024);
+        frame.extend_from_slice(b"data: x\n\n");
+        cache.put_stream("s".into(), vec![frame], None);
+        assert!(
+            cache.get_stream("s").is_none(),
+            "frame spare capacity must count against the memory cap"
+        );
+        assert_eq!(cache.stats().memory_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn expired_promoted_entry_is_evicted_before_live_tail() {
+        // k1 is promoted (head) then expires while k2/k3 (tail
+        // side) are still live. A pressured put must reclaim
+        // the expired entry, not evict a live one and keep
+        // serving memory to a dead entry.
+        let cache = PromptCache::new(2700, Duration::from_millis(300));
+        cache.put("k1".into(), test_body("one"), None);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        cache.put("k2".into(), test_body("two"), None);
+        cache.put("k3".into(), test_body("three"), None);
+        assert!(cache.get("k1").is_some(), "promote k1 to head");
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        // k1 age ~320ms (expired), k2/k3 age ~160ms (live).
+        cache.put("k4".into(), test_body("four"), None);
+        assert!(cache.get("k1").is_none(), "expired entry is gone");
+        assert!(cache.get("k2").is_some(), "live tail entry survives");
+        assert!(cache.get("k3").is_some(), "live entry survives");
+        assert!(cache.get("k4").is_some());
+    }
+
+    #[tokio::test]
+    async fn stats_do_not_count_expired_entries() {
+        // Expired entries nobody accesses must not inflate the
+        // dashboard's cached_prompts / memory_bytes forever.
+        let cache = PromptCache::new(1024 * 1024, Duration::from_millis(40));
+        cache.put("k".into(), test_body("soon dead"), None);
+        cache.put_stream("s".into(), vec![b"frame".to_vec()], None);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let stats = cache.stats();
+        assert_eq!(stats.cached_prompts, 0);
+        assert_eq!(stats.cached_streams, 0);
+        assert_eq!(stats.memory_bytes, 0);
     }
 }

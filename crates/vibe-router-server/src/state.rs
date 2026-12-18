@@ -943,7 +943,9 @@ impl AppState {
         let connections = ConcurrencyGate::new(effective_max_connections(cfg, &hardware_profile));
         warn_if_connection_cap_starves(cfg, &hardware_profile);
         let cache = Arc::new(vibe_router_cache::PromptCache::new(
-            cache_mb * 1024 * 1024,
+            // Saturate: an absurd max_memory_mb must not wrap
+            // into a tiny cache (or panic in debug builds).
+            cache_mb.saturating_mul(1024 * 1024),
             Duration::from_secs(cfg.cache.ttl_seconds),
         ));
 
@@ -1946,6 +1948,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.cache.stats().max_memory_bytes, 64 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn huge_cache_capacity_saturates_instead_of_overflowing() {
+        // max_memory_mb * 1024 * 1024 overflowed for absurd
+        // TOML values: panic in debug, wrapped tiny cache in
+        // release. It must saturate, never wrap.
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.cache.max_memory_mb = Some(usize::MAX / 2);
+        c.router.cache = c.cache.clone();
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert_eq!(state.cache.stats().max_memory_bytes, usize::MAX);
     }
 
     #[tokio::test]

@@ -529,16 +529,25 @@ impl Registry {
         let data = self.inner.read();
         let aliases = self.aliases.read();
         let runtime_combos = self.runtime.read();
+        // Every field is length-prefixed: space/comma/newline
+        // joins let distinct identities fingerprint identically
+        // (combo ["a,b", "c"] vs ["a", "b,c"]), which would skip
+        // the cache purge an identity change requires.
+        fn field(out: &mut String, value: &str) {
+            out.push_str(&value.len().to_string());
+            out.push(':');
+            out.push_str(value);
+            out.push('\n');
+        }
         let mut out = String::new();
         let mut provider_ids: Vec<&String> = data.providers.keys().collect();
         provider_ids.sort();
         for id in provider_ids {
             let p = &data.providers[id];
-            out.push_str(&format!(
-                "provider {id} {} {}\n",
-                p.transport.base_url,
-                p.transport.format.as_str()
-            ));
+            field(&mut out, "provider");
+            field(&mut out, id);
+            field(&mut out, &p.transport.base_url);
+            field(&mut out, p.transport.format.as_str());
         }
         // File combos merged with runtime combos (runtime wins) —
         // the non-generated combo surface. Auto-combos live only in
@@ -553,12 +562,19 @@ impl Registry {
         let mut combo_names: Vec<&String> = combos.keys().copied().collect();
         combo_names.sort();
         for name in combo_names {
-            out.push_str(&format!("combo {name} {}\n", combos[name].models.join(",")));
+            field(&mut out, "combo");
+            field(&mut out, name);
+            field(&mut out, &combos[name].models.len().to_string());
+            for model in &combos[name].models {
+                field(&mut out, model);
+            }
         }
         let mut alias_names: Vec<&String> = aliases.keys().collect();
         alias_names.sort();
         for alias in alias_names {
-            out.push_str(&format!("alias {alias} {}\n", aliases[alias]));
+            field(&mut out, "alias");
+            field(&mut out, alias);
+            field(&mut out, &aliases[alias]);
         }
         out
     }
@@ -1649,6 +1665,36 @@ mod tests {
             r.identity_fingerprint(),
             "provider base_url change is an identity change"
         );
+    }
+
+    #[test]
+    fn identity_fingerprint_delimiters_cannot_collide() {
+        // The fingerprint gates the prompt-cache purge. Joining
+        // combo members with "," makes ["a,b", "c"] and
+        // ["a", "b,c"] fingerprint identically, so swapping one
+        // routing identity for the other would keep serving
+        // answers cached under the old members.
+        let combo = |models: Vec<&str>| {
+            Registry::from_config(&cfg(
+                vec![],
+                vec![ComboConfig {
+                    name: "chain".into(),
+                    description: None,
+                    models: models.into_iter().map(str::to_string).collect(),
+                }],
+            ))
+            .identity_fingerprint()
+        };
+        assert_ne!(combo(vec!["a,b", "c"]), combo(vec!["a", "b,c"]));
+        // Same for the space/newline-joined provider and alias
+        // lines: an alias target containing a newline plus a
+        // forged second line must not equal two real aliases.
+        let one = Registry::from_config(&cfg(vec![], vec![]));
+        one.set_alias("x", "a/m\nalias y b/m");
+        let two = Registry::from_config(&cfg(vec![], vec![]));
+        two.set_alias("x", "a/m");
+        two.set_alias("y", "b/m");
+        assert_ne!(one.identity_fingerprint(), two.identity_fingerprint());
     }
 
     #[test]

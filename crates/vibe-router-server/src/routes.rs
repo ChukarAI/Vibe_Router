@@ -597,6 +597,7 @@ pub async fn chat_completions(
     let cache_key = if !streaming && state.cache_enabled() && !is_retry {
         Some(vibe_router_cache::compute_request_cache_key(
             &effective_model,
+            &requested_model,
             &body,
         ))
     } else {
@@ -607,6 +608,7 @@ pub async fn chat_completions(
         if streaming && state.cache_enabled() && state.stream_cache_enabled() && !is_retry {
             Some(vibe_router_cache::compute_request_cache_key(
                 &effective_model,
+                &requested_model,
                 &body,
             ))
         } else {
@@ -1004,6 +1006,7 @@ pub async fn anthropic_messages(
     let cache_key = if !streaming && state.cache_enabled() && !is_retry {
         Some(vibe_router_cache::compute_request_cache_key(
             &effective_model,
+            &requested_model,
             &routed_body,
         ))
     } else {
