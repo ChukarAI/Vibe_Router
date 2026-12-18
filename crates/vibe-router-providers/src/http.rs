@@ -35,7 +35,7 @@
 //! fail over on. Following one would re-send the body and any
 //! custom-header credentials to a host the SSRF check never vetted.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -93,11 +93,57 @@ const MAX_UPSTREAM_ERROR_BYTES: usize = 64 * 1024;
 /// not stall the request indefinitely.
 const DNS_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Bounds on the transport's retained caches. Proxy URLs and
+/// provider ids are operator/feed-controlled strings; without a
+/// cap, a feed minting distinct proxy URLs (each retaining a
+/// reqwest client with its connection pool) or provider ids grew
+/// both caches for the life of the process. 64 proxy clients is
+/// far beyond any real proxy pool; eviction is least-recently-used
+/// and only drops the cached pool — in-flight requests hold their
+/// own client clone, and the next use rebuilds. The warned set
+/// clears at its cap: the worst case is one repeated warning per
+/// provider.
+const MAX_PROXY_CLIENTS: usize = 64;
+const MAX_WARNED_KEYLESS: usize = 1024;
+
+/// Per-proxy-URL clients with LRU eviction order (front = least
+/// recently used). `order` and `clients` always hold the same keys.
+#[derive(Default)]
+struct ProxyClientCache {
+    clients: HashMap<String, reqwest::Client>,
+    order: VecDeque<String>,
+}
+
+impl ProxyClientCache {
+    fn get(&mut self, url: &str) -> Option<reqwest::Client> {
+        let client = self.clients.get(url)?.clone();
+        // Mark most-recently-used. The cache is capped at
+        // MAX_PROXY_CLIENTS, so the linear scan is trivial.
+        self.order.retain(|u| u != url);
+        self.order.push_back(url.to_string());
+        Some(client)
+    }
+
+    fn insert(&mut self, url: String, client: reqwest::Client) {
+        if self.clients.insert(url.clone(), client).is_none() {
+            self.order.push_back(url);
+        }
+        while self.clients.len() > MAX_PROXY_CLIENTS {
+            match self.order.pop_front() {
+                Some(evicted) => {
+                    self.clients.remove(&evicted);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 pub struct HttpUpstream {
     client: reqwest::Client,
     registry: Arc<Registry>,
     /// Per-proxy-URL clients (reqwest binds a proxy at client build time).
-    proxy_clients: Mutex<HashMap<String, reqwest::Client>>,
+    proxy_clients: Mutex<ProxyClientCache>,
     /// Health tracker that receives provider-reported rate limits
     /// (`ObservedLimit`) and proactive pacing cooldowns. Optional so the
     /// transport stays usable standalone (tests, tooling).
@@ -122,7 +168,7 @@ impl HttpUpstream {
         Self {
             client,
             registry,
-            proxy_clients: Mutex::new(HashMap::new()),
+            proxy_clients: Mutex::new(ProxyClientCache::default()),
             health: None,
             allow_local_upstreams: false,
             warned_keyless: Mutex::new(HashSet::new()),
@@ -236,7 +282,7 @@ impl HttpUpstream {
     fn client_for_proxy(&self, url: &str) -> reqwest::Client {
         let mut cache = self.proxy_clients.lock();
         if let Some(c) = cache.get(url) {
-            return c.clone();
+            return c;
         }
         let redacted = redact_proxy_url(url);
         let proxy = match reqwest::Proxy::all(url) {
@@ -409,6 +455,11 @@ impl HttpUpstream {
     /// keyless setup from a pool that lost its keys.
     fn warn_keyless_once(&self, provider_id: &str) {
         let mut warned = self.warned_keyless.lock();
+        if !warned.contains(provider_id) && warned.len() >= MAX_WARNED_KEYLESS {
+            // Bounded retention (see MAX_WARNED_KEYLESS): clearing
+            // costs at most one repeated warning per provider.
+            warned.clear();
+        }
         if warned.insert(provider_id.to_string()) {
             tracing::warn!(
                 provider = %provider_id,
@@ -2155,6 +2206,67 @@ mod tests {
             forward(&tx, "chunk".into(), deadline).await,
             Err(ForwardError::Abandoned)
         ));
+    }
+
+    #[test]
+    fn proxy_client_cache_is_lru_bounded() {
+        // Distinct proxy URLs (feed/operator-controlled) must not
+        // retain a client pool each without bound.
+        let upstream = HttpUpstream::new(Arc::new(Registry::from_config(
+            &vibe_router_config::AppConfig::minimal(),
+        )));
+        for i in 0..(MAX_PROXY_CLIENTS + 10) {
+            upstream.client_for_proxy(&format!("http://127.0.0.1:{}", 20000 + i));
+        }
+        {
+            let cache = upstream.proxy_clients.lock();
+            assert_eq!(cache.clients.len(), MAX_PROXY_CLIENTS);
+            assert_eq!(cache.order.len(), MAX_PROXY_CLIENTS);
+            assert!(
+                !cache.clients.contains_key("http://127.0.0.1:20000"),
+                "least recently used evicted"
+            );
+            assert!(
+                cache.clients.contains_key(&format!(
+                    "http://127.0.0.1:{}",
+                    20000 + MAX_PROXY_CLIENTS + 9
+                )),
+                "most recent retained"
+            );
+        }
+        // A hit refreshes recency: the oldest survivor survives the
+        // next insert, the next-oldest goes instead.
+        let oldest_survivor = format!("http://127.0.0.1:{}", 20000 + 10);
+        let next_oldest = format!("http://127.0.0.1:{}", 20000 + 11);
+        upstream.client_for_proxy(&oldest_survivor);
+        upstream.client_for_proxy("http://127.0.0.1:29999");
+        let cache = upstream.proxy_clients.lock();
+        assert_eq!(cache.clients.len(), MAX_PROXY_CLIENTS);
+        assert!(
+            cache.clients.contains_key(&oldest_survivor),
+            "hit refreshed"
+        );
+        assert!(!cache.clients.contains_key(&next_oldest), "LRU evicted");
+    }
+
+    #[test]
+    fn warned_keyless_is_bounded() {
+        let upstream = HttpUpstream::new(Arc::new(Registry::from_config(
+            &vibe_router_config::AppConfig::minimal(),
+        )));
+        for i in 0..(MAX_WARNED_KEYLESS + 10) {
+            upstream.warn_keyless_once(&format!("provider-{i}"));
+        }
+        let warned = upstream.warned_keyless.lock();
+        assert!(
+            warned.len() <= MAX_WARNED_KEYLESS,
+            "warned set bounded: {}",
+            warned.len()
+        );
+        assert!(
+            warned.contains(&format!("provider-{}", MAX_WARNED_KEYLESS + 9)),
+            "most recent warning retained"
+        );
     }
 
     #[test]

@@ -706,11 +706,24 @@ impl Registry {
 
     /// True when stats have been fed and are within
     /// [`MEASURED_STATS_MAX_AGE`]. Never-fed and expired both read
-    /// as "no samples", never as "bad".
+    /// as "no samples", never as "bad". Expired stats are also
+    /// dropped, not just ignored: the map's keys are model names
+    /// from usage rows, and retaining them after the feed stops
+    /// pins them for the process lifetime. The clear runs under
+    /// the `measured_refreshed` write lock so it cannot race a
+    /// refresh: a refresh stamps that lock before writing the
+    /// map, so either the stamp is already fresh here (no clear)
+    /// or the refresh's map write lands after this clear.
     fn measured_stats_fresh(&self) -> bool {
-        self.measured_refreshed
-            .read()
-            .is_some_and(|t| t.elapsed() <= MEASURED_STATS_MAX_AGE)
+        let refreshed = self.measured_refreshed.write();
+        let fresh = refreshed.is_some_and(|t| t.elapsed() <= MEASURED_STATS_MAX_AGE);
+        if !fresh {
+            let mut measured = self.measured.write();
+            if !measured.is_empty() {
+                *measured = HashMap::new();
+            }
+        }
+        fresh
     }
 
     /// Overlay catalog-advertised models onto an existing provider WITHOUT
@@ -2383,6 +2396,10 @@ mod tests {
         assert!(
             r.measured_stats("b/deepseek-chat").is_none(),
             "stale stats are absent for latency ordering"
+        );
+        assert!(
+            r.measured.read().is_empty(),
+            "expired stats are dropped, not retained for the process lifetime"
         );
         r.remerge();
         assert_eq!(

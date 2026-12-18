@@ -682,20 +682,66 @@ impl SqliteStore {
     /// `provider/model` key and, when the client addressed something
     /// else (a combo or alias), to that requested id as well — the
     /// combo aggregate is then the measured outcome of combo-addressed
-    /// requests, including failover latency.
+    /// requests, including failover latency. Aggregation is grouped
+    /// in SQL (see `model_aggregates_sql`): memory is O(distinct
+    /// keys), with exact success latencies only under
+    /// `EXACT_LATENCY_MAX_ROWS` total samples and the fixed-bucket
+    /// histogram beyond — the same discipline as
+    /// `usage_metrics_conn`, instead of loading every row in the
+    /// window plus a latency vector per key.
     async fn model_usage_aggregates(
         &self,
         window: Duration,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
         let cutoff = now_secs().saturating_sub(window.as_secs() as i64);
-        let rows: Vec<(String, String, String, i64, i64)> = {
-            let conn = self.conn.lock();
+        // One lock across both queries: the exact-latency pass is
+        // sized from the grouped pass, and a writer slipping rows
+        // between them would break that bound.
+        let conn = self.conn.lock();
+        // Grouped in SQL: one row per distinct key crosses into
+        // Rust, never every usage row in the window. Counts and
+        // success counts are exact; success latencies ride the
+        // same fixed-bucket histogram as `usage_metrics_conn`.
+        let sql = model_aggregates_sql();
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        let mapped = stmt
+            .query_map([cutoff], |r| {
+                let mut hist = [0u64; 24];
+                for (i, bucket) in hist.iter_mut().enumerate() {
+                    *bucket = r.get::<_, i64>(3 + i)? as u64;
+                }
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    hist,
+                ))
+            })
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        let mut groups: Vec<(String, u64, u64, [u64; 24])> = Vec::new();
+        for row in mapped {
+            groups.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
+        }
+        drop(stmt);
+
+        // Exact p50 while the window's success samples (counted
+        // per key, so combo-addressed rows count twice — exactly
+        // the vectors the fold below builds) fit the same cap
+        // `usage_metrics_conn` uses; beyond it the histogram
+        // bucket bound stands, so a busy 24h window never
+        // materializes per-key latency vectors without bound.
+        let total_success_samples: u64 = groups.iter().map(|g| g.2).sum();
+        let mut exact: HashMap<String, Vec<u64>> = HashMap::new();
+        if total_success_samples > 0 && total_success_samples <= EXACT_LATENCY_MAX_ROWS {
             let mut stmt = conn
                 .prepare(
-                    "SELECT requested_model, served_model, provider, status, latency_ms
+                    "SELECT requested_model, served_model, provider, latency_ms
                      FROM usage
                      WHERE ts >= ?1 AND cached = 0
-                       AND (error_code IS NULL OR error_code != 'daily_budget_exceeded')",
+                       AND (error_code IS NULL OR error_code != 'daily_budget_exceeded')
+                       AND status BETWEEN 200 AND 299",
                 )
                 .map_err(|e| BackendError::Query(e.to_string()))?;
             let mapped = stmt
@@ -705,55 +751,40 @@ impl SqliteStore {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
                     ))
                 })
                 .map_err(|e| BackendError::Query(e.to_string()))?;
-            let mut out = Vec::new();
+            // Streaming fold: rows are consumed one at a time and
+            // only the (cap-bounded) latency samples are kept.
             for row in mapped {
-                out.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
-            }
-            out
-        };
-
-        #[derive(Default)]
-        struct Acc {
-            samples: u64,
-            successes: u64,
-            success_latencies: Vec<u64>,
-        }
-        let mut accs: HashMap<String, Acc> = HashMap::new();
-        for (requested, served, provider, status, latency_ms) in rows {
-            let served_key = if provider.is_empty() || served.starts_with(&format!("{provider}/")) {
-                served
-            } else {
-                format!("{provider}/{served}")
-            };
-            let mut keys = vec![served_key];
-            if !requested.is_empty() && requested != keys[0] {
-                keys.push(requested);
-            }
-            for key in keys {
-                let acc = accs.entry(key).or_default();
-                acc.samples += 1;
-                if (200..300).contains(&status) {
-                    acc.successes += 1;
-                    acc.success_latencies.push(latency_ms.max(0) as u64);
+                let (requested, served, provider, latency_ms) =
+                    row.map_err(|e| BackendError::Query(e.to_string()))?;
+                let latency = latency_ms.max(0) as u64;
+                let served_key = served_aggregate_key(&provider, served);
+                if !requested.is_empty() && requested != served_key {
+                    exact.entry(requested).or_default().push(latency);
                 }
+                exact.entry(served_key).or_default().push(latency);
             }
         }
 
-        Ok(accs
+        Ok(groups
             .into_iter()
-            .map(|(model, mut acc)| {
-                acc.success_latencies.sort_unstable();
+            .map(|(model, samples, successes, hist)| {
+                let latency_p50_ms = if successes == 0 {
+                    None
+                } else if let Some(latencies) = exact.get_mut(&model) {
+                    latencies.sort_unstable();
+                    Some(percentile(latencies, 0.50))
+                } else {
+                    Some(hist_percentile(&hist, successes, 0.50))
+                };
                 let aggregate = ModelUsageAggregate {
                     model: model.clone(),
-                    latency_p50_ms: (!acc.success_latencies.is_empty())
-                        .then(|| percentile(&acc.success_latencies, 0.50)),
-                    success_rate: acc.successes as f64 / acc.samples as f64,
-                    samples: acc.samples,
-                    success_samples: acc.successes,
+                    latency_p50_ms,
+                    success_rate: successes as f64 / samples as f64,
+                    samples,
+                    success_samples: successes,
                 };
                 (model, aggregate)
             })
@@ -2050,6 +2081,63 @@ fn latency_hist_raw_exprs() -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The served aggregate key for one usage row: `provider/model`,
+/// unless the provider is empty or the served id already carries
+/// the prefix. Mirrored in SQL by `model_aggregates_sql`; the two
+/// must agree or the exact-latency fold would key samples the
+/// grouped pass never counted.
+fn served_aggregate_key(provider: &str, served: String) -> String {
+    if provider.is_empty() || served.starts_with(&format!("{provider}/")) {
+        served
+    } else {
+        format!("{provider}/{served}")
+    }
+}
+
+/// Trailing-window per-model aggregates, grouped in SQL. Each
+/// qualifying row contributes to its served key and — when the
+/// client addressed something else (combo/alias) — to the
+/// requested id as a second key, via the `UNION ALL`. Column
+/// order is the contract `model_usage_aggregates` reads: key,
+/// samples, successes, then the 24 success-latency histogram
+/// buckets. `?1` is the window cutoff, bound once and reused.
+fn model_aggregates_sql() -> String {
+    let hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
+        .map(|bucket| {
+            format!(
+                "COALESCE(SUM(CASE WHEN status BETWEEN 200 AND 299 AND ({}) \
+                 THEN 1 ELSE 0 END), 0)",
+                latency_bucket_condition(bucket)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The qualifying rows with their served key derived once;
+    // used by both UNION arms.
+    let keyed = "SELECT requested_model, status, latency_ms,
+                        CASE WHEN provider = ''
+                                  OR substr(served_model, 1, length(provider) + 1)
+                                     = provider || '/'
+                             THEN served_model
+                             ELSE provider || '/' || served_model
+                        END AS served_key
+                 FROM usage
+                 WHERE ts >= ?1 AND cached = 0
+                   AND (error_code IS NULL
+                        OR error_code != 'daily_budget_exceeded')";
+    format!(
+        "SELECT k, COUNT(*),
+                COALESCE(SUM(status BETWEEN 200 AND 299), 0), {hist}
+         FROM (
+            SELECT served_key AS k, status, latency_ms FROM ({keyed})
+            UNION ALL
+            SELECT requested_model AS k, status, latency_ms FROM ({keyed})
+            WHERE requested_model != '' AND requested_model != served_key
+         )
+         GROUP BY k"
+    )
 }
 
 /// The metrics aggregate: one row of rollup sums + raw sums.
@@ -3702,6 +3790,118 @@ mod tests {
         assert_eq!(report.pruned_rows, 0);
         assert_eq!(store.get_usage_metrics().await.unwrap(), metrics_before);
         assert!(store.is_dirty(), "prune marks portable state dirty");
+    }
+
+    #[tokio::test]
+    async fn model_aggregates_grouped_keys_and_exact_p50() {
+        // Key derivation and exclusions, exact p50 under the cap:
+        // a combo-addressed row counts for both the served
+        // provider/model key and the requested combo id; an
+        // already-prefixed served id is not prefixed twice; an
+        // empty provider leaves the served id bare; cached and
+        // daily-budget rows are not upstream evidence.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let insert = |requested: &str,
+                      served: &str,
+                      provider: &str,
+                      status: i64,
+                      latency: i64,
+                      cached: i64,
+                      error_code: Option<&str>| {
+            store
+                .conn
+                .lock()
+                .execute(
+                    "INSERT INTO usage (ts, requested_model, served_model, provider, combo,
+                                        status, streamed, prompt_tokens, completion_tokens,
+                                        usage_estimated, latency_ms, failovers, cost_micros,
+                                        role, cached, error_code, unpriced)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, 0, 0, 0, 0, ?6, 0, 0, NULL, ?7, ?8, 0)",
+                    rusqlite::params![
+                        now, requested, served, provider, status, latency, cached, error_code
+                    ],
+                )
+                .unwrap();
+        };
+        // Combo-addressed success, served unprefixed.
+        insert("chain", "m1", "p1", 200, 123, 0, None);
+        // Direct success, served already prefixed; failure too.
+        insert("p1/m1", "p1/m1", "p1", 200, 223, 0, None);
+        insert("p1/m1", "p1/m1", "p1", 200, 323, 0, None);
+        insert("p1/m1", "p1/m1", "p1", 500, 999, 0, None);
+        // Empty provider: bare served key, no requested duplicate.
+        insert("bare", "bare", "", 200, 50, 0, None);
+        // Excluded rows.
+        insert("p1/m1", "p1/m1", "p1", 200, 1, 1, None);
+        insert(
+            "p1/m1",
+            "p1/m1",
+            "p1",
+            429,
+            1,
+            0,
+            Some("daily_budget_exceeded"),
+        );
+
+        let aggregates = store
+            .get_model_usage_aggregates(Duration::from_secs(24 * 60 * 60))
+            .await
+            .unwrap();
+        let served = &aggregates["p1/m1"];
+        assert_eq!(served.samples, 4);
+        assert_eq!(served.success_samples, 3);
+        assert_eq!(
+            served.latency_p50_ms,
+            Some(223),
+            "exact nearest-rank p50 of [123, 223, 323], not the 250 bucket bound"
+        );
+        let combo = &aggregates["chain"];
+        assert_eq!(combo.samples, 1);
+        assert_eq!(combo.latency_p50_ms, Some(123));
+        assert_eq!(aggregates["bare"].samples, 1);
+        assert_eq!(aggregates.len(), 3, "no double-prefixed or excluded keys");
+    }
+
+    #[tokio::test]
+    async fn model_aggregates_p50_uses_histogram_beyond_exact_cap() {
+        // Regression: the aggregate used to load every row in the
+        // window plus a latency vector per key, unbounded. Beyond
+        // EXACT_LATENCY_MAX_ROWS success samples the p50 comes
+        // from the fixed-bucket histogram (bucket bound), while
+        // counts stay exact.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let rows = EXACT_LATENCY_MAX_ROWS + 1;
+        store
+            .conn
+            .lock()
+            .execute(
+                "WITH RECURSIVE c(x) AS (
+                     SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?2
+                 )
+                 INSERT INTO usage (ts, requested_model, served_model, provider, combo,
+                                    status, streamed, prompt_tokens, completion_tokens,
+                                    usage_estimated, latency_ms, failovers, cost_micros,
+                                    role, cached, error_code, unpriced)
+                 SELECT ?1, 'p/m', 'p/m', 'p', NULL, 200, 0, 0, 0, 0, 123, 0, 0,
+                        NULL, 0, NULL, 0
+                 FROM c",
+                rusqlite::params![now, rows as i64],
+            )
+            .unwrap();
+        let aggregates = store
+            .get_model_usage_aggregates(Duration::from_secs(24 * 60 * 60))
+            .await
+            .unwrap();
+        let agg = &aggregates["p/m"];
+        assert_eq!(agg.samples, rows, "counts exact beyond the cap");
+        assert_eq!(agg.success_samples, rows);
+        assert_eq!(
+            agg.latency_p50_ms,
+            Some(150),
+            "123ms sits in the (100, 150] bucket once exact samples are capped"
+        );
     }
 
     #[tokio::test]

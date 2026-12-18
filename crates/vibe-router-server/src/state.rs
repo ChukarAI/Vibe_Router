@@ -1012,6 +1012,10 @@ impl AppState {
                 return Ok(cached.clone());
             }
         }
+        // Expired: drop the retained map before fetching, so a
+        // storage error (or a feed that stops) does not keep the
+        // last snapshot's keys alive for the process lifetime.
+        *slot = None;
         let fresh = self
             .backend
             .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
@@ -1039,6 +1043,9 @@ impl AppState {
                 return Ok((breakdown.clone(), *metrics));
             }
         }
+        // Expired: drop the retained breakdown before fetching
+        // (see `model_aggregates_cached`).
+        *slot = None;
         let breakdown = self
             .backend
             .get_cost_breakdown()
@@ -1064,6 +1071,7 @@ impl AppState {
                 return Ok(*totals);
             }
         }
+        *slot = None;
         self.sqlite.flush().await;
         let totals = self.store.totals().map_err(|e| e.to_string())?;
         *slot = Some((Instant::now(), totals));

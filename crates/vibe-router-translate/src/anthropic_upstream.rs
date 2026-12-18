@@ -18,7 +18,10 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::anthropic::{ensure_object_schema, reasoning_text};
+use crate::anthropic::{
+    ensure_object_schema, reasoning_text, MAX_TOOL_CALLS_PER_STREAM, MAX_TOOL_ID_BYTES,
+    MAX_TOOL_NAME_BYTES,
+};
 use crate::common::{base64_decode, copy_cache_control, effort_to_budget, history_tool_input};
 
 /// Convert an OpenAI chat-completions request to an Anthropic Messages request.
@@ -1032,15 +1035,38 @@ impl AnthropicToOpenAiStream {
                 let block = ev.get("content_block").cloned().unwrap_or(json!({}));
                 match block.get("type").and_then(Value::as_str).unwrap_or("") {
                     "tool_use" | "server_tool_use" => {
-                        self.saw_tool_use = true;
-                        let tool_idx = self.next_tool_index;
-                        self.next_tool_index += 1;
-                        self.tool_indices.insert(block_idx, tool_idx);
                         let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
                         let name = block
                             .get("name")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
+                        // Bound upstream-controlled tool state (see
+                        // MAX_TOOL_CALLS_PER_STREAM): distinct block
+                        // indices retained in `tool_indices`, and
+                        // id/name length. Exceeding a cap fails the
+                        // stream with an OpenAI error payload, the
+                        // same terminal shape as an upstream error
+                        // event, instead of growing the map.
+                        if id.len() > MAX_TOOL_ID_BYTES
+                            || name.len() > MAX_TOOL_NAME_BYTES
+                            || (!self.tool_indices.contains_key(&block_idx)
+                                && self.tool_indices.len() >= MAX_TOOL_CALLS_PER_STREAM)
+                        {
+                            self.finished = true;
+                            out.push(
+                                json!({"error": {
+                                    "message": "upstream exceeded the per-stream tool-call limit",
+                                    "type": "api_error",
+                                    "code": "api_error"
+                                }})
+                                .to_string(),
+                            );
+                            return out;
+                        }
+                        self.saw_tool_use = true;
+                        let tool_idx = self.next_tool_index;
+                        self.next_tool_index += 1;
+                        self.tool_indices.insert(block_idx, tool_idx);
                         // Some providers send the whole input in the
                         // block start with no deltas after it; that
                         // input is the arguments, not decoration.
@@ -1898,5 +1924,50 @@ mod tests {
         });
         let out = anthropic_to_openai_response(&only, "m");
         assert_eq!(out["choices"][0]["message"]["content"], "");
+    }
+
+    #[test]
+    fn stream_tool_block_caps_fail_cleanly() {
+        // Distinct tool_use block indices retained in tool_indices
+        // are capped; exceeding the cap emits the OpenAI error
+        // payload and terminates the stream.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let mut errored = false;
+        for i in 0..=MAX_TOOL_CALLS_PER_STREAM {
+            let ev = json!({"type": "content_block_start", "index": i,
+                            "content_block": {"type": "tool_use",
+                                              "id": format!("tu_{i}"), "name": "f",
+                                              "input": {}}})
+            .to_string();
+            let out = s.push(&ev);
+            if out.iter().any(|c| c.contains("\"error\"")) {
+                assert_eq!(
+                    i, MAX_TOOL_CALLS_PER_STREAM,
+                    "cap binds exactly at the limit"
+                );
+                errored = true;
+            }
+        }
+        assert!(errored, "stream failed at the tool-block cap");
+        assert!(s.tool_indices.len() <= MAX_TOOL_CALLS_PER_STREAM);
+        let ev = json!({"type": "content_block_start", "index": 9999,
+                        "content_block": {"type": "tool_use", "id": "tu_x",
+                                          "name": "f", "input": {}}})
+        .to_string();
+        assert!(s.push(&ev).is_empty(), "nothing after the terminal error");
+
+        // Oversized id/name fail the same way.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let ev = json!({"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "tool_use",
+                                          "id": "x".repeat(MAX_TOOL_ID_BYTES + 1),
+                                          "name": "f", "input": {}}})
+        .to_string();
+        let out = s.push(&ev);
+        assert!(
+            out.iter().any(|c| c.contains("\"error\"")),
+            "oversized id fails cleanly: {out:?}"
+        );
+        assert!(s.tool_indices.is_empty());
     }
 }

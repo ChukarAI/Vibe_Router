@@ -17,6 +17,23 @@ use crate::common::{
     base64_encode, budget_to_effort, copy_cache_control, parse_tool_arguments, ToolArguments,
 };
 
+/// Bounds on upstream-controlled tool-call state in one stream.
+/// A broken or hostile upstream could otherwise mint distinct
+/// tool calls (each retaining id/name/buffered arguments) for the
+/// life of the stream. Caps are generous against real traffic:
+/// parallel tool calls in one message number in the dozens, tool
+/// ids/names are short identifiers (MCP-namespaced names included),
+/// and argument text only buffers until a call's identity is
+/// stable — after that it streams through unbuffered, so the
+/// buffered caps only bind a provider that withholds identity
+/// while sending megabytes of arguments. Exceeding any cap fails
+/// the stream with an Anthropic `error` event instead of growing.
+pub(crate) const MAX_TOOL_CALLS_PER_STREAM: usize = 256;
+pub(crate) const MAX_TOOL_ID_BYTES: usize = 512;
+pub(crate) const MAX_TOOL_NAME_BYTES: usize = 512;
+const MAX_BUFFERED_ARGS_BYTES_PER_CALL: usize = 8 * 1024 * 1024;
+const MAX_BUFFERED_ARGS_BYTES_TOTAL: usize = 16 * 1024 * 1024;
+
 /// State tracker for Anthropic SSE stream generation.
 ///
 /// Anthropic streams a sequence of content blocks (thinking, text and
@@ -1317,7 +1334,10 @@ pub fn openai_chunk_to_anthropic_events(
         .and_then(Value::as_array)
     {
         for tc in tool_calls {
-            process_tool_delta(state, &mut out, tc);
+            if let Some(message) = process_tool_delta(state, &mut out, tc) {
+                out.extend(anthropic_stream_error_events(state, message));
+                return out;
+            }
         }
     }
 
@@ -1422,9 +1442,15 @@ fn is_new_call_id(existing: &str, incoming: &str) -> bool {
         && !existing.starts_with(incoming)
 }
 
-fn process_tool_delta(state: &mut AnthropicStreamState, out: &mut Vec<String>, tc: &Value) {
-    let key = tool_key(state, tc);
-    state.last_tool_key = Some(key);
+/// Merge one tool-call delta. Returns `Some(message)` when an
+/// upstream-controlled size cap (see `MAX_TOOL_CALLS_PER_STREAM`)
+/// is exceeded: the caller fails the stream with that error
+/// instead of retaining more state.
+fn process_tool_delta(
+    state: &mut AnthropicStreamState,
+    out: &mut Vec<String>,
+    tc: &Value,
+) -> Option<&'static str> {
     let func = tc.get("function");
     let incoming_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
     let incoming_name = func
@@ -1435,6 +1461,13 @@ fn process_tool_delta(state: &mut AnthropicStreamState, out: &mut Vec<String>, t
         .and_then(|f| f.get("arguments"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    // Length caps before `tool_key`: an index-less id becomes a
+    // `synthetic_keys` map key verbatim.
+    if incoming_id.len() > MAX_TOOL_ID_BYTES || incoming_name.len() > MAX_TOOL_NAME_BYTES {
+        return Some("upstream tool-call id/name exceeded the per-stream size limit");
+    }
+    let key = tool_key(state, tc);
+    state.last_tool_key = Some(key);
 
     // The same index reused for a new call (a fresh id): finalize
     // the old call — closing its block — before starting the new
@@ -1448,6 +1481,9 @@ fn process_tool_delta(state: &mut AnthropicStreamState, out: &mut Vec<String>, t
         }
     }
 
+    if !state.tool_calls.contains_key(&key) && state.tool_calls.len() >= MAX_TOOL_CALLS_PER_STREAM {
+        return Some("upstream exceeded the per-stream tool-call limit");
+    }
     if let std::collections::hash_map::Entry::Vacant(entry) = state.tool_calls.entry(key) {
         entry.insert(ToolCallState {
             id: String::new(),
@@ -1463,6 +1499,11 @@ fn process_tool_delta(state: &mut AnthropicStreamState, out: &mut Vec<String>, t
     let call = state.tool_calls.get_mut(&key).expect("just inserted");
     let merged_id = merge_identity_fragment(&call.id, incoming_id);
     let merged_name = merge_identity_fragment(&call.name, incoming_name);
+    // Identity fragments can each be under the cap while the
+    // merged identity grows past it.
+    if merged_id.len() > MAX_TOOL_ID_BYTES || merged_name.len() > MAX_TOOL_NAME_BYTES {
+        return Some("upstream tool-call id/name exceeded the per-stream size limit");
+    }
     let identity_changed = merged_id != call.id || merged_name != call.name;
     call.id = merged_id;
     call.name = merged_name;
@@ -1493,7 +1534,7 @@ fn process_tool_delta(state: &mut AnthropicStreamState, out: &mut Vec<String>, t
                 json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": args}}),
             ));
         }
-        return;
+        return None;
     }
     if opened {
         if identity_changed {
@@ -1514,12 +1555,23 @@ fn process_tool_delta(state: &mut AnthropicStreamState, out: &mut Vec<String>, t
                 json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": args}}),
             ));
         }
-        return;
+        return None;
     }
 
     // Not opened yet: buffer arguments until identity is complete
     // and stable, so a fragmented name / late id is whole in the
-    // `content_block_start`.
+    // `content_block_start`. Bounded per call and in total: a
+    // provider withholding identity cannot buffer without limit.
+    let buffered_total: usize = state
+        .tool_calls
+        .values()
+        .map(|c| c.buffered_args.len())
+        .sum();
+    if state.tool_calls[&key].buffered_args.len() + args.len() > MAX_BUFFERED_ARGS_BYTES_PER_CALL
+        || buffered_total + args.len() > MAX_BUFFERED_ARGS_BYTES_TOTAL
+    {
+        return Some("upstream tool-call arguments exceeded the per-stream buffer limit");
+    }
     state
         .tool_calls
         .get_mut(&key)
@@ -1530,6 +1582,7 @@ fn process_tool_delta(state: &mut AnthropicStreamState, out: &mut Vec<String>, t
         open_tool_block(state, out, key);
         emit_buffered_args(state, out, key);
     }
+    None
 }
 
 /// Open the Anthropic `tool_use` block for a call (closing whatever
@@ -2794,5 +2847,79 @@ mod tests {
         let blocks = back["messages"][0]["content"].as_array().unwrap();
         assert_eq!(blocks[0]["context"], "Q3 numbers");
         assert_eq!(blocks[1]["source"]["file_id"], "file_9");
+    }
+
+    #[test]
+    fn stream_tool_call_caps_fail_cleanly() {
+        // Distinct tool calls per stream are capped: the 257th
+        // distinct index fails the stream with an error event
+        // instead of retaining state, and the stream stays
+        // terminated afterwards.
+        let mut state = AnthropicStreamState::new("m");
+        let mut errored = false;
+        for i in 0..=MAX_TOOL_CALLS_PER_STREAM {
+            let chunk = json!({"choices": [{"delta": {"tool_calls": [
+                {"index": i, "id": format!("call_{i}"),
+                 "function": {"name": "f", "arguments": "{}"}}
+            ]}, "finish_reason": null}]})
+            .to_string();
+            let evs = openai_chunk_to_anthropic_events(&chunk, &mut state);
+            if evs.iter().any(|e| e.contains("event: error")) {
+                assert_eq!(
+                    i, MAX_TOOL_CALLS_PER_STREAM,
+                    "cap binds exactly at the limit"
+                );
+                errored = true;
+            }
+        }
+        assert!(errored, "stream failed at the tool-call cap");
+        assert!(state.errored && state.finished);
+        assert!(state.tool_calls.len() <= MAX_TOOL_CALLS_PER_STREAM);
+        let chunk =
+            json!({"choices": [{"delta": {"content": "late"}, "finish_reason": null}]}).to_string();
+        assert!(
+            openai_chunk_to_anthropic_events(&chunk, &mut state).is_empty(),
+            "nothing after the terminal error"
+        );
+
+        // Oversized id (which would become a synthetic_keys key)
+        // and oversized name fail the same way, before retention.
+        for tc in [
+            json!({"id": "x".repeat(MAX_TOOL_ID_BYTES + 1),
+                   "function": {"name": "f", "arguments": "{}"}}),
+            json!({"index": 0, "id": "c1",
+                   "function": {"name": "n".repeat(MAX_TOOL_NAME_BYTES + 1),
+                                "arguments": "{}"}}),
+        ] {
+            let mut state = AnthropicStreamState::new("m");
+            let chunk = json!({"choices": [{"delta": {"tool_calls": [tc]},
+                                            "finish_reason": null}]})
+            .to_string();
+            let evs = openai_chunk_to_anthropic_events(&chunk, &mut state);
+            assert!(
+                evs.iter().any(|e| e.contains("event: error")),
+                "oversized identity fails cleanly: {evs:?}"
+            );
+            assert!(state.synthetic_keys.is_empty(), "oversized id never keyed");
+        }
+
+        // Buffered arguments: identity withheld (no id/name) while
+        // argument text streams in — the per-call buffer cap fails
+        // the stream instead of buffering without bound.
+        let mut state = AnthropicStreamState::new("m");
+        let big = "a".repeat(MAX_BUFFERED_ARGS_BYTES_PER_CALL + 1);
+        let chunk = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": big}}
+        ]}, "finish_reason": null}]})
+        .to_string();
+        let evs = openai_chunk_to_anthropic_events(&chunk, &mut state);
+        assert!(
+            evs.iter().any(|e| e.contains("event: error")),
+            "buffer cap fails cleanly"
+        );
+        assert!(
+            state.tool_calls[&0].buffered_args.len() <= MAX_BUFFERED_ARGS_BYTES_PER_CALL,
+            "buffer never grew past the cap"
+        );
     }
 }
