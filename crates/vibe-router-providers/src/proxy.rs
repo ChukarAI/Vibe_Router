@@ -338,6 +338,207 @@ impl ProxyPool {
     }
 }
 
+/// Parse a `NO_PROXY`-style list into normalized entries: comma- or
+/// whitespace-separated, trimmed, lowercased, empties dropped. Entry
+/// forms honored by [`should_bypass_proxy`]: `*` (all hosts), a domain
+/// (`example.com` or `.example.com`, matching the domain and its
+/// subdomains), a literal IP (`127.0.0.1`, `::1`, `[::1]`), a CIDR
+/// range (`192.168.1.0/24`, `fd00::/8`), and any of the host forms
+/// with a `:port` suffix restricting the match to that port.
+pub fn parse_no_proxy_entries(raw: &str) -> Vec<String> {
+    raw.split([',', ' ', '\t'])
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+/// The operator's `NO_PROXY` / `no_proxy` entries (uppercase wins,
+/// matching reqwest's own `NoProxy::from_env` precedence). Read once
+/// per proxy-client build; a changed environment needs a restart,
+/// exactly like the system-proxy handling of the direct client.
+pub fn no_proxy_entries_from_env() -> Vec<String> {
+    match std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+        Ok(raw) => parse_no_proxy_entries(&raw),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Whether a request to `url` must bypass the forward proxy and go
+/// direct. Two reasons:
+///
+///   * the target is local — loopback (127.0.0.0/8, `::1`,
+///     `localhost` and its subdomains), RFC1918 / unique-local
+///     private, link-local (169.254.0.0/16, fe80::/10), unspecified /
+///     0.0.0.0/8, or an mDNS `.local` name. An egress proxy cannot
+///     reach the operator's own loopback/LAN upstreams (a local
+///     key-relay, Ollama, Vibe Local): sending those through it
+///     fails with a connect error that masquerades as the upstream
+///     being down. Public hosts are unaffected and still proxy.
+///   * the host matches a `NO_PROXY` entry (see
+///     [`parse_no_proxy_entries`]).
+///
+/// Deliberately literal-only: the decision inspects the URL's host
+/// as written (IP literal, `localhost`, `.local`) and never resolves
+/// DNS — a public hostname that resolves privately is the SSRF
+/// guard's concern, not the proxy decision's, and a lookup here
+/// would stall every request on the resolver.
+pub fn should_bypass_proxy(url: &url::Url, no_proxy: &[String]) -> bool {
+    let Some(host) = url.host() else {
+        // No host to proxy to; reqwest connects direct anyway.
+        return true;
+    };
+    let local = match host {
+        url::Host::Ipv4(ip) => is_local_ip(&std::net::IpAddr::V4(ip)),
+        url::Host::Ipv6(ip) => is_local_ip(&std::net::IpAddr::V6(ip)),
+        url::Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            domain == "localhost"
+                || domain.ends_with(".localhost")
+                || domain == "local"
+                || domain.ends_with(".local")
+        }
+    };
+    local
+        || no_proxy
+            .iter()
+            .any(|entry| no_proxy_entry_matches(entry, url))
+}
+
+/// Loopback / private / link-local / unspecified literal addresses:
+/// the ranges an egress proxy must never be asked to reach.
+fn is_local_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // fe80::/10 link-local, fc00::/7 unique-local.
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xfe00) == 0xfc00
+                || v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|v4| is_local_ip(&std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// One normalized `NO_PROXY` entry against a target URL. Literal
+/// matching only — no DNS (see [`should_bypass_proxy`]).
+fn no_proxy_entry_matches(entry: &str, url: &url::Url) -> bool {
+    if entry == "*" {
+        return true;
+    }
+    // Tolerate a scheme/path in the entry (`http://host/`): only the
+    // authority is meaningful in a bypass list.
+    let entry = match entry.split_once("://") {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or(rest),
+        None => entry,
+    };
+    // Optional `:port` restriction. A bare IPv6 literal contains
+    // colons of its own, so only split when what remains is a
+    // hostname/IPv4 (no colon) or a bracketed IPv6.
+    let (host_part, port_part) = split_entry_port(entry);
+    if let Some(port) = port_part {
+        if url.port_or_known_default() != Some(port) {
+            return false;
+        }
+    }
+    let host_part = host_part
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host_part)
+        .trim_start_matches('.')
+        .trim_end_matches('.');
+    if host_part.is_empty() {
+        return false;
+    }
+    // CIDR entry: matches a literal IP inside the range.
+    if let Some((addr, prefix)) = host_part.split_once('/') {
+        if let (Ok(network), Ok(prefix)) = (addr.parse::<std::net::IpAddr>(), prefix.parse::<u32>())
+        {
+            return match url.host() {
+                Some(url::Host::Ipv4(ip)) => {
+                    cidr_contains(&network, prefix, &std::net::IpAddr::V4(ip))
+                }
+                Some(url::Host::Ipv6(ip)) => {
+                    cidr_contains(&network, prefix, &std::net::IpAddr::V6(ip))
+                }
+                _ => false,
+            };
+        }
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => host_part
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|entry_ip| entry_ip == std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => host_part
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|entry_ip| entry_ip == std::net::IpAddr::V6(ip)),
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            domain == host_part || domain.ends_with(&format!(".{host_part}"))
+        }
+        None => false,
+    }
+}
+
+/// Split a trailing `:port` off a `NO_PROXY` entry when it is
+/// unambiguously a port (see [`no_proxy_entry_matches`]).
+fn split_entry_port(entry: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[') {
+        // `[::1]` or `[::1]:8080`.
+        if let Some((inside, after)) = rest.split_once(']') {
+            if after.is_empty() {
+                return (entry, None);
+            }
+            if let Some(port) = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()) {
+                // Keep the brackets; the caller strips them. The
+                // host slice must come from `entry`, so recompute
+                // its length: `[` + inside + `]`.
+                return (&entry[..inside.len() + 2], Some(port));
+            }
+        }
+        return (entry, None);
+    }
+    match entry.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => match port.parse::<u16>() {
+            Ok(port) => (host, Some(port)),
+            Err(_) => (entry, None),
+        },
+        _ => (entry, None),
+    }
+}
+
+/// Whether `ip` lies inside `network/prefix`. Families must match;
+/// an over-long prefix matches nothing.
+fn cidr_contains(network: &std::net::IpAddr, prefix: u32, ip: &std::net::IpAddr) -> bool {
+    let (network_bits, ip_bits, width) = match (network, ip) {
+        (std::net::IpAddr::V4(n), std::net::IpAddr::V4(i)) => {
+            (u32::from(*n) as u128, u32::from(*i) as u128, 32)
+        }
+        (std::net::IpAddr::V6(n), std::net::IpAddr::V6(i)) => (u128::from(*n), u128::from(*i), 128),
+        _ => return false,
+    };
+    if prefix > width {
+        return false;
+    }
+    if prefix == 0 {
+        return true;
+    }
+    let shift = width - prefix;
+    (network_bits >> shift) == (ip_bits >> shift)
+}
+
 /// Redact userinfo (`user:pass@`) from a proxy URL for logging.
 /// Proxy URLs routinely embed credentials, and the invalid-proxy /
 /// fallback paths logged the raw URL — putting the proxy password
@@ -504,6 +705,81 @@ mod tests {
             redact_url_for_log("https://feed.example/c.json"),
             "https://feed.example/c.json"
         );
+    }
+
+    fn bypass(target: &str, no_proxy: &str) -> bool {
+        let url = url::Url::parse(target).unwrap();
+        should_bypass_proxy(&url, &parse_no_proxy_entries(no_proxy))
+    }
+
+    #[test]
+    fn local_upstreams_bypass_the_proxy() {
+        // Loopback v4 (whole 127/8) and v6, localhost names.
+        assert!(bypass("http://127.0.0.1:20142/v1/chat/completions", ""));
+        assert!(bypass("http://127.5.0.9:8080/", ""));
+        assert!(bypass("http://[::1]:8080/", ""));
+        assert!(bypass("http://localhost:11434/", ""));
+        assert!(bypass("http://api.localhost:8080/", ""));
+        assert!(bypass("http://LOCALHOST.:8080/", ""));
+        // RFC1918 private + unique-local v6.
+        assert!(bypass("http://10.0.0.5:8080/", ""));
+        assert!(bypass("http://172.16.3.4:8080/", ""));
+        assert!(bypass("http://172.31.255.1:8080/", ""));
+        assert!(bypass("http://192.168.1.20:8080/", ""));
+        assert!(bypass("http://[fd00::1]:8080/", ""));
+        // Link-local v4/v6 and mDNS .local.
+        assert!(bypass("http://169.254.10.1:8080/", ""));
+        assert!(bypass("http://[fe80::1]:8080/", ""));
+        assert!(bypass("http://ollama.local:11434/", ""));
+        // IPv4-mapped loopback.
+        assert!(bypass("http://[::ffff:127.0.0.1]:8080/", ""));
+    }
+
+    #[test]
+    fn public_upstreams_still_proxy() {
+        assert!(!bypass("https://api.openai.com/v1/chat/completions", ""));
+        assert!(!bypass("https://openrouter.ai/api/v1", ""));
+        assert!(!bypass("http://8.8.8.8:8080/", ""));
+        // Just outside the private ranges.
+        assert!(!bypass("http://172.32.0.1:8080/", ""));
+        assert!(!bypass("http://192.169.0.1:8080/", ""));
+        assert!(!bypass("http://11.0.0.1:8080/", ""));
+        assert!(!bypass("http://[2606:4700::1]:8080/", ""));
+        // Lookalike names are not local.
+        assert!(!bypass("https://localhost.example.com/", ""));
+        assert!(!bypass("https://notlocal.example.com/", ""));
+        assert!(!bypass("https://example.local.com/", ""));
+    }
+
+    #[test]
+    fn no_proxy_entries_are_honored() {
+        // Exact domain + subdomain suffix; leading dot equivalent.
+        assert!(bypass("https://example.com/", "example.com"));
+        assert!(bypass("https://api.example.com/", "example.com"));
+        assert!(bypass("https://api.example.com/", ".example.com"));
+        assert!(!bypass("https://notexample.com/", "example.com"));
+        assert!(!bypass("https://example.com.evil.com/", "example.com"));
+        // Wildcard bypasses everything.
+        assert!(bypass("https://api.openai.com/", "*"));
+        // Literal IPs, bracketed v6, CIDR ranges.
+        assert!(bypass("http://198.19.0.1:8080/", "198.19.0.1"));
+        assert!(bypass("http://[fd8b::1]:8080/", "[fd8b::1]"));
+        assert!(bypass("http://198.19.0.7:8080/", "198.19.0.0/24"));
+        assert!(!bypass("http://198.19.1.7:8080/", "198.19.0.0/24"));
+        assert!(bypass("http://[fd8b:4f84::9]:8080/", "fd8b::/16"));
+        // Port restriction: only the named port bypasses.
+        assert!(bypass("http://example.com:8080/", "example.com:8080"));
+        assert!(!bypass("http://example.com:9090/", "example.com:8080"));
+        assert!(bypass("http://[::1]:8080/", "[::1]:8080"));
+        // Whitespace/comma mix, case-insensitive.
+        assert!(bypass(
+            "https://api.example.com/",
+            " localhost, EXAMPLE.com  other.test"
+        ));
+        // A domain entry never matches an IP host and vice versa
+        // (no DNS in the proxy decision).
+        assert!(!bypass("http://8.8.8.8/", "example.com"));
+        assert!(!bypass("https://example.com/", "8.8.8.8"));
     }
 
     #[test]

@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::mock::MockUpstream;
-use crate::{HttpUpstream, Registry};
+use crate::{ConfigProvider, HttpUpstream, ProviderKeyPool, ProxyEntry, ProxyTag, Registry};
 use vibe_router_config::schema::{AuthConfig, ModelConfig, ProviderConfig};
 use vibe_router_config::AppConfig;
 use vibe_router_core::{
-    ContactSignal, SecretRef, StreamEvent, TransportErrorKind, UpstreamClient, UpstreamRequest,
-    UpstreamResponse, Usage, WireFormat,
+    Auth, ContactSignal, KeyPool, SecretRef, StreamEvent, Transport, TransportErrorKind,
+    UpstreamClient, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 
 fn provider(id: &str, base_url: &str, secret: &str) -> ProviderConfig {
@@ -176,6 +176,87 @@ async fn missing_secret_fails_before_any_connection() {
         }
         other => panic!("expected Transport, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn empty_secret_is_no_credential_before_any_connection() {
+    // Env var set but empty: `Bearer ` on the wire would surface as
+    // an upstream auth failure (or a connect error to a closed
+    // port, as here) instead of the local config fault.
+    std::env::set_var("VIBE_ROUTER_TEST_EMPTY", "");
+    let p = provider(
+        "mock",
+        "http://127.0.0.1:9/v1/chat/completions",
+        "env:VIBE_ROUTER_TEST_EMPTY",
+    );
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(2)))
+        .await;
+    std::env::remove_var("VIBE_ROUTER_TEST_EMPTY");
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NoCredential);
+            assert!(e.message.contains("empty"), "{}", e.message);
+        }
+        other => panic!("expected Transport, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn bearer_scheme_with_empty_pool_is_no_credential_not_connect() {
+    // A scheme that declares a credential with none configured must
+    // fail locally as no-credential. It used to send unauthenticated,
+    // so a closed port reported a connect error and masked the
+    // missing key. (Anonymous upstreams are Auth::None.)
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    registry.set_runtime_provider(ConfigProvider {
+        id: "mock".into(),
+        display_name: "mock".into(),
+        transport: Transport {
+            base_url: "http://127.0.0.1:9/v1/chat/completions".into(),
+            format: WireFormat::OpenAi,
+            headers: vec![],
+        },
+        auth: Auth::Bearer {
+            key_pool: KeyPool::new(vec![], Default::default()),
+        },
+        models: vec![],
+        passthrough: true,
+        key_pool: Arc::new(ProviderKeyPool::empty()),
+    });
+    let resp = HttpUpstream::new(registry)
+        .with_allow_local_upstreams(true)
+        .execute(req("mock", false, Duration::from_secs(2)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NoCredential);
+            assert!(e.message.contains("none is configured"), "{}", e.message);
+        }
+        other => panic!("expected Transport, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn loopback_upstream_bypasses_a_dead_proxy() {
+    // The live regression: a loopback upstream (local key-relay)
+    // routed through the discovered egress proxy failed with a
+    // connect error. The proxy here is a closed port — if the
+    // request went through it, this could not succeed.
+    let mock = MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let registry = registry_for(provider("mock", &mock.url(), ""));
+    registry.proxies().add(ProxyEntry::new(
+        "dead-egress",
+        "http://127.0.0.1:9",
+        ProxyTag::Direct,
+    ));
+    let resp = HttpUpstream::new(registry)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "loopback must go direct, got {resp:?}"
+    );
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@
 //! fail over on. Following one would re-send the body and any
 //! custom-header credentials to a host the SSRF check never vetted.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -52,7 +52,9 @@ use vibe_router_health::{HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
 use vibe_router_translate::SseDecoder;
 
 use crate::pool::InFlightGuard;
-use crate::proxy::{redact_proxy_url, ProxyEntry, ProxyTag};
+use crate::proxy::{
+    no_proxy_entries_from_env, redact_proxy_url, should_bypass_proxy, ProxyEntry, ProxyTag,
+};
 use crate::{ConfigProvider, Registry};
 
 /// RAII owner of an extra RPM slot booked for a key-rotation
@@ -100,11 +102,8 @@ const DNS_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// both caches for the life of the process. 64 proxy clients is
 /// far beyond any real proxy pool; eviction is least-recently-used
 /// and only drops the cached pool — in-flight requests hold their
-/// own client clone, and the next use rebuilds. The warned set
-/// clears at its cap: the worst case is one repeated warning per
-/// provider.
+/// own client clone, and the next use rebuilds.
 const MAX_PROXY_CLIENTS: usize = 64;
-const MAX_WARNED_KEYLESS: usize = 1024;
 
 /// Per-proxy-URL clients with LRU eviction order (front = least
 /// recently used). `order` and `clients` always hold the same keys.
@@ -151,12 +150,6 @@ pub struct HttpUpstream {
     /// When true, runtime-authored providers may target loopback/link-local/
     /// private networks (operator opt-in for trusted local upstreams).
     allow_local_upstreams: bool,
-    /// Providers already warned about sending unauthenticated
-    /// despite an auth scheme (empty key pool). Warn once per
-    /// provider, not per request: the state is a config fact, and
-    /// per-request warnings would flood the log of a keyless setup
-    /// that works.
-    warned_keyless: Mutex<HashSet<String>>,
 }
 
 impl HttpUpstream {
@@ -171,7 +164,6 @@ impl HttpUpstream {
             proxy_clients: Mutex::new(ProxyClientCache::default()),
             health: None,
             allow_local_upstreams: false,
-            warned_keyless: Mutex::new(HashSet::new()),
         }
     }
 
@@ -272,6 +264,17 @@ impl HttpUpstream {
     /// A client bound to a forward proxy, cached per URL. Falls back to the
     /// direct client if the proxy URL is unusable.
     ///
+    /// Local targets bypass the proxy (see `should_bypass_proxy`):
+    /// loopback/private/link-local/`.local` upstreams and `NO_PROXY`
+    /// hosts go direct, because an egress proxy cannot reach the
+    /// operator's own loopback/LAN — a local key-relay behind
+    /// `Proxy::all` failed every request with a connect error that
+    /// looked like the upstream was down, `NO_PROXY` notwithstanding
+    /// (`Proxy::all` ignores it). Public hosts proxy exactly as
+    /// before. The `NO_PROXY` entries are captured at client build;
+    /// changing them needs a restart, like the direct client's
+    /// system-proxy handling.
+    ///
     /// Fail-open is deliberate for now (a product decision, parked):
     /// a typo'd proxy must not take every provider down. But it
     /// defeats the operator's egress intent, so the log line says
@@ -285,8 +288,26 @@ impl HttpUpstream {
             return c;
         }
         let redacted = redact_proxy_url(url);
-        let proxy = match reqwest::Proxy::all(url) {
-            Ok(p) => p,
+        // `Proxy::all` only validates here (scheme/shape), keeping
+        // the invalid-URL fail-open behavior identical; the client
+        // itself gets a custom per-URL decision so local targets
+        // bypass. The parsed URL carries any proxy credentials to
+        // reqwest exactly as `Proxy::all` would.
+        let proxy_url = match reqwest::Proxy::all(url) {
+            // The parse cannot fail after `Proxy::all` accepted the
+            // URL; the fallback keeps it on the same redacted
+            // fail-open path instead of unwrapping.
+            Ok(_) => match url::Url::parse(url) {
+                Ok(u) => u,
+                Err(e) => {
+                    let detail = e.to_string().replace(url, &redacted);
+                    tracing::warn!(
+                        proxy = %redacted,
+                        "invalid proxy URL: FAILING OPEN to a DIRECT connection (proxy bypassed): {detail}"
+                    );
+                    return self.client.clone();
+                }
+            },
             Err(e) => {
                 let detail = e.to_string().replace(url, &redacted);
                 tracing::warn!(
@@ -296,6 +317,14 @@ impl HttpUpstream {
                 return self.client.clone();
             }
         };
+        let no_proxy = no_proxy_entries_from_env();
+        let proxy = reqwest::Proxy::custom(move |target| {
+            if should_bypass_proxy(target, &no_proxy) {
+                None
+            } else {
+                Some(proxy_url.clone())
+            }
+        });
         match reqwest::Client::builder()
             .pool_max_idle_per_host(8)
             // Same no-redirect policy as the direct client: the
@@ -409,8 +438,7 @@ impl HttpUpstream {
             (Auth::Bearer { .. }, Some(k)) => (resolve_secret(k)?, HeaderScheme::Bearer),
             (Auth::Bearer { key_pool }, None) => {
                 let Some(k) = key_pool.first() else {
-                    self.warn_keyless_once(&req.provider_id);
-                    return Ok(builder);
+                    return Err(no_credential_configured(&req.provider_id));
                 };
                 (resolve_secret(k)?, HeaderScheme::Bearer)
             }
@@ -422,8 +450,7 @@ impl HttpUpstream {
                 None,
             ) => {
                 let Some(k) = key_pool.first() else {
-                    self.warn_keyless_once(&req.provider_id);
-                    return Ok(builder);
+                    return Err(no_credential_configured(&req.provider_id));
                 };
                 (resolve_secret(k)?, *scheme)
             }
@@ -446,26 +473,6 @@ impl HttpUpstream {
             (Auth::None, _) => {}
         }
         Ok(builder)
-    }
-
-    /// Empty key pool under a Bearer/Header scheme: the request goes
-    /// out unauthenticated. Kept (keyless setups may rely on it —
-    /// some gateways accept anonymous calls), but no longer silent:
-    /// warn once per provider so the operator can tell a deliberate
-    /// keyless setup from a pool that lost its keys.
-    fn warn_keyless_once(&self, provider_id: &str) {
-        let mut warned = self.warned_keyless.lock();
-        if !warned.contains(provider_id) && warned.len() >= MAX_WARNED_KEYLESS {
-            // Bounded retention (see MAX_WARNED_KEYLESS): clearing
-            // costs at most one repeated warning per provider.
-            warned.clear();
-        }
-        if warned.insert(provider_id.to_string()) {
-            tracing::warn!(
-                provider = %provider_id,
-                "auth scheme configured but key pool is empty: sending request UNAUTHENTICATED"
-            );
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1866,14 +1873,30 @@ fn capped(req: &UpstreamRequest, phase: Duration) -> Duration {
     }
 }
 
+/// A Bearer/Header scheme with an empty key pool: the provider
+/// declares it needs a credential and none is configured. That is a
+/// local no-credential fault, reported as such — the request used
+/// to go out unauthenticated, so the operator saw whatever the
+/// network produced (an upstream 401 at best, a connect error when
+/// the host was unreachable) instead of the actual config problem.
+/// Anonymous/keyless upstreams are `Auth::None` (every config and
+/// catalog path that means keyless builds exactly that), so no
+/// working keyless setup is affected.
+fn no_credential_configured(provider_id: &str) -> TransportError {
+    transport(
+        TransportErrorKind::NoCredential,
+        format!("provider `{provider_id}` requires a credential but none is configured"),
+    )
+}
+
 fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
-    match r {
+    let secret = match r {
         SecretRef::Env(name) => std::env::var(name).map_err(|_| {
             transport(
                 TransportErrorKind::NoCredential,
                 format!("environment variable `{name}` is not set"),
             )
-        }),
+        })?,
         SecretRef::File(path) => std::fs::read_to_string(path)
             .map(|s| s.trim().to_string())
             .map_err(|e| {
@@ -1881,13 +1904,27 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
                     TransportErrorKind::NoCredential,
                     format!("cannot read secret file `{path}`: {e}"),
                 )
-            }),
-        SecretRef::Literal(value) => Ok(value.clone()),
-        SecretRef::Empty => Err(transport(
+            })?,
+        SecretRef::Literal(value) => value.clone(),
+        SecretRef::Empty => {
+            return Err(transport(
+                TransportErrorKind::NoCredential,
+                "provider requires a secret but none is configured",
+            ))
+        }
+    };
+    // A reference that resolves to nothing (env var set but empty,
+    // empty secret file, empty literal) is no credential, not a
+    // credential: sending `Bearer ` would surface as an upstream
+    // auth failure — or a connect error when the host is down —
+    // instead of the local config fault it is.
+    if secret.trim().is_empty() {
+        return Err(transport(
             TransportErrorKind::NoCredential,
-            "provider requires a secret but none is configured",
-        )),
+            "provider requires a secret but the configured secret is empty",
+        ));
     }
+    Ok(secret)
 }
 
 fn extract_usage(body: &serde_json::Value) -> Option<Usage> {
@@ -2247,26 +2284,6 @@ mod tests {
             "hit refreshed"
         );
         assert!(!cache.clients.contains_key(&next_oldest), "LRU evicted");
-    }
-
-    #[test]
-    fn warned_keyless_is_bounded() {
-        let upstream = HttpUpstream::new(Arc::new(Registry::from_config(
-            &vibe_router_config::AppConfig::minimal(),
-        )));
-        for i in 0..(MAX_WARNED_KEYLESS + 10) {
-            upstream.warn_keyless_once(&format!("provider-{i}"));
-        }
-        let warned = upstream.warned_keyless.lock();
-        assert!(
-            warned.len() <= MAX_WARNED_KEYLESS,
-            "warned set bounded: {}",
-            warned.len()
-        );
-        assert!(
-            warned.contains(&format!("provider-{}", MAX_WARNED_KEYLESS + 9)),
-            "most recent warning retained"
-        );
     }
 
     #[test]
