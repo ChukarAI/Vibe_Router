@@ -400,6 +400,29 @@ fn ensure_created(body: &mut Value) {
 
 // ---------------------------------------------------------------- /v1
 
+/// Ingress caps on client-controlled strings that become map keys
+/// downstream (health entries/circuits keyed by the requested
+/// `provider/model`, usage aggregates and cost lines keyed by
+/// model and role). Without a length cap, one request could mint
+/// a multi-megabyte key that every retained map then copies. The
+/// caps are generous: the longest catalog model id in tree is
+/// 44 bytes (`openrouter/meta-llama/llama-3.3-70b-instruct`), so
+/// 512 leaves >10x headroom for nested vendor ids, and roles are
+/// short labels (`boss`, `code`, `chat`).
+const MAX_MODEL_NAME_BYTES: usize = 512;
+const MAX_ROLE_BYTES: usize = 128;
+
+/// The `x-vibe-role` header, length-capped: `Ok(None)` when
+/// absent or not valid UTF-8 (as before), `Err(())` when present
+/// but over [`MAX_ROLE_BYTES`] — the caller answers its surface's
+/// 400 envelope instead of silently truncating a key.
+fn capped_role(headers: &axum::http::HeaderMap) -> Result<Option<String>, ()> {
+    match headers.get("x-vibe-role").and_then(|v| v.to_str().ok()) {
+        Some(role) if role.len() > MAX_ROLE_BYTES => Err(()),
+        other => Ok(other.map(str::to_string)),
+    }
+}
+
 /// Local shape check for an OpenAI chat body, before routing: the
 /// fields the router itself interprets (`messages`, `stream`) must
 /// have the types every dialect agrees on. Anything else used to be
@@ -462,6 +485,11 @@ pub async fn chat_completions(
             "`model` is required and must be a string".into(),
         ));
     }
+    if requested_model.len() > MAX_MODEL_NAME_BYTES {
+        return error_response(&RouterError::BadRequest(format!(
+            "`model` exceeds {MAX_MODEL_NAME_BYTES} bytes"
+        )));
+    }
     if let Some(message) = validate_chat_shape(&body) {
         return error_response(&RouterError::BadRequest(message));
     }
@@ -469,10 +497,14 @@ pub async fn chat_completions(
     let router = state.router();
 
     // Vibe-Link context headers
-    let role = headers
-        .get("x-vibe-role")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let role = match capped_role(&headers) {
+        Ok(role) => role,
+        Err(()) => {
+            return error_response(&RouterError::BadRequest(format!(
+                "`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"
+            )));
+        }
+    };
     let is_retry = headers
         .get("x-vibe-retry")
         .and_then(|v| v.to_str().ok())
@@ -806,6 +838,23 @@ pub async fn anthropic_messages(
             "missing `model` field",
         );
     }
+    if requested_model.len() > MAX_MODEL_NAME_BYTES {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("`model` exceeds {MAX_MODEL_NAME_BYTES} bytes"),
+        );
+    }
+    let role = match capped_role(&headers) {
+        Ok(role) => role,
+        Err(()) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"),
+            );
+        }
+    };
     if let Some(message) = validate_anthropic_shape(&body) {
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
     }
@@ -867,11 +916,6 @@ pub async fn anthropic_messages(
     {
         routed_body["_vibe_anthropic_beta"] = Value::String(beta.to_string());
     }
-
-    let role = headers
-        .get("x-vibe-role")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
 
     let cache_generation = state.cache.generation();
     let cache_key = if !streaming && state.cache_enabled() && !is_retry {

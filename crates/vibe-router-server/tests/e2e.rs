@@ -5849,3 +5849,87 @@ async fn body_read_deadline_never_cuts_response_streaming() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn oversized_model_and_role_rejected_at_ingress() {
+    // Client-controlled model/role strings become map keys in
+    // health, aggregates, and cost lines; both inference surfaces
+    // cap their length with a clean 400 in the surface envelope
+    // instead of minting unbounded keys.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let big_model = format!("good/{}", "x".repeat(600));
+    let big_role = "r".repeat(200);
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": big_model,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "oversized model, OpenAI surface");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("512"),
+        "cap named in the error: {v}"
+    );
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-role", &big_role)
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "oversized role, OpenAI surface");
+
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": big_model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "oversized model, Anthropic surface");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-role", &big_role)
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "oversized role, Anthropic surface");
+
+    // Nothing was minted in health for the rejected names, and a
+    // model at exactly the cap is not rejected for length (it
+    // 404s/503s as an unknown model instead, or serves).
+    assert!(state.health.last_touched(&big_model).is_none());
+    let at_cap = format!("good/{}", "x".repeat(512 - "good/".len()));
+    assert_eq!(at_cap.len(), 512);
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": at_cap,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 400, "512-byte model passes the cap");
+}

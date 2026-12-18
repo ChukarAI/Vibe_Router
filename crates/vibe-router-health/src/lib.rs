@@ -637,6 +637,7 @@ impl HealthState {
     /// refund if the send never dispatches); `Err(reopen)` =
     /// window full, the extra send must not happen.
     pub fn charge_additional(&self, model: &str) -> Result<u64, Instant> {
+        self.maybe_prune();
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
         e.last_touched = Instant::now();
@@ -841,6 +842,7 @@ impl HealthState {
     /// [`HealthState::snapshot`] (and therefore `GET /api/health`) until a
     /// newer observation replaces it.
     pub fn record_observed_limit(&self, model: &str, limit: ObservedLimit) {
+        self.maybe_prune();
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
         e.last_touched = Instant::now();
@@ -871,6 +873,7 @@ impl HealthState {
         if duration.is_zero() {
             return;
         }
+        self.maybe_prune();
         let until = Instant::now() + duration;
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
@@ -882,6 +885,7 @@ impl HealthState {
 
     /// Record provider latency in milliseconds.
     pub fn record_provider_latency(&self, provider: &str, latency_ms: u64) {
+        self.maybe_prune();
         let mut cg = self.circuits.write();
         let cb = cg
             .entry(provider.to_string())
@@ -892,6 +896,9 @@ impl HealthState {
 
     /// Current circuit breaker state for a provider.
     pub fn circuit_state(&self, provider: &str) -> CircuitState {
+        // This read mints a circuit for an unseen provider, so it
+        // is an insert path for pruning purposes.
+        self.maybe_prune();
         let mut cg = self.circuits.write();
         cg.entry(provider.to_string())
             .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown))
@@ -900,6 +907,7 @@ impl HealthState {
 
     /// Trip a provider's circuit breaker manually.
     pub fn trip_circuit(&self, provider: &str, duration: Option<Duration>) {
+        self.maybe_prune();
         let mut cg = self.circuits.write();
         let dur = duration.unwrap_or(self.circuit_cooldown);
         let cb = cg
@@ -1010,29 +1018,43 @@ impl HealthState {
     /// (and every distinct provider a circuit), and without
     /// pruning both maps grow for the life of the process.
     ///
-    /// An entry is prunable only when *all* of these hold:
-    /// untouched for [`Self::prune_age`], no active cooldown on
-    /// either slot, no configured RPM limit (pinned — pruning
-    /// must never delete config; `replace_rate_limits` re-applies
+    /// An entry is prunable when *all* of these hold: untouched
+    /// for [`Self::prune_age`], no active cooldown on either
+    /// slot, and no configured RPM limit (pinned — pruning must
+    /// never delete config; `replace_rate_limits` re-applies
     /// limits by iterating entries, so a pruned pinned entry
-    /// would silently lose its limit), and `backoff_level == 0`
-    /// (a backed-off model that returns must resume its level,
-    /// not restart from zero). A stale observed limit goes with
-    /// its entry: it is that old, it is not information anymore.
+    /// would silently lose its limit; the pinned set is
+    /// config-sized, so pinning it is bounded). A nonzero
+    /// `backoff_level` no longer pins an entry forever: once the
+    /// cooldown has expired and the name has been unseen for the
+    /// whole prune age (at least twice the longest cooldown),
+    /// the remembered escalation level is worth less than the
+    /// unbounded memory a client minting backed-off names could
+    /// pin. The tradeoff: a model returning after that long
+    /// restarts backoff from zero instead of resuming its level.
+    /// A stale observed limit goes with its entry: it is that
+    /// old, it is not information anymore.
     ///
-    /// A circuit is prunable only when Closed, with zero
-    /// consecutive failures, no probe in flight, and untouched
-    /// for the same age. Recreating a pruned circuit is harmless
-    /// (threshold/cooldown come from this state, not the entry);
-    /// pruning an Open/HalfOpen or failure-carrying one would
-    /// forgive a provider the breaker is actively protecting
-    /// against.
+    /// A circuit is prunable under the same age rule whatever
+    /// its state, provided no trip is still in effect
+    /// (`tripped_until` in the future) and no half-open probe
+    /// lease is live. Closed-with-failures and HalfOpen circuits
+    /// used to pin forever — one or two 5xx against a
+    /// client-minted provider name was enough. Recreating a
+    /// pruned circuit is harmless (threshold/cooldown come from
+    /// this state, not the entry); the tradeoff mirrors backoff:
+    /// a provider unseen for the prune age restarts with a zero
+    /// consecutive-failure count. An actively tripped breaker
+    /// (future `tripped_until`) or a live canary lease is never
+    /// pruned, however stale `last_touched` looks.
     ///
-    /// This is the full-scan form. The request path uses the
-    /// amortized sweep ([`Self::maybe_prune`]); this form exists
-    /// for tests and any future maintenance caller. Snapshot and
-    /// health-API shapes are unchanged — pruned models simply
-    /// stop appearing, exactly like never-seen ones.
+    /// This is the full-scan form, called periodically by the
+    /// serve loop's health maintenance tick so reaping does not
+    /// depend on request traffic arriving. The request path
+    /// additionally runs the amortized sweep
+    /// ([`Self::maybe_prune`]) from every insert path. Snapshot
+    /// and health-API shapes are unchanged — pruned models
+    /// simply stop appearing, exactly like never-seen ones.
     pub fn prune(&self) -> usize {
         let now = Instant::now();
         let age = self.prune_age();
@@ -1081,7 +1103,6 @@ impl HealthState {
 /// Entry prune predicate (see [`HealthState::prune`]).
 fn entry_prunable(e: &Entry, now: Instant, age: Duration) -> bool {
     e.rpm_config.is_none()
-        && e.backoff_level == 0
         && e.active_cooldown(now).is_none()
         && now
             .checked_duration_since(e.last_touched)
@@ -1090,9 +1111,7 @@ fn entry_prunable(e: &Entry, now: Instant, age: Duration) -> bool {
 
 /// Circuit prune predicate (see [`HealthState::prune`]).
 fn circuit_prunable(cb: &CircuitBreaker, now: Instant, age: Duration) -> bool {
-    cb.state == CircuitState::Closed
-        && cb.consecutive_failures == 0
-        && !cb.half_open_probe
+    !cb.probe_active(now)
         && cb.tripped_until.is_none_or(|t| t <= now)
         && now
             .checked_duration_since(cb.last_touched)
@@ -2008,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_keeps_active_cooldown_rpm_pinned_and_backoff_entries() {
+    fn prune_keeps_active_cooldown_and_rpm_pinned_entries() {
         let h = prune_health();
         // Active cooldown (either slot protects): failure cooldown
         // capped at max_cooldown=60s, still active at prune time.
@@ -2021,23 +2040,13 @@ mod tests {
         // Configured RPM limit: pinned, pruning must not delete config.
         h.set_rpm("pinned/m", 100, 90);
         h.record("pinned/m", Outcome::Success);
-        // Backoff level recorded (cooldown already expired via a
-        // zero-length fallback cooldown is not possible — record
-        // then clear only the cooldown slot by hand to isolate
-        // the backoff predicate).
-        h.record(
-            "backoff/m",
-            Outcome::Fallback(Fallback::new(429).with_backoff(3)),
-        );
-        h.inner.write().get_mut("backoff/m").unwrap().cooldown_until = None;
-        for m in ["cooling/m", "paced/m", "pinned/m", "backoff/m"] {
+        for m in ["cooling/m", "paced/m", "pinned/m"] {
             backdate_entry(&h, m, Duration::from_secs(2 * 60 * 60));
         }
         assert_eq!(h.prune(), 0, "protected entries all survive");
-        for m in ["cooling/m", "paced/m", "pinned/m", "backoff/m"] {
+        for m in ["cooling/m", "paced/m", "pinned/m"] {
             assert!(h.last_touched(m).is_some(), "{m} kept");
         }
-        assert_eq!(h.backoff_level("backoff/m"), 3);
         // The pinned limit still enforces after the prune pass.
         let snap = h.snapshot();
         let pinned = snap.iter().find(|e| e.model == "pinned/m").unwrap();
@@ -2049,11 +2058,17 @@ mod tests {
         let h = prune_health();
         // Closed, zero failures, stale: pruned.
         h.record("gone/m", Outcome::Success);
-        // Closed but carrying consecutive failures: kept.
+        // Closed but carrying consecutive failures (below the
+        // trip threshold), stale: pruned — 1-2 failures against a
+        // client-minted provider must not pin the circuit forever.
         h.record("failing/m", Outcome::fallback(503));
-        // Open: kept however stale.
+        // Open with the trip still in effect: kept however stale
+        // last_touched looks.
         h.trip_circuit("open", Some(Duration::from_secs(3600)));
-        // HalfOpen with a probe in flight: kept.
+        // Open but the trip expired long ago and nothing returned
+        // for the canary: pruned.
+        h.trip_circuit("expired", Some(Duration::from_secs(1)));
+        // HalfOpen with a live probe lease: kept.
         h.record("probing/m", Outcome::Success);
         {
             let mut cg = h.circuits.write();
@@ -2061,27 +2076,96 @@ mod tests {
             cb.state = CircuitState::HalfOpen;
             cb.claim_probe(999);
         }
+        // HalfOpen with no probe claimed, stale: pruned.
+        h.record("halfopen/m", Outcome::Success);
+        h.circuits.write().get_mut("halfopen").unwrap().state = CircuitState::HalfOpen;
         // Fresh closed circuit: kept.
         h.record("fresh/m", Outcome::Success);
-        for provider in ["gone", "failing", "open", "probing"] {
+        for provider in ["gone", "failing", "open", "expired", "probing", "halfopen"] {
             backdate_circuit(&h, provider, Duration::from_secs(2 * 60 * 60));
         }
+        // The expired trip really is in the past.
+        h.circuits.write().get_mut("expired").unwrap().tripped_until =
+            Some(Instant::now() - Duration::from_secs(3600));
         h.prune();
         let providers: Vec<String> = h
             .circuit_snapshots()
             .into_iter()
             .map(|c| c.provider)
             .collect();
-        assert!(
-            !providers.contains(&"gone".to_string()),
-            "stale closed circuit pruned: {providers:?}"
-        );
-        for kept in ["failing", "open", "probing", "fresh"] {
+        for pruned in ["gone", "failing", "expired", "halfopen"] {
+            assert!(
+                !providers.contains(&pruned.to_string()),
+                "stale {pruned} circuit pruned: {providers:?}"
+            );
+        }
+        for kept in ["open", "probing", "fresh"] {
             assert!(
                 providers.contains(&kept.to_string()),
                 "{kept} kept: {providers:?}"
             );
         }
+    }
+
+    #[test]
+    fn prune_reaps_backed_off_entry_once_cooldown_expired_and_stale() {
+        // Regression: backoff_level != 0 used to pin an entry
+        // forever, so a client minting distinct model names and
+        // drawing one 429 each grew the map without bound.
+        let h = prune_health();
+        h.record(
+            "backoff/m",
+            Outcome::Fallback(Fallback::new(429).with_backoff(3)),
+        );
+        // Cooldown still active: kept even when backdated.
+        backdate_entry(&h, "backoff/m", Duration::from_secs(2 * 60 * 60));
+        assert_eq!(h.prune(), 0, "active cooldown protects the entry");
+        assert_eq!(h.backoff_level("backoff/m"), 3);
+        // Cooldown expired + untouched past the prune age: reaped,
+        // and the level is forgotten (documented tradeoff).
+        h.inner.write().get_mut("backoff/m").unwrap().cooldown_until =
+            Some(Instant::now() - Duration::from_secs(3600));
+        assert_eq!(h.prune(), 1, "stale backed-off entry reaped");
+        assert!(h.last_touched("backoff/m").is_none());
+        assert_eq!(h.backoff_level("backoff/m"), 0);
+        // A recently touched backed-off entry is not reaped: the
+        // level resumes for a model still in use.
+        h.record(
+            "active/m",
+            Outcome::Fallback(Fallback::new(429).with_backoff(2)),
+        );
+        h.inner.write().get_mut("active/m").unwrap().cooldown_until = None;
+        assert_eq!(h.prune(), 0, "fresh backed-off entry kept");
+        assert_eq!(h.backoff_level("active/m"), 2);
+    }
+
+    #[test]
+    fn insert_paths_trigger_amortized_sweep() {
+        // Regression: several insert paths (charge_additional,
+        // observed-limit/cooldown records, provider latency,
+        // circuit_state/trip) never ran maybe_prune, so growth
+        // through them alone was never reaped on the request path.
+        let h = prune_health();
+        {
+            let mut g = h.inner.write();
+            for i in 0..(PRUNE_MAP_THRESHOLD + 10) {
+                g.insert(
+                    format!("minted/m{i:05}"),
+                    Entry {
+                        last_touched: Instant::now() - Duration::from_secs(2 * 60 * 60),
+                        ..Entry::default()
+                    },
+                );
+            }
+        }
+        let before = h.inner.read().len();
+        // charge_additional is an insert path that used to skip
+        // the sweep entirely.
+        assert!(h.charge_additional("trigger/m").is_ok());
+        assert!(
+            h.inner.read().len() < before,
+            "charge_additional swept stale entries"
+        );
     }
 
     #[test]

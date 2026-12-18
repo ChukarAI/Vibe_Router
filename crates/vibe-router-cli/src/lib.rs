@@ -989,6 +989,14 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 loop {
                     tick.tick().await;
                     let _ = health_state.health.circuit_snapshots();
+                    // Reap stale health entries/circuits (client-
+                    // minted passthrough names) on the timer, so
+                    // reaping does not depend on request traffic
+                    // triggering the amortized sweep. Full scan of
+                    // both maps every 15s; entries are small and
+                    // the maps are config-plus-recent-names sized
+                    // once pruning runs.
+                    health_state.health.prune();
                 }
             });
         }
