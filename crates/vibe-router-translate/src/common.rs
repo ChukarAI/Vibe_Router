@@ -1,0 +1,166 @@
+//! Shared helpers for the two Anthropic translation directions.
+//!
+//! Canonical-form extensions (documented in the crate root): fields
+//! prefixed `_vibe_` ride the OpenAI-shaped canonical body so an
+//! Anthropic-shaped detail that OpenAI shape cannot express (thinking
+//! signatures, document blocks, `tool_result.is_error`, mixed
+//! text/tool_result ordering) survives Anthropic-client →
+//! Anthropic-upstream round trips. They are stripped before an
+//! OpenAI-shaped upstream ever sees the body (see `chat`).
+
+use serde_json::{json, Value};
+
+/// Outcome of reading an OpenAI tool call's `arguments`.
+pub(crate) enum ToolArguments {
+    /// A JSON object, ready to be an Anthropic `tool_use.input`.
+    Object(Value),
+    /// Valid JSON that is not an object (array, string, number…).
+    /// Anthropic `input` must be an object; callers wrap it as
+    /// `{"value": …}` so the data survives visibly instead of
+    /// becoming a non-object `input` the API rejects.
+    NonObject(Value),
+    /// A string that is not valid JSON at all — typically truncated
+    /// by a `length` finish. Never fabricate a callable `input: {}`
+    /// out of this; callers surface it as incomplete.
+    Unparseable(String),
+}
+
+/// Read `function.arguments`, which providers send as a JSON string,
+/// occasionally as an already-decoded JSON object, and sometimes not
+/// at all (a no-argument tool). Missing/null/empty means `{}`.
+pub(crate) fn parse_tool_arguments(arguments: Option<&Value>) -> ToolArguments {
+    match arguments {
+        None | Some(Value::Null) => ToolArguments::Object(json!({})),
+        Some(Value::Object(_)) => ToolArguments::Object(arguments.cloned().unwrap()),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                return ToolArguments::Object(json!({}));
+            }
+            match serde_json::from_str::<Value>(s) {
+                Ok(v @ Value::Object(_)) => ToolArguments::Object(v),
+                Ok(v) => ToolArguments::NonObject(v),
+                Err(_) => ToolArguments::Unparseable(s.clone()),
+            }
+        }
+        // A bare non-object JSON value as `arguments` itself.
+        Some(other) => ToolArguments::NonObject(other.clone()),
+    }
+}
+
+/// `tool_use.input` for history translation: object as-is, non-object
+/// wrapped as `{"value": …}`, unparseable preserved verbatim under
+/// `_raw_arguments` so the tool_use/tool_result pairing survives and
+/// the truncation stays visible instead of becoming a fabricated
+/// callable `{}`.
+pub(crate) fn history_tool_input(arguments: Option<&Value>) -> Value {
+    match parse_tool_arguments(arguments) {
+        ToolArguments::Object(v) => v,
+        ToolArguments::NonObject(v) => json!({"value": v}),
+        ToolArguments::Unparseable(s) => json!({"_raw_arguments": s}),
+    }
+}
+
+/// Copy a `cache_control` breakpoint from one JSON object to another
+/// when present. Prompt-cache breakpoints are positional: dropping
+/// one silently turns a cached prefix into full-price input.
+pub(crate) fn copy_cache_control(from: &Value, to: &mut Value) {
+    if let Some(cc) = from.get("cache_control") {
+        if !cc.is_null() {
+            to["cache_control"] = cc.clone();
+        }
+    }
+}
+
+/// Anthropic thinking `budget_tokens` → OpenAI `reasoning_effort`
+/// ladder level. Coarse by design: the exact budget is preserved in
+/// `_vibe_thinking` for Anthropic upstreams; this only shapes what an
+/// OpenAI-shaped upstream is asked for.
+pub(crate) fn budget_to_effort(budget: u64) -> &'static str {
+    match budget {
+        0..=1024 => "minimal",
+        1025..=4096 => "low",
+        4097..=8192 => "medium",
+        8193..=16384 => "high",
+        _ => "xhigh",
+    }
+}
+
+/// OpenAI `reasoning_effort` → Anthropic thinking `budget_tokens`
+/// (Anthropic's minimum budget is 1024). `None` for unknown levels.
+pub(crate) fn effort_to_budget(effort: &str) -> Option<u64> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(1024),
+        "low" => Some(2048),
+        "medium" => Some(8192),
+        "high" => Some(16384),
+        "xhigh" | "max" => Some(32768),
+        _ => None,
+    }
+}
+
+/// Standard base64 encoding (for turning an Anthropic text document
+/// into an OpenAI `file_data` data URI without a new dependency).
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Standard base64 decoding; `None` on any invalid character or
+/// padding. Used to turn a canonical `file_data` text data URI back
+/// into an Anthropic text document source.
+pub(crate) fn base64_decode(data: &str) -> Option<Vec<u8>> {
+    fn value(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let padding = chunk.iter().filter(|&&b| b == b'=').count();
+        if padding > 2 || (padding > 0 && chunk[4 - padding..].iter().any(|&b| b != b'=')) {
+            return None;
+        }
+        let mut n: u32 = 0;
+        for &b in chunk {
+            n = (n << 6) | if b == b'=' { 0 } else { value(b)? };
+        }
+        out.push((n >> 16) as u8);
+        if padding < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if padding < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}

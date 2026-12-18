@@ -1,20 +1,40 @@
-//! Anthropic `/v1/messages` protocol translation.
+//! Anthropic `/v1/messages` protocol translation (client-facing side).
 //!
 //! Full bidirectional bridge to the OpenAI chat-completions representation:
-//! text, vision (image blocks), tool definitions, assistant `tool_use`, user
-//! `tool_result`, and streaming tool-call deltas. This is what lets Claude
-//! Code (which leans heavily on tool use) run against OpenAI-shaped upstreams.
+//! text, vision (image blocks), documents, thinking blocks, tool
+//! definitions, assistant `tool_use`, user `tool_result`, prompt-cache
+//! breakpoints, and streaming tool-call deltas. This is what lets Claude
+//! Code (which leans heavily on tool use) run against OpenAI-shaped
+//! upstreams, and — via the `_vibe_*` canonical extensions documented in
+//! the crate root — against Anthropic-shaped upstreams without losing
+//! signatures, documents, or cache breakpoints on the round trip.
 
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
+use crate::common::{
+    base64_encode, budget_to_effort, copy_cache_control, parse_tool_arguments, ToolArguments,
+};
+
 /// State tracker for Anthropic SSE stream generation.
 ///
-/// Anthropic streams a sequence of content blocks (text and `tool_use`); OpenAI
-/// streams a single choice with `delta.content` and `delta.tool_calls`. This
-/// state maps OpenAI tool-call indices onto Anthropic block indices and keeps
+/// Anthropic streams a sequence of content blocks (thinking, text and
+/// `tool_use`); OpenAI streams a single choice with `delta.content`,
+/// `delta.reasoning_content` and `delta.tool_calls`. This state maps
+/// OpenAI tool-call indices onto Anthropic block indices and keeps
 /// exactly one block open at a time.
+///
+/// Tool-call identity is *buffered*, not emitted on first sight: some
+/// providers fragment the tool name across chunks (`get_` then
+/// `weather`) or deliver the id late, and Anthropic's
+/// `content_block_start` cannot be amended once sent. A call's block
+/// opens only once its identity has been stable for a chunk and
+/// argument text is flowing, or at a flush point (text/thinking
+/// arriving, finish, `[DONE]`, stream end). Identity that still
+/// changes after the block opened closes it and reopens a corrected
+/// block under the same call rather than silently dropping the
+/// correction.
 #[derive(Debug)]
 pub struct AnthropicStreamState {
     pub message_id: String,
@@ -25,21 +45,30 @@ pub struct AnthropicStreamState {
     pub output_tokens: u32,
     /// Provider-reported output tokens, if a usage chunk arrives.
     pub reported_output_tokens: Option<u32>,
-    /// Provider-reported input tokens, if a usage chunk arrives.
+    /// Provider-reported input tokens (OpenAI semantics: *including*
+    /// cached tokens), if a usage chunk arrives.
     pub reported_input_tokens: Option<u32>,
     /// Provider-reported cache-read input tokens, if a usage chunk carries them.
     pub reported_cache_read: u32,
     /// Provider-reported cache-creation input tokens, if a usage chunk carries them.
     pub reported_cache_creation: u32,
-    /// OpenAI tool_call index -> its currently open Anthropic block.
-    /// Identity (id/name) is kept so an interleaved call whose block
-    /// was closed by another block can reopen as a fresh block instead
-    /// of delta-ing into a closed one.
-    tool_blocks: HashMap<u64, ToolBlock>,
+    /// Tool calls by key (explicit OpenAI index, or a synthetic key
+    /// for calls that omit `index`), in first-seen order.
+    tool_calls: HashMap<u64, ToolCallState>,
+    tool_order: Vec<u64>,
+    /// Id → synthetic key for index-less calls, so a parallel call
+    /// that omits `index` is not merged into index 0.
+    synthetic_keys: HashMap<String, u64>,
+    next_synthetic_key: u64,
+    /// Most recent tool key, for argument-only continuations that
+    /// carry neither index nor id.
+    last_tool_key: Option<u64>,
     next_block_index: usize,
     current_open_block: Option<usize>,
     text_block_index: Option<usize>,
+    thinking_block_index: Option<usize>,
     pub stop_reason: String,
+    stop_sequence: Option<String>,
     /// A `finish_reason` arrived but the terminal `message_delta` /
     /// `message_stop` are deferred: canonical OpenAI `include_usage`
     /// streams send the usage chunk *after* the finish chunk, and
@@ -52,12 +81,19 @@ pub struct AnthropicStreamState {
     pub errored: bool,
 }
 
-/// One open `tool_use` block and the identity needed to reopen it.
+/// One streamed tool call: identity being assembled, argument text
+/// buffered until the block opens, then the open block index.
 #[derive(Debug, Clone)]
-struct ToolBlock {
-    index: usize,
+struct ToolCallState {
     id: String,
     name: String,
+    /// Argument text received before the block opened.
+    buffered_args: String,
+    /// The Anthropic block index once opened.
+    block_index: Option<usize>,
+    /// A chunk for this call arrived that did not change id/name:
+    /// identity is presumably complete.
+    identity_stable: bool,
 }
 
 impl Default for AnthropicStreamState {
@@ -84,11 +120,17 @@ impl AnthropicStreamState {
             reported_input_tokens: None,
             reported_cache_read: 0,
             reported_cache_creation: 0,
-            tool_blocks: HashMap::new(),
+            tool_calls: HashMap::new(),
+            tool_order: Vec::new(),
+            synthetic_keys: HashMap::new(),
+            next_synthetic_key: 1 << 32,
+            last_tool_key: None,
             next_block_index: 0,
             current_open_block: None,
             text_block_index: None,
+            thinking_block_index: None,
             stop_reason: "end_turn".to_string(),
+            stop_sequence: None,
             finish_pending: false,
             saw_tool_calls: false,
             errored: false,
@@ -97,6 +139,14 @@ impl AnthropicStreamState {
 
     fn final_output_tokens(&self) -> u32 {
         self.reported_output_tokens.unwrap_or(self.output_tokens)
+    }
+
+    fn count_output(&mut self, text: &str) {
+        self.output_tokens = self.output_tokens.saturating_add(
+            u32::try_from(text.chars().count() / 4)
+                .unwrap_or(u32::MAX)
+                .max(1),
+        );
     }
 }
 
@@ -110,11 +160,11 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         .ok_or_else(|| "missing `model` in Anthropic request".to_string())?;
 
     let mut openai_messages = Vec::new();
+    let mut system_verbatim: Option<Value> = None;
 
     if let Some(system) = anthropic.get("system") {
-        let system_text = extract_text_content(system);
-        if !system_text.is_empty() {
-            openai_messages.push(json!({"role": "system", "content": system_text}));
+        if let Some(msg) = translate_system(system, &mut system_verbatim) {
+            openai_messages.push(msg);
         }
     }
 
@@ -122,14 +172,20 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| "missing or invalid `messages` in Anthropic request".to_string())?;
+    if messages.is_empty() {
+        return Err("`messages` in Anthropic request must not be empty".to_string());
+    }
 
-    for msg in messages {
+    for (turn, msg) in messages.iter().enumerate() {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         let content = msg.get("content").unwrap_or(&Value::Null);
-        translate_message(role, content, &mut openai_messages);
+        translate_message(role, content, turn, &mut openai_messages);
     }
 
     let mut openai_req = json!({"model": model, "messages": openai_messages});
+    if let Some(blocks) = system_verbatim {
+        openai_req["_vibe_system_blocks"] = blocks;
+    }
 
     if let Some(stream) = anthropic.get("stream").and_then(Value::as_bool) {
         openai_req["stream"] = json!(stream);
@@ -140,6 +196,9 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     if let Some(top_p) = anthropic.get("top_p").and_then(Value::as_f64) {
         openai_req["top_p"] = json!(top_p);
     }
+    if let Some(top_k) = anthropic.get("top_k").and_then(Value::as_u64) {
+        openai_req["top_k"] = json!(top_k);
+    }
     if let Some(max_tokens) = anthropic.get("max_tokens").and_then(Value::as_u64) {
         openai_req["max_tokens"] = json!(max_tokens);
     }
@@ -148,20 +207,92 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
             openai_req["stop"] = json!(stop);
         }
     }
+    // Anthropic `metadata` is `{user_id}`; OpenAI `metadata` is a
+    // string map. Forward only the shape both sides accept.
+    if let Some(metadata) = anthropic.get("metadata").and_then(Value::as_object) {
+        if metadata.values().all(Value::is_string) && !metadata.is_empty() {
+            openai_req["metadata"] = Value::Object(metadata.clone());
+        }
+    }
+
+    // Thinking config: preserved verbatim for Anthropic upstreams and
+    // mapped to `reasoning_effort` for OpenAI-shaped ones. Dropping
+    // it (the old behaviour) silently turned extended thinking off.
+    if let Some(thinking) = anthropic.get("thinking") {
+        if thinking.is_object() {
+            openai_req["_vibe_thinking"] = thinking.clone();
+            match thinking.get("type").and_then(Value::as_str) {
+                Some("enabled") => {
+                    if let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_u64) {
+                        openai_req["reasoning_effort"] = json!(budget_to_effort(budget));
+                    }
+                }
+                Some("adaptive") => {
+                    // No budget to map; `output_config.effort` below
+                    // is the effort signal when present.
+                }
+                _ => {}
+            }
+        }
+    }
+    // `output_config`: preserved verbatim; its structured-output
+    // format and effort map onto the OpenAI shapes.
+    if let Some(output_config) = anthropic.get("output_config") {
+        if output_config.is_object() {
+            openai_req["_vibe_output_config"] = output_config.clone();
+            if let Some(format) = output_config.get("format") {
+                if format.get("type").and_then(Value::as_str) == Some("json_schema") {
+                    if let Some(schema) = format.get("schema") {
+                        openai_req["response_format"] = json!({
+                            "type": "json_schema",
+                            "json_schema": {"name": "response", "schema": schema}
+                        });
+                    }
+                }
+            }
+            if openai_req.get("reasoning_effort").is_none() {
+                if let Some(effort) = output_config.get("effort").and_then(Value::as_str) {
+                    let mapped = match effort {
+                        "low" | "medium" | "high" => Some(effort),
+                        "max" => Some("xhigh"),
+                        _ => None,
+                    };
+                    if let Some(mapped) = mapped {
+                        openai_req["reasoning_effort"] = json!(mapped);
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(tools) = anthropic.get("tools").and_then(Value::as_array) {
         let mut openai_tools = Vec::new();
         for t in tools {
             let name = t.get("name").and_then(Value::as_str).unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
             let desc = t
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let schema = t.get("input_schema").cloned().unwrap_or(json!({}));
-            openai_tools.push(json!({
-                "type": "function",
-                "function": {"name": name, "description": desc, "parameters": schema}
-            }));
+            let mut schema = t.get("input_schema").cloned().unwrap_or(json!({}));
+            ensure_object_schema(&mut schema);
+            let mut function = json!({"name": name, "description": desc, "parameters": schema});
+            if let Some(strict) = t.get("strict").and_then(Value::as_bool) {
+                function["strict"] = json!(strict);
+            }
+            let mut tool = json!({"type": "function", "function": function});
+            copy_cache_control(t, &mut tool);
+            // Server tools (`web_search_20250305`, …) and custom tools
+            // carrying Anthropic-only fields cannot be expressed as an
+            // OpenAI function tool: keep the function shape for
+            // routing/OpenAI upstreams and the verbatim definition
+            // for Anthropic upstreams.
+            if tool_needs_preservation(t) {
+                tool["_vibe_anthropic_tool"] = t.clone();
+            }
+            openai_tools.push(tool);
         }
         if !openai_tools.is_empty() {
             openai_req["tools"] = json!(openai_tools);
@@ -172,13 +303,198 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         if let Some(mapped) = translate_tool_choice(choice) {
             openai_req["tool_choice"] = mapped;
         }
+        // `disable_parallel_tool_use` is Anthropic's spelling of
+        // OpenAI's `parallel_tool_calls: false`.
+        if let Some(disable) = choice
+            .get("disable_parallel_tool_use")
+            .and_then(Value::as_bool)
+        {
+            openai_req["parallel_tool_calls"] = json!(!disable);
+        }
     }
 
     Ok(openai_req)
 }
 
+/// Anthropic tool definitions whose exact shape an OpenAI function
+/// tool cannot carry: server tools and tools with Anthropic-only
+/// fields (`defer_loading`, `allowed_callers`, …).
+fn tool_needs_preservation(tool: &Value) -> bool {
+    match tool.get("type").and_then(Value::as_str) {
+        Some(kind) if kind != "custom" => return true,
+        _ => {}
+    }
+    tool.as_object().is_some_and(|obj| {
+        obj.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "name" | "description" | "input_schema" | "cache_control" | "strict" | "type"
+            )
+        })
+    })
+}
+
+/// Make a tool parameter schema an object schema: Anthropic and
+/// OpenAI both require `type: "object"` at the top level, and a
+/// schema that merely omits it (common in the wild) 400s otherwise.
+pub(crate) fn ensure_object_schema(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            match map.get("type").and_then(Value::as_str) {
+                None => {
+                    map.insert("type".to_string(), json!("object"));
+                }
+                Some("object") => {}
+                Some(_) => {
+                    // A non-object top-level schema cannot be a tool
+                    // input schema; wrap it so the shape is legal
+                    // and the original schema stays visible.
+                    let original = std::mem::take(schema);
+                    *schema = json!({
+                        "type": "object",
+                        "properties": {"value": original},
+                        "required": ["value"]
+                    });
+                }
+            }
+        }
+        _ => {
+            *schema = json!({"type": "object", "properties": {}});
+        }
+    }
+}
+
+/// Anthropic `system` (string or block array) → canonical system
+/// message. Cache breakpoints ride on the content parts; a system
+/// carrying non-text blocks is also preserved verbatim in
+/// `_vibe_system_blocks` for Anthropic upstreams.
+fn translate_system(system: &Value, verbatim: &mut Option<Value>) -> Option<Value> {
+    if let Some(s) = system.as_str() {
+        if s.is_empty() {
+            return None;
+        }
+        return Some(json!({"role": "system", "content": s}));
+    }
+    let blocks = system.as_array()?;
+    let mut parts: Vec<Value> = Vec::new();
+    let mut has_cache_control = false;
+    let mut has_non_text = false;
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    if t.is_empty() && block.get("cache_control").is_none() {
+                        continue;
+                    }
+                    let mut part = json!({"type": "text", "text": t});
+                    copy_cache_control(block, &mut part);
+                    has_cache_control |= part.get("cache_control").is_some();
+                    parts.push(part);
+                }
+            }
+            _ => {
+                has_non_text = true;
+                if let Some(part) = translate_user_block(block) {
+                    parts.push(part);
+                }
+            }
+        }
+    }
+    if has_non_text {
+        *verbatim = Some(system.clone());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if !has_cache_control && !has_non_text {
+        let text = parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            return None;
+        }
+        return Some(json!({"role": "system", "content": text}));
+    }
+    Some(json!({"role": "system", "content": parts}))
+}
+
+/// Whether an Anthropic message's blocks contain anything the
+/// canonical shape cannot faithfully represent, so the original
+/// blocks must ride along in `_vibe_anthropic_blocks` for an
+/// Anthropic upstream. Plain text/image/tool turns do not pay the
+/// duplication.
+fn message_needs_preservation(role: &str, blocks: &[Value]) -> bool {
+    let mut saw_text = false;
+    let mut saw_tool_result = false;
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {
+                saw_text = true;
+                if block.get("citations").is_some() {
+                    return true;
+                }
+            }
+            "image" => {
+                // A Files-API image has no canonical shape, and an
+                // image in an assistant turn cannot be represented
+                // either: preserve both verbatim.
+                if role == "assistant"
+                    || block
+                        .get("source")
+                        .and_then(|src| src.get("type"))
+                        .and_then(Value::as_str)
+                        != Some("base64")
+                        && block
+                            .get("source")
+                            .and_then(|src| src.get("type"))
+                            .and_then(Value::as_str)
+                            != Some("url")
+                {
+                    return true;
+                }
+            }
+            "tool_use" => {
+                if block.get("cache_control").is_some()
+                    || !block.get("input").is_some_and(Value::is_object)
+                {
+                    return true;
+                }
+            }
+            "tool_result" => {
+                saw_tool_result = true;
+                if block.get("is_error").and_then(Value::as_bool) == Some(true)
+                    || block.get("cache_control").is_some()
+                {
+                    return true;
+                }
+                // Images inside a tool_result move to a following
+                // user message canonically; verbatim keeps them
+                // inside the result where Anthropic put them.
+                if let Some(parts) = block.get("content").and_then(Value::as_array) {
+                    if parts
+                        .iter()
+                        .any(|p| p.get("type").and_then(Value::as_str) != Some("text"))
+                    {
+                        return true;
+                    }
+                }
+            }
+            // thinking / redacted_thinking (signatures!), document,
+            // search_result, server-tool blocks, and anything this
+            // translator does not know: preserve, never drop.
+            _ => return true,
+        }
+    }
+    // Mixed [text, tool_result] ordering cannot survive the canonical
+    // split into tool + user messages.
+    role != "assistant" && saw_text && saw_tool_result
+}
+
 /// Translate one Anthropic message (string or block array) into OpenAI messages.
-fn translate_message(role: &str, content: &Value, out: &mut Vec<Value>) {
+fn translate_message(role: &str, content: &Value, turn: usize, out: &mut Vec<Value>) {
+    let start = out.len();
     // Plain string content.
     if let Some(s) = content.as_str() {
         out.push(json!({"role": role, "content": s}));
@@ -191,64 +507,109 @@ fn translate_message(role: &str, content: &Value, out: &mut Vec<Value>) {
     };
 
     if role == "assistant" {
-        let mut text_parts = Vec::new();
-        let mut tool_calls = Vec::new();
-        for block in blocks {
-            match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                "text" => {
-                    if let Some(t) = block.get("text").and_then(Value::as_str) {
-                        text_parts.push(t.to_string());
-                    }
-                }
-                "tool_use" => {
-                    let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
-                    let name = block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let input = block.get("input").cloned().unwrap_or(json!({}));
-                    tool_calls.push(json!({
-                        "id": id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": serde_json::to_string(&input).unwrap_or_else(|_| "{}".into()),
-                        }
-                    }));
-                }
-                _ => {}
-            }
-        }
-        let text = text_parts.join("\n");
-        let mut msg = json!({"role": "assistant"});
-        msg["content"] = if text.is_empty() {
-            Value::Null
-        } else {
-            json!(text)
-        };
-        if !tool_calls.is_empty() {
-            msg["tool_calls"] = json!(tool_calls);
-        }
-        out.push(msg);
-        return;
+        translate_assistant_message(blocks, out);
+    } else {
+        translate_user_message(role, blocks, out);
     }
 
-    // User (or other) role: text/image parts plus tool_result blocks.
-    let mut user_parts: Vec<Value> = Vec::new();
-    let mut has_non_text = false;
+    if out.len() == start && !blocks.is_empty() {
+        // A turn whose blocks produced nothing canonical (e.g. only
+        // an unknown block type) must not vanish from the history.
+        out.push(json!({
+            "role": role,
+            "content": "[unsupported Anthropic content block]"
+        }));
+    }
+
+    if message_needs_preservation(role, blocks) {
+        for (i, msg) in out[start..].iter_mut().enumerate() {
+            msg["_vibe_turn"] = json!(turn);
+            if i == 0 {
+                msg["_vibe_anthropic_blocks"] = Value::Array(blocks.to_vec());
+                msg["_vibe_anthropic_role"] = json!(role);
+            }
+        }
+    }
+}
+
+fn translate_assistant_message(blocks: &[Value], out: &mut Vec<Value>) {
+    let mut text_parts: Vec<Value> = Vec::new();
+    let mut thinking_parts: Vec<String> = Vec::new();
+    let mut tool_calls = Vec::new();
     for block in blocks {
         match block.get("type").and_then(Value::as_str).unwrap_or("") {
             "text" => {
                 if let Some(t) = block.get("text").and_then(Value::as_str) {
-                    user_parts.push(json!({"type": "text", "text": t}));
+                    let mut part = json!({"type": "text", "text": t});
+                    copy_cache_control(block, &mut part);
+                    text_parts.push(part);
                 }
             }
-            "image" => {
-                if let Some(part) = translate_image_block(block) {
-                    user_parts.push(part);
-                    has_non_text = true;
+            "thinking" => {
+                if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                    thinking_parts.push(t.to_string());
                 }
             }
+            "redacted_thinking" => {
+                // Opaque by design; the verbatim blocks carry it to
+                // Anthropic upstreams. Nothing readable to surface.
+            }
+            "tool_use" => {
+                let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let input = block.get("input").cloned().unwrap_or(json!({}));
+                let mut call = json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": serde_json::to_string(&input).unwrap_or_else(|_| "{}".into()),
+                    }
+                });
+                copy_cache_control(block, &mut call);
+                tool_calls.push(call);
+            }
+            _ => {}
+        }
+    }
+    if text_parts.is_empty() && thinking_parts.is_empty() && tool_calls.is_empty() {
+        return;
+    }
+    let has_cache_control = text_parts.iter().any(|p| p.get("cache_control").is_some());
+    let text = text_parts
+        .iter()
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut msg = json!({"role": "assistant"});
+    msg["content"] = if has_cache_control {
+        json!(text_parts)
+    } else if text.is_empty() && !tool_calls.is_empty() {
+        Value::Null
+    } else {
+        // A thinking-only turn gets `content: ""`, never
+        // `content: null` with no tool_calls (a shape several
+        // OpenAI-shaped upstreams reject outright).
+        json!(text)
+    };
+    if !thinking_parts.is_empty() {
+        msg["reasoning_content"] = json!(thinking_parts.join("\n"));
+    }
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = json!(tool_calls);
+    }
+    out.push(msg);
+}
+
+fn translate_user_message(role: &str, blocks: &[Value], out: &mut Vec<Value>) {
+    // User (or other) role: text/image/document parts plus tool_result blocks.
+    let mut user_parts: Vec<Value> = Vec::new();
+    let mut has_non_text = false;
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str).unwrap_or("") {
             "tool_result" => {
                 let tool_call_id = block
                     .get("tool_use_id")
@@ -256,11 +617,16 @@ fn translate_message(role: &str, content: &Value, out: &mut Vec<Value>) {
                     .unwrap_or_default();
                 let result_content = block.get("content").unwrap_or(&Value::Null);
                 let result_text = extract_text_content(result_content);
-                out.push(json!({
+                let mut tool_msg = json!({
                     "role": "tool",
                     "tool_call_id": tool_call_id,
                     "content": result_text,
-                }));
+                });
+                if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    tool_msg["_vibe_is_error"] = json!(true);
+                }
+                copy_cache_control(block, &mut tool_msg);
+                out.push(tool_msg);
                 // Images inside a tool_result (e.g. a screenshot tool)
                 // must not be dropped: an OpenAI tool message cannot
                 // carry image_url parts, so they ride in the following
@@ -279,7 +645,22 @@ fn translate_message(role: &str, content: &Value, out: &mut Vec<Value>) {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                // A document's `context` is prompt text an
+                // OpenAI-shaped upstream should still see.
+                if block.get("type").and_then(Value::as_str) == Some("document") {
+                    if let Some(context) = block.get("context").and_then(Value::as_str) {
+                        if !context.is_empty() {
+                            user_parts.push(json!({"type": "text", "text": context}));
+                        }
+                    }
+                }
+                if let Some(part) = translate_user_block(block) {
+                    has_non_text |= part.get("type").and_then(Value::as_str) != Some("text")
+                        || part.get("cache_control").is_some();
+                    user_parts.push(part);
+                }
+            }
         }
     }
     if !user_parts.is_empty() {
@@ -297,6 +678,107 @@ fn translate_message(role: &str, content: &Value, out: &mut Vec<Value>) {
     }
 }
 
+/// One non-tool Anthropic content block → canonical OpenAI part.
+/// Unknown block types become a visible placeholder text part (the
+/// verbatim blocks preserve them for Anthropic upstreams) rather
+/// than vanishing.
+fn translate_user_block(block: &Value) -> Option<Value> {
+    let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut part = match kind {
+        "text" => {
+            let t = block.get("text").and_then(Value::as_str)?;
+            json!({"type": "text", "text": t})
+        }
+        "image" => translate_image_block(block)?,
+        "document" => translate_document_block(block),
+        "search_result" => {
+            let title = block.get("title").and_then(Value::as_str).unwrap_or("");
+            let source = block.get("source").and_then(Value::as_str).unwrap_or("");
+            let body = extract_text_content(block.get("content").unwrap_or(&Value::Null));
+            let mut text = String::new();
+            if !title.is_empty() {
+                text.push_str(title);
+            }
+            if !source.is_empty() {
+                if !text.is_empty() {
+                    text.push_str(" (");
+                    text.push_str(source);
+                    text.push(')');
+                } else {
+                    text.push_str(source);
+                }
+            }
+            if !body.is_empty() {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&body);
+            }
+            json!({"type": "text", "text": text})
+        }
+        _ => json!({
+            "type": "text",
+            "text": format!("[unsupported Anthropic content block: {kind}]")
+        }),
+    };
+    copy_cache_control(block, &mut part);
+    Some(part)
+}
+
+/// Anthropic `document` block → OpenAI `file` part. Every source
+/// shape Anthropic defines maps onto the file part; an unrecognized
+/// source degrades to a visible placeholder (verbatim preservation
+/// still carries the original to Anthropic upstreams), never to a
+/// silently dropped turn.
+fn translate_document_block(block: &Value) -> Value {
+    let title = block.get("title").and_then(Value::as_str);
+    let source = block.get("source").cloned().unwrap_or(Value::Null);
+    let kind = source.get("type").and_then(Value::as_str).unwrap_or("");
+    let filename = title.unwrap_or("document.pdf").to_string();
+    match kind {
+        "base64" => {
+            let media = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("application/pdf");
+            let data = source.get("data").and_then(Value::as_str).unwrap_or("");
+            json!({"type": "file", "file": {
+                "filename": filename,
+                "file_data": format!("data:{media};base64,{data}")
+            }})
+        }
+        "text" => {
+            let data = source.get("data").and_then(Value::as_str).unwrap_or("");
+            let media = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("text/plain");
+            json!({"type": "file", "file": {
+                "filename": if title.is_some() { filename } else { "document.txt".to_string() },
+                "file_data": format!("data:{media};base64,{}", base64_encode(data.as_bytes()))
+            }})
+        }
+        "url" => {
+            let url = source.get("url").and_then(Value::as_str).unwrap_or("");
+            json!({"type": "file", "file": {"filename": filename, "file_data": url}})
+        }
+        "file" => {
+            let file_id = source.get("file_id").and_then(Value::as_str).unwrap_or("");
+            json!({"type": "file", "file": {"filename": filename, "file_id": file_id}})
+        }
+        "content" => {
+            // A document whose content is itself blocks: surface the
+            // text so an OpenAI-shaped upstream can read it.
+            let text = extract_text_content(source.get("content").unwrap_or(&Value::Null));
+            json!({"type": "text", "text": text})
+        }
+        _ => json!({
+            "type": "text",
+            "text": format!("[unsupported document source: {kind}]")
+        }),
+    }
+}
+
 /// Translate an Anthropic image block (base64 source or URL) to OpenAI image_url.
 fn translate_image_block(block: &Value) -> Option<Value> {
     let source = block.get("source")?;
@@ -311,9 +793,26 @@ fn translate_image_block(block: &Value) -> Option<Value> {
             format!("data:{media};base64,{data}")
         }
         "url" => source.get("url").and_then(Value::as_str)?.to_string(),
-        _ => return None,
+        "file" => {
+            // No OpenAI image_url shape for a Files-API id; keep it
+            // visible instead of dropping the image silently. The
+            // verbatim blocks preserve it for Anthropic upstreams.
+            let file_id = source.get("file_id").and_then(Value::as_str).unwrap_or("");
+            return Some(json!({
+                "type": "text",
+                "text": format!("[image file_id: {file_id}]")
+            }));
+        }
+        _ => {
+            return Some(json!({
+                "type": "text",
+                "text": format!("[unsupported image source: {kind}]")
+            }));
+        }
     };
-    Some(json!({"type": "image_url", "image_url": {"url": url}}))
+    let mut part = json!({"type": "image_url", "image_url": {"url": url}});
+    copy_cache_control(block, &mut part);
+    Some(part)
 }
 
 fn translate_tool_choice(choice: &Value) -> Option<Value> {
@@ -341,32 +840,61 @@ fn translate_tool_choice(choice: &Value) -> Option<Value> {
 // ---------------------------------------------------------------- response
 
 /// Convert an OpenAI chat completions response into Anthropic `/v1/messages`.
+///
+/// Stop-reason precedence: `length` always wins (`max_tokens`) — a
+/// truncated tool call must never be masked as a callable `tool_use`
+/// — then refusal/content-filter, then a real tool call, then a stop
+/// sequence, then `end_turn`.
 pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
     let id = openai
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("chatcmpl-default");
-    let message = openai
-        .get("choices")
-        .and_then(|c| c.get(0))
+    let choice = openai.get("choices").and_then(|c| c.get(0));
+    let message = choice
         .and_then(|c| c.get("message"))
         .cloned()
         .unwrap_or(json!({}));
-
-    let text = message
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let finish_reason = openai
-        .get("choices")
-        .and_then(|c| c.get(0))
+    let finish_reason = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
         .unwrap_or("stop");
+    let stop_sequence = choice
+        .and_then(|c| c.get("stop_sequence"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     let mut content_blocks = Vec::new();
+
+    // Thinking first: verbatim preserved blocks when the canonical
+    // message carries them, else the reasoning text as one block.
+    if let Some(blocks) = message
+        .get("_vibe_thinking_blocks")
+        .and_then(Value::as_array)
+    {
+        content_blocks.extend(blocks.iter().cloned());
+    } else if let Some(reasoning) = reasoning_text(&message) {
+        if !reasoning.is_empty() {
+            content_blocks.push(json!({
+                "type": "thinking",
+                "thinking": reasoning,
+                "signature": ""
+            }));
+        }
+    }
+
+    let text = message_text(&message);
     if !text.is_empty() {
         content_blocks.push(json!({"type": "text", "text": text}));
+    }
+    // A refusal is text the client must see, with stop_reason
+    // `refusal` — not an empty `end_turn`.
+    let refusal = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !refusal.is_empty() && refusal != text {
+        content_blocks.push(json!({"type": "text", "text": refusal}));
     }
 
     let mut has_tool_use = false;
@@ -375,14 +903,34 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
             let tc_id = tc.get("id").and_then(Value::as_str).unwrap_or_default();
             let func = tc.get("function").cloned().unwrap_or(json!({}));
             let name = func.get("name").and_then(Value::as_str).unwrap_or_default();
-            let args_str = func
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let input: Value = serde_json::from_str(args_str).unwrap_or(json!({}));
-            content_blocks
-                .push(json!({"type": "tool_use", "id": tc_id, "name": name, "input": input}));
-            has_tool_use = true;
+            match parse_tool_arguments(func.get("arguments")) {
+                ToolArguments::Object(input) => {
+                    content_blocks.push(
+                        json!({"type": "tool_use", "id": tc_id, "name": name, "input": input}),
+                    );
+                    has_tool_use = true;
+                }
+                ToolArguments::NonObject(value) => {
+                    // `input` must be an object; wrap rather than
+                    // emit a shape Anthropic clients reject.
+                    content_blocks.push(json!({
+                        "type": "tool_use", "id": tc_id, "name": name,
+                        "input": {"value": value}
+                    }));
+                    has_tool_use = true;
+                }
+                ToolArguments::Unparseable(raw) => {
+                    // Truncated/garbled arguments: never fabricate a
+                    // callable `tool_use` with `input: {}`. Surface
+                    // the partial call as text; the stop reason
+                    // (max_tokens when truncated) tells the client
+                    // it is incomplete.
+                    content_blocks.push(json!({
+                        "type": "text",
+                        "text": format!("[incomplete tool call: {name}({raw})]")
+                    }));
+                }
+            }
         }
     }
 
@@ -390,16 +938,22 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
         content_blocks.push(json!({"type": "text", "text": ""}));
     }
 
-    let stop_reason = if has_tool_use || finish_reason == "tool_calls" {
+    let stop_reason = if finish_reason == "length" {
+        "max_tokens"
+    } else if finish_reason == "content_filter" || !refusal.is_empty() {
+        "refusal"
+    } else if has_tool_use {
         "tool_use"
+    } else if stop_sequence.is_some() {
+        "stop_sequence"
     } else {
-        match finish_reason {
-            "length" => "max_tokens",
-            "content_filter" => "end_turn",
-            _ => "end_turn",
-        }
+        "end_turn"
     };
 
+    // Usage semantics differ: OpenAI `prompt_tokens` *includes*
+    // cached tokens; Anthropic `input_tokens` *excludes* cache reads
+    // and creations, which are reported separately. Subtract, or a
+    // cache-heavy prompt is double-counted by Anthropic clients.
     let usage_src = openai.get("usage");
     let prompt_tokens = usage_src
         .and_then(|u| u.get("prompt_tokens"))
@@ -409,9 +963,6 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
         .and_then(|u| u.get("completion_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    // Cache tokens pass through (Anthropic names, or OpenAI's
-    // `prompt_tokens_details.cached_tokens`): the old code dropped them.
-    let mut usage = json!({"input_tokens": prompt_tokens, "output_tokens": completion_tokens});
     let read = usage_src
         .and_then(|u| u.get("cache_read_input_tokens"))
         .and_then(Value::as_u64)
@@ -423,14 +974,17 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         );
+    let creation = usage_src
+        .and_then(|u| u.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let input_tokens = prompt_tokens.saturating_sub(read).saturating_sub(creation);
+    let mut usage = json!({"input_tokens": input_tokens, "output_tokens": completion_tokens});
     if read > 0 {
         usage["cache_read_input_tokens"] = json!(read);
     }
-    if let Some(v) = usage_src
-        .and_then(|u| u.get("cache_creation_input_tokens"))
-        .and_then(Value::as_u64)
-    {
-        usage["cache_creation_input_tokens"] = json!(v);
+    if creation > 0 {
+        usage["cache_creation_input_tokens"] = json!(creation);
     }
 
     json!({
@@ -440,9 +994,48 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
         "content": content_blocks,
         "model": model_name,
         "stop_reason": stop_reason,
-        "stop_sequence": null,
+        "stop_sequence": stop_sequence,
         "usage": usage
     })
+}
+
+/// Reasoning text from a canonical message/delta, preferring
+/// `reasoning_content` over `reasoning` when both are present: some
+/// providers send the same text under both names, and concatenating
+/// them doubles the thinking (and its estimated tokens).
+pub(crate) fn reasoning_text(obj: &Value) -> Option<String> {
+    if let Some(t) = obj.get("reasoning_content").and_then(Value::as_str) {
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    obj.get("reasoning")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Assistant text from a canonical message: a plain string, or an
+/// array of content parts (`text`/`refusal` parts).
+fn message_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.get("type").and_then(Value::as_str),
+                    Some("text") | Some("refusal")
+                )
+            })
+            .filter_map(|p| {
+                p.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| p.get("refusal").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 // ---------------------------------------------------------------- streaming
@@ -539,18 +1132,73 @@ pub fn openai_chunk_to_anthropic_events(
     let choice = parsed.get("choices").and_then(|c| c.get(0));
     let delta = choice.and_then(|c| c.get("delta"));
 
-    // Text delta -> text content block.
-    if let Some(text) = delta.and_then(|d| d.get("content")).and_then(Value::as_str) {
+    // Reasoning delta -> thinking content block. `reasoning_content`
+    // wins over `reasoning` when a provider sends both (same text,
+    // two names — emitting both would double the thinking).
+    if let Some(delta) = delta {
+        if let Some(thinking) = reasoning_text(delta) {
+            if !thinking.is_empty() {
+                flush_pending_tools(state, &mut out);
+                let idx = ensure_thinking_block(state, &mut out);
+                state.count_output(&thinking);
+                out.push(frame(
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": thinking}}),
+                ));
+            }
+        }
+        // A thinking signature forwarded by the Anthropic-upstream
+        // converter rides the canonical delta as
+        // `reasoning_signature`; hand it back as a signature_delta
+        // so the client can echo the block verbatim next turn.
+        if let Some(signature) = delta.get("reasoning_signature").and_then(Value::as_str) {
+            if !signature.is_empty() {
+                let idx = ensure_thinking_block(state, &mut out);
+                out.push(frame(
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": idx, "delta": {"type": "signature_delta", "signature": signature}}),
+                ));
+            }
+        }
+        if let Some(data) = delta.get("redacted_thinking").and_then(Value::as_str) {
+            flush_pending_tools(state, &mut out);
+            close_open_block(state, &mut out);
+            let idx = state.next_block_index;
+            state.next_block_index += 1;
+            out.push(frame(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": idx, "content_block": {"type": "redacted_thinking", "data": data}}),
+            ));
+            state.current_open_block = Some(idx);
+            close_open_block(state, &mut out);
+        }
+    }
+
+    // Text delta -> text content block. A refusal delta is text too.
+    let text_delta = delta.and_then(|d| {
+        d.get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                d.get("content").and_then(Value::as_array).map(|parts| {
+                    parts
+                        .iter()
+                        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+            })
+            .or_else(|| d.get("refusal").and_then(Value::as_str).map(str::to_string))
+    });
+    if let Some(text) = text_delta {
         if !text.is_empty() {
+            flush_pending_tools(state, &mut out);
             let idx = ensure_text_block(state, &mut out);
             // Estimate output tokens at ~4 chars/token (the same rule the
             // SSE accumulator uses): counting one token per chunk
             // understated a long reply by orders of magnitude.
-            state.output_tokens = state.output_tokens.saturating_add(
-                u32::try_from(text.chars().count() / 4)
-                    .unwrap_or(u32::MAX)
-                    .max(1),
-            );
+            state.count_output(&text);
             out.push(frame(
                 "content_block_delta",
                 json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": text}}),
@@ -564,29 +1212,7 @@ pub fn openai_chunk_to_anthropic_events(
         .and_then(Value::as_array)
     {
         for tc in tool_calls {
-            let tc_index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
-            let func = tc.get("function");
-            let name = func.and_then(|f| f.get("name")).and_then(Value::as_str);
-            let id = tc.get("id").and_then(Value::as_str);
-
-            let block_idx = ensure_tool_block(state, &mut out, tc_index, id, name);
-
-            if let Some(args) = func
-                .and_then(|f| f.get("arguments"))
-                .and_then(Value::as_str)
-            {
-                if !args.is_empty() {
-                    state.output_tokens = state.output_tokens.saturating_add(
-                        u32::try_from(args.chars().count() / 4)
-                            .unwrap_or(u32::MAX)
-                            .max(1),
-                    );
-                    out.push(frame(
-                        "content_block_delta",
-                        json!({"type": "content_block_delta", "index": block_idx, "delta": {"type": "input_json_delta", "partial_json": args}}),
-                    ));
-                }
-            }
+            process_tool_delta(state, &mut out, tc);
         }
     }
 
@@ -600,11 +1226,22 @@ pub fn openai_chunk_to_anthropic_events(
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
     {
+        if let Some(seq) = choice
+            .and_then(|c| c.get("stop_sequence"))
+            .and_then(Value::as_str)
+        {
+            state.stop_sequence = Some(seq.to_string());
+        }
         state.stop_reason = match reason {
             "tool_calls" => "tool_use".to_string(),
+            // Length wins over any tool call in flight: the call is
+            // truncated and must not read as callable.
             "length" => "max_tokens".to_string(),
+            "content_filter" => "refusal".to_string(),
+            _ if state.stop_sequence.is_some() => "stop_sequence".to_string(),
             _ => "end_turn".to_string(),
         };
+        flush_pending_tools(state, &mut out);
         close_open_block(state, &mut out);
         if state.reported_input_tokens.is_some() || state.reported_output_tokens.is_some() {
             finish_stream(state, &mut out);
@@ -614,6 +1251,267 @@ pub fn openai_chunk_to_anthropic_events(
     }
 
     out
+}
+
+/// Resolve the state key for one tool-call delta. Explicit `index`
+/// wins; an index-less call keys by its id (parallel calls omitting
+/// `index` must not merge into one another); an argument-only
+/// continuation with neither continues the most recent call.
+fn tool_key(state: &mut AnthropicStreamState, tc: &Value) -> u64 {
+    if let Some(index) = tc.get("index").and_then(Value::as_u64) {
+        return index;
+    }
+    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+        if !id.is_empty() {
+            if let Some(&key) = state.synthetic_keys.get(id) {
+                return key;
+            }
+            let key = state.next_synthetic_key;
+            state.next_synthetic_key += 1;
+            state.synthetic_keys.insert(id.to_string(), key);
+            return key;
+        }
+    }
+    let name = tc
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if name.is_empty() {
+        if let Some(key) = state.last_tool_key {
+            return key;
+        }
+    }
+    let key = state.next_synthetic_key;
+    state.next_synthetic_key += 1;
+    key
+}
+
+/// Merge an identity fragment into the accumulated value. Providers
+/// send identity three ways: complete once, as append fragments
+/// (`get_` + `weather`), or cumulative (`get_` + `get_weather`).
+/// A repeat of the accumulated value is a re-send, not a fragment.
+fn merge_identity_fragment(accumulated: &str, fragment: &str) -> String {
+    if fragment.is_empty() || fragment == accumulated {
+        return accumulated.to_string();
+    }
+    if accumulated.is_empty() {
+        return fragment.to_string();
+    }
+    if fragment.starts_with(accumulated) {
+        return fragment.to_string();
+    }
+    if accumulated.starts_with(fragment) {
+        return accumulated.to_string();
+    }
+    format!("{accumulated}{fragment}")
+}
+
+/// True when `incoming` is a *different* call reusing an index: both
+/// ids present and neither is a fragment/cumulative form of the other.
+fn is_new_call_id(existing: &str, incoming: &str) -> bool {
+    !existing.is_empty()
+        && !incoming.is_empty()
+        && existing != incoming
+        && !incoming.starts_with(existing)
+        && !existing.starts_with(incoming)
+}
+
+fn process_tool_delta(state: &mut AnthropicStreamState, out: &mut Vec<String>, tc: &Value) {
+    let key = tool_key(state, tc);
+    state.last_tool_key = Some(key);
+    let func = tc.get("function");
+    let incoming_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+    let incoming_name = func
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let args = func
+        .and_then(|f| f.get("arguments"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    // The same index reused for a new call (a fresh id): finalize
+    // the old call — closing its block — before starting the new
+    // one, instead of merging two distinct calls into one block.
+    if let Some(existing) = state.tool_calls.get(&key) {
+        if is_new_call_id(&existing.id, incoming_id) {
+            flush_tool(state, out, key);
+            close_open_block(state, out);
+            state.tool_calls.remove(&key);
+            state.tool_order.retain(|k| *k != key);
+        }
+    }
+
+    if let std::collections::hash_map::Entry::Vacant(entry) = state.tool_calls.entry(key) {
+        entry.insert(ToolCallState {
+            id: String::new(),
+            name: String::new(),
+            buffered_args: String::new(),
+            block_index: None,
+            identity_stable: false,
+        });
+        state.tool_order.push(key);
+    }
+    state.saw_tool_calls = true;
+
+    let call = state.tool_calls.get_mut(&key).expect("just inserted");
+    let merged_id = merge_identity_fragment(&call.id, incoming_id);
+    let merged_name = merge_identity_fragment(&call.name, incoming_name);
+    let identity_changed = merged_id != call.id || merged_name != call.name;
+    call.id = merged_id;
+    call.name = merged_name;
+    if identity_changed {
+        call.identity_stable = false;
+    } else if !call.id.is_empty() || !call.name.is_empty() {
+        call.identity_stable = true;
+    }
+    // `usize::MAX` marks a nameless call already flushed as an
+    // incomplete-call text block. If its name arrives late it can
+    // still open properly; until then further argument text stays
+    // text, never a tool_use block with an empty name.
+    if call.block_index == Some(usize::MAX) && !call.name.is_empty() {
+        call.block_index = None;
+    }
+    let opened = call.block_index.is_some();
+    let identity_complete = !call.id.is_empty() && !call.name.is_empty();
+    let stable = call.identity_stable;
+    if !args.is_empty() {
+        state.count_output(args);
+    }
+
+    if opened && state.tool_calls[&key].block_index == Some(usize::MAX) {
+        if !args.is_empty() {
+            let idx = ensure_text_block(state, out);
+            out.push(frame(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": args}}),
+            ));
+        }
+        return;
+    }
+    if opened {
+        if identity_changed {
+            // The block already went out with the old identity and
+            // cannot be amended: close it and reopen corrected.
+            // Argument text already emitted stays in the old block.
+            close_open_block(state, out);
+            open_tool_block(state, out, key);
+        } else if state.current_open_block != state.tool_calls[&key].block_index {
+            // An interleaved block closed this call's block; reopen
+            // under the same identity for the resumed arguments.
+            open_tool_block(state, out, key);
+        }
+        if !args.is_empty() {
+            let idx = state.tool_calls[&key].block_index.expect("opened");
+            out.push(frame(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": args}}),
+            ));
+        }
+        return;
+    }
+
+    // Not opened yet: buffer arguments until identity is complete
+    // and stable, so a fragmented name / late id is whole in the
+    // `content_block_start`.
+    state
+        .tool_calls
+        .get_mut(&key)
+        .expect("present")
+        .buffered_args
+        .push_str(args);
+    if identity_complete && stable && !state.tool_calls[&key].buffered_args.is_empty() {
+        open_tool_block(state, out, key);
+        emit_buffered_args(state, out, key);
+    }
+}
+
+/// Open the Anthropic `tool_use` block for a call (closing whatever
+/// block is currently open). A missing id is synthesized at flush
+/// time; a missing name cannot be invented and is handled by the
+/// caller as an incomplete call.
+fn open_tool_block(state: &mut AnthropicStreamState, out: &mut Vec<String>, key: u64) {
+    close_open_block(state, out);
+    let idx = state.next_block_index;
+    state.next_block_index += 1;
+    let call = state.tool_calls.get_mut(&key).expect("present");
+    if call.id.is_empty() {
+        call.id = format!("toolu_{key:016x}");
+    }
+    call.block_index = Some(idx);
+    let (id, name) = (call.id.clone(), call.name.clone());
+    out.push(frame(
+        "content_block_start",
+        json!({
+            "type": "content_block_start",
+            "index": idx,
+            "content_block": {
+                "type": "tool_use",
+                "id": id,
+                "name": name,
+                "input": {}
+            }
+        }),
+    ));
+    state.current_open_block = Some(idx);
+}
+
+fn emit_buffered_args(state: &mut AnthropicStreamState, out: &mut Vec<String>, key: u64) {
+    let call = state.tool_calls.get_mut(&key).expect("present");
+    if call.buffered_args.is_empty() {
+        return;
+    }
+    let args = std::mem::take(&mut call.buffered_args);
+    let idx = call.block_index.expect("opened before emitting");
+    out.push(frame(
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": args}}),
+    ));
+}
+
+/// Flush one pending call: open its block (synthesizing an id if the
+/// provider never sent one) and emit its buffered arguments. A call
+/// with no name at all is not a callable tool_use; surface its
+/// argument text as an incomplete-call text block instead.
+fn flush_tool(state: &mut AnthropicStreamState, out: &mut Vec<String>, key: u64) {
+    let Some(call) = state.tool_calls.get(&key) else {
+        return;
+    };
+    if call.block_index.is_some() {
+        return;
+    }
+    if call.name.is_empty() {
+        let args = call.buffered_args.clone();
+        state
+            .tool_calls
+            .get_mut(&key)
+            .expect("present")
+            .buffered_args
+            .clear();
+        // Mark as emitted so a second flush does not repeat it.
+        state.tool_calls.get_mut(&key).expect("present").block_index = Some(usize::MAX);
+        if !args.is_empty() {
+            let idx = ensure_text_block(state, out);
+            out.push(frame(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": format!("[incomplete tool call: ({args})]")}}),
+            ));
+        }
+        return;
+    }
+    open_tool_block(state, out, key);
+    emit_buffered_args(state, out, key);
+}
+
+/// Flush every pending (unopened) tool call in first-seen order.
+/// Called before text/thinking blocks and at finish, so block order
+/// matches the order the provider produced content in.
+fn flush_pending_tools(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
+    let keys = state.tool_order.clone();
+    for key in keys {
+        flush_tool(state, out, key);
+    }
 }
 
 /// Emit the `message_start` event exactly once, before any content or terminal
@@ -667,63 +1565,32 @@ fn ensure_text_block(state: &mut AnthropicStreamState, out: &mut Vec<String>) ->
     idx
 }
 
-/// The open `tool_use` block for OpenAI tool-call `tc_index`, opening
-/// (or reopening, when an interleaved block closed it) as needed.
-/// Anthropic blocks are strictly sequential and cannot be resumed, so
-/// a reopened call gets a fresh block index carrying the same id/name;
-/// argument deltas already emitted stay in the earlier block.
-fn ensure_tool_block(
-    state: &mut AnthropicStreamState,
-    out: &mut Vec<String>,
-    tc_index: u64,
-    id: Option<&str>,
-    name: Option<&str>,
-) -> usize {
-    if let Some(block) = state.tool_blocks.get(&tc_index) {
-        if state.current_open_block == Some(block.index) {
-            return block.index;
+fn ensure_thinking_block(state: &mut AnthropicStreamState, out: &mut Vec<String>) -> usize {
+    if let Some(idx) = state.thinking_block_index {
+        if state.current_open_block == Some(idx) {
+            return idx;
         }
     }
     close_open_block(state, out);
     let idx = state.next_block_index;
     state.next_block_index += 1;
-    let prior = state.tool_blocks.get(&tc_index).cloned();
-    let block = ToolBlock {
-        index: idx,
-        id: id
-            .map(str::to_string)
-            .or_else(|| prior.as_ref().map(|b| b.id.clone()))
-            .unwrap_or_default(),
-        name: name
-            .map(str::to_string)
-            .or_else(|| prior.as_ref().map(|b| b.name.clone()))
-            .unwrap_or_default(),
-    };
-    state.saw_tool_calls = true;
+    state.thinking_block_index = Some(idx);
     out.push(frame(
         "content_block_start",
-        json!({
-            "type": "content_block_start",
-            "index": idx,
-            "content_block": {
-                "type": "tool_use",
-                "id": block.id,
-                "name": block.name,
-                "input": {}
-            }
-        }),
+        json!({"type": "content_block_start", "index": idx, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
     ));
-    state.tool_blocks.insert(tc_index, block);
     state.current_open_block = Some(idx);
     idx
 }
 
 fn close_open_block(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     if let Some(idx) = state.current_open_block.take() {
-        out.push(frame(
-            "content_block_stop",
-            json!({"type": "content_block_stop", "index": idx}),
-        ));
+        if idx != usize::MAX {
+            out.push(frame(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": idx}),
+            ));
+        }
     }
 }
 
@@ -733,7 +1600,9 @@ fn close_open_block(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
 /// `error` event and `message_stop`, so the client learns the stream
 /// died instead of hanging on a silent truncation. No usage is
 /// fabricated here — the error carries none. A stream that already
-/// terminated (finished or errored) emits nothing further.
+/// terminated (finished or errored) emits nothing further. Pending
+/// unopened tool calls are discarded: an incomplete call must not
+/// become callable on the error path.
 pub fn anthropic_stream_error_events(
     state: &mut AnthropicStreamState,
     message: &str,
@@ -774,6 +1643,7 @@ pub fn anthropic_stream_finish_events(state: &mut AnthropicStreamState) -> Vec<S
 fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     state.finished = true;
     state.finish_pending = false;
+    flush_pending_tools(state, out);
     close_open_block(state, out);
     let stop_reason = if state.saw_tool_calls && state.stop_reason == "end_turn" {
         "tool_use"
@@ -782,10 +1652,15 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     };
     // Real usage, when the provider reported it: input tokens (dropped
     // by the old code), cache tokens, and output tokens — reported if
-    // present, estimated (~4 chars/token) otherwise.
+    // present, estimated (~4 chars/token) otherwise. Anthropic
+    // `input_tokens` excludes cached tokens, which OpenAI's
+    // `prompt_tokens` includes: subtract so the prompt is not
+    // double-counted.
     let mut usage = json!({"output_tokens": state.final_output_tokens()});
     if let Some(input) = state.reported_input_tokens {
-        usage["input_tokens"] = json!(input);
+        usage["input_tokens"] = json!(input
+            .saturating_sub(state.reported_cache_read)
+            .saturating_sub(state.reported_cache_creation));
     }
     if state.reported_cache_read > 0 {
         usage["cache_read_input_tokens"] = json!(state.reported_cache_read);
@@ -797,7 +1672,7 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
         "message_delta",
         json!({
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+            "delta": {"stop_reason": stop_reason, "stop_sequence": state.stop_sequence},
             "usage": usage
         }),
     ));
@@ -923,13 +1798,21 @@ mod tests {
 
         let c2 = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "get_weather", "arguments": "{\"city\":"}}]}, "finish_reason": null}]}).to_string();
         let evs2 = openai_chunk_to_anthropic_events(&c2, &mut state);
-        assert!(evs2.iter().any(|e| e.contains("content_block_stop"))); // text block closed
-        assert!(evs2
-            .iter()
-            .any(|e| e.contains("tool_use") && e.contains("get_weather")));
+        // Identity is buffered for one chunk (a fragmented name or
+        // late id must not be baked into content_block_start), so
+        // the tool block has not opened yet.
+        assert!(evs2.is_empty(), "{evs2:?}");
 
         let c3 = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"Paris\"}"}}]}, "finish_reason": null}]}).to_string();
         let evs3 = openai_chunk_to_anthropic_events(&c3, &mut state);
+        assert!(evs3.iter().any(|e| e.contains("content_block_stop"))); // text block closed
+        assert!(evs3
+            .iter()
+            .any(|e| e.contains("tool_use") && e.contains("get_weather")));
+        // Buffered + new argument text both arrive.
+        assert!(evs3
+            .iter()
+            .any(|e| e.contains("input_json_delta") && e.contains("city")));
         assert!(evs3
             .iter()
             .any(|e| e.contains("input_json_delta") && e.contains("Paris")));
@@ -1009,7 +1892,9 @@ mod tests {
             .iter()
             .find(|e| e.contains("message_delta"))
             .expect("message_delta");
-        assert!(delta.contains("\"input_tokens\":10"), "{delta}");
+        // Anthropic input_tokens excludes the 3 cached tokens that
+        // OpenAI's prompt_tokens=10 includes.
+        assert!(delta.contains("\"input_tokens\":7"), "{delta}");
         assert!(delta.contains("\"output_tokens\":5"), "{delta}");
         assert!(delta.contains("\"cache_read_input_tokens\":3"), "{delta}");
     }
@@ -1042,7 +1927,9 @@ mod tests {
             }
         });
         let out = openai_to_anthropic_response(&openai, "m");
-        assert_eq!(out["usage"]["input_tokens"], 12);
+        // 12 prompt tokens include the 7 cached; Anthropic
+        // input_tokens is the uncached remainder.
+        assert_eq!(out["usage"]["input_tokens"], 5);
         assert_eq!(out["usage"]["cache_read_input_tokens"], 7);
     }
 
@@ -1127,29 +2014,31 @@ mod tests {
 
     #[test]
     fn streaming_interleaved_tool_args_reopen_a_fresh_block() {
-        // Parallel calls whose argument deltas interleave: when call 0
-        // resumes after call 1 closed its block, it reopens under the
-        // same id instead of delta-ing into the stopped block.
+        // Parallel calls whose argument deltas interleave: identity
+        // buffering opens each call whole (in first-seen order at
+        // flush), so no call delta lands in a stopped block and no
+        // reopen is needed. (Before buffering, this reopened c1 as
+        // a second block with the same id.)
         let mut state = AnthropicStreamState::new("m");
         let mut all = Vec::new();
         for chunk in [
             json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{\"a\":"}}]}, "finish_reason": null}]}),
             json!({"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "g", "arguments": "{}"}}]}, "finish_reason": null}]}),
             json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
         ] {
             all.extend(openai_chunk_to_anthropic_events(
                 &chunk.to_string(),
                 &mut state,
             ));
         }
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
         let joined = all.join("");
-        assert_eq!(
-            joined.matches("\"id\":\"c1\"").count(),
-            2,
-            "c1 reopens: {joined}"
-        );
-        let resumed = all.iter().find(|e| e.contains("1}")).unwrap();
-        assert!(resumed.contains("\"index\":2"), "{resumed}");
+        assert_eq!(joined.matches("\"id\":\"c1\"").count(), 1, "{joined}");
+        assert_eq!(joined.matches("\"id\":\"c2\"").count(), 1, "{joined}");
+        // c1's full arguments arrive in its one block.
+        let a = all.iter().find(|e| e.contains("\\\"a\\\"")).unwrap();
+        assert!(a.contains("1}"), "{a}");
     }
 
     #[test]
@@ -1226,7 +2115,8 @@ mod tests {
             .iter()
             .find(|e| e.contains("message_delta"))
             .expect("message_delta");
-        assert!(delta.contains("\"input_tokens\":11"), "{delta}");
+        // 11 prompt - 3 cache-read - 2 cache-creation = 6 uncached.
+        assert!(delta.contains("\"input_tokens\":6"), "{delta}");
         assert!(delta.contains("\"output_tokens\":7"), "{delta}");
         assert!(delta.contains("\"cache_read_input_tokens\":3"), "{delta}");
         assert!(
@@ -1329,5 +2219,475 @@ mod tests {
             "{evs:?}"
         );
         assert!(evs.iter().any(|e| e.contains("message_stop")), "{evs:?}");
+    }
+
+    #[test]
+    fn length_finish_never_masks_truncated_tool_call_as_tool_use() {
+        // Regression (item 1): truncated arguments became input:{}
+        // with stop_reason tool_use — a callable fabricated call.
+        let resp = json!({
+            "id": "c1",
+            "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Par"}}
+            ]}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        });
+        let out = openai_to_anthropic_response(&resp, "m");
+        assert_eq!(out["stop_reason"], "max_tokens");
+        assert!(
+            !out["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "tool_use"),
+            "no fabricated callable tool_use: {out}"
+        );
+        assert!(
+            out["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("incomplete tool call"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tool_arguments_object_and_non_object_shapes() {
+        // Arguments as a JSON object (not a string) must be accepted;
+        // non-object arguments must not produce non-object input.
+        let resp = json!({
+            "id": "c1",
+            "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": {"x": 1}}},
+                {"id": "b", "type": "function", "function": {"name": "g", "arguments": "[1,2]"}},
+                {"id": "c", "type": "function", "function": {"name": "h", "arguments": "\"raw\""}}
+            ]}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        });
+        let out = openai_to_anthropic_response(&resp, "m");
+        assert_eq!(out["stop_reason"], "tool_use");
+        assert_eq!(out["content"][0]["input"], json!({"x": 1}));
+        assert_eq!(out["content"][1]["input"], json!({"value": [1, 2]}));
+        assert_eq!(out["content"][2]["input"], json!({"value": "raw"}));
+    }
+
+    #[test]
+    fn streaming_fragmented_name_and_late_id_are_buffered_whole() {
+        // Regression (item 2): the block opened as id:"" name:"get_"
+        // and the rest of the identity was dropped.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "get_"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "weather"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_9", "function": {"arguments": "{\"city\":\"Paris\"}"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let joined = all.join("");
+        assert!(joined.contains("\"name\":\"get_weather\""), "{joined}");
+        assert!(joined.contains("\"id\":\"call_9\""), "{joined}");
+        assert!(!joined.contains("\"name\":\"get_\""), "{joined}");
+        assert!(joined.contains("Paris"), "{joined}");
+    }
+
+    #[test]
+    fn streaming_same_index_new_id_opens_a_new_block() {
+        // Regression (item 2): index reuse merged distinct calls.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ""}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c2", "function": {"name": "g", "arguments": "{\"y\":2}"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let joined = all.join("");
+        assert!(joined.contains("\"id\":\"c1\""), "{joined}");
+        assert!(joined.contains("\"id\":\"c2\""), "{joined}");
+        assert!(joined.contains("\"name\":\"g\""), "{joined}");
+        // c1's block is stopped before c2's opens.
+        let c1_stop = joined.find("content_block_stop").unwrap();
+        let c2_start = joined.find("\"id\":\"c2\"").unwrap();
+        assert!(c1_stop < c2_start, "{joined}");
+    }
+
+    #[test]
+    fn streaming_parallel_calls_without_index_do_not_merge() {
+        // Regression (item 2): missing index defaulted to 0, merging
+        // parallel calls into one block.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"id": "c1", "function": {"name": "f", "arguments": "{\"a\":1}"}},
+                {"id": "c2", "function": {"name": "g", "arguments": "{\"b\":2}"}}
+            ]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let joined = all.join("");
+        assert!(
+            joined.contains("\"id\":\"c1\"") && joined.contains("\"id\":\"c2\""),
+            "{joined}"
+        );
+        assert_eq!(
+            joined.matches("\"type\":\"content_block_start\"").count(),
+            2,
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn streaming_length_finish_wins_over_tool_call() {
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{\"a\":"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let joined = all.join("");
+        assert!(
+            joined.contains("\"stop_reason\":\"max_tokens\""),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn thinking_config_and_blocks_survive_toward_anthropic_upstream() {
+        // Regression (item 3): thinking config and signed thinking
+        // blocks were dropped.
+        let req = json!({
+            "model": "m",
+            "max_tokens": 8192,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hmm", "signature": "sig123"},
+                    {"type": "tool_use", "id": "tu1", "name": "f", "input": {"x": 1}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}
+                ]}
+            ]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        assert_eq!(canonical["reasoning_effort"], "low");
+        let assistant = canonical["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["reasoning_content"], "hmm");
+        // Round trip back to Anthropic shape restores config + signature.
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&canonical).unwrap();
+        assert_eq!(
+            back["thinking"],
+            json!({"type": "enabled", "budget_tokens": 4096})
+        );
+        let blocks = back["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["signature"], "sig123");
+        assert_eq!(blocks[1]["type"], "tool_use");
+    }
+
+    #[test]
+    fn thinking_only_assistant_turn_is_not_null_content() {
+        let req = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "only thinking", "signature": "s"}
+                ]},
+                {"role": "user", "content": "go on"}
+            ]
+        });
+        let out = anthropic_to_openai_request(&req).unwrap();
+        let assistant = out["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["content"], "");
+        assert_eq!(assistant["reasoning_content"], "only thinking");
+        assert!(assistant.get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn streaming_reasoning_becomes_thinking_block_once() {
+        // reasoning_content + reasoning carrying the same text must
+        // not double the thinking.
+        let mut state = AnthropicStreamState::new("m");
+        let chunk = json!({"choices": [{"delta": {
+            "reasoning_content": "thinking hard",
+            "reasoning": "thinking hard",
+            "content": "answer"
+        }, "finish_reason": null}]})
+        .to_string();
+        let evs = openai_chunk_to_anthropic_events(&chunk, &mut state);
+        let joined = evs.join("");
+        assert!(joined.contains("\"type\":\"thinking\""), "{joined}");
+        assert_eq!(joined.matches("thinking hard").count(), 1, "{joined}");
+        assert!(joined.contains("thinking_delta"), "{joined}");
+        assert!(joined.contains("answer"), "{joined}");
+    }
+
+    #[test]
+    fn document_block_becomes_file_part_and_round_trips() {
+        // Regression (item 4): document blocks were silently dropped;
+        // a document-only turn vanished.
+        let req = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "title": "report.pdf",
+                 "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+            ]}]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        let msgs = canonical["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "document-only turn must not vanish: {canonical}"
+        );
+        let part = &msgs[0]["content"][0];
+        assert_eq!(part["type"], "file");
+        assert_eq!(part["file"]["filename"], "report.pdf");
+        assert_eq!(
+            part["file"]["file_data"],
+            "data:application/pdf;base64,JVBERi0="
+        );
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&canonical).unwrap();
+        let block = &back["messages"][0]["content"][0];
+        assert_eq!(block["type"], "document");
+        assert_eq!(block["source"]["data"], "JVBERi0=");
+        assert_eq!(block["title"], "report.pdf");
+    }
+
+    #[test]
+    fn search_result_and_unknown_blocks_are_not_dropped() {
+        let req = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "search_result", "source": "https://example.test",
+                 "title": "Example", "content": [{"type": "text", "text": "found it"}]},
+                {"type": "container_upload", "file_id": "file_1"}
+            ]}]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        let text = canonical["messages"][0]["content"].to_string();
+        assert!(text.contains("found it"), "{text}");
+        assert!(
+            text.contains("unsupported Anthropic content block"),
+            "{text}"
+        );
+        // Verbatim round trip restores both blocks exactly.
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&canonical).unwrap();
+        let blocks = back["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "search_result");
+        assert_eq!(blocks[1]["type"], "container_upload");
+    }
+
+    #[test]
+    fn cache_control_breakpoints_survive_round_trip() {
+        // Regression (item 5): cache_control was dropped everywhere.
+        let req = json!({
+            "model": "m",
+            "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "f", "description": "d",
+                       "input_schema": {"type": "object"},
+                       "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "long context", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "question"}
+            ]}]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        assert_eq!(
+            canonical["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            canonical["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            canonical["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&canonical).unwrap();
+        assert_eq!(
+            back["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            back["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            back["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn tool_result_is_error_and_mixed_ordering_round_trip() {
+        // Regression (item 7): is_error dropped; [text, tool_result]
+        // ordering scrambled by the canonical split.
+        let req = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "run it"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu1", "name": "f", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "here is the result:"},
+                    {"type": "tool_result", "tool_use_id": "tu1",
+                     "content": "boom", "is_error": true}
+                ]}
+            ]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        let tool_msg = canonical["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        assert_eq!(tool_msg["_vibe_is_error"], true);
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&canonical).unwrap();
+        let blocks = back["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "here is the result:");
+        assert_eq!(blocks[1]["type"], "tool_result");
+        assert_eq!(blocks[1]["is_error"], true);
+    }
+
+    #[test]
+    fn refusal_and_content_filter_map_to_refusal_stop_reason() {
+        // Regression (item 10): content_filter became end_turn and
+        // the refusal text was lost.
+        let resp = json!({
+            "id": "c1",
+            "choices": [{"message": {"role": "assistant", "content": null,
+                                     "refusal": "I can't help with that."},
+                         "finish_reason": "content_filter"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4}
+        });
+        let out = openai_to_anthropic_response(&resp, "m");
+        assert_eq!(out["stop_reason"], "refusal");
+        assert_eq!(out["content"][0]["text"], "I can't help with that.");
+    }
+
+    #[test]
+    fn params_top_k_parallel_and_output_config_map() {
+        // Item 12: top_k, disable_parallel_tool_use, output_config.
+        let req = json!({
+            "model": "m",
+            "top_k": 40,
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
+            "output_config": {
+                "effort": "max",
+                "format": {"type": "json_schema",
+                           "schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
+            },
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        assert_eq!(canonical["top_k"], 40);
+        assert_eq!(canonical["parallel_tool_calls"], false);
+        assert_eq!(canonical["reasoning_effort"], "xhigh");
+        assert_eq!(canonical["response_format"]["type"], "json_schema");
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&canonical).unwrap();
+        assert_eq!(back["top_k"], 40);
+        assert_eq!(back["tool_choice"]["disable_parallel_tool_use"], true);
+        assert_eq!(back["output_config"]["effort"], "max");
+        assert_eq!(back["output_config"]["format"]["type"], "json_schema");
+    }
+
+    #[test]
+    fn response_reasoning_becomes_thinking_block() {
+        let resp = json!({
+            "id": "c1",
+            "choices": [{"message": {"role": "assistant", "content": "done",
+                                     "reasoning_content": "worked it out",
+                                     "reasoning": "worked it out"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4}
+        });
+        let out = openai_to_anthropic_response(&resp, "m");
+        assert_eq!(out["content"][0]["type"], "thinking");
+        assert_eq!(out["content"][0]["thinking"], "worked it out");
+        assert_eq!(out["content"][1]["text"], "done");
+    }
+
+    #[test]
+    fn streaming_name_fragment_after_open_reopens_corrected() {
+        // Identity that changes after the block opened closes it and
+        // reopens with the corrected name instead of dropping the
+        // fragment.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "get_", "arguments": "{\"a\":"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "weather", "arguments": ""}}]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let joined = all.join("");
+        assert!(joined.contains("\"name\":\"get_weather\""), "{joined}");
+    }
+
+    #[test]
+    fn document_context_and_file_image_are_preserved() {
+        let req = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "context": "Q3 numbers",
+                 "source": {"type": "url", "url": "https://example.test/r.pdf"}},
+                {"type": "image", "source": {"type": "file", "file_id": "file_9"}}
+            ]}]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        let text = canonical["messages"][0]["content"].to_string();
+        assert!(text.contains("Q3 numbers"), "{text}");
+        assert!(text.contains("file_9"), "{text}");
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&canonical).unwrap();
+        let blocks = back["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["context"], "Q3 numbers");
+        assert_eq!(blocks[1]["source"]["file_id"], "file_9");
     }
 }

@@ -275,6 +275,7 @@ impl HttpUpstream {
     /// pool, format, headers, and auth scheme of an attempt must all
     /// come from the same generation, even when a reload/sync swaps
     /// the registry between key attempts.
+    #[allow(clippy::too_many_arguments)]
     fn build_request(
         &self,
         provider: &ConfigProvider,
@@ -283,9 +284,25 @@ impl HttpUpstream {
         key: Option<&SecretRef>,
         url: &str,
         relay_target: Option<&str>,
+        format: WireFormat,
     ) -> Result<reqwest::RequestBuilder, TransportError> {
         let t = &provider.transport;
         let mut builder = client.post(url).json(&req.body);
+        // Forward the client's `anthropic-beta` header to
+        // Anthropic-shaped upstreams (beta features are opt-in per
+        // request through it), unless the provider config already
+        // pins its own value. Never sent to OpenAI-shaped upstreams.
+        if format == WireFormat::Anthropic {
+            if let Some(beta) = &req.anthropic_beta {
+                let configured = t
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"));
+                if !configured {
+                    builder = set_header(builder, "anthropic-beta", beta)?;
+                }
+            }
+        }
         for (name, value) in &t.headers {
             // Header values may carry a secret reference (`env:VAR` / `file:path`)
             // resolved at request time, so a credential is never stored literally
@@ -388,10 +405,11 @@ impl HttpUpstream {
         relay_target: Option<&str>,
         format: WireFormat,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
-        let builder = match self.build_request(provider, client, req, key, url, relay_target) {
-            Ok(b) => b,
-            Err(e) => return (UpstreamResponse::Transport(e), None),
-        };
+        let builder =
+            match self.build_request(provider, client, req, key, url, relay_target, format) {
+                Ok(b) => b,
+                Err(e) => return (UpstreamResponse::Transport(e), None),
+            };
         // Headers + body share one budget: the phase timeout capped
         // at the request deadline, spent from here. The body read
         // below gets only what the headers left over — the old code
@@ -525,10 +543,11 @@ impl HttpUpstream {
         format: WireFormat,
         completion: Option<Arc<StreamCompletion>>,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
-        let builder = match self.build_request(provider, client, req, key, url, relay_target) {
-            Ok(b) => b,
-            Err(e) => return (UpstreamResponse::Transport(e), None),
-        };
+        let builder =
+            match self.build_request(provider, client, req, key, url, relay_target, format) {
+                Ok(b) => b,
+                Err(e) => return (UpstreamResponse::Transport(e), None),
+            };
         // Header wait is charged against both the connect budget
         // and the first-chunk budget (time to first SSE byte from
         // request start): the two used to run sequentially at full
@@ -793,7 +812,21 @@ impl UpstreamClient for HttpUpstream {
 
         // Shape the outgoing body for the provider's wire format.
         let mut body = if format == WireFormat::Anthropic {
-            vibe_router_translate::openai_to_anthropic_request(&request_body)
+            match vibe_router_translate::openai_to_anthropic_request(&request_body) {
+                Ok(body) => body,
+                Err(message) => {
+                    // Content this provider's wire format cannot
+                    // express (audio input, unknown part types, …):
+                    // never contacted, no health verdict, and the
+                    // driver fails over to a candidate that can
+                    // serve it instead of sending a mutilated
+                    // request upstream.
+                    return UpstreamResponse::Transport(transport(
+                        TransportErrorKind::NotContacted,
+                        format!("request cannot be expressed in Anthropic shape: {message}"),
+                    ));
+                }
+            }
         } else {
             vibe_router_translate::translate_request(
                 WireFormat::OpenAi,
@@ -1114,25 +1147,54 @@ struct StreamVerdict {
 impl StreamVerdict {
     fn observe(&mut self, format: WireFormat, event: Option<&str>, data: &str) {
         if format == WireFormat::Anthropic {
-            match event {
+            // The event kind may ride the SSE `event:` field, the
+            // payload `type`, or both (some Anthropic-shaped
+            // providers send data-only frames). Either source counts
+            // — parsed, never substring-matched, so a `message_stop`
+            // mentioned inside a text delta cannot end the stream.
+            let payload: Option<serde_json::Value> = serde_json::from_str(data).ok();
+            let payload_type = payload
+                .as_ref()
+                .and_then(|v| v.get("type"))
+                .and_then(|t| t.as_str());
+            let kind = match (event, payload_type) {
+                (Some("message_stop"), _) | (_, Some("message_stop")) => Some("message_stop"),
+                (Some("error"), _) | (_, Some("error")) => Some("error"),
+                (Some(e), _) => Some(e),
+                (None, t) => t,
+            };
+            match kind {
                 Some("message_stop") => self.saw_terminal = true,
                 Some("error") => self.saw_error = true,
                 Some("content_block_delta") => {
                     self.content_chunks += 1;
                 }
-                _ => {
-                    // No event field: fall back to the payload type.
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                        match v.get("type").and_then(|t| t.as_str()) {
-                            Some("message_stop") => self.saw_terminal = true,
-                            Some("error") => self.saw_error = true,
-                            Some("content_block_delta") => {
-                                self.content_chunks += 1;
-                            }
-                            _ => {}
-                        }
+                Some("content_block_start") => {
+                    // A tool_use block with no deltas after it (the
+                    // whole input in the block start, then EOF) is a
+                    // completion, as is a text/thinking block that
+                    // starts with content. An empty text block start
+                    // alone is not.
+                    let block = payload.as_ref().and_then(|v| v.get("content_block"));
+                    let block_type = block
+                        .and_then(|b| b.get("type"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("");
+                    let has_initial = ["text", "thinking"].iter().any(|field| {
+                        block
+                            .and_then(|b| b.get(field))
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|t| !t.is_empty())
+                    });
+                    if matches!(
+                        block_type,
+                        "tool_use" | "server_tool_use" | "redacted_thinking"
+                    ) || has_initial
+                    {
+                        self.content_chunks += 1;
                     }
                 }
+                _ => {}
             }
         } else if data.trim() == "[DONE]" {
             self.saw_terminal = true;
@@ -1151,6 +1213,24 @@ impl StreamVerdict {
         // `[DONE]` / `message_stop` stream delivered no completion, and
         // booking it as success poisons health and the stream cache.
         self.saw_error || self.content_chunks == 0
+    }
+}
+
+/// The Anthropic event kind of one SSE frame, from the `event:`
+/// field or the payload `type` (data-only frames). Parsed, never
+/// substring-matched.
+fn anthropic_event_kind(event: Option<&str>, data: &str) -> Option<String> {
+    if let Some(e) = event {
+        if e == "message_stop" || e == "error" {
+            return Some(e.to_string());
+        }
+    }
+    let payload_type = serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string));
+    match payload_type.as_deref() {
+        Some("message_stop") | Some("error") => payload_type,
+        _ => event.map(str::to_string),
     }
 }
 
@@ -1194,7 +1274,11 @@ async fn pump_stream_inner(
     let mut anth_stream = vibe_router_translate::AnthropicToOpenAiStream::new(model);
     let mut verdict = StreamVerdict::default();
     let mut first = true;
-    loop {
+    // One processing loop for transport chunks and the decoder's
+    // EOF flush alike, so a terminal event in the trailing frame
+    // (data-only `message_stop`, an error) terminates exactly like
+    // one mid-stream.
+    'read: loop {
         // Per-chunk wait is the phase timeout capped at the
         // total deadline's remainder: a trickling stream that
         // never stalls still dies at the cap.
@@ -1204,7 +1288,7 @@ async fn pump_stream_inner(
             stall_timeout
         });
         let next = tokio::time::timeout(budget, response.chunk()).await;
-        let chunk = match next {
+        let (events, eof) = match next {
             Err(_) => {
                 if deadline.expired() {
                     return total_timeout_kill(&tx, deadline).await;
@@ -1230,17 +1314,16 @@ async fn pump_stream_inner(
                 .await;
                 return PumpOutcome::Failed { timeout: false };
             }
-            Ok(Ok(None)) => break,
-            Ok(Ok(Some(bytes))) => bytes,
+            Ok(Ok(None)) => (decoder.finish(), true),
+            Ok(Ok(Some(bytes))) => {
+                first = false;
+                (decoder.push(&bytes), false)
+            }
         };
-        first = false;
-        for ev in decoder.push(&chunk) {
+        for ev in events {
             verdict.observe(format, ev.event.as_deref(), &ev.data);
             if format == WireFormat::Anthropic {
-                // The event type is parsed from the SSE `event:` field,
-                // not substring-matched: a `message_stop` inside a text
-                // delta must not end the stream early.
-                let is_stop = ev.event.as_deref() == Some("message_stop");
+                let kind = anthropic_event_kind(ev.event.as_deref(), &ev.data);
                 for openai_chunk in anth_stream.push(&ev.data) {
                     match forward(&tx, openai_chunk, deadline).await {
                         Ok(()) => {}
@@ -1250,10 +1333,21 @@ async fn pump_stream_inner(
                         }
                     }
                 }
-                if is_stop {
+                if kind.as_deref() == Some("error") {
+                    // An error event is terminal: deltas after it
+                    // are not forwarded, and the verdict is failure
+                    // however much content preceded it. The client
+                    // already has the converted error payload.
+                    send_terminal(&tx, StreamEvent::Done, deadline).await;
+                    return PumpOutcome::Failed { timeout: false };
+                }
+                if kind.as_deref() == Some("message_stop") {
                     // `message_stop` is terminal in Anthropic's protocol:
                     // the stream is complete now, even if the upstream
-                    // keeps the connection open afterwards.
+                    // keeps the connection open afterwards. A bare
+                    // message_start+message_stop delivered no
+                    // completion and is a failure verdict, not a
+                    // success.
                     match forward(&tx, "[DONE]".to_string(), deadline).await {
                         Ok(()) => {}
                         Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
@@ -1262,15 +1356,14 @@ async fn pump_stream_inner(
                         }
                     }
                     send_terminal(&tx, StreamEvent::Done, deadline).await;
-                    // Terminal marker, but an error event earlier in
-                    // the stream still makes the verdict a failure.
-                    return if verdict.saw_error {
+                    return if verdict.is_failure() {
                         PumpOutcome::Failed { timeout: false }
                     } else {
                         PumpOutcome::Done
                     };
                 }
             } else {
+                let is_error = is_error_payload(&ev.data);
                 match forward(&tx, ev.data, deadline).await {
                     Ok(()) => {}
                     Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
@@ -1278,41 +1371,35 @@ async fn pump_stream_inner(
                         return total_timeout_kill(&tx, deadline).await;
                     }
                 }
+                if is_error {
+                    // Terminal, same as the Anthropic path: nothing
+                    // after an in-stream error is forwarded.
+                    send_terminal(&tx, StreamEvent::Done, deadline).await;
+                    return PumpOutcome::Failed { timeout: false };
+                }
             }
         }
         if decoder.overflowed() {
             send_terminal(
                 &tx,
-                StreamEvent::Error("upstream SSE stream exceeded the buffer cap".to_string()),
+                StreamEvent::Error(
+                    decoder
+                        .failure()
+                        .map(|f| f.message().to_string())
+                        .unwrap_or_else(|| {
+                            "upstream SSE stream exceeded the buffer cap".to_string()
+                        }),
+                ),
                 deadline,
             )
             .await;
             return PumpOutcome::Failed { timeout: false };
         }
-    }
-    for ev in decoder.finish() {
-        verdict.observe(format, ev.event.as_deref(), &ev.data);
-        if format == WireFormat::Anthropic {
-            for openai_chunk in anth_stream.push(&ev.data) {
-                match forward(&tx, openai_chunk, deadline).await {
-                    Ok(()) => {}
-                    Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
-                    Err(ForwardError::TotalTimeout) => {
-                        return total_timeout_kill(&tx, deadline).await;
-                    }
-                }
-            }
-        } else {
-            match forward(&tx, ev.data, deadline).await {
-                Ok(()) => {}
-                Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
-                Err(ForwardError::TotalTimeout) => {
-                    return total_timeout_kill(&tx, deadline).await;
-                }
-            }
+        if eof {
+            break 'read;
         }
     }
-    if format == WireFormat::Anthropic && verdict.content_chunks > 0 {
+    if format == WireFormat::Anthropic && verdict.content_chunks > 0 && !verdict.saw_error {
         // The terminal usage chunk is normally emitted on `message_stop`;
         // when the upstream closes without one, emit it here so the usage
         // is not silently lost. Skipped for an empty stream: there is

@@ -1,14 +1,43 @@
 //! Wire-format translation through a canonical representation.
 //!
-//! v0.1 speaks OpenAI format in and out, so request translation is the
-//! identity — but the *shape* is here on purpose: a [`Translator`] pairs a
-//! request converter with a response converter, and adding Anthropic or
-//! Gemini format support later means adding a converter pair, not touching
-//! the server or the router.
+//! The routing core carries an OpenAI-shaped body. Anthropic clients
+//! (`/v1/messages`) are translated into that shape on the way in and
+//! back on the way out; Anthropic-shaped upstreams get the reverse
+//! conversion at the transport. The genuinely load-bearing pieces are
+//! the two Anthropic converters and the SSE machinery: an incremental
+//! decoder (bytes → events) and a frame writer (events → SSE bytes)
+//! with usage capture, both pure functions with no I/O so they test in
+//! isolation.
 //!
-//! The genuinely load-bearing piece is the SSE machinery: an incremental
-//! decoder (bytes → events) and a frame writer (events → SSE bytes) with
-//! usage capture, both pure functions with no I/O so they test in isolation.
+//! ## Canonical extensions
+//!
+//! Some Anthropic detail has no OpenAI shape: thinking-block
+//! signatures, document/search-result blocks, `tool_result.is_error`,
+//! mixed text+tool_result ordering, the exact `thinking` /
+//! `output_config` config, server-tool definitions. Those ride the
+//! canonical body in `_vibe_*` fields so an Anthropic client talking
+//! to an Anthropic upstream loses nothing:
+//!
+//! * `_vibe_anthropic_blocks` + `_vibe_anthropic_role` + `_vibe_turn`
+//!   on the first canonical message of a turn whose blocks cannot be
+//!   represented faithfully (the turn's other canonical messages
+//!   carry only `_vibe_turn` and are skipped on reconstruction);
+//! * `_vibe_thinking_blocks` on an assistant message (response side);
+//! * `_vibe_thinking`, `_vibe_output_config`, `_vibe_system_blocks`
+//!   at the top level; `_vibe_anthropic_tool` on a tool definition;
+//! * `_vibe_is_error` on a tool message; `_vibe_anthropic_beta`
+//!   carries the client's `anthropic-beta` header value to the
+//!   transport (extracted by the routing driver, never sent in a
+//!   body).
+//!
+//! `_vibe_*` fields are stripped before an OpenAI-shaped upstream
+//! sees the body (see `chat::translate_request`); the OpenAI-shaped
+//! translation of the same content (reasoning text, file parts,
+//! placeholder text) is always present alongside them. Standard-ish
+//! extensions that OpenAI-shaped upstreams may honour —
+//! `reasoning_content`, `cache_control` on parts/tools,
+//! `reasoning_signature` / `redacted_thinking` stream deltas — are
+//! not stripped.
 //!
 //! Depends on: vibe-router-core.
 
@@ -17,6 +46,7 @@
 pub mod anthropic;
 pub mod anthropic_upstream;
 mod chat;
+mod common;
 pub mod effort;
 mod sse;
 
@@ -29,4 +59,4 @@ pub use anthropic_upstream::{
 };
 pub use chat::{translate_request, translator_for, Translator, OPENAI_IDENTITY};
 pub use effort::{clamp_reasoning_effort, coerce_reasoning_effort};
-pub use sse::{encode_frame, SseDecoder, SseEvent, UsageAccumulator, DONE_TOKEN};
+pub use sse::{encode_frame, SseDecoder, SseEvent, SseFailure, UsageAccumulator, DONE_TOKEN};

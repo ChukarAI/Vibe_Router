@@ -101,6 +101,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         require_free: false,
         require_tools: false,
         require_vision: false,
+        anthropic_beta: None,
     }
 }
 
@@ -1812,4 +1813,200 @@ async fn vanished_provider_is_not_contacted() {
         ),
         "vanished provider is a local failure: {resp:?}"
     );
+}
+
+// ------------------------------------------------- batch 2: translate/streaming
+
+fn anthropic_provider(url: &str) -> ProviderConfig {
+    let mut p = provider("mock", url, "");
+    p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    p
+}
+
+async fn drain_chunks(resp: UpstreamResponse) -> Vec<String> {
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let mut datas = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(StreamEvent::Chunk(d))) => datas.push(d),
+            Ok(Some(StreamEvent::Done)) => break,
+            Ok(Some(StreamEvent::Error(e))) => panic!("unexpected stream error: {e}"),
+            Ok(None) => panic!("stream ended without Done"),
+            Err(_) => panic!("stream did not terminate"),
+        }
+    }
+    datas
+}
+
+#[tokio::test]
+async fn anthropic_data_only_message_stop_terminates() {
+    // Item 8: providers that send data-only frames (no `event:`
+    // field) never terminated the pump at message_stop.
+    let mock = MockUpstream::sse(vec![
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n".into(),
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n".into(),
+        "data: {\"type\":\"message_stop\"}\n\n".into(),
+    ])
+    .await;
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let datas = drain_chunks(resp).await;
+    assert!(
+        datas.iter().any(|d| d.contains("\"content\":\"hi\"")),
+        "{datas:?}"
+    );
+    assert_eq!(
+        datas.last().map(String::as_str),
+        Some("[DONE]"),
+        "{datas:?}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_bare_start_stop_is_failure_verdict() {
+    // Item 8: message_start + message_stop with no content booked
+    // as health success before.
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    let mock = MockUpstream::sse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+    ])
+    .await;
+    let upstream = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let _ = drain_chunks(resp).await;
+    let mut verdict = None;
+    for _ in 0..100 {
+        if let Some(h) = health.snapshot().into_iter().find(|h| h.model == "mock/m1") {
+            if h.last_error.is_some() {
+                verdict = Some(h);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let verdict = verdict.expect("bare stream must record a failure verdict");
+    assert!(verdict.is_cooling(), "failure verdict cools the model");
+}
+
+#[tokio::test]
+async fn anthropic_no_delta_tool_call_eof_is_success() {
+    // Item 8: a tool_use block with its input in the start and no
+    // deltas, then EOF, was a failure verdict and lost its finish
+    // chunk.
+    let mock = MockUpstream::sse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"f\",\"input\":{\"x\":1}}}\n\n".into(),
+    ])
+    .await;
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let datas = drain_chunks(resp).await;
+    assert!(
+        datas
+            .iter()
+            .any(|d| d.contains("tool_calls") && d.contains("\\\"x\\\":1")),
+        "{datas:?}"
+    );
+    assert!(
+        datas
+            .iter()
+            .any(|d| d.contains("\"finish_reason\":\"tool_calls\"")),
+        "{datas:?}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_deltas_after_error_are_not_forwarded() {
+    // Item 8.
+    let mock = MockUpstream::sse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n".into(),
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}\n\n".into(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"late\"}}\n\n".into(),
+    ])
+    .await;
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let datas = drain_chunks(resp).await;
+    assert!(datas.iter().any(|d| d.contains("boom")), "{datas:?}");
+    assert!(!datas.iter().any(|d| d.contains("late")), "{datas:?}");
+}
+
+#[tokio::test]
+async fn anthropic_beta_header_forwarded_only_to_anthropic_upstreams() {
+    // Item 3: the client's anthropic-beta header reaches Anthropic
+    // upstreams and never OpenAI-shaped ones.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"type":"message","id":"msg_1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#,
+    )
+    .await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_beta = Some("interleaved-thinking-2025-05-14".into());
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("anthropic-beta: interleaved-thinking-2025-05-14"),
+        "{text}"
+    );
+
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_beta = Some("interleaved-thinking-2025-05-14".into());
+    let resp = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .execute(r)
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(
+        !text.to_ascii_lowercase().contains("anthropic-beta"),
+        "beta header must not leak to OpenAI upstreams: {text}"
+    );
+}
+
+#[tokio::test]
+async fn untranslatable_request_to_anthropic_is_not_contacted() {
+    // Item 4: content with no Anthropic shape fails over
+    // (NotContacted, no health verdict) instead of being silently
+    // dropped from the request sent upstream.
+    let mock = MockUpstream::json(200, "OK", r#"{"type":"message","content":[]}"#).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.body = serde_json::json!({
+        "model": "m1",
+        "messages": [{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+        ]}]
+    });
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NotContacted);
+            assert!(e.message.contains("input_audio"), "{}", e.message);
+        }
+        other => panic!("expected NotContacted transport, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0);
 }

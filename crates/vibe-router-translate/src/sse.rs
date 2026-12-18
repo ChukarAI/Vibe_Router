@@ -56,6 +56,8 @@ impl SseFailure {
 #[derive(Debug)]
 pub struct SseDecoder {
     buf: Vec<u8>,
+    /// No bytes consumed yet: a leading UTF-8 BOM is stripped.
+    at_start: bool,
     /// Current event being assembled.
     event: Option<String>,
     data_lines: Vec<String>,
@@ -76,6 +78,7 @@ impl SseDecoder {
     pub fn new(max_buffer: usize) -> Self {
         Self {
             buf: Vec::new(),
+            at_start: true,
             event: None,
             data_lines: Vec::new(),
             max_buffer,
@@ -110,38 +113,83 @@ impl SseDecoder {
     }
 
     /// Feed bytes; return every event completed by this chunk.
+    ///
+    /// The cap bounds what is *buffered* (an incomplete line plus the
+    /// `data:` lines of the event being assembled), not the size of
+    /// one transport chunk: a single chunk larger than the cap that
+    /// contains many complete events decodes fine, because complete
+    /// lines drain as they arrive. The old code rejected any chunk
+    /// that pushed the raw buffer over the cap before looking at it.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
         if self.overflow {
             return Vec::new();
         }
-        if self.buf.len() + bytes.len() > self.max_buffer {
-            self.fail(SseFailure::Overflow);
-            return Vec::new();
-        }
-        self.buf.extend_from_slice(bytes);
-
         let mut out = Vec::new();
+        // Feed line-segment by line-segment so complete events drain
+        // instead of accumulating. Segments end at \n or \r; the
+        // line splitter below resolves \r\n vs lone \r once the
+        // following byte is known.
+        let mut start = 0;
+        for i in 0..bytes.len() {
+            if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                if !self.feed(&bytes[start..=i], &mut out) {
+                    return out;
+                }
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            self.feed(&bytes[start..], &mut out);
+        }
+        out
+    }
+
+    /// Append one segment and drain every complete line. Returns
+    /// false when the stream has failed and feeding must stop.
+    fn feed(&mut self, segment: &[u8], out: &mut Vec<SseEvent>) -> bool {
+        self.buf.extend_from_slice(segment);
+        if self.at_start {
+            const BOM: &[u8] = b"\xef\xbb\xbf";
+            if self.buf.starts_with(BOM) {
+                self.buf.drain(..BOM.len());
+                self.at_start = false;
+            } else if BOM.starts_with(&self.buf) {
+                // A split BOM: wait for the rest before deciding.
+                return true;
+            } else {
+                self.at_start = false;
+            }
+        }
         // Split on complete lines only; the remainder stays buffered. SSE
         // line terminators may be \n, \r\n, or a lone \r.
         while let Some((line_len, consumed)) = find_line_end(&self.buf) {
             let line = self.buf[..line_len].to_vec();
             self.buf.drain(..consumed);
-            if let Err(kind) = self.consume_line(&line, &mut out) {
+            if let Err(kind) = self.consume_line(&line, out) {
                 self.fail(kind);
-                break;
+                return false;
             }
             if self.buffered_bytes() > self.max_buffer {
                 self.fail(SseFailure::Overflow);
-                break;
+                return false;
             }
         }
-        out
+        if self.buffered_bytes() > self.max_buffer {
+            self.fail(SseFailure::Overflow);
+            return false;
+        }
+        true
     }
 
     /// Flush any trailing event at end-of-stream (a final block not followed
     /// by a blank line).
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
+        if self.at_start && b"\xef\xbb\xbf".starts_with(&self.buf) {
+            // Nothing but a (partial) BOM ever arrived.
+            self.buf.clear();
+            self.at_start = false;
+        }
         if !self.buf.is_empty() {
             let line = std::mem::take(&mut self.buf);
             let _ = self.consume_line(&line, &mut out);
@@ -186,10 +234,11 @@ impl SseDecoder {
     fn take_event(&mut self) -> Option<SseEvent> {
         let event = self.event.take();
         if self.data_lines.is_empty() {
-            return event.map(|e| SseEvent {
-                event: Some(e),
-                data: String::new(),
-            });
+            // An event-only frame (keepalive `event: ping` with no
+            // data) is not dispatched, per the SSE spec. Forwarding
+            // it as an empty `data:` frame made clients parse a
+            // phantom empty chunk.
+            return None;
         }
         let data = std::mem::take(&mut self.data_lines).join("\n");
         Some(SseEvent { event, data })
@@ -267,11 +316,44 @@ impl UsageAccumulator {
                 if let Some(text) = choice.pointer("/delta/content").and_then(|t| t.as_str()) {
                     self.content_chars += text.chars().count();
                 }
-                // Reasoning summaries are billed as output on several providers.
-                for path in ["/delta/reasoning_content", "/delta/reasoning"] {
-                    if let Some(text) = choice.pointer(path).and_then(|t| t.as_str()) {
-                        self.reasoning_chars += text.chars().count();
+                if let Some(parts) = choice.pointer("/delta/content").and_then(|c| c.as_array()) {
+                    for part in parts {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            self.content_chars += text.chars().count();
+                        }
                     }
+                }
+                if let Some(text) = choice.pointer("/delta/refusal").and_then(|t| t.as_str()) {
+                    self.content_chars += text.chars().count();
+                }
+                // Tool-call argument text is output too: a tool-only
+                // reply used to estimate as zero completion tokens.
+                if let Some(calls) = choice
+                    .pointer("/delta/tool_calls")
+                    .and_then(|c| c.as_array())
+                {
+                    for call in calls {
+                        if let Some(args) =
+                            call.pointer("/function/arguments").and_then(Value::as_str)
+                        {
+                            self.content_chars += args.chars().count();
+                        }
+                        if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
+                            self.content_chars += name.chars().count();
+                        }
+                    }
+                }
+                // Reasoning summaries are billed as output on several
+                // providers. When a provider sends the same text as
+                // both `reasoning_content` and `reasoning`, count it
+                // once: prefer `reasoning_content`.
+                let reasoning = choice
+                    .pointer("/delta/reasoning_content")
+                    .and_then(|t| t.as_str())
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| choice.pointer("/delta/reasoning").and_then(|t| t.as_str()));
+                if let Some(text) = reasoning {
+                    self.reasoning_chars += text.chars().count();
                 }
             }
         }
@@ -474,6 +556,70 @@ mod tests {
         let mut u = UsageAccumulator::new();
         u.observe(
             r#"{"choices":[{"delta":{"reasoning_content":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}"#,
+        );
+        assert_eq!(u.finish().completion_tokens, 8);
+    }
+
+    #[test]
+    fn bom_is_stripped_even_when_split_across_chunks() {
+        // Item 11: a UTF-8 BOM made the first frame's field name
+        // unrecognizable and the event vanished.
+        let mut d = SseDecoder::default();
+        let mut out = Vec::new();
+        out.extend(d.push(b"\xef"));
+        out.extend(d.push(b"\xbb\xbfdata: hello\n\n"));
+        out.extend(d.finish());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, "hello");
+        // Whole BOM in one chunk.
+        let evs = decode_all(&["\u{feff}data: x\n\n"]);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].data, "x");
+    }
+
+    #[test]
+    fn event_only_frames_are_not_dispatched_as_empty_data() {
+        // Item 11.
+        let evs = decode_all(&["event: ping\n\ndata: real\n\n"]);
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].data, "real");
+        // A trailing event-only frame at EOF likewise.
+        let evs = decode_all(&["data: a\n\nevent: ping\n"]);
+        assert_eq!(evs.len(), 1, "{evs:?}");
+    }
+
+    #[test]
+    fn single_chunk_over_cap_of_complete_events_decodes() {
+        // Item 11: the cap bounds buffered bytes, not chunk size.
+        let mut d = SseDecoder::new(1024);
+        let chunk = "data: x\n\n".repeat(500); // ~4.5 KiB in one chunk
+        let out = d.push(chunk.as_bytes());
+        assert_eq!(out.len(), 500);
+        assert!(!d.overflowed());
+        // A single incomplete line over the cap still overflows.
+        let mut d = SseDecoder::new(1024);
+        let out = d.push(format!("data: {}", "y".repeat(2048)).as_bytes());
+        assert!(out.is_empty());
+        assert!(d.overflowed());
+    }
+
+    #[test]
+    fn usage_estimate_counts_tool_arguments() {
+        // Item 9: a tool-only reply estimated as zero before.
+        let mut u = UsageAccumulator::new();
+        u.observe(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}}]}"#,
+        );
+        // 32 argument chars + 1 name char = 33 / 4 = 8.
+        assert_eq!(u.finish().completion_tokens, 8);
+    }
+
+    #[test]
+    fn usage_estimate_does_not_double_count_reasoning() {
+        // Item 9: reasoning_content + reasoning with the same text.
+        let mut u = UsageAccumulator::new();
+        u.observe(
+            r#"{"choices":[{"delta":{"reasoning_content":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reasoning":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}"#,
         );
         assert_eq!(u.finish().completion_tokens, 8);
     }

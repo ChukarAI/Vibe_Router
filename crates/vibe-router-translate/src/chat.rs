@@ -30,7 +30,45 @@ pub fn translate_request(
     if streaming && body.get("stream_options").is_none() {
         body["stream_options"] = serde_json::json!({ "include_usage": true });
     }
+    strip_canonical_extensions(&mut body);
     body
+}
+
+/// Remove `_vibe_*` canonical-extension fields (see the crate root)
+/// before an OpenAI-shaped upstream sees the body: they exist so an
+/// Anthropic upstream can reconstruct what OpenAI shape cannot
+/// express, and an OpenAI-shaped provider must never receive them.
+/// Targeted at the locations the converters write — top level,
+/// messages, content parts, tool calls, tool definitions — so a
+/// tool's parameter schema that legitimately names a `_vibe_*`
+/// property is not mutilated.
+fn strip_canonical_extensions(body: &mut Value) {
+    fn strip_obj(value: &mut Value) {
+        if let Some(obj) = value.as_object_mut() {
+            obj.retain(|key, _| !key.starts_with("_vibe_"));
+        }
+    }
+    strip_obj(body);
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            strip_obj(message);
+            if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+                for part in parts {
+                    strip_obj(part);
+                }
+            }
+            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls {
+                    strip_obj(call);
+                }
+            }
+        }
+    }
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            strip_obj(tool);
+        }
+    }
 }
 
 /// A request+response converter pair for one (source, target) format edge.
@@ -82,6 +120,40 @@ mod tests {
         let body = serde_json::json!({"model": "gpt", "stream_options": {"include_usage": false}});
         let out = translate_request(WireFormat::OpenAi, WireFormat::OpenAi, body, true);
         assert_eq!(out["stream_options"]["include_usage"], Value::Bool(false));
+    }
+
+    #[test]
+    fn canonical_extensions_are_stripped_toward_openai_upstreams() {
+        // `_vibe_*` fields preserve Anthropic detail for Anthropic
+        // upstreams; an OpenAI-shaped upstream must never see them.
+        let body = serde_json::json!({
+            "model": "gpt",
+            "_vibe_thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [{
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "hmm",
+                "_vibe_thinking_blocks": [{"type": "thinking", "thinking": "hmm", "signature": "s"}],
+                "_vibe_turn": 0
+            }],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "f", "parameters": {"type": "object", "properties": {"_vibe_x": {"type": "string"}}}},
+                "_vibe_anthropic_tool": {"type": "web_search_20250305", "name": "web_search"}
+            }]
+        });
+        let out = translate_request(WireFormat::OpenAi, WireFormat::OpenAi, body, false);
+        assert!(out.get("_vibe_thinking").is_none(), "{out}");
+        assert!(out["messages"][0].get("_vibe_thinking_blocks").is_none());
+        assert!(out["messages"][0].get("_vibe_turn").is_none());
+        // Standard-ish extensions stay: OpenAI-shaped upstreams may
+        // honour reasoning_content, and a schema property that
+        // happens to start with `_vibe_` is the client's own.
+        assert_eq!(out["messages"][0]["reasoning_content"], "hmm");
+        assert!(out["tools"][0].get("_vibe_anthropic_tool").is_none());
+        assert!(out["tools"][0]["function"]["parameters"]["properties"]
+            .get("_vibe_x")
+            .is_some());
     }
 
     #[test]

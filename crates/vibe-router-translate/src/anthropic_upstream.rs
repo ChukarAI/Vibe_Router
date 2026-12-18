@@ -6,85 +6,114 @@
 //! `/v1/messages` shape on the way out and converts the response (JSON or SSE)
 //! back to OpenAI shape on the way in, so health/usage/classification all keep
 //! working unchanged.
+//!
+//! Conversion failures are loud: content this translator cannot express
+//! in Anthropic shape (audio input, unknown part types, an empty
+//! history) returns `Err`, and the transport treats that as
+//! not-contacted so a combo can fail over to a candidate that can
+//! serve it — instead of silently dropping the content and sending a
+//! mutilated request upstream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
+use crate::anthropic::{ensure_object_schema, reasoning_text};
+use crate::common::{base64_decode, copy_cache_control, effort_to_budget, history_tool_input};
+
 /// Convert an OpenAI chat-completions request to an Anthropic Messages request.
-pub fn openai_to_anthropic_request(openai: &Value) -> Value {
+pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
     let model = openai
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    let mut system_parts: Vec<String> = Vec::new();
+    // Verbatim system blocks preserved from an Anthropic client win
+    // over reconstructing from canonical system messages.
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let verbatim_system = openai
+        .get("_vibe_system_blocks")
+        .and_then(Value::as_array)
+        .cloned();
     let mut messages: Vec<Value> = Vec::new();
+    // Turns already emitted from `_vibe_anthropic_blocks`; the other
+    // canonical messages of the same turn are duplicates of it.
+    let mut emitted_turns: HashSet<u64> = HashSet::new();
 
     if let Some(msgs) = openai.get("messages").and_then(Value::as_array) {
         for msg in msgs {
+            if let Some(turn) = msg.get("_vibe_turn").and_then(Value::as_u64) {
+                if emitted_turns.contains(&turn) {
+                    continue;
+                }
+                if let Some(blocks) = msg.get("_vibe_anthropic_blocks") {
+                    let role = match msg.get("_vibe_anthropic_role").and_then(Value::as_str) {
+                        Some("assistant") => "assistant",
+                        // Anthropic messages are user/assistant only;
+                        // a preserved system/tool turn replays as user.
+                        _ => "user",
+                    };
+                    messages.push(json!({"role": role, "content": blocks}));
+                    emitted_turns.insert(turn);
+                    continue;
+                }
+            }
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
             match role {
-                "system" => {
-                    // A system message may carry a string or an array of
-                    // content parts; the old code dropped array parts
-                    // entirely, silently losing the system prompt.
-                    if let Some(t) = msg.get("content").and_then(Value::as_str) {
-                        system_parts.push(t.to_string());
-                    } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
-                        let joined = arr
-                            .iter()
-                            .filter_map(|p| p.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if !joined.is_empty() {
-                            system_parts.push(joined);
-                        }
+                // `developer` is OpenAI's newer spelling of the
+                // system role; Anthropic has only `system`. Demoting
+                // it to `user` (the old behaviour) both lost its
+                // priority and broke alternation.
+                "system" | "developer" => {
+                    if verbatim_system.is_none() {
+                        system_blocks.extend(system_content_blocks(msg.get("content"))?);
                     }
                 }
-                "tool" => {
-                    let tool_call_id = msg
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let content = tool_result_content(msg.get("content"));
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [{"type": "tool_result", "tool_use_id": tool_call_id, "content": content}]
-                    }));
+                "tool" | "function" => {
+                    let tool_call_id = if role == "function" {
+                        // Legacy function calling pairs by name.
+                        let name = msg.get("name").and_then(Value::as_str).unwrap_or_default();
+                        format!("call_{name}")
+                    } else {
+                        msg.get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    if tool_call_id.is_empty() || tool_call_id == "call_" {
+                        return Err("tool message without `tool_call_id` cannot be expressed \
+                             as an Anthropic tool_result"
+                            .to_string());
+                    }
+                    let content = tool_result_content(msg.get("content"))?;
+                    let mut block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": tool_call_id,
+                        "content": content
+                    });
+                    if msg.get("is_error").and_then(Value::as_bool) == Some(true)
+                        || msg.get("_vibe_is_error").and_then(Value::as_bool) == Some(true)
+                    {
+                        block["is_error"] = json!(true);
+                    }
+                    copy_cache_control(msg, &mut block);
+                    messages.push(json!({"role": "user", "content": [block]}));
                 }
                 "assistant" => {
-                    let mut blocks: Vec<Value> = Vec::new();
-                    if let Some(t) = msg.get("content").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            blocks.push(json!({"type": "text", "text": t}));
-                        }
+                    if let Some(blocks) = assistant_blocks(msg)? {
+                        messages.push(json!({"role": "assistant", "content": blocks}));
                     }
-                    if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
-                        for tc in tcs {
-                            let id = tc.get("id").and_then(Value::as_str).unwrap_or_default();
-                            let func = tc.get("function").cloned().unwrap_or(json!({}));
-                            let name = func.get("name").and_then(Value::as_str).unwrap_or_default();
-                            let args = func
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("{}");
-                            let input: Value = serde_json::from_str(args).unwrap_or(json!({}));
-                            blocks.push(
-                                json!({"type": "tool_use", "id": id, "name": name, "input": input}),
-                            );
-                        }
-                    }
-                    if blocks.is_empty() {
-                        blocks.push(json!({"type": "text", "text": ""}));
-                    }
-                    messages.push(json!({"role": "assistant", "content": blocks}));
                 }
                 _ => {
                     // user (or unknown): string or multimodal array.
                     let content = msg.get("content").cloned().unwrap_or(Value::Null);
-                    let blocks = openai_user_content_to_anthropic(&content);
-                    messages.push(json!({"role": "user", "content": blocks}));
+                    let blocks = openai_user_content_to_anthropic(&content)?;
+                    // An empty user turn (empty string, only empty
+                    // text parts) is dropped rather than emitted as
+                    // an empty text block Anthropic rejects.
+                    if !blocks.is_empty() {
+                        messages.push(json!({"role": "user", "content": blocks}));
+                    }
                 }
             }
         }
@@ -95,11 +124,41 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Value {
     // replies become consecutive user tool_result messages; a user
     // image turn after them likewise), so merge neighbours by
     // concatenating their content blocks in order.
-    let messages = merge_consecutive_same_role(messages);
+    let mut messages = merge_consecutive_same_role(messages);
+
+    if messages.is_empty() {
+        return Err("request has no messages that can be expressed in Anthropic shape".to_string());
+    }
+    // Anthropic requires the first message to be from the user. A
+    // history starting with the assistant (legal OpenAI shape) gets
+    // a minimal synthetic user turn instead of an upstream 400; the
+    // assistant context itself is preserved.
+    if messages[0].get("role").and_then(Value::as_str) == Some("assistant") {
+        messages.insert(
+            0,
+            json!({"role": "user", "content": [{"type": "text", "text": "."}]}),
+        );
+    }
 
     let mut req = json!({"model": model, "messages": messages});
-    if !system_parts.is_empty() {
-        req["system"] = json!(system_parts.join("\n"));
+    if let Some(blocks) = verbatim_system {
+        req["system"] = Value::Array(blocks);
+    } else if !system_blocks.is_empty() {
+        // Keep the plain-string shape when every block is uncached
+        // text; cache breakpoints need the block array.
+        let plain = system_blocks.iter().all(|b| {
+            b.get("cache_control").is_none()
+                && b.get("type").and_then(Value::as_str) == Some("text")
+        });
+        if plain {
+            req["system"] = json!(system_blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"));
+        } else {
+            req["system"] = json!(system_blocks);
+        }
     }
     let max_tokens = openai
         .get("max_tokens")
@@ -108,11 +167,17 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Value {
         .unwrap_or(4096);
     req["max_tokens"] = json!(max_tokens);
 
+    // Anthropic temperature/top_p ranges are 0..=1; OpenAI clients
+    // send temperature up to 2. Clamp instead of forwarding a value
+    // the upstream 400s on.
     if let Some(t) = openai.get("temperature").and_then(Value::as_f64) {
-        req["temperature"] = json!(t);
+        req["temperature"] = json!(t.clamp(0.0, 1.0));
     }
     if let Some(p) = openai.get("top_p").and_then(Value::as_f64) {
-        req["top_p"] = json!(p);
+        req["top_p"] = json!(p.clamp(0.0, 1.0));
+    }
+    if let Some(k) = openai.get("top_k").and_then(Value::as_u64) {
+        req["top_k"] = json!(k);
     }
     if let Some(s) = openai.get("stream").and_then(Value::as_bool) {
         req["stream"] = json!(s);
@@ -133,31 +198,296 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Value {
             req["stop_sequences"] = json!(seqs);
         }
     }
+    // Anthropic `metadata` carries only `user_id`.
+    if let Some(user_id) = openai
+        .get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(Value::as_str)
+    {
+        req["metadata"] = json!({"user_id": user_id});
+    }
 
+    // Thinking: the exact config preserved from an Anthropic client
+    // wins. Otherwise an explicit OpenAI `reasoning_effort` maps to
+    // a thinking budget — clamped below `max_tokens` (Anthropic
+    // requires budget < max_tokens, minimum 1024) and skipped when
+    // the client also set a temperature other than 1, which
+    // Anthropic rejects in combination with thinking; in that
+    // conflict the client's sampling choice wins and no thinking is
+    // synthesized.
+    if let Some(thinking) = openai.get("_vibe_thinking") {
+        if thinking.is_object() {
+            req["thinking"] = thinking.clone();
+        }
+    } else if let Some(effort) = openai.get("reasoning_effort").and_then(Value::as_str) {
+        let temperature_ok = openai
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .is_none_or(|t| (t - 1.0).abs() < f64::EPSILON);
+        if temperature_ok {
+            if let Some(budget) = effort_to_budget(effort) {
+                let budget = budget.min(max_tokens.saturating_sub(1));
+                if budget >= 1024 {
+                    req["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                    // Anthropic requires temperature 1 (or unset)
+                    // with thinking; pin it explicitly when the
+                    // client set it to 1 already it is unchanged.
+                    if req.get("temperature").is_some() {
+                        req["temperature"] = json!(1.0);
+                    }
+                }
+            }
+        }
+    }
+    // `output_config`: verbatim when preserved; otherwise a
+    // `response_format` JSON-schema request maps onto it. A
+    // `json_object` response format has no Anthropic equivalent
+    // (the format requires a schema) and is not synthesized.
+    if let Some(output_config) = openai.get("_vibe_output_config") {
+        if output_config.is_object() {
+            req["output_config"] = output_config.clone();
+        }
+    } else if let Some(format) = openai.get("response_format") {
+        if format.get("type").and_then(Value::as_str) == Some("json_schema") {
+            if let Some(schema) = format.get("json_schema").and_then(|j| j.get("schema")) {
+                req["output_config"] = json!({
+                    "format": {"type": "json_schema", "schema": schema}
+                });
+            }
+        }
+    }
+
+    let mut tool_names: Vec<String> = Vec::new();
     if let Some(tools) = openai.get("tools").and_then(Value::as_array) {
         let mut anth_tools = Vec::new();
         for t in tools {
+            if let Some(verbatim) = t.get("_vibe_anthropic_tool") {
+                if let Some(name) = verbatim.get("name").and_then(Value::as_str) {
+                    tool_names.push(name.to_string());
+                }
+                anth_tools.push(verbatim.clone());
+                continue;
+            }
+            // Non-function tools (`web_search_preview`, `file_search`,
+            // …) have no Anthropic tool shape; forwarding them as a
+            // tool named "" 400s the whole request. Skip them (and
+            // any tool_choice that names only a skipped tool).
+            let kind = t.get("type").and_then(Value::as_str).unwrap_or("function");
+            if kind != "function" {
+                continue;
+            }
             let func = t.get("function").cloned().unwrap_or(json!({}));
             let name = func.get("name").and_then(Value::as_str).unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
             let desc = func
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let schema = func.get("parameters").cloned().unwrap_or(json!({}));
-            anth_tools.push(json!({"name": name, "description": desc, "input_schema": schema}));
+            let mut schema = func.get("parameters").cloned().unwrap_or(json!({}));
+            ensure_object_schema(&mut schema);
+            let mut tool = json!({"name": name, "description": desc, "input_schema": schema});
+            if let Some(strict) = func.get("strict").and_then(Value::as_bool) {
+                tool["strict"] = json!(strict);
+            }
+            copy_cache_control(t, &mut tool);
+            tool_names.push(name.to_string());
+            anth_tools.push(tool);
         }
         if !anth_tools.is_empty() {
             req["tools"] = json!(anth_tools);
         }
     }
 
-    if let Some(choice) = openai.get("tool_choice") {
-        if let Some(mapped) = openai_tool_choice_to_anthropic(choice) {
-            req["tool_choice"] = mapped;
+    let mut choice = openai
+        .get("tool_choice")
+        .and_then(openai_tool_choice_to_anthropic);
+    // A choice naming a tool that was skipped above would 400.
+    if let Some(c) = &choice {
+        if c.get("type").and_then(Value::as_str) == Some("tool") {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !tool_names.iter().any(|n| n == name) {
+                choice = None;
+            }
         }
     }
+    // `parallel_tool_calls: false` is OpenAI's spelling of
+    // Anthropic's `tool_choice.disable_parallel_tool_use`.
+    if openai.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
+        let mut c = choice.unwrap_or_else(|| json!({"type": "auto"}));
+        c["disable_parallel_tool_use"] = json!(true);
+        choice = Some(c);
+    }
+    if let Some(choice) = choice {
+        req["tool_choice"] = choice;
+    }
 
-    req
+    Ok(req)
+}
+
+/// Canonical system/developer message content → Anthropic system
+/// text blocks (cache breakpoints preserved on the blocks).
+fn system_content_blocks(content: Option<&Value>) -> Result<Vec<Value>, String> {
+    let mut blocks = Vec::new();
+    match content {
+        Some(Value::String(s)) => {
+            if !s.is_empty() {
+                blocks.push(json!({"type": "text", "text": s}));
+            }
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" | "input_text" => {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                let mut block = json!({"type": "text", "text": t});
+                                copy_cache_control(part, &mut block);
+                                blocks.push(block);
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "system content part of type `{other}` cannot be expressed \
+                             in Anthropic shape"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(blocks)
+}
+
+/// Canonical assistant message → Anthropic content blocks, or `None`
+/// for an empty assistant turn (dropped rather than emitted as an
+/// empty text block, which Anthropic rejects).
+fn assistant_blocks(msg: &Value) -> Result<Option<Vec<Value>>, String> {
+    let mut blocks: Vec<Value> = Vec::new();
+    // Thinking first: verbatim preserved blocks (with signatures)
+    // when present, else the reasoning text as one unsigned block.
+    if let Some(thinking) = msg.get("_vibe_thinking_blocks").and_then(Value::as_array) {
+        blocks.extend(thinking.iter().cloned());
+    } else if let Some(reasoning) = reasoning_text(msg) {
+        if !reasoning.is_empty() {
+            let signature = msg
+                .get("reasoning_signature")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            blocks.push(json!({
+                "type": "thinking",
+                "thinking": reasoning,
+                "signature": signature
+            }));
+        }
+    }
+    match msg.get("content") {
+        Some(Value::String(s)) => {
+            if !s.is_empty() {
+                blocks.push(json!({"type": "text", "text": s}));
+            }
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" | "input_text" => {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                let mut block = json!({"type": "text", "text": t});
+                                copy_cache_control(part, &mut block);
+                                blocks.push(block);
+                            }
+                        }
+                    }
+                    "refusal" => {
+                        if let Some(t) = part.get("refusal").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                blocks.push(json!({"type": "text", "text": t}));
+                            }
+                        }
+                    }
+                    "thinking" => blocks.push(part.clone()),
+                    "redacted_thinking" => blocks.push(part.clone()),
+                    other => {
+                        return Err(format!(
+                            "assistant content part of type `{other}` cannot be expressed \
+                             in Anthropic shape"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(refusal) = msg.get("refusal").and_then(Value::as_str) {
+        if !refusal.is_empty() {
+            blocks.push(json!({"type": "text", "text": refusal}));
+        }
+    }
+    if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+        for (i, tc) in tcs.iter().enumerate() {
+            let kind = tc.get("type").and_then(Value::as_str).unwrap_or("function");
+            let (name, input) = match kind {
+                "function" => {
+                    let func = tc.get("function").cloned().unwrap_or(json!({}));
+                    let name = func
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    (name, history_tool_input(func.get("arguments")))
+                }
+                "custom" => {
+                    let custom = tc.get("custom").cloned().unwrap_or(json!({}));
+                    let name = custom
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let input = custom.get("input").cloned().unwrap_or(json!(""));
+                    (name, json!({"input": input}))
+                }
+                other => {
+                    return Err(format!(
+                        "tool call of type `{other}` cannot be expressed in Anthropic shape"
+                    ));
+                }
+            };
+            if name.is_empty() {
+                return Err("tool call without a function name cannot be expressed \
+                     as an Anthropic tool_use"
+                    .to_string());
+            }
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("toolu_{i}"));
+            let mut block = json!({"type": "tool_use", "id": id, "name": name, "input": input});
+            copy_cache_control(tc, &mut block);
+            blocks.push(block);
+        }
+    }
+    // Legacy `function_call` on the assistant message.
+    if let Some(call) = msg.get("function_call") {
+        let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+        if !name.is_empty() {
+            blocks.push(json!({
+                "type": "tool_use",
+                "id": format!("call_{name}"),
+                "name": name,
+                "input": history_tool_input(call.get("arguments"))
+            }));
+        }
+    }
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(blocks))
 }
 
 /// Merge neighbouring messages with the same role into one, content
@@ -184,44 +514,55 @@ fn merge_consecutive_same_role(messages: Vec<Value>) -> Vec<Value> {
 
 /// OpenAI tool-message content as Anthropic `tool_result` content: a
 /// plain string stays a string; an array of parts keeps text and
-/// converts `image_url` parts to image blocks (Anthropic tool_result
-/// content may carry images), instead of dropping everything that is
-/// not a bare string.
-fn tool_result_content(content: Option<&Value>) -> Value {
+/// converts `image_url`/`file` parts to image/document blocks
+/// (Anthropic tool_result content may carry both), instead of
+/// dropping everything that is not a bare string.
+fn tool_result_content(content: Option<&Value>) -> Result<Value, String> {
     match content {
-        Some(Value::String(s)) => json!(s),
+        Some(Value::String(s)) => Ok(json!(s)),
         Some(Value::Array(parts)) => {
-            let blocks = openai_user_content_to_anthropic(&Value::Array(parts.clone()));
-            let has_image = blocks
+            let blocks = openai_user_content_to_anthropic(&Value::Array(parts.clone()))?;
+            let has_non_text = blocks
                 .iter()
-                .any(|b| b.get("type").and_then(Value::as_str) == Some("image"));
-            if has_image {
-                json!(blocks)
+                .any(|b| b.get("type").and_then(Value::as_str) != Some("text"));
+            if has_non_text {
+                Ok(json!(blocks))
             } else {
                 // Text-only: keep the established plain-string shape.
-                json!(blocks
+                Ok(json!(blocks
                     .iter()
                     .filter_map(|b| b.get("text").and_then(Value::as_str))
                     .collect::<Vec<_>>()
-                    .join("\n"))
+                    .join("\n")))
             }
         }
-        _ => json!(""),
+        _ => Ok(json!("")),
     }
 }
 
-fn openai_user_content_to_anthropic(content: &Value) -> Vec<Value> {
+/// Canonical user content → Anthropic blocks. Empty text parts are
+/// dropped (Anthropic rejects empty text blocks); part types with no
+/// Anthropic shape are a loud `Err`, never a silent drop.
+fn openai_user_content_to_anthropic(content: &Value) -> Result<Vec<Value>, String> {
     if let Some(s) = content.as_str() {
-        return vec![json!({"type": "text", "text": s})];
+        if s.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![json!({"type": "text", "text": s})]);
     }
     let mut blocks = Vec::new();
     if let Some(parts) = content.as_array() {
         for part in parts {
-            match part.get("type").and_then(Value::as_str).unwrap_or("") {
-                "text" => {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        blocks.push(json!({"type": "text", "text": t}));
+            let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+            let mut block = match kind {
+                "text" | "input_text" => {
+                    let Some(t) = part.get("text").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if t.is_empty() {
+                        continue;
                     }
+                    json!({"type": "text", "text": t})
                 }
                 "image_url" => {
                     let url = part
@@ -229,24 +570,120 @@ fn openai_user_content_to_anthropic(content: &Value) -> Vec<Value> {
                         .and_then(|i| i.get("url"))
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    if let Some(rest) = url.strip_prefix("data:") {
-                        // data:<media>;base64,<data>
-                        if let Some((meta, data)) = rest.split_once(";base64,") {
-                            blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": meta, "data": data}}));
-                        }
-                    } else if !url.is_empty() {
-                        blocks
-                            .push(json!({"type": "image", "source": {"type": "url", "url": url}}));
+                    image_block_from_url(url).ok_or_else(|| {
+                        "image_url part without a usable URL cannot be expressed \
+                         in Anthropic shape"
+                            .to_string()
+                    })?
+                }
+                "input_image" => {
+                    if let Some(file_id) = part.get("file_id").and_then(Value::as_str) {
+                        json!({"type": "image", "source": {"type": "file", "file_id": file_id}})
+                    } else {
+                        let url = part
+                            .get("image_url")
+                            .and_then(|u| {
+                                u.as_str().or_else(|| u.get("url").and_then(Value::as_str))
+                            })
+                            .unwrap_or_default();
+                        image_block_from_url(url).ok_or_else(|| {
+                            "input_image part without a usable URL or file_id cannot be \
+                             expressed in Anthropic shape"
+                                .to_string()
+                        })?
                     }
                 }
-                _ => {}
-            }
+                "file" | "input_file" => document_block_from_file_part(part)?,
+                // Anthropic-shaped blocks a client may send verbatim
+                // in an OpenAI-shaped body.
+                "document" | "search_result" | "image" => part.clone(),
+                "tool_result" => part.clone(),
+                other => {
+                    return Err(format!(
+                        "content part of type `{other}` cannot be expressed \
+                         in Anthropic shape"
+                    ));
+                }
+            };
+            copy_cache_control(part, &mut block);
+            blocks.push(block);
         }
     }
-    if blocks.is_empty() {
-        blocks.push(json!({"type": "text", "text": ""}));
+    Ok(blocks)
+}
+
+fn image_block_from_url(url: &str) -> Option<Value> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        // data:<media>;base64,<data>
+        let (meta, data) = rest.split_once(";base64,")?;
+        return Some(
+            json!({"type": "image", "source": {"type": "base64", "media_type": meta, "data": data}}),
+        );
     }
-    blocks
+    if url.is_empty() {
+        return None;
+    }
+    Some(json!({"type": "image", "source": {"type": "url", "url": url}}))
+}
+
+/// OpenAI `file`/`input_file` part → Anthropic `document` block.
+fn document_block_from_file_part(part: &Value) -> Result<Value, String> {
+    // Chat shape nests under `file`; Responses shape is flat.
+    let file = part.get("file").unwrap_or(part);
+    let filename = file.get("filename").and_then(Value::as_str);
+    let mut block = if let Some(file_id) = file.get("file_id").and_then(Value::as_str) {
+        if file_id.is_empty() {
+            return Err("file part with an empty file_id cannot be expressed \
+                        in Anthropic shape"
+                .to_string());
+        }
+        json!({"type": "document", "source": {"type": "file", "file_id": file_id}})
+    } else if let Some(file_data) = file.get("file_data").and_then(Value::as_str) {
+        if let Some(rest) = file_data.strip_prefix("data:") {
+            let Some((meta, data)) = rest.split_once(";base64,") else {
+                return Err(
+                    "file_data data URI without base64 payload cannot be expressed \
+                     in Anthropic shape"
+                        .to_string(),
+                );
+            };
+            if meta == "text/plain" {
+                // Anthropic text documents carry the plain text.
+                let decoded = base64_decode(data)
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .ok_or_else(|| {
+                        "file_data text payload is not valid base64 UTF-8".to_string()
+                    })?;
+                json!({"type": "document", "source": {
+                    "type": "text", "media_type": "text/plain", "data": decoded
+                }})
+            } else {
+                json!({"type": "document", "source": {
+                    "type": "base64", "media_type": meta, "data": data
+                }})
+            }
+        } else if file_data.starts_with("http://") || file_data.starts_with("https://") {
+            json!({"type": "document", "source": {"type": "url", "url": file_data}})
+        } else {
+            return Err(
+                "file_data that is neither a data URI nor an http(s) URL cannot be \
+                 expressed in Anthropic shape"
+                    .to_string(),
+            );
+        }
+    } else {
+        return Err(
+            "file part without file_data or file_id cannot be expressed \
+             in Anthropic shape"
+                .to_string(),
+        );
+    };
+    if let Some(filename) = filename {
+        if !filename.is_empty() && filename != "document.pdf" && filename != "document.txt" {
+            block["title"] = json!(filename);
+        }
+    }
+    Ok(block)
 }
 
 fn openai_tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
@@ -269,12 +706,22 @@ fn openai_tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
 }
 
 /// Convert an Anthropic Messages JSON response to OpenAI chat-completions shape.
+///
+/// Stop-reason mapping: `tool_use`→`tool_calls`, `max_tokens`→
+/// `length`, `refusal`→`content_filter` (text in `message.refusal`),
+/// `model_context_window_exceeded`→`length`, and `end_turn` /
+/// `stop_sequence` / `pause_turn`→`stop`. `stop_sequence` and
+/// `pause_turn` have no OpenAI finish reason; the exact value rides
+/// the choice as `stop_sequence` / `stop_reason` so an Anthropic
+/// client round trip restores it.
 pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
     let id = anthropic
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("msg_default");
     let mut text_parts = Vec::new();
+    let mut thinking_parts: Vec<String> = Vec::new();
+    let mut thinking_blocks: Vec<Value> = Vec::new();
     let mut tool_calls = Vec::new();
 
     if let Some(blocks) = anthropic.get("content").and_then(Value::as_array) {
@@ -285,7 +732,16 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
                         text_parts.push(t.to_string());
                     }
                 }
-                "tool_use" => {
+                "thinking" => {
+                    thinking_blocks.push(block.clone());
+                    if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                        thinking_parts.push(t.to_string());
+                    }
+                }
+                "redacted_thinking" => {
+                    thinking_blocks.push(block.clone());
+                }
+                "tool_use" | "server_tool_use" => {
                     let tc_id = block.get("id").and_then(Value::as_str).unwrap_or_default();
                     let name = block
                         .get("name")
@@ -298,7 +754,11 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
                         "function": {"name": name, "arguments": serde_json::to_string(&input).unwrap_or_else(|_| "{}".into())}
                     }));
                 }
-                _ => {}
+                other => {
+                    // Server-tool results and future block types:
+                    // visible placeholder, never a silent drop.
+                    text_parts.push(format!("[unsupported Anthropic content block: {other}]"));
+                }
             }
         }
     }
@@ -308,17 +768,37 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("end_turn");
     let finish_reason = match stop_reason {
-        "tool_use" => "tool_calls",
-        "max_tokens" => "length",
+        "tool_use" if !tool_calls.is_empty() => "tool_calls",
+        "max_tokens" | "model_context_window_exceeded" => "length",
+        "refusal" => "content_filter",
         _ => "stop",
     };
 
     let text = text_parts.join("\n");
-    let mut message = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+    let mut message = json!({"role": "assistant"});
+    if stop_reason == "refusal" {
+        message["content"] = Value::Null;
+        message["refusal"] = json!(text);
+    } else if text.is_empty() && !tool_calls.is_empty() {
+        message["content"] = Value::Null;
+    } else {
+        // Thinking-only and empty turns get `content: ""`, never
+        // `content: null` with no tool_calls.
+        message["content"] = json!(text);
+    }
+    if !thinking_parts.is_empty() {
+        message["reasoning_content"] = json!(thinking_parts.join("\n"));
+    }
+    if !thinking_blocks.is_empty() {
+        message["_vibe_thinking_blocks"] = json!(thinking_blocks);
+    }
     if !tool_calls.is_empty() {
         message["tool_calls"] = json!(tool_calls);
     }
 
+    // Usage semantics: Anthropic `input_tokens` excludes cache reads
+    // and creations; OpenAI `prompt_tokens` includes cached tokens.
+    // Add them, or the prompt total understates cached input.
     let usage_src = anthropic.get("usage");
     let input_tokens = usage_src
         .and_then(|u| u.get("input_tokens"))
@@ -328,20 +808,36 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
         .and_then(|u| u.get("output_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    // Cache tokens pass through: the old code dropped them, so a client
-    // could not tell a cache hit from a full-price prompt.
-    let mut usage = json!({"prompt_tokens": input_tokens, "completion_tokens": output_tokens, "total_tokens": input_tokens.saturating_add(output_tokens)});
-    if let Some(v) = usage_src
+    let cache_read = usage_src
         .and_then(|u| u.get("cache_read_input_tokens"))
         .and_then(Value::as_u64)
-    {
-        usage["cache_read_input_tokens"] = json!(v);
-    }
-    if let Some(v) = usage_src
+        .unwrap_or(0);
+    let cache_creation = usage_src
         .and_then(|u| u.get("cache_creation_input_tokens"))
         .and_then(Value::as_u64)
-    {
-        usage["cache_creation_input_tokens"] = json!(v);
+        .unwrap_or(0);
+    let prompt_tokens = input_tokens
+        .saturating_add(cache_read)
+        .saturating_add(cache_creation);
+    let mut usage = json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": output_tokens,
+        "total_tokens": prompt_tokens.saturating_add(output_tokens)
+    });
+    if cache_read > 0 {
+        usage["prompt_tokens_details"] = json!({"cached_tokens": cache_read});
+        usage["cache_read_input_tokens"] = json!(cache_read);
+    }
+    if cache_creation > 0 {
+        usage["cache_creation_input_tokens"] = json!(cache_creation);
+    }
+
+    let mut choice = json!({"index": 0, "message": message, "finish_reason": finish_reason});
+    if let Some(seq) = anthropic.get("stop_sequence").and_then(Value::as_str) {
+        choice["stop_sequence"] = json!(seq);
+    }
+    if stop_reason == "pause_turn" {
+        choice["stop_reason"] = json!("pause_turn");
     }
 
     json!({
@@ -349,7 +845,7 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
         "object": "chat.completion",
         "model": model,
         "created": now_unix_seconds(),
-        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "choices": [choice],
         "usage": usage
     })
 }
@@ -372,6 +868,11 @@ pub struct AnthropicToOpenAiStream {
     tool_indices: HashMap<u64, u64>,
     next_tool_index: u64,
     finish_reason: String,
+    /// A `message_delta` stated the stop reason explicitly.
+    explicit_finish: bool,
+    saw_tool_use: bool,
+    stop_sequence: Option<String>,
+    pause_turn: bool,
     input_tokens: u64,
     output_tokens: u64,
     cache_read: u64,
@@ -395,21 +896,51 @@ impl AnthropicToOpenAiStream {
     }
 
     fn chunk(&self, delta: Value, finish_reason: Option<&str>) -> String {
+        let mut choice = json!({"index": 0, "delta": delta, "finish_reason": finish_reason});
+        if finish_reason.is_some() {
+            if let Some(seq) = &self.stop_sequence {
+                choice["stop_sequence"] = json!(seq);
+            }
+            if self.pause_turn {
+                choice["stop_reason"] = json!("pause_turn");
+            }
+        }
         json!({
             "id": self.id,
             "object": "chat.completion.chunk",
             "model": self.model,
             "created": now_unix_seconds(),
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+            "choices": [choice]
         })
         .to_string()
     }
 
-    /// The terminal usage chunk: prompt/completion totals plus cache
-    /// tokens when any were reported.
+    /// The finish reason to report: the explicit `message_delta`
+    /// value, else `tool_calls` when a tool_use block was seen
+    /// (a stream that ends without `message_delta` must not report
+    /// a tool call as a plain stop), else `stop`.
+    fn effective_finish_reason(&self) -> &str {
+        if !self.explicit_finish && self.saw_tool_use {
+            "tool_calls"
+        } else {
+            &self.finish_reason
+        }
+    }
+
+    /// The terminal usage chunk. Anthropic `input_tokens` excludes
+    /// cache tokens; OpenAI `prompt_tokens` includes them.
     fn usage_chunk(&self) -> String {
-        let mut usage = json!({"prompt_tokens": self.input_tokens, "completion_tokens": self.output_tokens, "total_tokens": self.input_tokens.saturating_add(self.output_tokens)});
+        let prompt_tokens = self
+            .input_tokens
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_creation);
+        let mut usage = json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": self.output_tokens,
+            "total_tokens": prompt_tokens.saturating_add(self.output_tokens)
+        });
         if self.cache_read > 0 {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": self.cache_read});
             usage["cache_read_input_tokens"] = json!(self.cache_read);
         }
         if self.cache_creation > 0 {
@@ -426,6 +957,24 @@ impl AnthropicToOpenAiStream {
         .to_string()
     }
 
+    fn capture_usage(&mut self, usage: &Value) {
+        if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
+            self.input_tokens = v;
+        }
+        if let Some(v) = usage.get("output_tokens").and_then(Value::as_u64) {
+            self.output_tokens = v;
+        }
+        if let Some(v) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cache_read = v;
+        }
+        if let Some(v) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.cache_creation = v;
+        }
+    }
+
     /// Emit the terminal chunks when the upstream closes without
     /// `message_stop`: the finish-reason chunk and, when any usage was
     /// seen, the usage chunk — otherwise the client's usage (and the
@@ -436,7 +985,8 @@ impl AnthropicToOpenAiStream {
             return Vec::new();
         }
         self.finished = true;
-        let mut out = vec![self.chunk(json!({}), Some(&self.finish_reason))];
+        let reason = self.effective_finish_reason().to_string();
+        let mut out = vec![self.chunk(json!({}), Some(&reason))];
         if self.input_tokens > 0
             || self.output_tokens > 0
             || self.cache_read > 0
@@ -449,9 +999,14 @@ impl AnthropicToOpenAiStream {
 
     /// Convert one Anthropic SSE `data:` payload into zero or more OpenAI chunk
     /// JSON strings. The terminal `[DONE]` token is emitted by the caller after
-    /// `message_stop`.
+    /// `message_stop`. Once the stream has terminated (message_stop or
+    /// error), further events — deltas after an error included — are
+    /// not forwarded.
     pub fn push(&mut self, data: &str) -> Vec<String> {
         let mut out = Vec::new();
+        if self.finished {
+            return out;
+        }
         let ev: Value = match serde_json::from_str(data) {
             Ok(v) => v,
             Err(_) => return out,
@@ -466,45 +1021,68 @@ impl AnthropicToOpenAiStream {
                             self.id = id.to_string();
                         }
                         if let Some(u) = m.get("usage") {
-                            if let Some(it) = u.get("input_tokens").and_then(Value::as_u64) {
-                                self.input_tokens = it;
-                            }
-                            if let Some(v) =
-                                u.get("cache_read_input_tokens").and_then(Value::as_u64)
-                            {
-                                self.cache_read = v;
-                            }
-                            if let Some(v) =
-                                u.get("cache_creation_input_tokens").and_then(Value::as_u64)
-                            {
-                                self.cache_creation = v;
-                            }
+                            self.capture_usage(u);
                         }
                     }
                     out.push(self.chunk(json!({"role": "assistant", "content": ""}), None));
                 }
             }
-            "content_block_start"
-                if ev
-                    .get("content_block")
-                    .and_then(|b| b.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("tool_use") =>
-            {
+            "content_block_start" => {
                 let block_idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
                 let block = ev.get("content_block").cloned().unwrap_or(json!({}));
-                let tool_idx = self.next_tool_index;
-                self.next_tool_index += 1;
-                self.tool_indices.insert(block_idx, tool_idx);
-                let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
-                let name = block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                out.push(self.chunk(
-                    json!({"tool_calls": [{"index": tool_idx, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]}),
-                    None,
-                ));
+                match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "tool_use" | "server_tool_use" => {
+                        self.saw_tool_use = true;
+                        let tool_idx = self.next_tool_index;
+                        self.next_tool_index += 1;
+                        self.tool_indices.insert(block_idx, tool_idx);
+                        let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        // Some providers send the whole input in the
+                        // block start with no deltas after it; that
+                        // input is the arguments, not decoration.
+                        let input = block.get("input").cloned().unwrap_or(json!({}));
+                        let arguments = if input.as_object().is_some_and(|o| o.is_empty()) {
+                            String::new()
+                        } else {
+                            serde_json::to_string(&input).unwrap_or_default()
+                        };
+                        out.push(self.chunk(
+                            json!({"tool_calls": [{"index": tool_idx, "id": id, "type": "function", "function": {"name": name, "arguments": arguments}}]}),
+                            None,
+                        ));
+                    }
+                    "text" => {
+                        // Initial text in the block start is content,
+                        // not a header to discard.
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                out.push(self.chunk(json!({"content": t}), None));
+                            }
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                out.push(self.chunk(json!({"reasoning_content": t}), None));
+                            }
+                        }
+                        if let Some(sig) = block.get("signature").and_then(Value::as_str) {
+                            if !sig.is_empty() {
+                                out.push(self.chunk(json!({"reasoning_signature": sig}), None));
+                            }
+                        }
+                    }
+                    "redacted_thinking" => {
+                        if let Some(data) = block.get("data").and_then(Value::as_str) {
+                            out.push(self.chunk(json!({"redacted_thinking": data}), None));
+                        }
+                    }
+                    _ => {}
+                }
             }
             "content_block_delta" => {
                 let block_idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
@@ -513,6 +1091,16 @@ impl AnthropicToOpenAiStream {
                     "text_delta" => {
                         if let Some(t) = delta.get("text").and_then(Value::as_str) {
                             out.push(self.chunk(json!({"content": t}), None));
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                            out.push(self.chunk(json!({"reasoning_content": t}), None));
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
+                            out.push(self.chunk(json!({"reasoning_signature": sig}), None));
                         }
                     }
                     "input_json_delta" => {
@@ -529,34 +1117,33 @@ impl AnthropicToOpenAiStream {
                 }
             }
             "message_delta" => {
-                if let Some(sr) = ev
-                    .get("delta")
-                    .and_then(|d| d.get("stop_reason"))
-                    .and_then(Value::as_str)
-                {
-                    self.finish_reason = match sr {
-                        "tool_use" => "tool_calls".to_string(),
-                        "max_tokens" => "length".to_string(),
-                        _ => "stop".to_string(),
-                    };
+                if let Some(delta) = ev.get("delta") {
+                    if let Some(sr) = delta.get("stop_reason").and_then(Value::as_str) {
+                        self.explicit_finish = true;
+                        self.finish_reason = match sr {
+                            "tool_use" => "tool_calls".to_string(),
+                            "max_tokens" | "model_context_window_exceeded" => "length".to_string(),
+                            "refusal" => "content_filter".to_string(),
+                            _ => "stop".to_string(),
+                        };
+                        self.pause_turn = sr == "pause_turn";
+                    }
+                    if let Some(seq) = delta.get("stop_sequence").and_then(Value::as_str) {
+                        self.stop_sequence = Some(seq.to_string());
+                    }
                 }
+                // `message_delta` usage is cumulative and may restate
+                // input/cache tokens, not only output: capture all.
                 if let Some(u) = ev.get("usage") {
-                    if let Some(ot) = u.get("output_tokens").and_then(Value::as_u64) {
-                        self.output_tokens = ot;
-                    }
-                    if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                        self.cache_read = v;
-                    }
-                    if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-                        self.cache_creation = v;
-                    }
+                    self.capture_usage(u);
                 }
             }
-            "error" if !self.finished => {
+            "error" => {
                 // Surface the upstream failure as an OpenAI error
                 // payload instead of dropping it: the client (and the
                 // relay's completion accounting) must see the stream
-                // died. Terminal: no success finish chunk follows.
+                // died. Terminal: no success finish chunk follows,
+                // and later deltas are not forwarded.
                 self.finished = true;
                 let err = ev.get("error").cloned().unwrap_or(json!({}));
                 let message = err
@@ -572,9 +1159,10 @@ impl AnthropicToOpenAiStream {
                         .to_string(),
                 );
             }
-            "message_stop" if !self.finished => {
+            "message_stop" => {
                 self.finished = true;
-                out.push(self.chunk(json!({}), Some(&self.finish_reason)));
+                let reason = self.effective_finish_reason().to_string();
+                out.push(self.chunk(json!({}), Some(&reason)));
                 out.push(self.usage_chunk());
             }
             _ => {}
@@ -601,7 +1189,7 @@ mod tests {
             "tools": [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}],
             "tool_choice": "required"
         });
-        let anth = openai_to_anthropic_request(&openai);
+        let anth = openai_to_anthropic_request(&openai).unwrap();
         assert_eq!(anth["system"], "be brief");
         assert_eq!(anth["max_tokens"], 100);
         assert_eq!(anth["tool_choice"]["type"], "any");
@@ -685,7 +1273,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "stop": "END"
         });
-        let out = openai_to_anthropic_request(&req);
+        let out = openai_to_anthropic_request(&req).unwrap();
         assert_eq!(out["stop_sequences"], json!(["END"]));
     }
 
@@ -696,7 +1284,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "stop": ["END", 42, "STOP"]
         });
-        let out = openai_to_anthropic_request(&req);
+        let out = openai_to_anthropic_request(&req).unwrap();
         assert_eq!(out["stop_sequences"], json!(["END", "STOP"]));
     }
 
@@ -709,7 +1297,7 @@ mod tests {
                 {"role": "user", "content": "hi"}
             ]
         });
-        let out = openai_to_anthropic_request(&req);
+        let out = openai_to_anthropic_request(&req).unwrap();
         assert_eq!(out["system"], "You are helpful.\nBe brief.");
     }
 
@@ -737,7 +1325,9 @@ mod tests {
             .iter()
             .find(|c| c.contains("\"usage\""))
             .expect("usage chunk");
-        assert!(usage.contains("\"prompt_tokens\":7"), "{usage}");
+        // prompt_tokens includes the 4 cache-read tokens on top of
+        // Anthropic's 7 uncached input tokens.
+        assert!(usage.contains("\"prompt_tokens\":11"), "{usage}");
         assert!(usage.contains("\"completion_tokens\":9"), "{usage}");
         assert!(usage.contains("\"cache_read_input_tokens\":4"), "{usage}");
         // Idempotent: a second finish (or a late message_stop) emits nothing.
@@ -758,7 +1348,9 @@ mod tests {
             }
         });
         let out = anthropic_to_openai_response(&anthropic, "m");
-        assert_eq!(out["usage"]["prompt_tokens"], 10);
+        // OpenAI prompt_tokens includes cached tokens: 10 uncached
+        // + 6 cache-read + 1 cache-creation.
+        assert_eq!(out["usage"]["prompt_tokens"], 17);
         assert_eq!(out["usage"]["cache_read_input_tokens"], 6);
         assert_eq!(out["usage"]["cache_creation_input_tokens"], 1);
         assert!(out.get("created").is_some(), "{out}");
@@ -799,7 +1391,7 @@ mod tests {
                 {"role": "assistant", "content": "really done"}
             ]
         });
-        let anth = openai_to_anthropic_request(&openai);
+        let anth = openai_to_anthropic_request(&openai).unwrap();
         let msgs = anth["messages"].as_array().unwrap();
         let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
@@ -830,8 +1422,11 @@ mod tests {
                 ]}
             ]
         });
-        let anth = openai_to_anthropic_request(&openai);
-        let result = &anth["messages"][1]["content"][0];
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        // History starts with the assistant: a synthetic user turn
+        // is prepended (Anthropic requires user first).
+        assert_eq!(anth["messages"][0]["role"], "user");
+        let result = &anth["messages"][2]["content"][0];
         assert_eq!(result["type"], "tool_result");
         assert_eq!(result["content"][0]["text"], "taken");
         assert_eq!(result["content"][1]["type"], "image");
@@ -880,5 +1475,428 @@ mod tests {
         assert!(joined.contains("\"id\":\"c1\"") && joined.contains("\"id\":\"c2\""));
         assert!(joined.contains("\"index\":0") && joined.contains("\"index\":1"));
         assert!(joined.contains("\"finish_reason\":\"tool_calls\""));
+    }
+
+    #[test]
+    fn history_tool_arguments_object_non_object_and_truncated() {
+        // Item 1, history path: object arguments accepted, non-object
+        // wrapped, truncated preserved visibly — never input:{}.
+        let openai = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "f", "arguments": {"x": 1}}},
+                    {"id": "b", "type": "function", "function": {"name": "g", "arguments": "[1,2]"}},
+                    {"id": "c", "type": "function", "function": {"name": "h", "arguments": "{\"x\":"}}
+                ]},
+                {"role": "tool", "tool_call_id": "a", "content": "ok"}
+            ]
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        let blocks = anth["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["input"], json!({"x": 1}));
+        assert_eq!(blocks[1]["input"], json!({"value": [1, 2]}));
+        assert_eq!(blocks[2]["input"], json!({"_raw_arguments": "{\"x\":"}));
+    }
+
+    #[test]
+    fn developer_role_becomes_system_not_user() {
+        // Item 7: developer was demoted to a user message.
+        let openai = json!({
+            "model": "m",
+            "messages": [
+                {"role": "developer", "content": "be terse"},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        assert_eq!(anth["system"], "be terse");
+        assert_eq!(anth["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(anth["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn empty_text_and_leading_assistant_do_not_400() {
+        // Item 6: empty text blocks and assistant-first histories
+        // are Anthropic 400 shapes.
+        let openai = json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": "prefill"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "text", "text": "real"}
+                ]},
+                {"role": "assistant", "content": ""},
+                {"role": "user", "content": ""}
+            ]
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        let msgs = anth["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "user", "synthetic user turn first: {anth}");
+        let joined = anth.to_string();
+        assert!(
+            !joined.contains("\"text\":\"\""),
+            "no empty text blocks: {joined}"
+        );
+        assert!(joined.contains("prefill") && joined.contains("real"));
+        // Empty history is a loud error, not an empty messages array.
+        let empty = json!({"model": "m", "messages": [{"role": "user", "content": ""}]});
+        assert!(openai_to_anthropic_request(&empty).is_err());
+    }
+
+    #[test]
+    fn temperature_clamps_and_schema_gets_object_type() {
+        // Item 6: temperature > 1 and input_schema without
+        // type:object both 400 at Anthropic.
+        let openai = json!({
+            "model": "m",
+            "temperature": 1.7,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "f", "description": "d",
+                    "parameters": {"properties": {"x": {"type": "string"}}}}},
+                {"type": "web_search_preview"},
+                {"type": "function", "function": {"name": "", "parameters": {}}}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "web_search_preview"}}
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        assert_eq!(anth["temperature"], 1.0);
+        let tools = anth["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.len(),
+            1,
+            "non-function and nameless tools skipped: {anth}"
+        );
+        assert_eq!(tools[0]["input_schema"]["type"], "object");
+        assert!(
+            anth.get("tool_choice").is_none(),
+            "choice naming a skipped tool dropped"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_thinking_budget() {
+        // Item 3: effort toward Anthropic upstreams, clamped below
+        // max_tokens; a conflicting temperature wins over synthesis.
+        let openai = json!({
+            "model": "m",
+            "max_tokens": 4096,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        assert_eq!(anth["thinking"]["type"], "enabled");
+        assert_eq!(anth["thinking"]["budget_tokens"], 4095);
+
+        let conflict = json!({
+            "model": "m",
+            "max_tokens": 8192,
+            "temperature": 0.2,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let anth = openai_to_anthropic_request(&conflict).unwrap();
+        assert!(anth.get("thinking").is_none(), "{anth}");
+        assert_eq!(anth["temperature"], 0.2);
+    }
+
+    #[test]
+    fn file_and_input_file_parts_become_documents() {
+        // Item 4: file/input_file toward Anthropic; unknown part
+        // types fail loudly instead of vanishing.
+        let openai = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"filename": "a.pdf",
+                    "file_data": "data:application/pdf;base64,JVBERi0="}},
+                {"type": "input_file", "filename": "b.txt",
+                    "file_data": "data:text/plain;base64,aGVsbG8="},
+                {"type": "input_image", "image_url": "https://example.test/x.png"}
+            ]}]
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        let blocks = anth["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "document");
+        assert_eq!(blocks[0]["source"]["media_type"], "application/pdf");
+        assert_eq!(blocks[1]["type"], "document");
+        assert_eq!(blocks[1]["source"]["type"], "text");
+        assert_eq!(blocks[1]["source"]["data"], "hello");
+        assert_eq!(blocks[2]["type"], "image");
+
+        let audio = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+            ]}]
+        });
+        let err = openai_to_anthropic_request(&audio).unwrap_err();
+        assert!(err.contains("input_audio"), "{err}");
+    }
+
+    #[test]
+    fn cache_control_on_parts_tools_and_system_preserved() {
+        // Item 5, OpenAI-client side.
+        let openai = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "ctx", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "q"}
+                ]}
+            ],
+            "tools": [{"type": "function",
+                       "function": {"name": "f", "parameters": {"type": "object"}},
+                       "cache_control": {"type": "ephemeral"}}]
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        assert_eq!(
+            anth["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            anth["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            anth["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[test]
+    fn params_top_k_parallel_response_format_map() {
+        // Item 12, OpenAI-client side. `json_object` has no Anthropic
+        // equivalent and is pinned as not synthesized.
+        let openai = json!({
+            "model": "m",
+            "top_k": 20,
+            "parallel_tool_calls": false,
+            "response_format": {"type": "json_schema",
+                "json_schema": {"name": "r", "schema": {"type": "object"}}},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let anth = openai_to_anthropic_request(&openai).unwrap();
+        assert_eq!(anth["top_k"], 20);
+        assert_eq!(anth["tool_choice"]["type"], "auto");
+        assert_eq!(anth["tool_choice"]["disable_parallel_tool_use"], true);
+        assert_eq!(anth["output_config"]["format"]["type"], "json_schema");
+
+        let json_object = json!({
+            "model": "m",
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let anth = openai_to_anthropic_request(&json_object).unwrap();
+        assert!(anth.get("output_config").is_none(), "{anth}");
+    }
+
+    #[test]
+    fn stream_thinking_delta_becomes_reasoning_content() {
+        // Item 3, streaming toward OpenAI clients, signature included.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(&json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string());
+        s.push(
+            &json!({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
+            .to_string(),
+        );
+        let chunks = s.push(
+            &json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "hmm"}})
+            .to_string(),
+        );
+        assert!(
+            chunks[0].contains("\"reasoning_content\":\"hmm\""),
+            "{chunks:?}"
+        );
+        let chunks = s.push(
+            &json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "signature_delta", "signature": "sig1"}})
+            .to_string(),
+        );
+        assert!(
+            chunks[0].contains("\"reasoning_signature\":\"sig1\""),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn stream_block_start_initial_text_and_tool_input_not_lost() {
+        // Item 8: content carried in content_block_start.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(&json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string());
+        let chunks = s.push(
+            &json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": "initial "}})
+            .to_string(),
+        );
+        assert!(chunks[0].contains("initial"), "{chunks:?}");
+        let chunks = s.push(
+            &json!({"type": "content_block_start", "index": 1,
+            "content_block": {"type": "tool_use", "id": "tu1", "name": "f",
+                              "input": {"x": 1}}})
+            .to_string(),
+        );
+        assert!(chunks[0].contains("\\\"x\\\":1"), "{chunks:?}");
+    }
+
+    #[test]
+    fn stream_tool_use_without_message_delta_finishes_tool_calls() {
+        // Item 8: no message_delta, EOF after a tool block.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(&json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string());
+        s.push(
+            &json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu1", "name": "f", "input": {}}})
+            .to_string(),
+        );
+        let chunks = s.finish();
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
+            "{chunks:?}"
+        );
+        // And via message_stop with no delta either.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(&json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string());
+        s.push(
+            &json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu1", "name": "f", "input": {}}})
+            .to_string(),
+        );
+        let chunks = s.push(&json!({"type": "message_stop"}).to_string());
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn stream_deltas_after_error_are_not_forwarded() {
+        // Item 8.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(&json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string());
+        let err = s.push(
+            &json!({"type": "error",
+            "error": {"type": "api_error", "message": "boom"}})
+            .to_string(),
+        );
+        assert_eq!(err.len(), 1);
+        let after = s.push(
+            &json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "late"}})
+            .to_string(),
+        );
+        assert!(after.is_empty(), "{after:?}");
+    }
+
+    #[test]
+    fn stream_message_delta_usage_input_tokens_captured() {
+        // Item 9: message_delta usage may restate input/cache tokens.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(
+            &json!({"type": "message_start",
+            "message": {"id": "msg_1", "usage": {"input_tokens": 5, "output_tokens": 0}}})
+            .to_string(),
+        );
+        s.push(
+            &json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "hi"}})
+            .to_string(),
+        );
+        s.push(
+            &json!({"type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 8, "output_tokens": 3,
+                      "cache_read_input_tokens": 2}})
+            .to_string(),
+        );
+        let chunks = s.push(&json!({"type": "message_stop"}).to_string());
+        let usage = chunks.iter().find(|c| c.contains("\"usage\"")).unwrap();
+        // prompt = 8 uncached + 2 cache-read.
+        assert!(usage.contains("\"prompt_tokens\":10"), "{usage}");
+        assert!(usage.contains("\"cached_tokens\":2"), "{usage}");
+    }
+
+    #[test]
+    fn refusal_pause_and_stop_sequence_mapping() {
+        // Item 10: refusal -> content_filter with refusal text;
+        // pause_turn/stop_sequence -> stop with the exact value
+        // preserved on the choice.
+        let refusal = json!({
+            "id": "msg_1",
+            "content": [{"type": "text", "text": "I can't do that."}],
+            "stop_reason": "refusal",
+            "usage": {"input_tokens": 3, "output_tokens": 4}
+        });
+        let out = anthropic_to_openai_response(&refusal, "m");
+        assert_eq!(out["choices"][0]["finish_reason"], "content_filter");
+        assert_eq!(out["choices"][0]["message"]["refusal"], "I can't do that.");
+
+        let pause = json!({
+            "id": "msg_2",
+            "content": [{"type": "text", "text": "working"}],
+            "stop_reason": "pause_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 4}
+        });
+        let out = anthropic_to_openai_response(&pause, "m");
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
+        assert_eq!(out["choices"][0]["stop_reason"], "pause_turn");
+
+        let seq = json!({
+            "id": "msg_3",
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "stop_sequence",
+            "stop_sequence": "END",
+            "usage": {"input_tokens": 3, "output_tokens": 4}
+        });
+        let out = anthropic_to_openai_response(&seq, "m");
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
+        assert_eq!(out["choices"][0]["stop_sequence"], "END");
+        // And back to an Anthropic client.
+        let back = crate::anthropic::openai_to_anthropic_response(&out, "m");
+        assert_eq!(back["stop_reason"], "stop_sequence");
+        assert_eq!(back["stop_sequence"], "END");
+    }
+
+    #[test]
+    fn thinking_response_becomes_reasoning_content_with_blocks() {
+        // Item 3, non-streaming toward OpenAI clients.
+        let anth = json!({
+            "id": "msg_1",
+            "content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "answer"}
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 4}
+        });
+        let out = anthropic_to_openai_response(&anth, "m");
+        let message = &out["choices"][0]["message"];
+        assert_eq!(message["reasoning_content"], "hmm");
+        assert_eq!(message["content"], "answer");
+        assert_eq!(
+            message["_vibe_thinking_blocks"].as_array().unwrap().len(),
+            2
+        );
+        // Thinking-only: content is "", not null without tool_calls.
+        let only = json!({
+            "id": "msg_2",
+            "content": [{"type": "thinking", "thinking": "hmm", "signature": "sig"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 4}
+        });
+        let out = anthropic_to_openai_response(&only, "m");
+        assert_eq!(out["choices"][0]["message"]["content"], "");
     }
 }

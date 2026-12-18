@@ -74,6 +74,13 @@ pub struct UpstreamRequest {
     /// The request carries image content; same re-validation as
     /// `require_tools` for stated vision support.
     pub require_vision: bool,
+    /// The Anthropic client's `anthropic-beta` header value, to
+    /// forward to Anthropic-shaped upstreams only. Beta features
+    /// (extended thinking variants, structured outputs, …) are
+    /// opt-in per request via this header; dropping it silently
+    /// disables the feature the client asked for. `None` when the
+    /// client sent none. Never forwarded to OpenAI-shaped upstreams.
+    pub anthropic_beta: Option<String>,
 }
 
 /// Token accounting extracted from a completed response.

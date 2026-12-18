@@ -270,6 +270,12 @@ pub async fn chat_completions(
     } else if let Some(obj) = routed_body.as_object_mut() {
         obj.remove("_vibe_retry");
     }
+    // `_vibe_anthropic_beta` is set only by the Anthropic route from
+    // the client's header; an OpenAI-route body field must not
+    // inject beta flags into an Anthropic upstream.
+    if let Some(obj) = routed_body.as_object_mut() {
+        obj.remove("_vibe_anthropic_beta");
+    }
 
     // Cache lookup keyed by the full response-shaping surface of the request.
     // Bypassed if X-Vibe-Retry: 1 or Cache-Control: no-cache.
@@ -569,6 +575,27 @@ pub async fn anthropic_messages(
         routed_body["_vibe_retry"] = Value::Bool(true);
     } else if let Some(obj) = routed_body.as_object_mut() {
         obj.remove("_vibe_retry");
+    }
+
+    // Forward the client's `anthropic-beta` header to Anthropic
+    // upstreams (beta features are opt-in per request through it).
+    // It rides the canonical body as an internal marker — the
+    // driver extracts it into the upstream request and strips it
+    // from the body — and it is set only from the header, never
+    // from a client-supplied body field. It stays in the cache key:
+    // beta flags shape the response.
+    if let Some(obj) = routed_body.as_object_mut() {
+        obj.remove("_vibe_anthropic_beta");
+    }
+    if let Some(beta) = headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty() && v.len() <= 1024 && v.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        })
+    {
+        routed_body["_vibe_anthropic_beta"] = Value::String(beta.to_string());
     }
 
     let role = headers

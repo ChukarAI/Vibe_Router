@@ -555,8 +555,18 @@ where
         // judge-retry marker so it never leaks to the provider.
         let mut upstream_body = body.clone();
         upstream_body["model"] = serde_json::Value::String(upstream_model.to_string());
+        // The client's `anthropic-beta` header rides the canonical
+        // body as an internal marker (set only by the Anthropic
+        // route from the actual header); extract it into the
+        // request so the transport can forward it as a header to
+        // Anthropic-shaped upstreams, and strip it from the body.
+        let anthropic_beta = upstream_body
+            .get("_vibe_anthropic_beta")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         if let Some(obj) = upstream_body.as_object_mut() {
             obj.remove("_vibe_retry");
+            obj.remove("_vibe_anthropic_beta");
         }
 
         // The request carries the absolute deadline; the transport
@@ -586,6 +596,7 @@ where
             require_free: false,
             require_tools: gate.needs_tools && cand.supports_tools != Some(false),
             require_vision: gate.has_image && cand.supports_vision != Some(false),
+            anthropic_beta,
         };
 
         let mut failures = 0u32;
