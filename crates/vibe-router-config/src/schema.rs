@@ -12,7 +12,11 @@ use serde::{Deserialize, Serialize};
 use vibe_router_core::WireFormat;
 
 /// Root of the TOML file.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// `Debug` is manual (see the impls below): the tree holds literal
+/// API keys, pinned header values, and credentialed URLs, none of
+/// which a derived impl may print.
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouterConfig {
     #[serde(default)]
@@ -59,6 +63,143 @@ impl Default for RouterConfig {
             cache: CacheConfig::default(),
             replace_default_error_rules: false,
         }
+    }
+}
+
+/// Bare form of a host value: an exact bracketed IPv6 literal
+/// (`[::1]`) loses its brackets; anything else is unchanged.
+/// Shared by TOML loading and the CLI `--host` override so both
+/// spellings compare equal against the built bind address.
+pub(crate) fn normalize_host_value(host: &str) -> String {
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return inner.to_string();
+        }
+    }
+    host.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Redacting Debug impls
+//
+// Config objects carry literal secrets (server/provider/auth keys,
+// pinned header values, credentialed URLs). A derived `Debug`
+// prints them verbatim into any log line or panic message that
+// formats the config, so these types format manually: key lists
+// show as a redacted count, header values drop to names, URLs go
+// through core's redactor, and a secret *reference* (`env:NAME` /
+// `file:/path`) shows as the reference — the name is not the
+// secret, matching core `SecretRef`'s own Debug. Serialization is
+// untouched.
+// ---------------------------------------------------------------------------
+
+/// One secret value for Debug: references show, literals redact.
+fn redacted_secret(value: &str) -> String {
+    match vibe_router_core::parse_secret_reference(value) {
+        Some(reference) => format!("{reference:?}"),
+        None if value.trim().is_empty() => String::new(),
+        None => "<redacted>".to_string(),
+    }
+}
+
+fn redacted_secrets(values: &[String]) -> Vec<String> {
+    values.iter().map(|v| redacted_secret(v)).collect()
+}
+
+fn header_names(headers: &[(String, String)]) -> Vec<&str> {
+    headers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+impl std::fmt::Debug for RouterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouterConfig")
+            .field("server", &self.server)
+            .field("storage", &self.storage)
+            .field("limits", &self.limits)
+            .field("strategy", &self.strategy)
+            .field("providers", &self.providers)
+            .field("combos", &self.combos)
+            .field("error_rules", &self.error_rules)
+            .field("roles", &self.roles)
+            .field("cache", &self.cache)
+            .field(
+                "replace_default_error_rules",
+                &self.replace_default_error_rules,
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field(
+                "api_keys",
+                &format_args!("<redacted: {}>", self.api_keys.len()),
+            )
+            .field("api_key_env", &self.api_key_env)
+            .field(
+                "admin_keys",
+                &format_args!("<redacted: {}>", self.admin_keys.len()),
+            )
+            .field("admin_key_env", &self.admin_key_env)
+            .field("log_dir", &self.log_dir)
+            .field("allow_local_upstreams", &self.allow_local_upstreams)
+            .field("auto_discover_proxies", &self.auto_discover_proxies)
+            .field("auto_discover_local", &self.auto_discover_local)
+            .field(
+                "remote_catalog_url",
+                &self
+                    .remote_catalog_url
+                    .as_deref()
+                    .map(vibe_router_core::redact_url_for_log),
+            )
+            .field(
+                "remote_catalog_interval_secs",
+                &self.remote_catalog_interval_secs,
+            )
+            .field("auto_combos", &self.auto_combos)
+            .field("combo_latency_ordering", &self.combo_latency_ordering)
+            .field("body_read_timeout_ms", &self.body_read_timeout_ms)
+            .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_concurrent_body_mb", &self.max_concurrent_body_mb)
+            .field("max_connections", &self.max_connections)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field(
+                "base_url",
+                &vibe_router_core::redact_url_for_log(&self.base_url),
+            )
+            .field("format", &self.format)
+            .field("auth", &self.auth)
+            .field("api_keys", &redacted_secrets(&self.api_keys))
+            .field("key_strategy", &self.key_strategy)
+            .field("headers", &header_names(&self.headers))
+            .field("models", &self.models)
+            .field("passthrough", &self.passthrough)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("scheme", &self.scheme)
+            .field("secret", &redacted_secret(&self.secret))
+            .field("secrets", &redacted_secrets(&self.secrets))
+            .field("api_keys", &redacted_secrets(&self.api_keys))
+            .field("strategy", &self.strategy)
+            .field("auth_cooldown_ms", &self.auth_cooldown_ms)
+            .finish()
     }
 }
 
@@ -188,22 +329,14 @@ impl RouterConfig {
     }
 
     /// `[::1]` is how an IPv6 literal is written in URLs, so accept
-    /// it and store the bare form every consumer (bind address,
-    /// endpoint rendering, loopback check) already handles. Only
-    /// an exact bracketed IPv6 literal normalizes; padded or
+    /// it and store the bare form. Consumers that render a URL
+    /// (`AppConfig::endpoint_url`) re-bracket colon hosts; the bind
+    /// address and loopback check take the bare form. Only an exact
+    /// bracketed IPv6 literal normalizes; padded or
     /// bracketed-non-IPv6 hosts fall through to validation, which
     /// rejects them naming the field.
     fn normalize_host(&mut self) {
-        if let Some(inner) = self
-            .server
-            .host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-        {
-            if inner.parse::<std::net::Ipv6Addr>().is_ok() {
-                self.server.host = inner.to_string();
-            }
-        }
+        self.server.host = normalize_host_value(&self.server.host);
     }
 
     /// Reject structurally broken config before the server starts.
@@ -1103,7 +1236,7 @@ fn default_error_rules() -> Vec<ErrorRule> {
 // Server / storage
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     #[serde(default = "default_host")]
@@ -1673,7 +1806,7 @@ pub enum ErrorRuleMatch {
 // Providers and models
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     /// Unique kebab-case id used in `provider/model` strings.
@@ -1766,7 +1899,7 @@ pub struct ModelConfig {
     pub quality_source: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// `bearer` (default) or a custom header name.
@@ -1969,6 +2102,63 @@ use crate::error::{ConfigError, ConfigResult};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_never_prints_config_secrets() {
+        let mut cfg = RouterConfig::default();
+        cfg.server.api_keys = vec!["SENTINEL_SERVER_KEY".into()];
+        cfg.server.admin_keys = vec!["SENTINEL_ADMIN_KEY".into()];
+        cfg.server.remote_catalog_url = Some(
+            "https://user:SENTINEL_CATALOG_PASS@feed.example/c.json?token=SENTINEL_CATALOG_TOKEN"
+                .into(),
+        );
+        cfg.providers.push(ProviderConfig {
+            id: "p".into(),
+            display_name: None,
+            base_url: "https://user:SENTINEL_BASE_PASS@api.example/v1?key=SENTINEL_BASE_QUERY"
+                .into(),
+            format: WireFormatSerde::default(),
+            auth: AuthConfig {
+                scheme: AuthScheme::Bearer,
+                secret: "SENTINEL_AUTH_SECRET".into(),
+                secrets: vec!["SENTINEL_AUTH_SECRETS".into()],
+                api_keys: vec!["SENTINEL_AUTH_KEYS".into()],
+                strategy: None,
+                auth_cooldown_ms: None,
+            },
+            api_keys: vec!["SENTINEL_PROVIDER_KEY".into()],
+            key_strategy: None,
+            headers: vec![("Authorization".into(), "Bearer SENTINEL_HEADER".into())],
+            models: Vec::new(),
+            passthrough: false,
+        });
+        for dbg in [
+            format!("{cfg:?}"),
+            format!("{:?}", cfg.server),
+            format!("{:?}", cfg.providers[0]),
+            format!("{:?}", cfg.providers[0].auth),
+        ] {
+            for sentinel in [
+                "SENTINEL_SERVER_KEY",
+                "SENTINEL_ADMIN_KEY",
+                "SENTINEL_CATALOG_PASS",
+                "SENTINEL_CATALOG_TOKEN",
+                "SENTINEL_BASE_PASS",
+                "SENTINEL_BASE_QUERY",
+                "SENTINEL_AUTH_SECRET",
+                "SENTINEL_AUTH_SECRETS",
+                "SENTINEL_AUTH_KEYS",
+                "SENTINEL_PROVIDER_KEY",
+                "SENTINEL_HEADER",
+            ] {
+                assert!(!dbg.contains(sentinel), "{sentinel} leaked in {dbg}");
+            }
+        }
+        // Non-secret shape still shows: host/port, header names, env refs.
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("Authorization"), "{dbg}");
+        assert!(dbg.contains("api.example"), "{dbg}");
+    }
 
     const WITH_EFFORT: &str = r#"
 [[providers]]

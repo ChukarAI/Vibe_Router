@@ -70,6 +70,13 @@ pub struct AppState {
     declared_rates_refresh: Mutex<()>,
     /// `host:port` the server is (or will be) bound to, for display.
     pub bind_addr: String,
+    /// Client-facing endpoint URL (`http://host:port/v1`) derived
+    /// from the built config, for `GET /api/status`. Stored beside
+    /// `bind_addr` because the bare bind form is not a URL for
+    /// IPv6 hosts (`::1:20128`); `AppConfig::endpoint_url`
+    /// brackets colon hosts and maps wildcards to loopback.
+    /// Restart-only like the bind itself.
+    pub endpoint_url: String,
     pub config_path: Option<String>,
     /// Configured role assignments, if specified in configuration.
     pub roles: RwLock<Option<vibe_router_config::RolesConfig>>,
@@ -508,16 +515,14 @@ pub(crate) const AGGREGATES_CACHE_TTL: Duration = Duration::from_secs(45);
 pub(crate) const COSTS_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// The restart-only slice of the built config: the listener bind,
-/// the storage owner, the health tracker's cooldowns, and the
-/// background loops the CLI spawns once at startup (proxy/local
-/// discovery, remote catalog) are all constructed from these values
-/// and a hot reload cannot rewire them. The classifier's cooldown
-/// rules *do* swap (the router rebuilds); only the health tracker's
-/// transient/max bounds are frozen here.
+/// the storage owner, and the background loops the CLI spawns once
+/// at startup (proxy/local discovery, remote catalog) are all
+/// constructed from these values and a hot reload cannot rewire
+/// them. Cooldown bounds are *not* here: the classifier swaps with
+/// the rebuilt router and the health tracker's transient/max
+/// bounds swap via `HealthState::set_cooldown_bounds`.
 struct RestartOnlyConfig {
     sqlite_path: String,
-    cooldown_transient_ms: u64,
-    cooldown_max_ms: u64,
     auto_discover_proxies: bool,
     auto_discover_local: bool,
     remote_catalog_url: Option<String>,
@@ -528,8 +533,6 @@ impl RestartOnlyConfig {
     fn from_config(cfg: &AppConfig) -> Self {
         Self {
             sqlite_path: cfg.storage.sqlite_path.clone(),
-            cooldown_transient_ms: cfg.limits.cooldown.transient_ms,
-            cooldown_max_ms: cfg.limits.cooldown.max_ms,
             auto_discover_proxies: cfg.server.auto_discover_proxies,
             auto_discover_local: cfg.server.auto_discover_local,
             remote_catalog_url: cfg.server.remote_catalog_url.clone(),
@@ -547,12 +550,6 @@ impl RestartOnlyConfig {
         }
         if cfg.storage.sqlite_path != self.sqlite_path {
             changed.push("storage.sqlite_path");
-        }
-        if cfg.limits.cooldown.transient_ms != self.cooldown_transient_ms {
-            changed.push("limits.cooldown.transient_ms");
-        }
-        if cfg.limits.cooldown.max_ms != self.cooldown_max_ms {
-            changed.push("limits.cooldown.max_ms");
         }
         if cfg.server.auto_discover_proxies != self.auto_discover_proxies {
             changed.push("server.auto_discover_proxies");
@@ -978,11 +975,26 @@ struct AuthPair {
 }
 
 /// Client-facing API key checking.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is manual: `Keys` holds the *resolved* key values, so
+/// it formats as a redacted count, never the keys.
+#[derive(Clone)]
 pub enum Auth {
     /// No keys configured: open service, intended for loopback use.
     Open,
     Keys(Vec<String>),
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Auth::Open => f.write_str("Open"),
+            Auth::Keys(keys) => f
+                .debug_tuple("Keys")
+                .field(&format_args!("<redacted: {}>", keys.len()))
+                .finish(),
+        }
+    }
 }
 
 impl Auth {
@@ -1204,6 +1216,7 @@ impl AppState {
             }),
             declared_rates_refresh: Mutex::new(()),
             bind_addr: cfg.bind_addr(),
+            endpoint_url: cfg.endpoint_url(),
             config_path: None,
             roles: RwLock::new(cfg.roles.clone()),
             cache,
@@ -1812,6 +1825,15 @@ impl AppState {
             admin: admin_auth,
         };
         apply_rate_limits(&self.health, cfg);
+        // Cooldown bounds apply live, both halves: the classifier
+        // swapped with the rebuilt router above, and the health
+        // tracker's transient/max bounds swap here (they used to
+        // stay at the built values until restart while the reload
+        // warning claimed the whole setting was restart-only).
+        self.health.set_cooldown_bounds(
+            Duration::from_millis(cfg.limits.cooldown.transient_ms),
+            Duration::from_millis(cfg.limits.cooldown.max_ms),
+        );
         *self.roles.write() = cfg.roles.clone();
         self.allow_local_upstreams
             .store(cfg.server.allow_local_upstreams, Ordering::Relaxed);
@@ -2090,6 +2112,14 @@ pub fn runtime_from_provider_config(
 mod tests {
     use super::*;
 
+    #[test]
+    fn debug_never_prints_resolved_auth_keys() {
+        let auth = Auth::Keys(vec!["SENTINEL_RESOLVED_KEY".into()]);
+        let dbg = format!("{auth:?}");
+        assert!(!dbg.contains("SENTINEL_RESOLVED_KEY"), "{dbg}");
+        assert_eq!(format!("{:?}", Auth::Open), "Open");
+    }
+
     fn cfg() -> AppConfig {
         AppConfig::minimal()
     }
@@ -2291,6 +2321,93 @@ mod tests {
     fn ct_eq_empty_slices() {
         assert!(ct_eq(b"", b""));
         assert!(ct_eq(&[], &[]));
+    }
+
+    #[tokio::test]
+    async fn endpoint_url_is_a_valid_url_for_ipv6_bind() {
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c.server.host = "::1".into();
+        c.server.port = 20128;
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert_eq!(state.endpoint_url, "http://[::1]:20128/v1");
+        let parsed = url::Url::parse(&state.endpoint_url).expect("valid URL");
+        assert_eq!(parsed.host_str(), Some("[::1]"));
+        assert_eq!(parsed.port(), Some(20128));
+    }
+
+    #[tokio::test]
+    async fn swap_config_applies_cooldown_bounds_live() {
+        fn cooling_remaining(state: &AppState, model: &str) -> Duration {
+            let snap = state.health.snapshot();
+            let entry = snap.iter().find(|s| s.model == model).unwrap();
+            entry
+                .cooling_until
+                .expect("cooling")
+                .duration_since(std::time::Instant::now())
+        }
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c.limits.cooldown.transient_ms = 30_000;
+        c.limits.cooldown.max_ms = 60_000;
+        c.router.limits = c.limits.clone();
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+
+        // Shrink on reload: TimedOut cools for the new transient,
+        // a long Fallback caps at the new max.
+        let mut c2 = c.clone();
+        c2.limits.cooldown.transient_ms = 5_000;
+        c2.limits.cooldown.max_ms = 10_000;
+        c2.router.limits = c2.limits.clone();
+        state.swap_config(&c2).unwrap();
+        state
+            .health
+            .record("p/timed-out", vibe_router_core::Outcome::TimedOut);
+        let remaining = cooling_remaining(&state, "p/timed-out");
+        assert!(
+            remaining <= Duration::from_secs(5) && remaining > Duration::from_secs(4),
+            "shrunk transient applies: {remaining:?}"
+        );
+        state.health.record(
+            "p/fallback",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(429).with_cooldown(Duration::from_secs(300)),
+            ),
+        );
+        let remaining = cooling_remaining(&state, "p/fallback");
+        assert!(
+            remaining <= Duration::from_secs(10) && remaining > Duration::from_secs(9),
+            "shrunk max caps: {remaining:?}"
+        );
+
+        // Raise max on reload: the same Fallback cools in full,
+        // past the built 60s cap.
+        let mut c3 = c.clone();
+        c3.limits.cooldown.transient_ms = 5_000;
+        c3.limits.cooldown.max_ms = 600_000;
+        c3.router.limits = c3.limits.clone();
+        state.swap_config(&c3).unwrap();
+        state.health.record(
+            "p/raised",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(429).with_cooldown(Duration::from_secs(300)),
+            ),
+        );
+        let remaining = cooling_remaining(&state, "p/raised");
+        assert!(
+            remaining <= Duration::from_secs(300) && remaining > Duration::from_secs(60),
+            "raised max applies: {remaining:?}"
+        );
     }
 
     #[test]

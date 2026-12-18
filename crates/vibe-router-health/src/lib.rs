@@ -407,12 +407,56 @@ pub struct HealthState {
     circuits: Arc<RwLock<BTreeMap<String, CircuitBreaker>>>,
     circuit_threshold: u32,
     circuit_cooldown: Duration,
-    transient: Duration,
-    max_cooldown: Duration,
+    /// Transient/max cooldown bounds, shared across clones and
+    /// hot-swappable on config reload (see
+    /// [`HealthState::set_cooldown_bounds`]). Atomics, not plain
+    /// durations: a clone taken before a reload (the router holds
+    /// one) must observe the new bounds, and the record path reads
+    /// them without taking another lock.
+    cooldown_bounds: Arc<CooldownBounds>,
     /// Rotating prune-sweep cursors (last examined key per map).
     prune_cursors: Arc<Mutex<PruneCursors>>,
     /// Monotonic canary claim tokens (see `CircuitBreaker::probe_claim`).
     next_probe_claim: Arc<AtomicU64>,
+}
+
+/// The two cooldown bounds as atomic milliseconds. Values are
+/// stored pre-bounded ([`bounded_duration`], max at least 1ms), so
+/// reads convert straight back to `Duration`.
+struct CooldownBounds {
+    transient_ms: AtomicU64,
+    max_ms: AtomicU64,
+}
+
+impl CooldownBounds {
+    fn new(transient: Duration, max_cooldown: Duration) -> Self {
+        let bounds = Self {
+            transient_ms: AtomicU64::new(0),
+            max_ms: AtomicU64::new(1),
+        };
+        bounds.set(transient, max_cooldown);
+        bounds
+    }
+
+    fn set(&self, transient: Duration, max_cooldown: Duration) {
+        self.transient_ms.store(
+            bounded_duration(transient).as_millis() as u64,
+            Ordering::Relaxed,
+        );
+        self.max_ms.store(
+            bounded_duration(max_cooldown)
+                .max(Duration::from_millis(1))
+                .as_millis() as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn get(&self) -> (Duration, Duration) {
+        (
+            Duration::from_millis(self.transient_ms.load(Ordering::Relaxed)),
+            Duration::from_millis(self.max_ms.load(Ordering::Relaxed)),
+        )
+    }
 }
 
 /// Sweep position for the amortized prune: the last key examined
@@ -453,8 +497,10 @@ impl Default for HealthState {
             circuits: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: 3,
             circuit_cooldown: Duration::from_secs(30),
-            transient: Duration::from_secs(30),
-            max_cooldown: Duration::from_secs(30 * 60),
+            cooldown_bounds: Arc::new(CooldownBounds::new(
+                Duration::from_secs(30),
+                Duration::from_secs(30 * 60),
+            )),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             next_probe_claim: Arc::new(AtomicU64::new(1)),
         }
@@ -480,8 +526,7 @@ impl HealthState {
             circuits: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: 3,
             circuit_cooldown: Duration::from_secs(30),
-            transient: bounded_duration(transient),
-            max_cooldown: bounded_duration(max_cooldown).max(Duration::from_millis(1)),
+            cooldown_bounds: Arc::new(CooldownBounds::new(transient, max_cooldown)),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             next_probe_claim: Arc::new(AtomicU64::new(1)),
         }
@@ -499,11 +544,28 @@ impl HealthState {
             circuits: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: failure_threshold.max(1),
             circuit_cooldown: bounded_duration(recovery_cooldown),
-            transient: bounded_duration(transient),
-            max_cooldown: bounded_duration(max_cooldown).max(Duration::from_millis(1)),
+            cooldown_bounds: Arc::new(CooldownBounds::new(transient, max_cooldown)),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             next_probe_claim: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Replace the transient/max cooldown bounds in place, for a
+    /// config reload. The classifier half of
+    /// `limits.cooldown.transient_ms`/`max_ms` already swaps with
+    /// the rebuilt router; without this the health half stayed at
+    /// the built values until restart, so raising `max_ms` (or
+    /// lowering `transient_ms`) silently did not apply to
+    /// TimedOut/Fallback cooling or the prune age. Existing
+    /// cooldowns are not recomputed — the new bounds govern
+    /// outcomes recorded from now on. Shared across clones.
+    pub fn set_cooldown_bounds(&self, transient: Duration, max_cooldown: Duration) {
+        self.cooldown_bounds.set(transient, max_cooldown);
+    }
+
+    /// Current `(transient, max_cooldown)` bounds.
+    pub fn cooldown_bounds(&self) -> (Duration, Duration) {
+        self.cooldown_bounds.get()
     }
 
     /// Apply a configured RPM limit to a model. Re-applying the
@@ -930,12 +992,9 @@ impl HealthState {
                 }
             }
             Outcome::Fallback(f) => {
-                let cooldown = f.cooldown.unwrap_or(self.transient);
-                extend_cooldown(
-                    e,
-                    instant_plus(now, capped(cooldown, self.max_cooldown)),
-                    now,
-                );
+                let (transient, max_cooldown) = self.cooldown_bounds.get();
+                let cooldown = f.cooldown.unwrap_or(transient);
+                extend_cooldown(e, instant_plus(now, capped(cooldown, max_cooldown)), now);
                 if let Some(level) = f.backoff_level {
                     e.backoff_level = if fresher_error {
                         e.backoff_level.max(level)
@@ -964,11 +1023,8 @@ impl HealthState {
                 }
             }
             Outcome::TimedOut => {
-                extend_cooldown(
-                    e,
-                    instant_plus(now, capped(self.transient, self.max_cooldown)),
-                    now,
-                );
+                let (transient, max_cooldown) = self.cooldown_bounds.get();
+                extend_cooldown(e, instant_plus(now, capped(transient, max_cooldown)), now);
                 if !fresher_error {
                     e.last_error = Some(LastError {
                         status: 504,
@@ -1177,7 +1233,9 @@ impl HealthState {
     /// long expired; the 1h floor keeps small-cooldown configs
     /// from churning entries that are merely between requests.
     fn prune_age(&self) -> Duration {
-        self.max_cooldown
+        self.cooldown_bounds
+            .get()
+            .1
             .checked_mul(2)
             .unwrap_or(Duration::MAX)
             .max(PRUNE_MIN_AGE)
@@ -1799,6 +1857,57 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(80));
         assert!(h.reserve("p/m").is_ready());
+    }
+
+    #[test]
+    fn cooldown_bounds_swap_live_both_ways() {
+        fn cooling_remaining(h: &HealthState, model: &str) -> Duration {
+            let snap = h.snapshot();
+            let entry = snap.iter().find(|s| s.model == model).unwrap();
+            entry
+                .cooling_until
+                .expect("cooling")
+                .duration_since(Instant::now())
+        }
+        // Built at transient=30s/max=60s.
+        let h = HealthState::new(Duration::from_secs(30), Duration::from_secs(60));
+        let clone = h.clone();
+        // Reload shrinks both bounds: TimedOut cools for the new
+        // transient (5s, not the built 30s) and a 300s Fallback
+        // caps at the new max (10s, not the built 60s). Recorded
+        // through a pre-reload clone: bounds are shared.
+        h.set_cooldown_bounds(Duration::from_secs(5), Duration::from_secs(10));
+        assert_eq!(
+            h.cooldown_bounds(),
+            (Duration::from_secs(5), Duration::from_secs(10))
+        );
+        clone.record("p/timed-out", Outcome::TimedOut);
+        let remaining = cooling_remaining(&h, "p/timed-out");
+        assert!(
+            remaining <= Duration::from_secs(5) && remaining > Duration::from_secs(4),
+            "shrunk transient applies: {remaining:?}"
+        );
+        clone.record(
+            "p/fallback",
+            Outcome::Fallback(Fallback::new(429).with_cooldown(Duration::from_secs(300))),
+        );
+        let remaining = cooling_remaining(&h, "p/fallback");
+        assert!(
+            remaining <= Duration::from_secs(10) && remaining > Duration::from_secs(9),
+            "shrunk max caps: {remaining:?}"
+        );
+        // Reload raises max to 600s: the same 300s Fallback now
+        // cools in full instead of capping at the built 60s.
+        h.set_cooldown_bounds(Duration::from_secs(5), Duration::from_secs(600));
+        clone.record(
+            "p/raised",
+            Outcome::Fallback(Fallback::new(429).with_cooldown(Duration::from_secs(300))),
+        );
+        let remaining = cooling_remaining(&h, "p/raised");
+        assert!(
+            remaining <= Duration::from_secs(300) && remaining > Duration::from_secs(60),
+            "raised max applies: {remaining:?}"
+        );
     }
 
     #[test]

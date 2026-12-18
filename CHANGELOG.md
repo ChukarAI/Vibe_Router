@@ -6,6 +6,42 @@ such change is called out below.
 
 ## Unreleased
 
+- **Secret-bearing types no longer print secrets in `Debug`**
+  (hardening): `RouterConfig`/`ServerConfig`/`ProviderConfig`/
+  `AuthConfig`, `AppConfig`, storage `Provider`/`RuntimeProvider`/
+  `ProxyRecord`/`CatalogSnapshot`, providers `ProxyEntry`/
+  `ProxyPool`, and the server's resolved auth keys previously
+  derived `Debug` over literal API keys, pinned header values,
+  and credentialed URLs (`user:pass@`, query tokens), so any log
+  line or panic formatting one would echo the secret. They now
+  format manually — key lists as a redacted count, headers as
+  names only, URLs through the shared core redactor (userinfo,
+  query, and fragment stripped), catalog payloads as a byte
+  count; `env:`/`file:` secret references still show as
+  references. Serialization is unchanged.
+- **`GET /api/status` endpoint is a valid URL on IPv6 binds**:
+  the endpoint was rendered from the bare bind form, so a
+  `[::1]`/`::1` host produced the invalid
+  `http://::1:20128/v1`. It now comes from
+  `AppConfig::endpoint_url`, which brackets colon hosts
+  (`http://[::1]:20128/v1`) and maps wildcard binds
+  (`::`/`0.0.0.0`) to loopback; IPv4/hostname output is
+  unchanged. The CLI client endpoint shares the same rendering.
+- **Cooldown bounds apply on hot reload, both halves**:
+  `limits.cooldown.transient_ms`/`max_ms` previously swapped
+  only in the classifier while the health tracker's bounds
+  stayed at the built values until restart (with a restart-only
+  warning claiming neither applied) — raising `max_ms` silently
+  did nothing to TimedOut/Fallback cooling or prune age. The
+  health bounds are now shared atomics swapped in
+  `swap_config`; existing cooldowns are not recomputed.
+- **No spurious `server.host/port` restart-only warning with
+  `--host`/`--port`**: the overrides were baked into the built
+  config but reload loaded the raw file without reapplying
+  them, so every reload warned the bind had changed. Reload
+  now reapplies the same overrides (with `[::1]` normalized
+  like TOML loading) before swapping.
+
 - **Anthropic-only features are no longer silently degraded**
   (wire behavior): a `/v1/messages` request carrying server tools
   (e.g. `web_search_20250305`), `mcp_servers`, `container`,

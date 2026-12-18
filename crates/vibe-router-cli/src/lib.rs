@@ -709,14 +709,23 @@ fn resolve_endpoint(explicit: Option<String>, cfg: &AppConfig) -> String {
     if let Some(endpoint) = explicit {
         return endpoint.trim_end_matches('/').to_string();
     }
-    let host = cfg.server.host.trim();
-    let host = match host {
-        "0.0.0.0" | "" => "127.0.0.1".to_string(),
-        "::" => "[::1]".to_string(),
-        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
-        h => h.to_string(),
-    };
-    format!("http://{host}:{}", cfg.server.port)
+    // One rendering rule, shared with `GET /api/status`:
+    // `endpoint_url` brackets IPv6 hosts and maps wildcards to
+    // loopback; the client base drops its `/v1` suffix.
+    cfg.endpoint_url()
+        .strip_suffix("/v1")
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Apply the serve `--host`/`--port` flags over a loaded config.
+/// Startup and hot reload both go through here: reload loads the
+/// raw file, so without reapplying, the restart-only check
+/// compared the file's host/port against the overridden built
+/// bind and warned `server.host/port` on every reload (and a
+/// bracketed `--host [::1]` never matched the normalized form).
+fn apply_serve_overrides(cfg: &mut AppConfig, host: Option<&str>, port: Option<u16>) {
+    cfg.apply_host_port_overrides(host, port);
 }
 
 /// Render the serve banner box sized to its widest line (the
@@ -1010,12 +1019,11 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     cfg.storage.sqlite_path =
         expand_config_path(&hardware_profile, &args.config, &cfg.storage.sqlite_path);
 
-    if let Some(h) = args.host {
-        cfg.server.host = h;
-    }
-    if let Some(p) = args.port {
-        cfg.server.port = p;
-    }
+    // Kept for the hot-reload watcher, which must reapply the
+    // same overrides over each fresh file load.
+    let serve_host = args.host.clone();
+    let serve_port = args.port;
+    apply_serve_overrides(&mut cfg, serve_host.as_deref(), serve_port);
 
     let bind_addr = cfg.bind_addr();
     let config_path = if args.config.exists() {
@@ -1147,6 +1155,8 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // the previous config rather than breaking the running server.
         if let Some(path) = config_path.clone() {
             let reload_state = state.clone();
+            let reload_host = serve_host.clone();
+            let reload_port = serve_port;
             tokio::spawn(async move {
                 let mut watcher = ReloadWatcher::new(initial_config_stamp);
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -1178,6 +1188,17 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                             &reload_state.hardware_profile,
                                             Path::new(&path),
                                             &fresh.storage.sqlite_path,
+                                        );
+                                        // Same --host/--port overrides the
+                                        // startup load got, so the swap
+                                        // compares (and keeps) the bind
+                                        // the server was built with
+                                        // instead of warning
+                                        // server.host/port every reload.
+                                        apply_serve_overrides(
+                                            &mut fresh,
+                                            reload_host.as_deref(),
+                                            reload_port,
                                         );
                                         match reload_state.swap_config(&fresh) {
                                             Ok(_) => {
@@ -5586,6 +5607,27 @@ id = "m"
             "http://example.test:1",
             "explicit flag wins"
         );
+    }
+
+    #[test]
+    fn serve_overrides_reapply_on_reload_without_bind_drift() {
+        // File values, then the startup override application.
+        let mut cfg = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\nport = 20128\n")
+            .expect("valid config");
+        apply_serve_overrides(&mut cfg, Some("[::1]"), Some(20140));
+        assert_eq!(cfg.bind_addr(), "::1:20140");
+        // A reload loads the raw file again; reapplying the same
+        // flags lands on the built bind exactly (bracketed IPv6
+        // normalized the same way), so no restart-only warning.
+        let mut fresh = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\nport = 20128\n")
+            .expect("valid config");
+        apply_serve_overrides(&mut fresh, Some("[::1]"), Some(20140));
+        assert_eq!(fresh.bind_addr(), cfg.bind_addr());
+        // No flags: file values stand.
+        let mut plain = AppConfig::minimal();
+        let before = plain.bind_addr();
+        apply_serve_overrides(&mut plain, None, None);
+        assert_eq!(plain.bind_addr(), before);
     }
 
     #[test]

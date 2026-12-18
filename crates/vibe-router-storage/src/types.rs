@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 /// `vibe-router providers keys add` writes. Secrets are stored here because
 /// they must survive a restart — the config file keeps only *references*
 /// (`env:NAME`); this row may hold the resolved value.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is manual for exactly that reason: resolved secrets,
+/// pinned header values, and credentialed `base_url`s never print.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Provider {
     pub id: String,
     #[serde(default)]
@@ -52,6 +55,32 @@ pub struct Provider {
     /// disabled provider.
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("base_url", &crate::redact_url_for_log(&self.base_url))
+            .field("format", &self.format)
+            .field("auth_scheme", &self.auth_scheme)
+            .field(
+                "auth_secret",
+                &self.auth_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "api_keys",
+                &format_args!("<redacted: {}>", self.api_keys.len()),
+            )
+            .field("key_strategy", &self.key_strategy)
+            .field("headers", &crate::header_names(&self.headers))
+            .field("models", &self.models)
+            .field("passthrough", &self.passthrough)
+            .field("last_health_check", &self.last_health_check)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 fn default_format() -> String {
@@ -263,7 +292,9 @@ pub struct UsageRecord {
 ///
 /// Storage owns its own record shape so it never depends on the providers
 /// crate; the server converts to/from `vibe_router_providers::ProxyEntry`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` is manual: the URL routinely embeds `user:pass@`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyRecord {
     pub id: String,
     pub url: String,
@@ -273,6 +304,18 @@ pub struct ProxyRecord {
     pub enabled: bool,
     #[serde(default = "default_weight")]
     pub weight: u32,
+}
+
+impl std::fmt::Debug for ProxyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyRecord")
+            .field("id", &self.id)
+            .field("url", &crate::redact_url_for_log(&self.url))
+            .field("tag", &self.tag)
+            .field("enabled", &self.enabled)
+            .field("weight", &self.weight)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -446,12 +489,26 @@ pub struct CostBreakdown {
 /// pins the two together so they cannot drift.
 pub const MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` is manual: `url` may carry a query token and `payload`
+/// is a whole catalog document — it shows as a byte count, never
+/// verbatim.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSnapshot {
     pub url: String,
     pub generated_at: Option<i64>,
     pub saved_at: i64,
     pub payload: String,
+}
+
+impl std::fmt::Debug for CatalogSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogSnapshot")
+            .field("url", &crate::redact_url_for_log(&self.url))
+            .field("generated_at", &self.generated_at)
+            .field("saved_at", &self.saved_at)
+            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .finish()
+    }
 }
 
 /// Per-million-token rates, in micro-dollars, keyed by `provider/model`
@@ -770,6 +827,51 @@ impl Rates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_never_prints_stored_secrets() {
+        let mut provider = Provider::new(
+            "p",
+            "https://user:SENTINEL_STORED_BASE@api.example/v1?key=SENTINEL_STORED_QUERY",
+        );
+        provider.auth_secret = Some("SENTINEL_STORED_SECRET".into());
+        provider.api_keys = vec!["SENTINEL_STORED_KEY".into()];
+        provider.headers = vec![(
+            "Authorization".into(),
+            "Bearer SENTINEL_STORED_HEADER".into(),
+        )];
+        let proxy = ProxyRecord {
+            id: "px".into(),
+            url: "http://user:SENTINEL_PROXY_PASS@proxy.example:8080".into(),
+            tag: "direct".into(),
+            enabled: true,
+            weight: 1,
+        };
+        let snapshot = CatalogSnapshot {
+            url: "https://feed.example/c.json?token=SENTINEL_SNAPSHOT_TOKEN".into(),
+            generated_at: None,
+            saved_at: 0,
+            payload: "{\"k\":\"SENTINEL_SNAPSHOT_PAYLOAD\"}".into(),
+        };
+        for dbg in [
+            format!("{provider:?}"),
+            format!("{proxy:?}"),
+            format!("{snapshot:?}"),
+        ] {
+            for sentinel in [
+                "SENTINEL_STORED_BASE",
+                "SENTINEL_STORED_QUERY",
+                "SENTINEL_STORED_SECRET",
+                "SENTINEL_STORED_KEY",
+                "SENTINEL_STORED_HEADER",
+                "SENTINEL_PROXY_PASS",
+                "SENTINEL_SNAPSHOT_TOKEN",
+                "SENTINEL_SNAPSHOT_PAYLOAD",
+            ] {
+                assert!(!dbg.contains(sentinel), "{sentinel} leaked in {dbg}");
+            }
+        }
+    }
 
     #[test]
     fn provider_all_keys_dedups_and_appends_legacy_secret() {

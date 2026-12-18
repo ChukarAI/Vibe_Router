@@ -164,7 +164,11 @@ fn default_weight() -> u32 {
 }
 
 /// A registered proxy endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` is manual: the URL routinely embeds `user:pass@`
+/// credentials (and query tokens), which a derived impl would
+/// print verbatim.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyEntry {
     pub id: String,
     /// Upstream proxy URL, e.g. `http://proxy.internal:8080` or `https://worker.subdomain.workers.dev`
@@ -174,6 +178,18 @@ pub struct ProxyEntry {
     pub enabled: bool,
     #[serde(default = "default_weight")]
     pub weight: u32,
+}
+
+impl std::fmt::Debug for ProxyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyEntry")
+            .field("id", &self.id)
+            .field("url", &vibe_router_core::redact_url_for_log(&self.url))
+            .field("tag", &self.tag)
+            .field("enabled", &self.enabled)
+            .field("weight", &self.weight)
+            .finish()
+    }
 }
 
 impl ProxyEntry {
@@ -208,9 +224,20 @@ pub fn sticky_proxy_index(key_identifier: &str, pool_len: usize) -> usize {
 }
 
 /// Thread-safe manager for tagged proxies.
-#[derive(Debug, Default, Clone)]
+///
+/// `Debug` is manual and delegates to [`ProxyEntry`]'s redacting
+/// impl, so pool dumps never print proxy credentials.
+#[derive(Default, Clone)]
 pub struct ProxyPool {
     proxies: Arc<RwLock<Vec<ProxyEntry>>>,
+}
+
+impl std::fmt::Debug for ProxyPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyPool")
+            .field("proxies", &*self.proxies.read())
+            .finish()
+    }
 }
 
 impl ProxyPool {
@@ -564,16 +591,16 @@ pub fn redact_proxy_url(url: &str) -> String {
     }
 }
 
-/// Redact a URL for a log line: userinfo (via
-/// [`redact_proxy_url`]) plus the whole query string and
-/// fragment, either of which can carry a credential
-/// (`?api_key=...`, signed-URL tokens). Feed/proxy URLs are
+/// Redact a URL for a log line: userinfo plus the whole query
+/// string and fragment, either of which can carry a credential
+/// (query tokens, signed-URL tokens). Feed/proxy URLs are
 /// operator-configured and routinely credentialed; a mismatch
-/// or failure log must never echo the secret back.
+/// or failure log must never echo the secret back. The shared
+/// implementation lives in core so every crate's `Debug` impl
+/// redacts identically; this wrapper keeps the established
+/// providers path.
 pub fn redact_url_for_log(url: &str) -> String {
-    let redacted = redact_proxy_url(url);
-    let end = redacted.find(['?', '#']).unwrap_or(redacted.len());
-    redacted[..end].to_string()
+    vibe_router_core::redact_url_for_log(url)
 }
 
 #[cfg(test)]
@@ -694,6 +721,21 @@ mod tests {
             "ht!tp://***@host"
         );
         assert_eq!(redact_proxy_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn debug_never_prints_proxy_credentials() {
+        let entry = ProxyEntry::new(
+            "px",
+            "http://user:SENTINEL_PROXY_ENTRY@proxy.example:8080?token=SENTINEL_PROXY_QUERY",
+            ProxyTag::Direct,
+        );
+        let pool = ProxyPool::with_proxies(vec![entry.clone()]);
+        for dbg in [format!("{entry:?}"), format!("{pool:?}")] {
+            assert!(!dbg.contains("SENTINEL_PROXY_ENTRY"), "{dbg}");
+            assert!(!dbg.contains("SENTINEL_PROXY_QUERY"), "{dbg}");
+            assert!(dbg.contains("proxy.example"), "{dbg}");
+        }
     }
 
     #[test]

@@ -2776,7 +2776,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         .collect();
 
     Json(json!({
-        "endpoint": format!("http://{}/v1", state.bind_addr),
+        "endpoint": state.endpoint_url,
         "auth_required": admin_auth_required,
         "admin_auth_required": admin_auth_required,
         "inference_auth_required": inference_auth_required,

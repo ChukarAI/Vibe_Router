@@ -261,8 +261,9 @@ impl std::fmt::Debug for Auth {
 /// How requests reach an upstream.
 ///
 /// `Debug` is manual: static header values (a pinned
-/// `Authorization` header is a secret) and any userinfo password in
-/// `base_url` are redacted; header names and the host still show.
+/// `Authorization` header is a secret) and any userinfo/query
+/// credential in `base_url` are redacted; header names and the
+/// host still show.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Transport {
     /// Fully-qualified endpoint, e.g.
@@ -278,34 +279,41 @@ impl std::fmt::Debug for Transport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let header_names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
         f.debug_struct("Transport")
-            .field("base_url", &redact_url_userinfo(&self.base_url))
+            .field("base_url", &redact_url_for_log(&self.base_url))
             .field("format", &self.format)
             .field("headers", &header_names)
             .finish()
     }
 }
 
-/// `https://user:pass@host/v1` → `https://<redacted>@host/v1` for
-/// Debug output; URLs without userinfo pass through unchanged.
-fn redact_url_userinfo(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
-    };
-    let authority_start = scheme_end + 3;
-    let authority_end = url[authority_start..]
-        .find(['/', '?', '#'])
-        .map(|i| authority_start + i)
-        .unwrap_or(url.len());
-    let authority = &url[authority_start..authority_end];
-    match authority.rfind('@') {
-        Some(at) => format!(
-            "{}<redacted>@{}{}",
-            &url[..authority_start],
-            &authority[at + 1..],
-            &url[authority_end..]
-        ),
+/// Redact a URL for a log line or `Debug` output: userinfo
+/// (`https://user:pass@host/v1` → `https://***@host/v1`) plus the
+/// whole query string and fragment, either of which can carry a
+/// credential (`?api_key=…`, signed-URL tokens). Operator-configured
+/// URLs are routinely credentialed; a log or debug dump must never
+/// echo the secret back. Anything not recognizably
+/// `scheme://userinfo@host...` keeps its non-query part unchanged;
+/// a string with an `@` before any `/` after the scheme always has
+/// its userinfo replaced, parseable or not (fail closed).
+///
+/// Lives in core (the lowest crate) so config/providers/server
+/// `Debug` impls share one redactor; storage duplicates it because
+/// that crate deliberately depends on no workspace crate.
+pub fn redact_url_for_log(url: &str) -> String {
+    let redacted = match url.find("://") {
+        Some(scheme_end) => {
+            let rest = &url[scheme_end + 3..];
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            match authority.rfind('@') {
+                Some(at) => format!("{}://***@{}", &url[..scheme_end], &rest[at + 1..]),
+                None => url.to_string(),
+            }
+        }
         None => url.to_string(),
-    }
+    };
+    let end = redacted.find(['?', '#']).unwrap_or(redacted.len());
+    redacted[..end].to_string()
 }
 
 /// The core abstraction. Implementations must be cheap to clone: they are held

@@ -23,7 +23,12 @@ pub use schema::{
 };
 
 /// A fully loaded, validated configuration plus the secret environment.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is manual and delegates to the redacting impls of the
+/// nested config types: this struct duplicates the secret-bearing
+/// sections (once at the top level, once inside `router`), and a
+/// derived impl would print every literal key twice.
+#[derive(Clone)]
 pub struct AppConfig {
     pub router: RouterConfig,
     pub server: ServerConfig,
@@ -95,5 +100,140 @@ impl AppConfig {
     /// Bind address for the HTTP server.
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.server.host, self.server.port)
+    }
+
+    /// Client-facing endpoint URL (`http://host:port/v1`) for
+    /// display surfaces like `GET /api/status`. Unlike
+    /// [`Self::bind_addr`] this is a URL: IPv6 hosts are bracketed
+    /// (`http://[::1]:20128/v1`, not the invalid
+    /// `http://::1:20128/v1` the bare bind form produced), and
+    /// wildcard binds map to loopback, matching the CLI's
+    /// `resolve_endpoint`.
+    pub fn endpoint_url(&self) -> String {
+        let host = schema::normalize_host_value(self.server.host.trim());
+        let host = match host.as_str() {
+            "0.0.0.0" | "" => "127.0.0.1".to_string(),
+            "::" => "[::1]".to_string(),
+            h if h.contains(':') => format!("[{h}]"),
+            h => h.to_string(),
+        };
+        format!("http://{host}:{}/v1", self.server.port)
+    }
+
+    /// Apply CLI `--host`/`--port` overrides on top of a loaded
+    /// config. The host normalizes exactly like TOML loading
+    /// (`[::1]` → `::1`), and both copies of the server section
+    /// (top-level and inside `router`) move together. Startup and
+    /// hot reload both call this: reload loads the raw file, so
+    /// without reapplying, the restart-only check compared the
+    /// file's host/port against the overridden built bind and
+    /// warned `server.host/port` on every reload.
+    pub fn apply_host_port_overrides(&mut self, host: Option<&str>, port: Option<u16>) {
+        if let Some(host) = host {
+            let host = schema::normalize_host_value(host);
+            self.server.host = host.clone();
+            self.router.server.host = host;
+        }
+        if let Some(port) = port {
+            self.server.port = port;
+            self.router.server.port = port;
+        }
+    }
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("router", &self.router)
+            .field("server", &self.server)
+            .field("storage", &self.storage)
+            .field("limits", &self.limits)
+            .field("strategy", &self.strategy)
+            .field("cache", &self.cache)
+            .field("providers", &self.providers)
+            .field("combos", &self.combos)
+            .field("roles", &self.roles)
+            .field("source_path", &self.source_path)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_prints_app_config_secrets() {
+        let cfg = AppConfig::parse_str(
+            "[server]\napi_keys = [\"SENTINEL_APP_SERVER_KEY\"]\nadmin_keys = [\"SENTINEL_APP_ADMIN_KEY\"]\nremote_catalog_url = \"https://feed.example/c.json?token=SENTINEL_APP_CATALOG\"\n[[providers]]\nid = \"p\"\nbase_url = \"https://user:SENTINEL_APP_BASE@api.example/v1\"\napi_keys = [\"SENTINEL_APP_PROVIDER_KEY\"]\nheaders = [[\"X-Custom\", \"Bearer SENTINEL_APP_HEADER\"]]\n[providers.auth]\nsecret = \"SENTINEL_APP_SECRET\"\n",
+        )
+        .expect("valid config");
+        let dbg = format!("{cfg:?}");
+        for sentinel in [
+            "SENTINEL_APP_SERVER_KEY",
+            "SENTINEL_APP_ADMIN_KEY",
+            "SENTINEL_APP_CATALOG",
+            "SENTINEL_APP_BASE",
+            "SENTINEL_APP_PROVIDER_KEY",
+            "SENTINEL_APP_HEADER",
+            "SENTINEL_APP_SECRET",
+        ] {
+            assert!(!dbg.contains(sentinel), "{sentinel} leaked in {dbg}");
+        }
+    }
+    #[test]
+    fn endpoint_url_brackets_ipv6_and_maps_wildcards_to_loopback() {
+        let mut cfg = AppConfig::minimal();
+        cfg.server.port = 20128;
+        cfg.server.host = "::1".into();
+        assert_eq!(cfg.endpoint_url(), "http://[::1]:20128/v1");
+        // A bracketed spelling (CLI override before normalization,
+        // or a direct field write) renders the same URL.
+        cfg.server.host = "[::1]".into();
+        assert_eq!(cfg.endpoint_url(), "http://[::1]:20128/v1");
+        cfg.server.host = "::".into();
+        assert_eq!(cfg.endpoint_url(), "http://[::1]:20128/v1");
+        cfg.server.host = "0.0.0.0".into();
+        assert_eq!(cfg.endpoint_url(), "http://127.0.0.1:20128/v1");
+        cfg.server.host = "127.0.0.1".into();
+        assert_eq!(cfg.endpoint_url(), "http://127.0.0.1:20128/v1");
+        cfg.server.host = "router.lan".into();
+        assert_eq!(cfg.endpoint_url(), "http://router.lan:20128/v1");
+        for host in ["::1", "::", "0.0.0.0", "127.0.0.1"] {
+            cfg.server.host = host.into();
+            let url = cfg.endpoint_url();
+            // No url crate in this crate's dev-deps: pin the shape
+            // a URL parser needs (bracketed IPv6, single port).
+            assert!(url.starts_with("http://"), "{url}");
+            assert!(url.ends_with(":20128/v1"), "{url}");
+            assert!(!url.contains("::1:"), "unbracketed IPv6 in {url}");
+        }
+    }
+
+    #[test]
+    fn host_port_overrides_normalize_and_move_both_copies() {
+        // Startup shape: file says 127.0.0.1:20128, flags override.
+        let mut cfg = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\nport = 20128\n")
+            .expect("valid config");
+        cfg.apply_host_port_overrides(Some("[::1]"), Some(20140));
+        assert_eq!(cfg.server.host, "::1");
+        assert_eq!(cfg.router.server.host, "::1");
+        assert_eq!(cfg.server.port, 20140);
+        assert_eq!(cfg.router.server.port, 20140);
+        assert_eq!(cfg.bind_addr(), "::1:20140");
+
+        // Reload shape: a fresh load of the same file, overrides
+        // reapplied, compares equal to the built bind — no
+        // spurious restart-only warning.
+        let mut fresh = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\nport = 20128\n")
+            .expect("valid config");
+        fresh.apply_host_port_overrides(Some("[::1]"), Some(20140));
+        assert_eq!(fresh.bind_addr(), cfg.bind_addr());
+
+        // Absent flags leave the file values alone.
+        let mut plain = AppConfig::minimal();
+        let before = plain.bind_addr();
+        plain.apply_host_port_overrides(None, None);
+        assert_eq!(plain.bind_addr(), before);
     }
 }

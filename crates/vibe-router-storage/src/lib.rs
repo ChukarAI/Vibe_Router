@@ -45,12 +45,43 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+/// Redact a URL for `Debug` output: userinfo plus the whole query
+/// string and fragment. Deliberately duplicated from core's
+/// `redact_url_for_log` — this crate depends on no workspace crate
+/// (its record shapes are its own), and the redaction rule is small
+/// and stable. Keep the two in step.
+pub(crate) fn redact_url_for_log(url: &str) -> String {
+    let redacted = match url.find("://") {
+        Some(scheme_end) => {
+            let rest = &url[scheme_end + 3..];
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            match authority.rfind('@') {
+                Some(at) => format!("{}://***@{}", &url[..scheme_end], &rest[at + 1..]),
+                None => url.to_string(),
+            }
+        }
+        None => url.to_string(),
+    };
+    let end = redacted.find(['?', '#']).unwrap_or(redacted.len());
+    redacted[..end].to_string()
+}
+
+/// Header names only, for `Debug`: values can pin a credential.
+pub(crate) fn header_names(headers: &[(String, String)]) -> Vec<&str> {
+    headers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
 /// A provider authored at runtime (via API, CLI, or dashboard), keyed by id.
 ///
 /// This is the *legacy* shape kept for the synchronous request-path traits.
 /// It is intentionally a near-subset of [`Provider`]; new code should use the
 /// async [`StorageBackend`] and [`Provider`] instead.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+///
+/// `Debug` is manual: `auth_secret`/`api_keys`/header values may
+/// hold resolved credentials, and `base_url` may embed userinfo or
+/// a query token — none may print verbatim.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeProvider {
     pub id: String,
     #[serde(default)]
@@ -83,6 +114,32 @@ pub struct RuntimeProvider {
     /// preserves the stored value instead of wiping it.
     #[serde(default)]
     pub last_health_check: Option<i64>,
+}
+
+impl std::fmt::Debug for RuntimeProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeProvider")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("base_url", &redact_url_for_log(&self.base_url))
+            .field("format", &self.format)
+            .field("auth_scheme", &self.auth_scheme)
+            .field(
+                "auth_secret",
+                &self.auth_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "api_keys",
+                &format_args!("<redacted: {}>", self.api_keys.len()),
+            )
+            .field("key_strategy", &self.key_strategy)
+            .field("headers", &header_names(&self.headers))
+            .field("models", &self.models)
+            .field("passthrough", &self.passthrough)
+            .field("enabled", &self.enabled)
+            .field("last_health_check", &self.last_health_check)
+            .finish()
+    }
 }
 
 /// A model declared inside a runtime provider. (No `Eq`: the stated
@@ -335,6 +392,40 @@ pub async fn open_backend(path: impl AsRef<Path>) -> BackendResult<Arc<dyn Stora
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_never_prints_runtime_provider_secrets() {
+        let rp = RuntimeProvider {
+            id: "p".into(),
+            display_name: None,
+            base_url:
+                "https://user:SENTINEL_RUNTIME_BASE@api.example/v1?key=SENTINEL_RUNTIME_QUERY"
+                    .into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: Some("SENTINEL_RUNTIME_SECRET".into()),
+            api_keys: vec!["SENTINEL_RUNTIME_KEY".into()],
+            key_strategy: None,
+            headers: vec![(
+                "Authorization".into(),
+                "Bearer SENTINEL_RUNTIME_HEADER".into(),
+            )],
+            models: Vec::new(),
+            passthrough: false,
+            enabled: None,
+            last_health_check: None,
+        };
+        let dbg = format!("{rp:?}");
+        for sentinel in [
+            "SENTINEL_RUNTIME_BASE",
+            "SENTINEL_RUNTIME_QUERY",
+            "SENTINEL_RUNTIME_SECRET",
+            "SENTINEL_RUNTIME_KEY",
+            "SENTINEL_RUNTIME_HEADER",
+        ] {
+            assert!(!dbg.contains(sentinel), "{sentinel} leaked in {dbg}");
+        }
+    }
 
     #[test]
     fn runtime_provider_conversion_round_trips_every_field() {
