@@ -17,7 +17,7 @@ use vibe_router_core::{ModelInfo, ModelRegistry, QualityTier};
 use vibe_router_health::Usability;
 use vibe_router_storage::ModelUsageAggregate;
 
-use crate::routes::{check_auth_readonly, MODEL_AGGREGATE_WINDOW};
+use crate::routes::check_auth_readonly;
 use crate::state::AppState;
 
 /// Format a [`SystemTime`] as an ISO-8601 UTC string (e.g. `2026-10-05T12:00:00Z`)
@@ -177,16 +177,14 @@ pub async fn get_assignment(
     let any_unconfigured = roles_cfg.as_ref().is_none_or(|r| {
         r.boss.is_none() || r.code.is_none() || r.debug.is_none() || r.chat.is_none()
     });
-    let mut fetched_aggregates = false;
+    let mut fetched_aggregates: Option<Arc<HashMap<String, ModelUsageAggregate>>> = None;
     let aggregates: HashMap<String, ModelUsageAggregate> = if any_unconfigured {
-        match state
-            .backend
-            .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
-            .await
-        {
+        // TTL-cached + single-flight in AppState: this scan is
+        // O(24h rows) and assignment is polled by orchestrators.
+        match state.model_aggregates_cached().await {
             Ok(aggregates) => {
-                fetched_aggregates = true;
-                aggregates
+                fetched_aggregates = Some(aggregates.clone());
+                (*aggregates).clone()
             }
             // Ranking falls back to the heuristic, but the empty
             // map must not be fed to the registry below: an
@@ -207,8 +205,9 @@ pub async fn get_assignment(
     // when actually fetched — a fully configured assignment did
     // not query storage and must not clear the stats with an
     // empty map.
-    if fetched_aggregates {
-        state.feed_measured_stats(&aggregates);
+    if let Some(aggregates) = fetched_aggregates {
+        // Off the request path: the remerge is O(models) CPU.
+        state.feed_measured_stats_deferred(aggregates);
     }
     let ready = |id: &str| get_model_status(id, &state) == "ready";
 
@@ -231,11 +230,11 @@ pub async fn get_assignment(
     // falls back to a documented default rather than null:
     // 131072 for boss, 65536 for code. These are defaults, not
     // measurements — a stated context always wins.
-    let boss_context = boss_cfg
+    let boss_context_known = boss_cfg
         .as_ref()
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window(&boss_model, &state))
-        .unwrap_or(131072);
+        .or_else(|| resolve_context_window(&boss_model, &state));
+    let boss_context = boss_context_known.unwrap_or(131072);
     let boss_status = get_model_status(&boss_model, &state);
 
     // 2. Code role (coder)
@@ -252,11 +251,11 @@ pub async fn get_assignment(
         .as_ref()
         .and_then(|c| c.class.clone())
         .unwrap_or_else(|| "coder".to_string());
-    let code_context = code_cfg
+    let code_context_known = code_cfg
         .as_ref()
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window(&code_model, &state))
-        .unwrap_or(65536);
+        .or_else(|| resolve_context_window(&code_model, &state));
+    let code_context = code_context_known.unwrap_or(65536);
     let code_ticket = code_cfg
         .as_ref()
         .and_then(|c| c.recommended_ticket_size.clone())
@@ -303,43 +302,79 @@ pub async fn get_assignment(
             && debug_status != "ready"
             && chat_status != "ready");
 
+    // Empty registry + unconfigured role: there is no model to
+    // assign. The heuristic used to invent the literal name
+    // "default" for every role — a model that does not exist,
+    // presented as an assignment. Report null + unavailable
+    // instead. A *configured* role keeps its configured name
+    // (operator-authored, status says unavailable).
+    let registry_empty = models_list.is_empty();
+    let present = |configured: bool, model: &str| -> Option<String> {
+        if registry_empty && !configured {
+            None
+        } else {
+            Some(model.to_string())
+        }
+    };
+    let boss_present = present(boss_cfg.is_some(), &boss_model);
+    let code_present = present(code_cfg.is_some(), &code_model);
+    let debug_present = present(debug_cfg.is_some(), &debug_model);
+    let chat_present = present(chat_cfg.is_some(), &chat_model);
+    // Stated display name for a role's model, when known.
+    let display_name = |model: &Option<String>| -> Option<String> {
+        let model = model.as_ref()?;
+        let target = state.registry.resolve_alias(model);
+        models_list
+            .iter()
+            .find(|m| &m.id == model || m.id == target)
+            .and_then(|m| m.name.clone())
+    };
+
     let refreshed_at = format_iso8601(SystemTime::now());
 
+    // `context_window_defaulted` marks the boss/code fallback
+    // figures as defaults, not stated facts: a consumer sizing
+    // tickets must be able to tell 131072-the-default from
+    // 131072-the-model's-actual-window.
     let boss_obj = json!({
-        "model": boss_model,
+        "model": boss_present,
+        "name": display_name(&boss_present),
         "class": boss_class,
-        "context_window": boss_context,
-        "status": boss_status
+        "context_window": boss_present.as_ref().map(|_| boss_context),
+        "context_window_defaulted": boss_present.is_some() && boss_context_known.is_none(),
+        "status": if boss_present.is_some() { boss_status.as_str() } else { "unavailable" }
     });
     let code_obj = json!({
-        "model": code_model,
+        "model": code_present,
+        "name": display_name(&code_present),
         "class": code_class,
-        "context_window": code_context,
-        "recommended_ticket_size": code_ticket,
-        "status": code_status
+        "context_window": code_present.as_ref().map(|_| code_context),
+        "context_window_defaulted": code_present.is_some() && code_context_known.is_none(),
+        "recommended_ticket_size": code_present.as_ref().map(|_| code_ticket.as_str()),
+        "status": if code_present.is_some() { code_status.as_str() } else { "unavailable" }
     });
-    let mut debug_obj = json!({
-        "model": debug_model,
+    let debug_context = debug_cfg
+        .and_then(|c| c.context_window)
+        .or_else(|| resolve_context_window(&debug_model, &state));
+    let debug_obj = json!({
+        "model": debug_present,
+        "name": display_name(&debug_present),
         "class": debug_class,
-        "status": debug_status
+        "context_window": debug_present.as_ref().and(debug_context),
+        "context_window_defaulted": false,
+        "status": if debug_present.is_some() { debug_status.as_str() } else { "unavailable" }
     });
-    if let Some(ctx) = debug_cfg
+    let chat_context = chat_cfg
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window(&debug_model, &state))
-    {
-        debug_obj["context_window"] = json!(ctx);
-    }
-    let mut chat_obj = json!({
-        "model": chat_model,
+        .or_else(|| resolve_context_window(&chat_model, &state));
+    let chat_obj = json!({
+        "model": chat_present,
+        "name": display_name(&chat_present),
         "class": chat_class,
-        "status": chat_status
+        "context_window": chat_present.as_ref().and(chat_context),
+        "context_window_defaulted": false,
+        "status": if chat_present.is_some() { chat_status.as_str() } else { "unavailable" }
     });
-    if let Some(ctx) = chat_cfg
-        .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window(&chat_model, &state))
-    {
-        chat_obj["context_window"] = json!(ctx);
-    }
 
     let payload = json!({
         "roles": {

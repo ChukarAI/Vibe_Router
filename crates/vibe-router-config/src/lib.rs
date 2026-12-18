@@ -16,10 +16,10 @@ pub mod schema;
 pub use classify::ConfigClassifier;
 pub use error::{ConfigError, ConfigResult};
 pub use schema::{
-    AuthConfig, AuthScheme, CacheConfig, ComboConfig, ErrorRule, ErrorRuleMatch, LimitsConfig,
-    ModelConfig, ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry,
-    RoleConfig, RolesConfig, RouterConfig, ServerConfig, StorageConfig, StrategyConfig,
-    WireFormatSerde,
+    valid_header_name, valid_header_value, AuthConfig, AuthScheme, CacheConfig, ComboConfig,
+    ErrorRule, ErrorRuleMatch, LimitsConfig, ModelConfig, ProviderConfig, RateLimitConfig,
+    RateLimitScope, RetryConfig, RetryEntry, RoleConfig, RolesConfig, RouterConfig, ServerConfig,
+    StorageConfig, StrategyConfig, WireFormatSerde,
 };
 
 /// A fully loaded, validated configuration plus the secret environment.

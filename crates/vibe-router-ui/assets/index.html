@@ -67,6 +67,7 @@
       <div class="token-counter-header">
         <span class="label-accent">USD Cost & Latency (p50/p95/p99)</span>
         <span class="badge" id="circuit-summary-badge">Circuits: loading…</span>
+        <span class="badge warn" id="unpriced-badge" hidden></span>
       </div>
       <div class="cards">
         <div class="card">
@@ -92,12 +93,12 @@
       </div>
       <div class="token-grid">
         <div class="token-col">
-          <span class="token-label">Provider-Reported Tokens</span>
+          <span class="token-label">Recorded Tokens (incl. estimates &amp; cache hits)</span>
           <div class="token-stat">
             <span class="token-sub">Prompt: <b id="stat-tokens-prompt">0</b></span>
             <span class="token-sub">Completion: <b id="stat-tokens-completion">0</b></span>
           </div>
-          <span class="token-total" id="stat-tokens-reported-total">0 total reported</span>
+          <span class="token-total" id="stat-tokens-reported-total">0 total recorded</span>
         </div>
         <div class="token-divider"></div>
         <div class="token-col estimated-col">
@@ -105,7 +106,7 @@
           <div class="token-stat">
             <span class="token-sub">Requests with ~estimate: <b id="stat-estimated-rows">0</b></span>
           </div>
-          <span class="token-hint" id="stat-estimated-hint">Accurately tagged with ~ to prevent billing confusion.</span>
+          <span class="token-hint" id="stat-estimated-hint">Estimated rows are included in the recorded totals at left; they are not provider-reported.</span>
         </div>
       </div>
     </div>
@@ -344,6 +345,7 @@
       </div>
     </div>
 
+    <p class="muted" id="costs-unpriced-note" hidden></p>
     <h3>Spend by Provider</h3>
     <table style="margin-bottom: 28px;">
       <thead>

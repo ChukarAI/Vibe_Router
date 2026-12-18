@@ -32,6 +32,12 @@ pub struct ModelInfo {
     pub id: String,
     /// Which provider serves it (for `owned_by`).
     pub owned_by: String,
+    /// Human-readable display name when a source stated one
+    /// (`ModelSpec::name`); `None` = unstated, never derived
+    /// from the id. Combos/aliases carry none of their own
+    /// (alias metadata is copied from the target at the HTTP
+    /// layer).
+    pub name: Option<String>,
     /// Reasoning-effort capability of a concrete model, when known
     /// (see [`crate::ModelSpec::effort_levels`]). `None` for combos,
     /// aliases, and models whose capability is unknown.
@@ -96,6 +102,7 @@ impl ModelInfo {
         Self {
             id: id.into(),
             owned_by: owned_by.into(),
+            name: None,
             effort_levels: None,
             models: None,
             context_length: None,

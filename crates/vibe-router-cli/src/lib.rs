@@ -109,8 +109,9 @@ pub enum EnvCommands {
     /// Print environment export commands for Claude Code integration
     ClaudeCode {
         /// Base URL of the running Vibe Router server
-        #[arg(long, default_value = "http://127.0.0.1:20128")]
-        endpoint: String,
+        /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
         #[command(flatten)]
         args: CommonArgs,
     },
@@ -217,8 +218,9 @@ pub enum CacheCommands {
     /// Drop every cached prompt and response
     Purge {
         /// Base URL of the running Vibe Router server
-        #[arg(long, default_value = "http://127.0.0.1:20128")]
-        endpoint: String,
+        /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
         /// Path to configuration file (for admin-key resolution)
         #[arg(short, long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
@@ -226,8 +228,9 @@ pub enum CacheCommands {
     /// Show cache hit/miss/eviction metrics
     Stats {
         /// Base URL of the running Vibe Router server
-        #[arg(long, default_value = "http://127.0.0.1:20128")]
-        endpoint: String,
+        /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
         /// Path to configuration file (for admin-key resolution)
         #[arg(short, long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
@@ -354,12 +357,165 @@ fn load_config_or_default(path: &Path) -> Result<AppConfig> {
         if path != Path::new(DEFAULT_CONFIG) {
             anyhow::bail!("Config file not found: {}", path.display());
         }
-        tracing::warn!(
-            "Config file {} not found; starting with minimal empty configuration",
-            path.display()
+        // eprintln, not tracing: non-serve commands never init
+        // tracing, so a tracing::warn here was invisible and the
+        // command fabricated an empty-config answer silently.
+        eprintln!(
+            "warning: config file {} not found; using minimal empty configuration \
+             (defaults: {}:{}, database {})",
+            path.display(),
+            vibe_router_config::ServerConfig::default().host,
+            vibe_router_config::ServerConfig::default().port,
+            vibe_router_config::StorageConfig::default().sqlite_path
         );
         Ok(AppConfig::minimal())
     }
+}
+
+/// A config loaded for a non-serve command, with the same
+/// `{{PORTABLE_ROOT}}` expansion `serve` applies (previously only
+/// serve expanded it, so every other command opened a literal
+/// `{{PORTABLE_ROOT}}/...` path — a different, empty database).
+struct CliConfig {
+    cfg: AppConfig,
+    config_existed: bool,
+    hardware: vibe_router_core::HardwareProfile,
+}
+
+fn load_cli_config(path: &Path) -> Result<CliConfig> {
+    let config_existed = path.exists();
+    let mut cfg = load_config_or_default(path)?;
+    let hardware = vibe_router_core::HardwareProfile::detect(None);
+    cfg.storage.sqlite_path = hardware.expand_path(&cfg.storage.sqlite_path);
+    Ok(CliConfig {
+        cfg,
+        config_existed,
+        hardware,
+    })
+}
+
+/// True when storage is ephemeral: writes vanish with the process
+/// and reads see a fresh empty store.
+fn is_ephemeral_storage(sqlite_path: &str) -> bool {
+    let path = sqlite_path.trim();
+    path.is_empty() || path == ":memory:"
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DbAccess {
+    Read,
+    Write,
+    /// A write that only makes sense against an existing
+    /// database (remove, add-key-to-existing): like `Read` for
+    /// existence (never creates the file), like `Write` for
+    /// ephemeral refusal and the portable clobber warning.
+    WriteExisting,
+}
+
+/// Guard a direct-database CLI/MCP access against fabrication:
+/// * ephemeral storage (`""` / `:memory:`) refuses both reads
+///   (a fresh empty store would report fabricated zeros) and
+///   writes (they would vanish while printing success);
+/// * a read never creates the database file — a missing DB is an
+///   error naming the path, not an empty answer;
+/// * with neither config nor database present, both reads and
+///   writes refuse: there is nothing real to inspect or persist
+///   to, and inventing a default database is how aliases/keys
+///   ended up in a file no server ever opened;
+/// * a write in portable RAM-first mode warns that a running
+///   server holds state in RAM and its periodic snapshot can
+///   clobber this direct write.
+fn ensure_direct_db(cli: &CliConfig, access: DbAccess, what: &str) -> Result<()> {
+    let path = cli.cfg.storage.sqlite_path.trim();
+    if is_ephemeral_storage(path) {
+        anyhow::bail!(
+            "storage.sqlite_path is {} (ephemeral): {what} would {} — \
+             set a real sqlite_path in the config, or use the running server's API",
+            if path.is_empty() {
+                "empty"
+            } else {
+                "`:memory:`"
+            },
+            match access {
+                DbAccess::Read => "report a fresh empty database",
+                DbAccess::Write | DbAccess::WriteExisting => {
+                    "vanish when this process exits"
+                }
+            }
+        );
+    }
+    let db_exists = Path::new(path).exists();
+    if !cli.config_existed && !db_exists {
+        anyhow::bail!(
+            "no config file and no database at {path}: refusing to {what} against \
+             invented defaults — pass -c <config> or run `serve` first"
+        );
+    }
+    if matches!(access, DbAccess::Read | DbAccess::WriteExisting) && !db_exists {
+        anyhow::bail!(
+            "database {path} does not exist: refusing to create it for a read \
+             (an empty database would fabricate zero totals) — run `serve` first"
+        );
+    }
+    if matches!(access, DbAccess::Write | DbAccess::WriteExisting)
+        && cli.hardware.memory_first_storage
+    {
+        eprintln!(
+            "warning: portable RAM-first mode: a running server holds {path} in RAM \
+             and snapshots it periodically — this direct write may be clobbered by \
+             the next snapshot; prefer the server's admin API while it runs"
+        );
+    }
+    Ok(())
+}
+
+/// Client endpoint for cache/env commands: the explicit flag wins,
+/// otherwise the config's host/port (previously hardcoded
+/// 127.0.0.1:20128, so a server on any other port was unreachable
+/// without the flag the help implied was optional). Wildcard binds
+/// map to loopback; IPv6 literals are bracketed.
+fn resolve_endpoint(explicit: Option<String>, cfg: &AppConfig) -> String {
+    if let Some(endpoint) = explicit {
+        return endpoint.trim_end_matches('/').to_string();
+    }
+    let host = cfg.server.host.trim();
+    let host = match host {
+        "0.0.0.0" | "" => "127.0.0.1".to_string(),
+        "::" => "[::1]".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    format!("http://{host}:{}", cfg.server.port)
+}
+
+/// Render the serve banner box sized to its widest line (the
+/// Endpoint line used to overflow the fixed-width box whenever
+/// the bound address was longer than the assumed one).
+fn render_banner(lines: &[String]) -> String {
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let mut out = String::new();
+    out.push_str(&format!("┌{}┐\n", "─".repeat(width + 2)));
+    for (i, line) in lines.iter().enumerate() {
+        if i == 1 {
+            out.push_str(&format!("├{}┤\n", "─".repeat(width + 2)));
+        }
+        out.push_str(&format!("│ {line:<width$} │\n"));
+    }
+    out.push_str(&format!("└{}┘", "─".repeat(width + 2)));
+    out
+}
+
+/// Delay before the next remote-catalog sync attempt: the full
+/// interval after a success; after failures, a short backoff
+/// (30s doubling, capped at the interval) so a mirror that was
+/// not up yet at startup is retried soon instead of leaving the
+/// registry nearly empty for a whole 900s interval.
+fn catalog_sync_delay(interval_secs: u64, consecutive_failures: u32) -> std::time::Duration {
+    if consecutive_failures == 0 {
+        return std::time::Duration::from_secs(interval_secs);
+    }
+    let shift = (consecutive_failures - 1).min(5);
+    std::time::Duration::from_secs((30u64 << shift).min(interval_secs.max(30)))
 }
 
 /// `--profile` is strict: a typo errors instead of silently falling
@@ -503,36 +659,39 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("Server failed to bind to {bind_addr}: {e}"))?;
 
-        println!("┌──────────────────────────────────────────────────────────┐");
-        println!("│                    VIBE ROUTER v0.1.0                    │");
-        println!("├──────────────────────────────────────────────────────────┤");
-        println!("│ Endpoint:  http://{bound}/v1                        │");
-        println!("│ Claude:    http://{bound}/v1/messages               │");
-        println!("│ Dashboard: http://{bound}/                          │");
-        if state.auth.lock().enabled() {
-            println!("│ Auth:      API Key required                              │");
-        } else {
-            println!("│ Auth:      Open (no API key required)                    │");
+        {
+            let title = "VIBE ROUTER v0.1.0";
+            let mut lines = vec![
+                format!("{title:^58}"),
+                format!("Endpoint:  http://{bound}/v1"),
+                format!("Claude:    http://{bound}/v1/messages"),
+                format!("Dashboard: http://{bound}/"),
+                if state.auth.lock().enabled() {
+                    "Auth:      API Key required".to_string()
+                } else {
+                    "Auth:      Open (no API key required)".to_string()
+                },
+                format!(
+                    "Profile:   {} (RAM: {}MB, Cores: {})",
+                    state.hardware_profile.profile,
+                    state.hardware_profile.total_ram_mb,
+                    state.hardware_profile.cpu_cores
+                ),
+                format!("Providers: {}", state.registry.provider_ids().len()),
+                format!(
+                    "Storage:   {}",
+                    if state.hardware_profile.memory_first_storage {
+                        format!("{} (RAM-First, Zero-Wear)", cfg.storage.sqlite_path)
+                    } else {
+                        cfg.storage.sqlite_path.clone()
+                    }
+                ),
+            ];
+            // Center the title over the final box width.
+            let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(58);
+            lines[0] = format!("{title:^width$}");
+            println!("{}", render_banner(&lines));
         }
-        println!(
-            "│ Profile:   {:<46}│",
-            format!(
-                "{} (RAM: {}MB, Cores: {})",
-                state.hardware_profile.profile,
-                state.hardware_profile.total_ram_mb,
-                state.hardware_profile.cpu_cores
-            )
-        );
-        println!("│ Providers: {:<46}│", state.registry.provider_ids().len());
-        println!(
-            "│ Storage:   {:<46}│",
-            if state.hardware_profile.memory_first_storage {
-                format!("{} (RAM-First, Zero-Wear)", cfg.storage.sqlite_path)
-            } else {
-                cfg.storage.sqlite_path.clone()
-            }
-        );
-        println!("└──────────────────────────────────────────────────────────┘");
         println!("Press Ctrl+C to stop.");
 
         // RAM-first portable mode: periodically snapshot dirty in-memory state
@@ -695,30 +854,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             tokio::spawn(async move {
                 let client = reqwest::Client::new();
                 let mut tracked = vibe_router_providers::CatalogTracked::default();
-                // Purge the prompt cache only when the sync changed
-                // routing identity — not on every refresh tick.
-                let before = cat_state.registry.identity_fingerprint();
-                match vibe_router_providers::catalog::sync_remote_catalog(
-                    &client,
-                    &cat_state.registry,
-                    &url,
-                    &mut tracked,
-                )
-                .await
-                {
-                    Ok(n) => {
-                        cat_state.purge_cache_on_identity_change(&before);
-                        // Catalog declarations may state prices;
-                        // pricing must see them.
-                        cat_state.refresh_declared_rates();
-                        tracing::info!("remote catalog synced: {n} providers");
-                    }
-                    Err(e) => tracing::warn!("initial remote catalog sync failed: {e}"),
-                }
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut consecutive_failures: u32 = 0;
                 loop {
-                    tick.tick().await;
+                    // Purge the prompt cache only when the sync
+                    // changed routing identity — not on every tick.
                     let before = cat_state.registry.identity_fingerprint();
                     match vibe_router_providers::catalog::sync_remote_catalog(
                         &client,
@@ -730,11 +869,32 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     {
                         Ok(n) => {
                             cat_state.purge_cache_on_identity_change(&before);
+                            // Catalog declarations may state prices;
+                            // pricing must see them.
                             cat_state.refresh_declared_rates();
-                            tracing::debug!("remote catalog refreshed: {n} providers");
+                            if consecutive_failures > 0 {
+                                tracing::info!(
+                                    "remote catalog synced after {consecutive_failures} failed attempt(s): {n} providers"
+                                );
+                            } else {
+                                tracing::debug!("remote catalog synced: {n} providers");
+                            }
+                            consecutive_failures = 0;
                         }
-                        Err(e) => tracing::warn!("remote catalog sync failed: {e}"),
+                        Err(e) => {
+                            consecutive_failures += 1;
+                            // Retry soon (30s backoff) instead of
+                            // waiting the full interval: a mirror
+                            // that was not up at startup used to
+                            // leave the registry nearly empty for
+                            // 900s (live incident).
+                            tracing::warn!(
+                                "remote catalog sync failed (attempt {consecutive_failures}, retrying in {:?}): {e}",
+                                catalog_sync_delay(interval, consecutive_failures)
+                            );
+                        }
                     }
+                    tokio::time::sleep(catalog_sync_delay(interval, consecutive_failures)).await;
                 }
             });
         }
@@ -793,8 +953,88 @@ async fn shutdown_signal() {
     }
 }
 
+/// Every environment-secret reference in the config, as
+/// `(where, var_name)`: `server.api_key_env` / `admin_key_env`
+/// name lists, and `env:NAME` values in provider secrets and
+/// header values. Values are never read into output — only
+/// presence is checked.
+fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
+    let mut refs = Vec::new();
+    for name in &cfg.server.api_key_env {
+        refs.push(("server.api_key_env".to_string(), name.clone()));
+    }
+    for name in &cfg.server.admin_key_env {
+        refs.push(("server.admin_key_env".to_string(), name.clone()));
+    }
+    let mut push_ref = |where_: String, value: &str| {
+        if let Some(name) = value.trim().strip_prefix("env:") {
+            refs.push((where_, name.trim().to_string()));
+        }
+    };
+    for p in &cfg.providers {
+        push_ref(format!("provider `{}` auth.secret", p.id), &p.auth.secret);
+        for v in &p.auth.secrets {
+            push_ref(format!("provider `{}` auth.secrets", p.id), v);
+        }
+        for v in &p.auth.api_keys {
+            push_ref(format!("provider `{}` auth.api_keys", p.id), v);
+        }
+        for v in &p.api_keys {
+            push_ref(format!("provider `{}` api_keys", p.id), v);
+        }
+        for (name, value) in &p.headers {
+            push_ref(format!("provider `{}` header `{name}`", p.id), value);
+        }
+    }
+    refs
+}
+
+/// Resolve every env-secret reference against `env_lookup`:
+/// the help text always claimed `config validate` resolves
+/// environment secrets, but it never looked — a missing
+/// `api_key_env` variable passed validation and failed serve.
+/// Returns how many references resolved.
+fn validate_env_secrets(
+    cfg: &AppConfig,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<usize> {
+    let refs = env_secret_refs(cfg);
+    let mut problems = Vec::new();
+    for (where_, name) in &refs {
+        if !is_valid_env_name(name) {
+            problems.push(format!(
+                "{where_} names invalid environment variable `{name}`"
+            ));
+        } else {
+            match env_lookup(name) {
+                Some(v) if !v.trim().is_empty() => {}
+                Some(_) => {
+                    problems.push(format!("{where_} names `{name}`, which is set but empty"))
+                }
+                None => problems.push(format!(
+                    "{where_} names `{name}`, which is not set in the environment"
+                )),
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(refs.len())
+    } else {
+        anyhow::bail!(
+            "unresolved environment secrets:\n  - {}",
+            problems.join("\n  - ")
+        )
+    }
+}
+
 fn cmd_config_validate(args: CommonArgs) -> Result<()> {
-    let cfg = AppConfig::load(config_path_str(&args.config)?)
+    let mut cfg = AppConfig::load(config_path_str(&args.config)?)
+        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
+    // Same {{PORTABLE_ROOT}} expansion serve applies, so the
+    // reported storage path is the one that will be opened.
+    let hardware = vibe_router_core::HardwareProfile::detect(None);
+    cfg.storage.sqlite_path = hardware.expand_path(&cfg.storage.sqlite_path);
+    let resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
 
     println!("✓ Configuration is valid ({})", args.config.display());
@@ -808,11 +1048,12 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     }
     println!("  Error rules:          {}", cfg.router.error_rules.len());
     println!("  Storage SQLite:       {}", cfg.storage.sqlite_path);
+    println!("  Env secrets resolved: {resolved}");
     Ok(())
 }
 
 fn cmd_providers_list(args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cfg = load_cli_config(&args.config)?.cfg;
     if args.json {
         let json_list: Vec<serde_json::Value> = cfg
             .providers
@@ -821,7 +1062,7 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
                 serde_json::json!({
                     "id": p.id,
                     "display_name": p.display_name,
-                    "base_url": p.base_url,
+                    "base_url": vibe_router_providers::redact_proxy_url(&p.base_url),
                     "passthrough": p.passthrough,
                     "models": p.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
                 })
@@ -858,10 +1099,11 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let base = if p.base_url.len() > 34 {
-            format!("{}...", p.base_url.chars().take(31).collect::<String>())
+        let redacted = vibe_router_providers::redact_proxy_url(&p.base_url);
+        let base = if redacted.len() > 34 {
+            format!("{}...", redacted.chars().take(31).collect::<String>())
         } else {
-            p.base_url.clone()
+            redacted
         };
         println!("{:<18} {:<10} {:<36} {}", p.id, auth_str, base, models_str);
     }
@@ -869,7 +1111,7 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
 }
 
 fn cmd_models(args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cfg = load_cli_config(&args.config)?.cfg;
     let registry = vibe_router_providers::Registry::from_config(&cfg);
     use vibe_router_core::ModelRegistry;
     let list = registry.list();
@@ -905,7 +1147,7 @@ fn cmd_models(args: CommonArgs) -> Result<()> {
 }
 
 fn cmd_combos(args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cfg = load_cli_config(&args.config)?.cfg;
     if args.json {
         let json_combos: Vec<serde_json::Value> = cfg
             .combos
@@ -940,7 +1182,9 @@ fn cmd_combos(args: CommonArgs) -> Result<()> {
 }
 
 fn cmd_status(args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    ensure_direct_db(&cli, DbAccess::Read, "read status")?;
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1026,7 +1270,8 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
     if api_key.trim().is_empty() {
         anyhow::bail!("api_key cannot be empty");
     }
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    let cfg = &cli.cfg;
     // A file-declared provider wins over any runtime registration of
     // the same id (registry precedence, and `POST /api/providers`
     // rejects the shadow for the same reason). Seeding a runtime
@@ -1040,6 +1285,8 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
              (a runtime copy would be shadowed by the file provider and never serve)"
         );
     }
+    ensure_direct_db(&cli, DbAccess::WriteExisting, "add a provider key")?;
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1085,18 +1332,37 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
 }
 
 fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    // A file-declared provider's keys come from the config; the
+    // database only adds the shadowed-runtime note. Opening it
+    // unconditionally created the DB file on a pure read and
+    // fabricated an empty runtime store for ephemeral paths.
+    let db_readable = ensure_direct_db(&cli, DbAccess::Read, "list provider keys").is_ok();
+    if !db_readable && !cli.cfg.providers.iter().any(|p| p.id == provider_id) {
+        ensure_direct_db(&cli, DbAccess::Read, "list provider keys")?;
+    }
+    if !db_readable {
+        eprintln!(
+            "warning: database {} not readable; showing config-file keys only",
+            cli.cfg.storage.sqlite_path
+        );
+    }
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("Failed to start runtime")?;
 
     rt.block_on(async {
-        let store = vibe_router_storage::open(&cfg.storage.sqlite_path)?;
-        let runtime = store
-            .list_providers()?
-            .into_iter()
-            .find(|p| p.id == provider_id);
+        let runtime = if db_readable {
+            let store = vibe_router_storage::open(&cfg.storage.sqlite_path)?;
+            store
+                .list_providers()?
+                .into_iter()
+                .find(|p| p.id == provider_id)
+        } else {
+            None
+        };
         let file = cfg.providers.iter().find(|p| p.id == provider_id);
         let Some((keys, source, shadowed_runtime)) = serving_keys(file, runtime.as_ref()) else {
             anyhow::bail!("no provider `{provider_id}` found");
@@ -1171,22 +1437,36 @@ fn admin_key_from_config(
         .or_else(|| from_env(&cfg.server.api_key_env))
 }
 
-fn configured_admin_key(config: &Path) -> Option<String> {
-    let cfg = load_config_or_default(config).ok()?;
-    admin_key_from_config(&cfg, |name| std::env::var(name).ok())
+fn configured_admin_key(cfg: &AppConfig) -> Option<String> {
+    admin_key_from_config(cfg, |name| std::env::var(name).ok())
 }
 
-fn cmd_cache_purge(endpoint: String, config: PathBuf) -> Result<()> {
+/// Load the config for a cache command and resolve the endpoint:
+/// explicit flag, else the config's host/port. A config that
+/// exists but fails to parse is an error (silently falling back
+/// to defaults would aim the command at the wrong server); a
+/// missing default config warns and uses defaults.
+fn cache_command_target(
+    endpoint: Option<String>,
+    config: &Path,
+) -> Result<(String, Option<String>)> {
+    let cfg = load_cli_config(config)?.cfg;
+    let endpoint = resolve_endpoint(endpoint, &cfg);
+    Ok((endpoint, configured_admin_key(&cfg)))
+}
+
+fn cmd_cache_purge(endpoint: Option<String>, config: PathBuf) -> Result<()> {
+    let (endpoint, admin_key) = cache_command_target(endpoint, &config)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("Failed to start runtime")?;
     rt.block_on(async {
-        let url = format!("{}/api/cache/purge", endpoint.trim_end_matches('/'));
+        let url = format!("{endpoint}/api/cache/purge");
         let mut req = reqwest::Client::new()
             .post(&url)
             .header("X-Vibe-Admin", "1");
-        if let Some(key) = configured_admin_key(&config) {
+        if let Some(key) = admin_key {
             req = req.bearer_auth(key);
         }
         let resp = req
@@ -1201,15 +1481,16 @@ fn cmd_cache_purge(endpoint: String, config: PathBuf) -> Result<()> {
     })
 }
 
-fn cmd_cache_stats(endpoint: String, config: PathBuf, json: bool) -> Result<()> {
+fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Result<()> {
+    let (endpoint, admin_key) = cache_command_target(endpoint, &config)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("Failed to start runtime")?;
     rt.block_on(async {
-        let url = format!("{}/api/cache/stats", endpoint.trim_end_matches('/'));
+        let url = format!("{endpoint}/api/cache/stats");
         let mut req = reqwest::Client::new().get(&url).header("X-Vibe-Admin", "1");
-        if let Some(key) = configured_admin_key(&config) {
+        if let Some(key) = admin_key {
             req = req.bearer_auth(key);
         }
         let resp = req
@@ -1221,6 +1502,24 @@ fn cmd_cache_stats(endpoint: String, config: PathBuf, json: bool) -> Result<()> 
             .json()
             .await
             .with_context(|| format!("server returned {status}"))?;
+        // A 401/500 error envelope parses as JSON just fine; the
+        // old code then printed it (or zeros derived from it) and
+        // exited 0. Non-2xx is a failure, full stop.
+        if !status.is_success() {
+            let detail = body
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            anyhow::bail!(
+                "server returned {status}{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            );
+        }
 
         if json {
             println!("{}", serde_json::to_string_pretty(&body)?);
@@ -1252,7 +1551,9 @@ fn cmd_cache_stats(endpoint: String, config: PathBuf, json: bool) -> Result<()> 
 }
 
 fn cmd_costs(args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    ensure_direct_db(&cli, DbAccess::Read, "read costs")?;
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1402,7 +1703,9 @@ async fn validate_proxy_input(
 }
 
 fn cmd_alias_set(alias: String, target: String, args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    ensure_direct_db(&cli, DbAccess::Write, "save an alias")?;
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1423,7 +1726,9 @@ fn cmd_alias_set(alias: String, target: String, args: CommonArgs) -> Result<()> 
 }
 
 fn cmd_alias_list(args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    ensure_direct_db(&cli, DbAccess::Read, "list aliases")?;
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1449,7 +1754,9 @@ fn cmd_alias_list(args: CommonArgs) -> Result<()> {
 }
 
 fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    ensure_direct_db(&cli, DbAccess::Write, "add a proxy")?;
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1469,7 +1776,10 @@ fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonA
             weight: 1,
         };
         backend.save_proxy(&record).await?;
-        println!("✓ Added proxy `{proxy_id}` [{tag}] -> `{url}`");
+        println!(
+            "✓ Added proxy `{proxy_id}` [{tag}] -> `{}`",
+            vibe_router_providers::redact_proxy_url(&url)
+        );
         println!(
             "  Persisted to {}. Restart the server to load it.",
             cfg.storage.sqlite_path
@@ -1479,7 +1789,9 @@ fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonA
 }
 
 fn cmd_proxy_list(args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    ensure_direct_db(&cli, DbAccess::Read, "list proxies")?;
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1488,7 +1800,17 @@ fn cmd_proxy_list(args: CommonArgs) -> Result<()> {
             vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
         let proxies = backend.get_proxies().await?;
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&proxies)?);
+            // Proxy URLs embed credentials; the JSON surface must
+            // redact userinfo exactly like the text table does.
+            let redacted: Vec<_> = proxies
+                .iter()
+                .map(|p| {
+                    let mut p = p.clone();
+                    p.url = vibe_router_providers::redact_proxy_url(&p.url);
+                    p
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&redacted)?);
             return Ok(());
         }
         if proxies.is_empty() {
@@ -1511,7 +1833,9 @@ fn cmd_proxy_list(args: CommonArgs) -> Result<()> {
 }
 
 fn cmd_proxy_remove(id: String, args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
+    ensure_direct_db(&cli, DbAccess::WriteExisting, "remove a proxy")?;
+    let cfg = cli.cfg;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1521,7 +1845,7 @@ fn cmd_proxy_remove(id: String, args: CommonArgs) -> Result<()> {
         if backend.delete_proxy(&id).await? {
             println!("✓ Removed proxy `{id}`");
         } else {
-            println!("No proxy `{id}` found in {}", cfg.storage.sqlite_path);
+            anyhow::bail!("no proxy `{id}` found in {}", cfg.storage.sqlite_path);
         }
         Ok(())
     })
@@ -1571,8 +1895,9 @@ fn is_valid_env_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn cmd_env_claude_code(endpoint: String, args: CommonArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.config)?;
+fn cmd_env_claude_code(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
+    let cfg = load_cli_config(&args.config)?.cfg;
+    let endpoint = resolve_endpoint(endpoint, &cfg);
     let clean_endpoint = endpoint.trim_end_matches('/');
     // The endpoint/model are interpolated into shell lines the
     // operator pastes: control characters (a newline above all)
@@ -1652,7 +1977,9 @@ fn cmd_env_claude_code(endpoint: String, args: CommonArgs) -> Result<()> {
 }
 
 fn cmd_tui(args: TuiArgs) -> Result<()> {
-    let cfg = load_config_or_default(&args.args.config)?;
+    let cli = load_cli_config(&args.args.config)?;
+    ensure_direct_db(&cli, DbAccess::Read, "render the dashboard")?;
+    let cfg = cli.cfg;
     let hp = vibe_router_core::HardwareProfile::detect(None);
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1697,6 +2024,15 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
                 (costs.total_micros as f64) / 1_000_000.0,
                 costs.total_micros
             );
+            if costs.unpriced_rows > 0 {
+                println!(
+                    "│ UNPRICED:  {:<60}│",
+                    format!(
+                        "{} requests unpriced — spend understated",
+                        costs.unpriced_rows
+                    )
+                );
+            }
             println!(
                 "│ LATENCY:   avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms{:>20}│",
                 totals.avg_latency_ms,
@@ -1761,19 +2097,273 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
 
 /// JSON-RPC parse-error response for a malformed MCP input line.
 fn mcp_parse_error_response(detail: &str) -> serde_json::Value {
+    mcp_error_response(
+        serde_json::Value::Null,
+        -32700,
+        format!("Parse error: {detail}"),
+    )
+}
+
+fn mcp_error_response(id: serde_json::Value, code: i64, message: String) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
-        "id": null,
-        "error": {
-            "code": -32700,
-            "message": format!("Parse error: {detail}")
-        }
+        "id": id,
+        "error": { "code": code, "message": message }
     })
+}
+
+/// MCP protocol versions this server speaks. `initialize` echoes
+/// the client's requested version when supported (negotiation),
+/// otherwise answers with the newest supported version so the
+/// client can decide whether to proceed — it used to always
+/// claim 2024-11-05 regardless of what was asked.
+const MCP_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+
+fn mcp_negotiated_version(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(v) => MCP_PROTOCOL_VERSIONS
+            .iter()
+            .find(|known| **known == v)
+            .copied()
+            .unwrap_or(MCP_PROTOCOL_VERSIONS[MCP_PROTOCOL_VERSIONS.len() - 1]),
+        None => MCP_PROTOCOL_VERSIONS[0],
+    }
+}
+
+/// Tool argument schemas: `(name, allowed argument keys)`. The
+/// same list drives `tools/list` (`additionalProperties: false`)
+/// and call-time rejection of unknown arguments — a typo'd key
+/// used to be silently ignored while the tool ran with defaults.
+const MCP_TOOLS: [(&str, &[&str]); 5] = [
+    ("vibe_router_status", &[]),
+    ("vibe_router_costs", &[]),
+    ("vibe_router_health", &[]),
+    ("vibe_router_set_alias", &["alias", "target"]),
+    ("vibe_router_add_proxy", &["url", "tag", "id"]),
+];
+
+fn mcp_tool_allowed_args(tool_name: &str) -> Option<&'static [&'static str]> {
+    // Short aliases share the canonical tool's schema.
+    let canonical = match tool_name {
+        "vr_status" => "vibe_router_status",
+        "vr_costs" => "vibe_router_costs",
+        "vr_health" => "vibe_router_health",
+        "vr_set_alias" => "vibe_router_set_alias",
+        "vr_add_proxy" => "vibe_router_add_proxy",
+        other => other,
+    };
+    MCP_TOOLS
+        .iter()
+        .find(|(name, _)| *name == canonical)
+        .map(|(_, args)| *args)
+}
+
+/// Validate a tools/call argument object against the tool's
+/// schema keys. Unknown tool names are reported by the caller.
+fn validate_mcp_arguments(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    let Some(allowed) = mcp_tool_allowed_args(tool_name) else {
+        return Ok(());
+    };
+    let Some(obj) = arguments.as_object() else {
+        return Err(format!(
+            "arguments for tool `{tool_name}` must be a JSON object"
+        ));
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "unknown argument `{key}` for tool `{tool_name}` (allowed: {})",
+                if allowed.is_empty() {
+                    "none".to_string()
+                } else {
+                    allowed.join(", ")
+                }
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn mcp_tools_list() -> serde_json::Value {
+    let schema = |props: serde_json::Value, required: &[&str]| {
+        let mut s = serde_json::json!({
+            "type": "object",
+            "properties": props,
+            "additionalProperties": false
+        });
+        if !required.is_empty() {
+            s["required"] = serde_json::json!(required);
+        }
+        s
+    };
+    serde_json::json!([
+        {
+            "name": "vibe_router_status",
+            "description": "Request and token totals from stored usage metrics.",
+            "inputSchema": schema(serde_json::json!({}), &[])
+        },
+        {
+            "name": "vibe_router_costs",
+            "description": "Total recorded spend (micro-dollars) and latency percentiles.",
+            "inputSchema": schema(serde_json::json!({}), &[])
+        },
+        {
+            "name": "vibe_router_health",
+            "description": "List configured provider ids (live circuit state is on GET /api/health of a running server).",
+            "inputSchema": schema(serde_json::json!({}), &[])
+        },
+        {
+            "name": "vibe_router_set_alias",
+            "description": "Register or update a virtual model alias.",
+            "inputSchema": schema(
+                serde_json::json!({
+                    "alias": { "type": "string" },
+                    "target": { "type": "string" }
+                }),
+                &["alias", "target"]
+            )
+        },
+        {
+            "name": "vibe_router_add_proxy",
+            "description": "Register a tagged proxy endpoint (cf-worker, datacenter, residential, direct).",
+            "inputSchema": schema(
+                serde_json::json!({
+                    "url": { "type": "string" },
+                    "tag": { "type": "string", "default": "cf-worker" },
+                    "id": { "type": "string" }
+                }),
+                &["url"]
+            )
+        }
+    ])
+}
+
+/// Handle one JSON-RPC request object. `None` means notification
+/// (no `id` member): no response is sent, per JSON-RPC. A missing
+/// or non-string `method` is an Invalid Request (-32600), not
+/// "method not found" for the empty string.
+fn handle_mcp_request(
+    cli: &CliConfig,
+    rt: &tokio::runtime::Runtime,
+    req: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let Some(obj) = req.as_object() else {
+        return Some(mcp_error_response(
+            serde_json::Value::Null,
+            -32600,
+            "Invalid Request: expected a JSON-RPC request object".into(),
+        ));
+    };
+    let is_notification = !obj.contains_key("id");
+    let id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    let Some(method) = obj.get("method").and_then(serde_json::Value::as_str) else {
+        if is_notification {
+            return None;
+        }
+        return Some(mcp_error_response(
+            id,
+            -32600,
+            "Invalid Request: missing or non-string `method`".into(),
+        ));
+    };
+    let respond = |result: serde_json::Value| -> Option<serde_json::Value> {
+        if is_notification {
+            None
+        } else {
+            Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+        }
+    };
+    match method {
+        "initialize" => {
+            let requested = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(serde_json::Value::as_str);
+            respond(serde_json::json!({
+                "protocolVersion": mcp_negotiated_version(requested),
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "vibe-router",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }))
+        }
+        "notifications/initialized" | "notifications/cancelled" => None,
+        "ping" => respond(serde_json::json!({})),
+        "tools/list" => respond(serde_json::json!({ "tools": mcp_tools_list() })),
+        "tools/call" => {
+            let params = req
+                .get("params")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let tool_name = params
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let (tool_result_text, is_error) = match validate_mcp_arguments(tool_name, &arguments) {
+                Ok(()) => rt.block_on(async { execute_mcp_tool(cli, tool_name, &arguments).await }),
+                Err(e) => (format!("Error: {e}"), true),
+            };
+            respond(serde_json::json!({
+                "content": [{ "type": "text", "text": tool_result_text }],
+                "isError": is_error
+            }))
+        }
+        _ => {
+            if is_notification {
+                None
+            } else {
+                Some(mcp_error_response(
+                    id,
+                    -32601,
+                    format!("Method not found: {method}"),
+                ))
+            }
+        }
+    }
+}
+
+/// Handle one input line's parsed JSON: a single request, or a
+/// JSON-RPC batch array (answered with an array of the
+/// non-notification responses; an empty batch is one -32600).
+/// Returns the value to write, or `None` for pure notifications.
+fn handle_mcp_message(
+    cli: &CliConfig,
+    rt: &tokio::runtime::Runtime,
+    req: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    if let Some(batch) = req.as_array() {
+        if batch.is_empty() {
+            return Some(mcp_error_response(
+                serde_json::Value::Null,
+                -32600,
+                "Invalid Request: empty batch".into(),
+            ));
+        }
+        let responses: Vec<serde_json::Value> = batch
+            .iter()
+            .filter_map(|item| handle_mcp_request(cli, rt, item))
+            .collect();
+        if responses.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Array(responses))
+        }
+    } else {
+        handle_mcp_request(cli, rt, req)
+    }
 }
 
 fn cmd_mcp(args: CommonArgs) -> Result<()> {
     use std::io::{self, BufRead, Write};
-    let cfg = load_config_or_default(&args.config)?;
+    let cli = load_cli_config(&args.config)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1803,151 +2393,41 @@ fn cmd_mcp(args: CommonArgs) -> Result<()> {
                 continue;
             }
         };
-
-        let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
-        let method = req
-            .get("method")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-
-        match method {
-            "initialize" => {
-                let resp = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {
-                            "tools": {}
-                        },
-                        "serverInfo": {
-                            "name": "vibe-router",
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
-                    }
-                });
-                writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-                stdout.flush()?;
-            }
-            "notifications/initialized" => {}
-            "ping" => {
-                let resp = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {}
-                });
-                writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-                stdout.flush()?;
-            }
-            "tools/list" => {
-                let resp = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "tools": [
-                            {
-                                "name": "vibe_router_status",
-                                "description": "Request and token totals from stored usage metrics.",
-                                "inputSchema": { "type": "object", "properties": {} }
-                            },
-                            {
-                                "name": "vibe_router_costs",
-                                "description": "Total recorded spend (micro-dollars) and latency percentiles.",
-                                "inputSchema": { "type": "object", "properties": {} }
-                            },
-                            {
-                                "name": "vibe_router_health",
-                                "description": "List configured provider ids (live circuit state is on GET /api/health of a running server).",
-                                "inputSchema": { "type": "object", "properties": {} }
-                            },
-                            {
-                                "name": "vibe_router_set_alias",
-                                "description": "Register or update a virtual model alias.",
-                                "inputSchema": {
-                                    "type": "object",
-                                    "properties": {
-                                        "alias": { "type": "string" },
-                                        "target": { "type": "string" }
-                                    },
-                                    "required": ["alias", "target"]
-                                }
-                            },
-                            {
-                                "name": "vibe_router_add_proxy",
-                                "description": "Register a tagged proxy endpoint (cf-worker, datacenter, residential, direct).",
-                                "inputSchema": {
-                                    "type": "object",
-                                    "properties": {
-                                        "url": { "type": "string" },
-                                        "tag": { "type": "string", "default": "cf-worker" },
-                                        "id": { "type": "string" }
-                                    },
-                                    "required": ["url"]
-                                }
-                            }
-                        ]
-                    }
-                });
-                writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-                stdout.flush()?;
-            }
-            "tools/call" => {
-                let params = req
-                    .get("params")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let tool_name = params
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(serde_json::json!({}));
-
-                let (tool_result_text, is_error) =
-                    rt.block_on(async { execute_mcp_tool(&cfg, tool_name, &arguments).await });
-
-                let resp = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": tool_result_text
-                            }
-                        ],
-                        "isError": is_error
-                    }
-                });
-                writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-                stdout.flush()?;
-            }
-            _ => {
-                if !id.is_null() {
-                    let err = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32601,
-                            "message": format!("Method not found: {method}")
-                        }
-                    });
-                    writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
-                    stdout.flush()?;
-                }
-            }
+        if let Some(resp) = handle_mcp_message(&cli, &rt, &req) {
+            writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
+            stdout.flush()?;
         }
     }
     Ok(())
 }
 
 async fn execute_mcp_tool(
-    cfg: &AppConfig,
+    cli: &CliConfig,
     tool_name: &str,
     arguments: &serde_json::Value,
 ) -> (String, bool) {
+    let cfg = &cli.cfg;
+    // Health is config-only: it must not open (and thereby
+    // create) the database.
+    if matches!(tool_name, "vibe_router_health" | "vr_health") {
+        let providers: Vec<_> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
+        return (
+            format!("Tracked providers: {}", providers.join(", ")),
+            false,
+        );
+    }
+    // Direct-DB honesty, same guard as the CLI: ephemeral or
+    // missing storage refuses instead of fabricating zeros or
+    // persisting into a store that vanishes.
+    let access = match tool_name {
+        "vibe_router_set_alias" | "vr_set_alias" | "vibe_router_add_proxy" | "vr_add_proxy" => {
+            DbAccess::Write
+        }
+        _ => DbAccess::Read,
+    };
+    if let Err(e) = ensure_direct_db(cli, access, &format!("run MCP tool `{tool_name}`")) {
+        return (format!("Error: {e}"), true);
+    }
     let backend =
         match vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await {
             Ok(b) => b,
@@ -1961,13 +2441,21 @@ async fn execute_mcp_tool(
                 Err(e) => return (format!("Storage error: {e}"), true),
             };
             format!(
-                "Requests: {} (succeeded: {}, failed: {}), Tokens: {} (prompt: {}, comp: {})",
+                "Requests: {} (succeeded: {}, failed: {}), Tokens: {} (prompt: {}, comp: {}){}",
                 m.requests,
                 m.succeeded,
                 m.failed,
                 m.total_tokens(),
                 m.prompt_tokens,
-                m.completion_tokens
+                m.completion_tokens,
+                if m.estimated_rows > 0 {
+                    format!(
+                        " ({} rows estimated, not provider-reported)",
+                        m.estimated_rows
+                    )
+                } else {
+                    String::new()
+                }
             )
         }
         "vibe_router_costs" | "vr_costs" => {
@@ -1980,18 +2468,22 @@ async fn execute_mcp_tool(
                 Err(e) => return (format!("Storage error: {e}"), true),
             };
             format!(
-                "Total cost: ${:.4} ({} µ$), Latencies: avg {}ms, p50: {}ms, p95: {}ms, p99: {}ms",
+                "Total cost: ${:.4} ({} µ$), Latencies: avg {}ms, p50: {}ms, p95: {}ms, p99: {}ms{}",
                 (b.total_micros as f64) / 1_000_000.0,
                 b.total_micros,
                 m.avg_latency_ms,
                 m.p50_latency_ms,
                 m.p95_latency_ms,
-                m.p99_latency_ms
+                m.p99_latency_ms,
+                if b.unpriced_rows > 0 {
+                    format!(
+                        " — warning: {} unpriced requests served without a declared pricing rate; spend is understated",
+                        b.unpriced_rows
+                    )
+                } else {
+                    String::new()
+                }
             )
-        }
-        "vibe_router_health" | "vr_health" => {
-            let providers: Vec<_> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
-            format!("Tracked providers: {}", providers.join(", "))
         }
         "vibe_router_set_alias" | "vr_set_alias" => {
             let alias = arguments
@@ -2193,30 +2685,31 @@ mod tests {
         assert_eq!(admin_key_from_config(&cfg, env), None);
     }
 
-    fn mcp_cfg() -> AppConfig {
-        AppConfig::parse_str(
-            r#"
-[storage]
-sqlite_path = ":memory:"
-
-[[providers]]
-id = "good"
-base_url = "https://example.test/v1"
-
-[[providers.models]]
-id = "m"
-"#,
-        )
-        .expect("fixture config")
+    fn mcp_cli() -> CliConfig {
+        // Real (temp) database file: ephemeral storage now refuses
+        // MCP writes instead of reporting success into the void.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let db = std::env::temp_dir().join(format!("vr-cli-mcp-{}-{n}.db", std::process::id()));
+        let cfg = AppConfig::parse_str(&format!(
+            "[storage]\nsqlite_path = {:?}\n\n[[providers]]\nid = \"good\"\nbase_url = \"https://example.test/v1\"\n\n[[providers.models]]\nid = \"m\"\n",
+            db.to_string_lossy()
+        ))
+        .expect("fixture config");
+        CliConfig {
+            cfg,
+            config_existed: true,
+            hardware: vibe_router_core::HardwareProfile::detect(None),
+        }
     }
 
     #[tokio::test]
     async fn mcp_alias_dispatch_validates_like_the_api() {
-        let cfg = mcp_cfg();
+        let cli = std::sync::Arc::new(mcp_cli());
         let call = |args: serde_json::Value| {
-            let cfg = cfg.clone();
+            let cli = cli.clone();
             async move {
-                execute_mcp_tool(&cfg, "vibe_router_set_alias", &args)
+                execute_mcp_tool(&cli, "vibe_router_set_alias", &args)
                     .await
                     .0
             }
@@ -2233,11 +2726,11 @@ id = "m"
 
     #[tokio::test]
     async fn mcp_proxy_dispatch_validates_like_the_api() {
-        let cfg = mcp_cfg();
+        let cli = std::sync::Arc::new(mcp_cli());
         let call = |args: serde_json::Value| {
-            let cfg = cfg.clone();
+            let cli = cli.clone();
             async move {
-                execute_mcp_tool(&cfg, "vibe_router_add_proxy", &args)
+                execute_mcp_tool(&cli, "vibe_router_add_proxy", &args)
                     .await
                     .0
             }
@@ -2379,5 +2872,290 @@ id = "m"
             .as_str()
             .unwrap()
             .contains("expected value"));
+    }
+
+    fn cli_config(sqlite_path: &str, config_existed: bool) -> CliConfig {
+        let mut cfg = AppConfig::minimal();
+        cfg.storage.sqlite_path = sqlite_path.to_string();
+        CliConfig {
+            cfg,
+            config_existed,
+            hardware: vibe_router_core::HardwareProfile::detect(None),
+        }
+    }
+
+    #[test]
+    fn direct_db_guard_refuses_ephemeral_and_missing() {
+        for path in ["", ":memory:", "  "] {
+            let cli = cli_config(path, true);
+            for access in [DbAccess::Read, DbAccess::Write] {
+                let err = ensure_direct_db(&cli, access, "test").unwrap_err();
+                assert!(err.to_string().contains("ephemeral"), "{err}");
+            }
+        }
+        // Missing config + missing DB: refuse both.
+        let dir = temp_dir("guard-missing");
+        let db = dir.join("nope.db");
+        let cli = cli_config(&db.to_string_lossy(), false);
+        assert!(ensure_direct_db(&cli, DbAccess::Read, "test").is_err());
+        assert!(ensure_direct_db(&cli, DbAccess::Write, "test").is_err());
+        assert!(!db.exists(), "guard must not create the DB");
+        // Config exists, DB missing: read refuses (no creation),
+        // write may create.
+        let cli = cli_config(&db.to_string_lossy(), true);
+        let err = ensure_direct_db(&cli, DbAccess::Read, "test").unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(!db.exists());
+        ensure_direct_db(&cli, DbAccess::Write, "test").unwrap();
+        // Existing DB + missing config: readable.
+        std::fs::write(&db, b"").unwrap();
+        let cli = cli_config(&db.to_string_lossy(), false);
+        ensure_direct_db(&cli, DbAccess::Read, "test").unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn status_read_does_not_create_database() {
+        let dir = temp_dir("status-nocreate");
+        let db = dir.join("router.db");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            format!("[storage]\nsqlite_path = {:?}\n", db.to_string_lossy()),
+        )
+        .unwrap();
+        let err = cmd_status(CommonArgs { config, json: true }).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(!db.exists(), "a read must not create the database file");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn portable_root_expanded_for_cli_commands() {
+        let dir = temp_dir("portable-expand");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            "[storage]\nsqlite_path = \"{{PORTABLE_ROOT}}/data/router.db\"\n",
+        )
+        .unwrap();
+        let cli = load_cli_config(&config).unwrap();
+        assert!(
+            !cli.cfg.storage.sqlite_path.contains("{{PORTABLE_ROOT}}"),
+            "expanded like serve: {}",
+            cli.cfg.storage.sqlite_path
+        );
+        assert!(cli.config_existed);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn endpoint_defaults_from_config_host_port() {
+        let mut cfg = AppConfig::minimal();
+        cfg.server.host = "127.0.0.1".into();
+        cfg.server.port = 9999;
+        assert_eq!(resolve_endpoint(None, &cfg), "http://127.0.0.1:9999");
+        cfg.server.host = "0.0.0.0".into();
+        assert_eq!(resolve_endpoint(None, &cfg), "http://127.0.0.1:9999");
+        cfg.server.host = "::1".into();
+        assert_eq!(resolve_endpoint(None, &cfg), "http://[::1]:9999");
+        assert_eq!(
+            resolve_endpoint(Some("http://example.test:1/".into()), &cfg),
+            "http://example.test:1",
+            "explicit flag wins"
+        );
+    }
+
+    #[test]
+    fn banner_box_aligns_for_long_endpoint() {
+        let lines = vec![
+            "VIBE ROUTER v0.1.0".to_string(),
+            "Endpoint:  http://192.168.100.200:20128/v1".to_string(),
+            "Claude:    http://192.168.100.200:20128/v1/messages".to_string(),
+            "Storage:   /very/long/path/to/the/database/vibe-router.db".to_string(),
+        ];
+        let banner = render_banner(&lines);
+        let widths: std::collections::HashSet<usize> =
+            banner.lines().map(|l| l.chars().count()).collect();
+        assert_eq!(widths.len(), 1, "every banner line same width:\n{banner}");
+    }
+
+    #[test]
+    fn catalog_retry_delay_backs_off_from_30s() {
+        use std::time::Duration;
+        assert_eq!(catalog_sync_delay(900, 0), Duration::from_secs(900));
+        assert_eq!(catalog_sync_delay(900, 1), Duration::from_secs(30));
+        assert_eq!(catalog_sync_delay(900, 2), Duration::from_secs(60));
+        assert_eq!(catalog_sync_delay(900, 3), Duration::from_secs(120));
+        assert_eq!(
+            catalog_sync_delay(900, 99),
+            Duration::from_secs(900),
+            "capped at the interval"
+        );
+        assert_eq!(catalog_sync_delay(30, 1), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn env_secret_validation_resolves_references() {
+        let cfg = AppConfig::parse_str(
+            "[server]\napi_key_env = [\"VR_TEST_KEY\"]\nadmin_key_env = [\"VR_TEST_ADMIN\"]\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\napi_keys = [\"env:VR_TEST_PROVIDER\", \"sk-literal\"]\n\
+             headers = [[\"x-a\", \"env:VR_TEST_HEADER\"]]\n",
+        )
+        .unwrap();
+        let all = |_: &str| Some("secret".to_string());
+        assert_eq!(validate_env_secrets(&cfg, all).unwrap(), 4);
+        let missing = |name: &str| (name != "VR_TEST_PROVIDER").then(|| "x".to_string());
+        let err = validate_env_secrets(&cfg, missing).unwrap_err();
+        assert!(err.to_string().contains("VR_TEST_PROVIDER"), "{err}");
+        assert!(err.to_string().contains("not set"), "{err}");
+        let empty = |_: &str| Some("  ".to_string());
+        assert!(validate_env_secrets(&cfg, empty).is_err());
+    }
+
+    #[test]
+    fn mcp_batch_missing_method_and_version_negotiation() {
+        let cli = mcp_cli();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Batch: responses array, notifications omitted.
+        let batch = serde_json::json!([
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "initialize",
+             "params": {"protocolVersion": "2025-03-26"}}
+        ]);
+        let resp = handle_mcp_message(&cli, &rt, &batch).unwrap();
+        let arr = resp.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "{resp}");
+        assert_eq!(arr[1]["result"]["protocolVersion"], "2025-03-26", "echoed");
+        // Empty batch: single -32600.
+        let resp = handle_mcp_message(&cli, &rt, &serde_json::json!([])).unwrap();
+        assert_eq!(resp["error"]["code"], -32600);
+        // Missing method: -32600, not -32601 for "".
+        let resp =
+            handle_mcp_message(&cli, &rt, &serde_json::json!({"jsonrpc": "2.0", "id": 7})).unwrap();
+        assert_eq!(resp["error"]["code"], -32600);
+        assert_eq!(resp["id"], 7);
+        // Unsupported version: answer newest supported.
+        let resp = handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "initialize",
+                                "params": {"protocolVersion": "1999-01-01"}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["protocolVersion"], "2025-06-18");
+        // Unknown tool argument rejected; schema says so too.
+        let resp = handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                                "params": {"name": "vibe_router_status",
+                                           "arguments": {"bogus": 1}}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown argument `bogus`"),
+            "{resp}"
+        );
+        let tools = mcp_tools_list();
+        for tool in tools.as_array().unwrap() {
+            assert_eq!(
+                tool["inputSchema"]["additionalProperties"], false,
+                "{}",
+                tool["name"]
+            );
+        }
+        // Ephemeral storage: MCP write refuses.
+        let mut ephemeral = mcp_cli();
+        ephemeral.cfg.storage.sqlite_path = ":memory:".into();
+        let resp = handle_mcp_message(
+            &ephemeral,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                                "params": {"name": "vibe_router_set_alias",
+                                           "arguments": {"alias": "a", "target": "good/m"}}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ephemeral"),
+            "{resp}"
+        );
+    }
+
+    /// Cache stats against a stub server: 401/500 must exit
+    /// non-zero (Err), 200 succeeds. Also proves the endpoint
+    /// comes from the config when no flag is given.
+    #[test]
+    fn cache_stats_checks_http_status_and_config_endpoint() {
+        use std::io::{Read, Write};
+        let serve_once = |status: &str, body: &str| -> (u16, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let status = status.to_string();
+            let body = body.to_string();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            (port, handle)
+        };
+        let dir = temp_dir("cache-stats");
+        for (status, body, ok) in [
+            (
+                "401 Unauthorized",
+                r#"{"error":{"message":"bad key"}}"#,
+                false,
+            ),
+            (
+                "500 Internal Server Error",
+                r#"{"error":{"message":"boom"}}"#,
+                false,
+            ),
+            (
+                "200 OK",
+                r#"{"hits":1,"misses":2,"hit_rate":0.33,"evictions":0,"cached_prompts":1,"memory_bytes":10,"max_memory_bytes":100}"#,
+                true,
+            ),
+        ] {
+            let (port, handle) = serve_once(status, body);
+            let config = dir.join("vibe-router.toml");
+            std::fs::write(
+                &config,
+                format!("[server]\nhost = \"127.0.0.1\"\nport = {port}\n"),
+            )
+            .unwrap();
+            // No --endpoint: config host/port must be used.
+            let result = cmd_cache_stats(None, config, true);
+            handle.join().unwrap();
+            if ok {
+                result.unwrap();
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains("server returned"),
+                    "{status}: {err}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

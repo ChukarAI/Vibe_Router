@@ -1048,8 +1048,6 @@ fn tokio_stream_from_receiver(
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx).map(|opt| opt.map(Ok)))
 }
 
-pub(crate) use crate::state::MODEL_AGGREGATE_WINDOW;
-
 /// `GET /v1/models` — every addressable id: concrete provider/model entries
 /// plus combo names, exactly what resolution accepts.
 ///
@@ -1135,6 +1133,7 @@ pub async fn models(
         let target = registry.resolve_alias(&info.id);
         if target != info.id {
             if let Some(t) = by_id.get(&target) {
+                info.name = t.name.clone();
                 info.effort_levels = t.effort_levels.clone();
                 info.models = t.models.clone();
                 info.context_length = t.context_length;
@@ -1154,20 +1153,19 @@ pub async fn models(
         }
     }
 
-    let aggregates = match state
-        .backend
-        .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
-        .await
-    {
+    // TTL-cached + single-flight (45s): the 24h aggregate scan
+    // is O(rows in window) and /v1/models is polled by clients.
+    let aggregates = match state.model_aggregates_cached().await {
         Ok(aggregates) => aggregates,
         // Never feed an error-shaped empty map into the registry:
         // it would wipe the measured stats ordering relies on.
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return persistence_error(&e),
     };
     // Offer the measured aggregates to the registry for auto-combo
     // member ordering and combo latency ordering (throttled
-    // inside; ordering only, never a routing gate).
-    state.feed_measured_stats(&aggregates);
+    // inside; ordering only, never a routing gate). Deferred:
+    // the remerge is O(models) CPU off the request path.
+    state.feed_measured_stats_deferred(aggregates.clone());
     let health: HashMap<String, vibe_router_health::ModelHealth> = state
         .health
         .snapshot()
@@ -1175,7 +1173,9 @@ pub async fn models(
         .map(|h| (h.model.clone(), h))
         .collect();
 
-    let created = now_unix_seconds();
+    // Stable per process: `now` here made every model look
+    // newly created on every listing.
+    let created = state.started_at_unix;
     let data: Vec<Value> = list
         .into_iter()
         .map(|m| {
@@ -1219,6 +1219,8 @@ pub async fn models(
                 "object": "model",
                 "created": created,
                 "owned_by": m.owned_by,
+                // Stated display name, null when unstated.
+                "name": m.name,
                 "context_length": m.context_length,
                 "max_output": m.max_output,
                 "supports_tools": m.supports_tools,
@@ -1294,10 +1296,11 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let admin_keys_configured = state.admin_auth.lock().is_some();
     let admin_auth_required = admin_keys_configured || inference_auth_required;
     let registry = state.registry.clone();
-    state.sqlite.flush().await;
-    let totals = match state.store.totals() {
+    // TTL-cached (10s): the dashboard polls this every 5s and
+    // the totals scan is O(all usage rows).
+    let totals = match state.totals_cached().await {
         Ok(totals) => totals,
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return persistence_error(&e),
     };
 
     let mut providers = Vec::new();
@@ -1306,7 +1309,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             providers.push(json!({
                 "id": p.id,
                 "display_name": p.display_name,
-                "base_url": p.transport.base_url,
+                "base_url": vibe_router_providers::redact_proxy_url(&p.transport.base_url),
                 "models": p.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
                 "passthrough": p.passthrough,
                 "from_file": registry.is_file_provider(&p.id),
@@ -1351,7 +1354,11 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         "admin_auth_required": admin_auth_required,
         "inference_auth_required": inference_auth_required,
         "admin_keys_configured": admin_keys_configured,
-        "models_tracked": health.len(),
+        // Registry models (addressable ids), not health-tracker
+        // entries: health only knows models it has seen traffic
+        // or limits for, so the old figure understated the
+        // registry and grew with use.
+        "models_tracked": registry.list().len(),
         "providers": providers,
         "combos": combos,
         "health": health_metrics,
@@ -1427,7 +1434,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
         out.push(json!({
             "id": p.id,
             "display_name": p.display_name,
-            "base_url": p.transport.base_url,
+            "base_url": vibe_router_providers::redact_proxy_url(&p.transport.base_url),
             "from_file": registry.is_file_provider(&p.id),
             "passthrough": p.passthrough,
             "enabled": enabled,
@@ -1456,7 +1463,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
         out.push(json!({
             "id": rp.id,
             "display_name": built.display_name,
-            "base_url": rp.base_url,
+            "base_url": vibe_router_providers::redact_proxy_url(&rp.base_url),
             "from_file": false,
             "passthrough": rp.passthrough,
             "enabled": false,
@@ -1468,30 +1475,48 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
     Json(Value::Array(out)).into_response()
 }
 
+/// Deserialize a double-Option field: absent = `None` (preserve
+/// stored), explicit `null` = `Some(None)` (clear), value =
+/// `Some(Some(v))` (replace). Without this, a disable-only
+/// update (`{"id": ..., "enabled": false}`) was indistinguishable
+/// from "clear everything" and wiped models/keys.
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderInput {
     pub id: String,
+    #[serde(default, deserialize_with = "double_option")]
+    pub display_name: Option<Option<String>>,
+    /// Required for a new provider; omitted on update preserves
+    /// the stored URL (disable-only updates carry no URL).
     #[serde(default)]
-    pub display_name: Option<String>,
-    pub base_url: String,
+    pub base_url: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub format: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub auth_scheme: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub auth_secret: Option<Option<String>>,
+    /// Multiple API keys for pool rotation. Omitted preserves
+    /// the stored pool; an explicit `[]` clears it.
     #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
-    pub auth_scheme: Option<String>,
-    #[serde(default)]
-    pub auth_secret: Option<String>,
-    /// Multiple API keys for pool rotation.
-    #[serde(default)]
-    pub api_keys: Vec<String>,
+    pub api_keys: Option<Vec<String>>,
     /// "round-robin" (default) or "least-loaded".
+    #[serde(default, deserialize_with = "double_option")]
+    pub key_strategy: Option<Option<String>>,
     #[serde(default)]
-    pub key_strategy: Option<String>,
+    pub headers: Option<Vec<(String, String)>>,
     #[serde(default)]
-    pub headers: Vec<(String, String)>,
+    pub models: Option<Vec<RuntimeModelInput>>,
     #[serde(default)]
-    pub models: Vec<RuntimeModelInput>,
-    #[serde(default)]
-    pub passthrough: bool,
+    pub passthrough: Option<bool>,
     /// Explicit enable/disable. Absent preserves the stored value on
     /// update (new providers default to enabled).
     #[serde(default)]
@@ -1499,6 +1524,7 @@ pub struct ProviderInput {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeModelInput {
     pub id: String,
     #[serde(default)]
@@ -1526,7 +1552,156 @@ pub struct RuntimeModelInput {
     pub quality_source: Option<String>,
 }
 
+/// Runtime-provider validation at config parity: everything the
+/// TOML loader rejects (header name/value syntax, key_strategy
+/// and auth scheme typos, duplicate/empty/whitespace model ids,
+/// unknown effort levels, tier typos, quality range, zero
+/// context/max_output) is rejected here too. The admin API used
+/// to accept all of these and fail mysteriously at request time
+/// (an invalid header name panics reqwest's builder).
+fn validate_runtime_provider(rp: &vibe_router_storage::RuntimeProvider) -> Result<(), String> {
+    if rp.id.is_empty() || rp.id.contains('/') || rp.id.chars().any(char::is_whitespace) {
+        return Err("provider id must be non-empty without `/` or whitespace".into());
+    }
+    let url = rp.base_url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    let host_ok = rest.is_some_and(|r| {
+        let host = r.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty() && !host.chars().any(char::is_whitespace)
+    });
+    if !host_ok || url.chars().any(char::is_whitespace) {
+        return Err("base_url must be a valid http:// or https:// URL with a host".into());
+    }
+    if let Some(format) = &rp.format {
+        if !format.trim().is_empty() && format.parse::<vibe_router_core::WireFormat>().is_err() {
+            return Err(format!(
+                "unknown format `{format}` (expected `openai` or `anthropic`)"
+            ));
+        }
+    }
+    if let Some(scheme) = &rp.auth_scheme {
+        let scheme = scheme.trim();
+        if scheme.is_empty() {
+            return Err("auth_scheme must not be empty (omit it or use `Bearer`)".into());
+        }
+        if !scheme.eq_ignore_ascii_case("bearer") && !vibe_router_config::valid_header_name(scheme)
+        {
+            return Err(format!(
+                "auth_scheme `{scheme}` is neither `Bearer` nor a valid header name"
+            ));
+        }
+    }
+    if let Some(strategy) = &rp.key_strategy {
+        let known = matches!(
+            strategy.trim().to_ascii_lowercase().as_str(),
+            "round-robin" | "round_robin" | "least-loaded" | "least_loaded" | "weighted"
+        );
+        if !known {
+            return Err(format!(
+                "unknown key_strategy `{strategy}` (expected `round-robin`, `least-loaded`, or `weighted`)"
+            ));
+        }
+    }
+    for (name, value) in &rp.headers {
+        if !vibe_router_config::valid_header_name(name) {
+            return Err(format!("invalid header name `{name}`"));
+        }
+        if !vibe_router_config::valid_header_value(value) {
+            return Err(format!(
+                "header `{name}` has a value that is not a valid HTTP header value"
+            ));
+        }
+    }
+    let mut seen_models = std::collections::HashSet::new();
+    for m in &rp.models {
+        if m.id.trim().is_empty() || m.id.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "model id `{}` must be non-empty without whitespace",
+                m.id
+            ));
+        }
+        if !seen_models.insert(m.id.clone()) {
+            return Err(format!("model `{}` declared twice", m.id));
+        }
+        if m.context == Some(0) {
+            return Err(format!("model `{}` context must be > 0 when set", m.id));
+        }
+        if m.max_output == Some(0) {
+            return Err(format!("model `{}` max_output must be > 0 when set", m.id));
+        }
+        if let Some(levels) = &m.effort_levels {
+            for level in levels {
+                if vibe_router_core::effort_rank(level).is_none() {
+                    return Err(format!(
+                        "model `{}` declares unknown effort level `{level}` (expected one of: {})",
+                        m.id,
+                        vibe_router_core::EFFORT_LADDER.join(", ")
+                    ));
+                }
+            }
+        }
+        if let Some(tier) = &m.tier {
+            if vibe_router_core::QualityTier::parse(tier).is_none() {
+                return Err(format!(
+                    "model `{}` declares unknown tier `{tier}` (expected `weak`, `standard`, or `strong`)",
+                    m.id
+                ));
+            }
+        }
+        if let Some(score) = m.quality_score {
+            if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+                return Err(format!(
+                    "model `{}` quality_score {score} is outside 0.0..=1.0",
+                    m.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The effective provider state echoed after a save: what is
+/// actually stored/serving, with credentials reduced to counts
+/// and the base_url userinfo redacted. The old response was
+/// `{id, status: "saved"}` even when the update had silently
+/// wiped models/keys, so the caller could not tell.
+fn provider_echo(rp: &vibe_router_storage::RuntimeProvider, enabled: bool) -> Value {
+    json!({
+        "id": rp.id,
+        "display_name": rp.display_name,
+        "base_url": vibe_router_providers::redact_proxy_url(&rp.base_url),
+        "format": rp.format,
+        "auth_scheme": rp.auth_scheme,
+        "key_count": rp.api_keys.len()
+            + usize::from(rp.auth_secret.as_deref().is_some_and(|s| !s.trim().is_empty())),
+        "key_strategy": rp.key_strategy,
+        "header_names": rp.headers.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "models": rp.models.iter().map(|m| json!({
+            "id": m.id,
+            "name": m.name,
+            "context": m.context,
+            "max_output": m.max_output,
+            "effort_levels": m.effort_levels,
+            "supports_tools": m.supports_tools,
+            "supports_vision": m.supports_vision,
+            "free": m.free,
+            "price_micros": m.price_micros,
+            "tier": m.tier,
+            "quality_score": m.quality_score,
+            "quality_source": m.quality_source,
+        })).collect::<Vec<_>>(),
+        "passthrough": rp.passthrough,
+        "enabled": enabled,
+    })
+}
+
 /// `POST /api/providers` — add or update a runtime provider.
+/// Omitted fields preserve the stored values on update (a
+/// disable-only `{"id", "enabled": false}` must not wipe
+/// models/keys); explicit values replace, explicit `null`
+/// clears the nullable ones.
 pub async fn api_provider_create(
     State(state): State<Arc<AppState>>,
     AdminJson(input): AdminJson<ProviderInput>,
@@ -1535,14 +1710,8 @@ pub async fn api_provider_create(
     if id.is_empty() {
         return bad_request("provider id is required");
     }
-    if id.contains('/') {
-        return bad_request("provider id cannot contain `/`");
-    }
-    let base_url = input.base_url.trim().to_string();
-    if base_url.is_empty()
-        || (!base_url.starts_with("http://") && !base_url.starts_with("https://"))
-    {
-        return bad_request("base_url must start with http:// or https://");
+    if id.contains('/') || id.chars().any(char::is_whitespace) {
+        return bad_request("provider id cannot contain `/` or whitespace");
     }
 
     // A runtime provider must not shadow a trusted config-file provider by id.
@@ -1557,24 +1726,20 @@ pub async fn api_provider_create(
             "provider `{id}` is declared in the config file and cannot be overridden at runtime"
         ));
     }
-    // A format typo must not silently become OpenAI (config parity).
-    if let Some(format) = input.format.as_deref() {
-        if !format.trim().is_empty() && format.parse::<vibe_router_core::WireFormat>().is_err() {
-            return bad_request(&format!(
-                "unknown format `{format}` (expected `openai` or `anthropic`)"
-            ));
-        }
-    }
 
     // Runtime secrets must be literals: `env:`/`file:` references would let an
-    // attacker exfiltrate host secrets to a chosen base_url.
-    if let Some(secret) = &input.auth_secret {
+    // attacker exfiltrate host secrets to a chosen base_url. Only
+    // newly supplied values are checked — a preserved stored pool
+    // may legitimately hold references the operator added via CLI.
+    if let Some(Some(secret)) = &input.auth_secret {
         if is_forbidden_runtime_secret(secret) {
             return bad_request("runtime providers cannot use `env:` or `file:` secret references");
         }
     }
     if input
         .api_keys
+        .as_deref()
+        .unwrap_or_default()
         .iter()
         .any(|k| is_forbidden_runtime_secret(k))
     {
@@ -1585,6 +1750,8 @@ pub async fn api_provider_create(
     // must not smuggle host secrets to a chosen base_url via a custom header.
     if input
         .headers
+        .as_deref()
+        .unwrap_or_default()
         .iter()
         .any(|(_, v)| is_forbidden_runtime_secret(v))
     {
@@ -1593,66 +1760,111 @@ pub async fn api_provider_create(
         );
     }
 
-    // SSRF guard on the upstream target.
-    if let Err(e) = validate_upstream_url(&base_url, state.allow_local_upstreams()).await {
-        return bad_request(&e);
-    }
-
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    // Re-check under the mutation lock: the enabled-preservation
-    // read, persist, and publish below are one atomic unit
-    // against other admin mutations.
+    // Re-check under the mutation lock: the preservation read,
+    // persist, and publish below are one atomic unit against
+    // other admin mutations.
     if state.registry.is_file_provider(&id) {
         return file_managed_error(format!(
             "provider `{id}` is declared in the config file and cannot be overridden at runtime"
         ));
     }
-    let rp = vibe_router_storage::RuntimeProvider {
-        id: id.clone(),
-        display_name: input.display_name.clone(),
-        base_url,
-        format: input.format.clone(),
-        auth_scheme: input.auth_scheme.clone(),
-        auth_secret: input.auth_secret.clone(),
-        api_keys: input.api_keys.clone(),
-        key_strategy: input.key_strategy.clone(),
-        headers: input.headers.clone(),
-        models: input
-            .models
-            .into_iter()
-            .map(|m| vibe_router_storage::RuntimeModel {
-                id: m.id,
-                name: m.name,
-                context: m.context,
-                max_output: m.max_output,
-                effort_levels: m.effort_levels,
-                supports_tools: m.supports_tools,
-                supports_vision: m.supports_vision,
-                free: m.free,
-                price_micros: m.price_micros,
-                tier: m.tier,
-                quality_score: m.quality_score,
-                quality_source: m.quality_source,
-            })
-            .collect(),
-        passthrough: input.passthrough,
-        enabled: input.enabled,
-        last_health_check: None,
-    };
-
-    // Effective enabled: explicit input wins, an absent field
-    // preserves the stored value (the store's upsert does the
-    // same), and a brand-new provider defaults to enabled.
-    // On storage error, refuse rather than guess `enabled`: the
-    // guess could silently re-enable a provider the operator
-    // disabled.
     let stored = match state.store.list_providers() {
         Ok(stored) => stored,
         Err(e) => return persistence_error(&e.to_string()),
     };
-    let stored_enabled = stored.iter().find(|p| p.id == id).and_then(|p| p.enabled);
+    let existing = stored.iter().find(|p| p.id == id);
+    if existing.is_none() && input.base_url.is_none() {
+        return bad_request(
+            "base_url is required for a new provider (omitting it only preserves an existing provider's URL)",
+        );
+    }
+    // Merge: omitted preserves, explicit replaces/clears.
+    let pick = |supplied: Option<Option<String>>, stored: Option<&String>| match supplied {
+        Some(v) => v,
+        None => stored.cloned(),
+    };
+    let rp = vibe_router_storage::RuntimeProvider {
+        id: id.clone(),
+        display_name: pick(
+            input.display_name.clone(),
+            existing.and_then(|p| p.display_name.as_ref()),
+        ),
+        base_url: match &input.base_url {
+            Some(url) => url.trim().to_string(),
+            None => existing.map(|p| p.base_url.clone()).unwrap_or_default(),
+        },
+        format: pick(
+            input.format.clone(),
+            existing.and_then(|p| p.format.as_ref()),
+        ),
+        auth_scheme: pick(
+            input.auth_scheme.clone(),
+            existing.and_then(|p| p.auth_scheme.as_ref()),
+        ),
+        auth_secret: pick(
+            input.auth_secret.clone(),
+            existing.and_then(|p| p.auth_secret.as_ref()),
+        ),
+        api_keys: match &input.api_keys {
+            Some(keys) => keys.clone(),
+            None => existing.map(|p| p.api_keys.clone()).unwrap_or_default(),
+        },
+        key_strategy: pick(
+            input.key_strategy.clone(),
+            existing.and_then(|p| p.key_strategy.as_ref()),
+        ),
+        headers: match &input.headers {
+            Some(headers) => headers.clone(),
+            None => existing.map(|p| p.headers.clone()).unwrap_or_default(),
+        },
+        models: match &input.models {
+            Some(models) => models
+                .iter()
+                .map(|m| vibe_router_storage::RuntimeModel {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    context: m.context,
+                    max_output: m.max_output,
+                    effort_levels: m.effort_levels.clone(),
+                    supports_tools: m.supports_tools,
+                    supports_vision: m.supports_vision,
+                    free: m.free,
+                    price_micros: m.price_micros,
+                    tier: m.tier.clone(),
+                    quality_score: m.quality_score,
+                    quality_source: m.quality_source.clone(),
+                })
+                .collect(),
+            None => existing.map(|p| p.models.clone()).unwrap_or_default(),
+        },
+        passthrough: input
+            .passthrough
+            .unwrap_or_else(|| existing.is_some_and(|p| p.passthrough)),
+        enabled: input.enabled,
+        last_health_check: None,
+    };
+    // Validate the effective merged provider at config parity.
+    if let Err(e) = validate_runtime_provider(&rp) {
+        return bad_request(&e);
+    }
+    // SSRF guard on the upstream target (only when the URL is
+    // newly supplied or the provider is new: a preserved URL was
+    // already validated when stored, and re-resolving DNS on a
+    // disable-only update could block disabling a provider
+    // whose host stopped resolving).
+    if input.base_url.is_some() {
+        if let Err(e) = validate_upstream_url(&rp.base_url, state.allow_local_upstreams()).await {
+            return bad_request(&e);
+        }
+    }
+
+    // Effective enabled: explicit input wins, an absent field
+    // preserves the stored value (the store's upsert does the
+    // same), and a brand-new provider defaults to enabled.
+    let stored_enabled = existing.and_then(|p| p.enabled);
     let enabled = input.enabled.or(stored_enabled).unwrap_or(true);
 
     // Persist first; only publish to the live registry once durable, so a
@@ -1683,7 +1895,12 @@ pub async fn api_provider_create(
     tracing::info!(provider = %id, enabled, "runtime provider saved");
     (
         StatusCode::CREATED,
-        Json(json!({"id": id, "status": "saved"})),
+        Json(json!({
+            "id": id,
+            "status": "saved",
+            "enabled": enabled,
+            "provider": provider_echo(&rp, enabled),
+        })),
     )
         .into_response()
 }
@@ -1697,10 +1914,14 @@ fn persistence_error(msg: &str) -> Response {
     )
 }
 
-/// `DELETE /api/providers/:id` — remove a runtime provider. A runtime
-/// registration shadowed by a file provider of the same id can still
-/// be deleted (the file provider keeps serving); a file-only id is
-/// rejected, it is managed in the config file.
+/// `DELETE /api/providers/:id` — remove a stored runtime
+/// provider. A stored registration shadowed by a file provider
+/// of the same id can still be deleted (the file provider keeps
+/// serving). A file-only id is 403 (config-managed); a
+/// catalog/discovery registration (live in the registry but not
+/// stored) is 409 — deleting it would only last until the next
+/// sync, and must not clear the operator's disable memory; an
+/// unknown id is 404.
 pub async fn api_provider_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1708,20 +1929,36 @@ pub async fn api_provider_delete(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    if state.registry.is_file_provider(&id) && !state.registry.runtime_provider_ids().contains(&id)
-    {
-        return file_managed_error(format!(
-            "`{id}` is declared in the config file; remove it from vibe-router.toml"
-        ));
+    let stored = match state.store.list_providers() {
+        Ok(stored) => stored,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
+    if !stored.iter().any(|p| p.id == id) {
+        if state.registry.runtime_provider_ids().contains(&id) {
+            return managed_conflict_error(format!(
+                "`{id}` is registered by the remote catalog or local discovery, not stored; \
+                 it would regenerate on the next sync — disable it via POST /api/providers \
+                 with enabled=false, or remove it from the catalog/discovery source"
+            ));
+        }
+        if state.registry.is_file_provider(&id) {
+            return file_managed_error(format!(
+                "`{id}` is declared in the config file; remove it from vibe-router.toml"
+            ));
+        }
+        return not_found_error(format!("no provider `{id}`"));
     }
     // Delete durably first: a storage failure must surface, not be
     // swallowed behind a 204 while the row resurrects on restart.
-    if let Err(e) = state.store.delete_provider(&id) {
-        return persistence_error(&e.to_string());
+    match state.store.delete_provider(&id) {
+        Ok(true) => {}
+        Ok(false) => return not_found_error(format!("no provider `{id}`")),
+        Err(e) => return persistence_error(&e.to_string()),
     }
     state.registry.remove_runtime_provider(&id);
     // The stored provider is gone, so its disable is forgotten too:
     // the id is free for catalog/discovery registration again.
+    // (Only on this stored-delete path — never for a 409 above.)
     state.registry.set_provider_disabled(&id, false);
     // A removed provider's declared prices stop pricing with it.
     state.refresh_declared_rates();
@@ -1739,22 +1976,29 @@ fn combo_json(
     combo: &vibe_router_core::Combo,
     auto_combos: &std::collections::HashSet<String>,
 ) -> Value {
-    let auto = auto_combos.contains(&combo.name)
-        && !registry.is_file_combo(&combo.name)
-        && !registry.runtime_combo_names().contains(&combo.name);
+    let is_runtime = registry.runtime_combo_names().contains(&combo.name);
+    let is_file = registry.is_file_combo(&combo.name);
+    let auto = auto_combos.contains(&combo.name) && !is_file && !is_runtime;
+    // Origin is what actually serves: a runtime combo shadowing
+    // a file combo reports origin "runtime" with
+    // `shadowed_file: true` (the old payload said from_file=true
+    // and origin="runtime" simultaneously, and the dashboard
+    // hid its delete button — deleting the runtime shadow is
+    // exactly how the file combo is restored).
     json!({
         "name": combo.name,
         "description": combo.description,
         "models": combo.models,
-        "from_file": registry.is_file_combo(&combo.name),
+        "from_file": is_file && !is_runtime && !auto,
         "auto": auto,
         "origin": if auto {
             "auto"
-        } else if registry.is_file_combo(&combo.name) {
-            "file"
-        } else {
+        } else if is_runtime {
             "runtime"
+        } else {
+            "file"
         },
+        "shadowed_file": is_runtime && is_file,
     })
 }
 
@@ -1778,6 +2022,7 @@ pub async fn api_combos(State(state): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComboInput {
     pub name: String,
     #[serde(default)]
@@ -1840,14 +2085,28 @@ pub async fn api_combo_create(
     });
     state.cache.purge();
     tracing::info!(combo = %name, "runtime combo saved");
-    (StatusCode::CREATED, Json(json!({"name": name}))).into_response()
+    // Echo the effective state, including whether this runtime
+    // combo shadows a file combo of the same name.
+    let shadowed_file = registry.is_file_combo(&name);
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "name": name,
+            "description": input.description,
+            "models": input.models,
+            "origin": "runtime",
+            "shadowed_file": shadowed_file,
+        })),
+    )
+        .into_response()
 }
 
-/// `DELETE /api/combos/:name` — remove a runtime combo. A file-only
-/// combo is not deletable here (403, like providers): it lives in the
-/// TOML, and deleting from disk-config via an API would fight the
-/// file watcher. A runtime shadow of a file combo deletes normally,
-/// restoring the file combo.
+/// `DELETE /api/combos/:name` — remove a stored runtime combo.
+/// A runtime shadow of a file combo deletes normally, restoring
+/// the file combo. A file-only combo is 403 (config-managed);
+/// an auto-generated or catalog (`daily-free`) combo is 409 —
+/// it would regenerate on the next rebuild/sync; an unknown
+/// name is 404. (All three used to answer 204.)
 pub async fn api_combo_delete(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -1855,22 +2114,41 @@ pub async fn api_combo_delete(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    if state.registry.is_file_combo(&name) && !state.registry.runtime_combo_names().contains(&name)
-    {
-        return file_managed_error(format!(
-            "`{name}` is declared in the config file; remove it from vibe-router.toml"
-        ));
+    let stored = match state.store.list_combos() {
+        Ok(stored) => stored,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
+    if !stored.iter().any(|c| c.name == name) {
+        if state.registry.auto_combo_names().contains(&name) {
+            return managed_conflict_error(format!(
+                "`{name}` is a generated auto-combo; it regenerates from same-model \
+                 providers — disable server.auto_combos or shadow it with a runtime combo"
+            ));
+        }
+        if state.registry.runtime_combo_names().contains(&name) {
+            return managed_conflict_error(format!(
+                "`{name}` is managed by the remote catalog, not stored; \
+                 it would regenerate on the next catalog sync"
+            ));
+        }
+        if state.registry.is_file_combo(&name) {
+            return file_managed_error(format!(
+                "`{name}` is declared in the config file; remove it from vibe-router.toml"
+            ));
+        }
+        return not_found_error(format!("no combo `{name}`"));
     }
     // Durable delete first, like providers: on storage failure the
     // combo stays live and the error surfaces.
     match state.store.delete_combo(&name) {
-        Ok(_) => {
+        Ok(true) => {
             state.registry.remove_runtime_combo(&name);
             // Routing changed: drop cached answers so a deleted combo
             // stops serving.
             state.cache.purge();
             StatusCode::NO_CONTENT.into_response()
         }
+        Ok(false) => not_found_error(format!("no combo `{name}`")),
         Err(e) => persistence_error(&e.to_string()),
     }
 }
@@ -1892,6 +2170,30 @@ fn file_managed_error(message: String) -> Response {
         &message,
         "permission_error",
         "file_managed",
+    )
+}
+
+/// DELETE of something that does not exist: 404, not a 204 that
+/// claims a deletion happened.
+fn not_found_error(message: String) -> Response {
+    admin_error(
+        StatusCode::NOT_FOUND,
+        &message,
+        "not_found_error",
+        "not_found",
+    )
+}
+
+/// DELETE of something owned by a generator/feed (auto-combo,
+/// catalog, discovery): 409 with the reason — it would simply
+/// regenerate, and pretending otherwise (204 + removing the
+/// live registration + clearing disable memory) was the bug.
+fn managed_conflict_error(message: String) -> Response {
+    admin_error(
+        StatusCode::CONFLICT,
+        &message,
+        "conflict_error",
+        "managed_elsewhere",
     )
 }
 
@@ -1938,8 +2240,7 @@ pub async fn api_usage_recent(
 
 /// `GET /api/usage/totals`
 pub async fn api_usage_totals(State(state): State<Arc<AppState>>) -> Response {
-    state.sqlite.flush().await;
-    match state.store.totals() {
+    match state.totals_cached().await {
         Ok(t) => Json(json!({
             "requests": t.requests,
             "succeeded": t.succeeded,
@@ -1949,19 +2250,18 @@ pub async fn api_usage_totals(State(state): State<Arc<AppState>>) -> Response {
             "estimated_usage_rows": t.estimated_usage_rows,
         }))
         .into_response(),
-        Err(e) => persistence_error(&e.to_string()),
+        Err(e) => persistence_error(&e),
     }
 }
 
 /// `GET /api/costs` — cost breakdown and usage metrics (including p50/p95/p99 latency).
 pub async fn api_costs(State(state): State<Arc<AppState>>) -> Response {
-    let breakdown = match state.backend.get_cost_breakdown().await {
-        Ok(breakdown) => breakdown,
-        Err(e) => return persistence_error(&e.to_string()),
-    };
-    let metrics = match state.backend.get_usage_metrics().await {
-        Ok(metrics) => metrics,
-        Err(e) => return persistence_error(&e.to_string()),
+    // TTL-cached (10s) + single-flight: breakdown+metrics scan
+    // all usage rows (~307ms CPU/poll at 100k rows) and the
+    // dashboard polls every 5s.
+    let (breakdown, metrics) = match state.costs_cached().await {
+        Ok(pair) => pair,
+        Err(e) => return persistence_error(&e),
     };
     Json(json!({
         "breakdown": breakdown,
@@ -2010,6 +2310,7 @@ pub async fn api_aliases_list(State(state): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AliasInput {
     pub alias: String,
     pub target: String,
@@ -2064,12 +2365,24 @@ pub async fn api_alias_delete(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    if let Err(e) = state.backend.delete_alias(&alias).await {
-        return persistence_error(&e.to_string());
+    match state.backend.delete_alias(&alias).await {
+        Ok(true) => {
+            state.registry.remove_alias(&alias);
+            state.cache.purge();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => {
+            if state.registry.aliases().contains_key(&alias) {
+                managed_conflict_error(format!(
+                    "alias `{alias}` is registered by the remote catalog, not stored; \
+                     it would regenerate on the next catalog sync"
+                ))
+            } else {
+                not_found_error(format!("no alias `{alias}`"))
+            }
+        }
+        Err(e) => persistence_error(&e.to_string()),
     }
-    state.registry.remove_alias(&alias);
-    state.cache.purge();
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// `GET /api/proxies` — list all registered tagged proxies.
@@ -2090,22 +2403,19 @@ pub async fn api_proxies_list(State(state): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyInput {
     pub id: String,
     pub url: String,
     pub tag: String,
-    #[serde(default = "default_proxy_enabled")]
-    pub enabled: bool,
-    #[serde(default = "default_proxy_weight")]
-    pub weight: u32,
-}
-
-fn default_proxy_enabled() -> bool {
-    true
-}
-
-fn default_proxy_weight() -> u32 {
-    1
+    /// Omitted preserves the stored flag on update (new proxies
+    /// default to enabled) instead of silently re-enabling.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Omitted preserves the stored weight (new proxies: 1).
+    /// An explicit 0 is rejected, not clamped to 1.
+    #[serde(default)]
+    pub weight: Option<u32>,
 }
 
 /// `POST /api/proxies` — register a tagged proxy.
@@ -2125,16 +2435,27 @@ pub async fn api_proxy_create(
     if let Err(e) = validate_upstream_url(&url, state.allow_local_upstreams()).await {
         return bad_request(&e);
     }
+    if input.weight == Some(0) {
+        return bad_request("proxy weight must be >= 1");
+    }
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
+    let existing = match state.backend.get_proxies().await {
+        Ok(proxies) => proxies.into_iter().find(|p| p.id == id),
+        Err(e) => return persistence_error(&e.to_string()),
+    };
     let proxy = vibe_router_providers::ProxyEntry {
         id: id.clone(),
         url,
         tag,
-        enabled: input.enabled,
-        weight: input.weight.max(1),
+        enabled: input
+            .enabled
+            .unwrap_or_else(|| existing.as_ref().is_none_or(|p| p.enabled)),
+        weight: input
+            .weight
+            .unwrap_or_else(|| existing.as_ref().map_or(1, |p| p.weight)),
     };
-    // Serialize admin mutations across validate+persist+publish
-    // (see AppState::admin_mutations).
-    let _mutation = state.admin_mutations.lock().await;
     let record = crate::state::proxy_record_from_entry(&proxy);
     if let Err(e) = state.backend.save_proxy(&record).await {
         return persistence_error(&e.to_string());
@@ -2153,11 +2474,23 @@ pub async fn api_proxy_delete(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    if let Err(e) = state.backend.delete_proxy(&id).await {
-        return persistence_error(&e.to_string());
+    match state.backend.delete_proxy(&id).await {
+        Ok(true) => {
+            state.registry.proxies().remove(&id);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => {
+            if state.registry.proxies().list().iter().any(|p| p.id == id) {
+                managed_conflict_error(format!(
+                    "proxy `{id}` was auto-discovered, not stored; \
+                     it would reappear while its source is present"
+                ))
+            } else {
+                not_found_error(format!("no proxy `{id}`"))
+            }
+        }
+        Err(e) => persistence_error(&e.to_string()),
     }
-    state.registry.proxies().remove(&id);
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// `GET /api/relay/worker.js` — Cloudflare Worker reverse-proxy script.
@@ -2325,7 +2658,7 @@ mod storage_error_tests {
         Err(StorageError::Backend("stub storage down".into()))
     }
 
-    struct FailingBackend;
+    pub(super) struct FailingBackend;
     #[async_trait]
     impl vibe_router_storage::StorageBackend for FailingBackend {
         async fn get_providers(&self) -> BackendResult<Vec<Provider>> {
@@ -2390,7 +2723,7 @@ mod storage_error_tests {
         }
     }
 
-    struct FailingStore;
+    pub(super) struct FailingStore;
     impl UsageStore for FailingStore {
         fn append(&self, _r: UsageRecord) {}
         fn recent(&self, _l: u32) -> StorageResult<Vec<StoredUsage>> {
@@ -2467,5 +2800,364 @@ mod storage_error_tests {
     async fn record_usage_failure_is_unknown_cost_not_zero() {
         let state = failing_state().await;
         assert_eq!(state.record_usage(UsageRecord::default()).await, None);
+    }
+}
+
+#[cfg(test)]
+mod batch3_tests {
+    use super::*;
+
+    async fn state_from(toml: &str) -> Arc<AppState> {
+        let cfg = vibe_router_config::AppConfig::parse_str(toml).expect("fixture config");
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    const EMPTY: &str = "[storage]\nsqlite_path = \"\"\n";
+
+    #[test]
+    fn admin_inputs_deny_unknown_fields() {
+        // A typo'd field used to be silently dropped while the
+        // create reported success with defaults.
+        assert!(serde_json::from_value::<ProviderInput>(
+            json!({"id": "p", "base_url": "https://x.test", "modells": []})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<ComboInput>(
+            json!({"name": "c", "models": ["a/b"], "model": []})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<AliasInput>(
+            json!({"alias": "a", "target": "b", "targte": "c"})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<ProxyInput>(
+            json!({"id": "p", "url": "https://x.test", "tag": "direct", "weigth": 2})
+        )
+        .is_err());
+        // Nested model inputs too.
+        assert!(serde_json::from_value::<ProviderInput>(json!({
+            "id": "p", "base_url": "https://x.test",
+            "models": [{"id": "m", "contex": 10}]
+        }))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_create_validation_parity_with_config() {
+        let state = state_from(EMPTY).await;
+        let cases: Vec<Value> = vec![
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "headers": [["bad header", "v"]]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "headers": [["x-a", "a\u{1}b"]]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "key_strategy": "roundrobin"}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "auth_scheme": "bad header!"}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "models": [{"id": ""}]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "models": [{"id": "m"}, {"id": "m"}]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "models": [{"id": "my model"}]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "models": [{"id": "m", "effort_levels": ["turbo"]}]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "models": [{"id": "m", "tier": "strongg"}]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "models": [{"id": "m", "quality_score": 1.7}]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "models": [{"id": "m", "context": 0}]}),
+            json!({"id": "p", "base_url": "not a url"}),
+            json!({"id": "new-provider"}),
+        ];
+        for case in cases {
+            let input: ProviderInput = serde_json::from_value(case.clone()).unwrap();
+            let resp = api_provider_create(State(state.clone()), AdminJson(input)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_only_update_preserves_models_and_keys() {
+        let state = state_from(EMPTY).await;
+        let create: ProviderInput = serde_json::from_value(json!({
+            "id": "dyn",
+            "base_url": "https://user:pass@93.184.216.34/v1",
+            "api_keys": ["sk-one", "sk-two"],
+            "models": [{"id": "m1", "name": "Model One", "context": 1000}]
+        }))
+        .unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(create)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        // Effective state echoed, credentials redacted/counted.
+        assert_eq!(body["provider"]["key_count"], 2);
+        assert_eq!(body["provider"]["models"][0]["id"], "m1");
+        assert!(
+            !body.to_string().contains("pass@"),
+            "userinfo redacted in echo: {body}"
+        );
+        assert!(!body.to_string().contains("sk-one"), "keys never echoed");
+
+        // Disable-only update: no base_url/models/keys supplied.
+        let disable: ProviderInput =
+            serde_json::from_value(json!({"id": "dyn", "enabled": false})).unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(disable)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        assert_eq!(body["enabled"], false);
+        assert_eq!(
+            body["provider"]["models"][0]["id"], "m1",
+            "models preserved: {body}"
+        );
+        assert_eq!(body["provider"]["key_count"], 2, "keys preserved");
+        let stored = state.store.list_providers().unwrap();
+        let rp = stored.iter().find(|p| p.id == "dyn").unwrap();
+        assert_eq!(rp.models.len(), 1);
+        assert_eq!(rp.api_keys.len(), 2);
+        assert_eq!(rp.enabled, Some(false));
+        assert!(
+            state.registry.provider("dyn").is_none(),
+            "disabled: not serving"
+        );
+
+        // Explicit empty models clears (distinguishable from omitted).
+        let clear: ProviderInput =
+            serde_json::from_value(json!({"id": "dyn", "models": [], "enabled": true})).unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(clear)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let stored = state.store.list_providers().unwrap();
+        assert!(stored
+            .iter()
+            .find(|p| p.id == "dyn")
+            .unwrap()
+            .models
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_honesty_404_409_and_disable_memory() {
+        let state = state_from(EMPTY).await;
+        // Nonexistent: 404 across the admin surface.
+        assert_eq!(
+            api_provider_delete(State(state.clone()), Path("nope".into()))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api_combo_delete(State(state.clone()), Path("nope".into()))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api_alias_delete(State(state.clone()), Path("nope".into()))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api_proxy_delete(State(state.clone()), Path("nope".into()))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Catalog/discovery-owned provider: live in registry, not
+        // stored. 409, registration untouched, disable memory kept.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[[providers]]\nid = \"cat\"\nbase_url = \"https://93.184.216.34/v1\"\n",
+        )
+        .unwrap();
+        state
+            .registry
+            .set_runtime_provider(vibe_router_providers::build_provider(&cfg.providers[0]));
+        state.registry.set_provider_disabled("cat", true);
+        let resp = api_provider_delete(State(state.clone()), Path("cat".into())).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(
+            state.registry.is_provider_disabled("cat"),
+            "409 delete must not clear disable memory"
+        );
+        assert!(
+            state
+                .registry
+                .runtime_provider_ids()
+                .contains(&"cat".to_string()),
+            "409 delete must not remove the registration"
+        );
+
+        // Catalog combo (daily-free shape): runtime layer, not stored.
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "daily-free",
+                vec!["cat/m".into()],
+            ));
+        assert_eq!(
+            api_combo_delete(State(state.clone()), Path("daily-free".into()))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // Catalog alias: registry-only.
+        state.registry.set_alias("free", "daily-free");
+        assert_eq!(
+            api_alias_delete(State(state.clone()), Path("free".into()))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn shadow_combo_origin_is_truthful() {
+        let state = state_from(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m\"]\n",
+        )
+        .await;
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new("chain", vec!["p/m".into()]));
+        let resp = api_combos(State(state.clone())).await;
+        let body = body_json(resp).await;
+        let chain = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "chain")
+            .unwrap();
+        assert_eq!(chain["origin"], "runtime");
+        assert_eq!(chain["shadowed_file"], true);
+        assert_eq!(chain["from_file"], false);
+    }
+
+    #[tokio::test]
+    async fn base_url_userinfo_redacted_on_status_and_providers() {
+        let state = state_from(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://user:secretpass@93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"Em\"\n",
+        )
+        .await;
+        for resp in [
+            api_status(State(state.clone())).await,
+            api_providers(State(state.clone())).await,
+        ] {
+            let body = body_json(resp).await;
+            assert!(
+                !body.to_string().contains("secretpass"),
+                "userinfo must not echo: {body}"
+            );
+            assert!(body.to_string().contains("***@"), "{body}");
+        }
+        // models_tracked counts registry models.
+        let body = body_json(api_status(State(state.clone())).await).await;
+        assert_eq!(body["models_tracked"], 1);
+    }
+
+    #[tokio::test]
+    async fn models_created_stable_and_name_surfaced() {
+        let state = state_from(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"Em Model\"\n",
+        )
+        .await;
+        let first =
+            body_json(models(State(state.clone()), axum::http::HeaderMap::new()).await).await;
+        let second =
+            body_json(models(State(state.clone()), axum::http::HeaderMap::new()).await).await;
+        assert_eq!(first["data"][0]["created"], second["data"][0]["created"]);
+        assert_eq!(
+            first["data"][0]["created"].as_u64().unwrap(),
+            state.started_at_unix
+        );
+        assert_eq!(first["data"][0]["name"], "Em Model");
+    }
+
+    #[tokio::test]
+    async fn assignment_empty_registry_invents_no_default_model() {
+        let state = state_from(EMPTY).await;
+        let resp =
+            crate::assignment::get_assignment(State(state.clone()), axum::http::HeaderMap::new())
+                .await;
+        let body = body_json(resp).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert!(body["roles"][role]["model"].is_null(), "{role}: {body}");
+            assert_eq!(body["roles"][role]["status"], "unavailable", "{role}");
+            assert!(body["roles"][role]["context_window"].is_null(), "{role}");
+        }
+        assert_eq!(body["offline_fallback_recommended"], true);
+    }
+
+    #[tokio::test]
+    async fn assignment_context_default_is_marked() {
+        let state = state_from(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"Em\"\n",
+        )
+        .await;
+        let resp =
+            crate::assignment::get_assignment(State(state.clone()), axum::http::HeaderMap::new())
+                .await;
+        let body = body_json(resp).await;
+        assert_eq!(body["roles"]["boss"]["model"], "p/m");
+        assert_eq!(body["roles"]["boss"]["name"], "Em");
+        assert_eq!(body["roles"]["boss"]["context_window"], 131072);
+        assert_eq!(body["roles"]["boss"]["context_window_defaulted"], true);
+        assert_eq!(body["roles"]["code"]["context_window_defaulted"], true);
+    }
+
+    #[tokio::test]
+    async fn aggregates_costs_totals_are_ttl_cached() {
+        // Fill each cache, then break storage: within the TTL the
+        // cached answer must still serve (proving no rescan).
+        let mut state = AppState::build(
+            &vibe_router_config::AppConfig::parse_str(EMPTY).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let aggregates = state.model_aggregates_cached().await.unwrap();
+        assert!(aggregates.is_empty());
+        let _ = state.costs_cached().await.unwrap();
+        let _ = state.totals_cached().await.unwrap();
+        state.backend = Arc::new(super::storage_error_tests::FailingBackend);
+        state.store = Arc::new(super::storage_error_tests::FailingStore);
+        let state = Arc::new(state);
+        assert!(
+            state.model_aggregates_cached().await.is_ok(),
+            "aggregates cached"
+        );
+        assert!(state.costs_cached().await.is_ok(), "costs cached");
+        assert!(state.totals_cached().await.is_ok(), "totals cached");
+    }
+
+    #[test]
+    fn auth_keys_trimmed_like_cli() {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.server.api_keys = vec!["  sk-spaced  ".into()];
+        cfg.server.admin_keys = vec!["\tsk-admin ".into()];
+        let auth = crate::state::Auth::from_config(&cfg).unwrap();
+        assert!(auth.verify(Some("sk-spaced")));
+        let admin = crate::state::Auth::from_admin_config(&cfg)
+            .unwrap()
+            .unwrap();
+        assert!(admin.verify(Some("sk-admin")));
     }
 }

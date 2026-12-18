@@ -1307,6 +1307,7 @@ impl ModelRegistry for Registry {
                 let info = ModelInfo {
                     id: format!("{}/{}", p.id, m.id),
                     owned_by: p.id.clone(),
+                    name: m.name.clone(),
                     effort_levels: m.effort_levels.clone(),
                     models: None,
                     context_length: m.context,
@@ -1346,6 +1347,7 @@ impl ModelRegistry for Registry {
             out.push(ModelInfo {
                 id: c.name.clone(),
                 owned_by: "combo".to_string(),
+                name: None,
                 effort_levels: None,
                 models: Some(c.models.clone()),
                 context_length: combo_min(members.iter().map(|m| m.and_then(|i| i.context_length))),

@@ -426,6 +426,10 @@ async fn models_stated_latency_advertised_until_measured_wins_e2e() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
+    // Aggregates are TTL-cached (45s) for /v1/models; drop the
+    // cache so this test observes the measured block now rather
+    // than after the TTL. The TTL itself is unit-tested.
+    state.invalidate_aggregates_cache().await;
     let v: serde_json::Value = c
         .get(format!("{base}/v1/models"))
         .send()

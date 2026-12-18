@@ -204,7 +204,7 @@ async function loadStatus() {
 
     $("stat-tokens-prompt").textContent = fmtTokens(prompt);
     $("stat-tokens-completion").textContent = fmtTokens(comp);
-    $("stat-tokens-reported-total").textContent = `${fmtTokens(totalReported)} total reported`;
+    $("stat-tokens-reported-total").textContent = `${fmtTokens(totalReported)} total recorded`;
     $("stat-estimated-rows").textContent = `${estRows} requests`;
 
     const ratio = totals.requests > 0 ? Math.round((estRows / totals.requests) * 100) : 0;
@@ -218,9 +218,29 @@ async function loadStatus() {
       $("stat-total-spend").textContent = fmtUsd(totalMicros);
       $("stat-avg-latency").textContent = `${m.avg_latency_ms || 0} ms`;
       $("stat-percentiles").textContent = `${m.p50_latency_ms || 0} / ${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms`;
+      const unpriced = costsData.breakdown?.unpriced_rows || 0;
+      const unpricedBadge = $("unpriced-badge");
+      unpricedBadge.hidden = unpriced === 0;
+      if (unpriced > 0) {
+        unpricedBadge.textContent = `${unpriced} unpriced requests — spend understated`;
+      }
+    } else {
+      // Fetch failure is "unavailable", never $0 / 0ms: the old
+      // code left the initial zeros standing, indistinguishable
+      // from a fresh install with no spend.
+      $("stat-total-spend").textContent = "unavailable";
+      $("stat-avg-latency").textContent = "unavailable";
+      $("stat-percentiles").textContent = "unavailable";
+      const unpricedBadge = $("unpriced-badge");
+      unpricedBadge.hidden = false;
+      unpricedBadge.textContent = "costs unavailable";
     }
 
-    if (healthData && healthData.circuits) {
+    if (!healthData || !healthData.circuits) {
+      const circuitBadge = $("circuit-summary-badge");
+      circuitBadge.textContent = "Circuits unavailable";
+      circuitBadge.className = "badge err";
+    } else if (healthData && healthData.circuits) {
       const openCount = healthData.circuits.filter((c) => c.state === "open").length;
       const circuitBadge = $("circuit-summary-badge");
       if (openCount > 0) {
@@ -252,6 +272,19 @@ async function loadStatus() {
       circuitBadge.textContent = "Status unavailable (stale)";
       circuitBadge.className = "badge err";
     }
+    // Every card fed by this fetch reads "unavailable", not the
+    // initial 0 / $0.0000 placeholders (which look like a fresh
+    // install). A later successful poll overwrites them.
+    for (const id of [
+      "stat-requests", "stat-ok", "stat-fail", "stat-auth",
+      "stat-tokens-prompt", "stat-tokens-completion",
+      "stat-tokens-reported-total", "stat-estimated-rows",
+      "stat-total-spend", "stat-avg-latency", "stat-percentiles",
+      "stat-cache-rate", "stat-cache-count", "stat-cache-mem",
+    ]) {
+      const node = $(id);
+      if (node) node.textContent = "unavailable";
+    }
   }
 }
 
@@ -262,22 +295,38 @@ function renderRoleCard(roleKey, roleData) {
 
   const header = el("div", "role-header");
   header.appendChild(el("span", "role-title", roleKey));
-  const status = roleData.status || "ready";
+  const status = roleData.status || "unavailable";
   const statusCls =
     status === "ready" ? "ok" : status === "cooling" ? "cooling" : status === "rate_limited" ? "rate_limited" : "";
   header.appendChild(badge(status === "rate_limited" ? "rate limited" : status, statusCls));
   card.appendChild(header);
 
   const modelWrap = el("div");
-  const model = String(roleData.model || "");
-  const isVr = model.startsWith("VIBE_ROUTER_") || model.startsWith("VR_");
-  modelWrap.appendChild(el("span", isVr ? "badge badge-vibe-router-combo" : "role-model", model));
+  const model = roleData.model ? String(roleData.model) : "";
+  if (!model) {
+    modelWrap.appendChild(el("span", "muted", "(no model assigned)"));
+  } else {
+    const isVr = model.startsWith("VIBE_ROUTER_") || model.startsWith("VR_");
+    modelWrap.appendChild(el("span", isVr ? "badge badge-vibe-router-combo" : "role-model", model));
+    if (roleData.name) {
+      modelWrap.appendChild(document.createTextNode(" "));
+      modelWrap.appendChild(el("span", "muted font-xs", roleData.name));
+    }
+  }
   card.appendChild(modelWrap);
 
   const meta = el("div", "role-meta");
   meta.appendChild(badge(roleData.class || "generic", "role-class-badge"));
   if (roleData.context_window) {
-    meta.appendChild(badge(`${fmtTokens(roleData.context_window)} ctx`, "role-class-badge"));
+    meta.appendChild(
+      badge(
+        `${fmtTokens(roleData.context_window)} ctx${roleData.context_window_defaulted ? " (default)" : ""}`,
+        "role-class-badge",
+        roleData.context_window_defaulted
+          ? "Default figure — the model's actual context window is unknown"
+          : undefined
+      )
+    );
   }
   if (roleData.recommended_ticket_size) {
     meta.appendChild(badge(`Ticket ${roleData.recommended_ticket_size}`, "role-class-badge"));
@@ -328,7 +377,7 @@ async function loadProviders() {
   try {
     const [providers, healthData] = await Promise.all([
       api("/api/providers"),
-      api("/api/health").catch(() => ({ circuits: [] })),
+      api("/api/health").catch(() => null),
     ]);
 
     $("providers-count").textContent = `${providers.length} providers`;
@@ -343,15 +392,25 @@ async function loadProviders() {
       const tr = el("tr");
 
       const modelsCell = td("");
+      if (p.enabled === false) {
+        modelsCell.appendChild(badge("disabled", "err", "Stored but not serving"));
+        modelsCell.appendChild(document.createTextNode(" "));
+      }
       if (p.models.length > 0) {
         for (const m of p.models) {
-          const h = m.health || "ready";
+          const h = m.health || "unknown";
           const badgeCls = h === "healthy" ? "ok" : h === "cooling" ? "cooling" : h === "rate_limited" ? "rate_limited" : "";
           modelsCell.appendChild(badge(m.id, badgeCls, `status: ${h}`));
           modelsCell.appendChild(document.createTextNode(" "));
         }
       } else {
-        modelsCell.appendChild(el("span", "muted font-xs", "(passthrough all)"));
+        modelsCell.appendChild(
+          el(
+            "span",
+            "muted font-xs",
+            p.passthrough ? "(passthrough all)" : "(no models declared)"
+          )
+        );
       }
 
       const originCell = td("");
@@ -366,13 +425,19 @@ async function loadProviders() {
       );
 
       const circuit = circuitMap[p.id];
-      const circuitState = circuit ? circuit.state : "closed";
+      // No health data (fetch failed) or no circuit entry is
+      // "unknown", never a fabricated "closed (healthy)".
+      const circuitState = !healthData ? "unknown" : circuit ? circuit.state : "unknown";
       const circuitBadge =
-        circuitState === "open"
-          ? badge("circuit open", "err", "Circuit OPEN (5xx tripped)")
-          : circuitState === "half-open"
-            ? badge("circuit half-open", "warn", "Circuit HALF-OPEN (probing)")
-            : badge("circuit closed", "ok", "Circuit CLOSED (healthy)");
+        p.enabled === false
+          ? badge("not serving", "", "Provider disabled")
+          : circuitState === "open"
+            ? badge("circuit open", "err", "Circuit OPEN (5xx tripped)")
+            : circuitState === "half-open"
+              ? badge("circuit half-open", "warn", "Circuit HALF-OPEN (probing)")
+              : circuitState === "closed"
+                ? badge("circuit closed", "ok", "Circuit CLOSED (healthy)")
+                : badge("circuit unknown", "", "No health data");
 
       tr.appendChild(td("mono font-bold", p.id));
       tr.appendChild(td("mono muted font-xs", p.base_url));
@@ -383,6 +448,10 @@ async function loadProviders() {
     }
   } catch (e) {
     console.error("Failed to load providers:", e);
+    $("providers-count").textContent = "unavailable";
+    const note = $("provider-note");
+    note.hidden = false;
+    note.textContent = `Could not load providers: ${e.message}`;
   }
 }
 
@@ -413,12 +482,17 @@ async function loadCombos() {
       div.appendChild(el("span", "name", c.name));
       if (isAuto) div.appendChild(badge("AUTO", "badge-vibe-router-combo", "Generated auto-combo"));
       div.appendChild(
-        c.from_file
+        c.origin === "file" || (c.from_file && !c.shadowed_file)
           ? badge("file", "", "Declared in vibe-router.toml")
           : isAuto
             ? badge("generated", "", "Generated from same-model providers")
             : badge("runtime", "ok", "Authored in runtime")
       );
+      if (c.shadowed_file) {
+        div.appendChild(
+          badge("shadows file", "warn", "Runtime combo shadows the file combo of the same name; deleting it restores the file combo")
+        );
+      }
       div.appendChild(el("span", "chain", c.models.join(" → ")));
 
       const actions = el("span", "actions");
@@ -431,15 +505,21 @@ async function loadCombos() {
       });
       actions.appendChild(testBtn);
 
-      // No delete for file combos (config-managed) or generated
-      // auto-combos (they would simply regenerate).
-      if (!c.from_file && !isAuto) {
+      // Delete only for runtime combos (including one shadowing
+      // a file combo — deleting it restores the file version).
+      // File combos are config-managed; auto/catalog combos
+      // would simply regenerate.
+      if (c.origin === "runtime" && !isAuto) {
         const delBtn = el("button", "btn-del danger", "Delete");
         delBtn.dataset.name = c.name;
         delBtn.addEventListener("click", async () => {
           if (!confirm(`Delete runtime combo "${c.name}"?`)) return;
-          await api(`/api/combos/${encodeURIComponent(c.name)}`, { method: "DELETE" });
-          loadCombos();
+          try {
+            await api(`/api/combos/${encodeURIComponent(c.name)}`, { method: "DELETE" });
+            loadCombos();
+          } catch (e) {
+            alert(`Delete failed: ${e.message}`);
+          }
         });
         actions.appendChild(delBtn);
       }
@@ -501,8 +581,12 @@ async function loadAliases() {
       delBtn.dataset.alias = key;
       delBtn.addEventListener("click", async () => {
         if (!confirm(`Delete alias "${key}"?`)) return;
-        await api(`/api/aliases/${encodeURIComponent(key)}`, { method: "DELETE" });
-        loadAliases();
+        try {
+          await api(`/api/aliases/${encodeURIComponent(key)}`, { method: "DELETE" });
+          loadAliases();
+        } catch (e) {
+          alert(`Delete failed: ${e.message}`);
+        }
       });
       actionCell.appendChild(delBtn);
       tr.appendChild(actionCell);
@@ -511,7 +595,7 @@ async function loadAliases() {
   } catch (e) {
     console.error("Failed to load aliases:", e);
   }
-});
+}
 
 $("alias-save")?.addEventListener("click", async () => {
   const msg = $("alias-message");
@@ -562,8 +646,12 @@ async function loadProxies() {
       delBtn.dataset.id = p.id;
       delBtn.addEventListener("click", async () => {
         if (!confirm(`Remove proxy "${p.id}"?`)) return;
-        await api(`/api/proxies/${encodeURIComponent(p.id)}`, { method: "DELETE" });
-        loadProxies();
+        try {
+          await api(`/api/proxies/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+          loadProxies();
+        } catch (e) {
+          alert(`Delete failed: ${e.message}`);
+        }
       });
       actionCell.appendChild(delBtn);
       tr.appendChild(actionCell);
@@ -572,7 +660,7 @@ async function loadProxies() {
   } catch (e) {
     console.error("Failed to load proxies:", e);
   }
-});
+}
 
 $("proxy-save")?.addEventListener("click", async () => {
   const msg = $("proxy-message");
@@ -607,13 +695,18 @@ $("btn-copy-worker-script")?.addEventListener("click", async () => {
   const btn = $("btn-copy-worker-script");
   try {
     const resp = await authFetch("/api/relay/worker.js");
+    if (!resp.ok) {
+      // Never copy an error envelope to the clipboard as if it
+      // were the worker script.
+      throw new Error(`server returned ${resp.status}`);
+    }
     const script = await resp.text();
     await navigator.clipboard.writeText(script);
     const orig = btn.textContent;
     btn.textContent = "✓ Copied to Clipboard!";
     setTimeout(() => { btn.textContent = orig; }, 2500);
   } catch (e) {
-    alert("Could not copy script directly. Open /api/relay/worker.js in your browser.");
+    alert(`Could not copy script: ${e.message}. Open /api/relay/worker.js in your browser.`);
   }
 });
 
@@ -645,8 +738,21 @@ async function loadCosts() {
     };
     fillSpend("costs-provider-rows", b.by_provider);
     fillSpend("costs-model-rows", b.by_model);
+    const unpriced = b.unpriced_rows || 0;
+    const note = $("costs-unpriced-note");
+    note.hidden = unpriced === 0;
+    if (unpriced > 0) {
+      note.textContent = `Warning: ${unpriced} requests were served without a declared pricing rate — total spend is understated.`;
+    }
   } catch (e) {
     console.error("Failed to load costs:", e);
+    $("costs-total-spend").textContent = "unavailable";
+    $("costs-avg-lat").textContent = "unavailable";
+    $("costs-p50").textContent = "unavailable";
+    $("costs-p95-p99").textContent = "unavailable";
+    const note = $("costs-unpriced-note");
+    note.hidden = false;
+    note.textContent = `Could not load costs: ${e.message}`;
   }
 }
 

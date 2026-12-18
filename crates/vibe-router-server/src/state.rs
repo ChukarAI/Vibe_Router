@@ -28,7 +28,8 @@ use vibe_router_health::HealthState;
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyTag, Registry};
 use vibe_router_routing::{BudgetGate, Policy, Router};
 use vibe_router_storage::{
-    ModelUsageAggregate, ProxyRecord, Rates, SqliteStore, StorageBackend, Store, UsageRecord,
+    CostBreakdown, ModelUsageAggregate, ProxyRecord, Rates, SqliteStore, StorageBackend, Store,
+    Totals, UsageMetricsSummary, UsageRecord,
 };
 
 /// The monomorphized router for this binary.
@@ -107,7 +108,39 @@ pub struct AppState {
     /// before the create it raced. Held across storage awaits,
     /// hence a tokio mutex. Read paths never take it.
     pub admin_mutations: tokio::sync::Mutex<()>,
+    /// Process start (unix seconds): the stable `created` value
+    /// advertised on `GET /v1/models`. It used to be `now` on
+    /// every call, so every model looked newly created on each
+    /// listing.
+    pub started_at_unix: u64,
+    /// TTL cache for the trailing-24h per-model usage aggregates
+    /// behind `GET /v1/models`, `GET /v1/assignment`, and the
+    /// measured-stats feed. The aggregate scan is O(rows in
+    /// window) — measured ~128ms CPU per read at 100k rows/day —
+    /// while its consumers (advertised latency/success, ordering)
+    /// tolerate tens of seconds of staleness. Single-flight: the
+    /// tokio mutex is held across the fetch, so concurrent readers
+    /// share one scan instead of queueing their own. Not
+    /// invalidated per usage record (that would defeat it under
+    /// load); the TTL bounds staleness.
+    aggregates_cache: AggregatesCache,
+    /// TTL cache for `GET /api/costs` (breakdown + metrics):
+    /// measured ~307ms CPU per poll at 100k rows, polled every
+    /// 5s by the dashboard. Same single-flight/TTL discipline.
+    costs_cache: tokio::sync::Mutex<Option<(Instant, CostBreakdown, UsageMetricsSummary)>>,
+    /// TTL cache for usage totals (`GET /api/status`,
+    /// `GET /api/usage/totals`), same poll cadence as costs.
+    totals_cache: tokio::sync::Mutex<Option<(Instant, Totals)>>,
 }
+
+/// The shared 24h aggregates snapshot (single-flight cell).
+type AggregatesCache =
+    tokio::sync::Mutex<Option<(Instant, Arc<HashMap<String, ModelUsageAggregate>>)>>;
+
+/// How long the 24h aggregates may be served from cache.
+pub(crate) const AGGREGATES_CACHE_TTL: Duration = Duration::from_secs(45);
+/// How long costs/totals may be served from cache.
+pub(crate) const COSTS_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// The restart-only slice of the built config: the listener bind,
 /// the storage owner, the health tracker's cooldowns, and the
@@ -472,12 +505,16 @@ impl Auth {
             .server
             .api_keys
             .iter()
-            .filter(|k| !k.trim().is_empty())
-            .cloned()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
             .collect();
         for name in &cfg.server.api_key_env {
             match std::env::var(name) {
-                Ok(v) if !v.trim().is_empty() => keys.push(v),
+                // Trimmed, matching the CLI's admin-key
+                // resolution: a key with surrounding whitespace
+                // in config/env must authenticate the same way
+                // on both surfaces.
+                Ok(v) if !v.trim().is_empty() => keys.push(v.trim().to_string()),
                 Ok(_) => return Err(format!("`{name}` is set but empty")),
                 Err(_) => {
                     return Err(format!(
@@ -503,12 +540,16 @@ impl Auth {
             .server
             .admin_keys
             .iter()
-            .filter(|k| !k.trim().is_empty())
-            .cloned()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
             .collect();
         for name in &cfg.server.admin_key_env {
             match std::env::var(name) {
-                Ok(v) if !v.trim().is_empty() => keys.push(v),
+                // Trimmed, matching the CLI's admin-key
+                // resolution: a key with surrounding whitespace
+                // in config/env must authenticate the same way
+                // on both surfaces.
+                Ok(v) if !v.trim().is_empty() => keys.push(v.trim().to_string()),
                 Ok(_) => return Err(format!("`{name}` is set but empty")),
                 Err(_) => {
                     return Err(format!(
@@ -660,6 +701,10 @@ impl AppState {
             deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
             deferred_records_dropped: AtomicU64::new(0),
             admin_mutations: tokio::sync::Mutex::new(()),
+            started_at_unix: now_unix_secs().max(0) as u64,
+            aggregates_cache: tokio::sync::Mutex::new(None),
+            costs_cache: tokio::sync::Mutex::new(None),
+            totals_cache: tokio::sync::Mutex::new(None),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -888,6 +933,93 @@ impl AppState {
         );
     }
 
+    /// Request-path variant: the registry remerge behind an
+    /// accepted feed is O(models) CPU that used to run inline in
+    /// `GET /v1/models` / `GET /v1/assignment`. Spawn it so the
+    /// response does not wait for ordering bookkeeping (the
+    /// registry throttles accepted feeds to one per minute, so
+    /// this spawns at most a cheap no-op most calls). Must be
+    /// called from within the tokio runtime.
+    pub fn feed_measured_stats_deferred(
+        self: &Arc<Self>,
+        aggregates: Arc<HashMap<String, ModelUsageAggregate>>,
+    ) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.feed_measured_stats(&aggregates);
+        });
+    }
+
+    /// Trailing-24h aggregates, TTL-cached and single-flight
+    /// (see `aggregates_cache`). Errors are not cached: a storage
+    /// failure surfaces and the next read retries.
+    pub async fn model_aggregates_cached(
+        &self,
+    ) -> Result<Arc<HashMap<String, ModelUsageAggregate>>, String> {
+        let mut slot = self.aggregates_cache.lock().await;
+        if let Some((at, cached)) = &*slot {
+            if at.elapsed() < AGGREGATES_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+        let fresh = self
+            .backend
+            .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
+            .await
+            .map_err(|e| e.to_string())?;
+        let fresh = Arc::new(fresh);
+        *slot = Some((Instant::now(), fresh.clone()));
+        Ok(fresh)
+    }
+
+    /// Drop the cached aggregates so the next read rescans.
+    /// Not called per usage record (that would defeat the TTL
+    /// under load); exists for tests and operator tooling that
+    /// need the measured block immediately.
+    pub async fn invalidate_aggregates_cache(&self) {
+        *self.aggregates_cache.lock().await = None;
+    }
+
+    /// Cost breakdown + usage metrics, TTL-cached and
+    /// single-flight (see `costs_cache`).
+    pub async fn costs_cached(&self) -> Result<(CostBreakdown, UsageMetricsSummary), String> {
+        let mut slot = self.costs_cache.lock().await;
+        if let Some((at, breakdown, metrics)) = &*slot {
+            if at.elapsed() < COSTS_CACHE_TTL {
+                return Ok((breakdown.clone(), *metrics));
+            }
+        }
+        let breakdown = self
+            .backend
+            .get_cost_breakdown()
+            .await
+            .map_err(|e| e.to_string())?;
+        let metrics = self
+            .backend
+            .get_usage_metrics()
+            .await
+            .map_err(|e| e.to_string())?;
+        *slot = Some((Instant::now(), breakdown.clone(), metrics));
+        Ok((breakdown, metrics))
+    }
+
+    /// Usage totals, TTL-cached and single-flight (see
+    /// `totals_cache`). The writer queue is flushed only on a
+    /// cache miss, so a fresh-enough answer costs no storage
+    /// round trip at all.
+    pub async fn totals_cached(&self) -> Result<Totals, String> {
+        let mut slot = self.totals_cache.lock().await;
+        if let Some((at, totals)) = &*slot {
+            if at.elapsed() < COSTS_CACHE_TTL {
+                return Ok(*totals);
+            }
+        }
+        self.sqlite.flush().await;
+        let totals = self.store.totals().map_err(|e| e.to_string())?;
+        *slot = Some((Instant::now(), totals));
+        Ok(totals)
+    }
+
     /// Periodic measured-stats refresh for the serve loop.
     /// Without it, enabling `combo_latency_ordering` (or relying
     /// on auto-combo member ordering) in a deployment where
@@ -900,11 +1032,7 @@ impl AppState {
         if !self.measured_stats_feed_enabled.load(Ordering::Relaxed) {
             return;
         }
-        match self
-            .backend
-            .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
-            .await
-        {
+        match self.model_aggregates_cached().await {
             Ok(aggregates) => self.feed_measured_stats(&aggregates),
             Err(e) => {
                 tracing::warn!("measured-stats refresh failed, keeping previous stats: {e}")

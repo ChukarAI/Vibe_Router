@@ -178,6 +178,22 @@ impl RouterConfig {
                     )));
                 }
             }
+            // An auth.strategy typo must not silently become
+            // round-robin either (same rule as key_strategy above;
+            // key_strategy wins when both are set, but a typo in
+            // either is still a config error).
+            if let Some(strategy) = &p.auth.strategy {
+                let known = matches!(
+                    strategy.trim().to_ascii_lowercase().as_str(),
+                    "round-robin" | "round_robin" | "least-loaded" | "least_loaded" | "weighted"
+                );
+                if !known {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` declares unknown auth.strategy `{strategy}` (expected `round-robin`, `least-loaded`, or `weighted`)",
+                        p.id
+                    )));
+                }
+            }
             // A format typo must not silently become OpenAI: the
             // provider would speak the wrong protocol to its upstream
             // and fail mysteriously at request time. Absent/empty is
@@ -198,6 +214,46 @@ impl RouterConfig {
                         "provider `{}` has a model with an empty id",
                         p.id
                     )));
+                }
+                // Surrounding/internal whitespace in a model id
+                // makes `provider/model` strings that look right
+                // resolve nowhere; reject like provider ids.
+                if m.id != m.id.trim() || m.id.chars().any(char::is_whitespace) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` model id `{}` must not contain whitespace",
+                        p.id, m.id
+                    )));
+                }
+                if m.context == Some(0) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` model `{}` context must be > 0 when set",
+                        p.id, m.id
+                    )));
+                }
+                if m.max_output == Some(0) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` model `{}` max_output must be > 0 when set",
+                        p.id, m.id
+                    )));
+                }
+                // A tier typo used to silently become "unknown"
+                // (QualityTier::parse fail-closed is right for the
+                // catalog feed, wrong for operator config).
+                if let Some(tier) = &m.tier {
+                    if vibe_router_core::QualityTier::parse(tier).is_none() {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` model `{}` declares unknown tier `{tier}` (expected `weak`, `standard`, or `strong`)",
+                            p.id, m.id
+                        )));
+                    }
+                }
+                if let Some(score) = m.quality_score {
+                    if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` model `{}` quality_score {score} is outside 0.0..=1.0",
+                            p.id, m.id
+                        )));
+                    }
                 }
                 if !seen_models.insert(m.id.clone()) {
                     return Err(ConfigError::invalid(format!(
@@ -292,6 +348,79 @@ impl RouterConfig {
                     "rate limit for `{model}` must be > 0"
                 )));
             }
+            // The margin is clamped to 1..=100 at use; an explicit
+            // value outside that range is a typo (0 would mean
+            // "use none of the limit", 900 a percent/fraction mixup),
+            // not a policy to silently clamp.
+            if !(1..=100).contains(&rl.safety_margin_pct) {
+                return Err(ConfigError::invalid(format!(
+                    "rate limit for `{model}` safety_margin_pct {} is outside 1..=100",
+                    rl.safety_margin_pct
+                )));
+            }
+        }
+        // Retry table: a bogus status key (`"bogus"`, `999`) never
+        // matches a real response, so the retry the operator wrote
+        // silently never happens; attempts are bounded so a typo
+        // cannot pin a candidate in a retry loop.
+        for (status, entry) in &s.retry.by_status {
+            let parsed: Option<u16> = status.trim().parse().ok();
+            if !matches!(parsed, Some(100..=599)) {
+                return Err(ConfigError::invalid(format!(
+                    "strategy.retry.by_status key `{status}` is not an HTTP status code (100..=599)"
+                )));
+            }
+            if entry.attempts == 0 || entry.attempts > 10 {
+                return Err(ConfigError::invalid(format!(
+                    "strategy.retry.by_status.{status}.attempts {} is outside 1..=10",
+                    entry.attempts
+                )));
+            }
+        }
+        // Error rules: an empty text match matches every error, a
+        // status 0 matches none, and cooldown 0 is a no-op the
+        // operator almost certainly did not mean. (Merged defaults
+        // are all valid; this catches the operator's own rules.)
+        for rule in &self.error_rules {
+            match &rule.match_ {
+                ErrorRuleMatch::Text(text) if text.trim().is_empty() => {
+                    return Err(ConfigError::invalid(
+                        "an error_rules text match is empty (it would match every error)",
+                    ));
+                }
+                ErrorRuleMatch::Status(status) if !(100..=599).contains(status) => {
+                    return Err(ConfigError::invalid(format!(
+                        "error_rules status match {status} is not an HTTP status code (100..=599)"
+                    )));
+                }
+                _ => {}
+            }
+            if rule.cooldown_ms == Some(0) {
+                return Err(ConfigError::invalid(
+                    "error_rules cooldown_ms must be > 0 when set (omit it for the default cooldown)",
+                ));
+            }
+        }
+        // Cache: explicit 0 capacity/TTL used to build a cache that
+        // stores nothing while reporting itself enabled.
+        if self.cache.max_memory_mb == Some(0) {
+            return Err(ConfigError::invalid(
+                "cache.max_memory_mb must be > 0 when set (omit it to defer to the hardware profile)",
+            ));
+        }
+        if self.cache.ttl_seconds == 0 {
+            return Err(ConfigError::invalid(
+                "cache.ttl_seconds must be > 0 (set cache.enabled = false to disable the cache)",
+            ));
+        }
+        // A catalog URL typo otherwise fails every sync forever
+        // with a fetch error instead of failing config load.
+        if let Some(url) = &self.server.remote_catalog_url {
+            if !valid_http_url(url) {
+                return Err(ConfigError::invalid(format!(
+                    "server.remote_catalog_url `{url}` is not a valid http(s) URL"
+                )));
+            }
         }
         if s.stream_total_timeout_ms == Some(0) {
             return Err(ConfigError::invalid(
@@ -322,10 +451,29 @@ impl RouterConfig {
             .iter()
             .flat_map(|p| p.models.iter().map(move |m| format!("{}/{}", p.id, m.id)))
             .collect();
+        // A rate limit keyed by an unknown model never applies:
+        // the typo silently leaves the real model unlimited.
+        // Passthrough/undeclared-model providers accept any model
+        // name (model_known), matching combo validation.
+        for model in l.rate_limits.keys() {
+            if self.model_known(model, &known).is_none() {
+                return Err(ConfigError::invalid(format!(
+                    "rate limit for unknown model `{model}` (expected a declared `provider/model`)"
+                )));
+            }
+        }
         let mut seen_combos = std::collections::HashSet::new();
         for c in &self.combos {
             if c.name.trim().is_empty() {
                 return Err(ConfigError::invalid("a combo has an empty name"));
+            }
+            // A `/` makes the name parse as provider/model; any
+            // whitespace makes it unaddressable in practice.
+            if c.name.contains('/') || c.name.chars().any(char::is_whitespace) {
+                return Err(ConfigError::invalid(format!(
+                    "combo name `{}` must not contain `/` or whitespace",
+                    c.name
+                )));
             }
             if !seen_combos.insert(c.name.clone()) {
                 return Err(ConfigError::invalid(format!(
@@ -365,6 +513,11 @@ impl RouterConfig {
         if let Some(roles) = &self.roles {
             let check_role = |r: &Option<RoleConfig>, name: &str| -> ConfigResult<()> {
                 if let Some(rc) = r {
+                    if rc.context_window == Some(0) {
+                        return Err(ConfigError::invalid(format!(
+                            "role `{name}` context_window must be > 0 when set"
+                        )));
+                    }
                     if rc.model.trim().is_empty() {
                         return Err(ConfigError::invalid(format!(
                             "role `{name}` has an empty model"
@@ -424,8 +577,22 @@ impl RouterConfig {
     }
 }
 
+/// Absolute http(s) URL with a non-empty, whitespace-free host —
+/// the same bar provider `base_url` validation applies.
+fn valid_http_url(url: &str) -> bool {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    let host_ok = rest.is_some_and(|r| {
+        let host = r.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty() && !host.chars().any(char::is_whitespace)
+    });
+    host_ok && !url.chars().any(char::is_whitespace)
+}
+
 /// RFC 9110 `token`: the only legal header-name characters.
-fn valid_header_name(name: &str) -> bool {
+pub fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -453,7 +620,7 @@ fn valid_header_name(name: &str) -> bool {
 /// (bytes >= 0x80); other control characters (notably CR/LF) are
 /// illegal and are what reqwest panics on. Mirrors the `http`
 /// crate's `HeaderValue` acceptance without depending on it here.
-fn valid_header_value(value: &str) -> bool {
+pub fn valid_header_value(value: &str) -> bool {
     value
         .bytes()
         .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
@@ -1781,5 +1948,48 @@ id = "gpt-x"
                 assert!(!rule.fallback, "401/403 must not fall back: {rule:?}");
             }
         }
+    }
+
+    #[test]
+    fn validation_batch_typos_are_config_errors() {
+        // Each case used to load silently and misbehave at request
+        // time (or never apply at all).
+        let cases: &[(&str, &str)] = &[
+            ("auth.strategy", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[providers.auth]\nstrategy = \"roundrobin\"\n"),
+            ("unknown tier", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\ntier = \"strongg\"\n"),
+            ("quality_score", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\nquality_score = 1.7\n"),
+            ("quality_score", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\nquality_score = -0.1\n"),
+            ("context must be > 0", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\ncontext = 0\n"),
+            ("max_output must be > 0", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\nmax_output = 0\n"),
+            ("must not contain whitespace", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"my model\"\n"),
+            ("rate limit for unknown model", "[limits.rate_limits.\"nope/m\"]\nscope = \"RequestsPerMinute\"\nlimit = 10\n"),
+            ("safety_margin_pct", &format!("[limits.rate_limits.\"openai/gpt-x\"]\nscope = \"RequestsPerMinute\"\nlimit = 10\nsafety_margin_pct = 0\n{MINIMAL_PROVIDER}")),
+            ("safety_margin_pct", &format!("[limits.rate_limits.\"openai/gpt-x\"]\nscope = \"RequestsPerMinute\"\nlimit = 10\nsafety_margin_pct = 900\n{MINIMAL_PROVIDER}")),
+            ("not an HTTP status", "[strategy.retry.by_status.bogus]\nattempts = 1\ndelay_ms = 1\n"),
+            ("not an HTTP status", "[strategy.retry.by_status.999]\nattempts = 1\ndelay_ms = 1\n"),
+            ("attempts", "[strategy.retry.by_status.503]\nattempts = 0\ndelay_ms = 1\n"),
+            ("attempts", "[strategy.retry.by_status.503]\nattempts = 99\ndelay_ms = 1\n"),
+            ("text match is empty", "[[error_rules]]\nmatch = { Text = \"  \" }\n"),
+            ("not an HTTP status", "[[error_rules]]\nmatch = { Status = 0 }\n"),
+            ("cooldown_ms must be > 0", "[[error_rules]]\nmatch = { Status = 503 }\ncooldown_ms = 0\n"),
+            ("cache.max_memory_mb", "[cache]\nmax_memory_mb = 0\n"),
+            ("cache.ttl_seconds", "[cache]\nttl_seconds = 0\n"),
+            ("remote_catalog_url", "[server]\nremote_catalog_url = \"not a url\"\n"),
+            ("combo name", &format!("{MINIMAL_PROVIDER}[[combos]]\nname = \"my combo\"\nmodels = [\"openai/gpt-x\"]\n")),
+            ("combo name", &format!("{MINIMAL_PROVIDER}[[combos]]\nname = \"a/b\"\nmodels = [\"openai/gpt-x\"]\n")),
+            ("context_window must be > 0", &format!("{MINIMAL_PROVIDER}[roles.boss]\nmodel = \"openai/gpt-x\"\ncontext_window = 0\n")),
+        ];
+        for (needle, toml) in cases {
+            let err = RouterConfig::parse_str(toml).expect_err(&format!("must reject: {toml}"));
+            assert!(
+                err.to_string().contains(needle),
+                "expected `{needle}` in error for {toml:?}: {err}"
+            );
+        }
+        // Boundary values still load.
+        let ok = format!(
+            "[server]\nremote_catalog_url = \"https://example.test/feed.json\"\n[cache]\nmax_memory_mb = 1\nttl_seconds = 1\n[limits.rate_limits.\"openai/gpt-x\"]\nscope = \"RequestsPerMinute\"\nlimit = 10\nsafety_margin_pct = 100\n[strategy.retry.by_status.503]\nattempts = 10\ndelay_ms = 0\n{MINIMAL_PROVIDER}"
+        );
+        RouterConfig::parse_str(&ok).expect("boundary values are valid");
     }
 }
