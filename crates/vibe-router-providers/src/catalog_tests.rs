@@ -273,9 +273,9 @@ async fn empty_feed_without_collections_leaves_snapshot_untouched() {
     // `{}` carries no collections: it must not wipe every catalog
     // provider and combo (the old code could not tell `{}` from an
     // intentionally empty feed), and it is an error so the serve
-    // loop fast-retries instead of waiting the full interval. An
-    // *explicit* empty list still wipes — see
-    // stale_providers_and_empty_chain_are_removed.
+    // loop fast-retries instead of waiting the full interval. A
+    // valid-but-empty feed keeps last-good the same way — see
+    // empty_provider_set_keeps_last_good_until_feed_recovers.
     let first = serde_json::json!({
         "providers": [
             {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
@@ -304,6 +304,230 @@ async fn empty_feed_without_collections_leaves_snapshot_untouched() {
         "an empty feed must not wipe catalog providers"
     );
     assert!(registry.combo("daily-free").is_some());
+}
+
+#[tokio::test]
+async fn empty_provider_set_keeps_last_good_until_feed_recovers() {
+    // M-3: a valid-but-empty feed (every present collection an
+    // empty array) after a non-empty one is a publish bug, not a
+    // delisting of everything: registrations, overlays, and the
+    // daily-free chain keep last-good, and the sync errors so the
+    // serve loop fast-retries instead of waiting the interval.
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "groq",
+        "https://93.184.216.15/openai/v1/chat/completions",
+        "env:GROQ_KEY",
+        vec!["operator-model"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat"),
+                catalog_entry("groq", "truly_free", true, "openai_compat")
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_some());
+    assert!(registry.provider("freeprov").is_some());
+    assert!(registry.combo("daily-free").is_some());
+    assert!(
+        registry
+            .provider("groq")
+            .unwrap()
+            .models
+            .iter()
+            .any(|m| m.id == "model-a"),
+        "catalog overlay applied to the file provider"
+    );
+
+    // All-empty feed: keep last good, error for fast retry.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        &serde_json::json!({
+            "providers": [],
+            "providers_catalog": [],
+            "keyless_endpoints": [],
+            "provider_models": [],
+            "daily_free_chain": []
+        })
+        .to_string(),
+    )
+    .await;
+    let err = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect_err("empty provider set after a non-empty feed is a sync error");
+    assert!(err.contains("empty"), "{err}");
+    assert!(
+        registry.provider("catpub").is_some(),
+        "legacy registration kept"
+    );
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "catalog registration kept"
+    );
+    assert!(registry.combo("daily-free").is_some(), "chain kept");
+    assert!(
+        registry
+            .provider("groq")
+            .unwrap()
+            .models
+            .iter()
+            .any(|m| m.id == "model-a"),
+        "overlay kept with the providers it describes"
+    );
+    assert!(!tracked.is_empty(), "ownership state kept");
+
+    // A recovered non-empty feed syncs normally again, and a
+    // shrink to a non-empty set still delists what it omits.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"otherpub","base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m2"}]}
+            ],
+            "daily_free_chain": ["otherpub/m2"]
+        }),
+    )
+    .await;
+    assert!(registry.provider("otherpub").is_some());
+    assert!(
+        registry.provider("catpub").is_none(),
+        "non-empty shrink still delists"
+    );
+}
+
+#[tokio::test]
+async fn always_empty_feed_syncs_as_empty() {
+    // M-3 boundary: with no previous contribution there is no
+    // last-good to keep, so an empty feed applies as empty.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        &serde_json::json!({ "providers": [], "daily_free_chain": [] }).to_string(),
+    )
+    .await;
+    let n = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("always-empty feed is not an error");
+    assert_eq!(n, 0);
+    assert!(registry.provider_ids().is_empty());
+    assert!(tracked.is_empty());
+}
+
+#[tokio::test]
+async fn disabled_runtime_provider_is_not_reregistered_by_catalog_refresh() {
+    // M-4: an operator-disabled runtime provider (enabled:false —
+    // deregistered, disable remembered) must stay deregistered
+    // when a later catalog feed lists the same id in every
+    // collection that could register it.
+    let registry = empty_registry();
+    registry.set_provider_disabled("freeprov", true);
+    registry.set_provider_disabled("catpub", true);
+    registry.set_provider_disabled("radar-free-api", true);
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ],
+            "keyless_endpoints": [
+                {"name":"Free API","base_url":"https://93.184.216.28/v1","models":["free-model"]}
+            ],
+            "daily_free_chain": ["catpub/m1", "freeprov/model-a", "radar-free-api/free-model"]
+        }),
+    )
+    .await;
+    for id in ["catpub", "freeprov", "radar-free-api"] {
+        assert!(
+            registry.provider(id).is_none(),
+            "{id} stays deregistered while disabled"
+        );
+        assert!(!tracked.contains(id), "{id} not catalog-owned");
+    }
+    assert!(
+        registry.combo("daily-free").is_none(),
+        "disabled providers contribute no daily-free members"
+    );
+
+    // Re-enabling frees the id: the next refresh registers it.
+    registry.set_provider_disabled("freeprov", false);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_some(),
+        "re-enabled id registers on refresh"
+    );
+}
+
+#[tokio::test]
+async fn catalog_sync_panic_is_contained_as_sync_error() {
+    // M-2: there is no in-flight flag — the serve loop is one
+    // sequential spawned task — so a panic in a sync used to
+    // unwind that task and catalog sync silently stopped for the
+    // life of the process. Containment converts it to the `Err`
+    // the loop already logs and retries from.
+    let err = crate::catalog::contain_sync_panic(async {
+        panic!("boom in reconcile");
+        #[allow(unreachable_code)]
+        Ok::<usize, String>(0)
+    })
+    .await
+    .expect_err("panic becomes a sync error, not an unwind");
+    assert!(err.contains("panicked"), "{err}");
+    assert!(err.contains("boom in reconcile"), "{err}");
+
+    // Ordinary results pass through untouched, and a later sync
+    // still runs (the loop is alive).
+    let ok = crate::catalog::contain_sync_panic(async { Ok::<usize, String>(7) })
+        .await
+        .expect("success passes through");
+    assert_eq!(ok, 7);
+    let err = crate::catalog::contain_sync_panic(async {
+        Err::<usize, String>("fetch failed".to_string())
+    })
+    .await
+    .expect_err("ordinary error passes through");
+    assert_eq!(err, "fetch failed");
 }
 
 #[tokio::test]
@@ -404,6 +628,10 @@ async fn keyless_slug_collision_keeps_both_endpoints() {
 
 #[tokio::test]
 async fn stale_providers_and_empty_chain_are_removed() {
+    // Cleanup is authorized by a present collection shrinking to
+    // a non-empty set. (Shrinking to a wholly empty feed keeps
+    // last-good instead — see
+    // empty_provider_set_keeps_last_good_until_feed_recovers.)
     let first = serde_json::json!({
         "providers": [
             {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
@@ -413,7 +641,10 @@ async fn stale_providers_and_empty_chain_are_removed() {
     })
     .to_string();
     let second = serde_json::json!({
-        "providers": [],
+        "providers": [
+            {"id":"otherpub","base_url":"https://93.184.216.11/v1/chat/completions",
+             "models":[{"id":"m2"}]}
+        ],
         "daily_free_chain": []
     })
     .to_string();
@@ -440,7 +671,9 @@ async fn stale_providers_and_empty_chain_are_removed() {
         registry.combo("daily-free").is_none(),
         "an empty daily_free_chain must remove the combo"
     );
-    assert!(tracked.is_empty());
+    assert!(registry.provider("otherpub").is_some());
+    assert!(tracked.contains("otherpub"));
+    assert!(!tracked.contains("catpub"));
 }
 
 #[tokio::test]
@@ -786,10 +1019,15 @@ async fn stale_radar_models_and_keyless_providers_are_removed() {
         ]
     })
     .to_string();
+    // Shrink to a non-empty set: a wholly empty feed would keep
+    // last-good instead of cleaning up (see
+    // empty_provider_set_keeps_last_good_until_feed_recovers).
     let second = serde_json::json!({
         "generated_at": 1795505462,
-        "provider_models": [],
-        "keyless_endpoints": []
+        "provider_models": [{"id":"vendor/new:free","supports_tools":true}],
+        "keyless_endpoints": [
+            {"name":"New API","base_url":"https://93.184.216.30/v1","models":["new"]}
+        ]
     })
     .to_string();
     let mock =
@@ -810,16 +1048,19 @@ async fn stale_radar_models_and_keyless_providers_are_removed() {
 
     sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
         .await
-        .expect("empty sync");
+        .expect("shrink sync");
     assert!(registry.provider("radar-gone-api").is_none());
+    assert!(registry.provider("radar-new-api").is_some());
     let p = registry
         .provider("openrouter")
         .expect("file provider remains");
     assert!(p.models.iter().any(|m| m.id == "base-model"));
     assert!(!p.models.iter().any(|m| m.id == "vendor/gone:free"));
-    assert!(registry.combo("daily-free").is_none());
-    assert!(tracked.is_empty());
-    assert!(registry.catalog_overlay_ids().is_empty());
+    assert!(p.models.iter().any(|m| m.id == "vendor/new:free"));
+    let chain = registry.combo("daily-free").expect("daily-free rebuilt");
+    assert!(!chain.models.iter().any(|m| m.contains("gone")));
+    assert!(tracked.contains("radar-new-api"));
+    assert!(!tracked.contains("radar-gone-api"));
 }
 
 #[tokio::test]
@@ -1397,17 +1638,22 @@ async fn providers_catalog_stale_entry_is_removed() {
     .await;
     assert!(registry.provider("freeprov").is_some());
 
+    // Leaving the feed (a shrink to a non-empty set; a wholly
+    // empty feed keeps last-good) deregisters it.
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({ "providers_catalog": [] }),
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("otherprov", "truly_free", false, "openai_compat")]
+        }),
     )
     .await;
     assert!(
         registry.provider("freeprov").is_none(),
         "leaving the feed deregisters the auto-registered provider"
     );
-    assert!(tracked.is_empty());
+    assert!(registry.provider("otherprov").is_some());
+    assert!(!tracked.contains("freeprov"));
 }
 
 #[tokio::test]
@@ -1686,11 +1932,13 @@ async fn providers_catalog_refresh_does_not_hijack_operator_provider() {
         "https://93.184.216.35/v1/chat/completions",
     );
 
-    // Entry disappears entirely: still survives.
+    // Entry disappears from a non-empty feed: still survives.
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({ "providers_catalog": [] }),
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("otherprov", "truly_free", false, "openai_compat")]
+        }),
     )
     .await;
     assert_operator_provider(
@@ -1752,10 +2000,17 @@ async fn legacy_refresh_does_not_hijack_operator_provider() {
     assert!(ids.contains(&"operator-model".to_string()));
     assert!(ids.contains(&"feed-model".to_string()), "overlay only");
 
+    // Entry disappears from a non-empty feed: still survives.
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({ "providers": [], "daily_free_chain": [] }),
+        serde_json::json!({
+            "providers": [
+                {"id":"otherpub","base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m2"}]}
+            ],
+            "daily_free_chain": []
+        }),
     )
     .await;
     assert_operator_provider(
@@ -1790,13 +2045,20 @@ async fn absent_collection_does_not_authorize_stale_cleanup() {
     assert!(registry.provider("freeprov").is_some());
     assert!(registry.provider("radar-free-api").is_some());
 
-    // Only `providers` present (explicitly empty): legacy cleanup
-    // runs, catalog + keyless registrations and their daily-free
-    // candidates survive.
+    // Only `providers` present, shrunk to a different entry:
+    // legacy cleanup runs, catalog + keyless registrations and
+    // their daily-free candidates survive. (A wholly empty feed
+    // keeps last-good instead — see
+    // empty_provider_set_keeps_last_good_until_feed_recovers.)
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({ "providers": [] }),
+        serde_json::json!({
+            "providers": [
+                {"id":"otherlegacy","base_url":"https://93.184.216.32/v1/chat/completions",
+                 "models":[{"id":"m9"}]}
+            ]
+        }),
     )
     .await;
     assert!(
@@ -1818,25 +2080,34 @@ async fn absent_collection_does_not_authorize_stale_cleanup() {
         .models
         .contains(&"radar-free-api/free-model".to_string()));
 
-    // Explicitly empty providers_catalog: its cleanup runs, keyless stays.
+    // providers_catalog shrinks to a different entry: its
+    // cleanup runs, keyless stays.
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({ "providers_catalog": [] }),
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("otherprov", "truly_free", false, "openai_compat")]
+        }),
     )
     .await;
     assert!(registry.provider("freeprov").is_none());
     assert!(registry.provider("radar-free-api").is_some());
 
-    // Explicitly empty keyless_endpoints: last registration goes.
+    // keyless_endpoints shrinks likewise: the old registration goes.
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({ "keyless_endpoints": [] }),
+        serde_json::json!({
+            "keyless_endpoints": [
+                {"name":"Other API","base_url":"https://93.184.216.33/v1","models":["other-model"]}
+            ]
+        }),
     )
     .await;
     assert!(registry.provider("radar-free-api").is_none());
-    assert!(tracked.is_empty());
+    assert!(registry.provider("radar-other-api").is_some());
+    assert!(!tracked.contains("freeprov"));
+    assert!(!tracked.contains("radar-free-api"));
 }
 
 #[tokio::test]
@@ -2130,9 +2401,19 @@ fn daily_free_feeds() -> Vec<Reply> {
             })
             .to_string(),
         ),
+        // Empty chain over a non-empty provider set: the chain
+        // empties, but the feed itself is not the valid-but-empty
+        // publish bug that keeps last-good whole.
         Reply::Json(
             200,
-            serde_json::json!({"providers": [], "daily_free_chain": []}).to_string(),
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                     "models":[{"id":"m1"},{"id":"m2"}]}
+                ],
+                "daily_free_chain": []
+            })
+            .to_string(),
         ),
     ]
 }
@@ -2244,7 +2525,14 @@ async fn catalog_owned_daily_free_still_updates_and_removes() {
         ),
         Reply::Json(
             200,
-            serde_json::json!({"providers": [], "daily_free_chain": []}).to_string(),
+            serde_json::json!({
+                "providers": [
+                    {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                     "models":[{"id":"m1"},{"id":"m2"}]}
+                ],
+                "daily_free_chain": []
+            })
+            .to_string(),
         ),
     ];
     let registry = empty_registry();
@@ -2271,7 +2559,7 @@ async fn catalog_owned_daily_free_still_updates_and_removes() {
 
     sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
         .await
-        .expect("empty sync");
+        .expect("empty-chain sync");
     assert!(
         registry.combo("daily-free").is_none(),
         "empty chain removes the catalog-owned combo"
@@ -2525,7 +2813,12 @@ async fn stale_generated_at_feed_is_rejected() {
     .expect("skew-tolerated sync ok");
 
     // No generated_at at all: accepted (legacy feeds).
-    let legacy = serde_json::json!({"providers": [], "daily_free_chain": []}).to_string();
+    let legacy = serde_json::json!({
+        "providers": [{"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                       "models":[{"id":"m1"}]}],
+        "daily_free_chain": ["catpub/m1"]
+    })
+    .to_string();
     let mock = MockUpstream::json(200, "OK", &legacy).await;
     sync_remote_catalog(
         &reqwest::Client::new(),
@@ -3188,18 +3481,23 @@ async fn snapshot_retains_absent_collections_across_partial_feeds() {
     let registry = empty_registry();
     let mut tracked = CatalogTracked::default();
     sync_feed(&registry, &mut tracked, rich_feed()).await;
-    // Partial publish: only providers_catalog, now empty. The other
-    // collections are absent and must retain their snapshot.
+    // Partial publish: only providers_catalog, shrunk to a
+    // different entry. The other collections are absent and must
+    // retain their snapshot. (A wholly empty partial feed would
+    // keep last-good instead.)
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({"providers_catalog": []}),
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("otherprov", "truly_free", false, "openai_compat")]
+        }),
     )
     .await;
     assert!(
         registry.provider("freeprov").is_none(),
-        "present-empty cleans up"
+        "present collection cleans up"
     );
+    assert!(registry.provider("otherprov").is_some());
     assert!(registry.provider("catpub").is_some(), "absent retains live");
     let payload = tracked
         .snapshot_payload("https://93.184.216.25/c.json")
@@ -3222,8 +3520,9 @@ async fn snapshot_retains_absent_collections_across_partial_feeds() {
     assert!(fresh.provider("radar-foo-bar").is_some());
     assert!(
         fresh.provider("freeprov").is_none(),
-        "explicitly emptied collection stays empty after replay"
+        "shrunk collection stays shrunk after replay"
     );
+    assert!(fresh.provider("otherprov").is_some());
 }
 
 #[tokio::test]
@@ -3694,13 +3993,19 @@ async fn providers_only_shrink_rebuilds_daily_free() {
         "setup"
     );
 
-    // Only `providers` present, now empty: catpub is deregistered
-    // and its combo member must go with it; the retained keyless
-    // candidate stays.
+    // Only `providers` present, shrunk to a different entry:
+    // catpub is deregistered and its combo member must go with
+    // it; the retained keyless candidate stays. (A wholly empty
+    // feed would keep last-good instead.)
     sync_feed(
         &registry,
         &mut tracked,
-        serde_json::json!({ "providers": [] }),
+        serde_json::json!({
+            "providers": [
+                {"id":"otherpub","base_url":"https://93.184.216.11/v1/chat/completions",
+                 "models":[{"id":"m2"}]}
+            ]
+        }),
     )
     .await;
     assert!(registry.provider("catpub").is_none());

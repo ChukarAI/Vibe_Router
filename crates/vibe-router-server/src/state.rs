@@ -2240,6 +2240,99 @@ mod tests {
         );
     }
 
+    /// H-2: a config swap rebuilds only the file half; runtime
+    /// providers (restored from sqlite, catalog-registered,
+    /// discovered Vibe Local nodes — all the registry's runtime
+    /// layer) and the catalog's daily-free combo must survive it
+    /// with membership intact, not vanish until the next
+    /// catalog/discovery refresh tick.
+    #[tokio::test]
+    async fn swap_config_preserves_runtime_and_discovered_providers() {
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+
+        // A sqlite-restored runtime provider and a discovered
+        // local node, registered exactly as startup restore and
+        // discovery register them.
+        let runtime_cfg = provider_from_runtime(&vibe_router_storage::RuntimeProvider {
+            id: "stored".into(),
+            display_name: None,
+            base_url: "https://93.184.216.40/v1/chat/completions".into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: Some("operator-key".into()),
+            api_keys: Vec::new(),
+            key_strategy: None,
+            headers: Vec::new(),
+            models: vec![vibe_router_storage::RuntimeModel {
+                id: "m1".into(),
+                name: None,
+                context: None,
+                max_output: None,
+                effort_levels: None,
+                supports_tools: None,
+                supports_vision: None,
+                free: Some(true),
+                price_micros: None,
+                tier: None,
+                quality_score: None,
+                quality_source: None,
+            }],
+            passthrough: false,
+            enabled: Some(true),
+            last_health_check: None,
+        });
+        state
+            .registry
+            .set_runtime_provider(vibe_router_providers::build_provider(&runtime_cfg));
+        let mut discovered_cfg = runtime_cfg.clone();
+        discovered_cfg.id = "vibe-local".into();
+        discovered_cfg.base_url = "http://127.0.0.1:11434/v1/chat/completions".into();
+        let mut discovered = vibe_router_providers::build_provider(&discovered_cfg);
+        discovered.discovery_claim_base = Some(discovered_cfg.base_url.clone());
+        state.registry.set_runtime_provider(discovered);
+        // The catalog's daily-free chain over both runtime layers.
+        state.registry.set_runtime_combo(vibe_router_core::Combo {
+            name: "daily-free".into(),
+            description: Some("Auto-generated from the remote catalog".into()),
+            models: vec!["stored/m1".into(), "vibe-local/m1".into()],
+            strategy: Default::default(),
+        });
+        assert!(state.registry.resolve("daily-free").is_ok());
+
+        // Hot-reload a config whose file half is unrelated.
+        let mut c2 = c.clone();
+        c2.providers = Vec::new();
+        c2.router.providers = Vec::new();
+        state.swap_config(&c2).unwrap();
+
+        assert!(
+            state.registry.provider("stored").is_some(),
+            "sqlite runtime provider survives the swap"
+        );
+        assert!(
+            state.registry.provider("vibe-local").is_some(),
+            "discovered node survives the swap"
+        );
+        let chain = state
+            .registry
+            .combo("daily-free")
+            .expect("daily-free survives the swap");
+        assert_eq!(
+            chain.models,
+            vec!["stored/m1".to_string(), "vibe-local/m1".to_string()],
+            "daily-free membership is not recomputed without runtime providers"
+        );
+        assert!(state.registry.resolve("daily-free").is_ok());
+        assert!(state.registry.resolve("stored/m1").is_ok());
+        assert!(state.registry.resolve("vibe-local/m1").is_ok());
+    }
+
     #[test]
     fn concurrency_gate_rejects_when_saturated_and_releases_on_drop() {
         let gate = ConcurrencyGate::new(2);

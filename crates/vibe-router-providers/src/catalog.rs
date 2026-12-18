@@ -15,9 +15,15 @@
 //!   * **Stale entries are removed** when they disappear from a
 //!     collection explicitly present in the feed; an absent
 //!     collection retains its previous contribution (see
-//!     [`CatalogTracked`]). A collection truncated at its count
-//!     cap is present for additions/refresh but absent for
-//!     deletions: entries in the truncated tail are retained, not
+//!     [`CatalogTracked`]). A valid-but-empty feed — every present
+//!     collection an empty array — after a non-empty one is
+//!     treated as a publish bug, not a delisting of everything:
+//!     the last-good registrations, overlays, and chain are kept
+//!     and the sync errors so the serve loop fast-retries (a feed
+//!     that was always empty still applies as empty). A
+//!     collection truncated at its count cap is present for
+//!     additions/refresh but absent for deletions: entries in
+//!     the truncated tail are retained, not
 //!     delisted (retention is capped at twice the feed cap with
 //!     least-recently-seen eviction, so a rotating truncated feed
 //!     cannot grow the retained sets without bound), and a
@@ -826,6 +832,24 @@ impl CatalogTracked {
         self.len() == 0
     }
 
+    /// True when an earlier applied feed contributed anything —
+    /// a registration, an overlay, a daily-free candidate, or
+    /// ownership of the `daily-free` combo. The empty-feed guard
+    /// keys off this: with no previous contribution there is no
+    /// last-good state to keep, so an empty feed applies as
+    /// empty instead of erroring.
+    fn has_contribution(&self) -> bool {
+        !self.is_empty()
+            || !self.legacy_overlays.is_empty()
+            || !self.provider_model_overlays.is_empty()
+            || !self.catalog_overlays.is_empty()
+            || !self.daily_chain.is_empty()
+            || !self.daily_provider_models.is_empty()
+            || !self.daily_keyless.is_empty()
+            || !self.daily_catalog.is_empty()
+            || self.daily_free_owned
+    }
+
     /// Bound truncation retention. A truncated collection retains
     /// its unseen tail, so a rotating truncated feed (a fresh
     /// head every sync, the previous head retained) grew the
@@ -1181,6 +1205,71 @@ fn is_anonymous_catalog_shape(p: &ConfigProvider) -> bool {
     matches!(p.auth, Auth::None) && p.key_pool.is_empty() && p.transport.headers.is_empty()
 }
 
+/// Run one catalog sync/replay future, converting a panic into
+/// the `Err` the serve loop already handles (log + backoff +
+/// retry). There is no in-flight flag to wedge — the loop is
+/// sequential in one spawned task — but without containment a
+/// panic unwinds that task and sync silently stops forever,
+/// which is the same failure with no flag involved. The RAII
+/// registry batch guard still drops during unwinding, publishing
+/// whatever layers were already mutated; the next sync
+/// reconciles from the tracked state as usual, and parking_lot
+/// locks do not poison. `AssertUnwindSafe` is justified on
+/// exactly those grounds: shared state stays internally
+/// consistent, only possibly one reconcile behind.
+pub(crate) async fn contain_sync_panic<F>(fut: F) -> Result<usize, String>
+where
+    F: std::future::Future<Output = Result<usize, String>>,
+{
+    match CatchUnwindFuture::new(fut).await {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic payload".to_string());
+            tracing::error!(
+                panic = %detail,
+                "catalog sync panicked; contained as a sync error so the serve loop retries"
+            );
+            Err(format!(
+                "catalog sync panicked ({detail}); keeping previous snapshot"
+            ))
+        }
+    }
+}
+
+/// Hand-rolled `catch_unwind` for one future (the futures-util
+/// equivalent needs its `std` feature, which this workspace does
+/// not enable): a panic while polling is caught and returned as
+/// the payload instead of unwinding the caller.
+struct CatchUnwindFuture<F> {
+    fut: std::pin::Pin<Box<F>>,
+}
+
+impl<F> CatchUnwindFuture<F> {
+    fn new(fut: F) -> Self {
+        Self { fut: Box::pin(fut) }
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for CatchUnwindFuture<F> {
+    type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.fut.as_mut().poll(cx)))
+        {
+            Ok(std::task::Poll::Ready(output)) => std::task::Poll::Ready(Ok(output)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
+    }
+}
+
 /// Fetch the catalog at `url` and reconcile it into `registry`. Returns the
 /// number of providers registered or merged. `tracked` carries the
 /// catalog-owned registrations/overlays/candidates from earlier passes,
@@ -1188,7 +1277,12 @@ fn is_anonymous_catalog_shape(p: &ConfigProvider) -> bool {
 /// collection explicitly present in this feed. Collection absence
 /// (rollback, partial publish) retains that collection's previous
 /// contribution untouched; an explicitly present empty collection
-/// authorizes its cleanup. A malformed entry with a readable id
+/// authorizes its cleanup — unless every present collection is
+/// empty while an earlier feed contributed state, which is a
+/// valid-but-empty publish bug: last-good is kept whole and the
+/// sync errors for fast retry instead of zeroing the catalog
+/// providers while absent collections' overlays linger. A
+/// malformed entry with a readable id
 /// counts as present for cleanup purposes: its previous registration
 /// is kept rather than deregistered for a parse error. A collection
 /// truncated at its count cap is present for additions/refresh but
@@ -1202,7 +1296,21 @@ fn is_anonymous_catalog_shape(p: &ConfigProvider) -> bool {
 ///
 /// Non-fatal by contract: any fetch/parse failure returns `Err` and leaves the
 /// registry untouched, so the serve loop keeps the previous snapshot.
+/// A panic anywhere in the fetch/reconcile is contained the same
+/// way (see [`contain_sync_panic`]): the serve loop runs this in a
+/// spawned task with no in-flight flag to reset, so an unwinding
+/// panic would kill that task and catalog sync would silently
+/// stop for the life of the process.
 pub async fn sync_remote_catalog(
+    client: &reqwest::Client,
+    registry: &Registry,
+    url: &str,
+    tracked: &mut CatalogTracked,
+) -> Result<usize, String> {
+    contain_sync_panic(sync_remote_catalog_inner(client, registry, url, tracked)).await
+}
+
+async fn sync_remote_catalog_inner(
     client: &reqwest::Client,
     registry: &Registry,
     url: &str,
@@ -1279,6 +1387,24 @@ pub async fn sync_remote_catalog(
 /// and is ignored whole. URLs in the error are redacted: feed
 /// URLs can carry credentials.
 pub async fn apply_catalog_snapshot(
+    registry: &Registry,
+    tracked: &mut CatalogTracked,
+    payload: &str,
+    expected_url: &str,
+) -> Result<usize, String> {
+    // Same panic containment as the live sync: a replay panic
+    // must surface as the documented corrupt-payload `Err`, not
+    // unwind into the caller's startup task.
+    contain_sync_panic(apply_catalog_snapshot_inner(
+        registry,
+        tracked,
+        payload,
+        expected_url,
+    ))
+    .await
+}
+
+async fn apply_catalog_snapshot_inner(
     registry: &Registry,
     tracked: &mut CatalogTracked,
     payload: &str,
@@ -1374,6 +1500,38 @@ async fn apply_catalog_doc(
                 "catalog feed is stale: generated_at {feed_ts} is older than last applied {last_ts}"
             ));
         }
+    }
+    // Keep-last-good on a valid-but-empty feed: every present
+    // collection is an empty array, yet an earlier feed
+    // contributed registrations/overlays/candidates. That is a
+    // publish bug (or a truncated-to-empty mirror), not an
+    // intentional delisting of everything — applying it zeroed
+    // the catalog providers while absent collections' model
+    // overlays lingered, an inconsistent half-wipe. Reject like
+    // the no-collections document above (Err, so the serve loop
+    // fast-retries; registry, tracked state, watermark, and the
+    // retained snapshot all stay at last-good). A feed that was
+    // always empty has no last-good to keep and applies as
+    // empty; a shrink to a non-empty set still delists normally.
+    let present_collections = [
+        "providers",
+        "daily_free_chain",
+        "provider_models",
+        "keyless_endpoints",
+        "providers_catalog",
+    ]
+    .into_iter()
+    .filter_map(|key| doc.get(key).and_then(|v| v.as_array()));
+    if present_collections.clone().all(|arr| arr.is_empty()) && tracked.has_contribution() {
+        tracing::warn!(
+            "catalog feed is valid but empty after a non-empty feed; \
+             keeping last-good catalog state"
+        );
+        return Err(
+            "catalog feed carried only empty collections after a non-empty feed; \
+             keeping last-good catalog state"
+                .to_string(),
+        );
     }
     // This feed will be applied: advance the sync counter the
     // retention last-seen stamps are taken from.
