@@ -21,6 +21,18 @@ vibe-router-ui = { path = "../vibe-router-ui" }
 axum = { version = "0.7", default-features = false, features = [
     "http1", "json", "original-uri", "query", "tokio",
 ] }
+# Direct deps for the hand-rolled accept loop in lib.rs (axum::serve never
+# sets hyper's timer, so its 30s header-read timeout is warn-only and
+# pre-header connections live forever). All three crates and these features
+# are already in the tree via axum, so this adds no new crates to the
+# lockfile. hyper's http1 builder is used directly rather than hyper-util's
+# `auto` builder, whose HTTP/2-preface sniffing waits unbounded for the
+# first bytes before the header timer can arm.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = [
+    "tokio", "server", "service", "http1",
+] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { version = "1", default-features = false, features = [
     "rt-multi-thread", "net", "signal", "time", "sync", "macros",
 ] }
