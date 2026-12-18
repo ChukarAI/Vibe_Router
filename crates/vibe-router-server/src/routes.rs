@@ -1850,7 +1850,18 @@ pub async fn api_alias_delete(
 
 /// `GET /api/proxies` — list all registered tagged proxies.
 pub async fn api_proxies_list(State(state): State<Arc<AppState>>) -> Response {
-    let list = state.registry.proxies().list();
+    // Proxy URLs routinely embed credentials (auto-discovered env proxies
+    // included); the admin API must never echo them back.
+    let list: Vec<_> = state
+        .registry
+        .proxies()
+        .list()
+        .into_iter()
+        .map(|mut p| {
+            p.url = vibe_router_providers::redact_proxy_url(&p.url);
+            p
+        })
+        .collect();
     Json(json!({ "proxies": list })).into_response()
 }
 
@@ -1902,7 +1913,9 @@ pub async fn api_proxy_create(
         return persistence_error(&e.to_string());
     }
     state.registry.proxies().add(proxy.clone());
-    (StatusCode::CREATED, Json(json!({"proxy": proxy}))).into_response()
+    let mut shown = proxy;
+    shown.url = vibe_router_providers::redact_proxy_url(&shown.url);
+    (StatusCode::CREATED, Json(json!({"proxy": shown}))).into_response()
 }
 
 /// `DELETE /api/proxies/:id` — remove a tagged proxy.

@@ -345,7 +345,7 @@ impl ProxyPool {
 /// `scheme://userinfo@host...` is returned unchanged; a string with
 /// an `@` before any `/` after the scheme always has its userinfo
 /// replaced, parseable or not (fail closed on the secret).
-pub(crate) fn redact_proxy_url(url: &str) -> String {
+pub fn redact_proxy_url(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
     };

@@ -247,6 +247,11 @@ async function loadStatus() {
     loadAssignmentPreview();
   } catch (e) {
     console.error("Failed to load status:", e);
+    const circuitBadge = $("circuit-summary-badge");
+    if (circuitBadge) {
+      circuitBadge.textContent = "Status unavailable (stale)";
+      circuitBadge.className = "badge err";
+    }
   }
 }
 
@@ -341,7 +346,7 @@ async function loadProviders() {
       if (p.models.length > 0) {
         for (const m of p.models) {
           const h = m.health || "ready";
-          const badgeCls = h === "cooling" ? "cooling" : h === "rate_limited" ? "rate_limited" : "ok";
+          const badgeCls = h === "healthy" ? "ok" : h === "cooling" ? "cooling" : h === "rate_limited" ? "rate_limited" : "";
           modelsCell.appendChild(badge(m.id, badgeCls, `status: ${h}`));
           modelsCell.appendChild(document.createTextNode(" "));
         }

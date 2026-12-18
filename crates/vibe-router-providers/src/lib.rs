@@ -35,7 +35,8 @@ pub use pool::{InFlightGuard, KeySlot, ProviderKeyPool};
 
 pub mod proxy;
 pub use proxy::{
-    fnv1a_hash, sticky_proxy_index, ProxyEntry, ProxyPool, ProxyTag, CLOUDFLARE_WORKER_SCRIPT,
+    fnv1a_hash, redact_proxy_url, sticky_proxy_index, ProxyEntry, ProxyPool, ProxyTag,
+    CLOUDFLARE_WORKER_SCRIPT,
 };
 
 pub mod discovery;

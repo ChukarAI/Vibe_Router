@@ -1394,7 +1394,12 @@ fn cmd_proxy_list(args: CommonArgs) -> Result<()> {
         println!("{:<20} {:<14} URL", "ID", "TAG");
         println!("{}", "-".repeat(60));
         for p in proxies {
-            println!("{:<20} {:<14} {}", p.id, p.tag, p.url);
+            println!(
+                "{:<20} {:<14} {}",
+                p.id,
+                p.tag,
+                vibe_router_providers::redact_proxy_url(&p.url)
+            );
         }
         Ok(())
     })
@@ -1655,6 +1660,15 @@ fn cmd_mcp(args: CommonArgs) -> Result<()> {
                 stdout.flush()?;
             }
             "notifications/initialized" => {}
+            "ping" => {
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {}
+                });
+                writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
+                stdout.flush()?;
+            }
             "tools/list" => {
                 let resp = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -1663,17 +1677,17 @@ fn cmd_mcp(args: CommonArgs) -> Result<()> {
                         "tools": [
                             {
                                 "name": "vibe_router_status",
-                                "description": "Inspect Vibe Router system status, active models, token totals, and cache hit rate.",
+                                "description": "Request and token totals from stored usage metrics.",
                                 "inputSchema": { "type": "object", "properties": {} }
                             },
                             {
                                 "name": "vibe_router_costs",
-                                "description": "Get micro-dollar cost breakdown, spend totals, and latency percentiles.",
+                                "description": "Total recorded spend (micro-dollars) and latency percentiles.",
                                 "inputSchema": { "type": "object", "properties": {} }
                             },
                             {
                                 "name": "vibe_router_health",
-                                "description": "Inspect provider circuit breaker states and model health.",
+                                "description": "List configured provider ids (live circuit state is on GET /api/health of a running server).",
                                 "inputSchema": { "type": "object", "properties": {} }
                             },
                             {
@@ -1695,7 +1709,8 @@ fn cmd_mcp(args: CommonArgs) -> Result<()> {
                                     "type": "object",
                                     "properties": {
                                         "url": { "type": "string" },
-                                        "tag": { "type": "string", "default": "cf-worker" }
+                                        "tag": { "type": "string", "default": "cf-worker" },
+                                        "id": { "type": "string" }
                                     },
                                     "required": ["url"]
                                 }
@@ -1720,7 +1735,7 @@ fn cmd_mcp(args: CommonArgs) -> Result<()> {
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
 
-                let tool_result_text =
+                let (tool_result_text, is_error) =
                     rt.block_on(async { execute_mcp_tool(&cfg, tool_name, &arguments).await });
 
                 let resp = serde_json::json!({
@@ -1732,7 +1747,8 @@ fn cmd_mcp(args: CommonArgs) -> Result<()> {
                                 "type": "text",
                                 "text": tool_result_text
                             }
-                        ]
+                        ],
+                        "isError": is_error
                     }
                 });
                 writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
@@ -1761,14 +1777,14 @@ async fn execute_mcp_tool(
     cfg: &AppConfig,
     tool_name: &str,
     arguments: &serde_json::Value,
-) -> String {
+) -> (String, bool) {
     let backend =
         match vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await {
             Ok(b) => b,
-            Err(e) => return format!("Storage error: {e}"),
+            Err(e) => return (format!("Storage error: {e}"), true),
         };
 
-    match tool_name {
+    let text = match tool_name {
         "vibe_router_status" | "vr_status" => {
             let m = backend.get_usage_metrics().await.unwrap_or_default();
             format!(
@@ -1810,7 +1826,9 @@ async fn execute_mcp_tool(
             // Same validation as POST /api/aliases and the CLI.
             match validate_alias_input(cfg, &backend, alias, target).await {
                 Ok((alias, target)) => match backend.save_alias(&alias, &target).await {
-                    Ok(_) => format!("Success: set alias `{alias}` -> `{target}`"),
+                    Ok(_) => format!(
+                        "Success: set alias `{alias}` -> `{target}` (restart the server to apply)"
+                    ),
                     Err(e) => format!("Error saving alias: {e}"),
                 },
                 Err(e) => format!("Error: {e}"),
@@ -1838,7 +1856,9 @@ async fn execute_mcp_tool(
                         weight: 1,
                     };
                     match backend.save_proxy(&record).await {
-                        Ok(_) => format!("Success: proxy `{id}` [{tag}] -> `{url}` persisted"),
+                        Ok(_) => format!(
+                            "Success: proxy `{id}` [{tag}] persisted (restart the server to apply)"
+                        ),
                         Err(e) => format!("Error saving proxy: {e}"),
                     }
                 }
@@ -1846,7 +1866,9 @@ async fn execute_mcp_tool(
             }
         }
         _ => format!("Unknown tool: {tool_name}"),
-    }
+    };
+    let is_error = text.starts_with("Error") || text.starts_with("Unknown tool");
+    (text, is_error)
 }
 
 #[cfg(test)]
@@ -1949,7 +1971,11 @@ id = "m"
         let cfg = mcp_cfg();
         let call = |args: serde_json::Value| {
             let cfg = cfg.clone();
-            async move { execute_mcp_tool(&cfg, "vibe_router_set_alias", &args).await }
+            async move {
+                execute_mcp_tool(&cfg, "vibe_router_set_alias", &args)
+                    .await
+                    .0
+            }
         };
         let out = call(serde_json::json!({"alias": "bad/name", "target": "good/m"})).await;
         assert!(out.contains("cannot contain"), "{out}");
@@ -1966,7 +1992,11 @@ id = "m"
         let cfg = mcp_cfg();
         let call = |args: serde_json::Value| {
             let cfg = cfg.clone();
-            async move { execute_mcp_tool(&cfg, "vibe_router_add_proxy", &args).await }
+            async move {
+                execute_mcp_tool(&cfg, "vibe_router_add_proxy", &args)
+                    .await
+                    .0
+            }
         };
         let out = call(serde_json::json!({"url": "https://93.184.216.34", "tag": "bogus"})).await;
         assert!(out.contains("unknown proxy tag"), "{out}");

@@ -66,6 +66,19 @@ pub struct HardwareProfile {
     pub memory_first_storage: bool,
 }
 
+/// Parse the `VIBE_ROUTER_PROFILE` value: `Ok(None)` when unset/empty,
+/// `Err` with an operator-facing warning when set but unknown.
+pub fn parse_profile_env(value: Option<&str>) -> Result<Option<RuntimeProfile>, String> {
+    match value {
+        None => Ok(None),
+        Some(v) if v.trim().is_empty() => Ok(None),
+        Some(v) => v
+            .parse::<RuntimeProfile>()
+            .map(Some)
+            .map_err(|e| format!("ignoring invalid VIBE_ROUTER_PROFILE: {e}")),
+    }
+}
+
 impl HardwareProfile {
     /// Detect hardware resources and resolve the active execution profile.
     pub fn detect(profile_override: Option<RuntimeProfile>) -> Self {
@@ -77,9 +90,16 @@ impl HardwareProfile {
 
         let explicit_profile = profile_override
             .or_else(|| {
-                std::env::var("VIBE_ROUTER_PROFILE")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
+                // An invalid VIBE_ROUTER_PROFILE used to be silently
+                // ignored (unlike --profile, which errors): warn loudly
+                // and fall back to auto-detection.
+                match parse_profile_env(std::env::var("VIBE_ROUTER_PROFILE").ok().as_deref()) {
+                    Ok(profile) => profile,
+                    Err(warning) => {
+                        eprintln!("warning: {warning}; falling back to auto profile detection");
+                        None
+                    }
+                }
             })
             .unwrap_or(RuntimeProfile::Auto);
 
@@ -287,5 +307,17 @@ mod tests {
         let win_abs = "E:\\VibeRouter\\config\\vibe.toml";
         let norm2 = normalize_to_portable(win_abs, Some("E:/VibeRouter"));
         assert_eq!(norm2, "{{PORTABLE_ROOT}}/config/vibe.toml");
+    }
+
+    #[test]
+    fn profile_env_parsing_warns_on_invalid() {
+        assert_eq!(parse_profile_env(None).unwrap(), None);
+        assert_eq!(parse_profile_env(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_profile_env(Some("vps")).unwrap(),
+            Some(RuntimeProfile::Vps)
+        );
+        let err = parse_profile_env(Some("bogus")).unwrap_err();
+        assert!(err.contains("VIBE_ROUTER_PROFILE"), "{err}");
     }
 }
