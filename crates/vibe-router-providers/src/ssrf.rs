@@ -1,0 +1,277 @@
+//! The one SSRF address policy, shared by the catalog registration
+//! check and the transport's per-request DNS re-check. The two used
+//! to carry duplicate range tables that could drift apart (a range
+//! blocked at registration but allowed at execution, or vice versa).
+//!
+//! Policy: a runtime/feed-authored provider may only target a
+//! globally routable unicast address. Everything else — loopback,
+//! RFC1918 private, link-local (cloud metadata), CGNAT shared
+//! address space, benchmarking/documentation/reserved ranges,
+//! multicast, and IPv6 forms that embed an IPv4 address (mapped,
+//! compatible, NAT64, 6to4, Teredo) whose embedded address is
+//! itself blocked — is refused.
+//!
+//! Known residual, deliberately not redesigned here: the check
+//! resolves the hostname and the connect resolves it again, so a
+//! DNS answer that changes between the two (rebinding TOCTOU) is
+//! not pinned. The per-request re-check narrows the window to
+//! milliseconds; closing it needs resolver pinning in the HTTP
+//! client, which reqwest does not expose.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// True when `ip` must never be dialled for a runtime/feed-authored
+/// provider (see module docs for the range policy).
+pub(crate) fn is_blocked_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(*v4),
+        IpAddr::V6(v6) => is_blocked_v6(*v6),
+    }
+}
+
+fn is_blocked_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    v4.is_loopback()               // 127.0.0.0/8
+        || v4.is_private()         // 10/8, 172.16/12, 192.168/16
+        || v4.is_link_local()      // 169.254.0.0/16 (cloud metadata)
+        || v4.is_unspecified()     // 0.0.0.0
+        || v4.is_multicast()       // 224.0.0.0/4
+        || a == 0                  // 0.0.0.0/8 "this network"
+        || a >= 240                // 240.0.0.0/4 reserved (incl. broadcast)
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT shared space
+        || (a == 198 && (b == 18 || b == 19))    // 198.18.0.0/15 benchmarking
+        || (a == 192 && b == 0 && c == 0)        // 192.0.0.0/24 IETF special registry
+        || (a == 192 && b == 0 && c == 2)        // 192.0.2.0/24 TEST-NET-1
+        || (a == 198 && b == 51 && c == 100)     // 198.51.100.0/24 TEST-NET-2
+        || (a == 203 && b == 0 && c == 113)      // 203.0.113.0/24 TEST-NET-3
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 deprecated 6to4 relay
+}
+
+fn is_blocked_v6(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return true; // ::1, ::, ff00::/8
+    }
+    if (seg[0] & 0xffc0) == 0xfe80 {
+        return true; // fe80::/10 link-local
+    }
+    if (seg[0] & 0xffc0) == 0xfec0 {
+        return true; // fec0::/10 deprecated site-local
+    }
+    if (seg[0] & 0xfe00) == 0xfc00 {
+        return true; // fc00::/7 unique-local
+    }
+    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        return true; // 100::/64 discard-only
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return true; // 2001:db8::/32 documentation
+    }
+    if seg[0] == 0x3fff && (seg[1] & 0xf000) == 0 {
+        return true; // 3fff::/20 documentation
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0002 {
+        return true; // 2001:2::/48 benchmarking
+    }
+    if seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020 {
+        return true; // 2001:20::/28 ORCHIDv2 (non-routable identifiers)
+    }
+    // Embedded-IPv4 forms: judge the IPv4 inside, which is where a
+    // dual-stack resolver / translator actually connects.
+    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+        // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible).
+        // ::1 / :: already returned above, so the compatible unwrap
+        // cannot misjudge them as 0.0.0.1 / 0.0.0.0.
+        return is_blocked_v4(v4);
+    }
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        // 64:ff9b::/96 NAT64 well-known prefix: embedded IPv4 is
+        // the low 32 bits.
+        return is_blocked_v4(embedded_v4(seg[6], seg[7]));
+    }
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        // 64:ff9b:1::/48 local-use NAT64: a translation prefix for
+        // local networks, never a public destination. The embedded
+        // address layout varies, so block the prefix outright.
+        return true;
+    }
+    if seg[0] == 0x2002 {
+        // 2002::/16 6to4: embedded IPv4 is segments 1..3.
+        return is_blocked_v4(embedded_v4(seg[1], seg[2]));
+    }
+    if seg[0] == 0x2001 && seg[1] == 0 {
+        // 2001::/32 Teredo: the server IPv4 is segments 2..4 and
+        // the client IPv4 is the bitwise NOT of the low 32 bits.
+        // Either endpoint being non-public makes the tunnel a
+        // route into a blocked network.
+        let server = embedded_v4(seg[2], seg[3]);
+        let client = Ipv4Addr::from(!u32::from(embedded_v4(seg[6], seg[7])));
+        return is_blocked_v4(server) || is_blocked_v4(client);
+    }
+    false
+}
+
+fn embedded_v4(hi: u16, lo: u16) -> Ipv4Addr {
+    let [a, b] = hi.to_be_bytes();
+    let [c, d] = lo.to_be_bytes();
+    Ipv4Addr::new(a, b, c, d)
+}
+
+/// True when `ip` is a local address a *discovery-validated* node
+/// may legitimately sit on: loopback, RFC1918 private, or IPv6
+/// unique-local — but never link-local (169.254.0.0/16 / fe80::/10,
+/// the cloud-metadata range) and never the AWS IPv6 metadata
+/// address inside ULA space. This is the exact exemption the
+/// transport grants a discovery-owned registration; every other
+/// address (public, CGNAT, metadata, …) stays blocked for it, so a
+/// claim that no longer matches the validated local base cannot
+/// ride the exemption to a non-local target.
+pub(crate) fn is_discovery_local_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            if *v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254) {
+                return false; // fd00:ec2::254 cloud metadata
+            }
+            if v6.is_loopback() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return v4.is_loopback() || v4.is_private();
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocked(s: &str) -> bool {
+        is_blocked_ip(&s.parse::<IpAddr>().unwrap())
+    }
+
+    #[test]
+    fn blocked_ranges_table() {
+        for ip in [
+            // Loopback / private / link-local / unspecified / this-network.
+            "127.0.0.1",
+            "127.5.0.9",
+            "10.0.0.5",
+            "172.16.3.4",
+            "172.31.255.1",
+            "192.168.1.20",
+            "169.254.169.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            // CGNAT shared address space.
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.254",
+            // Benchmarking.
+            "198.18.0.1",
+            "198.19.255.1",
+            // Documentation.
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            // IETF special / deprecated relay.
+            "192.0.0.1",
+            "192.88.99.1",
+            // Multicast / reserved / broadcast.
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            // IPv6 loopback/unspecified/link-local/ULA/site-local/multicast.
+            "::1",
+            "::",
+            "fe80::1",
+            "febf::1",
+            "fd00::1",
+            "fc00::1",
+            "fec0::1",
+            "ff02::1",
+            // Discard / documentation / benchmarking / ORCHID.
+            "100::1",
+            "2001:db8::1",
+            "3fff::1",
+            "2001:2::1",
+            "2001:20::1",
+            // Embedded blocked IPv4: mapped, compatible, NAT64,
+            // local-use NAT64, 6to4, Teredo (server and client).
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::a9fe:a9fe", // 169.254.169.254
+            "64:ff9b::7f00:1",    // 127.0.0.1
+            "64:ff9b:1::1",
+            "2002:7f00:1::1", // 6to4 embedding 127.0.0.1
+            "2002:a9fe:a9fe::1",
+            "2001:0:7f00:1::1",          // Teredo server 127.0.0.1
+            "2001:0:808:808::80ff:fffe", // Teredo client ~127.0.0.1
+        ] {
+            assert!(blocked(ip), "{ip} must be blocked");
+        }
+        for ip in [
+            "8.8.8.8",
+            "93.184.216.34",
+            "172.32.0.1",   // just outside 172.16/12
+            "100.63.255.1", // just below CGNAT
+            "100.128.0.1",  // just above CGNAT
+            "198.17.0.1",   // just below benchmarking /15
+            "198.20.0.1",   // just above
+            "192.0.3.1",
+            "223.255.255.1", // just below multicast
+            "2606:4700::1",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",          // NAT64 embedding a public v4
+            "2002:808:808::1",           // 6to4 embedding a public v4
+            "2001:0:808:808::f7f7:f7f7", // Teredo public server+client
+        ] {
+            assert!(!blocked(ip), "{ip} must be allowed");
+        }
+    }
+
+    #[test]
+    fn discovery_local_table() {
+        let local = |s: &str| is_discovery_local_ip(&s.parse::<IpAddr>().unwrap());
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.5",
+            "192.168.1.50",
+            "::1",
+            "fd00::5",
+            "fc00::5",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.50",
+        ] {
+            assert!(local(ip), "{ip} is a discovery-local address");
+        }
+        for ip in [
+            // Metadata / link-local never rides the exemption.
+            "169.254.169.254",
+            "169.254.1.5",
+            "fe80::1",
+            "fd00:ec2::254",
+            // Non-local targets stay blocked for discovery claims.
+            "8.8.8.8",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::ffff:169.254.169.254",
+            "2606:4700::1",
+        ] {
+            assert!(!local(ip), "{ip} must not ride the discovery exemption");
+        }
+    }
+}

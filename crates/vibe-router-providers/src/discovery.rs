@@ -114,6 +114,27 @@ fn claimed_base_is_local(base: &str) -> bool {
     }
 }
 
+/// A claimed base the transport may exempt from the local-network
+/// SSRF block: `localhost` or a loopback/private/ULA IP literal —
+/// the local-node ranges, minus link-local. A link-local claim
+/// (169.254.0.0/16, fe80::/10) can be a real LAN node, but it is
+/// also the cloud-metadata range, so it never rides the exemption;
+/// neither does a public or otherwise non-local claim (an
+/// operator-configured public HTTP fallback executes under the
+/// ordinary public-target policy instead).
+pub(crate) fn claimed_base_is_exempt_local(base: &str) -> bool {
+    match parse_claimed_base(base) {
+        Some(url) => {
+            let host = claimed_host(&url);
+            host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| crate::ssrf::is_discovery_local_ip(&ip))
+        }
+        None => false,
+    }
+}
+
 /// UDP replies must additionally claim the peer's own address (or loopback
 /// when the peer is loopback), so a responder cannot point the router —
 /// and its token — at a third party.
@@ -516,6 +537,14 @@ fn is_discovery_shape(p: &ConfigProvider) -> bool {
     else {
         return false;
     };
+    // The discovery mark must name the same base: an operator
+    // provider that merely mimics the display/URL shape (built
+    // via config/dashboard, mark `None`) is the operator's, never
+    // discovery's to overwrite or delete — and never carries the
+    // transport's local-target exemption.
+    if p.discovery_claim_base.as_deref() != Some(base) {
+        return false;
+    }
     if p.transport.base_url != format!("{base}/v1/chat/completions") {
         return false;
     }
@@ -638,6 +667,16 @@ pub fn reconcile(
                 models: node.models.clone(),
                 passthrough: true,
                 key_pool,
+                // Trust boundary (see ConfigProvider docs): this
+                // mark is what lets the transport execute a
+                // peer-validated local node under the default
+                // SSRF policy. It is set only here, from the
+                // claimed base discovery validated (UDP claims
+                // must match the replying peer; HTTP fallbacks
+                // are operator-configured), and the transport
+                // re-checks that the claim is local and the URL
+                // still matches it on every request.
+                discovery_claim_base: Some(node.base_url.clone()),
             },
             |current_registration, is_file, disabled| {
                 !is_file

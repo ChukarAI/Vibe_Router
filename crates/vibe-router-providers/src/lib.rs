@@ -30,6 +30,8 @@ pub use auto::{generate_auto_combos, AutoMember, OTHERS_COMBO};
 mod http;
 pub use http::{default_client, HttpUpstream};
 
+pub(crate) mod ssrf;
+
 pub mod pool;
 pub use pool::{InFlightGuard, KeySlot, ProviderKeyPool};
 
@@ -75,6 +77,22 @@ pub struct ConfigProvider {
     /// clones, so a 429 on one in-flight request cools the key for every
     /// later one.
     pub key_pool: Arc<ProviderKeyPool>,
+    /// The node base (`http://192.168.1.50:20129`) this
+    /// registration was created from by local-node discovery, or
+    /// `None` for every other writer (config file, dashboard/API,
+    /// catalog). This is the transport's SSRF trust boundary:
+    /// exactly a discovery-marked registration whose claim was
+    /// peer-validated as a local node (loopback/private host) and
+    /// whose `transport.base_url` is still
+    /// `<claim>/v1/chat/completions` may execute against a
+    /// loopback/private target under the default SSRF policy
+    /// (link-local/metadata stays blocked even then). A writer
+    /// that clones a discovery registration onto a different
+    /// endpoint must clear the mark; the transport blocks a
+    /// marked registration whose URL no longer matches the claim
+    /// rather than exempting — or silently reclassifying — the
+    /// new target.
+    pub discovery_claim_base: Option<String>,
 }
 
 /// The live registry. Cloned cheaply (Arc inside); swapped wholesale on
@@ -522,7 +540,14 @@ impl Registry {
     /// cache. Generated auto-combos are excluded: their member
     /// order follows measured stats, and a stats refeed must not
     /// purge. Model metadata (context, price, tier…) is excluded
-    /// for the same reason — it does not change who answers.
+    /// for the same reason — it does not change who answers. The
+    /// credential *shape* is included (auth scheme, auth header
+    /// name, configured header names — never secret values or
+    /// header values, which can carry credentials): switching a
+    /// provider from bearer to a custom header, or adding a
+    /// routing header, can change which account/tier answers at
+    /// the same URL, so it must purge like an endpoint change.
+    /// Rotating a secret value alone does not move it.
     pub fn identity_fingerprint(&self) -> String {
         // Lock order inner -> aliases -> runtime, matching
         // resolve/list (see resolve_alias).
@@ -548,6 +573,34 @@ impl Registry {
             field(&mut out, id);
             field(&mut out, &p.transport.base_url);
             field(&mut out, p.transport.format.as_str());
+            // Credential shape only (see fn docs): scheme and
+            // header names, never values.
+            match &p.auth {
+                vibe_router_core::Auth::None => field(&mut out, "auth:none"),
+                vibe_router_core::Auth::Bearer { .. } => field(&mut out, "auth:bearer"),
+                vibe_router_core::Auth::Header { name, scheme, .. } => {
+                    field(&mut out, "auth:header");
+                    field(&mut out, &name.to_ascii_lowercase());
+                    field(
+                        &mut out,
+                        match scheme {
+                            vibe_router_core::HeaderScheme::Raw => "raw",
+                            vibe_router_core::HeaderScheme::Bearer => "bearer",
+                        },
+                    );
+                }
+            }
+            let mut header_names: Vec<String> = p
+                .transport
+                .headers
+                .iter()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect();
+            header_names.sort();
+            field(&mut out, &header_names.len().to_string());
+            for name in &header_names {
+                field(&mut out, name);
+            }
         }
         // File combos merged with runtime combos (runtime wins) —
         // the non-generated combo surface. Auto-combos live only in
@@ -974,37 +1027,93 @@ impl Registry {
 
     /// Validate an alias create/update at the boundary: the
     /// alias must not shadow an existing combo name, and the
-    /// resulting chain must not cycle. Cycles were constructible
-    /// by update (`a->model`, `b->a`, then `a->b` passed because
+    /// resulting chain must neither cycle nor exceed
+    /// [`MAX_ALIAS_HOPS`] — the same bound `resolve` enforces, so
+    /// a chain that would 404 at request time is rejected at
+    /// creation instead. Cycles were constructible by update
+    /// (`a->model`, `b->a`, then `a->b` passed because
     /// `resolve(b)` was Ok) and then silently 404'd at request
-    /// time. Target existence is the caller's check (it needs
+    /// time; over-long chains had the same failure shape. The
+    /// length check covers chains *through* this alias in both
+    /// directions: retargeting an alias that many aliases already
+    /// point at can push a predecessor's chain over the bound
+    /// even when this alias's own suffix is short. A pre-existing
+    /// over-long chain elsewhere does not block an unrelated
+    /// alias. Target existence is the caller's check (it needs
     /// the same error shape as before).
     pub fn validate_alias(&self, alias: &str, target: &str) -> Result<(), String> {
-        if self.inner.read().combos.contains_key(alias) {
+        // Lock order inner -> aliases, matching resolve/list.
+        let data = self.inner.read();
+        if data.combos.contains_key(alias) {
             return Err(format!(
                 "alias `{alias}` shadows an existing combo of the same name"
             ));
         }
-        // Walk the chain as it would exist after this update.
         let aliases = self.aliases.read();
+        // The chain as it would exist after this update. A combo
+        // name stops the walk, mirroring `resolve` (a stored alias
+        // shadowing a combo does not hijack it).
+        let next_of = |current: &str| -> Option<String> {
+            if data.combos.contains_key(current) {
+                None
+            } else if current == alias {
+                Some(target.to_string())
+            } else {
+                aliases.get(current).cloned()
+            }
+        };
+        // Suffix: hops from this alias to the chain's end.
         let mut visited: HashSet<String> = HashSet::new();
         let mut current = alias.to_string();
-        loop {
+        let mut suffix_hops = 0usize;
+        while let Some(next) = next_of(&current) {
             if !visited.insert(current.clone()) {
                 return Err(format!(
                     "alias `{alias}` would create a cycle through `{current}`"
                 ));
             }
-            let next = if current == alias {
-                Some(target.to_string())
-            } else {
-                aliases.get(&current).cloned()
-            };
-            match next {
-                Some(t) => current = t,
-                None => return Ok(()),
+            suffix_hops += 1;
+            if suffix_hops > MAX_ALIAS_HOPS {
+                return Err(format!(
+                    "alias `{alias}` would create a chain exceeding {MAX_ALIAS_HOPS} hops"
+                ));
+            }
+            current = next;
+        }
+        // Predecessors: aliases whose chain runs through this one.
+        // Reverse edges of the hypothetical graph; a combo-named
+        // predecessor stops resolution at the combo, so its own
+        // predecessors never traverse through it either.
+        let mut predecessors: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (name, existing_target) in aliases.iter() {
+            if name != alias {
+                predecessors
+                    .entry(existing_target.as_str())
+                    .or_default()
+                    .push(name.as_str());
             }
         }
+        let mut seen: HashSet<&str> = HashSet::new();
+        seen.insert(alias);
+        let mut frontier: Vec<(&str, usize)> = vec![(alias, 0)];
+        while let Some((node, depth)) = frontier.pop() {
+            let Some(preds) = predecessors.get(node) else {
+                continue;
+            };
+            for pred in preds {
+                if data.combos.contains_key(*pred) || !seen.insert(pred) {
+                    continue;
+                }
+                let pred_depth = depth + 1;
+                if pred_depth + suffix_hops > MAX_ALIAS_HOPS {
+                    return Err(format!(
+                        "alias `{alias}` would create a chain exceeding {MAX_ALIAS_HOPS} hops through `{pred}`"
+                    ));
+                }
+                frontier.push((pred, pred_depth));
+            }
+        }
+        Ok(())
     }
 
     /// The smart proxy pool.
@@ -1017,6 +1126,17 @@ impl Registry {
 /// from a catalog-advertised spec for the same model. A stated value —
 /// including `effort_levels: Some([])`, "known to accept none" — is
 /// never overwritten by the feed.
+///
+/// Free/price cross-field rule: the `free` flag describes *this
+/// route* (declared, or filled from the overlay when undeclared),
+/// while an overlay price may describe a list price or a different
+/// (e.g. anonymous) route. `effective_free` lets a known price win
+/// over the flag, so an overlay price is filled only when it agrees
+/// with the effective flag — declared `free: false` + zero overlay
+/// price stays not-known-free (price not filled), declared
+/// `free: true` + positive overlay price stays free (price not
+/// filled). With no flag stated anywhere, the price fills and
+/// determines effective-free as before.
 fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
     if declared.name.is_none() {
         declared.name = catalog.name.clone();
@@ -1040,7 +1160,16 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
         declared.free = catalog.free;
     }
     if declared.price_micros.is_none() {
-        declared.price_micros = catalog.price_micros;
+        // Only fill a price that does not flip effective-free
+        // against the (declared or just-filled) free flag; see the
+        // cross-field rule above.
+        let agrees = match (declared.free, catalog.price_micros) {
+            (Some(free), Some(price)) => free == price.is_zero(),
+            _ => true,
+        };
+        if agrees {
+            declared.price_micros = catalog.price_micros;
+        }
     }
     if declared.quality.is_none() {
         declared.quality = catalog.quality.clone();
@@ -1168,6 +1297,7 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
         models: p.model_specs(),
         passthrough: p.passthrough,
         key_pool: Arc::new(key_pool),
+        discovery_claim_base: None,
     }
 }
 
@@ -1245,6 +1375,9 @@ impl ModelRegistry for Registry {
             let aliases = self.aliases.read();
             let mut invalid: Vec<&str> = Vec::new();
             let mut members: Vec<&String> = Vec::new();
+            // HashSet membership: the linear `members.contains`
+            // made resolving a large stored combo quadratic.
+            let mut seen_members: HashSet<&str> = HashSet::new();
             for m in &combo.models {
                 let malformed = match m.split_once('/') {
                     Some((provider, rest)) => provider.is_empty() || rest.is_empty(),
@@ -1252,7 +1385,7 @@ impl ModelRegistry for Registry {
                 };
                 if malformed || data.combos.contains_key(m) || aliases.contains_key(m) {
                     invalid.push(m);
-                } else if members.contains(&m) {
+                } else if !seen_members.insert(m.as_str()) {
                     // Duplicate stored member (validation rejects
                     // these at write time; a hand-edited store can
                     // still carry one): keep the first occurrence
@@ -2541,5 +2674,160 @@ mod tests {
         assert!(r.set_alias_if_absent("free", "daily-free"));
         assert!(!r.set_alias_if_absent("free", "a/x"));
         assert_eq!(r.get_alias("free").as_deref(), Some("daily-free"));
+    }
+
+    #[test]
+    fn alias_validation_rejects_chains_exceeding_max_hops() {
+        // Regression (audit): validate_alias accepted chains
+        // longer than MAX_ALIAS_HOPS, which then 404'd at resolve.
+        let r = Registry::from_config(&cfg(vec![provider("a", vec!["x"], false)], vec![]));
+        // a1 -> a/x, a2 -> a1, ... a16 -> a15: resolving a16
+        // traverses exactly MAX_ALIAS_HOPS aliases.
+        r.set_alias("a1", "a/x");
+        for i in 2..=MAX_ALIAS_HOPS {
+            assert!(
+                r.validate_alias(&format!("a{i}"), &format!("a{}", i - 1))
+                    .is_ok(),
+                "chain of {i} hops is within the bound"
+            );
+            r.set_alias(format!("a{i}"), format!("a{}", i - 1));
+        }
+        assert!(r.resolve(&format!("a{MAX_ALIAS_HOPS}")).is_ok());
+        // One more hop exceeds the bound and is rejected at
+        // creation, not discovered at request time.
+        assert!(
+            r.validate_alias(
+                &format!("a{}", MAX_ALIAS_HOPS + 1),
+                &format!("a{MAX_ALIAS_HOPS}")
+            )
+            .is_err(),
+            "chain exceeding MAX_ALIAS_HOPS must be rejected"
+        );
+
+        // Predecessor direction: retargeting an alias many aliases
+        // point at can push their chains over the bound even when
+        // the alias's own suffix is short.
+        let r = Registry::from_config(&cfg(vec![provider("a", vec!["x"], false)], vec![]));
+        r.set_alias("mid", "a/x");
+        r.set_alias("p1", "mid");
+        for i in 2..MAX_ALIAS_HOPS {
+            r.set_alias(format!("p{i}"), format!("p{}", i - 1));
+        }
+        // p15 -> ... -> p1 -> mid -> a/x is exactly at the bound.
+        assert!(r.validate_alias("mid", "a/x").is_ok());
+        // mid -> b -> a/x makes p15's chain one hop too long.
+        r.set_alias("b", "a/x");
+        assert!(
+            r.validate_alias("mid", "b").is_err(),
+            "retarget pushing a predecessor chain over the bound must be rejected"
+        );
+    }
+
+    fn priced_spec(free: Option<bool>, price: Option<(u64, u64)>) -> ModelSpec {
+        ModelSpec {
+            id: "m".into(),
+            name: None,
+            context: None,
+            max_output: None,
+            capabilities: Vec::new(),
+            effort_levels: None,
+            supports_tools: None,
+            supports_vision: None,
+            free,
+            price_micros: price
+                .map(|(prompt, completion)| vibe_router_core::PriceMicros { prompt, completion }),
+            quality: None,
+            stated_latency: None,
+        }
+    }
+
+    #[test]
+    fn pricing_overlay_never_flips_declared_free_flag() {
+        // Declared paid + zero overlay price: stays not-known-free,
+        // price not filled (effective_free lets price win).
+        let mut declared = priced_spec(Some(false), None);
+        fill_unknown_metadata(&mut declared, &priced_spec(None, Some((0, 0))));
+        assert_eq!(declared.effective_free(), Some(false));
+        assert_eq!(declared.price_micros, None);
+
+        // Declared free + positive overlay price: stays free,
+        // price not filled.
+        let mut declared = priced_spec(Some(true), None);
+        fill_unknown_metadata(&mut declared, &priced_spec(None, Some((100, 200))));
+        assert_eq!(declared.effective_free(), Some(true));
+        assert_eq!(declared.price_micros, None);
+
+        // Consistent prices still fill, both directions.
+        let mut declared = priced_spec(Some(false), None);
+        fill_unknown_metadata(&mut declared, &priced_spec(None, Some((100, 200))));
+        assert_eq!(declared.effective_free(), Some(false));
+        assert!(declared.price_micros.is_some());
+        let mut declared = priced_spec(Some(true), None);
+        fill_unknown_metadata(&mut declared, &priced_spec(None, Some((0, 0))));
+        assert_eq!(declared.effective_free(), Some(true));
+        assert!(declared.price_micros.is_some());
+
+        // No flag anywhere: price fills and determines free.
+        let mut declared = priced_spec(None, None);
+        fill_unknown_metadata(&mut declared, &priced_spec(None, Some((0, 0))));
+        assert_eq!(declared.effective_free(), Some(true));
+        // Overlay flag + contradicting overlay price: the flag
+        // (route claim) wins, price is not filled.
+        let mut declared = priced_spec(None, None);
+        fill_unknown_metadata(&mut declared, &priced_spec(Some(false), Some((0, 0))));
+        assert_eq!(declared.effective_free(), Some(false));
+        assert_eq!(declared.price_micros, None);
+    }
+
+    #[test]
+    fn identity_fingerprint_tracks_credential_shape_not_secret_values() {
+        // Auth scheme / header names are identity (they can change
+        // which account answers at the same URL); secret values
+        // are not, and must never enter the fingerprint.
+        let base = Registry::from_config(&cfg(vec![provider("a", vec!["x"], false)], vec![]));
+        let base_fp = base.identity_fingerprint();
+
+        let mut header_auth = build_provider(&provider("a", vec!["x"], false));
+        header_auth.auth = vibe_router_core::Auth::Header {
+            name: "x-api-key".into(),
+            scheme: vibe_router_core::HeaderScheme::Raw,
+            key_pool: vibe_router_core::KeyPool::single(vibe_router_core::SecretRef::Literal(
+                "sekrit-one".into(),
+            )),
+        };
+        let r = Registry::from_config(&AppConfig::minimal());
+        r.set_runtime_provider(header_auth.clone());
+        let header_fp = r.identity_fingerprint();
+        assert_ne!(base_fp, header_fp, "auth scheme/header change is identity");
+        assert!(
+            !header_fp.contains("sekrit-one"),
+            "secret value in fingerprint"
+        );
+
+        // Rotating only the secret value does not move it.
+        let mut rotated = header_auth.clone();
+        rotated.auth = vibe_router_core::Auth::Header {
+            name: "x-api-key".into(),
+            scheme: vibe_router_core::HeaderScheme::Raw,
+            key_pool: vibe_router_core::KeyPool::single(vibe_router_core::SecretRef::Literal(
+                "sekrit-two".into(),
+            )),
+        };
+        let r2 = Registry::from_config(&AppConfig::minimal());
+        r2.set_runtime_provider(rotated);
+        assert_eq!(header_fp, r2.identity_fingerprint());
+
+        // Adding a configured header (name only) moves it; its
+        // value never enters.
+        let mut with_header = header_auth;
+        with_header
+            .transport
+            .headers
+            .push(("x-routing".into(), "sekrit-three".into()));
+        let r3 = Registry::from_config(&AppConfig::minimal());
+        r3.set_runtime_provider(with_header);
+        let fp3 = r3.identity_fingerprint();
+        assert_ne!(header_fp, fp3, "header name change is identity");
+        assert!(!fp3.contains("sekrit-three"), "header value in fingerprint");
     }
 }

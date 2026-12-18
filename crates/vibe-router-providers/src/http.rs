@@ -36,7 +36,6 @@
 //! custom-header credentials to a host the SSRF check never vetted.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -217,6 +216,20 @@ impl HttpUpstream {
     /// into `allow_local_upstreams`. An unresolvable host or a slow
     /// resolver fails closed.
     ///
+    /// Discovery-owned registrations are the one runtime exception,
+    /// and a narrow one: a provider carrying discovery's claim mark
+    /// (see [`ConfigProvider::discovery_claim_base`]) whose URL
+    /// still matches the peer-validated local claim may resolve to
+    /// loopback/private/ULA addresses — that is the whole point of
+    /// discovering LAN nodes, which otherwise registered and listed
+    /// but could never execute under the default policy. The
+    /// exemption is exact: a marked registration whose URL no
+    /// longer matches its claim is blocked outright, a claim that
+    /// is not itself local (public fallback, link-local/metadata
+    /// range) gets no exemption, and every resolved address must
+    /// be discovery-local, so `localhost` resolving to a metadata
+    /// or public address still fails closed.
+    ///
     /// Known gap, left deliberately: when a forward proxy or the
     /// cf-worker relay resolves the target, this check still
     /// resolves the base host locally (it can false-block a name
@@ -229,17 +242,34 @@ impl HttpUpstream {
     /// needs relay cooperation, not a local check.
     async fn runtime_target_is_blocked(
         &self,
+        provider: &ConfigProvider,
         is_file_provider: bool,
-        base_url: &str,
         budget: Duration,
     ) -> bool {
-        // `is_file_provider` is captured atomically with the provider
-        // snapshot whose `base_url` this is: re-reading the registry
-        // here could apply a newer generation's trust decision to
-        // this generation's endpoint.
+        // `is_file_provider` and the discovery claim mark are
+        // captured atomically with the provider snapshot whose
+        // `base_url` this is: re-reading the registry here could
+        // apply a newer generation's trust decision to this
+        // generation's endpoint.
         if self.allow_local_upstreams || is_file_provider {
             return false;
         }
+        let base_url = &provider.transport.base_url;
+        // Discovery exemption (see fn docs): only a marked
+        // registration still pointing at its validated local
+        // claim, and then only to discovery-local addresses.
+        let discovery_exempt = match &provider.discovery_claim_base {
+            Some(claim) => {
+                if base_url != &format!("{claim}/v1/chat/completions") {
+                    // Claim mismatch: some writer cloned the mark
+                    // onto a different endpoint. Block rather than
+                    // exempt the new target or reclassify it.
+                    return true;
+                }
+                crate::discovery::claimed_base_is_exempt_local(claim)
+            }
+            None => false,
+        };
         let Ok(url) = url::Url::parse(base_url) else {
             return true;
         };
@@ -256,7 +286,19 @@ impl HttpUpstream {
         )
         .await;
         match lookup {
-            Ok(Ok(addrs)) => addrs.into_iter().any(|a| is_blocked_ip(&a.ip())),
+            Ok(Ok(addrs)) => {
+                let addrs: Vec<_> = addrs.collect();
+                if addrs.is_empty() {
+                    return true;
+                }
+                if discovery_exempt {
+                    !addrs
+                        .iter()
+                        .all(|a| crate::ssrf::is_discovery_local_ip(&a.ip()))
+                } else {
+                    addrs.iter().any(|a| crate::ssrf::is_blocked_ip(&a.ip()))
+                }
+            }
             _ => true,
         }
     }
@@ -524,35 +566,46 @@ impl HttpUpstream {
         // the body is consumed.
         let observed = self.observe_headers(req, response.headers());
         let is_success = (200..300).contains(&status);
-        let cap = if is_success {
-            MAX_UPSTREAM_JSON_BYTES
-        } else {
-            MAX_UPSTREAM_ERROR_BYTES
-        };
         let body_budget = budget.saturating_sub(started.elapsed());
-        let text = match tokio::time::timeout(body_budget, read_capped_text(response, cap)).await {
-            Err(_) => {
-                return (
-                    UpstreamResponse::Transport(transport(
-                        TransportErrorKind::Timeout,
-                        "upstream stalled while sending the response body",
-                    )),
-                    observed,
-                )
+        let text = if is_success {
+            match tokio::time::timeout(
+                body_budget,
+                read_capped_text(response, MAX_UPSTREAM_JSON_BYTES),
+            )
+            .await
+            {
+                Err(_) => {
+                    return (
+                        UpstreamResponse::Transport(transport(
+                            TransportErrorKind::Timeout,
+                            "upstream stalled while sending the response body",
+                        )),
+                        observed,
+                    )
+                }
+                Ok(Err(ReadBodyError::OverCap)) => {
+                    return (
+                        UpstreamResponse::Transport(transport(
+                            TransportErrorKind::Connect,
+                            "upstream response body exceeded the size cap",
+                        )),
+                        observed,
+                    )
+                }
+                Ok(Err(ReadBodyError::Io(e))) => {
+                    return (UpstreamResponse::Transport(map_reqwest_error(&e)), observed)
+                }
+                Ok(Ok(t)) => t,
             }
-            Ok(Err(ReadBodyError::OverCap)) => {
-                return (
-                    UpstreamResponse::Transport(transport(
-                        TransportErrorKind::Connect,
-                        "upstream response body exceeded the size cap",
-                    )),
-                    observed,
-                )
-            }
-            Ok(Err(ReadBodyError::Io(e))) => {
-                return (UpstreamResponse::Transport(map_reqwest_error(&e)), observed)
-            }
-            Ok(Ok(t)) => t,
+        } else {
+            // Error status semantics must survive an oversized or
+            // slow error body: a 429/401 with a >64KiB (or
+            // slow-dripping) body used to surface as a transport
+            // error, so the key never cooled and rotation never
+            // happened. The body is capped/truncated and whatever
+            // arrived within the budget is kept; status and the
+            // already-observed headers carry the verdict.
+            read_error_body(response, body_budget).await
         };
         let body: serde_json::Value = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -668,16 +721,10 @@ impl HttpUpstream {
             // the connect budget the headers already spent, then
             // classify. (A slow-dripping error body per key is how
             // rotation used to multiply past the request budget.)
+            // Oversized/slow bodies truncate to what arrived; the
+            // status verdict is preserved either way.
             let body_budget = header_budget.saturating_sub(started.elapsed());
-            let text = match tokio::time::timeout(
-                body_budget,
-                read_capped_text(response, MAX_UPSTREAM_ERROR_BYTES),
-            )
-            .await
-            {
-                Ok(Ok(t)) => t,
-                _ => String::new(),
-            };
+            let text = read_error_body(response, body_budget).await;
             let body: serde_json::Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
@@ -967,8 +1014,8 @@ impl UpstreamClient for HttpUpstream {
         // File providers are operator-trusted and exempt.
         if self
             .runtime_target_is_blocked(
+                &provider,
                 is_file_provider,
-                &provider.transport.base_url,
                 remaining_budget(&req).unwrap_or(DNS_CHECK_TIMEOUT),
             )
             .await
@@ -1966,33 +2013,6 @@ fn extract_usage(body: &serde_json::Value) -> Option<Usage> {
     ))
 }
 
-/// The IP half of the SSRF guard, shared by the literal checks and the
-/// request-time DNS check: loopback, link-local (cloud metadata), RFC1918
-/// private, unspecified, broadcast, and the 0.0.0.0/8 "this network" range.
-fn is_blocked_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_private()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.octets()[0] == 0
-        }
-        IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] & 0xfe00) == 0xfc00
-                || v6
-                    .to_ipv4_mapped()
-                    .or_else(|| v6.to_ipv4())
-                    .is_some_and(|v4| is_blocked_ip(&IpAddr::V4(v4)))
-        }
-    }
-}
-
 /// What a stream's pump reports when it terminates.
 enum PumpOutcome {
     /// Upstream closed cleanly (EOF or a terminal `[DONE]` / `message_stop`).
@@ -2119,6 +2139,39 @@ async fn read_capped_text(
         buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Read an *error* body best-effort under the byte cap and the
+/// remaining budget: truncation, a stall, or a read error all
+/// return whatever arrived instead of failing. The caller already
+/// has the status and headers — those carry the key-cooldown /
+/// rotation verdict, and an oversized or slow error body must not
+/// be able to erase them by turning the attempt into a transport
+/// error. Dropping the response closes the connection, so the
+/// unread remainder is never materialised.
+async fn read_error_body(response: reqwest::Response, budget: Duration) -> String {
+    let deadline = Instant::now() + budget;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = response.bytes_stream();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let room = MAX_UPSTREAM_ERROR_BYTES.saturating_sub(buf.len());
+                if chunk.len() >= room {
+                    buf.extend_from_slice(&chunk[..room]);
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            // EOF, read error, or budget spent: keep what arrived.
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn map_reqwest_error(e: &reqwest::Error) -> TransportError {

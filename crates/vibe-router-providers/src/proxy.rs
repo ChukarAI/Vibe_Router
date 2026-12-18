@@ -83,7 +83,12 @@ export default {
       method: request.method,
       headers: newHeaders,
       body: request.body,
-      redirect: "follow",
+      // Never follow redirects with the forwarded credentials:
+      // a 3xx is surfaced to the router as-is (status + Location),
+      // exactly like the router's own no-redirect transport. A
+      // provider that legitimately redirects must be configured
+      // at its final URL.
+      redirect: "manual",
     });
 
     try {
@@ -788,5 +793,14 @@ mod tests {
         assert!(CLOUDFLARE_WORKER_SCRIPT.contains("env.RELAY_SECRET"));
         assert!(CLOUDFLARE_WORKER_SCRIPT.contains("X-Relay-Secret"));
         assert!(CLOUDFLARE_WORKER_SCRIPT.contains("unauthorized relay request"));
+    }
+
+    #[test]
+    fn worker_relay_script_never_follows_redirects_with_credentials() {
+        // The relay forwards Authorization / X-API-Key; following
+        // a 3xx would re-send them to a host the router never
+        // vetted. Manual mode surfaces the 3xx to the router.
+        assert!(CLOUDFLARE_WORKER_SCRIPT.contains("redirect: \"manual\""));
+        assert!(!CLOUDFLARE_WORKER_SCRIPT.contains("redirect: \"follow\""));
     }
 }

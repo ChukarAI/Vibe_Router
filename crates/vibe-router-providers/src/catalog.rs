@@ -213,14 +213,25 @@ pub struct RadarCatalogModel {
     pub success_rate: Option<f64>,
 }
 
+/// A catalog model id that can be addressed as `provider/model`:
+/// empty or whitespace-only ids are dropped in every feed shape
+/// instead of registering a model no request can name (or, when
+/// they were a provider's only "models", a model-less passthrough).
+fn usable_model_id(id: &str) -> bool {
+    !id.trim().is_empty()
+}
+
 impl RadarCatalogModel {
     /// `free` is stated by the caller only for the auto-registered
     /// anonymous registration under the qualifying truly-free
     /// condition; overlay specs always pass `None` (the qualifying
     /// terms describe Radar's anonymous route, not an operator's
     /// configured one).
-    fn to_spec(&self, free: Option<bool>) -> ModelSpec {
-        ModelSpec {
+    fn to_spec(&self, free: Option<bool>) -> Option<ModelSpec> {
+        if !usable_model_id(&self.id) {
+            return None;
+        }
+        Some(ModelSpec {
             id: self.id.clone(),
             name: None,
             context: nonzero_context_length(self.context_length),
@@ -250,7 +261,7 @@ impl RadarCatalogModel {
                 self.samples,
                 self.success_rate,
             ),
-        }
+        })
     }
 }
 
@@ -319,8 +330,11 @@ pub struct CatalogModel {
 }
 
 impl CatalogModel {
-    fn to_spec(&self) -> ModelSpec {
-        ModelSpec {
+    fn to_spec(&self) -> Option<ModelSpec> {
+        if !usable_model_id(&self.id) {
+            return None;
+        }
+        Some(ModelSpec {
             id: self.id.clone(),
             name: self.name.clone(),
             context: nonzero_limit(self.context),
@@ -343,7 +357,7 @@ impl CatalogModel {
                 self.samples,
                 self.success_rate,
             ),
-        }
+        })
     }
 }
 
@@ -530,8 +544,24 @@ pub struct RadarProviderModel {
 }
 
 impl RadarProviderModel {
-    fn to_spec(&self) -> ModelSpec {
-        ModelSpec {
+    /// Whether this entry may join `daily-free`. The collection is
+    /// Radar's free-models list, so an entry with no free/price
+    /// statement joins on the collection's claim — but an entry
+    /// that itself states `free: false` or a positive price
+    /// contradicts that claim and must not join, whatever the
+    /// collection says. (A stated zero price with `free: false`
+    /// still does not join: the explicit flag is the route claim.)
+    fn daily_free_eligible(&self) -> bool {
+        usable_model_id(&self.id)
+            && self.free != Some(false)
+            && !self.price_micros.is_some_and(|p| !p.is_zero())
+    }
+
+    fn to_spec(&self) -> Option<ModelSpec> {
+        if !usable_model_id(&self.id) {
+            return None;
+        }
+        Some(ModelSpec {
             id: self.id.clone(),
             name: None,
             context: nonzero_context_length(self.context_length),
@@ -557,7 +587,7 @@ impl RadarProviderModel {
                 self.samples,
                 self.success_rate,
             ),
-        }
+        })
     }
 }
 
@@ -621,11 +651,14 @@ impl KeylessModel {
         }
     }
 
-    fn to_spec(&self) -> ModelSpec {
+    fn to_spec(&self) -> Option<ModelSpec> {
+        if !usable_model_id(self.id()) {
+            return None;
+        }
         // The feed explicitly classifies these endpoints as keyless;
         // that is a stated free claim, unlike an id suffix. Price
         // stays unknown unless the detailed shape states one.
-        match self {
+        Some(match self {
             Self::Id(id) => ModelSpec {
                 id: id.clone(),
                 name: None,
@@ -674,7 +707,7 @@ impl KeylessModel {
                     *success_rate,
                 ),
             },
-        }
+        })
     }
 }
 
@@ -941,14 +974,27 @@ pub async fn sync_remote_catalog(
     url: &str,
     tracked: &mut CatalogTracked,
 ) -> Result<usize, String> {
+    // Feed URLs can carry credentials (userinfo, `?api_key=…`):
+    // reqwest errors embed the full URL, so strip it from the
+    // error and name only the redacted form. These strings are
+    // logged by the serve loop.
+    let redacted_url = crate::proxy::redact_url_for_log(url);
     let resp = client
         .get(url)
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
-        .map_err(|e| format!("catalog fetch failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "catalog fetch failed for {redacted_url}: {}",
+                e.without_url()
+            )
+        })?;
     if !resp.status().is_success() {
-        return Err(format!("catalog returned HTTP {}", resp.status()));
+        return Err(format!(
+            "catalog at {redacted_url} returned HTTP {}",
+            resp.status()
+        ));
     }
     if let Some(len) = resp.content_length() {
         if len as usize > MAX_CATALOG_BYTES {
@@ -958,7 +1004,12 @@ pub async fn sync_remote_catalog(
     let mut buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("catalog read failed: {e}"))?;
+        let chunk = chunk.map_err(|e| {
+            format!(
+                "catalog read failed for {redacted_url}: {}",
+                e.without_url()
+            )
+        })?;
         if buf.len() + chunk.len() > MAX_CATALOG_BYTES {
             return Err(format!("catalog body exceeds {MAX_CATALOG_BYTES} byte cap"));
         }
@@ -1335,6 +1386,24 @@ async fn apply_catalog_doc(
                 continue;
             }
         }
+        if !cp.models.iter().any(|m| usable_model_id(&m.id))
+            && (existing.is_none() || owned_anonymous)
+        {
+            // No usable models stated (empty list, or only
+            // empty/whitespace ids): registering would create a
+            // model-less passthrough resolving any `id/anything`
+            // with unknown metadata. A new entry is skipped; a
+            // catalog-owned registration is left unprotected so
+            // stale cleanup deregisters it, like a
+            // providers_catalog entry that stops qualifying.
+            // (Overlaying an operator/file provider with an empty
+            // list stays allowed below — it delists the overlay.)
+            tracing::warn!(
+                provider = %cp.id,
+                "catalog provider skipped: no usable models stated"
+            );
+            continue;
+        }
         match existing {
             Some(_) if owned_anonymous => {
                 // A moved base_url refreshes like providers_catalog:
@@ -1357,11 +1426,14 @@ async fn apply_catalog_doc(
                 }
                 let mut refreshed = (**previous).clone();
                 refreshed.transport.base_url = cp.base_url.clone();
+                // A catalog refresh is not discovery: never carry
+                // a discovery claim mark onto a feed endpoint.
+                refreshed.discovery_claim_base = None;
                 if let Some(name) = &cp.display_name {
                     refreshed.display_name = name.clone();
                 }
                 refreshed.models =
-                    dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect());
+                    dedupe_models(cp.models.iter().filter_map(CatalogModel::to_spec).collect());
                 // Conditional install: the registration checked
                 // above must still be the live one (same Arc, not
                 // disabled, not file-shadowed) at set time, or an
@@ -1388,7 +1460,7 @@ async fn apply_catalog_doc(
                     legacy_overlays
                         .entry(cp.id.clone())
                         .or_default()
-                        .extend(cp.models.iter().map(CatalogModel::to_spec));
+                        .extend(cp.models.iter().filter_map(CatalogModel::to_spec));
                     protected_legacy.insert(cp.id.clone());
                     untracked.insert(cp.id.clone());
                 }
@@ -1400,7 +1472,7 @@ async fn apply_catalog_doc(
                 legacy_overlays
                     .entry(cp.id.clone())
                     .or_default()
-                    .extend(cp.models.iter().map(CatalogModel::to_spec));
+                    .extend(cp.models.iter().filter_map(CatalogModel::to_spec));
                 protected_legacy.insert(cp.id.clone());
                 if !is_file
                     && runtime_existing
@@ -1434,10 +1506,11 @@ async fn apply_catalog_doc(
                         },
                         auth: Auth::None,
                         models: dedupe_models(
-                            cp.models.iter().map(CatalogModel::to_spec).collect(),
+                            cp.models.iter().filter_map(CatalogModel::to_spec).collect(),
                         ),
                         passthrough: true,
                         key_pool: Arc::new(ProviderKeyPool::empty()),
+                        discovery_claim_base: None,
                     },
                     |current_registration, is_file, disabled| {
                         current_registration.is_none() && !is_file && !disabled
@@ -1460,7 +1533,7 @@ async fn apply_catalog_doc(
                     legacy_overlays
                         .entry(cp.id.clone())
                         .or_default()
-                        .extend(cp.models.iter().map(CatalogModel::to_spec));
+                        .extend(cp.models.iter().filter_map(CatalogModel::to_spec));
                     protected_legacy.insert(cp.id.clone());
                     if registry
                         .runtime_provider(&cp.id)
@@ -1537,16 +1610,26 @@ async fn apply_catalog_doc(
             || openrouter_protected
             || openrouter_retained);
     if provider_models_present {
+        // Ids the head actually listed, eligible or not: retention
+        // below must not resurrect a candidate the head stated
+        // and disqualified (`free: false` / positive price).
+        let head_model_ids: HashSet<&str> = catalog
+            .provider_models
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
         daily_provider_models = catalog
             .provider_models
             .iter()
+            .filter(|entry| entry.daily_free_eligible())
             .map(|entry| format!("openrouter/{}", entry.id))
             .collect();
         // Malformed entries keep their previous candidate: the model
         // was stated before and a parse error is not a delisting.
         for model_id in &malformed_provider_models {
             let candidate = format!("openrouter/{model_id}");
-            if tracked.daily_provider_models.contains(&candidate)
+            if !head_model_ids.contains(model_id.as_str())
+                && tracked.daily_provider_models.contains(&candidate)
                 && !daily_provider_models.contains(&candidate)
             {
                 daily_provider_models.push(candidate);
@@ -1560,7 +1643,12 @@ async fn apply_catalog_doc(
             let retained: Vec<String> = tracked
                 .daily_provider_models
                 .iter()
-                .filter(|candidate| !fresh.contains(candidate.as_str()))
+                .filter(|candidate| {
+                    !fresh.contains(candidate.as_str())
+                        && !candidate
+                            .strip_prefix("openrouter/")
+                            .is_some_and(|id| head_model_ids.contains(id))
+                })
                 .cloned()
                 .collect();
             daily_provider_models.extend(retained);
@@ -1569,7 +1657,7 @@ async fn apply_catalog_doc(
             let mut specs: Vec<ModelSpec> = catalog
                 .provider_models
                 .iter()
-                .map(RadarProviderModel::to_spec)
+                .filter_map(RadarProviderModel::to_spec)
                 .collect();
             if provider_models_truncated || !malformed_provider_models.is_empty() {
                 if let Some(previous) = tracked.provider_model_overlays.get("openrouter") {
@@ -1642,15 +1730,18 @@ async fn apply_catalog_doc(
                 "providers_catalog entry skipped for auto-registration: reserved provider id"
             );
         }
-        if entry.qualifies_anonymous() && entry.models.is_empty() {
+        // Usable models, not just a non-empty list: a list of only
+        // empty/whitespace ids states no model at all.
+        let has_usable_models = entry.models.iter().any(|m| usable_model_id(&m.id));
+        if entry.qualifies_anonymous() && !has_usable_models {
             // A passthrough provider with no declared models would
             // resolve any `id/anything` with unknown metadata.
             tracing::warn!(
                 provider = %id,
-                "providers_catalog entry skipped for auto-registration: no models stated"
+                "providers_catalog entry skipped for auto-registration: no usable models stated"
             );
         }
-        let qualifies = entry.qualifies_anonymous() && !reserved && !entry.models.is_empty();
+        let qualifies = entry.qualifies_anonymous() && !reserved && has_usable_models;
         // Free is stated only on the auto-registered anonymous
         // registration itself. The qualifying condition describes
         // Radar's anonymous terms, not the operator's configured
@@ -1659,10 +1750,24 @@ async fn apply_catalog_doc(
         // budget gate treat a possibly-paid configured route as
         // known-free. Overlay specs therefore always carry
         // `free: None` (unknown), whatever the entry states.
-        let auto_specs =
-            || dedupe_models(entry.models.iter().map(|m| m.to_spec(Some(true))).collect());
-        let overlay_specs =
-            || dedupe_models(entry.models.iter().map(|m| m.to_spec(None)).collect());
+        let auto_specs = || {
+            dedupe_models(
+                entry
+                    .models
+                    .iter()
+                    .filter_map(|m| m.to_spec(Some(true)))
+                    .collect(),
+            )
+        };
+        let overlay_specs = || {
+            dedupe_models(
+                entry
+                    .models
+                    .iter()
+                    .filter_map(|m| m.to_spec(None))
+                    .collect(),
+            )
+        };
         let existing = registry.provider(&id);
         let runtime_existing = registry.runtime_provider(&id);
         let is_file = registry.is_file_provider(&id);
@@ -1773,6 +1878,7 @@ async fn apply_catalog_doc(
                 let mut refreshed =
                     (**runtime_existing.as_ref().expect("owned implies present")).clone();
                 refreshed.transport.base_url = base_url;
+                refreshed.discovery_claim_base = None;
                 if let Some(name) = &entry.name {
                     refreshed.display_name = name.clone();
                 }
@@ -1876,6 +1982,7 @@ async fn apply_catalog_doc(
                         models,
                         passthrough: true,
                         key_pool: Arc::new(ProviderKeyPool::empty()),
+                        discovery_claim_base: None,
                     },
                     |current_registration, is_file, disabled| {
                         current_registration.is_none() && !is_file && !disabled
@@ -2047,6 +2154,17 @@ async fn apply_catalog_doc(
                 continue;
             }
         }
+        if !endpoint.models.iter().any(|m| usable_model_id(m.id())) {
+            // No usable models stated: a model-less passthrough
+            // would resolve any `id/anything`. Skip a new
+            // endpoint; leave a catalog-owned registration
+            // unprotected so stale cleanup deregisters it.
+            tracing::warn!(
+                provider = %id,
+                "catalog keyless endpoint skipped: no usable models stated"
+            );
+            continue;
+        }
         let base_url = normalize_radar_base_url(&endpoint.base_url);
         if !catalog_url_is_safe(&base_url).await {
             tracing::warn!(
@@ -2063,8 +2181,16 @@ async fn apply_catalog_doc(
             );
             continue;
         }
-        let models: Vec<ModelSpec> =
-            dedupe_models(endpoint.models.iter().map(KeylessModel::to_spec).collect());
+        let models: Vec<ModelSpec> = dedupe_models(
+            endpoint
+                .models
+                .iter()
+                .filter_map(KeylessModel::to_spec)
+                .collect(),
+        );
+        // Daily-free candidates come from the filtered specs, not
+        // the raw list: empty/duplicate ids never become members.
+        let model_ids: Vec<String> = models.iter().map(|m| format!("{id}/{}", m.id)).collect();
         used_radar_ids.insert(id.clone());
         // Recheck after the DNS await (see legacy None): install
         // only while the id is still absent or still this
@@ -2082,6 +2208,7 @@ async fn apply_catalog_doc(
                 models,
                 passthrough: true,
                 key_pool: Arc::new(ProviderKeyPool::empty()),
+                discovery_claim_base: None,
             },
             |current_registration, is_file, disabled| {
                 !is_file
@@ -2095,12 +2222,7 @@ async fn apply_catalog_doc(
         if installed {
             current.insert(id.clone());
             current_keyless_runtime.insert(id.clone());
-            daily_keyless.extend(
-                endpoint
-                    .models
-                    .iter()
-                    .map(|model| format!("{id}/{}", model.id())),
-            );
+            daily_keyless.extend(model_ids);
         } else {
             tracing::info!(
                 provider = %id,
@@ -2284,6 +2406,20 @@ async fn apply_catalog_doc(
         &current_keyless_runtime,
         &protected_keyless,
     );
+    // Bound truncation retention: each truncated sync retains the
+    // previous candidates and adds a fresh head, so without a cap
+    // the retained lists grow by up to a head per sync for the
+    // life of the process. Twice the per-feed cap keeps a full
+    // head plus a full retained tail; fresh entries come first in
+    // each list, so truncation drops the oldest retained tail.
+    cap_retained(&mut daily_chain, 2 * MAX_FEED_CHAIN, "daily_free_chain");
+    cap_retained(
+        &mut daily_provider_models,
+        2 * MAX_FEED_MODELS,
+        "daily provider_models",
+    );
+    cap_retained(&mut daily_keyless, 2 * MAX_FEED_MODELS, "daily keyless");
+    cap_retained(&mut daily_catalog, 2 * MAX_FEED_MODELS, "daily catalog");
     tracked.daily_chain = daily_chain;
     tracked.daily_provider_models = daily_provider_models;
     tracked.daily_keyless = daily_keyless;
@@ -2336,11 +2472,34 @@ async fn apply_catalog_doc(
         candidates.extend(tracked.daily_provider_models.iter().cloned());
         candidates.extend(tracked.daily_keyless.iter().cloned());
         candidates.extend(tracked.daily_catalog.iter().cloned());
+        // Members must be concrete `provider/model` ids.
+        // `resolve().is_ok()` alone also accepts combo names
+        // (including `daily-free` itself and same-model
+        // auto-combos) and alias names (`free`, operator
+        // aliases), which would write a combo containing a combo
+        // — self-reference included — that the driver then fails
+        // as a malformed candidate. The reserved names are
+        // rejected explicitly because on the first sync neither
+        // the combo nor the alias exists yet to be looked up.
+        let is_concrete_member = |entry: &str| {
+            if entry == DAILY_FREE_COMBO || entry == FREE_ALIAS {
+                return false;
+            }
+            let Some((provider_id, model_id)) = entry.split_once('/') else {
+                return false;
+            };
+            if provider_id.is_empty() || model_id.trim().is_empty() {
+                return false;
+            }
+            registry.combo(entry).is_none()
+                && registry.get_alias(entry).is_none()
+                && registry.resolve(entry).is_ok()
+        };
         let mut seen = HashSet::new();
         let mut chain: Vec<(usize, String)> = candidates
             .into_iter()
             .enumerate()
-            .filter(|(_, entry)| seen.insert(entry.clone()) && registry.resolve(entry).is_ok())
+            .filter(|(_, entry)| seen.insert(entry.clone()) && is_concrete_member(entry))
             .collect();
         chain.sort_by(|(ia, a), (ib, b)| {
             let key = |entry: &str| {
@@ -2521,6 +2680,20 @@ async fn apply_catalog_doc(
 /// Returns whether truncation happened, so the caller can
 /// suppress deletions for the collection (its tail entries are
 /// retained, not delisted).
+/// Bound a retained candidate list (see the daily-free retention
+/// cap at the assignment site), logging when the bound bites.
+fn cap_retained(v: &mut Vec<String>, cap: usize, what: &str) {
+    if v.len() > cap {
+        tracing::warn!(
+            collection = what,
+            entries = v.len(),
+            cap,
+            "retained daily-free candidates truncated at retention cap"
+        );
+        v.truncate(cap);
+    }
+}
+
 fn truncate_logged<T>(v: &mut Vec<T>, cap: usize, what: &str) -> bool {
     if v.len() > cap {
         tracing::warn!(
@@ -2701,13 +2874,15 @@ fn normalize_radar_base_url(base_url: &str) -> String {
 }
 
 /// SSRF policy for catalog-only providers: only `http`/`https` URLs whose host
-/// is not loopback, link-local, or private. Mirrors the admin-boundary guard;
+/// is globally routable (see [`crate::ssrf`] for the range policy);
 /// local nodes are the job of [`crate::discovery`], not the public catalog.
 ///
 /// Async: the hostname is resolved and every resolved address is checked,
 /// because the literal check alone cannot see DNS rebinding (a catalog
 /// entry's hostname could later resolve privately). An unresolvable host
-/// fails closed — the entry is skipped, not trusted.
+/// is retained at registration (a DNS outage must not delist the
+/// catalog) but the transport re-check fails closed per request, so
+/// it can never actually be dialled while unresolvable or rebound.
 async fn catalog_url_is_safe(raw: &str) -> bool {
     let Ok(u) = url::Url::parse(raw) else {
         return false;
@@ -2733,23 +2908,11 @@ async fn catalog_url_is_safe(raw: &str) -> bool {
     )
     .await;
     match lookup {
-        Ok(Ok(addrs)) => !addrs.into_iter().any(|a| {
-            let ip = a.ip();
-            match ip {
-                IpAddr::V4(v4) => is_blocked_v4(v4),
-                IpAddr::V6(v6) => {
-                    let seg = v6.segments();
-                    v6.is_loopback()
-                        || v6.is_unspecified()
-                        || (seg[0] & 0xffc0) == 0xfe80
-                        || (seg[0] & 0xfe00) == 0xfc00
-                        || v6
-                            .to_ipv4_mapped()
-                            .or_else(|| v6.to_ipv4())
-                            .is_some_and(is_blocked_v4)
-                }
-            }
-        }),
+        // One shared range policy with the transport's per-request
+        // check (crate::ssrf): the duplicate tables here drifted.
+        Ok(Ok(addrs)) => !addrs
+            .into_iter()
+            .any(|a| crate::ssrf::is_blocked_ip(&a.ip())),
         // Unresolvable here does NOT reject the entry: a transient DNS
         // outage during a refresh must not wipe every catalog provider
         // via stale cleanup. The transport re-checks per request and
@@ -2770,38 +2933,10 @@ fn host_is_blocked(host: &str) -> bool {
     if h == "localhost" || h.ends_with(".localhost") {
         return true;
     }
-    if let Ok(ip) = h.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_blocked_v4(v4),
-            IpAddr::V6(v6) => {
-                let seg = v6.segments();
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                    || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
-                    // IPv4-mapped (::ffff:127.0.0.1) and IPv4-compatible
-                    // (::127.0.0.1) addresses connect to the embedded IPv4
-                    // host on any dual-stack resolver; judge the IPv4
-                    // inside. (Checked after the v6 loopback test above so
-                    // `::1` is still caught by it, not unwrapped to
-                    // 0.0.0.1.)
-                    || v6
-                        .to_ipv4_mapped()
-                        .or_else(|| v6.to_ipv4())
-                        .is_some_and(is_blocked_v4)
-            }
-        };
-    }
-    false
-}
-
-fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
-    v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_private()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.octets()[0] == 0 // 0.0.0.0/8 "this network": not routable
+    // Literal IPs judged by the shared SSRF policy (crate::ssrf),
+    // including embedded-IPv4 IPv6 forms.
+    h.parse::<IpAddr>()
+        .is_ok_and(|ip| crate::ssrf::is_blocked_ip(&ip))
 }
 
 #[cfg(test)]
@@ -2816,7 +2951,7 @@ mod zero_limit_tests {
             "id": "m", "context_length": 0, "max_output": 0
         }))
         .unwrap();
-        let spec = radar.to_spec(None);
+        let spec = radar.to_spec(None).unwrap();
         assert_eq!(spec.context, None);
         assert_eq!(spec.max_output, None);
 
@@ -2824,7 +2959,7 @@ mod zero_limit_tests {
             "id": "m", "context": 0, "max_output": 0
         }))
         .unwrap();
-        let spec = catalog.to_spec();
+        let spec = catalog.to_spec().unwrap();
         assert_eq!(spec.context, None);
         assert_eq!(spec.max_output, None);
 
@@ -2832,7 +2967,7 @@ mod zero_limit_tests {
             "id": "m", "context_length": 0, "max_output": 0
         }))
         .unwrap();
-        let spec = provider_model.to_spec();
+        let spec = provider_model.to_spec().unwrap();
         assert_eq!(spec.context, None);
         assert_eq!(spec.max_output, None);
 
@@ -2840,7 +2975,7 @@ mod zero_limit_tests {
             "id": "m", "context": 0, "max_output": 0
         }))
         .unwrap();
-        let spec = keyless.to_spec();
+        let spec = keyless.to_spec().unwrap();
         assert_eq!(spec.context, None);
         assert_eq!(spec.max_output, None);
 
@@ -2849,7 +2984,7 @@ mod zero_limit_tests {
             "id": "m", "context": 128000, "max_output": 4096
         }))
         .unwrap();
-        let spec = real.to_spec();
+        let spec = real.to_spec().unwrap();
         assert_eq!(spec.context, Some(128000));
         assert_eq!(spec.max_output, Some(4096));
     }

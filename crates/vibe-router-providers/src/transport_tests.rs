@@ -223,6 +223,7 @@ async fn bearer_scheme_with_empty_pool_is_no_credential_not_connect() {
         models: vec![],
         passthrough: true,
         key_pool: Arc::new(ProviderKeyPool::empty()),
+        discovery_claim_base: None,
     });
     let resp = HttpUpstream::new(registry)
         .with_allow_local_upstreams(true)
@@ -1018,18 +1019,26 @@ async fn huge_usage_values_saturate_instead_of_wrapping() {
 }
 
 #[tokio::test]
-async fn oversized_error_body_is_rejected() {
+async fn oversized_error_body_is_truncated_status_preserved() {
+    // An oversized error body is capped, not rejected: rejecting
+    // it erased the status verdict (a 429/401 never cooled or
+    // rotated its key). The status and a truncated body surface.
     let big = "x".repeat(100 * 1024);
     let mock = MockUpstream::json(500, "Internal Server Error", &big).await;
     let resp = upstream_for(&mock)
         .execute(req("mock", false, Duration::from_secs(5)))
         .await;
     match resp {
-        UpstreamResponse::Transport(e) => {
-            assert_eq!(e.kind, TransportErrorKind::Connect);
-            assert!(e.message.contains("size cap"), "{}", e.message);
+        UpstreamResponse::Json { status, body, .. } => {
+            assert_eq!(status, 500);
+            let text = body.as_str().expect("text body");
+            assert!(
+                text.chars().count() <= 2001,
+                "body truncated: {}",
+                text.chars().count()
+            );
         }
-        other => panic!("expected Transport, got {other:?}"),
+        other => panic!("expected Json 500, got {other:?}"),
     }
 }
 
@@ -2213,4 +2222,80 @@ async fn contact_signal_marks_at_dispatch_not_before() {
         !contact.is_contacted(),
         "no dispatch, refund stays possible"
     );
+}
+
+#[tokio::test]
+async fn oversized_429_error_body_still_cools_key_and_rotates() {
+    // Regression (audit): a 429 whose body exceeded the 64KiB
+    // error cap surfaced as a transport error, so the key never
+    // cooled and the second key was never tried.
+    let big_error = format!(
+        "{{\"error\":{{\"message\":\"{}\"}}}}",
+        "x".repeat(100 * 1024)
+    );
+    let mut mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(429, big_error),
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
+    ])
+    .await;
+    let p = pooled_provider("mock", &mock.url(), vec!["sk-one", "sk-two"]);
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "oversized 429 must rotate to the second key: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2);
+    let second = mock.request_text(1).await;
+    assert!(second.contains("Bearer sk-two"), "{second}");
+}
+
+#[tokio::test]
+async fn oversized_401_error_body_still_retires_key_and_rotates() {
+    let big_error = "y".repeat(100 * 1024);
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(401, big_error),
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
+    ])
+    .await;
+    let p = pooled_provider("mock", &mock.url(), vec!["sk-dead", "sk-live"]);
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "oversized 401 must rotate to the second key: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2);
+}
+
+#[tokio::test]
+async fn slow_429_error_body_preserves_status_within_budget() {
+    // Headers say 429 immediately; the body drips in long after
+    // the budget. The verdict must surface as 429 (key cools,
+    // rotation proceeds), not as a transport timeout, and must
+    // not wait for the body.
+    let slow = || crate::mock::Reply::DelayedJson {
+        status: 429,
+        body: r#"{"error":{"message":"rate limit"}}"#.into(),
+        header_delay: Duration::ZERO,
+        body_delay: Duration::from_secs(3),
+    };
+    let mock = MockUpstream::sequence(vec![slow(), slow()]).await;
+    let p = pooled_provider("mock", &mock.url(), vec!["sk-one", "sk-two"]);
+    let started = std::time::Instant::now();
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_millis(300)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 429, .. }),
+        "slow 429 body must preserve the status: {resp:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "must not wait for the slow body: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2, "both keys tried");
 }

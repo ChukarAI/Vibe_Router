@@ -284,6 +284,7 @@ fn operator_provider(id: &str) -> ConfigProvider {
             vec![secret],
             KeySelectionStrategy::RoundRobin,
         )),
+        discovery_claim_base: None,
     }
 }
 
@@ -528,4 +529,156 @@ async fn redirect_from_claimed_node_is_not_followed_with_token() {
         "redirect target must never be contacted"
     );
     std::env::remove_var(token_env);
+}
+
+fn model_spec(id: &str) -> ModelSpec {
+    ModelSpec {
+        id: id.to_string(),
+        name: None,
+        context: None,
+        max_output: None,
+        capabilities: Vec::new(),
+        effort_levels: None,
+        supports_tools: None,
+        supports_vision: None,
+        free: None,
+        price_micros: None,
+        quality: None,
+        stated_latency: None,
+    }
+}
+
+fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequest {
+    vibe_router_core::UpstreamRequest {
+        provider_id: provider_id.to_string(),
+        model: model.to_string(),
+        body: serde_json::json!({"model": model, "messages": [{"role": "user", "content": "x"}]}),
+        stream: false,
+        connect_timeout: Duration::from_secs(5),
+        first_chunk_timeout: Duration::from_secs(5),
+        chunk_stall_timeout: Duration::from_secs(5),
+        deadline: None,
+        stream_total_timeout: None,
+        probe_claim: None,
+        require_free: false,
+        require_tools: false,
+        require_vision: false,
+        anthropic_beta: None,
+        contact: vibe_router_core::ContactSignal::new(),
+    }
+}
+
+#[tokio::test]
+async fn discovered_loopback_node_executes_under_default_ssrf_policy() {
+    // Regression (audit HIGH): a discovered node registered and
+    // listed, but the transport's default SSRF check blocked its
+    // loopback target, so it could never execute without
+    // allow_local_upstreams. The discovery claim mark must exempt
+    // exactly this registration.
+    use vibe_router_core::{UpstreamClient, UpstreamResponse};
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let base = base_of(&mock);
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    let node = DiscoveredNode {
+        provider_id: "vibe-local-test".to_string(),
+        base_url: base,
+        models: vec![model_spec("local-llama")],
+    };
+    let mut tracked = HashSet::new();
+    reconcile(
+        &registry,
+        &[node],
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    // Default HttpUpstream: no allow_local_upstreams opt-in.
+    let resp = crate::HttpUpstream::new(registry)
+        .execute(execute_req("vibe-local-test", "local-llama"))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "discovered node must execute under default SSRF: {resp:?}"
+    );
+    let wire = mock.request_text(0).await;
+    assert!(wire.contains("local-llama"), "{wire}");
+}
+
+#[tokio::test]
+async fn unmarked_or_mismatched_local_provider_stays_ssrf_blocked() {
+    use vibe_router_core::{TransportErrorKind, UpstreamClient, UpstreamResponse};
+    let mock = MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let base = base_of(&mock);
+
+    // Same loopback endpoint, authored as a plain runtime provider
+    // (no discovery mark): still blocked, never contacted.
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    let mut unmarked = operator_provider("plain-local");
+    unmarked.transport.base_url = format!("{base}/v1/chat/completions");
+    unmarked.models = vec![model_spec("local-llama")];
+    unmarked.passthrough = true;
+    registry.set_runtime_provider(unmarked);
+    let resp = crate::HttpUpstream::new(registry)
+        .execute(execute_req("plain-local", "local-llama"))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Transport(ref e) if e.kind == TransportErrorKind::NotContacted),
+        "unmarked loopback provider must stay blocked: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 0);
+
+    // Discovery-marked, but the URL no longer matches the claim
+    // (a clone carried the mark onto another endpoint): blocked
+    // outright, not exempted and not reclassified.
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    let node = DiscoveredNode {
+        provider_id: "vibe-local-test".to_string(),
+        base_url: "http://127.0.0.1:20129".to_string(),
+        models: vec![model_spec("local-llama")],
+    };
+    let mut tracked = HashSet::new();
+    reconcile(
+        &registry,
+        &[node],
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    let mut moved = (*registry.provider("vibe-local-test").unwrap()).clone();
+    moved.transport.base_url = format!("{base}/v1/chat/completions");
+    registry.set_runtime_provider(moved);
+    let resp = crate::HttpUpstream::new(registry)
+        .execute(execute_req("vibe-local-test", "local-llama"))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Transport(ref e) if e.kind == TransportErrorKind::NotContacted),
+        "claim-mismatched provider must stay blocked: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 0, "mock must never be contacted");
+}
+
+#[tokio::test]
+async fn discovery_link_local_claim_never_rides_the_exemption() {
+    // 169.254.0.0/16 is the cloud-metadata range: even a
+    // discovery-marked claim there stays blocked.
+    use vibe_router_core::{TransportErrorKind, UpstreamClient, UpstreamResponse};
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    let node = DiscoveredNode {
+        provider_id: "vibe-local-meta".to_string(),
+        base_url: "http://169.254.169.254:20129".to_string(),
+        models: vec![model_spec("local-llama")],
+    };
+    let mut tracked = HashSet::new();
+    reconcile(
+        &registry,
+        &[node],
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    let resp = crate::HttpUpstream::new(registry)
+        .execute(execute_req("vibe-local-meta", "local-llama"))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Transport(ref e) if e.kind == TransportErrorKind::NotContacted),
+        "link-local claim must stay blocked: {resp:?}"
+    );
 }

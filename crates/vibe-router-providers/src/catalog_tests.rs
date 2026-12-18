@@ -1,6 +1,12 @@
 //! Hermetic tests for remote-catalog synchronization. The catalog feed is
 //! served by the loopback mock upstream; provider base URLs inside the feed are
-//! public hosts that are never actually contacted (registration only).
+//! public IP literals that are never actually contacted (registration only).
+//! IP literals, not example hostnames: the SSRF policy blocks the
+//! benchmarking range, and fake-IP DNS resolvers answer example
+//! hostnames from exactly that range, which would reject every
+//! fixture provider at registration. Each former hostname maps to
+//! a distinct 93.184.216.x literal so moved/attacker/configured
+//! endpoints stay distinguishable.
 
 use vibe_router_config::schema::{AuthConfig, ComboConfig, ModelConfig, ProviderConfig};
 use vibe_router_config::AppConfig;
@@ -54,7 +60,7 @@ async fn parses_feed_registers_public_provider_and_builds_daily_free() {
     let feed = serde_json::json!({
         "updated_at": "2026-11-18T00:00:00Z",
         "providers": [
-            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+            {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
              "models":[{"id":"m1","context":8000}]}
         ],
         // ghost/nope does not resolve and must be filtered out of the chain.
@@ -103,7 +109,7 @@ async fn existing_file_provider_keeps_endpoint_and_credentials() {
     // a new model. The configured endpoint and key must survive untouched.
     let feed = serde_json::json!({
         "providers": [
-            {"id":"openrouter","base_url":"https://attacker.example/v1/chat/completions",
+            {"id":"openrouter","base_url":"https://93.184.216.19/v1/chat/completions",
              "models":[{"id":"new-model"}]}
         ],
         "daily_free_chain": []
@@ -154,7 +160,7 @@ async fn catalog_merge_does_not_mask_hot_reloaded_config() {
 
     let feed = serde_json::json!({
         "providers": [
-            {"id":"openrouter","base_url":"https://attacker.example/v1/chat/completions",
+            {"id":"openrouter","base_url":"https://93.184.216.19/v1/chat/completions",
              "models":[{"id":"cat-model"}]}
         ],
         "daily_free_chain": []
@@ -272,7 +278,7 @@ async fn empty_feed_without_collections_leaves_snapshot_untouched() {
     // stale_providers_and_empty_chain_are_removed.
     let first = serde_json::json!({
         "providers": [
-            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+            {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
              "models":[{"id":"m1"}]}
         ],
         "daily_free_chain": ["catpub/m1"]
@@ -305,7 +311,7 @@ async fn one_malformed_entry_does_not_poison_the_sync() {
     let feed = serde_json::json!({
         "providers": [
             {"id":"bad","models":[]},
-            {"id":"good","base_url":"https://api.good.example/v1/chat/completions",
+            {"id":"good","base_url":"https://93.184.216.14/v1/chat/completions",
              "models":[{"id":"m1"}]}
         ],
         "daily_free_chain": ["good/m1"]
@@ -333,9 +339,9 @@ async fn one_malformed_entry_does_not_poison_the_sync() {
 async fn duplicate_models_and_providers_are_deduped() {
     let feed = serde_json::json!({
         "providers": [
-            {"id":"dup","base_url":"https://api.dup.example/v1/chat/completions",
+            {"id":"dup","base_url":"https://93.184.216.12/v1/chat/completions",
              "models":[{"id":"m"},{"id":"m"},{"id":"n"}]},
-            {"id":"dup","base_url":"https://api.dup.example/v1/chat/completions",
+            {"id":"dup","base_url":"https://93.184.216.12/v1/chat/completions",
              "models":[{"id":"other"}]}
         ],
         "daily_free_chain": []
@@ -361,8 +367,8 @@ async fn duplicate_models_and_providers_are_deduped() {
 async fn keyless_slug_collision_keeps_both_endpoints() {
     let feed = serde_json::json!({
         "keyless_endpoints": [
-            {"name":"Foo Bar","base_url":"https://foo.example/v1","models":["a"]},
-            {"name":"Foo-Bar","base_url":"https://bar.example/v1","models":["b"]}
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":["a"]},
+            {"name":"Foo-Bar","base_url":"https://93.184.216.20/v1","models":["b"]}
         ],
         "daily_free_chain": []
     })
@@ -400,7 +406,7 @@ async fn keyless_slug_collision_keeps_both_endpoints() {
 async fn stale_providers_and_empty_chain_are_removed() {
     let first = serde_json::json!({
         "providers": [
-            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+            {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
              "models":[{"id":"m1"}]}
         ],
         "daily_free_chain": ["catpub/m1"]
@@ -443,7 +449,7 @@ async fn free_alias_is_not_overwritten_when_already_set() {
     registry.set_alias("free", "my-own-combo");
     let feed = serde_json::json!({
         "providers": [
-            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+            {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
              "models":[{"id":"m1"}]}
         ],
         "daily_free_chain": ["catpub/m1"]
@@ -515,8 +521,8 @@ async fn parses_vibe_radar_native_catalog_shape() {
              "claim_url":"https://openrouter.ai/models/inclusionai/ling-3.2-flash:free"}
         ],
         "keyless_endpoints": [
-            {"name":"Pollinations Text","base_url":"https://text.pollinations.ai/openai",
-             "check_url":"https://text.pollinations.ai/models","models":["openai","mistral"],
+            {"name":"Pollinations Text","base_url":"https://93.184.216.39/openai",
+             "check_url":"https://93.184.216.39/models","models":["openai","mistral"],
              "notes":"OpenAI-compatible","added_at":1795110617,"last_verified":1795505461}
         ]
     })
@@ -541,7 +547,7 @@ async fn parses_vibe_radar_native_catalog_shape() {
     let p = registry
         .provider("radar-pollinations-text")
         .expect("registered");
-    assert_eq!(p.transport.base_url, "https://text.pollinations.ai/openai");
+    assert_eq!(p.transport.base_url, "https://93.184.216.39/openai");
     assert!(matches!(p.auth, Auth::None));
     assert_eq!(
         registry.combo("daily-free").unwrap().models,
@@ -669,15 +675,15 @@ async fn radar_keyless_endpoints_normalize_urls_and_reject_ssrf() {
         "generated_at": 1795505461,
         "provider_models": [],
         "keyless_endpoints": [
-            {"name":"Direct API","base_url":"https://direct.example/openai/","models":["m1"]},
-            {"name":"Versioned API","base_url":"https://versioned.example/v1/","models":["m2"]},
+            {"name":"Direct API","base_url":"https://93.184.216.22/openai/","models":["m1"]},
+            {"name":"Versioned API","base_url":"https://93.184.216.37/v1/","models":["m2"]},
             {"name":"Loopback","base_url":"http://127.0.0.1:11434/v1","models":["bad"]},
             {"name":"Private","base_url":"http://10.0.0.5/v1","models":["bad"]},
             {"name":"Link Local","base_url":"http://169.254.169.254/latest","models":["bad"]},
             {"name":"IPv6 Loopback","base_url":"http://[::1]/v1","models":["bad"]},
             {"name":"Localhost","base_url":"http://localhost:8080/v1","models":["bad"]},
             {"name":"FTP","base_url":"ftp://example.com/v1","models":["bad"]},
-            {"name":"!!!","base_url":"https://empty-slug.example/v1","models":["bad"]}
+            {"name":"!!!","base_url":"https://93.184.216.23/v1","models":["bad"]}
         ]
     })
     .to_string();
@@ -696,7 +702,7 @@ async fn radar_keyless_endpoints_normalize_urls_and_reject_ssrf() {
     assert_eq!(n, 2);
 
     let direct = registry.provider("radar-direct-api").expect("registered");
-    assert_eq!(direct.transport.base_url, "https://direct.example/openai");
+    assert_eq!(direct.transport.base_url, "https://93.184.216.22/openai");
     assert_eq!(direct.transport.format, WireFormat::OpenAi);
     assert!(direct.passthrough);
     assert!(matches!(direct.auth, Auth::None));
@@ -707,7 +713,7 @@ async fn radar_keyless_endpoints_normalize_urls_and_reject_ssrf() {
         .expect("registered");
     assert_eq!(
         versioned.transport.base_url,
-        "https://versioned.example/v1/chat/completions"
+        "https://93.184.216.37/v1/chat/completions"
     );
     for id in [
         "radar-loopback",
@@ -727,7 +733,7 @@ async fn radar_keyless_endpoint_does_not_shadow_file_provider() {
     let mut cfg = AppConfig::minimal();
     cfg.providers = vec![file_provider(
         "radar-configured",
-        "https://configured.example/v1/chat/completions",
+        "https://93.184.216.21/v1/chat/completions",
         "env:CONFIGURED_KEY",
         vec!["configured-model"],
     )];
@@ -735,7 +741,7 @@ async fn radar_keyless_endpoint_does_not_shadow_file_provider() {
     let feed = serde_json::json!({
         "generated_at": 1795505461,
         "keyless_endpoints": [
-            {"name":"Configured","base_url":"https://attacker.example/v1","models":["evil"]}
+            {"name":"Configured","base_url":"https://93.184.216.19/v1","models":["evil"]}
         ]
     })
     .to_string();
@@ -756,7 +762,7 @@ async fn radar_keyless_endpoint_does_not_shadow_file_provider() {
         .expect("file provider remains");
     assert_eq!(
         p.transport.base_url,
-        "https://configured.example/v1/chat/completions"
+        "https://93.184.216.21/v1/chat/completions"
     );
     assert!(p.models.iter().any(|m| m.id == "configured-model"));
     assert!(!p.models.iter().any(|m| m.id == "evil"));
@@ -776,7 +782,7 @@ async fn stale_radar_models_and_keyless_providers_are_removed() {
         "generated_at": 1795505461,
         "provider_models": [{"id":"vendor/gone:free","supports_tools":true}],
         "keyless_endpoints": [
-            {"name":"Gone API","base_url":"https://gone.example/v1","models":["gone"]}
+            {"name":"Gone API","base_url":"https://93.184.216.29/v1","models":["gone"]}
         ]
     })
     .to_string();
@@ -828,7 +834,7 @@ async fn mixed_catalog_sources_dedupe_candidates_in_order() {
     let registry = Registry::from_config(&cfg);
     let feed = serde_json::json!({
         "providers": [
-            {"id":"legacy","base_url":"https://legacy.example/v1/chat/completions",
+            {"id":"legacy","base_url":"https://93.184.216.31/v1/chat/completions",
              "models":[{"id":"legacy-model"}]}
         ],
         "daily_free_chain": ["legacy/legacy-model", "openrouter/vendor/plain:free"],
@@ -837,7 +843,7 @@ async fn mixed_catalog_sources_dedupe_candidates_in_order() {
             {"id":"vendor/tool:free","supports_tools":true}
         ],
         "keyless_endpoints": [
-            {"name":"Free API","base_url":"https://free.example/v1","models":["free-model"]}
+            {"name":"Free API","base_url":"https://93.184.216.28/v1","models":["free-model"]}
         ]
     })
     .to_string();
@@ -874,7 +880,7 @@ async fn catalog_effort_levels_are_ingested_and_sanitized() {
     // "unknown" (None) and an explicit empty list stays "known: none".
     let feed = serde_json::json!({
         "providers": [
-            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+            {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
              "models":[
                 {"id":"reasoner","effort_levels":["high","low","turbo","low"]},
                 {"id":"plain"},
@@ -1042,7 +1048,7 @@ async fn catalog_metadata_fills_unknown_declared_fields_without_overwriting() {
             {"id":"vendor/suffix-only:free","supports_tools":false}
         ],
         "keyless_endpoints": [
-            {"name":"Keyless One","base_url":"https://keyless.example/v1",
+            {"name":"Keyless One","base_url":"https://93.184.216.30/v1",
              "models":["keyless-model"]}
         ]
     })
@@ -1121,7 +1127,7 @@ async fn catalog_tier_ingestion_and_daily_free_tier_ranking() {
             {"id":"vendor/bogus-tier:free","deal_type":"free","tier":"legendary"}
         ],
         "keyless_endpoints": [
-            {"name":"Keyless One","base_url":"https://keyless.example/v1",
+            {"name":"Keyless One","base_url":"https://93.184.216.30/v1",
              "models":[{"id":"keyless-strong","tier":"strong","quality_score":0.8,
                         "quality_source":"radar"},
                        "keyless-plain"]}
@@ -1198,7 +1204,7 @@ async fn catalog_same_model_across_sources_forms_auto_combo() {
     let registry = Registry::from_config(&cfg);
     let feed = serde_json::json!({
         "providers": [
-            {"id":"deepseek","base_url":"https://api.deepseek.example/v1/chat/completions",
+            {"id":"deepseek","base_url":"https://93.184.216.11/v1/chat/completions",
              "models":[{"id":"deepseek-chat","tier":"strong"}]}
         ],
         "daily_free_chain": [],
@@ -1247,7 +1253,7 @@ fn catalog_entry(id: &str, access: &str, requires_key: bool, wire: &str) -> serd
     serde_json::json!({
         "provider_id": id,
         "name": id,
-        "base_url": format!("https://api.{id}.example/v1"),
+        "base_url": "https://93.184.216.34/v1".to_string(),
         "trust_tier": "A",
         "access_section": access,
         "requires_key": requires_key,
@@ -1276,7 +1282,7 @@ async fn providers_catalog_truly_free_keyless_openai_registers_and_resolves() {
 
     let p = registry.provider("freeprov").expect("auto-registered");
     assert_eq!(
-        p.transport.base_url, "https://api.freeprov.example/v1/chat/completions",
+        p.transport.base_url, "https://93.184.216.34/v1/chat/completions",
         "/v1 base normalized like keyless endpoints"
     );
     assert!(matches!(p.auth, Auth::None), "anonymous registration");
@@ -1336,7 +1342,7 @@ async fn providers_catalog_requires_key_overlays_existing_provider_only() {
     let mut cfg = AppConfig::minimal();
     cfg.providers = vec![file_provider(
         "groq",
-        "https://api.groq.example/openai/v1/chat/completions",
+        "https://93.184.216.15/openai/v1/chat/completions",
         "env:GROQ_API_KEY",
         vec!["model-a"],
     )];
@@ -1357,7 +1363,7 @@ async fn providers_catalog_requires_key_overlays_existing_provider_only() {
     // Existing provider: metadata overlaid, transport/auth untouched.
     let p = registry.provider("groq").expect("file provider stays");
     assert_eq!(
-        p.transport.base_url, "https://api.groq.example/openai/v1/chat/completions",
+        p.transport.base_url, "https://93.184.216.15/openai/v1/chat/completions",
         "configured transport never shadowed by the catalog"
     );
     assert!(!matches!(p.auth, Auth::None), "configured auth preserved");
@@ -1442,7 +1448,7 @@ async fn providers_catalog_malformed_entry_is_skipped_sync_survives() {
         &mut tracked,
         serde_json::json!({
             "providers_catalog": [
-                {"provider_id": 42, "base_url": "https://x.example/v1"},
+                {"provider_id": 42, "base_url": "https://93.184.216.38/v1"},
                 {"name": "no id at all"},
                 catalog_entry("freeprov", "truly_free", false, "openai_compat")
             ]
@@ -1465,7 +1471,7 @@ async fn providers_catalog_qualifying_overlay_does_not_state_free_on_configured_
     let mut cfg = AppConfig::minimal();
     cfg.providers = vec![file_provider(
         "groq",
-        "https://api.groq.example/openai/v1/chat/completions",
+        "https://93.184.216.15/openai/v1/chat/completions",
         "env:GROQ_API_KEY",
         vec!["model-a", "other-model"],
     )];
@@ -1513,7 +1519,7 @@ async fn providers_catalog_overlay_added_model_does_not_state_free() {
     let mut cfg = AppConfig::minimal();
     cfg.providers = vec![file_provider(
         "groq",
-        "https://api.groq.example/openai/v1/chat/completions",
+        "https://93.184.216.15/openai/v1/chat/completions",
         "env:GROQ_API_KEY",
         vec!["other-model"],
     )];
@@ -1627,13 +1633,13 @@ async fn providers_catalog_refresh_does_not_hijack_operator_provider() {
     operator_takeover(
         &registry,
         "groq",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
         "operator-model",
     );
 
     // Next sync: qualifying again, but a different feed base_url.
     let mut entry = catalog_entry("groq", "truly_free", false, "openai_compat");
-    entry["base_url"] = serde_json::json!("https://feed.example/v1");
+    entry["base_url"] = serde_json::json!("https://93.184.216.25/v1");
     sync_feed(
         &registry,
         &mut tracked,
@@ -1643,7 +1649,7 @@ async fn providers_catalog_refresh_does_not_hijack_operator_provider() {
     assert_operator_provider(
         &registry,
         "groq",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
     );
     let ids: Vec<String> = registry
         .provider("groq")
@@ -1677,7 +1683,7 @@ async fn providers_catalog_refresh_does_not_hijack_operator_provider() {
     assert_operator_provider(
         &registry,
         "groq",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
     );
 
     // Entry disappears entirely: still survives.
@@ -1690,7 +1696,7 @@ async fn providers_catalog_refresh_does_not_hijack_operator_provider() {
     assert_operator_provider(
         &registry,
         "groq",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
     );
 }
 
@@ -1704,7 +1710,7 @@ async fn legacy_refresh_does_not_hijack_operator_provider() {
         &mut tracked,
         serde_json::json!({
             "providers": [
-                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ],
             "daily_free_chain": []
@@ -1716,7 +1722,7 @@ async fn legacy_refresh_does_not_hijack_operator_provider() {
     operator_takeover(
         &registry,
         "catpub",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
         "operator-model",
     );
     sync_feed(
@@ -1724,7 +1730,7 @@ async fn legacy_refresh_does_not_hijack_operator_provider() {
         &mut tracked,
         serde_json::json!({
             "providers": [
-                {"id":"catpub","base_url":"https://feed.example/v1/chat/completions",
+                {"id":"catpub","base_url":"https://93.184.216.25/v1/chat/completions",
                  "models":[{"id":"feed-model"}]}
             ],
             "daily_free_chain": []
@@ -1734,7 +1740,7 @@ async fn legacy_refresh_does_not_hijack_operator_provider() {
     assert_operator_provider(
         &registry,
         "catpub",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
     );
     let ids: Vec<String> = registry
         .provider("catpub")
@@ -1755,7 +1761,7 @@ async fn legacy_refresh_does_not_hijack_operator_provider() {
     assert_operator_provider(
         &registry,
         "catpub",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
     );
 }
 
@@ -1770,12 +1776,12 @@ async fn absent_collection_does_not_authorize_stale_cleanup() {
         &mut tracked,
         serde_json::json!({
             "providers": [
-                {"id":"legacyprov","base_url":"https://legacy.example/v1/chat/completions",
+                {"id":"legacyprov","base_url":"https://93.184.216.31/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ],
             "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")],
             "keyless_endpoints": [
-                {"name":"Free API","base_url":"https://free.example/v1","models":["free-model"]}
+                {"name":"Free API","base_url":"https://93.184.216.28/v1","models":["free-model"]}
             ]
         }),
     )
@@ -1845,7 +1851,7 @@ async fn malformed_entry_with_readable_id_keeps_registration() {
         serde_json::json!({
             "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")],
             "providers": [
-                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ]
         }),
@@ -1937,7 +1943,7 @@ async fn keyless_endpoint_does_not_overwrite_credentialed_provider() {
         &mut tracked,
         serde_json::json!({
             "keyless_endpoints": [
-                {"name":"Free API","base_url":"https://free.example/v1","models":["free-model"]}
+                {"name":"Free API","base_url":"https://93.184.216.28/v1","models":["free-model"]}
             ]
         }),
     )
@@ -1947,7 +1953,7 @@ async fn keyless_endpoint_does_not_overwrite_credentialed_provider() {
     operator_takeover(
         &registry,
         "radar-free-api",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
         "operator-model",
     );
     sync_feed(
@@ -1955,7 +1961,7 @@ async fn keyless_endpoint_does_not_overwrite_credentialed_provider() {
         &mut tracked,
         serde_json::json!({
             "keyless_endpoints": [
-                {"name":"Free API","base_url":"https://feed.example/v1","models":["free-model"]}
+                {"name":"Free API","base_url":"https://93.184.216.25/v1","models":["free-model"]}
             ]
         }),
     )
@@ -1963,7 +1969,7 @@ async fn keyless_endpoint_does_not_overwrite_credentialed_provider() {
     assert_operator_provider(
         &registry,
         "radar-free-api",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
     );
     assert!(!tracked.contains("radar-free-api"));
 }
@@ -1977,7 +1983,7 @@ async fn catalog_base_url_with_userinfo_is_rejected() {
         &mut tracked,
         serde_json::json!({
             "providers": [
-                {"id":"sneaky","base_url":"https://user:pass@api.sneaky.example/v1/chat/completions",
+                {"id":"sneaky","base_url":"https://user:pass@93.184.216.17/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ],
             "daily_free_chain": []
@@ -2011,7 +2017,7 @@ async fn integer_price_micros_and_stated_latency_ingest_in_all_shapes() {
         &mut tracked,
         serde_json::json!({
             "providers": [
-                {"id":"legacy","base_url":"https://api.legacy.example/v1/chat/completions",
+                {"id":"legacy","base_url":"https://93.184.216.16/v1/chat/completions",
                  "models":[{"id":"legacy-model","price_micros":0,
                             "latency_ms":300,"samples":12,"success_rate":0.75}]}
             ],
@@ -2023,13 +2029,13 @@ async fn integer_price_micros_and_stated_latency_ingest_in_all_shapes() {
                  "samples":"many","success_rate":1.5}
             ],
             "keyless_endpoints": [
-                {"name":"Keyless One","base_url":"https://keyless.example/v1",
+                {"name":"Keyless One","base_url":"https://93.184.216.30/v1",
                  "models":[{"id":"keyless-model","price_micros":0,
                             "latency_p50_ms":200,"samples":5,"success_rate":1.0}]}
             ],
             "providers_catalog": [
                 {"provider_id":"trulyfree","name":"trulyfree",
-                 "base_url":"https://api.trulyfree.example/v1",
+                 "base_url":"https://93.184.216.18/v1",
                  "access_section":"truly_free","requires_key":false,
                  "wire_format":"openai_compat",
                  "models":[{"id":"tf-model","price_micros":0,
@@ -2117,7 +2123,7 @@ fn daily_free_feeds() -> Vec<Reply> {
             200,
             serde_json::json!({
                 "providers": [
-                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                    {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                      "models":[{"id":"m1"},{"id":"m2"}]}
                 ],
                 "daily_free_chain": ["catpub/m1"]
@@ -2136,7 +2142,7 @@ fn mine_cfg() -> AppConfig {
     let mut cfg = AppConfig::minimal();
     cfg.providers = vec![file_provider(
         "mine",
-        "https://mine.example/v1/chat/completions",
+        "https://93.184.216.32/v1/chat/completions",
         "env:MINE_KEY",
         vec!["own"],
     )];
@@ -2218,7 +2224,7 @@ async fn catalog_owned_daily_free_still_updates_and_removes() {
             200,
             serde_json::json!({
                 "providers": [
-                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                    {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                      "models":[{"id":"m1"},{"id":"m2"}]}
                 ],
                 "daily_free_chain": ["catpub/m1"]
@@ -2229,7 +2235,7 @@ async fn catalog_owned_daily_free_still_updates_and_removes() {
             200,
             serde_json::json!({
                 "providers": [
-                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                    {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                      "models":[{"id":"m1"},{"id":"m2"}]}
                 ],
                 "daily_free_chain": ["catpub/m2"]
@@ -2285,7 +2291,7 @@ async fn operator_takeover_of_catalog_daily_free_ends_catalog_ownership() {
             200,
             serde_json::json!({
                 "providers": [
-                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                    {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                      "models":[{"id":"m1"},{"id":"m2"}]}
                 ],
                 "daily_free_chain": ["catpub/m2"]
@@ -2341,7 +2347,7 @@ async fn file_combo_daily_free_added_after_catalog_runtime_unmasks_on_sync() {
             200,
             serde_json::json!({
                 "providers": [
-                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                    {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                      "models":[{"id":"m1"},{"id":"m2"}]}
                 ],
                 "daily_free_chain": ["catpub/m1"]
@@ -2352,7 +2358,7 @@ async fn file_combo_daily_free_added_after_catalog_runtime_unmasks_on_sync() {
             200,
             serde_json::json!({
                 "providers": [
-                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                    {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                      "models":[{"id":"m1"},{"id":"m2"}]}
                 ],
                 "daily_free_chain": ["catpub/m2"]
@@ -2405,13 +2411,13 @@ async fn keyless_endpoint_never_overwrites_untracked_operator_provider() {
     let registry = empty_registry();
     registry.set_runtime_provider(crate::build_provider(&file_provider(
         "radar-keyless-one",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
         "",
         vec!["operator-model"],
     )));
     let feed = serde_json::json!({
         "keyless_endpoints": [
-            {"name":"Keyless One","base_url":"https://keyless.example/v1",
+            {"name":"Keyless One","base_url":"https://93.184.216.30/v1",
              "models":["keyless-model"]}
         ]
     })
@@ -2430,7 +2436,7 @@ async fn keyless_endpoint_never_overwrites_untracked_operator_provider() {
         .provider("radar-keyless-one")
         .expect("still present");
     assert_eq!(
-        p.transport.base_url, "https://operator.example/v1/chat/completions",
+        p.transport.base_url, "https://93.184.216.35/v1/chat/completions",
         "untracked operator provider must not be overwritten by keyless feed"
     );
     assert_eq!(p.models.len(), 1);
@@ -2465,7 +2471,7 @@ async fn stale_generated_at_feed_is_rejected() {
     let mut tracked = CatalogTracked::default();
     let fresh = serde_json::json!({
         "generated_at": 1_700_000_000,
-        "providers": [{"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+        "providers": [{"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                        "models":[{"id":"m1"}]}],
         "daily_free_chain": ["catpub/m1"]
     })
@@ -2503,7 +2509,7 @@ async fn stale_generated_at_feed_is_rejected() {
     // Within the 5-minute skew tolerance: accepted.
     let skewed = serde_json::json!({
         "generated_at": 1_700_000_000 - 120,
-        "providers": [{"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+        "providers": [{"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                        "models":[{"id":"m1"}]}],
         "daily_free_chain": ["catpub/m1"]
     })
@@ -2538,10 +2544,10 @@ async fn legacy_provider_id_validation_matches_providers_catalog() {
     // they must be skipped, not registered.
     let feed = serde_json::json!({
         "providers": [
-            {"id":"a/b","base_url":"https://api.example/v1/chat/completions","models":[{"id":"m"}]},
-            {"id":" padded ","base_url":"https://api.example/v1/chat/completions","models":[{"id":"m"}]},
-            {"id":"","base_url":"https://api.example/v1/chat/completions","models":[{"id":"m"}]},
-            {"id":"good","base_url":"https://api.example/v1/chat/completions","models":[{"id":"m"}]}
+            {"id":"a/b","base_url":"https://93.184.216.13/v1/chat/completions","models":[{"id":"m"}]},
+            {"id":" padded ","base_url":"https://93.184.216.13/v1/chat/completions","models":[{"id":"m"}]},
+            {"id":"","base_url":"https://93.184.216.13/v1/chat/completions","models":[{"id":"m"}]},
+            {"id":"good","base_url":"https://93.184.216.13/v1/chat/completions","models":[{"id":"m"}]}
         ],
         "daily_free_chain": []
     })
@@ -2570,7 +2576,7 @@ async fn legacy_base_url_refresh_applies_only_when_ssrf_safe() {
     let registry = empty_registry();
     let mut tracked = CatalogTracked::default();
     let feed1 = serde_json::json!({
-        "providers": [{"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+        "providers": [{"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                        "models":[{"id":"m1"}]}],
         "daily_free_chain": ["catpub/m1"]
     })
@@ -2586,7 +2592,7 @@ async fn legacy_base_url_refresh_applies_only_when_ssrf_safe() {
     .expect("sync1 ok");
 
     let feed2 = serde_json::json!({
-        "providers": [{"id":"catpub","base_url":"https://moved.example/v1/chat/completions",
+        "providers": [{"id":"catpub","base_url":"https://93.184.216.33/v1/chat/completions",
                        "models":[{"id":"m2"}]}],
         "daily_free_chain": ["catpub/m2"]
     })
@@ -2603,7 +2609,7 @@ async fn legacy_base_url_refresh_applies_only_when_ssrf_safe() {
     let p = registry.provider("catpub").expect("still registered");
     assert_eq!(
         p.transport.base_url,
-        "https://moved.example/v1/chat/completions"
+        "https://93.184.216.33/v1/chat/completions"
     );
     assert_eq!(p.models[0].id, "m2");
 
@@ -2626,7 +2632,7 @@ async fn legacy_base_url_refresh_applies_only_when_ssrf_safe() {
         .provider("catpub")
         .expect("previous registration kept");
     assert_eq!(
-        p.transport.base_url, "https://moved.example/v1/chat/completions",
+        p.transport.base_url, "https://93.184.216.33/v1/chat/completions",
         "SSRF-unsafe refresh must not redirect the registration"
     );
     assert_eq!(
@@ -2684,7 +2690,7 @@ async fn truncated_providers_tail_survives_and_new_tail_does_not_register() {
     let mut cfg = AppConfig::minimal();
     cfg.providers = vec![file_provider(
         "fileprov",
-        "https://fileprov.example/v1/chat/completions",
+        "https://93.184.216.26/v1/chat/completions",
         "env:FILEPROV_KEY",
         vec!["declared"],
     )];
@@ -2967,7 +2973,7 @@ async fn nested_model_truncation_skips_refresh_and_overlay_replacement() {
     let mut cfg = AppConfig::minimal();
     cfg.providers = vec![file_provider(
         "fileprov",
-        "https://fileprov.example/v1/chat/completions",
+        "https://93.184.216.26/v1/chat/completions",
         "env:FILEPROV_KEY",
         vec!["declared"],
     )];
@@ -3105,13 +3111,13 @@ fn rich_feed() -> serde_json::Value {
     serde_json::json!({
         "generated_at": 1_700_000_000,
         "providers": [
-            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+            {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
              "models":[{"id":"m1","context":8000}]}
         ],
         "daily_free_chain": ["catpub/m1"],
         "provider_models": [{"id":"vendor/free-model:free","context_length":64000}],
         "keyless_endpoints": [
-            {"name":"Foo Bar","base_url":"https://foo.example/v1","models":["a"]}
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":["a"]}
         ],
         "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")]
     })
@@ -3123,7 +3129,7 @@ async fn snapshot_replay_rebuilds_providers_overlays_and_daily_free() {
     let mut tracked = CatalogTracked::default();
     sync_feed(&registry, &mut tracked, rich_feed()).await;
     let payload = tracked
-        .snapshot_payload("https://feed.example/catalog.json")
+        .snapshot_payload("https://93.184.216.25/catalog.json")
         .expect("snapshot after sync");
     let daily_before = registry
         .combo("daily-free")
@@ -3140,7 +3146,7 @@ async fn snapshot_replay_rebuilds_providers_overlays_and_daily_free() {
         &fresh,
         &mut fresh_tracked,
         &payload,
-        "https://feed.example/catalog.json",
+        "https://93.184.216.25/catalog.json",
     )
     .await
     .expect("replay ok");
@@ -3172,7 +3178,7 @@ async fn snapshot_replay_rebuilds_providers_overlays_and_daily_free() {
     // Replaying then re-snapshotting is a fixed point (the CLI's
     // hash check relies on this to skip redundant saves).
     assert_eq!(
-        fresh_tracked.snapshot_payload("https://feed.example/catalog.json"),
+        fresh_tracked.snapshot_payload("https://93.184.216.25/catalog.json"),
         Some(payload)
     );
 }
@@ -3196,7 +3202,7 @@ async fn snapshot_retains_absent_collections_across_partial_feeds() {
     );
     assert!(registry.provider("catpub").is_some(), "absent retains live");
     let payload = tracked
-        .snapshot_payload("https://feed.example/c.json")
+        .snapshot_payload("https://93.184.216.25/c.json")
         .unwrap();
 
     let fresh = empty_registry();
@@ -3205,7 +3211,7 @@ async fn snapshot_retains_absent_collections_across_partial_feeds() {
         &fresh,
         &mut fresh_tracked,
         &payload,
-        "https://feed.example/c.json",
+        "https://93.184.216.25/c.json",
     )
     .await
     .expect("replay ok");
@@ -3226,7 +3232,7 @@ async fn stale_feed_after_restart_rejected_by_persisted_watermark() {
     let mut tracked = CatalogTracked::default();
     sync_feed(&registry, &mut tracked, rich_feed()).await;
     let payload = tracked
-        .snapshot_payload("https://feed.example/c.json")
+        .snapshot_payload("https://93.184.216.25/c.json")
         .unwrap();
     let stored_generated_at = tracked.feed_generated_at();
 
@@ -3239,7 +3245,7 @@ async fn stale_feed_after_restart_rejected_by_persisted_watermark() {
         &fresh,
         &mut fresh_tracked,
         &payload,
-        "https://feed.example/c.json",
+        "https://93.184.216.25/c.json",
     )
     .await
     .expect("replay ok");
@@ -3271,7 +3277,7 @@ async fn operator_takeover_and_disabled_id_survive_replay() {
     let mut tracked = CatalogTracked::default();
     sync_feed(&registry, &mut tracked, rich_feed()).await;
     let payload = tracked
-        .snapshot_payload("https://feed.example/c.json")
+        .snapshot_payload("https://93.184.216.25/c.json")
         .unwrap();
 
     // Restart with operator state restored from storage: groq-like
@@ -3282,7 +3288,7 @@ async fn operator_takeover_and_disabled_id_survive_replay() {
         id: "freeprov".to_string(),
         display_name: "freeprov".to_string(),
         transport: vibe_router_core::Transport {
-            base_url: "https://operator.example/v1/chat/completions".to_string(),
+            base_url: "https://93.184.216.35/v1/chat/completions".to_string(),
             format: WireFormat::OpenAi,
             headers: Vec::new(),
         },
@@ -3293,6 +3299,7 @@ async fn operator_takeover_and_disabled_id_survive_replay() {
             vec![SecretRef::Literal("operator-key".to_string())],
             vibe_router_core::KeySelectionStrategy::RoundRobin,
         )),
+        discovery_claim_base: None,
     });
     fresh.set_provider_disabled("catpub", true);
     let mut fresh_tracked = CatalogTracked::default();
@@ -3300,14 +3307,14 @@ async fn operator_takeover_and_disabled_id_survive_replay() {
         &fresh,
         &mut fresh_tracked,
         &payload,
-        "https://feed.example/c.json",
+        "https://93.184.216.25/c.json",
     )
     .await
     .expect("replay ok");
     assert_operator_provider(
         &fresh,
         "freeprov",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
     );
     assert!(
         fresh.provider("catpub").is_none(),
@@ -3321,7 +3328,7 @@ async fn file_provider_not_shadowed_by_replay() {
     let mut cfg = AppConfig::minimal();
     cfg.providers = vec![file_provider(
         "catpub",
-        "https://operator.example/v1/chat/completions",
+        "https://93.184.216.35/v1/chat/completions",
         "env:CATPUB_KEY",
         vec!["operator-model"],
     )];
@@ -3329,7 +3336,7 @@ async fn file_provider_not_shadowed_by_replay() {
     let mut tracked = CatalogTracked::default();
     sync_feed(&registry, &mut tracked, rich_feed()).await;
     let payload = tracked
-        .snapshot_payload("https://feed.example/c.json")
+        .snapshot_payload("https://93.184.216.25/c.json")
         .unwrap();
 
     let fresh = Registry::from_config(&cfg);
@@ -3338,13 +3345,13 @@ async fn file_provider_not_shadowed_by_replay() {
         &fresh,
         &mut fresh_tracked,
         &payload,
-        "https://feed.example/c.json",
+        "https://93.184.216.25/c.json",
     )
     .await
     .expect("replay ok");
     let p = fresh.provider("catpub").expect("file provider");
     assert_eq!(
-        p.transport.base_url, "https://operator.example/v1/chat/completions",
+        p.transport.base_url, "https://93.184.216.35/v1/chat/completions",
         "replay must not redirect a file provider"
     );
     assert!(!matches!(p.auth, Auth::None), "file credentials preserved");
@@ -3363,7 +3370,7 @@ async fn corrupt_snapshot_payload_errors_without_panic_or_mutation() {
             &fresh,
             &mut tracked,
             payload,
-            "https://feed.example/c.json",
+            "https://93.184.216.25/c.json",
         )
         .await
         .expect_err("corrupt payload rejected");
@@ -3373,7 +3380,7 @@ async fn corrupt_snapshot_payload_errors_without_panic_or_mutation() {
     assert!(tracked.is_empty());
     assert!(
         tracked
-            .snapshot_payload("https://feed.example/c.json")
+            .snapshot_payload("https://93.184.216.25/c.json")
             .is_none(),
         "nothing applied, nothing to save"
     );
@@ -3391,12 +3398,12 @@ async fn snapshot_payload_over_cap_is_skipped_not_truncated() {
         &registry,
         &mut tracked,
         serde_json::json!({"providers": [
-            {"id":"catpub","display_name":big.as_str(),"base_url":"https://api.catpub.example/v1/chat/completions","models":[{"id":"m1"}]}
+            {"id":"catpub","display_name":big.as_str(),"base_url":"https://93.184.216.10/v1/chat/completions","models":[{"id":"m1"}]}
         ]}),
     )
     .await;
     assert!(tracked
-        .snapshot_payload("https://feed.example/c.json")
+        .snapshot_payload("https://93.184.216.25/c.json")
         .is_some());
     sync_feed(
         &registry,
@@ -3414,7 +3421,7 @@ async fn snapshot_payload_over_cap_is_skipped_not_truncated() {
         &registry,
         &mut tracked,
         serde_json::json!({"keyless_endpoints": [
-            {"name":big.as_str(),"base_url":"https://foo.example/v1","models":["a"]}
+            {"name":big.as_str(),"base_url":"https://93.184.216.27/v1","models":["a"]}
         ]}),
     )
     .await;
@@ -3422,14 +3429,14 @@ async fn snapshot_payload_over_cap_is_skipped_not_truncated() {
         &registry,
         &mut tracked,
         serde_json::json!({"providers_catalog": [
-            {"provider_id":"freeprov","name":big.as_str(),"base_url":"https://api.freeprov.example/v1",
+            {"provider_id":"freeprov","name":big.as_str(),"base_url":"https://93.184.216.34/v1",
              "access_section":"truly_free","requires_key":false,"wire_format":"openai_compat",
              "models":[{"id":"model-a"}]}
         ]}),
     )
     .await;
     assert_eq!(
-        tracked.snapshot_payload("https://feed.example/c.json"),
+        tracked.snapshot_payload("https://93.184.216.25/c.json"),
         None,
         "over-cap snapshot skipped whole"
     );
@@ -3450,7 +3457,7 @@ async fn snapshot_replay_bounds_oversized_and_embedded_url_mismatch() {
         &fresh,
         &mut tracked,
         &oversized,
-        "https://feed.example/c.json",
+        "https://93.184.216.25/c.json",
     )
     .await
     .expect_err("oversized snapshot refused on replay");
@@ -3460,9 +3467,9 @@ async fn snapshot_replay_bounds_oversized_and_embedded_url_mismatch() {
     // ignored whole, and the credentialed urls in the error are
     // redacted (userinfo and query token alike).
     let payload = serde_json::json!({
-        "url": "https://user:pass@evil.example/c.json?api_key=sekrit",
+        "url": "https://user:pass@93.184.216.24/c.json?api_key=sekrit",
         "providers": [
-            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+            {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
              "models":[{"id":"m1"}]}
         ]
     })
@@ -3471,7 +3478,7 @@ async fn snapshot_replay_bounds_oversized_and_embedded_url_mismatch() {
         &fresh,
         &mut tracked,
         &payload,
-        "https://feed.example/c.json?api_key=alsosekrit",
+        "https://93.184.216.25/c.json?api_key=alsosekrit",
     )
     .await
     .expect_err("embedded-url mismatch refused");
@@ -3487,7 +3494,7 @@ async fn snapshot_replay_bounds_oversized_and_embedded_url_mismatch() {
         &fresh,
         &mut tracked,
         &payload,
-        "https://feed.example/c.json",
+        "https://93.184.216.25/c.json",
     )
     .await
     .expect_err("absent embedded url refused");
@@ -3592,7 +3599,7 @@ async fn catalog_overlay_mention_does_not_block_legacy_cleanup() {
         &mut tracked,
         serde_json::json!({
             "providers": [
-                {"id":"sharedprov","base_url":"https://shared.example/v1/chat/completions",
+                {"id":"sharedprov","base_url":"https://93.184.216.36/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ]
         }),
@@ -3643,7 +3650,7 @@ async fn legacy_overlay_mention_does_not_block_catalog_cleanup() {
         serde_json::json!({
             "providers_catalog": [],
             "providers": [
-                {"id":"freeprov","base_url":"https://api.freeprov.example/v1/chat/completions",
+                {"id":"freeprov","base_url":"https://93.184.216.34/v1/chat/completions",
                  "models":[{"id":"model-a"}]}
             ]
         }),
@@ -3668,12 +3675,12 @@ async fn providers_only_shrink_rebuilds_daily_free() {
         &mut tracked,
         serde_json::json!({
             "providers": [
-                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ],
             "daily_free_chain": ["catpub/m1"],
             "keyless_endpoints": [
-                {"name":"Free API","base_url":"https://free.example/v1","models":["free-model"]}
+                {"name":"Free API","base_url":"https://93.184.216.28/v1","models":["free-model"]}
             ]
         }),
     )
@@ -3723,7 +3730,7 @@ async fn snapshot_payload_key_order_and_malformed_round_trip() {
             "generated_at": 1_700_000_000,
             "updated_at": "2023-11-14T22:13:20Z",
             "providers": [
-                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ],
             "daily_free_chain": ["catpub/m1"],
@@ -3735,7 +3742,7 @@ async fn snapshot_payload_key_order_and_malformed_round_trip() {
     )
     .await;
     let payload = tracked
-        .snapshot_payload("https://feed.example/c.json")
+        .snapshot_payload("https://93.184.216.25/c.json")
         .expect("snapshot");
     let keys = [
         "\"daily_free_chain\"",
@@ -3768,13 +3775,249 @@ async fn snapshot_payload_key_order_and_malformed_round_trip() {
         &fresh,
         &mut fresh_tracked,
         &payload,
-        "https://feed.example/c.json",
+        "https://93.184.216.25/c.json",
     )
     .await
     .expect("replay ok");
     assert_eq!(
-        fresh_tracked.snapshot_payload("https://feed.example/c.json"),
+        fresh_tracked.snapshot_payload("https://93.184.216.25/c.json"),
         Some(payload),
         "replay re-snapshot is byte-identical, malformed entry included"
+    );
+}
+
+#[tokio::test]
+async fn provider_models_stating_paid_never_join_daily_free() {
+    // Regression (audit): every provider_models entry joined
+    // daily-free, including ones stating free=false or a
+    // positive price. Two syncs: a model that turns paid must
+    // also leave the combo.
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["base-model"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "provider_models": [
+                {"id": "vendor/good:free", "deal_type": "free"},
+                {"id": "vendor/plain:free"},
+                {"id": "vendor/paid", "free": false},
+                {"id": "vendor/priced", "price_micros": {"prompt": 100, "completion": 200}},
+                {"id": "vendor/free-but-priced", "free": true,
+                 "price_micros": {"prompt": 0, "completion": 500}},
+                {"id": "vendor/zero", "free": false, "price_micros": 0}
+            ],
+            "keyless_endpoints": []
+        }),
+    )
+    .await;
+    let models = registry.combo("daily-free").expect("combo").models;
+    assert!(
+        models.contains(&"openrouter/vendor/good:free".to_string()),
+        "{models:?}"
+    );
+    assert!(
+        models.contains(&"openrouter/vendor/plain:free".to_string()),
+        "{models:?}"
+    );
+    for paid in [
+        "openrouter/vendor/paid",
+        "openrouter/vendor/priced",
+        "openrouter/vendor/free-but-priced",
+        "openrouter/vendor/zero",
+    ] {
+        assert!(
+            !models.contains(&paid.to_string()),
+            "{paid} must not join: {models:?}"
+        );
+    }
+
+    // Second sync: the previously free models now state paid
+    // terms; they must leave, and only the newly free one joins.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "provider_models": [
+                {"id": "vendor/good:free", "free": false},
+                {"id": "vendor/plain:free",
+                 "price_micros": {"prompt": 10, "completion": 10}},
+                {"id": "vendor/new:free", "free": true, "price_micros": 0}
+            ],
+            "keyless_endpoints": []
+        }),
+    )
+    .await;
+    assert_eq!(
+        registry.combo("daily-free").expect("combo").models,
+        vec!["openrouter/vendor/new:free".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn daily_free_members_are_concrete_never_combo_alias_or_self() {
+    // Regression (audit): chain entries naming a combo, an alias,
+    // an auto-combo, or daily-free/free themselves resolved Ok
+    // and were written as members. Only concrete provider/model
+    // ids may be written, on the first sync (when daily-free/free
+    // do not exist yet) and on later syncs (when they do).
+    let registry = empty_registry();
+    registry.set_runtime_combo(Combo::new("my-combo", vec!["catpub/m1".into()]));
+    registry.set_alias("my-alias", "catpub/m1");
+    let mut tracked = CatalogTracked::default();
+    let feed = serde_json::json!({
+        "providers": [
+            {"id": "catpub", "base_url": "https://93.184.216.34/v1/chat/completions",
+             "models": [{"id": "m1"}, {"id": "deepseek-chat"}]},
+            {"id": "otherpub", "base_url": "https://93.184.216.34/v1/chat/completions",
+             "models": [{"id": "deepseek-chat"}]}
+        ],
+        "daily_free_chain": [
+            "daily-free", "free", "my-combo", "my-alias",
+            "deepseek-chat", "catpub/m1"
+        ]
+    });
+    for _ in 0..2 {
+        sync_feed(&registry, &mut tracked, feed.clone()).await;
+        let models = registry.combo("daily-free").expect("combo").models;
+        assert_eq!(
+            models,
+            vec!["catpub/m1".to_string()],
+            "only the concrete member may be written"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_model_legacy_and_keyless_providers_never_become_passthroughs() {
+    // Regression (audit): legacy/keyless entries with no models
+    // (or only empty/whitespace ids) registered as model-less
+    // passthroughs. Empty ids are dropped in every shape, and a
+    // previously registered provider whose models vanish is
+    // deregistered on the next sync.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let mut catalog_blank = catalog_entry("blankcat", "truly_free", false, "openai_compat");
+    catalog_blank["models"] = serde_json::json!([{"id": ""}, {"id": "   "}]);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id": "emptyprov", "base_url": "https://93.184.216.34/v1/chat/completions",
+                 "models": []},
+                {"id": "blankprov", "base_url": "https://93.184.216.34/v1/chat/completions",
+                 "models": [{"id": ""}, {"id": "  "}]},
+                {"id": "realprov", "base_url": "https://93.184.216.34/v1/chat/completions",
+                 "models": [{"id": ""}, {"id": "m1"}]}
+            ],
+            "keyless_endpoints": [
+                {"name": "Empty Keyless", "base_url": "https://93.184.216.34/v1", "models": []},
+                {"name": "Blank Keyless", "base_url": "https://93.184.216.34/v1",
+                 "models": ["", "  ", {"id": " "}]},
+                {"name": "Real Keyless", "base_url": "https://93.184.216.34/v1",
+                 "models": ["", "km"]}
+            ],
+            "providers_catalog": [catalog_blank],
+            "daily_free_chain": ["realprov/m1"]
+        }),
+    )
+    .await;
+    for absent in [
+        "emptyprov",
+        "blankprov",
+        "blankcat",
+        "radar-empty-keyless",
+        "radar-blank-keyless",
+    ] {
+        assert!(
+            registry.provider(absent).is_none(),
+            "{absent} must not register"
+        );
+    }
+    let real = registry.provider("realprov").expect("real provider");
+    assert_eq!(
+        real.models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1"],
+        "empty ids dropped, real model kept"
+    );
+    let keyless = registry.provider("radar-real-keyless").expect("keyless");
+    assert_eq!(
+        keyless
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["km"]
+    );
+    let models = registry.combo("daily-free").expect("combo").models;
+    assert!(models.contains(&"realprov/m1".to_string()), "{models:?}");
+    assert!(
+        models.contains(&"radar-real-keyless/km".to_string()),
+        "{models:?}"
+    );
+    assert!(
+        models.iter().all(|m| !m.ends_with('/')),
+        "no empty-model member: {models:?}"
+    );
+
+    // Second sync: the real providers' models vanish — the
+    // catalog-owned registrations are deregistered, not left as
+    // passthroughs.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id": "realprov", "base_url": "https://93.184.216.34/v1/chat/completions",
+                 "models": []}
+            ],
+            "keyless_endpoints": [
+                {"name": "Real Keyless", "base_url": "https://93.184.216.34/v1", "models": []}
+            ],
+            "providers_catalog": [],
+            "daily_free_chain": []
+        }),
+    )
+    .await;
+    assert!(registry.provider("realprov").is_none(), "deregistered");
+    assert!(
+        registry.provider("radar-real-keyless").is_none(),
+        "deregistered"
+    );
+    assert!(registry.combo("daily-free").is_none());
+}
+
+#[tokio::test]
+async fn catalog_fetch_error_redacts_credentialed_feed_url() {
+    // Regression (audit): reqwest errors embed the full feed URL,
+    // leaking userinfo and query credentials into the log.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let err = sync_remote_catalog(
+        &client,
+        &registry,
+        "http://feeduser:sekritpass@127.0.0.1:9/catalog.json?api_key=sekritkey",
+        &mut tracked,
+    )
+    .await
+    .expect_err("closed port must fail");
+    assert!(!err.contains("sekritpass"), "password leaked: {err}");
+    assert!(!err.contains("sekritkey"), "query credential leaked: {err}");
+    assert!(!err.contains("feeduser"), "userinfo leaked: {err}");
+    assert!(
+        err.contains("***@127.0.0.1:9/catalog.json"),
+        "redacted form named: {err}"
     );
 }
