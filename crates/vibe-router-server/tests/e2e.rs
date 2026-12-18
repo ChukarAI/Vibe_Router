@@ -2730,7 +2730,7 @@ async fn proxy_management_and_cf_worker_script_e2e() {
         .post(format!("{base}/api/proxies"))
         .json(&serde_json::json!({
             "id": "cf-edge-east",
-            "url": "https://worker-east.workers.dev",
+            "url": "https://93.184.216.34",
             "tag": "cf-worker"
         }))
         .send()
@@ -3402,7 +3402,7 @@ async fn ssrf_guard_blocks_private_and_loopback_targets() {
     // A public target is allowed.
     let ok = c
         .post(format!("{base}/api/providers"))
-        .json(&serde_json::json!({"id":"pub","base_url":"https://api.example.com/v1"}))
+        .json(&serde_json::json!({"id":"pub","base_url":"https://93.184.216.34/v1"}))
         .send()
         .await
         .unwrap();
@@ -4783,7 +4783,7 @@ async fn catalog_sync_purges_cache_only_on_identity_change() {
     let feed = serde_json::json!({
         "providers": [
             {"id": "catpub",
-             "base_url": "https://api.catpub.example/v1/chat/completions",
+             "base_url": "https://93.184.216.50/v1/chat/completions",
              "models": [{"id": "m1"}]}
         ],
         "daily_free_chain": []
@@ -6555,4 +6555,95 @@ async fn combo_latency_ordering_bypasses_cache() {
         assert_eq!(r.headers().get("x-vr-cache").unwrap(), expected);
         let _ = r.text().await.unwrap();
     }
+}
+
+/// Second-pass audit: a live stream's cost is unknown at header
+/// time, so the cost headers must be omitted — never a fabricated
+/// `0` (the committed-stream path already omits them). And a
+/// streaming request that fails routing books its error row with
+/// `streamed: true`.
+#[tokio::test]
+async fn live_stream_omits_unknown_cost_and_error_row_is_streamed() {
+    let mock = MockUpstream::sse(sse_chunks()).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+
+    // OpenAI live stream: no cost header, other telemetry intact.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("x-vibe-router-cost-micros").is_none(),
+        "live stream cost is unknown at header time, not 0: {:?}",
+        resp.headers()
+    );
+    assert!(resp.headers().get("x-vr-cost-micros").is_none());
+    assert!(resp.headers().get("x-vibe-router-latency-ms").is_some());
+    let _ = resp.text().await.unwrap();
+
+    // Anthropic live stream: same omission.
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "stream": true,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("x-vibe-router-cost-micros").is_none(),
+        "anthropic live stream cost unknown, not 0: {:?}",
+        resp.headers()
+    );
+    let _ = resp.text().await.unwrap();
+
+    // Streaming request that fails routing (unknown model): the
+    // error row records streamed=true.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "ghost/nope",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error() || resp.status().is_server_error());
+    let _ = resp.text().await.unwrap();
+
+    // Error recording is deferred; poll the recent list.
+    let mut row = None;
+    for _ in 0..100 {
+        let v: serde_json::Value = client()
+            .get(format!("{base}/api/usage/recent?limit=10"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        row = v.as_array().and_then(|rows| {
+            rows.iter()
+                .find(|r| r["requested_model"] == "ghost/nope")
+                .cloned()
+        });
+        if row.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let row = row.expect("error row recorded");
+    assert_eq!(row["streamed"], true, "streaming error row: {row}");
 }

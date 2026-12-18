@@ -347,6 +347,43 @@ where
     }
 }
 
+/// Query-string extractor whose rejection stays inside the
+/// surface envelope, like [`EnvelopePath`]. Axum's `Query`
+/// answers a deserialization failure with plain text no API
+/// client can parse; this maps it to the envelope of the
+/// surface the path belongs to (`/v1/*` OpenAI, else admin).
+/// The message is deliberately generic: the raw query string
+/// may carry a credential and must not echo back.
+pub struct EnvelopeQuery<T>(pub T);
+
+#[async_trait]
+impl<S, T> FromRequestParts<S> for EnvelopeQuery<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(EnvelopeQuery(value)),
+            Err(_) => {
+                let message = "invalid query string";
+                if surface_of(parts.uri.path()) == Surface::OpenAi {
+                    Err(openai_error(StatusCode::BAD_REQUEST, message))
+                } else {
+                    Err(admin_error(
+                        StatusCode::BAD_REQUEST,
+                        message,
+                        "invalid_request_error",
+                        "invalid_request",
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// Inference auth as a parts extractor: it runs before the JSON
 /// body extractor, so an unauthenticated request is rejected 401
 /// without the server first reading/parsing up to 32 MiB of body
@@ -924,7 +961,7 @@ pub async fn chat_completions(
             let latency_ms = started.elapsed().as_millis() as u64;
             let mut resp = Response::new(body);
             attach_sse_headers(&mut resp, "text/event-stream");
-            attach_telemetry_headers(&mut resp, Some(0), latency_ms, false, &provider);
+            attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
             resp
         }
         Err(err) => {
@@ -934,7 +971,7 @@ pub async fn chat_completions(
                 &Candidate::direct(&requested_model),
                 "",
                 status,
-                false,
+                streaming,
                 &vibe_router_core::Usage::default(),
                 started,
                 0,
@@ -1220,7 +1257,7 @@ pub async fn anthropic_messages(
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = Response::new(Body::from_stream(stream));
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
-                    attach_telemetry_headers(&mut resp, Some(0), latency_ms, false, &provider);
+                    attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
                     resp
                 }
                 UpstreamResponse::Transport(e) => anthropic_error(
@@ -1240,7 +1277,7 @@ pub async fn anthropic_messages(
                 &Candidate::direct(&requested_model),
                 "",
                 err.status(),
-                false,
+                streaming,
                 &vibe_router_core::Usage::default(),
                 started,
                 0,
@@ -1358,7 +1395,10 @@ async fn wait_committed(
     task: &mut RouteTask,
     tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
 ) -> CommittedWait {
-    if tx.send(sse::KEEPALIVE_FRAME.to_vec()).await.is_err() {
+    if sse::send_frame(tx, sse::KEEPALIVE_FRAME.to_vec(), sse::CLIENT_SEND_DEADLINE)
+        .await
+        .is_err()
+    {
         task.abort();
         return CommittedWait::Disconnected;
     }
@@ -1377,7 +1417,10 @@ async fn wait_committed(
                 return CommittedWait::Disconnected;
             }
             _ = ticker.tick() => {
-                if tx.send(sse::KEEPALIVE_FRAME.to_vec()).await.is_err() {
+                if sse::send_frame(tx, sse::KEEPALIVE_FRAME.to_vec(), sse::CLIENT_SEND_DEADLINE)
+                    .await
+                    .is_err()
+                {
                     task.abort();
                     return CommittedWait::Disconnected;
                 }
@@ -1468,7 +1511,7 @@ fn openai_committed_stream(
         match routed {
             Err(err) => {
                 let frame = format!("data: {}\n\n", err.to_json());
-                let _ = tx.send(frame.into_bytes()).await;
+                let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE).await;
                 record_committed_error(&state, &requested_model, role, started, &err).await;
             }
             Ok(routed) => {
@@ -1546,8 +1589,18 @@ fn openai_committed_stream(
                         let usage = routed
                             .usage
                             .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
-                        let _ = tx.send(format!("data: {body}\n\n").into_bytes()).await;
-                        let _ = tx.send(b"data: [DONE]\n\n".to_vec()).await;
+                        let _ = sse::send_frame(
+                            &tx,
+                            format!("data: {body}\n\n").into_bytes(),
+                            sse::CLIENT_SEND_DEADLINE,
+                        )
+                        .await;
+                        let _ = sse::send_frame(
+                            &tx,
+                            b"data: [DONE]\n\n".to_vec(),
+                            sse::CLIENT_SEND_DEADLINE,
+                        )
+                        .await;
                         let rec = record_for(
                             &requested_model,
                             &candidate,
@@ -1571,7 +1624,8 @@ fn openai_committed_stream(
                             "upstream transport failure escaped the router".into(),
                         );
                         let frame = format!("data: {}\n\n", err.to_json());
-                        let _ = tx.send(frame.into_bytes()).await;
+                        let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                            .await;
                         record_committed_error(&state, &requested_model, role, started, &err).await;
                     }
                 }
@@ -1616,7 +1670,10 @@ fn anthropic_committed_stream(
                     &mut stream_state,
                     &err.message(),
                 ) {
-                    if tx.send(ev.into_bytes()).await.is_err() {
+                    if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1677,7 +1734,10 @@ fn anthropic_committed_stream(
                         for ev in vibe_router_translate::anthropic_response_to_stream_events(
                             &anthropic_resp,
                         ) {
-                            if tx.send(ev.into_bytes()).await.is_err() {
+                            if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1709,7 +1769,10 @@ fn anthropic_committed_stream(
                             &mut stream_state,
                             &err.message(),
                         ) {
-                            if tx.send(ev.into_bytes()).await.is_err() {
+                            if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1893,8 +1956,9 @@ fn record_for(
 
 fn attach_telemetry_headers(
     resp: &mut Response,
-    // `None` = cost unknown (usage record failed): omit the header
-    // rather than claim $0.
+    // `None` = cost unknown (live stream not yet finished/recorded,
+    // or the usage record failed): omit the header rather than
+    // claim a fabricated $0. Cache hits pass a true `Some(0)`.
     cost_micros: Option<u64>,
     latency_ms: u64,
     cache_hit: bool,
@@ -1937,7 +2001,10 @@ fn error_response(err: &RouterError) -> Response {
 /// [`sse::HEARTBEAT_INTERVAL`] / [`sse::KEEPALIVE_FRAME`] — an SSE
 /// comment, not a synthetic Anthropic `ping`, so no client sees a
 /// protocol event the upstream never sent). A failed keep-alive
-/// send is the client-disconnect signal during an upstream pause.
+/// send is the client-disconnect signal during an upstream pause,
+/// and every send is deadline-bounded
+/// ([`sse::CLIENT_SEND_DEADLINE`] at the production heartbeat)
+/// so a client that stops reading cannot pin the task/permit.
 /// Returns `(completed, usage)`; only termination via
 /// `StreamEvent::Done` without an in-stream error completes.
 pub(crate) async fn anthropic_stream_task(
@@ -1950,6 +2017,7 @@ pub(crate) async fn anthropic_stream_task(
     let mut acc = vibe_router_translate::UsageAccumulator::new();
     let mut completed = false;
     let mut client_disconnected = false;
+    let deadline = sse::send_deadline(heartbeat);
     let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await; // interval's first tick is immediate; consume it
@@ -1960,7 +2028,10 @@ pub(crate) async fn anthropic_stream_task(
                 None => break 'stream,
             },
             _ = ticker.tick() => {
-                if tx.send(sse::KEEPALIVE_FRAME.to_vec()).await.is_err() {
+                if sse::send_frame(&tx, sse::KEEPALIVE_FRAME.to_vec(), deadline)
+                    .await
+                    .is_err()
+                {
                     client_disconnected = true;
                     break 'stream;
                 }
@@ -1976,7 +2047,10 @@ pub(crate) async fn anthropic_stream_task(
                     &mut stream_state,
                 );
                 for ev in anthropic_events {
-                    if tx.send(ev.into_bytes()).await.is_err() {
+                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
+                        .await
+                        .is_err()
+                    {
                         // Client disconnected: stop at once. Breaking
                         // drops `events`, tearing the upstream
                         // connection down instead of draining it.
@@ -1992,7 +2066,10 @@ pub(crate) async fn anthropic_stream_task(
                     &mut stream_state,
                 );
                 for ev in done_evs {
-                    if tx.send(ev.into_bytes()).await.is_err() {
+                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
+                        .await
+                        .is_err()
+                    {
                         client_disconnected = true;
                         break 'stream;
                     }
@@ -2011,7 +2088,10 @@ pub(crate) async fn anthropic_stream_task(
                 for ev in
                     vibe_router_translate::anthropic_stream_error_events(&mut stream_state, &err)
                 {
-                    if tx.send(ev.into_bytes()).await.is_err() {
+                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
+                        .await
+                        .is_err()
+                    {
                         client_disconnected = true;
                         break 'stream;
                     }
@@ -2029,7 +2109,10 @@ pub(crate) async fn anthropic_stream_task(
     // (or 499 when the client is the one who went away).
     if !stream_state.finished {
         for ev in vibe_router_translate::anthropic_stream_finish_events(&mut stream_state) {
-            if tx.send(ev.into_bytes()).await.is_err() {
+            if sse::send_frame(&tx, ev.into_bytes(), deadline)
+                .await
+                .is_err()
+            {
                 client_disconnected = true;
                 break;
             }
@@ -2367,7 +2450,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             providers.push(json!({
                 "id": p.id,
                 "display_name": p.display_name,
-                "base_url": vibe_router_providers::redact_proxy_url(&p.transport.base_url),
+                "base_url": vibe_router_providers::redact_url_for_log(&p.transport.base_url),
                 "models": p.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
                 "passthrough": p.passthrough,
                 "from_file": registry.is_file_provider(&p.id),
@@ -2517,7 +2600,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
         out.push(json!({
             "id": p.id,
             "display_name": p.display_name,
-            "base_url": vibe_router_providers::redact_proxy_url(&p.transport.base_url),
+            "base_url": vibe_router_providers::redact_url_for_log(&p.transport.base_url),
             "from_file": registry.is_file_provider(&p.id),
             "passthrough": p.passthrough,
             "enabled": enabled,
@@ -2546,7 +2629,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
         out.push(json!({
             "id": rp.id,
             "display_name": built.display_name,
-            "base_url": vibe_router_providers::redact_proxy_url(&rp.base_url),
+            "base_url": vibe_router_providers::redact_url_for_log(&rp.base_url),
             "from_file": false,
             "passthrough": rp.passthrough,
             "enabled": false,
@@ -2747,14 +2830,15 @@ fn validate_runtime_provider(rp: &vibe_router_storage::RuntimeProvider) -> Resul
 
 /// The effective provider state echoed after a save: what is
 /// actually stored/serving, with credentials reduced to counts
-/// and the base_url userinfo redacted. The old response was
+/// and the base_url userinfo + query string redacted (a
+/// `?api_key=...` base URL must not echo its secret). The old response was
 /// `{id, status: "saved"}` even when the update had silently
 /// wiped models/keys, so the caller could not tell.
 fn provider_echo(rp: &vibe_router_storage::RuntimeProvider, enabled: bool) -> Value {
     json!({
         "id": rp.id,
         "display_name": rp.display_name,
-        "base_url": vibe_router_providers::redact_proxy_url(&rp.base_url),
+        "base_url": vibe_router_providers::redact_url_for_log(&rp.base_url),
         "format": rp.format,
         "auth_scheme": rp.auth_scheme,
         "key_count": rp.api_keys.len()
@@ -3294,7 +3378,7 @@ fn managed_conflict_error(message: String) -> Response {
 /// `GET /api/usage/recent?limit=N`
 pub async fn api_usage_recent(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<std::collections::HashMap<String, String>>,
+    EnvelopeQuery(params): EnvelopeQuery<std::collections::HashMap<String, String>>,
 ) -> Response {
     // An unparsable limit is a client error, not a silent
     // default: `limit=abc` used to return 50 rows as if asked.
@@ -3647,14 +3731,15 @@ pub async fn api_alias_delete(
 /// `GET /api/proxies` — list all registered tagged proxies.
 pub async fn api_proxies_list(State(state): State<Arc<AppState>>) -> Response {
     // Proxy URLs routinely embed credentials (auto-discovered env proxies
-    // included); the admin API must never echo them back.
+    // included), in userinfo or the query string; the admin API
+    // must never echo either back.
     let list: Vec<_> = state
         .registry
         .proxies()
         .list()
         .into_iter()
         .map(|mut p| {
-            p.url = vibe_router_providers::redact_proxy_url(&p.url);
+            p.url = vibe_router_providers::redact_url_for_log(&p.url);
             p
         })
         .collect();
@@ -3721,7 +3806,7 @@ pub async fn api_proxy_create(
     }
     state.registry.proxies().add(proxy.clone());
     let mut shown = proxy;
-    shown.url = vibe_router_providers::redact_proxy_url(&shown.url);
+    shown.url = vibe_router_providers::redact_url_for_log(&shown.url);
     (StatusCode::CREATED, Json(json!({"proxy": shown}))).into_response()
 }
 
@@ -3778,34 +3863,75 @@ pub async fn dashboard() -> Response {
 }
 
 /// Which surface an unknown path belongs to, for the JSON 404
-/// envelope. The first segment is matched case-insensitively
-/// and leading slashes are collapsed: `//api/rates` and
-/// `/API/rates` are not routes (routing is exact), but they are
-/// plainly admin-surface attempts, and answering them with the
-/// asset handler's plain-text 404 — or, worse, without the auth
-/// verdict a real `/api/*` path gets — leaked the distinction.
-/// Normalization here only chooses the envelope and the auth
-/// check; it never makes the path routable.
+/// envelope. The first segment is matched case-insensitively,
+/// leading slashes are collapsed, and percent-escapes in the
+/// first segment are decoded before matching: `//api/rates`,
+/// `/API/rates`, and `/%61pi/rates` are not routes (routing is
+/// exact), but they are plainly admin-surface attempts, and
+/// answering them with the asset handler's plain-text 404 — or,
+/// worse, without the auth verdict a real `/api/*` path gets —
+/// leaked the distinction. Normalization here only chooses the
+/// envelope, the auth check, and the host-guard surface; it
+/// never makes the path routable.
+///
+/// Decoding is confined to the first raw segment and compared
+/// as bytes (no UTF-8 requirement): an encoded slash inside
+/// that segment (`/api%2frates`) still classifies as the admin
+/// surface it plainly attempts, while escapes deeper in the
+/// path cannot reclassify a dashboard asset (`/app%2fapi` is
+/// `Other`, its first decoded piece is `app`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Surface {
+pub(crate) enum Surface {
     Admin,
     OpenAi,
     Other,
 }
 
-fn surface_of(path: &str) -> Surface {
+pub(crate) fn surface_of(path: &str) -> Surface {
     let first = path
         .trim_start_matches('/')
         .split('/')
         .next()
         .unwrap_or_default();
-    if first.eq_ignore_ascii_case("api") {
+    let decoded = percent_decode_segment(first);
+    let first = decoded.split(|b| *b == b'/').next().unwrap_or_default();
+    if first.eq_ignore_ascii_case(b"api") {
         Surface::Admin
-    } else if first.eq_ignore_ascii_case("v1") {
+    } else if first.eq_ignore_ascii_case(b"v1") {
         Surface::OpenAi
     } else {
         Surface::Other
     }
+}
+
+/// Percent-decode one path segment to raw bytes. A `%` not
+/// followed by two hex digits stays literal (it cannot smuggle
+/// a surface name past the comparison either way: `%61pi`
+/// decodes, `%6` + `1pi` does not spell `api`).
+fn percent_decode_segment(segment: &str) -> Vec<u8> {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 /// `GET /*path` — embedded static assets. Unknown `/v1/*` GETs
@@ -3892,7 +4018,7 @@ async fn method_not_allowed(uri: Uri, method: Method) -> Response {
             "invalid_request_error",
             &message,
         )
-    } else if path.starts_with("/v1/") || path == "/v1" {
+    } else if surface_of(path) == Surface::OpenAi {
         openai_error_code(
             StatusCode::METHOD_NOT_ALLOWED,
             &message,
@@ -4144,8 +4270,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Vision payloads (base64 images) need headroom above axum's 2MB default.
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         // DNS-rebinding guard over every surface (dashboard,
-        // /api/*, /v1/*): only bites in fully-open loopback mode,
-        // where a rebound hostname in Host is the whole attack.
+        // /api/*, /v1/*), per surface: bites on loopback binds
+        // wherever that surface is unauthenticated — admin keys
+        // do not exempt open inference (see guard::host_guard).
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard::host_guard,
@@ -5179,5 +5306,255 @@ mod anthropic_error_type_tests {
         assert_eq!(anthropic_error_type(529), "overloaded_error");
         assert_eq!(anthropic_error_type(500), "api_error");
         assert_eq!(anthropic_error_type(503), "api_error");
+    }
+}
+
+#[cfg(test)]
+mod second_pass_audit_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn state_with_keys(api_keys: Vec<String>, admin_keys: Vec<String>) -> Arc<AppState> {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.host = "127.0.0.1".to_string();
+        cfg.server.api_keys = api_keys;
+        cfg.server.admin_keys = admin_keys;
+        cfg.server.auto_discover_proxies = false;
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn request(
+        state: Arc<AppState>,
+        method: &str,
+        path: &str,
+        host: &str,
+        key: Option<&str>,
+    ) -> Response {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host);
+        if let Some(key) = key {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        router(state)
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    /// HIGH (second-pass audit): admin keys configured but
+    /// inference open on a loopback bind. The admin key must not
+    /// disable the rebinding guard for the still-open surfaces:
+    /// `/v1/*` and the dashboard stay Host-guarded, while keyed
+    /// `/api/*` is exempt (the key is its boundary).
+    #[tokio::test]
+    async fn admin_keys_open_inference_host_guard_is_per_surface() {
+        let state = state_with_keys(Vec::new(), vec!["admin-secret".to_string()]).await;
+
+        // Open inference + dashboard under a rebound hostname: 403.
+        for path in ["/v1/models", "/v1/assignment", "/", "/app.js"] {
+            let resp = request(state.clone(), "GET", path, "evil.example", None).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+            let v = body_json(resp).await;
+            assert_eq!(v["error"]["code"], "host_not_allowed", "{path}: {v}");
+        }
+        // Keyed admin surface under the same hostname: the key is
+        // the boundary, so it serves (and 401s without the key,
+        // not 403).
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/api/status",
+            "evil.example",
+            Some("admin-secret"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "/api/* with admin key");
+        let resp = request(state.clone(), "GET", "/api/status", "evil.example", None).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "/api/* without key"
+        );
+        // Loopback Host still serves the open surfaces.
+        let resp = request(state, "GET", "/v1/models", "127.0.0.1:20140", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "loopback /v1/models");
+    }
+
+    /// Query-string credentials in provider/proxy URLs must not
+    /// echo on any admin surface (status, providers, proxies,
+    /// provider-save echo) — userinfo redaction alone left
+    /// `?api_key=...` in the clear.
+    #[tokio::test]
+    async fn query_string_secrets_not_echoed_on_admin_surface() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\n\
+             base_url = \"https://user:pass@93.184.216.34/v1?api_key=SECRETQ#frag\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state
+            .registry
+            .proxies()
+            .add(vibe_router_providers::ProxyEntry {
+                id: "px".to_string(),
+                url: "http://user:pass@93.184.216.35:8080/?api_key=SECRETQ".to_string(),
+                tag: vibe_router_providers::ProxyTag::Direct,
+                enabled: true,
+                weight: 1,
+            });
+        for resp in [
+            api_status(State(state.clone())).await,
+            api_providers(State(state.clone())).await,
+            api_proxies_list(State(state.clone())).await,
+        ] {
+            let body = body_json(resp).await;
+            let text = body.to_string();
+            assert!(!text.contains("SECRETQ"), "query secret echoed: {text}");
+            assert!(!text.contains("api_key"), "query echoed: {text}");
+            assert!(!text.contains("pass@"), "userinfo echoed: {text}");
+        }
+        // The provider-save echo takes the same redaction.
+        let rp: vibe_router_storage::RuntimeProvider = serde_json::from_value(json!({
+            "id": "dyn",
+            "base_url": "https://93.184.216.34/v1?api_key=SECRETQ",
+        }))
+        .expect("runtime provider fixture");
+        let echo = provider_echo(&rp, true);
+        assert!(
+            !echo.to_string().contains("SECRETQ"),
+            "provider echo leaked query secret: {echo}"
+        );
+    }
+
+    /// A malformed query string is an enveloped admin 400, not
+    /// axum's plain-text extractor rejection. The production
+    /// handler's `HashMap` query is lossy and rarely rejects, so
+    /// pin the wrapper itself with a typed query that does.
+    #[tokio::test]
+    async fn query_extractor_rejection_is_enveloped() {
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            #[allow(dead_code)]
+            limit: u32,
+        }
+        async fn probe(EnvelopeQuery(_): EnvelopeQuery<Probe>) -> &'static str {
+            "ok"
+        }
+        let app = Router::new().route("/api/probe", get(probe));
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/probe?limit=abc&api_key=SECRETQ")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(resp).await;
+        assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+        assert!(
+            !v.to_string().contains("SECRETQ"),
+            "query must not echo: {v}"
+        );
+
+        // And the real endpoint's malformed limit stays enveloped.
+        let state = state_with_keys(Vec::new(), Vec::new()).await;
+        let resp = request(
+            state,
+            "GET",
+            "/api/usage/recent?limit=%FF",
+            "127.0.0.1:20140",
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(resp).await;
+        assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+    }
+
+    /// Percent-encoded lookalikes get the same auth verdict and
+    /// envelope as their decoded surface: `/%61pi/...` is an
+    /// admin attempt (401 unauthenticated, admin 404 with a key,
+    /// never routed), `/%76%31/...` an OpenAI one.
+    #[tokio::test]
+    async fn percent_encoded_lookalikes_match_surface_verdict() {
+        let state = state_with_keys(vec!["secret-key".to_string()], Vec::new()).await;
+        for (method, path) in [
+            ("GET", "/%61pi/status"),
+            ("POST", "/%61pi/cache/purge"),
+            ("GET", "//api/status"),
+            ("POST", "//api/cache/purge"),
+        ] {
+            let resp = request(state.clone(), method, path, "127.0.0.1:20140", None).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} unauthenticated"
+            );
+        }
+        // With a key the lookalike is still not routed: admin 404.
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/%61pi/status",
+            "127.0.0.1:20140",
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let v = body_json(resp).await;
+        assert_eq!(v["error"]["code"], "not_found", "{v}");
+        // Encoded /v1 lookalike: OpenAI envelope (param present).
+        let resp = request(state, "GET", "/%76%31/nope", "127.0.0.1:20140", None).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let v = body_json(resp).await;
+        assert_eq!(v["error"]["code"], "not_found", "{v}");
+        assert!(v["error"].get("param").is_some(), "openai envelope: {v}");
+    }
+
+    /// A client that stops reading must not pin the Anthropic
+    /// stream task (and its concurrency permit) forever: the
+    /// relay send deadline terminates it as a disconnect.
+    #[tokio::test]
+    async fn anthropic_stalled_client_terminates_stream_task() {
+        let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(64);
+        tokio::spawn(async move {
+            for i in 0..50 {
+                let chunk = format!(
+                    r#"{{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{{"index":0,"delta":{{"content":"c{i}"}},"finish_reason":null}}]}}"#
+                );
+                if etx
+                    .send(vibe_router_core::StreamEvent::Chunk(chunk))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+        });
+        // Capacity 1 and the receiver is held but never read.
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let task = tokio::spawn(async move {
+            anthropic_stream_task(erx, "claude-test", tx, std::time::Duration::from_millis(20))
+                .await
+        });
+        let (completed, disconnected, _usage) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("stalled client must terminate the stream task")
+                .expect("task ok");
+        assert!(!completed);
+        assert!(disconnected, "stall books as client_disconnected");
     }
 }

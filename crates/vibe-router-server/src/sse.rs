@@ -13,7 +13,10 @@
 //! The relay is channel-driven: frames are pushed into a bounded
 //! `mpsc::Sender`, so backpressure is real (a slow client pauses the read
 //! instead of buffering the whole stream) and a dropped receiver *is* the
-//! disconnect signal — a failed send stops the relay immediately.
+//! disconnect signal — a failed send stops the relay immediately. Each
+//! send is deadline-bounded ([`CLIENT_SEND_DEADLINE`]): a client that
+//! stops reading without disconnecting must not pin the relay (and the
+//! concurrency permit held for it) forever.
 //!
 //! A mid-stream upstream failure is terminal — the client already received
 //! bytes, so failover is no longer possible. The failure is logged, usage is
@@ -93,6 +96,43 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// never recorded for the stream cache, never counted in
 /// `events_sent`, and never touches usage.
 pub const KEEPALIVE_FRAME: &[u8] = b": keep-alive\n\n";
+
+/// Deadline for one frame send to the client channel. The
+/// channel is bounded, so a client that stops reading fills it
+/// and the next send blocks — without a deadline that pins the
+/// relay task, the upstream connection, and the concurrency
+/// permit the caller holds for the stream's whole life, for as
+/// long as the client keeps the socket open. Two heartbeat
+/// intervals (30s in production) is generous for a healthy
+/// client: the send only blocks once 64 frames are already
+/// queued undrained, and draining one frame in 30s is not a
+/// live reader. On expiry the client is booked as disconnected
+/// (499), the relay stops, and the permit is released.
+/// Internal callers that run a shorter heartbeat (tests) scale
+/// the deadline with it via [`send_deadline`].
+pub const CLIENT_SEND_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The send deadline paired with a heartbeat interval:
+/// two intervals, matching [`CLIENT_SEND_DEADLINE`] at the
+/// production heartbeat.
+pub(crate) fn send_deadline(heartbeat: Duration) -> Duration {
+    heartbeat.saturating_mul(2).max(Duration::from_millis(1))
+}
+
+/// Send one frame to the client channel under `deadline`.
+/// `Err(())` means the receiver is gone *or* the deadline
+/// expired with the frame still queued — both are the
+/// client-disconnect signal every relay path already books.
+pub(crate) async fn send_frame(
+    out: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    frame: Vec<u8>,
+    deadline: Duration,
+) -> Result<(), ()> {
+    match tokio::time::timeout(deadline, out.send(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
+}
 
 /// Stream `response` into `out`, then report the outcome.
 ///
@@ -178,6 +218,7 @@ pub(crate) async fn relay_with_heartbeat(
     // Reset-on-send heartbeat: the ticker only fires after a full
     // idle interval with nothing sent, and a failed keep-alive
     // send is the client-disconnect signal during a pause.
+    let deadline = send_deadline(heartbeat);
     let mut ticker = tokio::time::interval(heartbeat.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await; // interval's first tick is immediate; consume it
@@ -188,7 +229,7 @@ pub(crate) async fn relay_with_heartbeat(
                 None => break 'relay,
             },
             _ = ticker.tick() => {
-                if out.send(KEEPALIVE_FRAME.to_vec()).await.is_err() {
+                if send_frame(&out, KEEPALIVE_FRAME.to_vec(), deadline).await.is_err() {
                     tracing::debug!(candidate = %candidate, "client disconnected during stream pause");
                     outcome.client_disconnected = true;
                     break 'relay;
@@ -211,7 +252,7 @@ pub(crate) async fn relay_with_heartbeat(
                         max_recorded_frames,
                         &frame,
                     );
-                    if out.send(frame).await.is_err() {
+                    if send_frame(&out, frame, deadline).await.is_err() {
                         outcome.client_disconnected = true;
                     } else if !saw_error {
                         outcome.completed = true;
@@ -239,7 +280,7 @@ pub(crate) async fn relay_with_heartbeat(
                     max_recorded_frames,
                     &frame,
                 );
-                if out.send(frame).await.is_err() {
+                if send_frame(&out, frame, deadline).await.is_err() {
                     // Client gone: stop relaying. Dropping `events` tears the
                     // upstream connection down via the pump task.
                     tracing::debug!(candidate = %candidate, "client disconnected mid-stream");
@@ -260,7 +301,7 @@ pub(crate) async fn relay_with_heartbeat(
                     max_recorded_frames,
                     &frame,
                 );
-                if out.send(frame).await.is_err() {
+                if send_frame(&out, frame, deadline).await.is_err() {
                     outcome.client_disconnected = true;
                 } else if !saw_error {
                     outcome.completed = true;
@@ -760,6 +801,52 @@ mod tests {
         assert!(!outcome.completed);
         assert!(outcome.client_disconnected);
         assert_eq!(outcome.events_sent, 1);
+    }
+
+    #[tokio::test]
+    async fn stalled_client_terminates_relay_and_releases() {
+        // Receiver held open but never read: once the channel
+        // fills, the relay send must hit its deadline and end as
+        // a client disconnect instead of pinning the relay task
+        // (and the concurrency permit its caller holds) forever.
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
+        tokio::spawn(async move {
+            for i in 0..50 {
+                if etx
+                    .send(StreamEvent::Chunk(chunk(&format!("c{i}"))))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = etx.send(StreamEvent::Chunk(DONE_TOKEN.into())).await;
+        });
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let relay = tokio::spawn(async move {
+            relay_with_heartbeat(
+                &Candidate::direct("a/x"),
+                resp,
+                "a/x",
+                tx,
+                Some(MAX_RECORDED_BYTES),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("stalled client must terminate the relay")
+            .expect("relay ok");
+        assert!(!outcome.completed);
+        assert!(
+            outcome.client_disconnected,
+            "stall books as client_disconnected"
+        );
     }
 
     #[tokio::test]

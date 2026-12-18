@@ -6,16 +6,21 @@
 //!   or the `X-Vibe-Admin: 1` header so a cross-site simple request cannot
 //!   purge the cache or edit providers.
 //! * [`validate_upstream_url`] — SSRF guard for runtime-authored provider and
-//!   proxy URLs. Loopback, link-local (cloud metadata), and RFC1918 private
-//!   targets are rejected unless `server.allow_local_upstreams = true`.
+//!   proxy URLs. Non-public targets (loopback, link-local/cloud
+//!   metadata, RFC1918, CGNAT, benchmarking, documentation,
+//!   reserved, multicast, and IPv4-embedding forms like NAT64
+//!   whose embedded address is non-public) are rejected unless
+//!   `server.allow_local_upstreams = true`.
 //! * [`is_forbidden_runtime_secret`] — runtime providers may not smuggle
 //!   `env:` / `file:` secret references that would exfiltrate host secrets to
 //!   an attacker-controlled base URL. Those references are trusted only in the
 //!   on-disk config file loaded at startup.
-//! * [`host_guard`] — DNS-rebinding defence for the open (no keys
-//!   at all), loopback-bound server: a rebinding site reaches the
-//!   admin/inference surface with its own hostname in `Host`, so
-//!   in exactly that mode only loopback `Host` values are served.
+//! * [`host_guard`] — DNS-rebinding defence for the
+//!   loopback-bound server, per surface: a rebinding site reaches
+//!   an *unauthenticated* surface with its own hostname in
+//!   `Host`, so on exactly those surfaces only loopback `Host`
+//!   values are served. Admin keys do not exempt open inference,
+//!   and open inference does not guard keyed `/api/*`.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -27,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
+use crate::routes::{surface_of, Surface};
 use crate::state::{bind_is_loopback, AppState};
 
 /// Strict Content-Security-Policy for the embedded dashboard. Scripts load only
@@ -133,18 +139,34 @@ pub(crate) fn admin_auth_failure(
     None
 }
 
-/// DNS-rebinding guard, mounted over the whole router (dashboard,
-/// `/api/*`, and `/v1/*` alike: in open mode all three are
-/// unauthenticated, so all three are rebinding targets).
+/// DNS-rebinding guard, mounted over the whole router
+/// (dashboard, `/api/*`, and `/v1/*`), enforced per surface.
 ///
-/// Enforced only in the one configuration where rebinding bites
-/// and a loopback `Host` allowlist cannot break legitimate use:
-/// no inference keys *and* no admin keys configured (fully open),
-/// bound to a loopback address. With any key configured the key
-/// itself is the boundary (a rebinding site does not know it),
-/// and a non-loopback bind is a deliberate LAN/VPS deployment
-/// whose clients legitimately arrive under other hostnames —
-/// both pass through untouched. Auth state is read per request,
+/// Rebinding bites exactly where a surface is unauthenticated
+/// *and* a loopback `Host` allowlist cannot break legitimate
+/// use — a loopback bind. The verdict is per surface, because
+/// the two key sets guard different surfaces:
+///
+/// * `/v1/*` and the dashboard/assets are guarded whenever
+///   inference is open (no `server.api_keys`), *regardless of
+///   admin keys*: configuring `server.admin_keys` used to
+///   disable the guard entirely, leaving open inference
+///   reachable by any rebound hostname.
+/// * `/api/*` is guarded only when the admin surface itself is
+///   unauthenticated (no admin keys and inference open, so the
+///   fallback key set is empty too). Keyed `/api/*` is exempt:
+///   the key itself is the boundary (a rebinding site does not
+///   know it), so API clients may legitimately arrive under
+///   another hostname once a key protects the surface. (The
+///   dashboard HTML itself stays guarded while inference is
+///   open — it is the open surface's front door.)
+/// * A non-loopback bind is a deliberate LAN/VPS deployment
+///   whose clients legitimately arrive under other hostnames —
+///   untouched on every surface.
+///
+/// Surface classification shares `routes::surface_of`, so
+/// lookalikes (`//api/...`, `/%61pi/...`) get the verdict of
+/// the surface they attempt. Auth state is read per request,
 /// so a config reload that removes/adds keys takes effect
 /// immediately.
 pub async fn host_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
@@ -157,8 +179,18 @@ pub async fn host_guard(State(state): State<Arc<AppState>>, req: Request, next: 
 /// The rebinding verdict as a value, mirroring
 /// [`admin_auth_failure`]: `Some(response)` rejects with 403.
 fn host_guard_failure(state: &Arc<AppState>, req: &Request) -> Option<Response> {
-    let open_mode = !state.auth.lock().enabled() && state.admin_auth.lock().is_none();
-    if !open_mode || !bind_is_loopback(&state.bind_addr) {
+    if !bind_is_loopback(&state.bind_addr) {
+        return None;
+    }
+    let inference_open = !state.auth.lock().enabled();
+    if !inference_open {
+        // Inference keyed: /v1/* and the dashboard are behind
+        // the key, and /api/* falls back to it when no admin
+        // keys are set. Nothing unauthenticated to rebind to.
+        return None;
+    }
+    if surface_of(req.uri().path()) == Surface::Admin && state.admin_auth.lock().is_some() {
+        // Keyed admin surface: the admin key is the boundary.
         return None;
     }
     // Every authority the request carries must be loopback: the
@@ -182,9 +214,10 @@ fn host_guard_failure(state: &Arc<AppState>, req: &Request) -> Option<Response> 
             Json(json!({
                 "error": {
                     "message": "Host header is not a loopback address; refusing to serve \
-                                the open (no API keys) loopback server under another \
-                                hostname (DNS-rebinding guard). Configure server.api_keys \
-                                or server.admin_keys to serve other hostnames.",
+                                this unauthenticated surface of the loopback server under \
+                                another hostname (DNS-rebinding guard). Configure \
+                                server.api_keys to serve other hostnames, or use a \
+                                loopback Host.",
                     "type": "invalid_request_error",
                     "code": "host_not_allowed",
                     "param": null,
@@ -299,23 +332,7 @@ pub async fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), S
     .await;
     match lookup {
         Ok(Ok(addrs)) => {
-            if addrs.into_iter().any(|a| {
-                let ip = a.ip();
-                match ip {
-                    IpAddr::V4(v4) => is_blocked_v4(v4),
-                    IpAddr::V6(v6) => {
-                        let seg = v6.segments();
-                        v6.is_loopback()
-                            || v6.is_unspecified()
-                            || (seg[0] & 0xffc0) == 0xfe80
-                            || (seg[0] & 0xfe00) == 0xfc00
-                            || v6
-                                .to_ipv4_mapped()
-                                .or_else(|| v6.to_ipv4())
-                                .is_some_and(is_blocked_v4)
-                    }
-                }
-            }) {
+            if addrs.into_iter().any(|a| is_blocked_ip(a.ip())) {
                 return Err(format!(
                     "host `{host}` resolves to a loopback, link-local, or private address; \
                      set server.allow_local_upstreams = true to permit trusted local upstreams"
@@ -342,38 +359,83 @@ fn host_is_blocked(host: &str) -> bool {
     if h == "localhost" || h.ends_with(".localhost") {
         return true;
     }
-    if let Ok(ip) = h.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_blocked_v4(v4),
-            IpAddr::V6(v6) => {
-                let seg = v6.segments();
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                    || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
-                    // IPv4-mapped (::ffff:127.0.0.1) and IPv4-compatible
-                    // (::127.0.0.1) addresses connect to the embedded IPv4
-                    // host on any dual-stack resolver; judge the IPv4
-                    // inside. (Checked after the v6 loopback test above so
-                    // `::1` is still caught by it, not unwrapped to
-                    // 0.0.0.1.)
-                    || v6
-                        .to_ipv4_mapped()
-                        .or_else(|| v6.to_ipv4())
-                        .is_some_and(is_blocked_v4)
-            }
-        };
+    match h.parse::<IpAddr>() {
+        Ok(ip) => is_blocked_ip(ip),
+        Err(_) => false,
     }
-    false
+}
+
+/// One blocked-address policy for literal hosts and resolved
+/// addresses alike — the two used to carry separate copies of
+/// the v6 rules, free to drift.
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => is_blocked_v6(v6),
+    }
 }
 
 fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
     v4.is_loopback()
         || v4.is_link_local()
         || v4.is_private()
         || v4.is_unspecified()
         || v4.is_broadcast()
-        || v4.octets()[0] == 0 // 0.0.0.0/8 "this network": not routable
+        || v4.is_multicast() // 224.0.0.0/4
+        || v4.is_documentation() // TEST-NET-1/2/3
+        || o[0] == 0 // 0.0.0.0/8 "this network": not routable
+        || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64.0.0/10 CGNAT shared space
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
+        || o[0] >= 240 // 240.0.0.0/4 reserved (incl. limited broadcast)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF special registry
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 deprecated 6to4 relay
+}
+
+fn is_blocked_v6(v6: std::net::Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return true;
+    }
+    // Forms that embed an IPv4 host a dual-stack resolver /
+    // translator actually connects to: judge the IPv4 inside.
+    // (After the loopback test, so `::1` is caught by it, not
+    // unwrapped to 0.0.0.1.)
+    // IPv4-mapped (::ffff:127.0.0.1) and IPv4-compatible
+    // (::127.0.0.1).
+    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+        return is_blocked_v4(v4);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96: embedded IPv4 in
+    // the last 32 bits. The local-use prefix 64:ff9b:1::/48
+    // falls through to the non-global check below and is
+    // blocked whole — its embedding is operator-defined.
+    if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return is_blocked_v4(embedded_v4(seg[6], seg[7]));
+    }
+    // 6to4 2002::/16: embedded IPv4 in segments 1-2.
+    if seg[0] == 0x2002 {
+        return is_blocked_v4(embedded_v4(seg[1], seg[2]));
+    }
+    // Special ranges inside global unicast space.
+    let special_global = (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+        || (seg[0] == 0x2001 && seg[1] == 0) // 2001::/32 Teredo
+        || (seg[0] == 0x2001 && seg[1] == 2 && seg[2] == 0) // 2001:2::/48 benchmarking
+        || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2
+        || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0); // 3fff::/20 documentation
+    if special_global {
+        return true;
+    }
+    // Everything outside global unicast 2000::/3 that was not
+    // unwrapped above is not a public upstream: link-local
+    // fe80::/10, unique-local fc00::/7, site-local fec0::/10
+    // (deprecated), discard 100::/64, SRv6 5f00::/16, the
+    // IPv4-translated ::ffff:0:0/96 form, and reserved space.
+    (seg[0] & 0xe000) != 0x2000
+}
+
+fn embedded_v4(hi: u16, lo: u16) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
 }
 
 #[cfg(test)]
@@ -431,7 +493,11 @@ mod tests {
 
     #[tokio::test]
     async fn ssrf_allows_public_targets_and_rejects_bad_schemes() {
-        assert!(validate_upstream_url("https://api.openai.com/v1", false)
+        // Public IP literal, not a real hostname: the test must
+        // not depend on external DNS (fake-IP proxy resolvers
+        // answer public names from 198.18.0.0/15, which is now
+        // correctly blocked as benchmarking space).
+        assert!(validate_upstream_url("https://93.184.216.34/v1", false)
             .await
             .is_ok());
         assert!(validate_upstream_url("ftp://example.com/x", false)
@@ -480,6 +546,83 @@ mod tests {
             "2130706433",
         ] {
             assert!(!host_is_loopback(bad), "{bad} is not loopback");
+        }
+    }
+
+    #[test]
+    fn ssrf_blocked_ranges_table() {
+        // Second-pass audit: ranges beyond loopback/private/link-local
+        // that must never be runtime-authored upstream targets, and
+        // the public neighbours that must stay allowed.
+        for bad in [
+            // CGNAT shared address space 100.64.0.0/10.
+            "100.64.0.1",
+            "100.100.0.1",
+            "100.127.255.255",
+            // Benchmarking 198.18.0.0/15.
+            "198.18.0.1",
+            "198.19.255.255",
+            // Documentation TEST-NET-1/2/3.
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            // Reserved 240.0.0.0/4 and multicast 224.0.0.0/4.
+            "240.0.0.1",
+            "250.1.2.3",
+            "224.0.0.1",
+            "239.255.255.255",
+            // IETF special / deprecated blocks.
+            "192.0.0.1",
+            "192.88.99.1",
+            // NAT64 well-known prefix embedding a blocked IPv4.
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b::6440:1", // 100.64.0.1
+            // NAT64 local-use prefix: never a public upstream.
+            "64:ff9b:1::1",
+            // Site-local fec0::/10 (deprecated), ULA, link-local.
+            "fec0::1",
+            "feff::1",
+            "fd00::1",
+            "fe80::1",
+            // IPv6 multicast / documentation / Teredo / benchmarking /
+            // ORCHID / discard / reserved (non-global-unicast).
+            "ff02::1",
+            "2001:db8::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:20::1",
+            "100::1",
+            "5f00::1",
+            "3fff::1",
+            // Mapped / compatible / 6to4 forms embedding blocked IPv4.
+            "::ffff:100.64.0.1",
+            "::ffff:198.18.0.1",
+            "::100.64.0.1",
+            "2002:7f00:1::1", // 6to4 embedding 127.0.0.1
+            "2002:a00:1::1",  // 6to4 embedding 10.0.0.1
+            // IPv4-translated form.
+            "::ffff:0:7f00:1",
+        ] {
+            assert!(host_is_blocked(bad), "{bad} must be blocked");
+        }
+        for good in [
+            "8.8.8.8",
+            "93.184.216.34",
+            "100.63.255.255", // just below CGNAT
+            "100.128.0.1",    // just above CGNAT
+            "198.17.0.1",
+            "198.20.0.1",
+            "223.255.255.255", // just below multicast
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            // NAT64 / mapped / 6to4 embedding a public IPv4: the
+            // embedded host is what gets connected to, and it is public.
+            "64:ff9b::8.8.8.8",
+            "::ffff:8.8.8.8",
+            "2002:808:808::1",
+        ] {
+            assert!(!host_is_blocked(good), "{good} must stay allowed");
         }
     }
 

@@ -28,7 +28,7 @@ use vibe_router_core::{ModelInfo, ModelRegistry, QualityTier};
 use vibe_router_health::{ReadinessEvidence, Usability};
 use vibe_router_storage::ModelUsageAggregate;
 
-use crate::routes::check_auth_readonly_surface;
+use crate::routes::{check_auth_readonly_surface, surface_of, Surface};
 use crate::state::AppState;
 
 /// Format a [`SystemTime`] as an ISO-8601 UTC string (e.g. `2026-10-05T12:00:00Z`)
@@ -235,19 +235,41 @@ fn readiness_json(
     })
 }
 
-/// Resolve context window for a model or combo. A combo's
-/// context is the minimum over members with a known context
-/// (min-known): failover may land on any member, so the first
-/// member's window overstates what the combo can guarantee —
-/// the old first-known rule did exactly that. Members with
-/// unknown context do not lower the figure (unknown is not
-/// zero), so this is a lower bound over known members, not a
-/// guarantee over all of them; `None` when no member is known.
+/// Resolve context window for a model, combo, or alias. Aliases
+/// resolve to their target first — exactly as status/readiness
+/// do — so an alias role reports the target's stated window
+/// instead of the boss/code default (or null). An alias onto a
+/// combo, and combo members that are themselves aliases, resolve
+/// the same way. A combo's context is the minimum over members
+/// with a known context (min-known): failover may land on any
+/// member, so the first member's window overstates what the
+/// combo can guarantee — the old first-known rule did exactly
+/// that. Members with unknown context do not lower the figure
+/// (unknown is not zero), so this is a lower bound over known
+/// members, not a guarantee over all of them; `None` when no
+/// member is known.
 pub fn resolve_context_window(model_str: &str, state: &AppState) -> Option<u32> {
-    if let Some(combo) = state.registry.combo(model_str) {
-        combo_context_min(combo.models.iter().map(|m| resolve_model_context(m, state)))
+    resolve_context_window_depth(model_str, state, 0)
+}
+
+fn resolve_context_window_depth(model_str: &str, state: &AppState, depth: u32) -> Option<u32> {
+    // Depth bound: alias chains are hop-bounded in the registry
+    // and combos are validated acyclic, but a self-referential
+    // combo registered around validation must not recurse
+    // forever on a polled endpoint.
+    if depth > 8 {
+        return None;
+    }
+    let resolved = state.registry.resolve_alias(model_str);
+    if let Some(combo) = state.registry.combo(&resolved) {
+        combo_context_min(
+            combo
+                .models
+                .iter()
+                .map(|m| resolve_context_window_depth(m, state, depth + 1)),
+        )
     } else {
-        resolve_model_context(model_str, state)
+        resolve_model_context(&resolved, state)
     }
 }
 
@@ -274,7 +296,7 @@ pub async fn get_assignment(
     // check_auth_readonly_surface. The failure envelope follows
     // the surface: /api/assignment is admin, /v1/assignment is
     // OpenAI — the OpenAI envelope used to leak onto /api.
-    let admin_surface = uri.path().starts_with("/api/");
+    let admin_surface = surface_of(uri.path()) == Surface::Admin;
     if let Some(err) = check_auth_readonly_surface(&state, &headers, admin_surface) {
         return err;
     }
@@ -1102,6 +1124,47 @@ mod tests {
             .await
             .expect("body");
         serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn alias_role_context_window_resolves_like_status() {
+        // Status/readiness resolve aliases to their target; the
+        // context window must too — an alias role used to report
+        // the boss/code default (marked defaulted) or null for
+        // debug/chat despite a stated target context.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ncontext = 424242\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ncontext = 111111\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"p/m\"\n\
+             [roles.debug]\nmodel = \"p/m\"\n\
+             [roles.chat]\nmodel = \"p/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.registry.set_alias("boss-alias", "p/m");
+        state.registry.set_alias("chain-alias", "chain");
+        assert_eq!(resolve_context_window("boss-alias", &state), Some(424242));
+        // Alias onto a combo: min over the combo's members.
+        assert_eq!(resolve_context_window("chain-alias", &state), Some(111111));
+
+        // End to end: a role configured with the alias reports
+        // the target's stated window, not the default.
+        {
+            let mut roles = state.roles.write();
+            let roles = roles.as_mut().expect("roles configured");
+            roles.boss.as_mut().expect("boss").model = "boss-alias".to_string();
+            roles.debug.as_mut().expect("debug").model = "chain-alias".to_string();
+        }
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["model"], "boss-alias");
+        assert_eq!(v["roles"]["boss"]["context_window"], 424242, "{v}");
+        assert_eq!(v["roles"]["boss"]["context_window_defaulted"], false);
+        assert_eq!(v["roles"]["debug"]["context_window"], 111111, "{v}");
     }
 
     #[tokio::test]
