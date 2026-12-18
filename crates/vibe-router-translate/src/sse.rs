@@ -204,7 +204,17 @@ fn find_line_end(buf: &[u8]) -> Option<(usize, usize)> {
             return Some((i, i + 1));
         }
         if b == b'\r' {
-            // \r\n counts as one terminator; a lone \r terminates too.
+            // \r\n is ONE terminator: consuming only the \r would leave
+            // the \n as a blank line and dispatch the event early,
+            // splitting event+data and multi-data CRLF frames.
+            if buf.get(i + 1) == Some(&b'\n') {
+                return Some((i, i + 2));
+            }
+            if i + 1 == buf.len() {
+                // Buffer ends on \r: the \n may arrive in the next
+                // chunk; wait rather than guess.
+                return None;
+            }
             return Some((i, i + 1));
         }
     }
@@ -339,6 +349,19 @@ mod tests {
             evs.iter().map(|e| e.data.as_str()).collect::<Vec<_>>(),
             vec!["a", "b"]
         );
+    }
+
+    #[test]
+    fn crlf_event_and_multi_data_stay_one_frame() {
+        let evs =
+            decode_all(&["event: message_stop\r\ndata: {\"a\":1}\r\ndata: {\"b\":2}\r\n\r\n"]);
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].event.as_deref(), Some("message_stop"));
+        assert_eq!(evs[0].data, "{\"a\":1}\n{\"b\":2}");
+        // CRLF split across chunk boundaries must not split the frame.
+        let evs = decode_all(&["data: x\r", "\n\r", "\n"]);
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].data, "x");
     }
 
     #[test]

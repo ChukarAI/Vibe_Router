@@ -42,6 +42,62 @@ pub const TOKEN_ENV: &str = "VIBE_LOCAL_TOKEN";
 /// Cap on a node's `/v1/models` body (2 MiB): a model list is small, and a
 /// compromised or broken node must not OOM the router with one response.
 const MAX_NODE_MODELS_BYTES: usize = 2 * 1024 * 1024;
+/// Cap on distinct bases one discovery pass will fetch (reply-flood bound).
+const MAX_DISCOVERED_BASES: usize = 32;
+
+/// Host part of an `http(s)://host[:port]` base with no userinfo/path.
+fn claimed_base_host(base: &str) -> Option<&str> {
+    let rest = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))?;
+    if rest.contains('@') || rest.contains(['/', '?', '#']) {
+        return None;
+    }
+    let host = rest.rsplit_once(':').map_or(rest, |(h, _)| h);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty()).then_some(host)
+}
+
+fn ip_is_local(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// A claimed base is local when its host is `localhost` or a
+/// loopback/private/link-local IP literal. Public hostnames never qualify:
+/// discovery is a LAN mechanism, and the node token rides on this check.
+fn claimed_base_is_local(base: &str) -> bool {
+    match claimed_base_host(base) {
+        Some("localhost") => true,
+        Some(host) => host.parse::<std::net::IpAddr>().is_ok_and(ip_is_local),
+        None => false,
+    }
+}
+
+/// UDP replies must additionally claim the peer's own address (or loopback
+/// when the peer is loopback), so a responder cannot point the router —
+/// and its token — at a third party.
+fn claimed_base_is_local_peer(base: &str, peer: std::net::IpAddr) -> bool {
+    if !claimed_base_is_local(base) {
+        return false;
+    }
+    match claimed_base_host(base) {
+        Some("localhost") => peer.is_loopback(),
+        Some(host) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip == peer || (ip.is_loopback() && peer.is_loopback())),
+        None => false,
+    }
+}
 
 /// Where and how to probe. Defaults target the real local/LAN surfaces; tests
 /// override the targets to keep discovery off the network.
@@ -105,10 +161,17 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
                     break;
                 }
                 match tokio::time::timeout(deadline - now, sock.recv_from(&mut buf)).await {
-                    Ok(Ok((n, _peer))) => {
+                    Ok(Ok((n, peer))) => {
                         if let Ok(text) = std::str::from_utf8(&buf[..n]) {
                             let text = text.trim().trim_end_matches('/');
-                            if text.starts_with("http://") || text.starts_with("https://") {
+                            // A UDP reply is unauthenticated: only accept a
+                            // claimed base that is a local address AND
+                            // matches the replying peer, so a LAN host
+                            // cannot redirect the node token (sent below)
+                            // to an arbitrary URL.
+                            if bases.len() < MAX_DISCOVERED_BASES
+                                && claimed_base_is_local_peer(text, peer.ip())
+                            {
                                 bases.push(text.to_string());
                             }
                         }
@@ -128,28 +191,47 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
 
     let token = std::env::var(&cfg.token_env).ok();
     let mut nodes = Vec::new();
-    for base in bases {
+    for base in bases.into_iter().take(MAX_DISCOVERED_BASES) {
         let mut req = client
             .get(format!("{base}/v1/models"))
             .timeout(cfg.http_timeout);
+        // The shared token only ever goes to a validated local base —
+        // never to a public or userinfo-carrying URL.
         if let Some(t) = &token {
-            req = req
-                .header("Authorization", format!("Bearer {t}"))
-                .header("X-Vibe-Local-Token", t);
+            if claimed_base_is_local(&base) {
+                req = req
+                    .header("Authorization", format!("Bearer {t}"))
+                    .header("X-Vibe-Local-Token", t);
+            }
         }
-        let Ok(resp) = req.send().await else {
+        let Ok(mut resp) = req.send().await else {
             continue;
         };
         if !resp.status().is_success() {
             continue;
         }
-        // A node is LAN-trusted, not memory-trusted: cap the model list at
-        // 2 MiB (mirroring the catalog fetch) instead of reading an
-        // unbounded body into memory.
-        let Ok(bytes) = resp.bytes().await else {
-            continue;
-        };
-        if bytes.len() > MAX_NODE_MODELS_BYTES {
+        // A node is LAN-trusted, not memory-trusted: stream the model
+        // list under a 2 MiB cap, aborting as soon as it is exceeded
+        // instead of allocating the whole body first.
+        let mut bytes = Vec::new();
+        let mut over_cap = false;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > MAX_NODE_MODELS_BYTES {
+                        over_cap = true;
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    over_cap = true;
+                    break;
+                }
+            }
+        }
+        if over_cap {
             continue;
         }
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -159,6 +241,9 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
             continue;
         };
         let models: Vec<ModelSpec> = arr.iter().filter_map(model_spec_from_entry).collect();
+        if models.is_empty() {
+            continue;
+        }
         nodes.push(DiscoveredNode {
             provider_id: provider_id_for(&base),
             base_url: base,
@@ -317,7 +402,7 @@ fn provider_id_for(base: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::provider_id_for;
+    use super::{claimed_base_is_local, claimed_base_is_local_peer, provider_id_for};
 
     #[test]
     fn canonical_loopback_node_is_vibe_local() {
@@ -343,5 +428,37 @@ mod tests {
             provider_id_for("http://127.0.0.1:20999"),
             "vibe-local-127-0-0-1"
         );
+    }
+
+    #[test]
+    fn claimed_base_must_be_local_and_match_peer() {
+        use std::net::IpAddr;
+        let peer: IpAddr = "192.168.1.50".parse().unwrap();
+        assert!(claimed_base_is_local_peer(
+            "http://192.168.1.50:20129",
+            peer
+        ));
+        // Public claim, third-party claim, userinfo, and path all reject.
+        assert!(!claimed_base_is_local_peer(
+            "https://attacker.example",
+            peer
+        ));
+        assert!(!claimed_base_is_local_peer(
+            "http://192.168.1.99:20129",
+            peer
+        ));
+        assert!(!claimed_base_is_local_peer(
+            "http://user:pass@192.168.1.50:20129",
+            peer
+        ));
+        assert!(!claimed_base_is_local_peer(
+            "http://192.168.1.50:20129/path",
+            peer
+        ));
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(claimed_base_is_local_peer("http://localhost:20129", lo));
+        assert!(!claimed_base_is_local_peer("http://localhost:20129", peer));
+        assert!(claimed_base_is_local("http://10.0.0.5:20129"));
+        assert!(!claimed_base_is_local("https://api.example.com"));
     }
 }

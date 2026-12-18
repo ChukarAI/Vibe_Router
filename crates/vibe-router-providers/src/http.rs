@@ -1056,7 +1056,7 @@ impl StreamVerdict {
             match event {
                 Some("message_stop") => self.saw_terminal = true,
                 Some("error") => self.saw_error = true,
-                Some("content_block_start" | "content_block_delta") => {
+                Some("content_block_delta") => {
                     self.content_chunks += 1;
                 }
                 _ => {
@@ -1065,7 +1065,7 @@ impl StreamVerdict {
                         match v.get("type").and_then(|t| t.as_str()) {
                             Some("message_stop") => self.saw_terminal = true,
                             Some("error") => self.saw_error = true,
-                            Some("content_block_start" | "content_block_delta") => {
+                            Some("content_block_delta") => {
                                 self.content_chunks += 1;
                             }
                             _ => {}
@@ -1077,18 +1077,39 @@ impl StreamVerdict {
             self.saw_terminal = true;
         } else if is_error_payload(data) {
             self.saw_error = true;
-        } else {
+        } else if is_content_payload(data) {
             self.content_chunks += 1;
         }
+        // Anything else (ping/keepalive/comment-shaped payloads) is
+        // neither content nor terminal: a stream of only those is a
+        // dead provider, not a success.
     }
 
     fn is_failure(&self) -> bool {
-        self.saw_error || (self.content_chunks == 0 && !self.saw_terminal)
+        // Zero content is failure even with a terminal marker: a bare
+        // `[DONE]` / `message_stop` stream delivered no completion, and
+        // booking it as success poisons health and the stream cache.
+        self.saw_error || self.content_chunks == 0
     }
 }
 
 /// An OpenAI-shaped in-stream error event: a JSON object whose
 /// top-level `error` is present and non-null.
+/// An OpenAI-shaped content chunk: a JSON object with a non-empty
+/// `choices` array (delta content, tool calls, or a finish reason all
+/// ride there). Usage-only final chunks have empty choices and do not
+/// count as content on their own.
+fn is_content_payload(data: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .and_then(|v| {
+            v.get("choices")
+                .and_then(|c| c.as_array())
+                .map(|a| !a.is_empty())
+        })
+        .unwrap_or(false)
+}
+
 fn is_error_payload(data: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(data)
         .ok()
@@ -1246,7 +1267,7 @@ async fn pump_stream_inner(
         }
     }
     if verdict.is_failure() {
-        if verdict.content_chunks == 0 && !verdict.saw_terminal && !verdict.saw_error {
+        if verdict.content_chunks == 0 && !verdict.saw_error {
             // The client received nothing at all: say so, instead of
             // a clean Done over an empty completion. (When an error
             // event was forwarded verbatim, the client already has
@@ -1753,5 +1774,30 @@ mod tests {
             forward(&tx, "chunk".into(), deadline).await,
             Err(ForwardError::Abandoned)
         ));
+    }
+
+    #[test]
+    fn terminal_only_stream_is_failure() {
+        let mut v = StreamVerdict::default();
+        v.observe(WireFormat::OpenAi, None, "[DONE]");
+        assert!(v.is_failure(), "bare [DONE] delivered no completion");
+
+        let mut v = StreamVerdict::default();
+        v.observe(WireFormat::OpenAi, None, r#"{"type":"ping"}"#);
+        v.observe(WireFormat::OpenAi, None, "[DONE]");
+        assert!(v.is_failure(), "ping-only stream is not a success");
+
+        let mut v = StreamVerdict::default();
+        v.observe(
+            WireFormat::OpenAi,
+            None,
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+        );
+        v.observe(WireFormat::OpenAi, None, "[DONE]");
+        assert!(!v.is_failure());
+
+        let mut v = StreamVerdict::default();
+        v.observe(WireFormat::Anthropic, Some("message_stop"), "{}");
+        assert!(v.is_failure(), "bare message_stop delivered no completion");
     }
 }

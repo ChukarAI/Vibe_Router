@@ -728,7 +728,7 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
                 .join(", ")
         };
         let base = if p.base_url.len() > 34 {
-            format!("{}...", &p.base_url[..31])
+            format!("{}...", p.base_url.chars().take(31).collect::<String>())
         } else {
             p.base_url.clone()
         };
