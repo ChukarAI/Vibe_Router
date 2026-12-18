@@ -6,6 +6,17 @@ such change is called out below.
 
 ## Unreleased
 
+- **Docs/help accuracy pass**: quickstart now disables the
+  default-on proxy/local auto-discovery explicitly (banner
+  "Providers: 2" holds as written); binary/RSS figures corrected
+  to measured MB/MiB; cache `max_memory_mb`/`ttl_seconds` labelled
+  restart-only (example cap commented out so copying it no longer
+  overrides the profile default); CLI help names the Anthropic
+  surface and claude-code-only `env`; demo mock ports are
+  overridable (`VIBE_DEMO_PRIMARY_PORT`/`VIBE_DEMO_BACKUP_PORT`);
+  CI/CONTRIBUTING fmt gate covers the whole workspace
+  (`cargo fmt --all -- --check`).
+
 - **Dashboard proxy save no longer leaks or resets**: the
   derived proxy id now comes from host/port/path only (mirroring
   the CLI) instead of the raw URL, so a `user:pass@` password no

@@ -17,5 +17,7 @@ Deployment notes:
   inference key as an admin credential until `admin_keys` is set.
 - Never commit `vibe-router.toml` with literal keys — it is git-ignored;
   prefer `env:` secret references.
-- The Cloudflare Worker relay requires a `RELAY_SECRET`; never deploy it
-  unauthenticated.
+- The Cloudflare Worker relay requires a `RELAY_SECRET` Worker secret;
+  never deploy it unauthenticated. The router side must present the
+  same value: export it as `VIBE_ROUTER_RELAY_SECRET` in the router's
+  environment — the two must match or relayed requests are rejected.

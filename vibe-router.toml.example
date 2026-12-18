@@ -3,7 +3,9 @@
 # drift from the schema. Copy it to `vibe-router.toml` and adjust for
 # your providers. Secrets use env: references resolved at request time;
 # never commit literal keys. For private deployment details use
-# vibe-router.local.toml (that file is git-ignored).
+# vibe-router.local.toml (that file is git-ignored) and load it
+# explicitly: `vibe-router serve -c vibe-router.local.toml` — it is
+# not picked up automatically.
 #
 # WARNING: `vibe-router config validate` resolves every env: secret
 # below and HARD-FAILS (exit 1) while any referenced variable is
@@ -143,9 +145,13 @@ sqlite_path = "vibe-router.db"
 
 [cache]
 enabled = true
-# Tune for small VPS instances (1-2 GiB): e.g. 16 or 32 MB. Omit to
-# defer to the detected hardware profile.
-max_memory_mb = 32
+# max_memory_mb and ttl_seconds are restart-only: changing them in a
+# hot reload warns and keeps the built values until the next restart.
+# Omit max_memory_mb to defer to the detected hardware profile
+# (256 MB workstation/portable, 4 MB vps). The 32 below is only an
+# example choice for small VPS instances (1-2 GiB) — copying this
+# file as-is caps the cache at 32 MB instead of the profile default.
+# max_memory_mb = 32
 ttl_seconds = 1800
 # Also cache complete streamed responses for replay. Default false.
 stream_cache = false

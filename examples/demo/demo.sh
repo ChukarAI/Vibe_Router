@@ -7,7 +7,9 @@
 #
 # With no argument the binary is taken from target/release/vibe-router
 # at the repository root (build it first: cargo build --release).
-# Ports: router 20150 (override with VIBE_DEMO_PORT), mocks 20151/20152.
+# Ports: router 20150 (override with VIBE_DEMO_PORT), mocks 20151/20152
+# (override with VIBE_DEMO_PRIMARY_PORT / VIBE_DEMO_BACKUP_PORT; the
+# generated demo config is rewritten to match).
 # Set DEMO_KEEP_RUNNING=1 to leave the demo up at the end (dashboard
 # inspection); Ctrl+C then cleans up. Everything started here is
 # killed on exit either way, and the demo database is removed.
@@ -17,9 +19,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BIN="${1:-$REPO_ROOT/target/release/vibe-router}"
 PORT="${VIBE_DEMO_PORT:-20150}"
+PRIMARY_PORT="${VIBE_DEMO_PRIMARY_PORT:-20151}"
+BACKUP_PORT="${VIBE_DEMO_BACKUP_PORT:-20152}"
 BASE="http://127.0.0.1:$PORT"
-CONFIG="$SCRIPT_DIR/vibe-router.toml"
-DB="$SCRIPT_DIR/vibe-router-demo.db"
+# Generated config: the checked-in vibe-router.toml with the mock
+# ports rewritten to the (possibly overridden) values above. It
+# lives in a temp dir, so the demo database (relative sqlite_path,
+# resolved against the config directory) lands there too.
+TMP_DIR="$(mktemp -d)"
+CONFIG="$TMP_DIR/vibe-router.toml"
+sed -e "s/:20151\//:__PRIMARY__\//" -e "s/:20152\//:$BACKUP_PORT\//" \
+    -e "s/:__PRIMARY__\//:$PRIMARY_PORT\//" \
+    "$SCRIPT_DIR/vibe-router.toml" > "$CONFIG"
+DB="$TMP_DIR/vibe-router-demo.db"
 
 if [ ! -x "$BIN" ]; then
     echo "error: vibe-router binary not found/executable: $BIN" >&2
@@ -41,6 +53,7 @@ cleanup() {
     [ -n "$ROUTER_PID" ] && kill "$ROUTER_PID" 2>/dev/null || true
     [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null || true
     rm -f "$DB" "$DB-wal" "$DB-shm"
+    rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
 
@@ -53,15 +66,15 @@ rm -f "$DB" "$DB-wal" "$DB-shm"
 beat "1. Validate the demo config (no keys to resolve)"
 "$BIN" config validate -c "$CONFIG"
 
-beat "2. Start mock upstreams (primary :20151 always 503, backup :20152 healthy)"
-python3 "$SCRIPT_DIR/mock_upstream.py" &
+beat "2. Start mock upstreams (primary :$PRIMARY_PORT always 503, backup :$BACKUP_PORT healthy)"
+python3 "$SCRIPT_DIR/mock_upstream.py" "$PRIMARY_PORT" "$BACKUP_PORT" &
 MOCK_PID=$!
 for _ in $(seq 1 50); do
-    if curl -fsS http://127.0.0.1:20152/v1/models >/dev/null 2>&1; then break; fi
-    kill -0 "$MOCK_PID" 2>/dev/null || fail "mock upstream exited during startup (ports 20151/20152 busy?)"
+    if curl -fsS "http://127.0.0.1:$BACKUP_PORT/v1/models" >/dev/null 2>&1; then break; fi
+    kill -0 "$MOCK_PID" 2>/dev/null || fail "mock upstream exited during startup (ports $PRIMARY_PORT/$BACKUP_PORT busy?)"
     sleep 0.2
 done
-curl -fsS http://127.0.0.1:20152/v1/models >/dev/null || fail "mock upstream did not come up"
+curl -fsS "http://127.0.0.1:$BACKUP_PORT/v1/models" >/dev/null || fail "mock upstream did not come up"
 
 beat "3. Start Vibe Router on $BASE"
 "$BIN" serve -c "$CONFIG" --port "$PORT" &

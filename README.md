@@ -18,8 +18,10 @@ and nothing leaving 127.0.0.1.
 
 **Prerequisites, before you run anything:**
 
-- Rust 1.85+ (`rustc --version`) and a C linker (bundled SQLite is
-  compiled from C).
+- Rust 1.85+ (`rustc --version`) and a C compiler + linker (bundled
+  SQLite is compiled from C).
+- Network access for the first build: cargo downloads the crates.io
+  dependencies once (later builds work offline from the cargo cache).
 - `bash`, `curl`, and `python3` on your `PATH` — the demo script is
   Bash, drives the router with `curl`, and runs the mock upstreams
   with `python3`. The script checks for the last two and fails with a
@@ -70,7 +72,10 @@ is an owner decision, so this README does not promise a download.
 
 ### 1. Build from Source
 
-Prerequisites: Rust 1.85+ and a C linker (bundled SQLite is compiled from C).
+Prerequisites: Rust 1.85+, a C compiler + linker (bundled SQLite is
+compiled from C), and network access for the first build (cargo
+downloads the crates.io dependencies once; later builds work offline
+from the cargo cache).
 
 ```bash
 git clone https://github.com/ChukarAI/Vibe_Router.git
@@ -100,6 +105,13 @@ This minimal config routes Groq first with a local Ollama backup:
 host = "127.0.0.1"
 port = 20128
 api_keys = [] # Optional local auth keys
+# Both auto-discovery features default to true; they are off here so
+# this quickstart serves exactly the two providers below (banner:
+# "Providers: 2"). Delete a line to enable it: proxy discovery
+# registers env/VPN proxies at startup, local discovery registers
+# Vibe Local nodes found on this PC / the LAN as providers.
+auto_discover_proxies = false
+auto_discover_local = false
 
 [[providers]]
 id = "groq"
@@ -202,19 +214,24 @@ combo to fill the tester in. There is no separate Playground tab.
 Smoke-test the combo from another terminal:
 
 ```bash
-curl http://127.0.0.1:20128/v1/chat/completions \
+curl -i http://127.0.0.1:20128/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"smart-fallback","messages":[{"role":"user","content":"Say OK"}]}'
 ```
+
+Check the `x-vibe-router-provider:` response header: it names the
+provider that actually served the request (`groq`, or `ollama` if
+the combo failed over), alongside `x-vibe-router-cache:` and
+`x-vibe-router-cost-micros:`.
 
 ---
 
 ## Key Features
 
-- **Single Lightweight Binary**: One executable, ~10.2 MB stripped on x86_64 Linux as measured on the current release build (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
-- **Tiny Memory Footprint**: ~16 MB RSS in our live local deployment (measure on your own workload; cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB.
+- **Single Lightweight Binary**: One executable, 10.82 MB (10.32 MiB) stripped on x86_64 Linux as measured on the current release build (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 13.7 MiB, range 9.3–20.6 MiB across 420 one-minute samples on 2026-12-18/19, spanning redeploys; measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
-  - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MB with the measured ~16 MB baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
+  - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~14 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with a periodic atomic flush back to disk (temp snapshot fsynced, then renamed over the database), providing zero flash wear on USB drives. Run only one portable process per database file: if the file changes under a running portable process (a second portable process, or a direct CLI write while it runs), its next flush refuses to overwrite that state instead of clobbering it — stop the other process and restart portable mode to re-hydrate.
   - **Drive-Letter Independence**: Normalizes paths with `{{PORTABLE_ROOT}}` so changing USB drive letters on Windows never breaks the configuration.
 - **Universal Client Compatibility**:
@@ -430,7 +447,7 @@ remote_catalog_interval_secs = 900   # 15 minutes; clamped to a 30s floor
 ```
 Commands:
   serve      Start the OpenAI/Anthropic proxy server and dashboard (default)
-  config     Inspect and validate configuration (e.g., config validate)
+  config     Validate configuration (e.g., config validate)
   providers  Inspect upstream providers and manage key pools
   models     List addressable models (live server first via --endpoint/config;
              labelled config-only fallback without runtime/catalog/alias entries)
@@ -460,7 +477,7 @@ cargo fmt --all -- --check
 cargo build --release --workspace
 ```
 
-On Windows under Git-Bash, `source scripts/env.sh` first: it puts cargo and the MSVC linker (ahead of Git's coreutils `link.exe`) plus the Windows SDK `LIB`/`INCLUDE` on the environment. Integration tests use an in-process TCP mock upstream (real HTTP sockets, chunked SSE streaming, timeouts, disconnects, failover chains, rate limits, error classification) and need no live accounts; a small number of SSRF-guard tests resolve real hostnames, so the suite is not fully offline-hermetic.
+On Windows under Git-Bash, `source scripts/env.sh` first: it puts cargo and the MSVC linker (ahead of Git's coreutils `link.exe`) plus the Windows SDK `LIB`/`INCLUDE` on the environment. Note the script pins one machine's MSVC/SDK versions — if those directories do not exist on yours, edit its versioned paths to your installed Build Tools/SDK, or set `PATH`/`LIB`/`INCLUDE` by hand the same way. Integration tests use an in-process TCP mock upstream (real HTTP sockets, chunked SSE streaming, timeouts, disconnects, failover chains, rate limits, error classification) and need no live accounts; a small number of SSRF-guard tests resolve real hostnames, so the suite is not fully offline-hermetic.
 
 ---
 

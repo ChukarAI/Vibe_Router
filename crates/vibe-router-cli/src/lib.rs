@@ -42,10 +42,10 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Start the OpenAI-compatible proxy server and dashboard (default)
+    /// Start the OpenAI/Anthropic proxy server and dashboard (default)
     Serve(ServeArgs),
 
-    /// Inspect and validate configuration
+    /// Validate configuration
     Config {
         #[command(subcommand)]
         command: ConfigCommands,
@@ -112,7 +112,7 @@ pub enum Commands {
         command: RelayCommands,
     },
 
-    /// Print client environment variables (Claude Code, etc.)
+    /// Print client environment variables (claude-code)
     Env {
         #[command(subcommand)]
         command: EnvCommands,
@@ -325,7 +325,8 @@ pub struct CommonArgs {
     #[arg(short, long, default_value = DEFAULT_CONFIG, global = true)]
     pub config: PathBuf,
 
-    /// Output raw unformatted JSON instead of human-readable text
+    /// Output raw JSON instead of human-readable text (commands
+    /// without a JSON form reject --json by name)
     #[arg(long, global = true)]
     pub json: bool,
 }
