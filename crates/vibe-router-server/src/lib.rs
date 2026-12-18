@@ -152,10 +152,14 @@ async fn serve_listener<F>(
         drop(signal_rx);
     });
 
-    // Drain tracking: each connection task holds a receiver clone and
-    // drops it on exit; after the accept loop breaks, `close_tx.closed()`
-    // resolves when the last connection has finished.
-    let (close_tx, close_rx) = tokio::sync::watch::channel(());
+    // Connection tasks are owned by this JoinSet, never
+    // detached: after the accept loop breaks, joining the set
+    // is the drain (graceful shutdown lets in-flight requests
+    // finish), and dropping the set — the server task aborted
+    // after a drain timeout — aborts every connection task
+    // with it, so handlers cannot keep running (and recording
+    // usage) past the caller's shutdown barriers.
+    let mut connection_tasks = tokio::task::JoinSet::new();
 
     loop {
         let (tcp_stream, remote_addr) = tokio::select! {
@@ -211,8 +215,7 @@ async fn serve_listener<F>(
         let hyper_service = TowerToHyperService::new(tower_service);
 
         let signal_tx = Arc::clone(&signal_tx);
-        let close_rx = close_rx.clone();
-        tokio::spawn(async move {
+        connection_tasks.spawn(async move {
             // Held for the connection's whole life — including
             // the graceful-shutdown drain below — and released
             // when the task exits, freeing the slot for a new
@@ -256,17 +259,19 @@ async fn serve_listener<F>(
             }
 
             tracing::trace!("connection {remote_addr} closed");
-            drop(close_rx);
         });
+        // Reap finished connection tasks so the set does not
+        // accumulate a completed entry per connection for the
+        // process lifetime.
+        while connection_tasks.try_join_next().is_some() {}
     }
 
-    drop(close_rx);
     drop(listener);
     tracing::trace!(
         "waiting for {} connection task(s) to drain",
-        close_tx.receiver_count()
+        connection_tasks.len()
     );
-    close_tx.closed().await;
+    while connection_tasks.join_next().await.is_some() {}
 }
 
 /// Accept errors caused by the peer vanishing before accept completes:
@@ -511,6 +516,70 @@ mod tests {
             tokio::net::TcpStream::connect(addr).await.is_err(),
             "no new connections after shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn aborting_the_server_task_cuts_in_flight_connections() {
+        // Regression: connection tasks were detached spawns, so
+        // aborting the server task after a drain timeout (the
+        // CLI's shutdown path) left handlers running — they
+        // kept recording usage after the shutdown barriers.
+        // The accept loop must own its connection tasks so
+        // aborting it aborts them too.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let handler_dropped = Arc::new(AtomicBool::new(false));
+        let flag = handler_dropped.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let app = axum::Router::new().route(
+            "/slow",
+            axum::routing::get(move || {
+                let started_tx = Arc::clone(&started_tx);
+                let flag = flag.clone();
+                async move {
+                    let _set = SetOnDrop(flag);
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    "done"
+                }
+            }),
+        );
+        let (addr, _shutdown_tx, handle, gate) =
+            spawn_test_server(app, Duration::from_secs(30), 128).await;
+        let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("slow handler starts")
+            .expect("started signal");
+        assert!(!handler_dropped.load(Ordering::SeqCst));
+
+        handle.abort();
+        let _ = handle.await;
+
+        // The handler future is cancelled promptly, not left
+        // running detached for its full 60s.
+        for _ in 0..200 {
+            if handler_dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            handler_dropped.load(Ordering::SeqCst),
+            "aborting the server task cancelled the in-flight handler"
+        );
+        wait_for_open(&gate, 0).await;
     }
 
     #[tokio::test]

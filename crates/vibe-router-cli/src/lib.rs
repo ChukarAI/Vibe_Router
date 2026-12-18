@@ -1099,6 +1099,17 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         }
         emit("Press Ctrl+C to stop.\n")?;
 
+        // Every background producer (portable snapshot, config
+        // reload, health, measured-stats, discovery, catalog)
+        // is retained here, never detached: shutdown aborts
+        // them at its start and joins them before the
+        // deferred-record drain / snapshot sync / writer
+        // flush barriers, so none can write after a barrier
+        // has passed (a catalog snapshot saved after the final
+        // sync, a reload swapping mid-drain) and lose the
+        // write silently.
+        let mut background_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
         // RAM-first portable mode: periodically snapshot dirty in-memory state
         // back to disk so a crash loses at most one interval of writes, while
         // normal traffic never touches the flash.
@@ -1108,14 +1119,15 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         if portable {
             let snap_state = state.clone();
             let snap_path = cfg.storage.sqlite_path.clone();
-            tokio::spawn(async move {
+            background_tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
                     // Panic containment: this task's handle is
-                    // dropped, so an unwinding panic would stop
-                    // snapshots silently for the process lifetime.
+                    // joined only at shutdown, so an unwinding
+                    // panic would stop snapshots silently for
+                    // the process lifetime.
                     // contain_panic logs the panic; the next tick
                     // retries (the dirty flag still stands).
                     let _ = vibe_router_providers::contain_panic(
@@ -1134,7 +1146,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     )
                     .await;
                 }
-            });
+            }));
         }
 
         if config_path.is_none() {
@@ -1157,13 +1169,13 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             let reload_state = state.clone();
             let reload_host = serve_host.clone();
             let reload_port = serve_port;
-            tokio::spawn(async move {
+            background_tasks.push(tokio::spawn(async move {
                 let mut watcher = ReloadWatcher::new(initial_config_stamp);
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    // Panic containment (dropped handle): a panic
+                    // Panic containment (handle joined only at shutdown): a panic
                     // in load/swap must not silently stop hot
                     // reload; contain_panic logs it, the stamp is
                     // unrecorded, and the next tick retries.
@@ -1200,7 +1212,13 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                             reload_host.as_deref(),
                                             reload_port,
                                         );
-                                        match reload_state.swap_config(&fresh) {
+                                        // Serialized against admin mutations: a
+                                        // swap must not land between an admin
+                                        // create's validation and its persist.
+                                        match reload_state
+                                            .swap_config_serialized(&fresh)
+                                            .await
+                                        {
                                             Ok(_) => {
                                                 watcher.record_success(stamp);
                                                 tracing::info!(
@@ -1226,7 +1244,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     )
                     .await;
                 }
-            });
+            }));
         }
 
         // Proactive health maintenance: advance circuit-breaker state machines
@@ -1234,12 +1252,12 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // request arriving, and surface circuit state in the logs.
         {
             let health_state = state.clone();
-            tokio::spawn(async move {
+            background_tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    // Panic containment (dropped handle): a panic
+                    // Panic containment (handle joined only at shutdown): a panic
                     // here must not silently stop circuit
                     // maintenance; contain_panic logs it and the
                     // next tick retries.
@@ -1259,7 +1277,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     )
                     .await;
                 }
-            });
+            }));
         }
 
         // Measured-stats feed: refresh trailing-window aggregates
@@ -1275,12 +1293,12 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // should not wait a minute after startup for its feed.
         {
             let stats_state = state.clone();
-            tokio::spawn(async move {
+            background_tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    // Panic containment (dropped handle): a panic
+                    // Panic containment (handle joined only at shutdown): a panic
                     // must not silently stop the stats feed;
                     // contain_panic logs it, next tick retries.
                     let _ = vibe_router_providers::contain_panic(
@@ -1289,7 +1307,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     )
                     .await;
                 }
-            });
+            }));
         }
 
         // Vibe Local node discovery: an initial pass on startup, then a periodic
@@ -1297,9 +1315,9 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // (or thermal-pause and drop off) are reflected in the registry.
         if cfg.server.auto_discover_local {
             let disc_state = state.clone();
-            tokio::spawn(async move {
+            background_tasks.push(tokio::spawn(async move {
                 let mut tracked = std::collections::HashSet::new();
-                // Panic containment (dropped handle): a panic in
+                // Panic containment (handle joined only at shutdown): a panic in
                 // the initial pass or any rescan must not
                 // silently stop discovery; contain_panic logs it
                 // and the next pass reconciles from `tracked`.
@@ -1318,7 +1336,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     )
                     .await;
                 }
-            });
+            }));
         }
 
         // Remote model catalog (Vibe_Radar): an initial non-fatal sync on
@@ -1327,14 +1345,14 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         if let Some(url) = cfg.server.remote_catalog_url.clone() {
             let cat_state = state.clone();
             let interval = cfg.server.remote_catalog_interval_secs.max(30);
-            tokio::spawn(async move {
+            background_tasks.push(tokio::spawn(async move {
                 let mut client: Option<reqwest::Client> = None;
                 let mut tracked = vibe_router_providers::CatalogTracked::default();
                 let mut consecutive_failures: u32 = 0;
                 let mut saved_payload_hash: Option<u64> = None;
                 let mut replayed = false;
                 loop {
-                    // Panic containment (dropped handle) over the
+                    // Panic containment (handle joined only at shutdown) over the
                     // WHOLE iteration — client construction, the
                     // one-time snapshot replay, the sync, and the
                     // Ok-arm purge/rates/save. The sync/replay
@@ -1431,7 +1449,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     }
                     tokio::time::sleep(catalog_sync_delay(interval, consecutive_failures)).await;
                 }
-            });
+            }));
         }
 
         // Wait for SIGINT (Ctrl-C) or SIGTERM, then drain and flush. The
@@ -1442,13 +1460,40 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // own (panic/error) that is a failure too — the process used to
         // sit forever serving nothing, waiting for a signal.
         // Every shutdown failure (server task error, drain timeout,
-        // deferred-record drain, snapshot/flush failure) is collected and turns into a
-        // nonzero exit after cleanup: exiting 0 told supervisors and
-        // scripts the drain/flush had succeeded when rows were lost.
+        // background-task stop, deferred-record drain, snapshot/flush
+        // failure or timeout) is collected and turns into a nonzero
+        // exit after cleanup: exiting 0 told supervisors and scripts
+        // the drain/flush had succeeded when rows were lost.
+        //
+        // Producer discipline: the barriers below (deferred-record
+        // drain, snapshot sync, writer flush) only cover writes
+        // that have already been spawned/queued, so every
+        // producer must be stopped first — background tasks
+        // aborted at shutdown start and joined before the
+        // barriers, and on drain timeout the server task aborted
+        // (which aborts its connection tasks; see serve_listener)
+        // instead of detached, with the request gates then
+        // awaited idle so handler/stream-task bookings have
+        // actually landed before the barriers run.
         let mut server_handle = server_handle;
         let mut failures: Vec<String> = Vec::new();
-        tokio::select! {
-            _ = shutdown_signal() => {
+        enum ServerPhase {
+            Signal,
+            Ended(Result<(), tokio::task::JoinError>),
+        }
+        let phase = tokio::select! {
+            _ = shutdown_signal() => ServerPhase::Signal,
+            joined = &mut server_handle => ServerPhase::Ended(joined),
+        };
+        // Shutdown start: stop the background producers now.
+        // They are joined below, before the barriers; aborting
+        // first means a catalog sync / reload / snapshot cannot
+        // start a new write while the server drains.
+        for task in &background_tasks {
+            task.abort();
+        }
+        match phase {
+            ServerPhase::Signal => {
                 tracing::info!("Shutdown signal received, draining in-flight requests...");
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(10),
@@ -1460,30 +1505,62 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     Ok(Err(e)) => {
                         failures.push(format!("server task ended with error: {e}"));
                     }
-                    Err(_) => failures.push(
-                        "server drain timed out after 10s; in-flight requests were cut off"
-                            .to_string(),
-                    ),
-                }
-            }
-            joined = &mut server_handle => {
-                match joined {
-                    Ok(()) => failures.push(
-                        "server exited unexpectedly without a shutdown signal".to_string(),
-                    ),
-                    Err(e) => {
-                        failures.push(format!("server task ended with error: {e}"));
+                    Err(_) => {
+                        // Do not detach: abort the server task so
+                        // its connection tasks are cut with it,
+                        // then await its actual end before the
+                        // barriers. Dropping the handle here used
+                        // to leave handlers recording usage after
+                        // the drain/flush barriers had passed.
+                        server_handle.abort();
+                        let _ = (&mut server_handle).await;
+                        failures.push(
+                            "server drain timed out after 10s; in-flight requests were cut off"
+                                .to_string(),
+                        );
                     }
                 }
             }
+            ServerPhase::Ended(joined) => match joined {
+                Ok(()) => failures.push(
+                    "server exited unexpectedly without a shutdown signal".to_string(),
+                ),
+                Err(e) => {
+                    failures.push(format!("server task ended with error: {e}"));
+                }
+            },
         }
 
-        // Deferred usage records (cache-hit/error rows) spawn off
-        // the response path, so the connection drain above does
-        // not cover rows already spawned but not yet landed.
-        // Barrier them before the snapshot sync / writer flush,
-        // or shutdown can lose exactly those rows; a timeout is
-        // a shutdown failure like any other drain/flush failure.
+        // Join the aborted background producers before any
+        // barrier: an aborted task may still be finishing a
+        // synchronous section (a snapshot backup, a config
+        // swap) and its write must land before the final
+        // sync/flush, not after it.
+        if let Err(e) =
+            join_background_tasks(background_tasks, std::time::Duration::from_secs(5)).await
+        {
+            failures.push(e);
+        }
+        // Likewise the request producers: after a clean drain
+        // both gates are already idle and this returns at
+        // once; after an abort, connection/stream tasks cancel
+        // asynchronously, and their terminal bookings (499
+        // deferred rows, stream rows) must have landed before
+        // the barriers. A gate still busy at the bound is a
+        // shutdown failure, not a silent loss.
+        if let Err(e) =
+            wait_for_request_gates_idle(&state, std::time::Duration::from_secs(5)).await
+        {
+            failures.push(e);
+        }
+
+        // Deferred usage records (cache-hit/error/disconnect
+        // rows) spawn off the response path, so the connection
+        // drain above does not cover rows already spawned but
+        // not yet landed. Barrier them before the snapshot
+        // sync / writer flush, or shutdown can lose exactly
+        // those rows; a timeout is a shutdown failure like any
+        // other drain/flush failure.
         if let Err(e) = state
             .drain_deferred_records(std::time::Duration::from_secs(5))
             .await
@@ -1493,16 +1570,28 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
 
         if portable {
             tracing::info!("Syncing in-memory SQLite state to disk...");
-            if let Err(e) = state.backend.sync_to_disk(&cfg.storage.sqlite_path).await {
-                failures.push(format!("failed to flush final snapshot to disk: {e}"));
+            if let Err(e) = shutdown_phase(
+                std::time::Duration::from_secs(10),
+                "final snapshot sync to disk",
+                state.backend.sync_to_disk(&cfg.storage.sqlite_path),
+            )
+            .await
+            {
+                failures.push(e);
             }
         }
         // Flush queued usage rows unconditionally, not only in portable
         // mode: the writer queue can hold rows on a disk-backed store too.
         // A flush error means accepted rows were dropped: say so
         // loudly at shutdown instead of exiting as if all landed.
-        if let Err(e) = state.sqlite.flush().await {
-            failures.push(format!("failed to flush queued usage rows at shutdown: {e}"));
+        if let Err(e) = shutdown_phase(
+            std::time::Duration::from_secs(10),
+            "queued usage row flush",
+            state.sqlite.flush(),
+        )
+        .await
+        {
+            failures.push(e);
         }
         if let Some(message) = shutdown_failure_message(&failures) {
             anyhow::bail!("{message}");
@@ -1520,6 +1609,99 @@ fn shutdown_failure_message(failures: &[String]) -> Option<String> {
         None
     } else {
         Some(format!("shutdown incomplete: {}", failures.join("; ")))
+    }
+}
+
+/// Join background producer tasks that shutdown has already
+/// aborted, bounded: abort only takes effect at the task's
+/// next await, so a task finishing a synchronous section (a
+/// snapshot backup, a config swap) must be awaited before the
+/// shutdown barriers, or its write can land after them. A
+/// task that does not end within `timeout` is reported as a
+/// shutdown failure — its late writes may be lost — instead
+/// of hanging shutdown forever. Cancelled/panicked joins are
+/// expected here (abort is the stop mechanism; per-iteration
+/// panics are contained inside the tasks) and are not
+/// failures.
+async fn join_background_tasks(
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let count = tasks.len();
+    let joined = tokio::time::timeout(timeout, async move {
+        for task in tasks {
+            let _ = task.await;
+        }
+    })
+    .await;
+    match joined {
+        Ok(()) => Ok(()),
+        Err(_) => Err(format!(
+            "background tasks ({count}) did not stop within {timeout:?}; \
+             their late writes may be lost"
+        )),
+    }
+}
+
+/// Wait until no connection or inference request is in flight,
+/// bounded. After a graceful drain this is already true; after
+/// the server task is aborted (drain timeout / unexpected
+/// exit), connection and stream tasks cancel asynchronously
+/// and their terminal usage bookings land as they unwind —
+/// the connection permit is released only after the handler
+/// future (and its disconnect guard) has dropped, and the
+/// inference permit only after a stream task's terminal
+/// record, so both gates idle means every booking has been
+/// spawned/queued and the barriers behind this wait cover
+/// them. Polls the gates' snapshots; there is no notify to
+/// await on the gate.
+async fn wait_for_request_gates_idle(
+    state: &AppState,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let connections = state.connections.snapshot().1;
+        let requests = state.concurrency.snapshot().1;
+        if connections == 0 && requests == 0 {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "request tasks did not stop within {timeout:?} \
+                 ({connections} connection(s), {requests} request(s) still in flight); \
+                 their usage rows may be lost"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// One bounded final shutdown phase (snapshot sync, writer
+/// flush): an error or a timeout is a shutdown failure in the
+/// caller's list, never a hang and never a silent success.
+/// The timeout bounds the awaited queueing; a synchronous
+/// section already running inside the phase (the snapshot
+/// backup) runs to completion regardless — dropping the
+/// future cannot interrupt it, and the snapshot's
+/// temp-file-plus-rename keeps either the old or the new
+/// snapshot intact either way.
+async fn shutdown_phase<F, E>(
+    timeout: std::time::Duration,
+    what: &str,
+    phase: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, phase).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(format!("failed to complete {what} at shutdown: {e}")),
+        Err(_) => Err(format!(
+            "{what} did not complete within {timeout:?} at shutdown; \
+             queued rows may be lost"
+        )),
     }
 }
 
@@ -7054,6 +7236,96 @@ models = ["deepseek/deepseek-chat"]
         assert!(!tui_should_exit(0));
         assert!(!tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES - 1));
         assert!(tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES));
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_background_producers_before_barriers() {
+        // Regression: background producers (catalog, reload,
+        // snapshot, ...) were detached spawns that kept
+        // writing after the shutdown barriers. Aborted +
+        // joined, a producer's writes stop for good.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counter = writes.clone();
+        let producer = tokio::spawn(async move {
+            loop {
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        producer.abort();
+        join_background_tasks(vec![producer], std::time::Duration::from_secs(5))
+            .await
+            .expect("aborted producer joins");
+        let stopped_at = writes.load(Ordering::Relaxed);
+        assert!(stopped_at > 0, "producer ran before shutdown");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            stopped_at,
+            "no writes after the join barrier"
+        );
+
+        // A producer that never ends (not aborted) times the
+        // join out as a reported failure instead of hanging
+        // shutdown.
+        let wedged = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let err = join_background_tasks(vec![wedged], std::time::Duration::from_millis(50))
+            .await
+            .expect_err("wedged producer must time out");
+        assert!(err.contains("did not stop"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_phase_bounds_sync_and_flush() {
+        // Ok phase passes; an error phase and a wedged phase
+        // both become shutdown failures naming the phase.
+        shutdown_phase(std::time::Duration::from_secs(5), "flush", async {
+            Ok::<(), String>(())
+        })
+        .await
+        .expect("ok phase");
+        let err = shutdown_phase(std::time::Duration::from_secs(5), "flush", async {
+            Err::<(), _>("writer stopped".to_string())
+        })
+        .await
+        .expect_err("error phase");
+        assert!(
+            err.contains("flush") && err.contains("writer stopped"),
+            "{err}"
+        );
+        let err = shutdown_phase(
+            std::time::Duration::from_millis(50),
+            "final snapshot sync to disk",
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok::<(), String>(())
+            },
+        )
+        .await
+        .expect_err("wedged phase times out");
+        assert!(err.contains("did not complete"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn request_gates_idle_wait_is_bounded_and_honest() {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        // Idle: returns at once.
+        wait_for_request_gates_idle(&state, std::time::Duration::from_millis(50))
+            .await
+            .expect("idle gates");
+        // A held connection permit: bounded Err naming the count.
+        let _permit = state.connections.try_acquire().expect("permit");
+        let err = wait_for_request_gates_idle(&state, std::time::Duration::from_millis(50))
+            .await
+            .expect_err("busy gate must time out");
+        assert!(err.contains("1 connection(s)"), "{err}");
     }
 
     #[test]
