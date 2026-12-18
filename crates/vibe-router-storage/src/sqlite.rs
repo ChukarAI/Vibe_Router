@@ -53,6 +53,20 @@
 //! would retain every distinct name forever; further models fold
 //! into the `__other__` served-model bucket, totals exact.
 //!
+//! The provider and combo dimensions are deliberately uncapped:
+//! neither is client-minted. A booked provider is a registry id
+//! (resolution 404s an unconfigured provider before dispatch;
+//! error/disconnect rows book `provider = ''`, cache hits book
+//! `cache`), and a booked combo is a stored combo's name
+//! (config/runtime/auto-generated; direct and error rows book no
+//! combo). Distinct values therefore grow only with providers/
+//! combos the operator or catalog actually registered and routed
+//! traffic through — and a cap at the served-model bound would
+//! actively merge legitimate breakdown lines, since one catalog
+//! feed alone may carry up to 2,000 providers. Revisit only if
+//! feed/discovery churn is ever observed minting names faster
+//! than real traffic justifies.
+//!
 //! # File permissions
 //!
 //! Provider payloads hold plaintext API keys, so on Unix the

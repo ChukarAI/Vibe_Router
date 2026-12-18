@@ -2683,6 +2683,8 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "failed": totals.failed,
             "prompt_tokens": totals.prompt_tokens,
             "completion_tokens": totals.completion_tokens,
+            "cache_read_input_tokens": totals.cache_read_input_tokens,
+            "cache_creation_input_tokens": totals.cache_creation_input_tokens,
             "estimated_usage_rows": totals.estimated_usage_rows,
         },
         "cache": state.cache.stats(),
@@ -3589,6 +3591,10 @@ pub async fn api_usage_recent(
                         "streamed": r.record.streamed,
                         "prompt_tokens": r.record.prompt_tokens,
                         "completion_tokens": r.record.completion_tokens,
+                        // Prompt-cache subsets of `prompt_tokens`, same
+                        // field names as `/api/costs` metrics/lines.
+                        "cache_read_input_tokens": r.record.cache_read_input_tokens,
+                        "cache_creation_input_tokens": r.record.cache_creation_input_tokens,
                         // The flag travels with the numbers: the UI renders
                         // estimates with a ~, and this field is why it can.
                         "usage_estimated": r.record.usage_estimated,
@@ -3612,6 +3618,10 @@ pub async fn api_usage_totals(State(state): State<Arc<AppState>>) -> Response {
             "failed": t.failed,
             "prompt_tokens": t.prompt_tokens,
             "completion_tokens": t.completion_tokens,
+            // Prompt-cache subsets of `prompt_tokens`, same field
+            // names as `/api/costs` metrics.
+            "cache_read_input_tokens": t.cache_read_input_tokens,
+            "cache_creation_input_tokens": t.cache_creation_input_tokens,
             "estimated_usage_rows": t.estimated_usage_rows,
         }))
         .into_response(),
@@ -5043,6 +5053,54 @@ mod batch3_tests {
         );
         assert_eq!(rec.cache_read_input_tokens, 0);
         assert_eq!(rec.cache_creation_input_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn usage_totals_recent_and_status_carry_cache_tokens() {
+        // Additive JSON: storage Totals/UsageRecord carried the
+        // prompt-cache subsets and /api/costs exposed them, but
+        // /api/usage/totals, /api/usage/recent, and the /api/status
+        // totals object omitted them, so the dashboard could not
+        // show per-request cache tokens. Same field names as
+        // /api/costs metrics/lines.
+        let state = state_from(EMPTY).await;
+        let rec = vibe_router_storage::UsageRecord {
+            requested_model: "paid/m".into(),
+            served_model: "paid/m".into(),
+            provider: "paid".into(),
+            status: 200,
+            prompt_tokens: 1_000,
+            completion_tokens: 50,
+            cache_read_input_tokens: 800,
+            cache_creation_input_tokens: 100,
+            ..Default::default()
+        };
+        assert!(state.record_usage(rec).await.is_some());
+
+        let totals = body_json(api_usage_totals(State(state.clone())).await).await;
+        assert_eq!(totals["prompt_tokens"], 1_000, "{totals}");
+        assert_eq!(totals["cache_read_input_tokens"], 800, "{totals}");
+        assert_eq!(totals["cache_creation_input_tokens"], 100, "{totals}");
+
+        let recent = body_json(
+            api_usage_recent(
+                State(state.clone()),
+                EnvelopeQuery(std::collections::HashMap::new()),
+            )
+            .await,
+        )
+        .await;
+        let rows = recent.as_array().expect("recent rows array");
+        assert_eq!(rows.len(), 1, "{recent}");
+        assert_eq!(rows[0]["cache_read_input_tokens"], 800, "{recent}");
+        assert_eq!(rows[0]["cache_creation_input_tokens"], 100, "{recent}");
+
+        let status = body_json(api_status(State(state)).await).await;
+        assert_eq!(status["totals"]["cache_read_input_tokens"], 800, "{status}");
+        assert_eq!(
+            status["totals"]["cache_creation_input_tokens"], 100,
+            "{status}"
+        );
     }
 
     #[test]

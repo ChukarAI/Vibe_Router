@@ -164,6 +164,16 @@ mod tests {
             "cache_creation_input_tokens",
             "stat-tokens-cache-read",
             "stat-tokens-cache-creation",
+            // Wave 19 batch 3: /api/usage/totals carries the cache
+            // subsets for the status card, and each
+            // /api/usage/recent row carries them for the Recent
+            // Request Log (shown only when nonzero).
+            "totals.cache_read_input_tokens",
+            "totals.cache_creation_input_tokens",
+            "r.cache_read_input_tokens",
+            "r.cache_creation_input_tokens",
+            "cache read ",
+            "cache creation ",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }

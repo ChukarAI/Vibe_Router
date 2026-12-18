@@ -448,6 +448,13 @@ auth, admin error envelope). Telemetry response headers
 (`x-vibe-router-cost-micros` / `-latency-ms` / `-cache` / `-provider`)
 are each duplicated under a short `x-vr-*` alias with the same value.
 Admin errors share one envelope: `{"error": {"message", "type", "code"}}`.
+Usage aggregates carry the prompt-cache subsets under the same names
+everywhere: `cache_read_input_tokens` / `cache_creation_input_tokens`
+(subsets of `prompt_tokens`, never additional tokens) appear on
+`GET /api/usage/totals`, the `totals` object of `GET /api/status`,
+each `GET /api/usage/recent` row, and the `GET /api/costs` metrics
+and breakdown lines; the dashboard's Recent Request Log shows them
+per request when nonzero.
 
 ### Configuration
 

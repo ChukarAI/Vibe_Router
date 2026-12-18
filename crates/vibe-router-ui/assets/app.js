@@ -260,6 +260,11 @@ async function loadStatus() {
     $("stat-tokens-completion").textContent = fmtTokens(comp);
     $("stat-tokens-reported-total").textContent = `${fmtTokens(totalReported)} total recorded`;
     $("stat-estimated-rows").textContent = `${estRows} requests`;
+    // Prompt-cache subsets of the prompt total, from
+    // /api/usage/totals (same field names as /api/costs metrics):
+    // they stay readable even when the costs fetch fails.
+    $("stat-tokens-cache-read").textContent = fmtTokens(totals.cache_read_input_tokens || 0);
+    $("stat-tokens-cache-creation").textContent = fmtTokens(totals.cache_creation_input_tokens || 0);
 
     const ratio = totals.requests > 0 ? Math.round((estRows / totals.requests) * 100) : 0;
     const ratioBadge = $("token-ratio-badge");
@@ -272,10 +277,6 @@ async function loadStatus() {
       $("stat-total-spend").textContent = fmtUsd(totalMicros);
       $("stat-avg-latency").textContent = `${m.avg_latency_ms || 0} ms`;
       $("stat-percentiles").textContent = `${m.p50_latency_ms || 0} / ${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms`;
-      // Prompt-cache subsets of the prompt total (from the
-      // costs metrics: /api/usage/totals does not carry them).
-      $("stat-tokens-cache-read").textContent = fmtTokens(m.cache_read_input_tokens || 0);
-      $("stat-tokens-cache-creation").textContent = fmtTokens(m.cache_creation_input_tokens || 0);
       const unpriced = costsData.breakdown?.unpriced_rows || 0;
       const unpricedBadge = $("unpriced-badge");
       unpricedBadge.hidden = unpriced === 0;
@@ -287,8 +288,6 @@ async function loadStatus() {
       // code left the initial zeros standing, indistinguishable
       // from a fresh install with no spend.
       $("stat-total-spend").textContent = "unavailable";
-      $("stat-tokens-cache-read").textContent = "unavailable";
-      $("stat-tokens-cache-creation").textContent = "unavailable";
       $("stat-avg-latency").textContent = "unavailable";
       $("stat-percentiles").textContent = "unavailable";
       const unpricedBadge = $("unpriced-badge");
@@ -1061,6 +1060,20 @@ async function loadUsage() {
       const compTok = r.completion_tokens ? `${prefix}${fmtTokens(r.completion_tokens)}` : "0";
 
       const tokenCell = td("mono right", `${promptTok} / ${compTok}`);
+      // Per-request prompt-cache subsets of the prompt total,
+      // shown only when nonzero so cache-free rows stay clean.
+      const cacheParts = [];
+      if (r.cache_read_input_tokens) {
+        cacheParts.push(`cache read ${fmtTokens(r.cache_read_input_tokens)}`);
+      }
+      if (r.cache_creation_input_tokens) {
+        cacheParts.push(`cache creation ${fmtTokens(r.cache_creation_input_tokens)}`);
+      }
+      if (cacheParts.length > 0) {
+        const cacheLine = el("div", "muted font-xs", cacheParts.join(" · "));
+        cacheLine.title = "Prompt-cache tokens, already included in the prompt total";
+        tokenCell.appendChild(cacheLine);
+      }
       if (isEst) {
         tokenCell.appendChild(document.createTextNode(" "));
         const est = el("span", "estimated", "~est");

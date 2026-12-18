@@ -6,6 +6,15 @@ such change is called out below.
 
 ## Unreleased
 
+- **Cache tokens on the usage endpoints** (additive JSON):
+  `GET /api/usage/totals`, the `totals` object of
+  `GET /api/status`, and each `GET /api/usage/recent` row now
+  carry `cache_read_input_tokens` /
+  `cache_creation_input_tokens` — the prompt-cache subsets of
+  `prompt_tokens`, under the same names `GET /api/costs` already
+  used. The dashboard status card reads them from totals (so
+  they survive a costs-fetch failure) and the Recent Request
+  Log shows them per request when nonzero.
 - **Byte-weighted concurrency gate**
   (`server.max_concurrent_body_mb`, absent = hardware-profile
   default VPS 64 / Portable 256 / Workstation 512 MiB,
