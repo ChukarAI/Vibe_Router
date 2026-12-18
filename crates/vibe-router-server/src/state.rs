@@ -87,6 +87,19 @@ pub struct AppState {
     /// `503` + `Retry-After: 1`, never queued. Resized in place
     /// on config reload; dashboard/models/admin never touch it.
     pub concurrency: Arc<ConcurrencyGate>,
+    /// Accepted-connection gate (`server.max_connections`,
+    /// absent = hardware profile default). The accept loop
+    /// takes a permit per connection before spawning its task
+    /// and holds it until the connection closes; excess
+    /// connections are closed immediately, never queued. This
+    /// bounds what the request gate cannot: pre-header
+    /// connections sit pre-auth and pre-request, so only the
+    /// 30s header-read timeout held them, with an unbounded
+    /// count inside that window (~13 KiB RSS + 1 FD each;
+    /// ~1,014 exhaust a 1024 soft FD limit and starve both
+    /// legitimate clients and upstream connections). Resized
+    /// in place on config reload, like `concurrency`.
+    pub connections: Arc<ConcurrencyGate>,
     /// Cache TTL / capacity the live cache was built with. Both are
     /// baked into the LRU at construction, so a reload changing
     /// them is restart-only — `swap_config` warns instead of
@@ -162,16 +175,20 @@ pub struct AppState {
     totals_generation: AtomicU64,
 }
 
-/// Global cap on concurrently served inference requests: a
-/// resizable semaphore plus the bookkeeping a plain semaphore
-/// cannot express.
+/// Global cap on a concurrently held resource — served
+/// inference requests (`AppState::concurrency`) and accepted
+/// client connections (`AppState::connections`): a resizable
+/// semaphore plus the bookkeeping a plain semaphore cannot
+/// express.
 ///
 /// Reject, don't queue: [`Self::try_acquire`] never waits, so a
 /// saturated router answers `503` + `Retry-After: 1` immediately
+/// (and the accept loop closes excess connections at once)
 /// instead of stacking handler tasks, bodies, and upstream
 /// connections behind a queue — the unbounded count is exactly
 /// the resource hole being closed (measured ~84 KB RSS + 2 FDs
-/// per sleeping request, ~5.9 MB per 1 MiB-body request).
+/// per sleeping request, ~5.9 MB per 1 MiB-body request,
+/// ~13 KiB RSS + 1 FD per idle/pre-header connection).
 ///
 /// Resize (config reload) never revokes a held permit. Growing
 /// adds permits; shrinking forgets idle permits first and
@@ -191,15 +208,15 @@ pub struct AppState {
 pub struct ConcurrencyGate {
     semaphore: Arc<tokio::sync::Semaphore>,
     inner: Mutex<ConcurrencyInner>,
-    /// Requests rejected because the gate was saturated, since
-    /// process start (surfaced on `GET /api/status`).
+    /// Acquisitions rejected because the gate was saturated,
+    /// since process start (surfaced on `GET /api/status`).
     rejected: AtomicU64,
 }
 
 struct ConcurrencyInner {
     /// Effective cap (explicit config, else profile default).
     limit: usize,
-    /// Permits currently held by inference requests.
+    /// Permits currently held (requests or connections).
     in_flight: usize,
     /// Released permits still to forget after a shrink below
     /// the then-held count. Invariant: `shrink_debt <=
@@ -208,10 +225,12 @@ struct ConcurrencyInner {
     shrink_debt: usize,
 }
 
-/// One held inference slot. Dropping it releases the slot (or
-/// pays down shrink debt — see [`ConcurrencyGate`]). Moved into
-/// the stream relay/outcome task so the slot is held until the
-/// response stream ends, not merely until headers are sent.
+/// One held slot. Dropping it releases the slot (or pays down
+/// shrink debt — see [`ConcurrencyGate`]). For inference it is
+/// moved into the stream relay/outcome task so the slot is
+/// held until the response stream ends, not merely until
+/// headers are sent; for connections it is moved into the
+/// connection task and held until the connection closes.
 pub struct ConcurrencyPermit {
     gate: Arc<ConcurrencyGate>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -258,8 +277,10 @@ impl ConcurrencyGate {
     }
 
     /// Take a slot without waiting. Saturation is
-    /// [`RouterError::Overloaded`] (503 + `Retry-After: 1`),
-    /// counted for `GET /api/status`.
+    /// [`RouterError::Overloaded`] (the inference surface
+    /// answers 503 + `Retry-After: 1`; the accept loop just
+    /// closes the excess connection), counted for
+    /// `GET /api/status`.
     pub fn try_acquire(self: &Arc<Self>) -> Result<ConcurrencyPermit, RouterError> {
         let mut inner = self.inner.lock();
         match self.semaphore.clone().try_acquire_owned() {
@@ -329,6 +350,38 @@ fn effective_max_concurrent_requests(cfg: &AppConfig, profile: &HardwareProfile)
     cfg.server
         .max_concurrent_requests
         .unwrap_or(profile.max_concurrent_requests)
+}
+
+/// Effective accepted-connection cap: an explicit
+/// `server.max_connections` always wins; absent defers to the
+/// hardware profile (VPS 128, Portable 256, Workstation 512),
+/// the same pattern as `cache.max_memory_mb`.
+fn effective_max_connections(cfg: &AppConfig, profile: &HardwareProfile) -> usize {
+    cfg.server
+        .max_connections
+        .unwrap_or(profile.max_connections)
+}
+
+/// Warn when the effective connection cap cannot hold the
+/// effective request cap plus anything else: every in-flight
+/// inference request occupies one connection, so a connection
+/// cap at or below the request cap starves the dashboard,
+/// models, and admin routes (exempt from the request gate,
+/// not from the connection gate) whenever inference saturates.
+/// The profile defaults never trigger this; only an explicit
+/// value on either side can.
+fn warn_if_connection_cap_starves(cfg: &AppConfig, profile: &HardwareProfile) {
+    let connections = effective_max_connections(cfg, profile);
+    let requests = effective_max_concurrent_requests(cfg, profile);
+    if connections <= requests {
+        tracing::warn!(
+            max_connections = connections,
+            max_concurrent_requests = requests,
+            "server.max_connections is at or below the concurrent-request cap: \
+             saturated inference leaves no connection for dashboard/models/admin \
+             traffic — raise server.max_connections"
+        );
+    }
 }
 
 /// The shared 24h aggregates snapshot (single-flight cell).
@@ -887,6 +940,8 @@ impl AppState {
             .unwrap_or(hardware_profile.cache_capacity_mb);
         let concurrency =
             ConcurrencyGate::new(effective_max_concurrent_requests(cfg, &hardware_profile));
+        let connections = ConcurrencyGate::new(effective_max_connections(cfg, &hardware_profile));
+        warn_if_connection_cap_starves(cfg, &hardware_profile);
         let cache = Arc::new(vibe_router_cache::PromptCache::new(
             cache_mb * 1024 * 1024,
             Duration::from_secs(cfg.cache.ttl_seconds),
@@ -912,6 +967,7 @@ impl AppState {
             ),
             body_read_timeout_ms: AtomicU64::new(cfg.server.body_read_timeout_ms),
             concurrency,
+            connections,
             cache_built_ttl_seconds: cfg.cache.ttl_seconds,
             cache_built_capacity_mb: cache_mb,
             restart_only: RestartOnlyConfig::from_config(cfg),
@@ -1413,6 +1469,12 @@ impl AppState {
             cfg,
             &self.hardware_profile,
         ));
+        // The connection cap applies live the same way: the
+        // accept loop reads the gate per connection, and
+        // shrinking never revokes a held connection.
+        self.connections
+            .resize(effective_max_connections(cfg, &self.hardware_profile));
+        warn_if_connection_cap_starves(cfg, &self.hardware_profile);
         let capacity_mb = cfg
             .cache
             .max_memory_mb
@@ -2024,6 +2086,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.concurrency.snapshot().0, 1);
+    }
+
+    #[tokio::test]
+    async fn max_connections_explicit_wins_absent_defers_and_reloads() {
+        // Absent on the VPS profile defers to its default (128,
+        // 4x its request cap: dashboard/pooled-idle headroom).
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert_eq!(state.connections.snapshot().0, 128);
+
+        // Reload with an explicit cap resizes in place; reload
+        // back to absent restores the profile default.
+        let mut c2 = c.clone();
+        c2.server.max_connections = Some(3);
+        c2.router.server.max_connections = Some(3);
+        state.swap_config(&c2).unwrap();
+        assert_eq!(state.connections.snapshot().0, 3);
+        state.swap_config(&c).unwrap();
+        assert_eq!(state.connections.snapshot().0, 128);
+
+        // Explicit at build wins over the profile default
+        // (Workstation would otherwise allow 512).
+        let state = AppState::build(&c2, Some(RuntimeProfile::Workstation))
+            .await
+            .unwrap();
+        assert_eq!(state.connections.snapshot().0, 3);
     }
 
     #[test]

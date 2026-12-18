@@ -70,6 +70,24 @@ pub struct HardwareProfile {
     /// bodies — measured ~84 KB RSS + 2 FDs per idle request and
     /// ~5.9 MB per 1 MiB-body request, retained after disconnect.
     pub max_concurrent_requests: usize,
+    /// Default cap on simultaneously accepted client connections
+    /// when `server.max_connections` is absent. The request cap
+    /// above cannot bound these: a connection that never sends
+    /// headers sits pre-auth and pre-request, held only by the
+    /// 30s header-read timeout, so the *count* within that
+    /// window was unbounded — measured ~13 KiB RSS + 1 FD per
+    /// idle/pre-header connection, and at a 1024 soft FD limit
+    /// ~1,014 of them (a sustained ~34/s refresh) exhaust the
+    /// process: legitimate clients hang in the accept backlog
+    /// and no FD remains for upstream connections either. The
+    /// defaults sit above `max_concurrent_requests` (every
+    /// in-flight inference request holds one connection, and
+    /// dashboard/models/admin traffic plus pooled idle
+    /// keep-alive connections need headroom the request cap
+    /// does not grant) while keeping the worst case — cap +
+    /// one upstream connection per in-flight request + baseline
+    /// FDs — under a 1024 soft limit on every profile.
+    pub max_connections: usize,
     /// If true, use in-memory SQLite with periodic flush (zero flash wear on USB).
     pub memory_first_storage: bool,
 }
@@ -130,15 +148,24 @@ impl HardwareProfile {
             }
         };
 
-        let (cache_capacity_mb, memory_first_storage, max_concurrent_requests) =
+        let (cache_capacity_mb, memory_first_storage, max_concurrent_requests, max_connections) =
             match effective_profile {
                 // 4MB cache, low RSS; 32 in flight bounds idle-request
                 // RSS/FDs on a small VPS while leaving headroom for
-                // parallel agents.
-                RuntimeProfile::Vps => (4, false, 32),
-                // 256MB cache, RAM-first zero wear.
-                RuntimeProfile::Portable => (256, true, 128),
-                RuntimeProfile::Workstation | RuntimeProfile::Auto => (256, false, 256),
+                // parallel agents. 128 connections = 4x the request
+                // cap: the fixed dashboard/admin/pooled-idle overhead
+                // does not shrink with the profile, so the smallest
+                // profile gets the largest ratio (worst case ~170 FDs
+                // including upstream connections).
+                RuntimeProfile::Vps => (4, false, 32, 128),
+                // 256MB cache, RAM-first zero wear. 256 connections =
+                // 2x the request cap (worst case ~394 FDs).
+                RuntimeProfile::Portable => (256, true, 128, 256),
+                // 512 connections = 2x the request cap (worst case
+                // ~778 FDs, still under a 1024 soft limit — Auto
+                // resolves here on any >=1 GiB non-portable host,
+                // including small VPSes that keep that limit).
+                RuntimeProfile::Workstation | RuntimeProfile::Auto => (256, false, 256, 512),
             };
 
         Self {
@@ -150,6 +177,7 @@ impl HardwareProfile {
             cache_capacity_mb,
             memory_first_storage,
             max_concurrent_requests,
+            max_connections,
         }
     }
 
@@ -282,6 +310,7 @@ mod tests {
         assert_eq!(hp.cache_capacity_mb, 256);
         assert!(!hp.memory_first_storage);
         assert_eq!(hp.max_concurrent_requests, 256);
+        assert_eq!(hp.max_connections, 512);
     }
 
     #[test]
@@ -291,6 +320,7 @@ mod tests {
         assert_eq!(hp.cache_capacity_mb, 4);
         assert!(!hp.memory_first_storage);
         assert_eq!(hp.max_concurrent_requests, 32);
+        assert_eq!(hp.max_connections, 128);
     }
 
     #[test]
@@ -300,6 +330,7 @@ mod tests {
         assert_eq!(hp.cache_capacity_mb, 256);
         assert!(hp.memory_first_storage);
         assert_eq!(hp.max_concurrent_requests, 128);
+        assert_eq!(hp.max_connections, 256);
     }
 
     #[test]

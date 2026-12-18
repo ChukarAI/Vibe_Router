@@ -2287,6 +2287,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let registry = state.registry.clone();
     let (concurrency_limit, concurrency_in_flight, concurrency_rejected) =
         state.concurrency.snapshot();
+    let (connections_limit, connections_open, connections_rejected) = state.connections.snapshot();
     // Totals are TTL-cached but invalidated by every recorded
     // usage row (cache hits included), so this payload's live
     // cache counters and its totals cannot disagree about
@@ -2376,6 +2377,15 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "limit": concurrency_limit,
             "in_flight": concurrency_in_flight,
             "rejected_total": concurrency_rejected,
+        },
+        // Accepted-connection gate: effective cap, connections
+        // currently open (this status request's own included),
+        // and excess connections closed at accept since process
+        // start.
+        "connections": {
+            "limit": connections_limit,
+            "open": connections_open,
+            "rejected_total": connections_rejected,
         },
     }))
     .into_response()

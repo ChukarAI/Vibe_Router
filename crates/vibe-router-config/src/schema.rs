@@ -513,6 +513,13 @@ impl RouterConfig {
                  concurrent-request count is the resource hole it closes)",
             ));
         }
+        if self.server.max_connections == Some(0) {
+            return Err(ConfigError::invalid(
+                "server.max_connections must be > 0 when set (omit it to defer \
+                 to the hardware profile; there is no off switch: an unbounded \
+                 accepted-connection count is the FD-exhaustion hole it closes)",
+            ));
+        }
         if self.server.body_read_timeout_ms == 0 {
             return Err(ConfigError::invalid(
                 "server.body_read_timeout_ms must be > 0 (there is no off switch: \
@@ -919,6 +926,30 @@ pub struct ServerConfig {
     /// switch.
     #[serde(default)]
     pub max_concurrent_requests: Option<usize>,
+    /// Cap on simultaneously accepted client connections, all
+    /// routes included. The concurrent-request cap cannot bound
+    /// these: a connection that never (or slowly) sends headers
+    /// sits pre-auth and pre-request, held only by the 30s
+    /// header-read timeout, so the count inside that window was
+    /// unbounded — measured ~13 KiB RSS + 1 FD per
+    /// idle/pre-header connection, and at a 1024 soft FD limit
+    /// ~1,014 of them (a sustained ~34/s refresh) exhaust the
+    /// process, starving legitimate clients in the accept
+    /// backlog and leaving no FD for upstream connections.
+    /// Absent defers to the hardware profile (VPS 128, Portable
+    /// 256, Workstation 512), like `cache.max_memory_mb`; the
+    /// defaults sit above the profile request caps so in-flight
+    /// inference plus dashboard/models/admin traffic and pooled
+    /// idle keep-alive connections fit. An explicit value is
+    /// honored — keep it above `max_concurrent_requests`, or
+    /// saturated inference leaves no connection for the
+    /// dashboard (startup/reload warns). Excess connections are
+    /// accepted and closed immediately, never queued in the
+    /// backlog. Applies on config reload without a restart
+    /// (shrinking never revokes held connections). Zero is a
+    /// config error, not "no cap" — there is no off switch.
+    #[serde(default)]
+    pub max_connections: Option<usize>,
 }
 
 fn default_host() -> String {
@@ -956,6 +987,7 @@ impl Default for ServerConfig {
             combo_latency_ordering: false,
             body_read_timeout_ms: default_body_read_timeout_ms(),
             max_concurrent_requests: None,
+            max_connections: None,
         }
     }
 }
@@ -1803,6 +1835,29 @@ id = "gpt-plain:free"
         assert!(
             err.to_string()
                 .contains("server.max_concurrent_requests must be > 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn max_connections_absent_defers_and_explicit_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(
+            cfg.server.max_connections, None,
+            "absent = defer to the hardware profile"
+        );
+        let toml = format!("[server]\nmax_connections = 7\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(cfg.server.max_connections, Some(7));
+    }
+
+    #[test]
+    fn zero_max_connections_is_rejected() {
+        let toml = format!("[server]\nmax_connections = 0\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("zero cap is not a policy");
+        assert!(
+            err.to_string()
+                .contains("server.max_connections must be > 0"),
             "{err}"
         );
     }

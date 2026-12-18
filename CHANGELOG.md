@@ -6,6 +6,26 @@ such change is called out below.
 
 ## Unreleased
 
+- **Accepted-connection cap** (`server.max_connections`,
+  absent = hardware-profile default VPS 128 / Portable 256 /
+  Workstation 512, hot-reloadable, `0` rejected, no off
+  switch): the concurrent-request cap cannot bound
+  pre-header connections, which sit pre-auth held only by
+  the 30s header-read timeout — measured ~13 KiB RSS + 1 FD
+  per idle/pre-header connection, and ~1,014 of them (a
+  sustained ~34/s refresh) exhaust a 1024 soft FD limit,
+  starving legitimate clients in the accept backlog and
+  leaving no FD for upstream connections. The accept loop
+  now takes a permit per connection before spawning its
+  task, held until the connection closes; excess connections
+  are closed immediately, never queued. Defaults sit above
+  the profile request caps so in-flight inference plus
+  dashboard/models/admin and pooled idle keep-alive
+  connections fit, with worst-case FD use under a 1024 soft
+  limit on every profile; an effective connection cap at or
+  below the request cap warns at startup/reload.
+  `GET /api/status` gains additive
+  `connections.{limit,open,rejected_total}`.
 - **Global concurrency cap** (`server.max_concurrent_requests`,
   absent = hardware-profile default VPS 32 / Portable 128 /
   Workstation 256, hot-reloadable, `0` rejected, no off

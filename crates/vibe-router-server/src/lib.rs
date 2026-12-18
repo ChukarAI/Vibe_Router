@@ -24,6 +24,20 @@
 //! fanning out to per-connection `graceful_shutdown()`, and a 1s backoff
 //! on accept errors (EMFILE) instead of a busy spin.
 //!
+//! The header timeout bounds each pre-header connection's
+//! *lifetime*, not their *count*: within the 30s window the
+//! accepted-connection count was unbounded (~13 KiB RSS + 1 FD
+//! per idle connection; ~1,014 exhaust a 1024 soft FD limit
+//! and starve legitimate clients and upstream connections
+//! alike, and the concurrent-request gate never sees these
+//! connections — they are pre-auth and pre-request). So the
+//! accept loop also takes a permit from the connection gate
+//! (`server.max_connections`, absent = hardware-profile
+//! default) before spawning each connection task; excess
+//! connections are accepted and closed immediately — never
+//! left queueing in the kernel backlog — and counted on
+//! `GET /api/status` as `connections.rejected_total`.
+//!
 //! Depends on: everything below it, and nothing above it.
 
 #![forbid(unsafe_code)]
@@ -43,7 +57,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tower::ServiceExt as _;
 
-use state::AppState;
+use state::{AppState, ConcurrencyGate};
 
 pub use state::{AppRouter, Auth};
 
@@ -106,20 +120,23 @@ pub async fn serve(
         }
     };
 
+    let connections = state.connections.clone();
     let handle = tokio::spawn(async move {
-        serve_listener(listener, app, HEADER_READ_TIMEOUT, shutdown).await;
+        serve_listener(listener, app, HEADER_READ_TIMEOUT, connections, shutdown).await;
     });
     Ok((addr, handle))
 }
 
 /// Accept loop: serve `app` on `listener` until `shutdown` resolves, then
 /// stop accepting and drain open connections. Split from [`serve`] so
-/// tests can inject a short header-read timeout and a synthetic shutdown
-/// signal against a bare router, without process signals or `AppState`.
+/// tests can inject a short header-read timeout, a small connection
+/// gate, and a synthetic shutdown signal against a bare router,
+/// without process signals or `AppState`.
 async fn serve_listener<F>(
     listener: tokio::net::TcpListener,
     app: axum::Router,
     header_read_timeout: Duration,
+    connections: Arc<ConcurrencyGate>,
     shutdown: F,
 ) where
     F: Future<Output = ()> + Send + 'static,
@@ -161,6 +178,27 @@ async fn serve_listener<F>(
             _ = signal_tx.closed() => break,
         };
 
+        // Connection cap, reject-don't-queue like the request
+        // gate: take the permit before spawning anything, so a
+        // saturated server spends no task/FD beyond the accept
+        // itself on excess connections. Closing at once (rather
+        // than leaving the connection in the kernel backlog)
+        // gives the client a prompt, retryable failure instead
+        // of a hang, and keeps the backlog free for the moment
+        // a slot opens. No backoff here: accept succeeded, and
+        // sleeping would only delay legitimate connections
+        // behind a flood. The rejection is counted on the gate
+        // (`connections.rejected_total`); per-connection logging
+        // stays at trace so a flood cannot flood the log.
+        let permit = match connections.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::trace!("connection {remote_addr} rejected: connection cap reached");
+                drop(tcp_stream);
+                continue;
+            }
+        };
+
         tracing::trace!("connection {remote_addr} accepted");
 
         // Same body mapping axum applies: hyper's `Incoming` becomes
@@ -175,6 +213,11 @@ async fn serve_listener<F>(
         let signal_tx = Arc::clone(&signal_tx);
         let close_rx = close_rx.clone();
         tokio::spawn(async move {
+            // Held for the connection's whole life — including
+            // the graceful-shutdown drain below — and released
+            // when the task exits, freeing the slot for a new
+            // connection.
+            let _permit = permit;
             // The fix: a real timer makes the header-read timeout
             // enforceable. Without it hyper only warns and waits
             // forever for the header block. The http1 builder is used
@@ -244,28 +287,49 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     /// Spawn `serve_listener` on an ephemeral port with an injectable
-    /// header timeout; returns the address, a shutdown trigger, and the
-    /// server task handle.
+    /// header timeout and connection cap; returns the address, a
+    /// shutdown trigger, the server task handle, and the connection
+    /// gate (for open/rejected counts).
     async fn spawn_test_server(
         app: axum::Router,
         header_read_timeout: Duration,
+        max_connections: usize,
     ) -> (
         SocketAddr,
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
+        Arc<ConcurrencyGate>,
     ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let connections = ConcurrencyGate::new(max_connections);
         let handle = tokio::spawn(serve_listener(
             listener,
             app,
             header_read_timeout,
+            connections.clone(),
             async move {
                 let _ = shutdown_rx.await;
             },
         ));
-        (addr, shutdown_tx, handle)
+        (addr, shutdown_tx, handle, connections)
+    }
+
+    /// Poll until the connection gate reports `want` open
+    /// connections (accepts/releases are async from the test's
+    /// side of the socket).
+    async fn wait_for_open(gate: &ConcurrencyGate, want: usize) {
+        for _ in 0..200 {
+            if gate.snapshot().1 == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "gate open count never reached {want}: {:?}",
+            gate.snapshot()
+        );
     }
 
     fn ok_router() -> axum::Router {
@@ -306,8 +370,8 @@ mod tests {
 
     #[tokio::test]
     async fn partial_headers_are_closed_at_the_header_timeout() {
-        let (addr, _shutdown, _handle) =
-            spawn_test_server(ok_router(), Duration::from_millis(300)).await;
+        let (addr, _shutdown, _handle, _gate) =
+            spawn_test_server(ok_router(), Duration::from_millis(300), 128).await;
 
         // Slowloris variants, each then silence: a partial header
         // block; nothing at all; and a partial HTTP/2-preface prefix
@@ -364,8 +428,8 @@ mod tests {
 
     #[tokio::test]
     async fn normal_and_keep_alive_requests_are_served() {
-        let (addr, _shutdown, _handle) =
-            spawn_test_server(ok_router(), Duration::from_secs(30)).await;
+        let (addr, _shutdown, _handle, _gate) =
+            spawn_test_server(ok_router(), Duration::from_secs(30), 128).await;
 
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         for _ in 0..2 {
@@ -398,7 +462,8 @@ mod tests {
                     }
                 }),
             );
-        let (addr, shutdown_tx, handle) = spawn_test_server(app, Duration::from_secs(30)).await;
+        let (addr, shutdown_tx, handle, _gate) =
+            spawn_test_server(app, Duration::from_secs(30), 128).await;
 
         // An idle keep-alive connection: shutdown must close it, not
         // wait on it.
@@ -446,5 +511,134 @@ mod tests {
             tokio::net::TcpStream::connect(addr).await.is_err(),
             "no new connections after shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn excess_connections_are_closed_promptly_and_slots_free_on_close() {
+        // Cap 2, header timeout long enough that only the cap —
+        // not the timeout — can close anything during the test.
+        let (addr, shutdown_tx, handle, gate) =
+            spawn_test_server(ok_router(), Duration::from_secs(30), 2).await;
+
+        // Saturate the cap with pre-header connections: one
+        // silent, one partial-header. These are exactly the
+        // connections the request gate never sees.
+        let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut partial = tokio::net::TcpStream::connect(addr).await.unwrap();
+        partial
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        wait_for_open(&gate, 2).await;
+
+        // A third, well-behaved connection is accepted and
+        // closed at once — not queued in the backlog until a
+        // slot frees or the header timeout fires.
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = excess
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        // EOF or a reset (closing with unread request bytes can
+        // RST); either is a prompt rejection, never a 200.
+        let read = tokio::time::timeout(Duration::from_secs(2), excess.read(&mut buf))
+            .await
+            .expect("excess connection closed promptly, not queued");
+        match read {
+            Ok(0) => {}
+            Ok(n) => panic!(
+                "excess connection was served: {:?}",
+                String::from_utf8_lossy(&buf[..n])
+            ),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "rejection is immediate: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(gate.snapshot(), (2, 2, 1), "one counted rejection");
+
+        // Freeing a slot admits the next connection, which is
+        // served normally.
+        drop(silent);
+        wait_for_open(&gate, 1).await;
+        let mut admitted = tokio::net::TcpStream::connect(addr).await.unwrap();
+        admitted
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let response = read_response(&mut admitted).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(gate.snapshot(), (2, 2, 1));
+
+        // Graceful shutdown still drains promptly with the cap
+        // saturated by an idle keep-alive connection: it is
+        // closed, not waited out. (The partial-header
+        // connection is dropped first: hyper's
+        // `graceful_shutdown` waits out the header-read timeout
+        // on a half-sent request head — pre-existing behavior
+        // the CLI's 10s bounded drain already caps — and this
+        // test pins the connection cap, not that wait.)
+        drop(partial);
+        wait_for_open(&gate, 1).await;
+        shutdown_tx.send(()).expect("shutdown trigger");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("server drains within 5s")
+            .expect("server task");
+        assert_eq!(gate.snapshot().1, 0, "all permits released on drain");
+    }
+
+    #[tokio::test]
+    async fn connection_gate_resize_admits_after_grow_and_converges_after_shrink() {
+        // The reload path resizes this same gate in place; pin
+        // the accept-loop-visible behavior: growing admits new
+        // connections without a restart, shrinking never revokes
+        // held ones but rejects new ones until drain converges.
+        let (addr, _shutdown, _handle, gate) =
+            spawn_test_server(ok_router(), Duration::from_secs(30), 1).await;
+
+        let _held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        wait_for_open(&gate, 1).await;
+
+        // Saturated at 1: excess is closed.
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), excess.read(&mut buf))
+            .await
+            .expect("closed promptly")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "excess closed at cap 1");
+
+        // Grow to 2 (config reload): the next connection is
+        // admitted and served while the first stays held.
+        gate.resize(2);
+        let mut admitted = tokio::net::TcpStream::connect(addr).await.unwrap();
+        admitted
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let response = read_response(&mut admitted).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        wait_for_open(&gate, 2).await;
+
+        // Shrink to 1 with 2 held: neither is revoked (the
+        // keep-alive connection still answers), but a third is
+        // rejected until one drains.
+        gate.resize(1);
+        admitted
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let response = read_response(&mut admitted).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), excess.read(&mut buf))
+            .await
+            .expect("closed promptly")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "excess closed while shrink debt outstanding");
     }
 }

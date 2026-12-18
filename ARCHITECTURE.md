@@ -204,6 +204,46 @@ and the limit converges as in-flight requests drain; growing
 cancels debt before adding permits. `GET /api/status` reports
 `concurrency.{limit,in_flight,rejected_total}`.
 
+Accepted connections are bounded one layer below that, by
+`server.max_connections` (absent = hardware-profile default:
+VPS 128, Portable 256, Workstation 512, the same pattern;
+explicit values honored, `0` rejected, no off switch). The
+request gate cannot see pre-header connections — they sit
+pre-auth and pre-request, held only by hyper's 30s
+header-read timeout (the hand-rolled accept loop sets
+hyper's timer so that timeout actually fires; axum's serve
+never did, and hyper-util's `auto` builder would park
+pre-first-byte connections in its unbounded HTTP/2-preface
+sniff, so the loop drives hyper's http1 builder directly).
+The timeout bounds each such connection's lifetime, not
+their count: measured ~13 KiB RSS + 1 FD per idle/pre-header
+connection, 3,000 held at once without resistance, and at a
+1024 soft FD limit ~1,014 of them (a sustained ~34/s
+refresh) exhaust the process — legitimate clients hang in
+the accept backlog, accept errors back off 1s at a time, and
+no FD remains for upstream connections. The accept loop
+therefore takes a permit from a second gate of the same
+resizable reject-don't-queue kind before spawning each
+connection task, held until the connection closes; excess
+connections are accepted and closed immediately (counted,
+trace-logged, never left queueing in the backlog), with no
+backoff — accept succeeded, and sleeping would only delay
+legitimate connections behind a flood. Defaults sit above
+the profile request caps (4x on VPS, where the fixed
+dashboard/admin/pooled-idle overhead does not shrink; 2x
+elsewhere) so saturated inference plus dashboard, models,
+admin, and pooled idle keep-alive connections fit, while
+the worst case — connection cap + one upstream connection
+per in-flight request + baseline FDs (~170/394/778) — stays
+under a 1024 soft limit on every profile, including Auto
+resolving to Workstation on a small VPS. An effective
+connection cap at or below the effective request cap warns
+at startup/reload (saturated inference would starve the
+dashboard). The gate resizes on config reload like the
+request gate, graceful drain and the EMFILE accept backoff
+are unchanged, and `GET /api/status` reports
+`connections.{limit,open,rejected_total}`.
+
 ### Failover, retry, and rate limits — separated
 
 Three distinct layers, because conflating them is what makes 9Router's cooldown

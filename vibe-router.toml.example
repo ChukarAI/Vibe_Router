@@ -96,6 +96,20 @@ auto_combos = true
 # Hot-reloadable (shrinking never revokes held slots).
 # 0 is rejected — no off switch.
 # max_concurrent_requests = 128
+# Cap on simultaneously accepted client connections (all
+# routes). The request cap above cannot bound connections
+# that never finish sending headers: they sit pre-auth,
+# held only by the 30s header-read timeout, at ~13 KiB RSS
+# + 1 FD each — ~1,014 of them exhaust a 1024 soft FD limit
+# and starve legitimate clients and upstream connections.
+# Omit to defer to the hardware profile (VPS 128, Portable
+# 256, Workstation 512 — above the request caps so in-flight
+# inference plus dashboard/models/admin and pooled idle
+# keep-alive connections fit). Keep an explicit value above
+# max_concurrent_requests. Excess connections are closed
+# immediately, never queued. Hot-reloadable (shrinking never
+# revokes held connections). 0 is rejected — no off switch.
+# max_connections = 512
 
 [storage]
 # SQLite database for usage metrics and runtime-authored state
