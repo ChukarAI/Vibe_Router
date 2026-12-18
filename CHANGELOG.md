@@ -6,6 +6,19 @@ such change is called out below.
 
 ## Unreleased
 
+- **Anthropic-only features are no longer silently degraded**
+  (wire behavior): a `/v1/messages` request carrying server tools
+  (e.g. `web_search_20250305`), `mcp_servers`, `container`,
+  `context_management`, or assistant server-tool history now
+  requires an Anthropic-format candidate — combos fail over past
+  OpenAI-format members (which are never contacted), and a direct
+  OpenAI-format model (or an all-OpenAI combo) answers `400`
+  `invalid_request_error` instead of sending the server tool as a
+  plain function tool / dropping the verbatim fields. Wrong-typed
+  known Anthropic fields (`system`, `tool_choice`,
+  `temperature`/`top_p`/`top_k`, `stop_sequences`) likewise answer
+  a local `400` instead of vanishing in translation; unknown
+  top-level fields stay allowed.
 - **Cache tokens on the usage endpoints** (additive JSON):
   `GET /api/usage/totals`, the `totals` object of
   `GET /api/status`, and each `GET /api/usage/recent` row now

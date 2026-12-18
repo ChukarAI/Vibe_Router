@@ -139,6 +139,16 @@ pub struct UpstreamRequest {
     /// disables the feature the client asked for. `None` when the
     /// client sent none. Never forwarded to OpenAI-shaped upstreams.
     pub anthropic_beta: Option<String>,
+    /// The request carries Anthropic-only features (server tools,
+    /// `mcp_servers`/`container`/`context_management`, assistant
+    /// server-tool history) with no OpenAI shape. Execution refuses
+    /// a candidate whose current provider generation is not
+    /// Anthropic-format — locally, without contact — so a combo
+    /// fails over to an Anthropic candidate and a direct
+    /// OpenAI-format model errors honestly instead of silently
+    /// degrading the features (a server tool sent as a plain
+    /// function tool, verbatim fields stripped, history dropped).
+    pub require_anthropic_format: bool,
     /// Dispatch signal for this attempt's booked RPM slot: the
     /// transport marks a child of it at the moment a send is
     /// dispatched (see [`ContactSignal`]). The driver creates a
@@ -263,6 +273,15 @@ pub enum TransportErrorKind {
     /// no upstream evidence exists, so the candidate must not be
     /// cooled or counted toward the circuit breaker.
     NotContacted,
+    /// The attempt never contacted an upstream because the request
+    /// requires Anthropic format (`require_anthropic_format`) and
+    /// this candidate is not Anthropic-format. Like
+    /// [`Self::NotContacted`] for health/RPM accounting — no
+    /// upstream evidence, the driver fails over — but distinct so
+    /// a chain where every candidate refuses this way surfaces as
+    /// a 400 invalid-request error (the request cannot be served
+    /// by the addressed model/combo as configured), not a 503.
+    FormatMismatch,
 }
 
 /// The outcome of one upstream attempt.

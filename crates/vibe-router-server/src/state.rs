@@ -635,6 +635,30 @@ struct BudgetInner {
     consecutive_failures: u32,
     /// Earliest next refresh attempt after a storage error.
     next_retry_at: Option<Instant>,
+    /// UTC day start the current backoff was armed on. A backoff
+    /// armed yesterday must not delay today's first refresh (the
+    /// cached total is yesterday's and the gate fails closed),
+    /// while one armed today is respected even though the cache
+    /// is still yesterday's — clearing on the cached day alone
+    /// would re-clear after every failed refresh today and hammer
+    /// a broken store per request.
+    next_retry_day_start: i64,
+    /// Force generation whose forced refresh already bypassed a
+    /// storage-error backoff once. A cap re-enable during backoff
+    /// must refresh immediately (the gate is fail-closed until
+    /// the force lands), but if that refresh errors, the new
+    /// backoff is respected — the still-pending force must not
+    /// clear it on every request.
+    backoff_bypassed_force_generation: Option<u64>,
+    /// Bumped by every `note_spend` that folds into the cached
+    /// total. A refresh captures it at claim time: unchanged at
+    /// install means no note landed mid-query, so the query total
+    /// (which flushed the writer queue) is authoritative and
+    /// installs exactly — reconciling away a phantom a
+    /// writer-dropped row credited to the cache. Changed means a
+    /// note may or may not be inside the query total, so the
+    /// monotonic max stands for that install.
+    note_generation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -717,17 +741,24 @@ impl DailyBudget {
     /// query is in flight can be counted by both the query and this
     /// increment; that overcount is bounded by in-flight records
     /// during one refresh and errs toward tripping the gate early,
-    /// never late.
+    /// never late. Crediting bumps `note_generation`, which is how
+    /// the in-flight refresh knows to keep the max instead of
+    /// installing its query total exactly.
     pub fn note_spend(&self, cost_micros: u64) {
         if cost_micros == 0 || self.cap_micros.lock().is_none() {
             return;
         }
         let day_start = utc_day_start(now_unix_secs());
         let mut inner = self.inner.lock();
-        if let Some(cached) = inner.cached.as_mut() {
-            if cached.day_start == day_start {
+        let credited = match inner.cached.as_mut() {
+            Some(cached) if cached.day_start == day_start => {
                 cached.spend_micros = cached.spend_micros.saturating_add(cost_micros);
+                true
             }
+            _ => false,
+        };
+        if credited {
+            inner.note_generation = inner.note_generation.wrapping_add(1);
         }
     }
 
@@ -743,9 +774,13 @@ impl DailyBudget {
     /// a paid bypass whenever no same-day total existed yet
     /// (startup, UTC day rollover, cap just enabled): the waiter
     /// saw "not over budget" and spent against an unknown total.
-    /// Within a UTC day the cached total never regresses — spend is
-    /// monotonic, so a slower query returning an older total must
-    /// not re-stamp it as fresh. Day rollover resets the total. A
+    /// Within a UTC day the cached total reconciles to the query
+    /// total when no `note_spend` landed mid-query (the query
+    /// flushed the writer queue, so it is authoritative — this is
+    /// what clears a phantom a writer-dropped row credited to the
+    /// cache); a mid-query note keeps the monotonic max for that
+    /// install, since the note may not be inside the query total.
+    /// Day rollover resets the total. A
     /// storage error keeps the last known total, logs, and backs
     /// off exponentially — with a same-day cached total the gate
     /// fails open on a storage hiccup rather than bricking
@@ -755,8 +790,11 @@ impl DailyBudget {
     pub async fn refresh(&self, backend: &Arc<dyn StorageBackend>) {
         // Force generation captured at claim time (below): this
         // flight may clear `force_refresh` only if no cap
-        // re-enable landed while its query was in flight.
+        // re-enable landed while its query was in flight. Note
+        // generation likewise: unchanged at install means the
+        // query total installs exactly (see `note_generation`).
         let force_generation;
+        let note_generation;
         loop {
             if self.cap_micros.lock().is_none() {
                 return;
@@ -777,6 +815,7 @@ impl DailyBudget {
                 } else if inner
                     .next_retry_at
                     .is_some_and(|next| Instant::now() < next)
+                    && !backoff_bypassed(&mut inner, day_start)
                 {
                     return;
                 } else {
@@ -791,6 +830,16 @@ impl DailyBudget {
                     }
                     inner.refreshing = true;
                     force_generation = inner.force_generation;
+                    note_generation = inner.note_generation;
+                    // Claiming under a pending force spends that
+                    // generation's one backoff bypass whether or
+                    // not a backoff was active: if this flight
+                    // errors, the backoff it arms is respected
+                    // instead of the still-pending force clearing
+                    // it on the next request.
+                    if inner.force_refresh {
+                        inner.backoff_bypassed_force_generation = Some(inner.force_generation);
+                    }
                     break;
                 }
             }
@@ -804,11 +853,22 @@ impl DailyBudget {
         match backend.get_spend_micros_since(day_start).await {
             Ok(spend_micros) => {
                 let mut inner = self.inner.lock();
-                // Monotonic within the day: keep whichever total is
-                // larger, the query's or the locally accumulated
-                // one. A previous day's total never carries over.
+                // The query flushed the writer queue, so its total
+                // is authoritative for everything noted before the
+                // claim: install it exactly, reconciling away a
+                // phantom a writer-dropped row credited to the
+                // cache (the old unconditional max kept that
+                // phantom — and a tripped gate — all day). Only a
+                // note that landed mid-query (generation moved)
+                // keeps the max, since it may not be inside the
+                // query total. A previous day's total never
+                // carries over.
                 let spend_micros = match inner.cached {
-                    Some(c) if c.day_start == day_start => c.spend_micros.max(spend_micros),
+                    Some(c)
+                        if c.day_start == day_start && inner.note_generation != note_generation =>
+                    {
+                        c.spend_micros.max(spend_micros)
+                    }
                     _ => spend_micros,
                 };
                 inner.cached = Some(CachedSpend {
@@ -838,12 +898,32 @@ impl DailyBudget {
                 inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
                 inner.next_retry_at =
                     Some(Instant::now() + budget_error_backoff(inner.consecutive_failures));
+                inner.next_retry_day_start = day_start;
                 inner.refreshing = false;
                 drop(inner);
                 self.refresh_done.notify_waiters();
             }
         }
         guard.armed = false;
+    }
+}
+
+/// Whether a storage-error backoff may be bypassed for this
+/// refresh, clearing it if so. Two one-shot bypasses, each
+/// consumed by the claim that follows (see the `BudgetInner`
+/// fields): the backoff was armed on a previous UTC day (today's
+/// first refresh must not wait it out behind a fail-closed gate),
+/// or a cap re-enable forced a refresh that has not yet had its
+/// bypass. Anything else respects the backoff.
+fn backoff_bypassed(inner: &mut BudgetInner, day_start: i64) -> bool {
+    let stale_day = inner.next_retry_day_start != day_start;
+    let forced = inner.force_refresh
+        && inner.backoff_bypassed_force_generation != Some(inner.force_generation);
+    if stale_day || forced {
+        inner.next_retry_at = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -3074,9 +3154,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn budget_cached_total_never_regresses_within_a_day() {
-        // A slower query returning an older total must not re-stamp
-        // it as fresh and reopen the gate.
+    async fn budget_cached_total_reconciles_to_query_without_midflight_notes() {
+        // The cached 150 includes a phantom: a writer-dropped row
+        // note_spend credited before the refresh claimed. The query
+        // flushes the writer queue, so its 100 is authoritative, and
+        // with no note landing mid-query the exact total installs —
+        // the phantom must not keep the gate tripped all day.
         let stub = StubBackend::new(vec![Ok(150), Ok(100)]);
         let backend = stub.as_backend();
         let budget = DailyBudget::new(Some(120));
@@ -3085,8 +3168,103 @@ mod tests {
         assert!(budget.over_budget());
         budget.inner.lock().force_refresh = true;
         budget.refresh(&backend).await;
-        assert_eq!(cached_spend(&budget), Some(150), "total is monotonic");
+        assert_eq!(
+            cached_spend(&budget),
+            Some(100),
+            "no mid-flight note: query total installs exactly"
+        );
+        assert!(!budget.over_budget(), "phantom no longer trips the gate");
+    }
+
+    #[tokio::test]
+    async fn budget_cached_total_keeps_max_when_note_lands_mid_refresh() {
+        // A note landing while the query is in flight may or may not
+        // be inside the query total, so the monotonic max stands for
+        // this install; the next quiet refresh reconciles exactly.
+        let stub = StubBackend::new(vec![Ok(150), Ok(100)]);
+        let backend = stub.as_backend();
+        let budget = Arc::new(DailyBudget::new(Some(120)));
+
+        budget.refresh(&backend).await;
+        assert!(budget.over_budget());
+        *stub.delay.lock() = Duration::from_millis(400);
+        stub.entered.store(false, Ordering::Relaxed);
+        budget.inner.lock().force_refresh = true;
+        let leader = {
+            let budget = budget.clone();
+            let backend = backend.clone();
+            tokio::spawn(async move { budget.refresh(&backend).await })
+        };
+        for _ in 0..200 {
+            if stub.entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(stub.entered.load(Ordering::Relaxed), "refresh in flight");
+        budget.note_spend(10);
+        leader.await.unwrap();
+        assert_eq!(
+            cached_spend(&budget),
+            Some(160),
+            "mid-flight note: max(cached, query) stands"
+        );
         assert!(budget.over_budget(), "gate stays tripped");
+    }
+
+    #[tokio::test]
+    async fn budget_backoff_from_yesterday_does_not_block_today() {
+        // A storage-error backoff straddling UTC midnight: the cached
+        // total is yesterday's and the gate fails closed, so the
+        // backoff must not delay today's first refresh. But a fresh
+        // error today re-arms the backoff — clearing on every
+        // request while the cache stays yesterday's would hammer a
+        // broken store.
+        let stub = StubBackend::new(vec![Err(()), Ok(10)]);
+        let backend = stub.as_backend();
+        let budget = DailyBudget::new(Some(100));
+        let today = utc_day_start(now_unix_secs());
+        {
+            let mut inner = budget.inner.lock();
+            inner.cached = Some(CachedSpend {
+                day_start: today - 86_400,
+                refreshed_at: Instant::now(),
+                spend_micros: 999,
+            });
+            inner.next_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        }
+
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 1, "yesterday's backoff cleared at rollover");
+        // The error today re-arms backoff: no per-request hammering
+        // even though the cache is still yesterday's.
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 1, "today's backoff is respected");
+        budget.inner.lock().next_retry_at = None;
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 2);
+        assert_eq!(cached_spend(&budget), Some(10));
+        assert!(!budget.over_budget());
+    }
+
+    #[tokio::test]
+    async fn budget_backoff_does_not_block_forced_refresh_after_reenable() {
+        // Cap toggled off/on during a storage-error backoff: the
+        // forced refresh the re-enable demands must run now, not
+        // after the backoff — the gate is fail-closed meanwhile.
+        let stub = StubBackend::new(vec![Err(()), Ok(10)]);
+        let backend = stub.as_backend();
+        let budget = DailyBudget::new(Some(100));
+
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 1);
+        assert!(budget.inner.lock().next_retry_at.is_some());
+        budget.set_cap(None);
+        budget.set_cap(Some(100));
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 2, "forced refresh bypasses the backoff");
+        assert_eq!(cached_spend(&budget), Some(10));
+        assert!(!budget.over_budget());
     }
 
     #[tokio::test]

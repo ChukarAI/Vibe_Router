@@ -102,6 +102,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         require_tools: false,
         require_vision: false,
         anthropic_beta: None,
+        require_anthropic_format: false,
         contact: ContactSignal::new(),
     }
 }

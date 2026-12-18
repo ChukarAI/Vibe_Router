@@ -623,13 +623,17 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     None
 }
 
-/// Local shape check for an Anthropic messages body: `stream` and
-/// `max_tokens` when present. The translator reads both with
-/// `as_bool`/`as_u64`, so a wrong-typed value used to vanish
-/// silently — a capped request served uncapped, a stream served
-/// whole. (`messages` itself is validated by the translator, and a
-/// missing `max_tokens` stays allowed: OpenAI-format upstreams do
-/// not need one.)
+/// Local shape check for an Anthropic messages body: the known
+/// fields the translator interprets, when present. The translator
+/// reads them with `as_bool`/`as_u64`/`as_f64`/`as_array`, so a
+/// wrong-typed value used to vanish silently — a capped request
+/// served uncapped, a stream served whole, `system: 42` dropping
+/// the entire system prompt, an unknown `tool_choice.type`
+/// dropping the constraint to auto, sampling knobs ignored.
+/// Unknown top-level fields stay allowed (forward compatibility:
+/// a newer Anthropic field must not 400 here). (`messages` itself
+/// is validated by the translator, and a missing `max_tokens`
+/// stays allowed: OpenAI-format upstreams do not need one.)
 fn validate_anthropic_shape(body: &Value) -> Option<String> {
     if body.get("stream").is_some_and(|v| !v.is_boolean()) {
         return Some("`stream` must be a boolean".into());
@@ -637,6 +641,50 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
     if let Some(max_tokens) = body.get("max_tokens") {
         if max_tokens.as_u64().is_none_or(|n| n == 0) {
             return Some("`max_tokens` must be a positive integer".into());
+        }
+    }
+    if let Some(system) = body.get("system") {
+        if !system.is_string() && !system.is_array() {
+            return Some("`system` must be a string or an array of content blocks".into());
+        }
+    }
+    if let Some(choice) = body.get("tool_choice") {
+        // The translator also accepts the string spellings
+        // (`auto`/`any`/`required`/`none`); anything else it would
+        // drop to auto, so reject it here instead.
+        let valid = match choice.as_str() {
+            Some(kind) => matches!(kind, "auto" | "any" | "required" | "none"),
+            None => match choice.get("type").and_then(Value::as_str) {
+                Some("auto" | "any" | "none") => true,
+                Some("tool") => choice
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty()),
+                _ => false,
+            },
+        };
+        if !valid {
+            return Some(
+                "`tool_choice` must be an object with `type` one of \
+                 `auto`/`any`/`tool`/`none` (`tool` requires a `name`)"
+                    .into(),
+            );
+        }
+    }
+    for field in ["temperature", "top_p"] {
+        if body.get(field).is_some_and(|v| !v.is_number()) {
+            return Some(format!("`{field}` must be a number"));
+        }
+    }
+    if body.get("top_k").is_some_and(|v| v.as_u64().is_none()) {
+        return Some("`top_k` must be a non-negative integer".into());
+    }
+    if let Some(stop) = body.get("stop_sequences") {
+        let valid = stop
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string));
+        if !valid {
+            return Some("`stop_sequences` must be an array of strings".into());
         }
     }
     None
@@ -4053,15 +4101,33 @@ pub async fn api_proxy_create(
     if id.is_empty() {
         return bad_request("proxy id is required");
     }
-    if let Err(e) = validate_upstream_url(&url, state.allow_local_upstreams()).await {
-        return bad_request(&e);
-    }
     if input.weight == Some(0) {
         return bad_request("proxy weight must be >= 1");
     }
     // Serialize admin mutations across validate+persist+publish
-    // (see AppState::admin_mutations).
+    // (see AppState::admin_mutations). The SSRF validation runs
+    // only once the lock is held and reads `allow_local_upstreams`
+    // fresh: validating before queueing on the lock let a reload
+    // flip the flag true→false while this create waited, then
+    // persist a local proxy the new config forbids (and proxies
+    // have no request-time SSRF re-check to catch it later).
     let _mutation = state.admin_mutations.lock().await;
+    let mut allow_local = state.allow_local_upstreams();
+    loop {
+        if let Err(e) = validate_upstream_url(&url, allow_local).await {
+            return bad_request(&e);
+        }
+        // A reload can still tighten the flag while validation
+        // awaits DNS: re-validate under the stricter setting
+        // before persisting. Loosening needs no re-check — a pass
+        // under the stricter setting stands. At most one extra
+        // pass: the re-validation runs with `allow_local == false`.
+        let now = state.allow_local_upstreams();
+        if now == allow_local || now {
+            break;
+        }
+        allow_local = now;
+    }
     let existing = match state.backend.get_proxies().await {
         Ok(proxies) => proxies.into_iter().find(|p| p.id == id),
         Err(e) => return persistence_error(&e.to_string()),

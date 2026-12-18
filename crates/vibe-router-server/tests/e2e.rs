@@ -2779,6 +2779,60 @@ async fn proxy_management_and_cf_worker_script_e2e() {
 }
 
 #[tokio::test]
+async fn proxy_create_revalidates_allow_local_after_mutation_lock_e2e() {
+    // SSRF TOCTOU: a loopback proxy create queued behind the admin
+    // mutation lock while allow_local_upstreams=true must not persist
+    // after a reload flips it to false before the create runs.
+    // Validation reads the flag only once the lock is held.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.allow_local_upstreams = true;
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let mutation = state.admin_mutations.lock().await;
+    let create = {
+        let c = c.clone();
+        let base = base.clone();
+        tokio::spawn(async move {
+            c.post(format!("{base}/api/proxies"))
+                .json(&serde_json::json!({
+                    "id": "loopback-proxy",
+                    "url": "http://127.0.0.1:9",
+                    "tag": "direct"
+                }))
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    // Let the create reach the handler and queue on the lock (or,
+    // pre-fix, validate under allow_local=true and then queue).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut reloaded = cfg.clone();
+    reloaded.server.allow_local_upstreams = false;
+    state.swap_config(&reloaded).unwrap();
+    drop(mutation);
+
+    let resp = create.await.unwrap();
+    assert_eq!(resp.status(), 400, "loopback proxy refused after reload");
+    let stored = state.backend.get_proxies().await.unwrap();
+    assert!(
+        !stored.iter().any(|p| p.id == "loopback-proxy"),
+        "no local proxy persisted: {stored:?}"
+    );
+    assert!(
+        !state
+            .registry
+            .proxies()
+            .list()
+            .iter()
+            .any(|p| p.id == "loopback-proxy"),
+        "no local proxy registered"
+    );
+}
+
+#[tokio::test]
 async fn auth_compatibility_x_api_key_and_bearer_e2e() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let mut cfg = combo_cfg(&mock.url(), &mock.url());
@@ -3006,6 +3060,114 @@ async fn anthropic_messages_protocol_adapter_non_streaming_e2e() {
     assert_eq!(val["stop_reason"], "end_turn");
     assert!(val["content"].is_array());
     assert!(val["usage"]["input_tokens"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn anthropic_only_features_fail_over_to_anthropic_candidate_e2e() {
+    // A server tool + mcp_servers have no OpenAI shape: the combo's
+    // OpenAI candidate must be refused locally (never contacted with
+    // a degraded function-tool request) and the Anthropic candidate
+    // must receive both verbatim. A direct OpenAI model is an honest
+    // 400, not a silently degraded success.
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let anthropic_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"searched"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
+    let mut anthropic = MockUpstream::json(200, "OK", anthropic_body).await;
+    let mut cfg = combo_cfg(&anthropic.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = |model: &str| {
+        serde_json::json!({
+            "model": model,
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "search for rust"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}],
+            "mcp_servers": [{
+                "type": "url",
+                "url": "https://mcp.example.com/sse",
+                "name": "example-mcp"
+            }]
+        })
+    };
+
+    // Direct OpenAI model: 400 invalid_request_error, upstream untouched.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&payload("bad/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "direct OpenAI model must refuse");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert_eq!(openai.request_count(), 0, "no degraded request sent");
+    assert_eq!(anthropic.request_count(), 0);
+
+    // Combo [openai, anthropic]: lands on the Anthropic candidate
+    // with the server tool and mcp_servers verbatim in the body.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&payload("resilient"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-router-provider").unwrap(),
+        "good"
+    );
+    assert_eq!(
+        openai.request_count(),
+        0,
+        "OpenAI candidate never contacted"
+    );
+    assert_eq!(anthropic.request_count(), 1);
+    let sent = anthropic.request_text(0).await;
+    assert!(sent.contains("web_search_20250305"), "{sent}");
+    assert!(sent.contains("\"max_uses\":3"), "{sent}");
+    assert!(sent.contains("\"mcp_servers\""), "{sent}");
+    assert!(sent.contains("https://mcp.example.com/sse"), "{sent}");
+    assert!(sent.contains("example-mcp"), "{sent}");
+}
+
+#[tokio::test]
+async fn anthropic_wrong_typed_known_fields_are_400_e2e() {
+    // Wrong-typed known fields used to vanish silently in
+    // translation (system prompt dropped, tool_choice constraint
+    // dropped to auto, sampling knobs ignored). Each is a local 400
+    // and the upstream is never contacted.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let base_req = serde_json::json!({
+        "model": "good/m",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    for (field, value) in [
+        ("system", serde_json::json!(42)),
+        ("tool_choice", serde_json::json!({"type": "bogus"})),
+        ("tool_choice", serde_json::json!({"type": "tool"})),
+        ("temperature", serde_json::json!("hot")),
+        ("top_p", serde_json::json!("most")),
+        ("top_k", serde_json::json!("many")),
+        ("stop_sequences", serde_json::json!([42])),
+        ("stop_sequences", serde_json::json!("STOP")),
+    ] {
+        let mut req = base_req.clone();
+        req[field] = value;
+        let resp = c
+            .post(format!("{base}/v1/messages"))
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{field} wrong type must be 400");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    }
+    assert_eq!(mock.request_count(), 0, "upstream never contacted");
 }
 
 #[tokio::test]

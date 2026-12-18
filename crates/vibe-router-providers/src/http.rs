@@ -995,6 +995,27 @@ impl UpstreamClient for HttpUpstream {
         };
         let format = provider.transport.format;
 
+        // Anthropic-only features (server tools,
+        // mcp_servers/container/context_management, server-tool
+        // history) have no OpenAI shape: toward a non-Anthropic
+        // candidate they would silently degrade, so refuse locally
+        // before any contact — the driver fails over to an
+        // Anthropic candidate, and a chain with none surfaces a
+        // 400. Checked against this generation's format, like the
+        // re-validation below.
+        if req.require_anthropic_format && format != WireFormat::Anthropic {
+            return UpstreamResponse::Transport(transport(
+                TransportErrorKind::FormatMismatch,
+                format!(
+                    "execution refused for `{}/{}`: request carries Anthropic-only \
+                     features (server tools, mcp_servers, container, \
+                     context_management, or server-tool history) and this \
+                     candidate is not Anthropic-format",
+                    req.provider_id, req.model
+                ),
+            ));
+        }
+
         // Execution-time re-validation against this generation:
         // the candidate was resolved (free/tools/vision filtered)
         // against an earlier registry generation, and the

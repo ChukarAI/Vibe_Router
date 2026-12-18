@@ -65,6 +65,11 @@ struct AttemptFailure {
     /// selection surfaces it as `BudgetExceeded`, not a generic
     /// 429, when it is the best failure.
     budget: bool,
+    /// Execution refused this candidate locally because the
+    /// request requires Anthropic format and the candidate is not
+    /// Anthropic-format. Terminal selection surfaces a chain of
+    /// only such refusals as a 400, not a 503.
+    format_mismatch: bool,
 }
 
 /// Per-attempt gate state resolved at route time: the canary
@@ -90,6 +95,8 @@ struct TerminalFailure {
     malformed: bool,
     /// Budget-blocked before contact (see `AttemptFailure`).
     budget: bool,
+    /// Anthropic-format refusal (see `AttemptFailure`).
+    format_mismatch: bool,
 }
 
 /// How informative a terminal status is, most first: 429 (the
@@ -125,10 +132,16 @@ fn record_failure(
     best: &mut Option<TerminalFailure>,
     failures: &mut usize,
     all_malformed: &mut bool,
+    all_format_mismatch: &mut bool,
     f: TerminalFailure,
 ) {
     *failures += 1;
     *all_malformed = *all_malformed && f.malformed;
+    // A malformed member does not break an otherwise all-format
+    // chain: it never could serve, so the format refusal of the
+    // concrete members is still the actionable verdict (an
+    // all-malformed chain is reported first, as 404).
+    *all_format_mismatch = *all_format_mismatch && (f.format_mismatch || f.malformed);
     let replace = match best {
         None => true,
         Some(b) => {
@@ -136,8 +149,14 @@ fn record_failure(
             // Strictly more informative wins; among equally
             // uninformative (rank 0) failures the last one wins,
             // preserving the previous detail choice there — except
-            // a budget block never replaces a real rank-0 failure.
-            new > old || (new == 0 && old == 0 && !f.budget)
+            // a budget block or a format refusal never replaces a
+            // real rank-0 failure (a candidate that could serve
+            // but failed is more informative than one that could
+            // never serve this request), while a budget block does
+            // replace a format refusal.
+            new > old
+                || (new == 0 && old == 0 && !f.budget && !f.format_mismatch)
+                || (b.format_mismatch && f.budget)
         }
     };
     if replace {
@@ -451,6 +470,7 @@ where
         let mut best_failure: Option<TerminalFailure> = None;
         let mut failures = 0usize;
         let mut all_malformed = true;
+        let mut all_format_mismatch = true;
         // Earliest reopen per blocking kind, final pass.
         let mut blocked_rate_limited: Option<Instant> = None;
         let mut blocked_cooldown: Option<Instant> = None;
@@ -517,11 +537,13 @@ where
                             &mut best_failure,
                             &mut failures,
                             &mut all_malformed,
+                            &mut all_format_mismatch,
                             TerminalFailure {
                                 status: 504,
                                 detail: "request budget exhausted".to_string(),
                                 malformed: false,
                                 budget: false,
+                                format_mismatch: false,
                             },
                         );
                     } else {
@@ -561,6 +583,7 @@ where
                         &mut best_failure,
                         &mut failures,
                         &mut all_malformed,
+                        &mut all_format_mismatch,
                         TerminalFailure {
                             status: 404,
                             detail: format!(
@@ -569,6 +592,7 @@ where
                             ),
                             malformed: true,
                             budget: false,
+                            format_mismatch: false,
                         },
                     );
                     continue;
@@ -671,11 +695,13 @@ where
                                 &mut best_failure,
                                 &mut failures,
                                 &mut all_malformed,
+                                &mut all_format_mismatch,
                                 TerminalFailure {
                                     status: f.status,
                                     detail: f.err.message(),
                                     malformed: matches!(f.err, RouterError::ModelNotFound { .. }),
                                     budget: f.budget,
+                                    format_mismatch: f.format_mismatch,
                                 },
                             );
                         }
@@ -731,11 +757,14 @@ where
         }
 
         if let Some(best) = best_failure {
-            // Malformed members plus genuinely blocked members:
-            // the block (429/cooldown with Retry-After) is the
-            // actionable verdict, not the config error — fall
-            // through to the blocked reporting below.
-            if !(all_malformed && (blocked_rate_limited.is_some() || blocked_cooldown.is_some())) {
+            // Malformed members (or format refusals) plus genuinely
+            // blocked members: the block (429/cooldown with
+            // Retry-After) is the actionable verdict, not the
+            // config/format error — a blocked candidate might serve
+            // once it reopens. Fall through to the blocked
+            // reporting below.
+            let blocked_known = blocked_rate_limited.is_some() || blocked_cooldown.is_some();
+            if !((all_malformed || all_format_mismatch) && blocked_known) {
                 // Every attempt was a malformed stored member: that is
                 // a configuration/not-found error (404), not an
                 // availability failure (503).
@@ -760,6 +789,15 @@ where
                         detail: best.detail,
                         retry_after_secs: earliest_blocked.map(secs_until),
                     });
+                }
+                // Every concrete candidate refused locally because
+                // the request carries Anthropic-only features and
+                // none is Anthropic-format: the request cannot be
+                // served by this model/combo as configured — a 400
+                // invalid-request error, not a 503 availability
+                // failure retrying would fix.
+                if all_format_mismatch {
+                    return Err(RouterError::BadRequest(best.detail));
                 }
                 return Err(match best.status {
                     429 => RouterError::RateLimited {
@@ -860,6 +898,7 @@ where
                         detail: "malformed `provider/model` id".into(),
                     },
                     budget: false,
+                    format_mismatch: false,
                     contacted: false,
                     blocked_until: None,
                 });
@@ -880,9 +919,19 @@ where
             .get("_vibe_anthropic_beta")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        // Anthropic-only features marker, set only by the Anthropic
+        // translator (the OpenAI route strips client-supplied
+        // `_vibe_*` fields at ingress): extract it into the request
+        // so execution can refuse non-Anthropic candidates, and
+        // strip it from the body.
+        let require_anthropic_format = upstream_body
+            .get("_vibe_require_anthropic_format")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if let Some(obj) = upstream_body.as_object_mut() {
             obj.remove("_vibe_retry");
             obj.remove("_vibe_anthropic_beta");
+            obj.remove("_vibe_require_anthropic_format");
         }
 
         // The request carries the absolute deadline; the transport
@@ -913,6 +962,7 @@ where
             require_tools: gate.needs_tools && cand.supports_tools != Some(false),
             require_vision: gate.has_image && cand.supports_vision != Some(false),
             anthropic_beta,
+            require_anthropic_format,
             // Replaced with a fresh signal per send below; the
             // guard holds the same signal to decide refunds.
             contact: ContactSignal::new(),
@@ -952,6 +1002,7 @@ where
                             detail: "request budget exhausted".into(),
                         },
                         budget: false,
+                        format_mismatch: false,
                         contacted: false,
                         blocked_until: None,
                     });
@@ -980,6 +1031,7 @@ where
                                 retry_after_secs: None,
                             },
                             budget: true,
+                            format_mismatch: false,
                             contacted: false,
                             blocked_until: None,
                         });
@@ -1094,6 +1146,7 @@ where
                 ResponseClass::Local {
                     message,
                     retry_after,
+                    format_mismatch,
                 } => {
                     // No upstream was contacted (vanished
                     // provider, SSRF block, all keys cooling,
@@ -1108,17 +1161,37 @@ where
                     // contacted): a request never sent is never
                     // charged.
                     if failures == 0 {
+                        // A format refusal is a 400-class verdict
+                        // for this candidate (the chain may still
+                        // fail over to an Anthropic candidate);
+                        // other local refusals are 503-class.
+                        let (status, err) = if format_mismatch {
+                            (
+                                400,
+                                RouterError::BadRequest(format!(
+                                    "{}: {}",
+                                    cand.model,
+                                    truncate(&message)
+                                )),
+                            )
+                        } else {
+                            (
+                                503,
+                                RouterError::AllUnavailable {
+                                    requested: cand.model.clone(),
+                                    detail: format!("{}: {}", cand.model, truncate(&message)),
+                                    retry_after_secs: retry_after
+                                        .map(|d| secs_until(instant_plus(Instant::now(), d))),
+                                },
+                            )
+                        };
                         return Err(AttemptFailure {
-                            status: 503,
-                            err: RouterError::AllUnavailable {
-                                requested: cand.model.clone(),
-                                detail: format!("{}: {}", cand.model, truncate(&message)),
-                                retry_after_secs: retry_after
-                                    .map(|d| secs_until(instant_plus(Instant::now(), d))),
-                            },
+                            status,
+                            err,
                             budget: false,
                             contacted: false,
                             blocked_until: retry_after.map(|d| instant_plus(Instant::now(), d)),
+                            format_mismatch,
                         });
                     }
                     blocked_until = retry_after.map(|d| instant_plus(Instant::now(), d));
@@ -1182,6 +1255,7 @@ where
                     retry_after_secs: blocked_until.map(secs_until),
                 },
                 budget: true,
+                format_mismatch: false,
                 contacted: true,
                 blocked_until,
             });
@@ -1195,6 +1269,7 @@ where
                     message: truncate(&detail),
                 },
                 budget: false,
+                format_mismatch: false,
                 contacted: true,
                 blocked_until,
             }),
@@ -1205,6 +1280,7 @@ where
                     detail: truncate(&detail),
                 },
                 budget: false,
+                format_mismatch: false,
                 contacted: true,
                 blocked_until,
             }),
@@ -1224,6 +1300,7 @@ where
                     },
                 },
                 budget: false,
+                format_mismatch: false,
                 contacted: true,
                 blocked_until,
             }),
@@ -1243,6 +1320,7 @@ where
                     ),
                 },
                 budget: false,
+                format_mismatch: false,
                 contacted: true,
                 blocked_until,
             }),
@@ -1255,6 +1333,7 @@ where
                     detail: format!("{}: {}", cand.model, truncate(&detail)),
                 },
                 budget: false,
+                format_mismatch: false,
                 contacted: true,
                 blocked_until,
             }),
@@ -1404,6 +1483,9 @@ enum ResponseClass {
     Local {
         message: String,
         retry_after: Option<std::time::Duration>,
+        /// The refusal is an Anthropic-format mismatch (400-class
+        /// terminally), not a generic local refusal (503-class).
+        format_mismatch: bool,
     },
 }
 
@@ -1423,12 +1505,15 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
         UpstreamResponse::Transport(e)
             if matches!(
                 e.kind,
-                TransportErrorKind::NotContacted | TransportErrorKind::NoCredential
+                TransportErrorKind::NotContacted
+                    | TransportErrorKind::NoCredential
+                    | TransportErrorKind::FormatMismatch
             ) =>
         {
             ResponseClass::Local {
                 message: e.message.clone(),
                 retry_after: e.retry_after,
+                format_mismatch: e.kind == TransportErrorKind::FormatMismatch,
             }
         }
         UpstreamResponse::Transport(e) => ResponseClass::Transport {
@@ -1444,6 +1529,7 @@ fn transport_kind(kind: TransportErrorKind) -> &'static str {
         TransportErrorKind::Timeout => "timeout",
         TransportErrorKind::NoCredential => "no-credential",
         TransportErrorKind::NotContacted => "not-contacted",
+        TransportErrorKind::FormatMismatch => "format-mismatch",
     }
 }
 

@@ -587,6 +587,7 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         require_tools: false,
         require_vision: false,
         anthropic_beta: None,
+        require_anthropic_format: false,
         contact: vibe_router_core::ContactSignal::new(),
     }
 }

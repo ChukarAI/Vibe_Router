@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use crate::common::{
-    base64_encode, budget_to_effort, copy_cache_control, parse_tool_arguments,
-    server_tool_placeholder, ToolArguments,
+    base64_encode, budget_to_effort, copy_cache_control, is_server_tool_block,
+    parse_tool_arguments, server_tool_placeholder, ToolArguments,
 };
 
 /// Bounds on upstream-controlled tool-call state in one stream.
@@ -221,9 +221,30 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         return Err("`messages` in Anthropic request must not be empty".to_string());
     }
 
+    // Anthropic-only features with no OpenAI shape (server tools,
+    // mcp_servers/container/context_management, assistant
+    // server-tool history) ride the canonical body verbatim for
+    // Anthropic upstreams, but toward an OpenAI-shaped upstream
+    // they would silently degrade: a server tool becomes a plain
+    // function tool with an empty schema, the verbatim fields are
+    // stripped, server-tool history blocks drop. Mark the request
+    // so routing refuses non-Anthropic candidates instead (the
+    // driver extracts the marker into
+    // `UpstreamRequest::require_anthropic_format`).
+    let mut require_anthropic_format = false;
     for (turn, msg) in messages.iter().enumerate() {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         let content = msg.get("content").unwrap_or(&Value::Null);
+        if role == "assistant" {
+            if let Some(blocks) = content.as_array() {
+                require_anthropic_format |= blocks.iter().any(|block| {
+                    block
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_server_tool_block)
+                });
+            }
+        }
         translate_message(role, content, turn, &mut openai_messages);
     }
 
@@ -271,6 +292,12 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         if let Some(value) = anthropic.get(field) {
             if !value.is_null() {
                 openai_req[format!("_vibe_{field}")] = value.clone();
+                // An empty array carries no feature to degrade.
+                if field != "service_tier"
+                    && !value.as_array().is_some_and(|items| items.is_empty())
+                {
+                    require_anthropic_format = true;
+                }
             }
         }
     }
@@ -357,11 +384,27 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
             if tool_needs_preservation(t) {
                 tool["_vibe_anthropic_tool"] = t.clone();
             }
+            // A server tool (`web_search_20250305`, …) is executed
+            // by the provider; an OpenAI-shaped upstream receiving
+            // it as a function tool would ask the client to run it
+            // locally with an empty schema. Custom tools carrying
+            // Anthropic-only fields degrade less (the function
+            // shape still works), so only server tools mark.
+            if t.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind != "custom")
+            {
+                require_anthropic_format = true;
+            }
             openai_tools.push(tool);
         }
         if !openai_tools.is_empty() {
             openai_req["tools"] = json!(openai_tools);
         }
+    }
+
+    if require_anthropic_format {
+        openai_req["_vibe_require_anthropic_format"] = json!(true);
     }
 
     if let Some(choice) = anthropic.get("tool_choice") {
@@ -2721,6 +2764,64 @@ mod tests {
         // c1's full arguments arrive in its one block.
         let a = all.iter().find(|e| e.contains("\\\"a\\\"")).unwrap();
         assert!(a.contains("1}"), "{a}");
+    }
+
+    #[test]
+    fn anthropic_only_features_mark_require_anthropic_format() {
+        // Server tools, mcp_servers/container/context_management, and
+        // assistant server-tool history have no OpenAI shape: the
+        // canonical body must carry the require-Anthropic marker so
+        // routing refuses OpenAI-shaped candidates instead of
+        // silently degrading them. Plain custom tools do not mark.
+        let plain = anthropic_to_openai_request(&json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object"}}]
+        }))
+        .unwrap();
+        assert!(
+            plain.get("_vibe_require_anthropic_format").is_none(),
+            "{plain}"
+        );
+
+        for extra in [
+            json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+            json!({"mcp_servers": [{"type": "url", "url": "https://mcp.example.com", "name": "x"}]}),
+            json!({"container": {"id": "cont_1"}}),
+            json!({"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}}),
+        ] {
+            let mut req = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            req.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert_eq!(
+                out["_vibe_require_anthropic_format"],
+                json!(true),
+                "{extra} must mark: {out}"
+            );
+        }
+
+        let history = anthropic_to_openai_request(&json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "search"},
+                {"role": "assistant", "content": [
+                    {"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {}},
+                    {"type": "web_search_tool_result", "tool_use_id": "srv_1", "content": []}
+                ]},
+                {"role": "user", "content": "continue"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            history["_vibe_require_anthropic_format"],
+            json!(true),
+            "{history}"
+        );
     }
 
     #[test]
