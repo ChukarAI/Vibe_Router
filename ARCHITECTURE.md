@@ -202,7 +202,8 @@ fallback = false                    # client's fault; don't punish the provider
 ```
 
 Evaluated top to bottom, first match wins, text rules before status rules.
-Unclassified 4xx (except 401/403/429) does **not** fall back — a request-scoped
+Unclassified 4xx (except the account-scoped 401/402/403/429, which keep their
+configured rules / fallback verdict) does **not** fall back — a request-scoped
 error says nothing about the provider.
 
 ### Provider abstraction
@@ -261,7 +262,9 @@ effective one whenever both exist; the catalog value fills in models the
 config does not declare.
 
 `GET /v1/models` advertises the result additively: model entries gain
-`effort_levels` when known, and combo entries gain `models` (their ordered
+`effort_levels` when known (**absent when unknown** — unlike the
+stated-metadata fields below, which are always present and `null` when
+unknown), and combo entries gain `models` (their ordered
 member ids) so a client such as Vibe Assembly can intersect member ladders
 for a combo. Coercion itself is a pure function in `vibe-router-translate`
 (`coerce_reasoning_effort`), applied by the HTTP transport against the
@@ -283,7 +286,7 @@ guessed value:
 | `free` | Explicit free/keyless statement, or derived from a known price (both sides zero). A `:free` id suffix alone is not a pricing claim. Combo = true only when all members are known-free, false when any is known-paid. |
 | `price_micros {prompt, completion}` | Per million tokens. Explicitly persisted rate wins, then catalog/config/storage declaration. Embedded default rates are cost-estimation fallbacks and are never advertised. Combo = the shared price only when all members agree. Catalog ingestion is tolerant: a bare `price_micros: 0` is a stated zero price; a bare positive total has no prompt/completion split and is treated as unknown rather than inventing one; malformed prices degrade to unknown and never skip the entry. |
 | `latency_p50_ms`, `success_rate`, `samples`, `success_samples` | Measured over the trailing 24h of recorded usage (final outcomes; p50 over successes, `success_samples` is the count behind it — latency evidence floors count successes, not total samples). Cache hits and daily-budget-exceeded rows are excluded — neither contacted the model, so neither is upstream evidence. Combo/alias aggregates describe requests addressed to that id. When the router has no measured samples, catalog-stated figures (`latency_p50_ms` or probe `latency_ms`, `success_rate`, `samples` from any feed shape) are advertised in the first three fields instead; measured wins whole-block, never merged field-by-field, and `success_samples` stays null for stated figures (never derived from a stated rate). Stated combo aggregates use guarantee semantics: slowest member latency, weakest member success rate and sample count, all members known. All null with neither measured nor stated figures. |
-| `rpm_used`, `rpm_limit`, `observed_limit` | Live health state on the client surface. `rpm_limit` null = no configured limit; combo entries are null because member quotas are separate. |
+| `rpm_used`, `rpm_limit`, `rpm_reset_after_ms`, `observed_limit` | Live health state on the client surface. `rpm_limit` null = no configured limit; `rpm_reset_after_ms` = ms until the RPM window resets, null when no finite limit's window is running; combo entries are null because member quotas are separate. |
 
 Catalog overlays fill only fields a declared model left unknown; a
 stated config/runtime value always wins. Runtime model declarations
@@ -317,7 +320,9 @@ decision (de-duplicating would force a weaker pick for one role),
 not a bug to fix silently. A combo's `context_window` is the
 minimum over members with a known context; boss/code fall back to
 documented numeric defaults (131072 / 65536) when no context is
-known, because the contract's `context_window` is numeric.
+known, because the contract's `context_window` is numeric — and each
+role carries `context_window_defaulted` so a consumer can tell a
+fallback default from a stated window.
 
 ### Web UI
 
@@ -327,18 +332,27 @@ editor, usage log, costs, and an API playground. No build step, no
 framework, no Node. The admin API it calls is a small JSON surface under
 `/api/*` — deliberately **not versioned** (only the client-compat surface
 is `/v1/*`). Admin auth is `server.admin_keys` / `server.admin_key_env`
-when configured, else the inference keys; a distinct admin key is also
-accepted on the read-only `GET /v1/models` and `GET /v1/assignment`, but
-playground chat still requires an inference key. Admin errors share one
-envelope: `{"error": {"message", "type", "code"}}`.
+when configured, else the inference keys; with no keys of either kind the
+server is in open mode (no auth — a loopback/trusted-network trust zone
+only). A distinct admin key is also accepted on the read-only
+`GET /v1/models` and `GET /v1/assignment`, but playground chat still
+requires an inference key. `GET /api/assignment` serves the same
+assignment payload as `GET /v1/assignment` on the admin surface (admin
+auth, admin error envelope). Telemetry response headers
+(`x-vibe-router-cost-micros` / `-latency-ms` / `-cache` / `-provider`)
+are each duplicated under a short `x-vr-*` alias with the same value.
+Admin errors share one envelope: `{"error": {"message", "type", "code"}}`.
 
 ### Configuration
 
 - `vibe-router.toml` — providers, models, combos, error rules, auth, ports.
-  Watched for changes; hot reload without dropping in-flight requests.
+  The CLI serve loop watches the file's stamp (mtime + length + content
+  hash) and hot-reloads without dropping in-flight requests; the watcher
+  lives in `vibe-router-cli`, not in the config crate.
 - Environment variables for secrets and overrides (never write keys into TOML).
 - A small state store (SQLite via `rusqlite`) for runtime-authored data:
-  providers, combos, aliases, proxies, price rates, and usage rows.
+  providers, combos, aliases, proxies, price rates, usage rows (plus the
+  `usage_rollup` fold and the persisted `catalog_snapshot`).
   Health/cooldown state is in-memory only and resets on restart. There
   is no request-log file: usage lives in SQLite, process logs go to
   stderr via tracing (`server.log_dir` is accepted for compatibility
@@ -354,6 +368,20 @@ envelope: `{"error": {"message", "type", "code"}}`.
   New databases use incremental auto-vacuum so prunes return pages;
   existing ones keep their mode until an operator runs `VACUUM`.
 
+### Proxy auto-discovery
+
+`server.auto_discover_proxies` defaults **on**: at startup (restart-only;
+a hot reload changing it warns and keeps the built value) the server
+registers the first set host proxy variable (`HTTPS_PROXY`/`https_proxy`,
+then `HTTP_PROXY`/`http_proxy`, then `ALL_PROXY`/`all_proxy`) and probes
+the common local VPN ports `127.0.0.1:10808`, `10809`, `7890`, `2080`
+(50 ms TCP connect each), registering responders as
+`http://127.0.0.1:<port>` entries. Discovered proxies are ordinary
+`direct`-tagged pool entries: the transport's sticky selection
+(FNV-1a over the provider id / credential identifier, no tag whitelist)
+may route upstream traffic through them exactly like configured
+proxies. Set it `false` for hermetic tests or locked-down deployments.
+
 ---
 
 ## Part 3 — Project structure
@@ -366,7 +394,9 @@ vibe-router/
 ├── vibe-router.toml.example        # the one canonical example (parse-tested)
 ├── crates/
 │   ├── vibe-router-core/           # Provider trait, Model, Combo, Candidate,
-│   │                               #   error/status types, format enum.
+│   │                               #   error/status types, format enum,
+│   │                               #   canonical model identity, hardware/
+│   │                               #   runtime-profile detection.
 │   │                               #   Depends on: nothing.
 │   ├── vibe-router-config/         # TOML + env parsing, validation, error rules.
 │   │                               #   Depends on: vibe-router-core.
@@ -416,23 +446,24 @@ one crate without API changes, because module boundaries already match.
 
 | Module | Responsibility | Not responsible for |
 |---|---|---|
-| `vibe-router-core` | The vocabulary: `Provider` trait, `Model`, `ModelSpec`, `Combo`, `Candidate`, `WireFormat`, `RouterError`. Zero logic. | Any I/O, any policy. |
-| `vibe-router-config` | Load/validate TOML + env, expose typed config, watch file, emit reload events. | Interpreting config (routing reads it, config doesn't route). |
+| `vibe-router-core` | The vocabulary: `Provider` trait, `Model`, `ModelSpec`, `Combo`, `Candidate`, `WireFormat`, `RouterError` — plus two pure-logic exceptions: canonical model identity (`identity.rs`, same-model grouping keys) and hardware/runtime-profile detection (`runtime.rs`, RAM/cores/portable markers, `{{PORTABLE_ROOT}}` expansion). | Network I/O, routing policy. |
+| `vibe-router-config` | Load/validate TOML + env, expose typed config, error-classification rule engine. (The file watcher / hot-reload loop lives in `vibe-router-cli`.) | Interpreting config (routing reads it, config doesn't route); watching the file. |
 | `vibe-router-providers` | Turn config records into live `Provider` values; the OpenAI-compatible HTTP transport; connection pooling; timeouts; proxy env. | Deciding which provider to use. |
 | `vibe-router-translate` | Convert request/response between wire formats direct converter pairs (OpenAI ↔ Anthropic); SSE chunk conversion; `[DONE]` handling. | Talking to the network. |
 | `vibe-router-health` | Track per-`(provider, model)` availability: cooldown until, backoff level, rate-limit window and token count; answer "is this candidate usable now?". | Executing requests. |
 | `vibe-router-routing` | The decision path: resolve a model string to candidates, order them, apply health filter, drive retry + failover, record outcomes back into health. | HTTP, formats. |
-| `vibe-router-storage` | Persist usage rows and runtime state (providers/combos/aliases/proxies/rates); expose aggregates and cost breakdowns. | Anything on the request path except a final write. |
+| `vibe-router-storage` | Persist usage rows and runtime state (providers/combos/aliases/proxies/rates/catalog_snapshot); expose aggregates and cost breakdowns. | Anything on the request path except a final write. |
 | `vibe-router-server` | HTTP surface: compat routes, admin API, SSE plumbing, auth middleware, embedded static UI, graceful shutdown. | Policy decisions (delegates to routing). |
-| `vibe-router-cache` | Bounded LRU prompt/stream cache; SHA-256 keys over every response-shaping field. | Routing or persistence. |
+| `vibe-router-cache` | Bounded LRU prompt/stream cache; SHA-256 keys over the effective model id + whole request body minus the non-shaping denylist (`user`, `metadata`, `store`, `safety_identifier`, `prompt_cache_key`, `stream`, `_vibe_retry`). | Routing or persistence. |
 | `vibe-router-ui` | Static bundle. | Nothing server-side. |
-| `vibe-router-cli` | Subcommands: `serve`, `config validate`, `providers`, `models`, `combos`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`. | Business logic. |
+| `vibe-router-cli` | Subcommands: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`; the serve loop's background tasks (config watcher/hot reload, discovery, catalog sync). | Business logic. |
 
 ### The contract that keeps it clean
 
 `vibe-router-routing` consumes the `ModelRegistry` trait from
 `vibe-router-core` (implemented by the `vibe-router-providers` registry)
-and the concrete health tracker from `vibe-router-health`:
+and the `HealthView` trait from `vibe-router-health` (implemented by the
+concrete `HealthState`, plus a `NoopHealth` for tests):
 
 ```rust
 // vibe-router-core
@@ -442,14 +473,17 @@ pub trait ModelRegistry: Send + Sync {
     fn measured_stats(&self, model: &str) -> Option<MeasuredStats> { None }
 }
 
-// vibe-router-health (concrete tracker, no trait)
-impl HealthTracker {
-    pub fn peek(&self, model: &str) -> Usability;    // no state change
-    pub fn reserve(&self, model: &str) -> Usability; // claim RPM slot / canary
+// vibe-router-health
+pub trait HealthView: Send + Sync {
+    fn peek(&self, candidate: &Candidate) -> Usability;    // no state change
+    fn reserve(&self, candidate: &Candidate) -> Usability; // claim RPM slot / canary
+    fn record(&self, candidate: &Candidate, outcome: Outcome);
+    // + claim/refund/charge variants with no-op defaults
 }
+impl HealthView for HealthState { /* the concrete tracker */ }
 ```
 
-`vibe-router-server` wires the concrete registry and health tracker into
+`vibe-router-server` wires the concrete registry and `HealthState` into
 the routing driver at startup.
 
 ---
@@ -486,8 +520,8 @@ the routing driver at startup.
 - Structured logging (tracing) to stderr; usage in SQLite (no request-log file)
 - Usage logging (prompt/completion tokens, model, latency, status, cost)
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
-- CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`
-- Graceful shutdown; single static binary
+- CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; ~10.2 MB stripped x86_64 as measured, ~16 MB live RSS)
 
 ### Explicitly postponed (and why)
 
@@ -498,7 +532,7 @@ noted as such; the rest remain future work.
 |---|---|
 | Anthropic `/v1/messages` (in **and** out) | **Implemented.** Full bidirectional tool use, streaming tool calls, and vision; native Anthropic upstreams via configured `format`. |
 | Gemini, Responses-API formats | Later. Translation surface is large; the converter-pair seam is ready. |
-| Key-pool strategies (`round-robin` / `least-loaded` / `weighted`) | **Implemented.** Per-provider multi-key pools with 429 backoff and 401/403 auth-fault retirement. |
+| Key-pool strategies (`round-robin` / `least-loaded` / `weighted`) | **Implemented**, with a caveat: `weighted` is selectable but every key is built with weight 1 and no config/API surface sets per-key weights yet, so it currently behaves as round-robin. Per-provider multi-key pools with 429 backoff and 401/403 auth-fault retirement. |
 | Combo-level `round-robin` / `sticky` / `fusion` strategies | Later. `fallback` covers the value proposition. Opt-in measured-latency ordering (`server.combo_latency_ordering`, default off; ≥5 success samples, unmeasured keep relative order, never drops; stats fed every 60s in the background while ordering or auto-combos is enabled and expire after 2h unrefreshed) is implemented as ordering only, not a strategy. |
 | Multi-account pools per provider | **Implemented.** See key-pool strategies above. |
 | Cost tracking (micro-dollar pricing) | **Implemented.** Per-request cost from a persisted rate table; cost breakdowns and p50/p95/p99 latency. |
@@ -609,8 +643,8 @@ auto combo" just forks it into a manual one.
 | Provider discovery | background reconciliation into the registry (`vibe-router-providers::discovery`) | Nothing |
 | Catalog sync | Background task + snapshot reads in the registry | Nothing |
 | Auto combos | pure generator over registry entries (`vibe-router-providers::auto`) | Nothing |
-| New routing strategy | `SelectionPolicy` impl | `vibe-router-routing` gains a policy enum |
-| Explicit health probe | probe writer feeding the health tracker | Nothing |
+| New routing strategy | `ComboStrategy` variant (`vibe-router-core`) + ordering/selection in the `vibe-router-routing` driver | Core gains a variant; routing gains the selection logic (no separate policy trait exists) |
+| Explicit health probe | probe writer feeding `HealthState` | Nothing |
 | New wire format | converter pair in `vibe-router-translate` | Nothing |
 | Custom provider behaviour | small crate impl'ing `Provider` | Nothing |
 

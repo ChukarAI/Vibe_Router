@@ -10,26 +10,26 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
 
 ## Key Features
 
-- **Single Lightweight Binary**: Compiled to a ~8.5–9.5 MB standalone executable (≈8.5 MB on x86_64 Linux, ≈9.5 MB on Windows MSVC). No Node.js runtime, no Python, no external database dependencies.
-- **Tiny Memory Footprint**: Single-digit-MB RSS at idle in our local deployment (measure on your own workload; cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB.
+- **Single Lightweight Binary**: One executable, ~10.2 MB stripped on x86_64 Linux as measured on the current release build (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Tiny Memory Footprint**: ~16 MB RSS in our live local deployment (measure on your own workload; cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB.
 - **Hardware-Aware Adaptive Runtime**:
-  - **Disk-First VPS Mode**: Minimizes RSS footprint (< 30 MB) and restricts cache to 4 MB for small $5/mo VPS instances.
+  - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MB with the measured ~16 MB baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with periodic crash-safe atomic flush back to disk, providing zero flash wear on USB drives.
   - **Drive-Letter Independence**: Normalizes paths with `{{PORTABLE_ROOT}}` so changing USB drive letters on Windows never breaks the configuration.
 - **Universal Client Compatibility**:
   - **OpenAI Compatible**: OpenAI-compatible endpoint for the OpenAI SDK and tools that speak the OpenAI chat API (Cursor, Cline, OpenCode, local agents) at `http://localhost:20128/v1`.
   - **Claude Code (`/v1/messages`)**: Native Anthropic protocol adapter supporting both JSON completions and real-time SSE streaming. Run `vibe-router env claude-code` to connect Claude CLI in seconds.
 - **Native `Vibe-Link` Synergy Protocol (with Vibe Assembly)**:
-  - Telemetry response headers: `X-Vibe-Router-Cost-Micros`, `X-Vibe-Router-Latency-Ms`, `X-Vibe-Router-Cache`, and `X-Vibe-Router-Provider`.
+  - Telemetry response headers: `X-Vibe-Router-Cost-Micros`, `X-Vibe-Router-Latency-Ms`, `X-Vibe-Router-Cache`, and `X-Vibe-Router-Provider`, each also sent under a short alias (`x-vr-cost-micros`, `x-vr-latency-ms`, `x-vr-cache`, `x-vr-provider`) with the same value.
   - Inbound role tracking (`X-Vibe-Role: boss | code | debug | judge | chat | hermes`) with per-role token & spend accounting.
   - **Judge Retry Bypass (`X-Vibe-Retry: 1`)**: Bypasses the cache and rotates to the next healthy candidate in the chain so code rejected by evaluation judges is retried on an alternative model.
 - **Multi-Key Pool Rotation, 429 Backoff & Auth-Fault Retirement**:
-  - Supports `RoundRobin`, `LeastLoaded`, and `Weighted` selection strategies across multiple API keys per provider.
+  - Supports `RoundRobin`, `LeastLoaded`, and `Weighted` selection strategies across multiple API keys per provider. Honesty note: `Weighted` is selectable (`key_strategy = "weighted"`) but currently a no-op — every key is built with weight 1 and there is no config/API surface to set per-key weights yet, so it behaves exactly as round-robin until that surface exists.
   - Upstream 429 rate-limit responses trigger automatic exponential backoff cooldowns and instantly retry the next available healthy key transparently.
   - A 401/403 on a pooled key is treated as a *key* fault, not a request fault: that key is retired for a long auth cooldown (`auth.auth_cooldown_ms`, default 30 minutes, cleared on successful use or config reload) and the request rotates to the next healthy key — on both non-streaming and streaming paths. Only when every key is exhausted does the last 401/403 surface, unchanged and without a candidate-level cooldown wait.
   - Request-scoped errors (400/404/422 and validation failures) fail fast: they neither rotate keys nor retry.
 - **High-Capacity In-Memory Prompt & Stream Cache**:
-  - Bounded LRU cache (256 MB default; profile-tuned) hashing the full response-shaping surface — `model`, `messages`, `tools`, `tool_choice`, `temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`, `n`, penalties, `response_format`, `logit_bias`, `reasoning_effort`, `verbosity`, `reasoning`, `logprobs`, `top_logprobs`, `parallel_tool_calls` (absent fields hash differently from explicit `null`) — via SHA-256; cache hits skip the upstream call entirely.
+  - Bounded LRU cache (256 MB default; profile-tuned). The key is a SHA-256 over the effective model id plus the **whole request body** (canonicalised, so field order does not matter; absent fields hash differently from explicit `null`) minus a small denylist of non-response-shaping fields — `user`, `metadata`, `store`, `safety_identifier`, `prompt_cache_key`, `stream` (streaming and non-streaming entries live in separate maps; `stream_options` stays in the key), and the router-internal `_vibe_retry`. Anything else forwarded upstream, including fields this build does not know about, keys the entry, so an unknown field costs a miss, never a wrong replay. Cache hits skip the upstream call entirely.
   - Opt-in stream caching (`cache.stream_cache`) buffers and replays only cleanly completed SSE streams — truncated, over-cap, or errored streams are never cached; cache hits are recorded as zero-cost usage rows.
 - **Virtual Model Aliasing**:
   - Map arbitrary model names (e.g., `gpt-4o`, `claude-3-7-sonnet`) to underlying combos or provider targets via REST, CLI, or Web UI.
@@ -40,13 +40,14 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
 - **Remote Catalog Sync & Auto-Combo (`daily-free`)**:
   - Point `server.remote_catalog_url` at Vibe Radar's `docs/catalog.json`; the router refreshes it every `server.remote_catalog_interval_secs` (default 900s, 30s floor) on a bounded 15s / 2 MB budget.
   - Both the legacy `providers` + `daily_free_chain` shape and Radar-native `generated_at` + `provider_models` + `keyless_endpoints` shape are accepted, including mixed documents.
-  - Advertised models overlay existing providers **without touching configured endpoints or credentials**. Radar `provider_models` only augment an existing `openrouter`; tool-capable models lead its `daily-free` candidates.
+  - Advertised models overlay existing providers **without touching configured endpoints or credentials**. Radar `provider_models` only augment an existing `openrouter`. The whole `daily-free` chain (legacy chain + OpenRouter models + keyless + auto-registered catalog models, deduplicated) is then ranked globally: stated tier first (strong → weak, unknown last), then stated quality score, then tool support (known tool-capable, then unknown, then known-incapable), then feed order.
   - Public keyless endpoints become anonymous passthrough `radar-<kebab-name>` OpenAI providers; new catalog-only providers and keyless endpoints are SSRF-guarded. Candidates are deduplicated in feed order, and stale providers/overlays are removed on later syncs. A feed with no collections, or one generated before the last applied feed, is a sync error (fast retry), never a silent rollback; redirects from the feed host are not followed. The applied catalog persists as a snapshot in the local database and replays at startup before the first fetch (only while the feed URL still matches), so a restart does not start nearly empty while the mirror is down.
 - **Circuit Breakers & Health Probes**:
   - Per-provider circuit breaker automatically trips to `OPEN` after repeated 5xx errors or timeouts, transitions to `HALF_OPEN` for probing, and resets to `CLOSED` on success.
 - **Tagged Proxy Pools & Cloudflare Worker Relay**:
   - Support proxy tier tags (`cf-worker`, `datacenter`, `residential`, `direct`).
   - Deterministic 64-bit FNV-1a sticky IP affinity ensures an API key consistently uses the same proxy to avoid anti-fraud bans.
+  - **Proxy auto-discovery is on by default** (`server.auto_discover_proxies = true`): at startup the router registers the first set host proxy environment variable (`HTTPS_PROXY`/`https_proxy`, then `HTTP_PROXY`/`http_proxy`, then `ALL_PROXY`/`all_proxy`) and probes the common local VPN ports `127.0.0.1:10808`, `10809`, `7890`, and `2080` (50 ms TCP connect each), registering any that answer as `http://127.0.0.1:<port>` proxies. Discovered proxies join the same sticky pool as configured ones, so upstream traffic may route through your env/VPN proxy without any explicit proxy config — set `server.auto_discover_proxies = false` for hermetic or locked-down deployments. The setting is restart-only; a hot reload that changes it warns and keeps the built value.
   - Built-in Cloudflare Worker reverse-proxy script (`vibe-router relay worker-script`); it fails closed until you set its `RELAY_SECRET` Worker secret and export the same value as `VIBE_ROUTER_RELAY_SECRET` — never deploy it unauthenticated.
 - **Interactive Terminal UI & MCP Server**:
   - `vibe-router tui` (or `top`): Live terminal dashboard displaying RAM profile, storage, request totals, spend, latencies, config-file providers (labelled config-only), and aliases. Width-aware, `--json` honored, `--interval` minimum 1s.
@@ -55,14 +56,14 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - Vanilla HTML/CSS/JavaScript interface embedded via `rust-embed` with industrial yellow branding (`#F5B800`; theme follows your OS light/dark preference by default, with a persisted toggle in the header), live token counters (distinguishing reported vs. estimated), USD cost & p50/p95/p99 latency metrics, combo editor, and API playground.
   - Session-key authenticated: the dashboard stores the admin key in `sessionStorage` and sends it as `Authorization: Bearer` on every `/api/*` call. All dynamic values are rendered with safe DOM APIs (no `innerHTML` interpolation) under a strict Content-Security-Policy.
 - **Hardened Admin Boundary**:
-  - Every `/api/*` route requires an admin key: set `server.admin_keys` / `server.admin_key_env` for a dashboard key distinct from the inference keys (`server.api_keys` / `server.api_key_env`); when no admin keys are configured, admin routes fall back to the inference keys. A distinct admin key is also accepted on the read-only `GET /v1/models` and `GET /v1/assignment`, but cannot spend inference quota — chat/messages and the dashboard playground still require an inference key. State-mutating requests must carry `Content-Type: application/json` or `X-Vibe-Admin: 1` (CSRF guard). Hot reload never silently opens a keyed server: removing all keys on a non-loopback bind is refused (previous config keeps serving; restart to open deliberately), and lesser downgrades warn loudly. Streaming responses emit an SSE keep-alive comment every 15s of upstream silence and carry `X-Accel-Buffering: no`, so proxies do not kill or buffer long-thinking streams.
+  - Every `/api/*` route sits behind the admin auth check: set `server.admin_keys` / `server.admin_key_env` for a dashboard key distinct from the inference keys (`server.api_keys` / `server.api_key_env`); when no admin keys are configured, admin routes fall back to the inference keys; and when **no keys of either kind are configured the server is in open mode — no auth at all**, which is a loopback/trusted-network trust zone only, never expose it beyond that. A distinct admin key is also accepted on the read-only `GET /v1/models` and `GET /v1/assignment`, but cannot spend inference quota — chat/messages and the dashboard playground still require an inference key. `GET /api/assignment` serves the same assignment payload on the admin surface (admin key, or the inference-key fallback when no admin keys are set; admin error envelope), while `GET /v1/assignment` accepts either key kind. State-mutating requests must carry `Content-Type: application/json` or `X-Vibe-Admin: 1` (CSRF guard). Hot reload never silently opens a keyed server: removing all keys on a non-loopback bind is refused (previous config keeps serving; restart to open deliberately), and lesser downgrades warn loudly. Streaming responses emit an SSE keep-alive comment every 15s of upstream silence and carry `X-Accel-Buffering: no`, so proxies do not kill or buffer long-thinking streams.
   - Runtime-created providers cannot use `env:`/`file:` secret references or shadow config-file provider IDs, and their `base_url`/proxy URLs are SSRF-guarded (loopback, link-local, and RFC1918 targets blocked unless `server.allow_local_upstreams = true`).
 - **Budgets, Ordering & Stated Model Metadata**:
   - `limits.daily_budget_micros` caps daily spend (UTC day, micro-dollars): once reached, routing restricts to known-free models or fails `429 daily_budget_exceeded`. Per-model requests-per-minute limits live under `limits.rate_limits."provider/model"` (the only rate-limit scope implemented).
   - `server.auto_combos` (default on) generates same-model combos across providers; `server.combo_latency_ordering` (opt-in) orders combo candidates by measured p50 latency. `strategy.stream_total_timeout_ms` optionally caps one stream's total lifetime. `strategy.stream_early_commit_ms` (opt-in, off by default) commits a streaming response to `200` SSE with keep-alives when routing outlives the grace period, trading exact terminal status codes (failures after commit arrive as in-stream error frames; the usage row keeps the real status) for bounded time-to-first-byte behind header-timeout proxies. `strategy.max_blocked_wait_ms` (default 2000) caps how long a request sleeps when every candidate is cooling down / rate-limited: a reopen inside the cap waits and retries, beyond it the request fails fast with 429/503 + `Retry-After` (0 = never wait).
-  - Per-model stated metadata — `supports_vision`, `supports_tools`, `effort_levels`, `free`, `price_micros`, `tier`, `quality_score`, `quality_source` — is advertised on `GET /v1/models`; omitted means unknown, never guessed from the model id. Only an explicit `supports_vision = false` lets the capability filter skip a model for image requests.
+  - Per-model stated metadata — `supports_vision`, `supports_tools`, `free`, `price_micros`, `tier`, `quality_score`, `quality_source` — is advertised on `GET /v1/models` (`null` when unknown, never guessed from the model id), together with live `rpm_used` / `rpm_limit` / `rpm_reset_after_ms` (ms until the RPM window resets; `null` when no finite limit's window is running). `effort_levels` is the exception to the always-present shape: it is **absent when unknown** and present (possibly `[]`, known to accept no explicit effort) only when declared. Only an explicit `supports_vision = false` lets the capability filter skip a model for image requests. On `GET /v1/assignment` / `GET /api/assignment`, each role's `context_window_defaulted` flags whether `context_window` is a documented boss/code fallback default rather than a known model window.
 - **Unified Storage**:
-  - Relative `storage.sqlite_path` and `file:` secret references resolve against the config file's directory, not the process working directory, so MCP/TUI/CLI launches from elsewhere open the same database as the server. A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`, `usage_rollup`), so every request is recorded exactly once and priced by tier: a persisted operator rate (`POST /api/rates`, `vibe-router rates set|unset`; zero states free), then a declared `price_micros` (config/catalog/runtime, in-memory only — never seeded into the rates table), then an embedded frontier estimate. `GET /api/rates` / `vibe-router rates list` shows which tier prices each model, with frontier estimates flagged (`~frontier-estimate`) because they also gate the daily budget; they are never advertised as a stated price on `GET /v1/models`. Raw usage rows fold into the per-day rollup after `storage.usage_retention_days` (default 90; `0` keeps forever), keeping aggregates exact without unbounded growth.
+  - Relative `storage.sqlite_path` and `file:` secret references resolve against the config file's directory, not the process working directory, so MCP/TUI/CLI launches from elsewhere open the same database as the server. A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`, `usage_rollup`, `catalog_snapshot`), so every request is recorded exactly once and priced by tier: a persisted operator rate (`POST /api/rates`, `vibe-router rates set|unset`; zero states free), then a declared `price_micros` (config/catalog/runtime, in-memory only — never seeded into the rates table), then an embedded frontier estimate. `GET /api/rates` / `vibe-router rates list` shows which tier prices each model, with frontier estimates flagged (`~frontier-estimate`) because they also gate the daily budget; they are never advertised as a stated price on `GET /v1/models`. Raw usage rows fold into the per-day rollup after `storage.usage_retention_days` (default 90; `0` keeps forever), keeping aggregates exact without unbounded growth.
 
 ---
 
@@ -282,6 +283,11 @@ Both features are configured under `[server]` and are off-the-shelf optional:
 # Discover Vibe Local worker nodes on this PC and the LAN (UDP 20131 + HTTP 20129).
 auto_discover_local = true
 
+# Register host env proxies ($HTTPS_PROXY/$HTTP_PROXY/$ALL_PROXY, first set
+# wins) and probe local VPN ports 10808/10809/7890/2080 at startup.
+# Default true; set false for hermetic/locked-down deployments. Restart-only.
+# auto_discover_proxies = true
+
 # Sync Vibe_Radar's docs/catalog.json and auto-build "daily-free" (alias "free").
 # Disabled by default; both legacy and Radar-native feed shapes are accepted.
 # remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
@@ -330,13 +336,15 @@ remote_catalog_interval_secs = 900   # 15 minutes; clamped to a 30s floor
 
   Existing providers keep their configured endpoint and credentials. `provider_models`
   are overlaid only when `openrouter` is already configured; they never create an
-  anonymous OpenRouter provider. Tool-capable entries are ordered first within the
-  OpenRouter group. Keyless endpoint names become deterministic `radar-<kebab-name>`
-  ids; `/v1` URLs gain `/chat/completions`, while direct endpoints are preserved.
-  New providers must use a public `http(s)` host (loopback, link-local, and RFC1918
-  targets are rejected). Legacy chain entries, OpenRouter models, and keyless models
-  are combined in that order, deduplicated, filtered to resolvable targets, and
-  upserted as `daily-free` (alias `free` when unset).
+  anonymous OpenRouter provider. Keyless endpoint names become deterministic
+  `radar-<kebab-name>` ids; `/v1` URLs gain `/chat/completions`, while direct
+  endpoints are preserved. New providers must use a public `http(s)` host
+  (loopback, link-local, and RFC1918 targets are rejected). Legacy chain entries,
+  OpenRouter models, keyless models, and auto-registered catalog models are
+  combined in that feed order, deduplicated, filtered to resolvable targets, then
+  ranked globally — stated tier, then stated quality score, then tool support
+  (known tool-capable first), then feed order — and upserted as `daily-free`
+  (alias `free` when unset).
 
 ---
 
@@ -375,7 +383,7 @@ cargo fmt --all -- --check
 cargo build --release --workspace
 ```
 
-Integration tests use an in-process TCP mock upstream (real HTTP sockets, chunked SSE streaming, timeouts, disconnects, failover chains, rate limits, error classification) and need no live accounts; a small number of SSRF-guard tests resolve real hostnames, so the suite is not fully offline-hermetic.
+On Windows under Git-Bash, `source scripts/env.sh` first: it puts cargo and the MSVC linker (ahead of Git's coreutils `link.exe`) plus the Windows SDK `LIB`/`INCLUDE` on the environment. Integration tests use an in-process TCP mock upstream (real HTTP sockets, chunked SSE streaming, timeouts, disconnects, failover chains, rate limits, error classification) and need no live accounts; a small number of SSRF-guard tests resolve real hostnames, so the suite is not fully offline-hermetic.
 
 ---
 

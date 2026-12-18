@@ -3,6 +3,9 @@
 Thanks for helping with Vibe Router (pre-1.0).
 
 - Build: Rust 1.85+ and a C linker. `cargo build --release`.
+  On Windows under Git-Bash, `source scripts/env.sh` before any cargo
+  command (cargo + MSVC linker ahead of Git's `link.exe`, Windows SDK
+  `LIB`/`INCLUDE`).
 - Gates before submitting: `cargo fmt --check`,
   `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
   `cargo test --workspace --all-features --no-fail-fast`.

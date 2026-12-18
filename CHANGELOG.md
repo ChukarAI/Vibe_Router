@@ -6,6 +6,26 @@ such change is called out below.
 
 ## Unreleased
 
+- **Opt-in stream early-commit** (`strategy.stream_early_commit_ms`,
+  off by default): routing that outlives the grace period commits the
+  streaming response to `200` SSE with keep-alives while failover
+  continues, bounding time-to-first-byte behind header-timeout
+  proxies. Terminal failures after commit arrive as in-stream error
+  frames (no `[DONE]`), telemetry headers are omitted, and the usage
+  row keeps the real terminal status.
+- **Error-envelope completeness:** every surface answers its own JSON
+  error envelope (OpenAI / Anthropic / admin) — including wrong-method
+  and unknown-path verdicts — instead of framework plain text, and a
+  daily-budget `429` carries `Retry-After` to the next UTC midnight.
+  The canonical example config was brought to parity with the schema.
+- RPM accounting is per actual send: same-candidate retries and
+  multi-key rotation each book a slot and stop when the window is
+  full; reserve slots refund until a send contacts an upstream.
+  `GET /v1/models` reports `rpm_used` as a number for concrete models
+  (0 when untracked) with additive `rpm_reset_after_ms`, and ordering
+  evidence floors (5 samples; latency needs 5 successes) gate
+  auto-combo/latency ordering.
+
 - **Behavior change (hardening):** pricing rates are capped at
   1,000,000,000,000 micro-dollars per 1M tokens ($1M per 1M
   tokens) at the admin API, the CLI, and storage — an unbounded

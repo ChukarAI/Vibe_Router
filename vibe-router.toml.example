@@ -40,8 +40,11 @@ api_keys = []
 # admin surface. Providers declared in this file are always trusted,
 # so the local Ollama / Vibe-Local entries below work either way.
 allow_local_upstreams = false
-# Auto-discover host environment proxies and local VPN ports at startup.
-# Built-in default is true; disabled here so the example never probes.
+# Auto-discover host environment proxies and local VPN ports at startup:
+# registers the first set of $HTTPS_PROXY/$HTTP_PROXY/$ALL_PROXY (either
+# case) and probes 127.0.0.1:10808/10809/7890/2080, joining any responders
+# to the sticky proxy pool. Built-in default is true; disabled here so
+# the example never probes. Restart-only (hot reload warns, keeps built).
 auto_discover_proxies = false
 # Auto-discover local "Vibe Local" worker nodes (this PC + LAN pocket
 # workers). Scans UDP 20131 (loopback + broadcast) and falls back to
@@ -77,7 +80,8 @@ auto_combos = true
 
 [storage]
 # SQLite database for usage metrics and runtime-authored state
-# (providers, combos, aliases, proxies, rates). Usage lives here;
+# (providers, combos, aliases, proxies, rates, catalog_snapshot).
+# Usage lives here;
 # process logs go to stderr. An empty path "" uses an in-memory store
 # (nothing persists across restarts).
 sqlite_path = "vibe-router.db"
@@ -178,6 +182,8 @@ delay_ms = 2000
 # secret (single env:/file:/literal, "" = no auth), secrets and api_keys
 # (extra rotation keys), strategy ("round-robin" default, "least-loaded",
 # or "weighted"), auth_cooldown_ms (key cooldown after 401/403).
+# NOTE: "weighted" is currently a no-op — all keys get weight 1 and no
+# config surface sets per-key weights yet, so it behaves as round-robin.
 # Provider-level api_keys / key_strategy are extras merged over auth's.
 # ============================================================================
 
