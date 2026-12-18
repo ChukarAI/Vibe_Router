@@ -49,8 +49,8 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - Deterministic 64-bit FNV-1a sticky IP affinity ensures an API key consistently uses the same proxy to avoid anti-fraud bans.
   - Built-in Cloudflare Worker reverse-proxy script (`vibe-router relay worker-script`); it fails closed until you set its `RELAY_SECRET` Worker secret and export the same value as `VIBE_ROUTER_RELAY_SECRET` — never deploy it unauthenticated.
 - **Interactive Terminal UI & MCP Server**:
-  - `vibe-router tui` (or `top`): Live terminal dashboard displaying RAM profile, storage, request totals, spend, latencies, configured providers, and aliases.
-  - `vibe-router mcp`: Built-in stdio Model Context Protocol (MCP) server exposing tools to external AI assistants (`vibe_router_status`, `vibe_router_costs`, `vibe_router_health`, `vibe_router_set_alias`, `vibe_router_add_proxy`).
+  - `vibe-router tui` (or `top`): Live terminal dashboard displaying RAM profile, storage, request totals, spend, latencies, config-file providers (labelled config-only), and aliases. Width-aware, `--json` honored, `--interval` minimum 1s.
+  - `vibe-router mcp`: Built-in stdio Model Context Protocol (MCP) server exposing tools to external AI assistants (`vibe_router_status`, `vibe_router_costs`, `vibe_router_health` — config-file providers only, no live health state in the stdio process — `vibe_router_set_alias`, `vibe_router_add_proxy`).
 - **Embedded Web Dashboard**:
   - Vanilla HTML/CSS/JavaScript interface embedded via `rust-embed` with industrial dark/yellow branding (`#F5B800`), live token counters (distinguishing reported vs. estimated), USD cost & p50/p95/p99 latency metrics, combo editor, and API playground.
   - Session-key authenticated: the dashboard stores the admin key in `sessionStorage` and sends it as `Authorization: Bearer` on every `/api/*` call. All dynamic values are rendered with safe DOM APIs (no `innerHTML` interpolation) under a strict Content-Security-Policy.
@@ -62,7 +62,7 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - `server.auto_combos` (default on) generates same-model combos across providers; `server.combo_latency_ordering` (opt-in) orders combo candidates by measured p50 latency. `strategy.stream_total_timeout_ms` optionally caps one stream's total lifetime.
   - Per-model stated metadata — `supports_vision`, `supports_tools`, `effort_levels`, `free`, `price_micros`, `tier`, `quality_score`, `quality_source` — is advertised on `GET /v1/models`; omitted means unknown, never guessed from the model id. Only an explicit `supports_vision = false` lets the capability filter skip a model for image requests.
 - **Unified Storage**:
-  - Relative `storage.sqlite_path` and `file:` secret references resolve against the config file's directory, not the process working directory, so MCP/TUI/CLI launches from elsewhere open the same database as the server. A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`, `usage_rollup`), so every request is recorded exactly once and priced from one persisted rate table. Raw usage rows fold into the per-day rollup after `storage.usage_retention_days` (default 90; `0` keeps forever), keeping aggregates exact without unbounded growth.
+  - Relative `storage.sqlite_path` and `file:` secret references resolve against the config file's directory, not the process working directory, so MCP/TUI/CLI launches from elsewhere open the same database as the server. A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`, `usage_rollup`), so every request is recorded exactly once and priced by tier: a persisted operator rate (`POST /api/rates`, `vibe-router rates set|unset`; zero states free), then a declared `price_micros` (config/catalog/runtime, in-memory only — never seeded into the rates table), then an embedded frontier estimate. `GET /api/rates` / `vibe-router rates list` shows which tier prices each model, with frontier estimates flagged (`~frontier-estimate`) because they also gate the daily budget; they are never advertised as a stated price on `GET /v1/models`. Raw usage rows fold into the per-day rollup after `storage.usage_retention_days` (default 90; `0` keeps forever), keeping aggregates exact without unbounded growth.
 
 ---
 
@@ -313,8 +313,10 @@ Commands:
   serve      Start the OpenAI/Anthropic proxy server and dashboard (default)
   config     Inspect and validate configuration (e.g., config validate)
   providers  Inspect upstream providers and manage key pools
-  models     List all addressable models, combos, and aliases
-  combos     List configured combos and fallback chains
+  models     List addressable models (live server first via --endpoint/config;
+             labelled config-only fallback without runtime/catalog/alias entries)
+  combos     List combos with origin/auto/shadowed (live first, same fallback)
+  rates      Inspect/set/unset persisted pricing rates (list, set, unset)
   status     Display usage and storage status
   costs      Display USD cost breakdown and latency metrics (p50/p95/p99)
   alias      Manage virtual model aliases (set, list)

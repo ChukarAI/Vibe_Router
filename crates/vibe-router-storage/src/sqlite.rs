@@ -503,6 +503,13 @@ impl SqliteStore {
         *self.declared_rates.write() = Arc::new(rates);
     }
 
+    /// The declared-price map pricing currently sees, for the
+    /// admin rates view: the same snapshot `price` reads, so the
+    /// view cannot drift from what a request would be charged.
+    pub fn declared_rates_snapshot(&self) -> HashMap<String, Rates> {
+        (**self.declared_rates.read()).clone()
+    }
+
     /// Explicitly persisted rates only, from the in-memory cache.
     /// This is the advertising source: declared prices already ride
     /// the registry listing, and embedded defaults are
@@ -1306,6 +1313,30 @@ impl StorageBackend for SqliteStore {
         Ok(())
     }
 
+    async fn delete_rate(&self, model: &str) -> BackendResult<bool> {
+        // Same write-through discipline as `set_rate`: cache lock
+        // held across the DB delete so a concurrent set/delete
+        // cannot leave the cache pricing a rate the table dropped
+        // (or vice versa).
+        let mut cache = self.persisted_rates.write();
+        let changed = {
+            let conn = self.conn.lock();
+            conn.execute(
+                "DELETE FROM rates WHERE model = ?1",
+                rusqlite::params![model],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?
+        };
+        if changed > 0 {
+            let mut map = (**cache).clone();
+            map.remove(model);
+            *cache = Arc::new(map);
+            drop(cache);
+            self.mark_dirty();
+        }
+        Ok(changed > 0)
+    }
+
     async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
         Ok((*self.persisted_rates_snapshot()).clone())
     }
@@ -1330,8 +1361,13 @@ impl StorageBackend for SqliteStore {
 /// unmatched and daily spend at zero. Bare served ids (older rows,
 /// direct seeding) qualify through the provider instead.
 fn price_keys(record: &UsageRecord) -> Vec<String> {
-    let served = record.served_model.as_str();
-    let provider = record.provider.as_str();
+    price_keys_for(&record.provider, &record.served_model)
+}
+
+/// [`price_keys`] for a bare `(provider, served_model)` pair, so
+/// the admin rates view matches keys exactly the way pricing
+/// does instead of re-deriving a near-copy that can drift.
+pub fn price_keys_for(provider: &str, served: &str) -> Vec<String> {
     // The upstream model id: served with its provider prefix stripped
     // when present, else with any leading segment stripped, else the
     // bare id itself.
@@ -1371,6 +1407,15 @@ fn price_keys(record: &UsageRecord) -> Vec<String> {
 /// Embedded frontier defaults, built once. Bare-name keys only; they
 /// estimate cost when nothing was stated, and lose to any stated
 /// price (persisted or declared).
+/// The embedded frontier estimate matching `keys` (from
+/// [`price_keys_for`]), if any: the same lookup `price` falls
+/// back to, exposed so the admin rates view can flag estimates
+/// that gate the daily budget instead of hiding them.
+pub fn frontier_rate_for_keys(keys: &[String]) -> Option<Rates> {
+    keys.iter()
+        .find_map(|key| frontier_rates().get(key).copied())
+}
+
 fn frontier_rates() -> &'static HashMap<String, Rates> {
     static FRONTIER: std::sync::OnceLock<HashMap<String, Rates>> = std::sync::OnceLock::new();
     FRONTIER.get_or_init(|| Rates::default_frontier_rates().into_iter().collect())
@@ -2618,6 +2663,45 @@ mod tests {
             reopened.get_rates().await.unwrap()["paid/m"],
             rate(4_000_000)
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn delete_rate_round_trips_and_cache_stays_coherent() {
+        let (path, dir) = temp_db("rates-delete");
+        let store = SqliteStore::open(&path).await.unwrap();
+        store.set_declared_rates(HashMap::from([("paid/m".to_string(), rate(2_000_000))]));
+        store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+        assert_eq!(
+            store
+                .record_usage(&priced_record("paid", "paid/m"))
+                .await
+                .unwrap(),
+            1_000_000,
+            "persisted rate wins while present"
+        );
+        assert!(store.delete_rate("paid/m").await.unwrap());
+        assert!(
+            store.get_rates().await.unwrap().is_empty(),
+            "cache drops the deleted rate immediately"
+        );
+        assert_eq!(
+            store
+                .record_usage(&priced_record("paid", "paid/m"))
+                .await
+                .unwrap(),
+            2_000_000,
+            "pricing falls back to the declared tier after delete"
+        );
+        assert!(
+            !store.delete_rate("paid/m").await.unwrap(),
+            "second delete finds nothing"
+        );
+        store.flush().await;
+        drop(store);
+        // The delete is durable: reopening does not resurrect it.
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert!(reopened.get_rates().await.unwrap().is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 

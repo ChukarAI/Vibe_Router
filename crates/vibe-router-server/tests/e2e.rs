@@ -824,6 +824,168 @@ async fn combo_editor_round_trip_via_api() {
 }
 
 #[tokio::test]
+async fn rates_surface_tiers_and_round_trip_via_api() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    // bad/gpt-4o: no stated price — frontier estimate only.
+    cfg.providers[0].models[0].id = "gpt-4o".into();
+    // good/m: declared price.
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 100,
+        completion: 200,
+    });
+    // plain/m: nothing stated, no frontier name — unpriced.
+    cfg.providers.push(provider("plain", &mock.url()));
+    cfg.combos[0].models = vec!["bad/gpt-4o".into(), "good/m".into()];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.router.combos = cfg.combos.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let rates = |v: &serde_json::Value, id: &str| {
+        v["rates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("rate row {id} missing from {v}"))
+            .clone()
+    };
+    let get_rates = || async {
+        c.get(format!("{base}/api/rates"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let get_models = || async {
+        c.get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+
+    let v = get_rates().await;
+    assert!(
+        v["rates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != "resilient"),
+        "combos price through members, no combo row: {v}"
+    );
+    let good = rates(&v, "good/m");
+    assert_eq!(good["source"], "declared");
+    assert_eq!(good["effective"]["prompt_micros"], 100);
+    assert!(good["persisted"].is_null());
+    let frontier = rates(&v, "bad/gpt-4o");
+    assert_eq!(
+        frontier["source"], "frontier",
+        "estimate must be visible: {frontier}"
+    );
+    assert_eq!(frontier["effective"]["prompt_micros"], 2_500_000);
+    assert!(frontier["declared"].is_null());
+    let plain = rates(&v, "plain/m");
+    assert_eq!(plain["source"], "unpriced");
+    assert!(plain["effective"].is_null());
+
+    // Frontier estimates never advertise as a stated price.
+    let models = get_models().await;
+    assert!(model_entry(&models, "bad/gpt-4o")["price_micros"].is_null());
+    assert_eq!(
+        model_entry(&models, "good/m")["price_micros"]["prompt"],
+        100
+    );
+
+    // Unknown and combo models cannot persist a rate that never prices.
+    for model in ["ghost/m", "resilient"] {
+        let resp = c
+            .post(format!("{base}/api/rates"))
+            .json(&serde_json::json!({"model": model, "prompt_micros": 1, "completion_micros": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{model}");
+    }
+
+    // Explicit zero = stated free, wins over declared, advertises.
+    let resp = c
+        .post(format!("{base}/api/rates"))
+        .json(&serde_json::json!({"model": "good/m", "prompt_micros": 0, "completion_micros": 0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let models = get_models().await;
+    assert_eq!(model_entry(&models, "good/m")["price_micros"]["prompt"], 0);
+    assert_eq!(model_entry(&models, "good/m")["free"], true);
+    assert_eq!(rates(&get_rates().await, "good/m")["source"], "persisted");
+
+    // Bare-id keys pricing would match are accepted too.
+    let resp = c
+        .post(format!("{base}/api/rates"))
+        .json(&serde_json::json!({"model": "gpt-4o", "prompt_micros": 5, "completion_micros": 6}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        rates(&get_rates().await, "bad/gpt-4o")["source"],
+        "persisted"
+    );
+    let resp = c
+        .delete(format!("{base}/api/rates/gpt-4o"))
+        .header("X-Vibe-Admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        rates(&get_rates().await, "bad/gpt-4o")["source"],
+        "frontier"
+    );
+
+    // Delete falls back to declared; second delete is 404.
+    let resp = c
+        .delete(format!("{base}/api/rates/good/m"))
+        .header("X-Vibe-Admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_eq!(rates(&get_rates().await, "good/m")["source"], "declared");
+    let resp = c
+        .delete(format!("{base}/api/rates/good/m"))
+        .header("X-Vibe-Admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+
+    // Health metadata disambiguates an empty tracked set.
+    let health: serde_json::Value = c
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        health["tracked_models"].as_u64().unwrap(),
+        health["models"].as_array().unwrap().len() as u64
+    );
+    assert!(health["registry_models"].as_u64().unwrap() >= 3, "{health}");
+    assert!(health["started_at_unix"].as_u64().unwrap() > 0);
+    assert!(health["uptime_secs"].is_u64());
+}
+
+#[tokio::test]
 async fn provider_editor_round_trip_via_api() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     // Runtime-authored providers targeting the loopback mock require the

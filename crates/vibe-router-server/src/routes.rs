@@ -1112,10 +1112,12 @@ pub async fn models(
         .iter_mut()
         .filter(|m| m.owned_by != "combo" && m.owned_by != "alias")
     {
-        let upstream_id = info.id.split_once('/').map(|(_, m)| m);
-        let rate = rates
-            .get(&info.id)
-            .or_else(|| upstream_id.and_then(|m| rates.get(m)));
+        // Same key matching as usage pricing (`price_keys`), so a
+        // persisted bare-id rate advertises here exactly when it
+        // would price a request — the old exact/upstream-only
+        // lookup hid bare last-segment rates that still charged.
+        let keys = vibe_router_storage::price_keys_for(&info.owned_by, &info.id);
+        let rate = keys.iter().find_map(|k| rates.get(k));
         if let Some(rate) = rate {
             info.price_micros = Some(PriceMicros {
                 prompt: rate.prompt_micros,
@@ -2291,6 +2293,139 @@ pub async fn api_costs(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
+fn rate_json(rate: Option<vibe_router_storage::Rates>) -> Value {
+    match rate {
+        Some(r) => json!({
+            "prompt_micros": r.prompt_micros,
+            "completion_micros": r.completion_micros,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// Concrete registry models (no combos/aliases): the ids usage
+/// pricing actually keys on.
+fn concrete_models(state: &Arc<AppState>) -> Vec<ModelInfo> {
+    state
+        .registry
+        .list()
+        .into_iter()
+        .filter(|m| m.owned_by != "combo" && m.owned_by != "alias")
+        .collect()
+}
+
+/// `GET /api/rates` — how every concrete model is priced, tier by
+/// tier. `effective`/`source` mirror usage pricing precedence
+/// exactly (persisted operator rate, then declared `price_micros`,
+/// then the embedded frontier estimate) using the same
+/// `price_keys` matching, so this view cannot drift from what a
+/// request is charged — including frontier estimates, which gate
+/// the daily budget and used to be invisible. Frontier figures
+/// are estimates, not stated prices: they appear here flagged
+/// `source: "frontier"` and are never advertised on `/v1/models`.
+pub async fn api_rates(State(state): State<Arc<AppState>>) -> Response {
+    let persisted = match state.backend.get_rates().await {
+        Ok(rates) => rates,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
+    let declared = state.sqlite.declared_rates_snapshot();
+    let mut out = Vec::new();
+    for info in concrete_models(&state) {
+        let keys = vibe_router_storage::price_keys_for(&info.owned_by, &info.id);
+        let persisted_rate = keys.iter().find_map(|k| persisted.get(k).copied());
+        let declared_rate = keys.iter().find_map(|k| declared.get(k).copied());
+        let frontier_rate = vibe_router_storage::frontier_rate_for_keys(&keys);
+        let (effective, source) = if let Some(r) = persisted_rate {
+            (Some(r), "persisted")
+        } else if let Some(r) = declared_rate {
+            (Some(r), "declared")
+        } else if let Some(r) = frontier_rate {
+            (Some(r), "frontier")
+        } else {
+            (None, "unpriced")
+        };
+        out.push(json!({
+            "id": info.id,
+            "effective": rate_json(effective),
+            "source": source,
+            "persisted": rate_json(persisted_rate),
+            "declared": rate_json(declared_rate),
+            "frontier": rate_json(frontier_rate),
+        }));
+    }
+    Json(json!({ "rates": out })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateInput {
+    pub model: String,
+    pub prompt_micros: u64,
+    pub completion_micros: u64,
+}
+
+/// `POST /api/rates` — set a persisted operator rate. The model
+/// must be a concrete registry id or a bare/upstream key that
+/// pricing would match for one (`price_keys`), so a typo cannot
+/// persist a rate that never prices anything. Zero is accepted:
+/// it is the explicit statement that a model is free.
+pub async fn api_rate_create(
+    State(state): State<Arc<AppState>>,
+    AdminJson(input): AdminJson<RateInput>,
+) -> Response {
+    let model = input.model.trim().to_string();
+    if model.is_empty() {
+        return bad_request("model is required");
+    }
+    let _mutation = state.admin_mutations.lock().await;
+    let known = concrete_models(&state).iter().any(|info| {
+        info.id == model
+            || vibe_router_storage::price_keys_for(&info.owned_by, &info.id).contains(&model)
+    });
+    if !known {
+        return bad_request(&format!(
+            "model `{model}` does not resolve to a concrete registry model \
+             (or a bare id pricing would match for one); combos and aliases \
+             price through their members"
+        ));
+    }
+    let rates = vibe_router_storage::Rates {
+        prompt_micros: input.prompt_micros,
+        completion_micros: input.completion_micros,
+    };
+    if let Err(e) = state.backend.set_rate(&model, rates).await {
+        return persistence_error(&e.to_string());
+    }
+    tracing::info!(model = %model, "persisted rate set");
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "model": model,
+            "prompt_micros": rates.prompt_micros,
+            "completion_micros": rates.completion_micros,
+            "source": "persisted",
+        })),
+    )
+        .into_response()
+}
+
+/// `DELETE /api/rates/:model` — remove a persisted rate by its
+/// stored key (wildcard path: keys contain `/`). Pricing falls
+/// back to declared, then frontier. No registry validation here:
+/// a rate for a since-removed model must stay deletable. 404
+/// when no persisted rate exists under that key.
+pub async fn api_rate_delete(
+    State(state): State<Arc<AppState>>,
+    Path(model): Path<String>,
+) -> Response {
+    let _mutation = state.admin_mutations.lock().await;
+    match state.backend.delete_rate(&model).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => not_found_error(format!("no persisted rate for `{model}`")),
+        Err(e) => persistence_error(&e.to_string()),
+    }
+}
+
 /// `GET /api/health` — provider health, latencies, and circuit breaker states.
 pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     let circuits = state.health.circuit_snapshots();
@@ -2317,8 +2452,20 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
             entry
         })
         .collect();
+    // Additive disambiguation: health only tracks models it has
+    // seen traffic or limits for, so an empty `models` beside a
+    // non-zero registry and a fresh uptime means "no traffic
+    // yet", not "nothing is registered" or "health is broken".
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(state.started_at_unix);
     Json(json!({
         "circuits": circuits,
+        "tracked_models": models_json.len(),
+        "registry_models": state.registry.list().len(),
+        "started_at_unix": state.started_at_unix,
+        "uptime_secs": now_unix.saturating_sub(state.started_at_unix),
         "models": models_json,
     }))
     .into_response()
@@ -2594,6 +2741,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/proxies/:id", delete(api_proxy_delete))
         .route("/relay/worker.js", get(api_relay_worker_script))
         .route("/costs", get(api_costs))
+        .route("/rates", get(api_rates).post(api_rate_create))
+        .route("/rates/*model", delete(api_rate_delete))
         .route("/health", get(api_health))
         .route("/usage/recent", get(api_usage_recent))
         .route("/usage/totals", get(api_usage_totals))
@@ -2739,6 +2888,9 @@ mod storage_error_tests {
         async fn set_rate(&self, _m: &str, _r: Rates) -> BackendResult<()> {
             backend_err()
         }
+        async fn delete_rate(&self, _m: &str) -> BackendResult<bool> {
+            backend_err()
+        }
         async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
             backend_err()
         }
@@ -2808,6 +2960,12 @@ mod storage_error_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "/v1/models"
         );
+        let resp = api_rates(State(state.clone())).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "/api/rates"
+        );
         let resp = api_providers(State(state)).await;
         assert_eq!(
             resp.status(),
@@ -2856,6 +3014,10 @@ mod batch3_tests {
         .is_err());
         assert!(serde_json::from_value::<AliasInput>(
             json!({"alias": "a", "target": "b", "targte": "c"})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<RateInput>(
+            json!({"model": "a/b", "prompt_micros": 1, "completion_micros": 2, "promt_micros": 3})
         )
         .is_err());
         assert!(serde_json::from_value::<ProxyInput>(

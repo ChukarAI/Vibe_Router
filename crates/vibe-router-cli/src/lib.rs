@@ -4,8 +4,11 @@
 //!   * `serve` — start the HTTP router and dashboard.
 //!   * `config validate` — check TOML syntax, provider models, and combo resolution.
 //!   * `providers list` — list configured providers and endpoints.
-//!   * `models` — list all addressable models and combos.
-//!   * `combos` — list configured combos and fallback chains.
+//!   * `models` — list addressable models (live server first,
+//!     labelled config-only fallback).
+//!   * `combos` — list combos with origin (live first, same fallback).
+//!   * `rates` — inspect/set/unset persisted pricing rates via the
+//!     running server's admin API.
 //!   * `status` — inspect local storage totals and usage.
 
 #![forbid(unsafe_code)]
@@ -54,11 +57,36 @@ pub enum Commands {
         command: ProviderCommands,
     },
 
-    /// List all addressable models and combos
-    Models(CommonArgs),
+    /// List addressable models: live from the running server when
+    /// reachable, otherwise a labelled config-only view (runtime,
+    /// catalog, and alias entries are live-only)
+    Models {
+        /// Base URL of the running Vibe Router server
+        /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
 
-    /// List configured combos and fallback chains
-    Combos(CommonArgs),
+    /// List combos with origin/auto/shadowed provenance: live from
+    /// the running server when reachable, otherwise a labelled
+    /// config-only view (file + auto combos)
+    Combos {
+        /// Base URL of the running Vibe Router server
+        /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+
+    /// Inspect and edit persisted pricing rates (admin API of the
+    /// running server; frontier estimates are flagged)
+    Rates {
+        #[command(subcommand)]
+        command: RateCommands,
+    },
 
     /// Display usage and storage status
     Status(CommonArgs),
@@ -122,7 +150,7 @@ pub struct TuiArgs {
     #[command(flatten)]
     pub args: CommonArgs,
 
-    /// Refresh interval in seconds (default 1s)
+    /// Refresh interval in seconds (default 1s, minimum 1s)
     #[arg(short, long, default_value_t = 1)]
     pub interval: u64,
 
@@ -240,6 +268,47 @@ pub enum CacheCommands {
     },
 }
 
+#[derive(Subcommand)]
+pub enum RateCommands {
+    /// Show how every concrete model is priced (persisted /
+    /// declared / ~frontier-estimate / unpriced)
+    List {
+        /// Base URL of the running Vibe Router server
+        /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+    /// Set a persisted rate (micro-dollars per 1M tokens; 0 = free)
+    Set {
+        /// Concrete `provider/model` id, or a bare id pricing matches
+        model: String,
+        /// Micro-dollars per 1M prompt tokens
+        prompt_micros: u64,
+        /// Micro-dollars per 1M completion tokens
+        completion_micros: u64,
+        /// Base URL of the running Vibe Router server
+        /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+    /// Remove a persisted rate (pricing falls back to declared,
+    /// then the frontier estimate)
+    Unset {
+        /// Stored rate key (`provider/model` or bare id)
+        model: String,
+        /// Base URL of the running Vibe Router server
+        /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+}
+
 #[derive(Args, Clone, Default)]
 pub struct CommonArgs {
     /// Path to configuration file
@@ -290,8 +359,23 @@ pub fn run() -> Result<()> {
                 }
             },
         },
-        Some(Commands::Models(args)) => cmd_models(args),
-        Some(Commands::Combos(args)) => cmd_combos(args),
+        Some(Commands::Models { endpoint, args }) => cmd_models(endpoint, args),
+        Some(Commands::Combos { endpoint, args }) => cmd_combos(endpoint, args),
+        Some(Commands::Rates { command }) => match command {
+            RateCommands::List { endpoint, args } => cmd_rates_list(endpoint, args),
+            RateCommands::Set {
+                model,
+                prompt_micros,
+                completion_micros,
+                endpoint,
+                args,
+            } => cmd_rates_set(model, prompt_micros, completion_micros, endpoint, args),
+            RateCommands::Unset {
+                model,
+                endpoint,
+                args,
+            } => cmd_rates_unset(model, endpoint, args),
+        },
         Some(Commands::Status(args)) => cmd_status(args),
         Some(Commands::Costs(args)) => cmd_costs(args),
         Some(Commands::Alias { command }) => match command {
@@ -1113,75 +1197,569 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_models(args: CommonArgs) -> Result<()> {
-    let cfg = load_cli_config(&args.config)?.cfg;
-    let registry = vibe_router_providers::Registry::from_config(&cfg);
-    use vibe_router_core::ModelRegistry;
-    let list = registry.list();
-    if args.json {
-        let json_models: Vec<serde_json::Value> = list
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "id": m.id,
-                    "owned_by": m.owned_by,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&json_models)?);
-        return Ok(());
-    }
-
-    if list.is_empty() {
-        println!("No models or combos available.");
-        return Ok(());
-    }
-    println!("{:<36} TYPE / OWNER", "MODEL ID");
-    println!("{}", "-".repeat(50));
-    for m in list {
-        let owner = if m.owned_by == "combo" {
-            "combo".to_string()
-        } else {
-            format!("provider ({})", m.owned_by)
-        };
-        println!("{:<36} {}", m.id, owner);
-    }
-    Ok(())
+/// Write to stdout, treating a closed pipe (`| head`) as a clean
+/// exit instead of the `println!` panic on EPIPE.
+fn emit(text: &str) -> Result<()> {
+    emit_closed(text).map(|_| ())
 }
 
-fn cmd_combos(args: CommonArgs) -> Result<()> {
-    let cfg = load_cli_config(&args.config)?.cfg;
-    if args.json {
-        let json_combos: Vec<serde_json::Value> = cfg
-            .combos
-            .iter()
-            .map(|c| {
-                serde_json::json!({
-                    "name": c.name,
-                    "description": c.description,
-                    "models": c.models,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&json_combos)?);
-        return Ok(());
+/// Like [`emit`], but reports whether stdout is a closed pipe
+/// so looping callers (TUI refresh) exit instead of spinning
+/// forever writing into the void.
+fn emit_closed(text: &str) -> Result<bool> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    match lock.write_all(text.as_bytes()).and_then(|()| lock.flush()) {
+        Ok(()) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
+        Err(e) => Err(e.into()),
     }
+}
 
-    if cfg.combos.is_empty() {
-        println!("No combos configured in {}", args.config.display());
-        return Ok(());
+/// Truncate to `width` chars with an ellipsis marker.
+fn truncate_chars(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
     }
-    println!("{:<20} CHAIN", "COMBO NAME");
-    println!("{}", "-".repeat(60));
-    for c in &cfg.combos {
-        let desc = c
-            .description
-            .as_deref()
+    if width == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(width - 1).collect();
+    out.push('…');
+    out
+}
+
+/// HTTP client for admin/live CLI calls: bounded timeout (the
+/// cache commands used to hang forever on a wedged endpoint),
+/// no redirects, and no env proxy — the admin key must not be
+/// offered to a proxy for what is usually a loopback server.
+fn admin_client(timeout_secs: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .connect_timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("reqwest client")
+}
+
+fn admin_req(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    admin_key: &Option<String>,
+) -> reqwest::RequestBuilder {
+    let mut req = client.request(method, url).header("X-Vibe-Admin", "1");
+    if let Some(key) = admin_key {
+        req = req.bearer_auth(key);
+    }
+    req
+}
+
+/// Detail from an admin error envelope, for CLI error messages.
+fn admin_error_detail(body: &serde_json::Value) -> String {
+    body.get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map(|d| format!(": {d}"))
+        .unwrap_or_default()
+}
+
+/// Outcome of a live-server fetch for `models`/`combos`.
+enum LiveFetch {
+    Live(serde_json::Value),
+    /// Server unreachable in a way that permits the labelled
+    /// config-only fallback; carries the reason for the warning.
+    Fallback(String),
+}
+
+/// True for connection-refused anywhere in the error chain
+/// (reqwest wraps the io error; `is_connect` alone also covers
+/// DNS failures, which must not silently fall back).
+fn is_connection_refused(err: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        source = e.source();
+    }
+    false
+}
+
+/// Fetch `path` from the live server (~2s bound). Fallback policy:
+/// connection-refused/timeout always falls back (labelled by the
+/// caller); a non-2xx or unparseable answer falls back only when
+/// the endpoint was implicit — an explicit `--endpoint` that
+/// answers 401/500 is an error, not a silent config view.
+async fn fetch_live(
+    endpoint: &str,
+    admin_key: &Option<String>,
+    path: &str,
+    explicit: bool,
+) -> Result<LiveFetch> {
+    let url = format!("{endpoint}{path}");
+    let resp = match admin_req(&admin_client(2), reqwest::Method::GET, &url, admin_key)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) if e.is_timeout() || is_connection_refused(&e) => {
+            return Ok(LiveFetch::Fallback(format!(
+                "cannot reach {endpoint} ({})",
+                if e.is_timeout() {
+                    "timed out after 2s"
+                } else {
+                    "connection refused"
+                }
+            )));
+        }
+        Err(e) => {
+            return Err(
+                anyhow::Error::new(e).context(format!("cannot reach Vibe Router at {endpoint}"))
+            );
+        }
+    };
+    let status = resp.status();
+    let body: serde_json::Value = match resp.json().await {
+        Ok(body) => body,
+        Err(e) => {
+            if explicit {
+                return Err(anyhow::anyhow!(
+                    "server at {endpoint} returned {status} with an unparseable body: {e}"
+                ));
+            }
+            return Ok(LiveFetch::Fallback(format!(
+                "server at {endpoint} returned {status} with an unparseable body"
+            )));
+        }
+    };
+    if !status.is_success() {
+        let detail = admin_error_detail(&body);
+        if explicit {
+            anyhow::bail!("server at {endpoint} returned {status}{detail}");
+        }
+        return Ok(LiveFetch::Fallback(format!(
+            "server at {endpoint} returned {status}{detail}"
+        )));
+    }
+    Ok(LiveFetch::Live(body))
+}
+
+/// Config-only model entries shaped like `GET /v1/models` rows,
+/// so one renderer serves live and fallback. RPM state and
+/// persisted prices are live-only: null here, never invented.
+fn config_model_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
+    use vibe_router_core::ModelRegistry;
+    let registry = vibe_router_providers::Registry::from_config(cfg);
+    registry
+        .list()
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "owned_by": m.owned_by,
+                "name": m.name,
+                "context_length": m.context_length,
+                "max_output": m.max_output,
+                "supports_tools": m.supports_tools,
+                "supports_vision": m.supports_vision,
+                "free": m.free,
+                "price_micros": m.price_micros.map(|p| serde_json::json!({
+                    "prompt": p.prompt,
+                    "completion": p.completion,
+                })),
+                "tier": m.tier.map(|t| t.as_str()),
+                "quality_score": m.quality_score_milli.map(|s| f64::from(s) / 1000.0),
+                "quality_source": m.quality_source,
+                "rpm_used": null,
+                "rpm_limit": null,
+                "models": m.models,
+            })
+        })
+        .collect()
+}
+
+/// Config-only combo entries shaped like `GET /api/combos` rows:
+/// file combos plus generated auto-combos (the old `combos`
+/// command hid auto-combos that `models` showed). Nothing is
+/// runtime here, so nothing is shadowed.
+fn config_combo_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
+    use vibe_router_core::ModelRegistry;
+    let registry = vibe_router_providers::Registry::from_config(cfg);
+    let auto: std::collections::HashSet<String> = registry.auto_combo_names().into_iter().collect();
+    registry
+        .list()
+        .iter()
+        .filter(|m| m.owned_by == "combo")
+        .filter_map(|m| registry.combo(&m.id))
+        .map(|c| {
+            let is_auto = auto.contains(&c.name) && !registry.is_file_combo(&c.name);
+            serde_json::json!({
+                "name": c.name,
+                "description": c.description,
+                "models": c.models,
+                "from_file": !is_auto,
+                "auto": is_auto,
+                "origin": if is_auto { "auto" } else { "file" },
+                "shadowed_file": false,
+            })
+        })
+        .collect()
+}
+
+fn render_models_table(entries: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<38} {:<14} {:<22} {:<6} {:<12} {}\n",
+        "MODEL ID", "OWNER", "PRICE µ$/1M p/c", "FREE", "RPM used/lim", "TIER"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(104)));
+    if entries.is_empty() {
+        out.push_str("(none)\n");
+        return out;
+    }
+    for m in entries {
+        let id = m["id"].as_str().unwrap_or("?");
+        let owner = m["owned_by"].as_str().unwrap_or("?");
+        let price = match (
+            m["price_micros"]["prompt"].as_u64(),
+            m["price_micros"]["completion"].as_u64(),
+        ) {
+            (Some(p), Some(c)) => format!("{p}/{c}"),
+            _ => "—".to_string(),
+        };
+        let free = match m["free"].as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "—",
+        };
+        let rpm = match (m["rpm_used"].as_u64(), m["rpm_limit"].as_u64()) {
+            (Some(u), Some(l)) => format!("{u}/{l}"),
+            (Some(u), None) => format!("{u}/—"),
+            _ => "—".to_string(),
+        };
+        let tier = m["tier"].as_str().unwrap_or("—");
+        out.push_str(&format!(
+            "{:<38} {:<14} {:<22} {:<6} {:<12} {}\n",
+            truncate_chars(id, 38),
+            truncate_chars(owner, 14),
+            price,
+            free,
+            rpm,
+            tier
+        ));
+    }
+    out
+}
+
+fn render_combos_table(entries: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<24} {:<9} {:<6} {:<10} {}\n",
+        "COMBO", "ORIGIN", "AUTO", "SHADOWED", "CHAIN"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(104)));
+    if entries.is_empty() {
+        out.push_str("(none)\n");
+        return out;
+    }
+    for c in entries {
+        let name = c["name"].as_str().unwrap_or("?");
+        let origin = c["origin"].as_str().unwrap_or("?");
+        let auto = if c["auto"].as_bool() == Some(true) {
+            "yes"
+        } else {
+            "no"
+        };
+        let shadowed = if c["shadowed_file"].as_bool() == Some(true) {
+            "file"
+        } else {
+            "—"
+        };
+        let chain = c["models"]
+            .as_array()
+            .map(|ms| {
+                ms.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            })
+            .unwrap_or_default();
+        let desc = c["description"]
+            .as_str()
             .map(|d| format!(" ({d})"))
             .unwrap_or_default();
-        println!("{:<20} {}{}", c.name, c.models.join(" -> "), desc);
+        out.push_str(&format!(
+            "{:<24} {:<9} {:<6} {:<10} {}{}\n",
+            truncate_chars(name, 24),
+            origin,
+            auto,
+            shadowed,
+            chain,
+            desc
+        ));
     }
-    Ok(())
+    out
+}
+
+/// Shared live-first flow for `models`/`combos`: render the live
+/// payload, or the labelled config-only fallback. `extract` pulls
+/// the entry array out of the live body (`None` = wrong shape,
+/// handled like a bad answer: explicit endpoint errors, implicit
+/// falls back).
+fn cmd_live_or_config(
+    endpoint_flag: Option<String>,
+    args: &CommonArgs,
+    path: &str,
+    noun: &str,
+    extract: fn(&serde_json::Value) -> Option<Vec<serde_json::Value>>,
+    config_entries: fn(&AppConfig) -> Vec<serde_json::Value>,
+    render: fn(&[serde_json::Value]) -> String,
+) -> Result<String> {
+    let cfg = load_cli_config(&args.config)?.cfg;
+    let (endpoint, admin_key, explicit) = admin_command_target(endpoint_flag, &cfg);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("Failed to start runtime")?;
+    let fetched = rt.block_on(fetch_live(&endpoint, &admin_key, path, explicit))?;
+    let (source, entries) = match fetched {
+        LiveFetch::Live(body) => match extract(&body) {
+            Some(entries) => ("live", entries),
+            None if explicit => {
+                anyhow::bail!(
+                    "server at {endpoint} returned an unexpected {path} shape; \
+                     is it a Vibe Router server?"
+                );
+            }
+            None => {
+                eprintln!(
+                    "warning: server at {endpoint} returned an unexpected {path} shape; \
+                     showing config-only {noun} (runtime/catalog entries and aliases \
+                     are not included)"
+                );
+                ("config", config_entries(&cfg))
+            }
+        },
+        LiveFetch::Fallback(reason) => {
+            eprintln!(
+                "warning: {reason}; showing config-only {noun} \
+                 (runtime/catalog entries and aliases are not included)"
+            );
+            ("config", config_entries(&cfg))
+        }
+    };
+    if args.json {
+        let wrapped = serde_json::json!({
+            "source": source,
+            "endpoint": endpoint,
+            noun: entries,
+        });
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&wrapped)?));
+    }
+    let header = if source == "live" {
+        format!("{} (live from {endpoint}):\n", capitalize(noun))
+    } else {
+        format!(
+            "{} (config-only; live server not used):\n",
+            capitalize(noun)
+        )
+    };
+    Ok(format!("{header}{}", render(&entries)))
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn cmd_models(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
+    emit(&cmd_live_or_config(
+        endpoint,
+        &args,
+        "/v1/models",
+        "models",
+        |body| body["data"].as_array().cloned(),
+        config_model_entries,
+        render_models_table,
+    )?)
+}
+
+fn cmd_combos(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
+    emit(&cmd_live_or_config(
+        endpoint,
+        &args,
+        "/api/combos",
+        "combos",
+        |body| body.as_array().cloned(),
+        config_combo_entries,
+        render_combos_table,
+    )?)
+}
+
+/// Percent-encode one URL path segment (rate keys contain `/`,
+/// which stays a path separator for the wildcard route; each
+/// segment is encoded on its own).
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn encode_model_path(model: &str) -> String {
+    model
+        .split('/')
+        .map(encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// One admin-API call for the `rates` commands: no config
+/// fallback (rates live on the server), non-2xx is an error
+/// carrying the server's detail.
+fn rates_admin_call(
+    endpoint_flag: Option<String>,
+    args: &CommonArgs,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(String, u16, serde_json::Value)> {
+    let cfg = load_cli_config(&args.config)?.cfg;
+    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint_flag, &cfg);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("Failed to start runtime")?;
+    rt.block_on(async {
+        let url = format!("{endpoint}{path}");
+        let mut req = admin_req(&admin_client(5), method, &url, &admin_key);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("cannot reach Vibe Router at {endpoint}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        if !status.is_success() {
+            anyhow::bail!(
+                "server at {endpoint} returned {status}{}",
+                admin_error_detail(&parsed)
+            );
+        }
+        Ok((endpoint, status.as_u16(), parsed))
+    })
+}
+
+fn render_rates_table(entries: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<38} {:<20} {}\n",
+        "MODEL", "SOURCE", "EFFECTIVE µ$/1M p/c"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(84)));
+    if entries.is_empty() {
+        out.push_str("(none — no concrete models registered)\n");
+        return out;
+    }
+    for r in entries {
+        let id = r["id"].as_str().unwrap_or("?");
+        // Frontier figures are estimates that gate the daily
+        // budget, not stated prices: flag them every time.
+        let source = match r["source"].as_str().unwrap_or("?") {
+            "frontier" => "~frontier-estimate",
+            other => other,
+        };
+        let effective = match (
+            r["effective"]["prompt_micros"].as_u64(),
+            r["effective"]["completion_micros"].as_u64(),
+        ) {
+            (Some(p), Some(c)) => format!("{p}/{c}"),
+            _ => "— (unpriced)".to_string(),
+        };
+        out.push_str(&format!(
+            "{:<38} {:<20} {}\n",
+            truncate_chars(id, 38),
+            source,
+            effective
+        ));
+    }
+    out
+}
+
+fn cmd_rates_list(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
+    let (endpoint, _status, body) =
+        rates_admin_call(endpoint, &args, reqwest::Method::GET, "/api/rates", None)?;
+    if args.json {
+        return emit(&format!("{}\n", serde_json::to_string_pretty(&body)?));
+    }
+    let entries = body["rates"].as_array().cloned().unwrap_or_default();
+    emit(&format!(
+        "Rates (live from {endpoint}; ~frontier-estimate = embedded estimate, not a stated price):\n{}",
+        render_rates_table(&entries)
+    ))
+}
+
+fn cmd_rates_set(
+    model: String,
+    prompt_micros: u64,
+    completion_micros: u64,
+    endpoint: Option<String>,
+    args: CommonArgs,
+) -> Result<()> {
+    let (_endpoint, _status, body) = rates_admin_call(
+        endpoint,
+        &args,
+        reqwest::Method::POST,
+        "/api/rates",
+        Some(serde_json::json!({
+            "model": model,
+            "prompt_micros": prompt_micros,
+            "completion_micros": completion_micros,
+        })),
+    )?;
+    if args.json {
+        return emit(&format!("{}\n", serde_json::to_string_pretty(&body)?));
+    }
+    emit(&format!(
+        "✓ Persisted rate for `{model}`: {prompt_micros}/{completion_micros} µ$/1M prompt/completion{}\n",
+        if prompt_micros == 0 && completion_micros == 0 {
+            " (explicitly free)"
+        } else {
+            ""
+        }
+    ))
+}
+
+fn cmd_rates_unset(model: String, endpoint: Option<String>, args: CommonArgs) -> Result<()> {
+    let path = format!("/api/rates/{}", encode_model_path(&model));
+    rates_admin_call(endpoint, &args, reqwest::Method::DELETE, &path, None)?;
+    if args.json {
+        return emit(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::json!({"model": model, "deleted": true}))?
+        ));
+    }
+    emit(&format!(
+        "✓ Removed persisted rate for `{model}` (falls back to declared, then ~frontier-estimate)\n"
+    ))
 }
 
 fn cmd_status(args: CommonArgs) -> Result<()> {
@@ -1444,34 +2022,33 @@ fn configured_admin_key(cfg: &AppConfig) -> Option<String> {
     admin_key_from_config(cfg, |name| std::env::var(name).ok())
 }
 
-/// Load the config for a cache command and resolve the endpoint:
-/// explicit flag, else the config's host/port. A config that
-/// exists but fails to parse is an error (silently falling back
-/// to defaults would aim the command at the wrong server); a
-/// missing default config warns and uses defaults.
-fn cache_command_target(
+/// Resolve an admin/live command's target from the loaded
+/// config: explicit `--endpoint` wins, else the config's
+/// host/port. Returns `(endpoint, admin_key, explicit)` — the
+/// explicit flag drives the models/combos fallback policy (an
+/// explicitly named server that answers 401/500 is an error).
+fn admin_command_target(
     endpoint: Option<String>,
-    config: &Path,
-) -> Result<(String, Option<String>)> {
-    let cfg = load_cli_config(config)?.cfg;
-    let endpoint = resolve_endpoint(endpoint, &cfg);
-    Ok((endpoint, configured_admin_key(&cfg)))
+    cfg: &AppConfig,
+) -> (String, Option<String>, bool) {
+    let explicit = endpoint.is_some();
+    (
+        resolve_endpoint(endpoint, cfg),
+        configured_admin_key(cfg),
+        explicit,
+    )
 }
 
 fn cmd_cache_purge(endpoint: Option<String>, config: PathBuf) -> Result<()> {
-    let (endpoint, admin_key) = cache_command_target(endpoint, &config)?;
+    let cfg = load_cli_config(&config)?.cfg;
+    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint, &cfg);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("Failed to start runtime")?;
     rt.block_on(async {
         let url = format!("{endpoint}/api/cache/purge");
-        let mut req = vibe_router_providers::default_client()
-            .post(&url)
-            .header("X-Vibe-Admin", "1");
-        if let Some(key) = admin_key {
-            req = req.bearer_auth(key);
-        }
+        let req = admin_req(&admin_client(5), reqwest::Method::POST, &url, &admin_key);
         let resp = req
             .send()
             .await
@@ -1485,19 +2062,15 @@ fn cmd_cache_purge(endpoint: Option<String>, config: PathBuf) -> Result<()> {
 }
 
 fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Result<()> {
-    let (endpoint, admin_key) = cache_command_target(endpoint, &config)?;
+    let cfg = load_cli_config(&config)?.cfg;
+    let (endpoint, admin_key, _explicit) = admin_command_target(endpoint, &cfg);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("Failed to start runtime")?;
     rt.block_on(async {
         let url = format!("{endpoint}/api/cache/stats");
-        let mut req = vibe_router_providers::default_client()
-            .get(&url)
-            .header("X-Vibe-Admin", "1");
-        if let Some(key) = admin_key {
-            req = req.bearer_auth(key);
-        }
+        let req = admin_req(&admin_client(5), reqwest::Method::GET, &url, &admin_key);
         let resp = req
             .send()
             .await
@@ -1650,9 +2223,18 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
 /// `POST /api/aliases`: trim, non-empty, no `/` in the alias, no
 /// combo shadowing or cycles (stored aliases included), and the
 /// target must resolve to a known model/combo/alias chain.
-async fn validate_alias_input(
+/// Alias validation shared by CLI and MCP, mirroring
+/// `POST /api/aliases` — except scope: the registry here is
+/// config-only, so catalog/runtime/`daily-free` targets known
+/// only to a running server cannot resolve, and the error says
+/// so instead of implying the target does not exist. `stored`
+/// is the caller's `get_aliases` result: a storage error fails
+/// the call (it used to be swallowed, validating against an
+/// empty alias set and risking a cycle/shadow the stored
+/// aliases would have caught).
+fn validate_alias_input(
     cfg: &AppConfig,
-    backend: &vibe_router_storage::SqliteAsyncBackend,
+    stored: std::result::Result<std::collections::HashMap<String, String>, String>,
     alias: &str,
     target: &str,
 ) -> std::result::Result<(String, String), String> {
@@ -1665,16 +2247,18 @@ async fn validate_alias_input(
     if alias.contains('/') {
         return Err("alias names cannot contain `/`".into());
     }
+    let stored = stored.map_err(|e| format!("storage error reading aliases: {e}"))?;
     let registry = vibe_router_providers::Registry::from_config(cfg);
-    if let Ok(stored) = backend.get_aliases().await {
-        for (a, t) in stored {
-            registry.set_alias(a, t);
-        }
+    for (a, t) in stored {
+        registry.set_alias(a, t);
     }
     registry.validate_alias(&alias, &target)?;
     if registry.resolve(&target).is_err() {
         return Err(format!(
-            "alias target `{target}` does not resolve to a known model or combo"
+            "alias target `{target}` does not resolve to a known model or combo \
+             in the config file (config-only check: catalog/runtime/daily-free \
+             models known only to a running server cannot be targeted here — \
+             use POST /api/aliases against the server for those)"
         ));
     }
     Ok((alias, target))
@@ -1718,9 +2302,9 @@ fn cmd_alias_set(alias: String, target: String, args: CommonArgs) -> Result<()> 
         let backend =
             vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
         // Same validation as POST /api/aliases and the MCP tool.
-        let (alias, target) = validate_alias_input(&cfg, &backend, &alias, &target)
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
+        let stored = backend.get_aliases().await.map_err(|e| e.to_string());
+        let (alias, target) =
+            validate_alias_input(&cfg, stored, &alias, &target).map_err(|e| anyhow::anyhow!(e))?;
         backend.save_alias(&alias, &target).await?;
         println!(
             "Saved alias `{alias}` -> `{target}` in {}",
@@ -1981,122 +2565,265 @@ fn cmd_env_claude_code(endpoint: Option<String>, args: CommonArgs) -> Result<()>
     Ok(())
 }
 
+/// One dashboard snapshot, rendered as text box or JSON.
+struct TuiState {
+    profile: String,
+    total_ram_mb: u64,
+    cpu_cores: usize,
+    storage_path: String,
+    ram_first_storage: bool,
+    requests: u64,
+    succeeded: u64,
+    failed: u64,
+    spend_micros: u64,
+    unpriced_rows: u64,
+    avg_latency_ms: u64,
+    p50_latency_ms: u64,
+    p95_latency_ms: u64,
+    p99_latency_ms: u64,
+    /// Config-file providers only (labelled as such): runtime /
+    /// catalog providers on a running server are not visible here.
+    providers: Vec<(String, usize)>,
+    aliases: Vec<(String, String)>,
+    interval_secs: u64,
+}
+
+fn tui_json(state: &TuiState) -> serde_json::Value {
+    serde_json::json!({
+        "profile": state.profile,
+        "total_ram_mb": state.total_ram_mb,
+        "cpu_cores": state.cpu_cores,
+        "storage_path": state.storage_path,
+        "ram_first_storage": state.ram_first_storage,
+        "requests": state.requests,
+        "succeeded": state.succeeded,
+        "failed": state.failed,
+        "spend_micros": state.spend_micros,
+        "unpriced_rows": state.unpriced_rows,
+        // No requests = no latency evidence: null, not 0ms.
+        "latency_ms": if state.requests == 0 {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!({
+                "avg": state.avg_latency_ms,
+                "p50": state.p50_latency_ms,
+                "p95": state.p95_latency_ms,
+                "p99": state.p99_latency_ms,
+            })
+        },
+        "providers_source": "config-only",
+        "providers": state.providers.iter().map(|(id, models)| {
+            serde_json::json!({"id": id, "declared_models": models})
+        }).collect::<Vec<_>>(),
+        "aliases": state.aliases.iter().map(|(a, t)| {
+            serde_json::json!({"alias": a, "target": t})
+        }).collect::<Vec<_>>(),
+        "interval_secs": state.interval_secs,
+    })
+}
+
+/// Width-aware box rendering (like `render_banner`, but sized to
+/// the terminal and truncating long lines so borders always
+/// align instead of overflowing a fixed 72-char box).
+fn render_tui(state: &TuiState, width: usize) -> String {
+    let width = width.clamp(40, 160);
+    let inner = width - 4; // "│ " + content + " │"
+    let mut lines: Vec<Option<String>> = Vec::new(); // None = separator
+    let title = "VIBE ROUTER DASHBOARD";
+    let pad = inner.saturating_sub(title.len()) / 2;
+    lines.push(Some(format!("{}{title}", " ".repeat(pad))));
+    lines.push(None);
+    lines.push(Some(format!(
+        "Profile:   {} (RAM: {}MB | Cores: {})",
+        state.profile, state.total_ram_mb, state.cpu_cores
+    )));
+    lines.push(Some(format!(
+        "Storage:   {}{}",
+        state.storage_path,
+        if state.ram_first_storage {
+            " (RAM-First, Zero-Wear)"
+        } else {
+            ""
+        }
+    )));
+    lines.push(None);
+    lines.push(Some(format!(
+        "REQUESTS:  {} ({} ok / {} err)",
+        state.requests, state.succeeded, state.failed
+    )));
+    lines.push(Some(format!(
+        "SPEND:     ${:.4} ({} µ$)",
+        state.spend_micros as f64 / 1_000_000.0,
+        state.spend_micros
+    )));
+    if state.unpriced_rows > 0 {
+        lines.push(Some(format!(
+            "UNPRICED:  {} requests unpriced — spend understated",
+            state.unpriced_rows
+        )));
+    }
+    lines.push(Some(if state.requests == 0 {
+        "LATENCY:   — (no requests yet)".to_string()
+    } else {
+        format!(
+            "LATENCY:   avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms",
+            state.avg_latency_ms, state.p50_latency_ms, state.p95_latency_ms, state.p99_latency_ms
+        )
+    }));
+    lines.push(None);
+    lines.push(Some(format!(
+        "CONFIGURED PROVIDERS (config-only): ({})",
+        state.providers.len()
+    )));
+    if state.providers.is_empty() {
+        lines.push(Some("• none".to_string()));
+    }
+    for (id, models) in &state.providers {
+        lines.push(Some(format!("• {id} ({models} declared models)")));
+    }
+    lines.push(None);
+    lines.push(Some(format!("VIRTUAL ALIASES: ({})", state.aliases.len())));
+    if state.aliases.is_empty() {
+        lines.push(Some("• none".to_string()));
+    }
+    for (alias, target) in state.aliases.iter().take(6) {
+        lines.push(Some(format!("• {alias} -> {target}")));
+    }
+    if state.aliases.len() > 6 {
+        lines.push(Some(format!("• +{} more", state.aliases.len() - 6)));
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("┌{}┐\n", "─".repeat(width - 2)));
+    for line in lines {
+        match line {
+            None => out.push_str(&format!("├{}┤\n", "─".repeat(width - 2))),
+            Some(text) => {
+                let text = truncate_chars(&text, inner);
+                out.push_str(&format!("│ {text:<inner$} │\n"));
+            }
+        }
+    }
+    out.push_str(&format!("└{}┘\n", "─".repeat(width - 2)));
+    out
+}
+
+/// Terminal width for the TUI box: `COLUMNS` when set (shells
+/// and test harnesses provide it), else 80. No new dependency
+/// for one ioctl.
+fn tui_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|w| *w > 0)
+        .unwrap_or(80)
+}
+
 fn cmd_tui(args: TuiArgs) -> Result<()> {
     let cli = load_cli_config(&args.args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "render the dashboard")?;
     let cfg = cli.cfg;
     let hp = vibe_router_core::HardwareProfile::detect(None);
+    // --interval 0 used to display "every 0s" while sleeping 1s.
+    let interval_secs = args.interval.max(1);
+    if args.interval == 0 {
+        eprintln!("warning: --interval 0 clamped to 1s (minimum refresh interval)");
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    // Open the store once and reuse it across refreshes (it used
+    // to reopen per frame). A truly read-only open is not small:
+    // SqliteStore owns a writer thread + WAL schema; the
+    // ensure_direct_db guard above already refuses a missing DB
+    // so a read never fabricates one.
+    let backend = rt.block_on(vibe_router_storage::SqliteAsyncBackend::open(
+        &cfg.storage.sqlite_path,
+    ))?;
 
-    let render = || -> Result<()> {
+    let snapshot = || -> Result<TuiState> {
         rt.block_on(async {
-            let backend =
-                vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
             // A storage failure bails: a dashboard of fabricated
             // zeros looks exactly like a fresh install.
             let totals = backend.get_usage_metrics().await?;
             let costs = backend.get_cost_breakdown().await?;
-            let aliases = backend.get_aliases().await?;
-
-            println!("┌────────────────────────────────────────────────────────────────────────┐");
-            println!("│                        VIBE ROUTER DASHBOARD                           │");
-            println!("├────────────────────────────────────────────────────────────────────────┤");
-            println!(
-                "│ Profile:   {:<60}│",
-                format!(
-                    "{} (RAM: {}MB | Cores: {})",
-                    hp.profile, hp.total_ram_mb, hp.cpu_cores
-                )
-            );
-            println!(
-                "│ Storage:   {:<60}│",
-                if hp.memory_first_storage {
-                    format!("{} (RAM-First, Zero-Wear)", cfg.storage.sqlite_path)
-                } else {
-                    cfg.storage.sqlite_path.clone()
-                }
-            );
-            println!("├────────────────────────────────────────────────────────────────────────┤");
-            println!(
-                "│ REQUESTS:  {:<12} ({} ok / {} err)                               │",
-                totals.requests, totals.succeeded, totals.failed
-            );
-            println!(
-                "│ SPEND:     ${:<12.4} ({} µ$)                                        │",
-                (costs.total_micros as f64) / 1_000_000.0,
-                costs.total_micros
-            );
-            if costs.unpriced_rows > 0 {
-                println!(
-                    "│ UNPRICED:  {:<60}│",
-                    format!(
-                        "{} requests unpriced — spend understated",
-                        costs.unpriced_rows
-                    )
-                );
-            }
-            println!(
-                "│ LATENCY:   avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms{:>20}│",
-                totals.avg_latency_ms,
-                totals.p50_latency_ms,
-                totals.p95_latency_ms,
-                totals.p99_latency_ms,
-                ""
-            );
-            println!("├────────────────────────────────────────────────────────────────────────┤");
-            println!(
-                "│ CONFIGURED PROVIDERS: ({})                                              │",
-                cfg.providers.len()
-            );
-            for p in &cfg.providers {
-                println!(
-                    "│ • {:<18} ({:>2} declared models)                                │",
-                    p.id,
-                    p.models.len()
-                );
-            }
-            if !aliases.is_empty() {
-                println!(
-                    "├────────────────────────────────────────────────────────────────────────┤"
-                );
-                println!(
-                    "│ VIRTUAL ALIASES: ({})                                                  │",
-                    aliases.len()
-                );
-                for (a, target) in aliases.iter().take(6) {
-                    println!("│ • {:<20} -> {:<41}│", a, target);
-                }
-            }
-            println!("└────────────────────────────────────────────────────────────────────────┘");
-            Ok(())
+            let mut aliases: Vec<(String, String)> =
+                backend.get_aliases().await?.into_iter().collect();
+            aliases.sort();
+            Ok(TuiState {
+                profile: hp.profile.to_string(),
+                total_ram_mb: hp.total_ram_mb,
+                cpu_cores: hp.cpu_cores,
+                storage_path: cfg.storage.sqlite_path.clone(),
+                ram_first_storage: hp.memory_first_storage,
+                requests: totals.requests,
+                succeeded: totals.succeeded,
+                failed: totals.failed,
+                spend_micros: costs.total_micros,
+                unpriced_rows: costs.unpriced_rows,
+                avg_latency_ms: totals.avg_latency_ms,
+                p50_latency_ms: totals.p50_latency_ms,
+                p95_latency_ms: totals.p95_latency_ms,
+                p99_latency_ms: totals.p99_latency_ms,
+                providers: cfg
+                    .providers
+                    .iter()
+                    .map(|p| (p.id.clone(), p.models.len()))
+                    .collect(),
+                aliases,
+                interval_secs,
+            })
         })
     };
 
+    let render = |state: &TuiState| -> Result<bool> {
+        if args.args.json {
+            // --json is honored (it used to be silently ignored):
+            // pretty for --once, one compact object per refresh
+            // in the loop so consumers can stream-parse.
+            let value = tui_json(state);
+            let text = if args.once {
+                serde_json::to_string_pretty(&value)?
+            } else {
+                serde_json::to_string(&value)?
+            };
+            emit_closed(&format!("{text}\n"))
+        } else {
+            emit_closed(&render_tui(state, tui_width()))
+        }
+    };
+
     if args.once {
-        return render();
+        render(&snapshot()?)?;
+        return Ok(());
     }
 
-    println!("\x1B[2J\x1B[1;1H");
-    render()?;
-    println!(
-        "\nPress Ctrl+C to exit (refreshing every {}s)...",
-        args.interval
-    );
-
-    let sleep_dur = std::time::Duration::from_secs(args.interval.max(1));
+    // ANSI clear only on a real terminal: piped output must stay
+    // plain text (and `tui --once | head` exits cleanly via
+    // emit's broken-pipe handling).
+    let clear = if std::io::IsTerminal::is_terminal(&std::io::stdout()) && !args.args.json {
+        "\x1B[2J\x1B[1;1H"
+    } else {
+        ""
+    };
     loop {
-        std::thread::sleep(sleep_dur);
-        println!("\x1B[2J\x1B[1;1H");
-        if let Err(e) = render() {
-            eprintln!("Error rendering dashboard: {e}");
+        match snapshot() {
+            Ok(state) => {
+                if emit_closed(clear)? || render(&state)? {
+                    return Ok(()); // stdout pipe closed (`| head`)
+                }
+                if !args.args.json
+                    && emit_closed(&format!(
+                        "\nPress Ctrl+C to exit (refreshing every {interval_secs}s)...\n"
+                    ))?
+                {
+                    return Ok(());
+                }
+            }
+            Err(e) => eprintln!("Error rendering dashboard: {e}"),
         }
-        println!(
-            "\nPress Ctrl+C to exit (refreshing every {}s)...",
-            args.interval
-        );
+        std::thread::sleep(std::time::Duration::from_secs(interval_secs));
     }
 }
 
@@ -2135,58 +2862,127 @@ fn mcp_negotiated_version(requested: Option<&str>) -> &'static str {
     }
 }
 
-/// Tool argument schemas: `(name, allowed argument keys)`. The
-/// same list drives `tools/list` (`additionalProperties: false`)
-/// and call-time rejection of unknown arguments — a typo'd key
-/// used to be silently ignored while the tool ran with defaults.
-const MCP_TOOLS: [(&str, &[&str]); 5] = [
+/// Tool argument schemas: `(name, [(arg, type, required)])`.
+/// The same list drives `tools/list` (`additionalProperties:
+/// false`, `required`) and call-time validation — unknown keys,
+/// wrong types, and missing required arguments are all rejected
+/// with the argument named (a numeric `alias` used to surface
+/// as a misleading "cannot be empty").
+/// `(arg name, JSON type, required)` for one MCP tool argument.
+type McpArgSchema = (&'static str, &'static str, bool);
+
+const MCP_TOOLS: [(&str, &[McpArgSchema]); 5] = [
     ("vibe_router_status", &[]),
     ("vibe_router_costs", &[]),
     ("vibe_router_health", &[]),
-    ("vibe_router_set_alias", &["alias", "target"]),
-    ("vibe_router_add_proxy", &["url", "tag", "id"]),
+    (
+        "vibe_router_set_alias",
+        &[("alias", "string", true), ("target", "string", true)],
+    ),
+    (
+        "vibe_router_add_proxy",
+        &[
+            ("url", "string", true),
+            ("tag", "string", false),
+            ("id", "string", false),
+        ],
+    ),
 ];
 
-fn mcp_tool_allowed_args(tool_name: &str) -> Option<&'static [&'static str]> {
-    // Short aliases share the canonical tool's schema.
-    let canonical = match tool_name {
+fn mcp_canonical_tool(tool_name: &str) -> &str {
+    match tool_name {
         "vr_status" => "vibe_router_status",
         "vr_costs" => "vibe_router_costs",
         "vr_health" => "vibe_router_health",
         "vr_set_alias" => "vibe_router_set_alias",
         "vr_add_proxy" => "vibe_router_add_proxy",
         other => other,
-    };
+    }
+}
+
+/// Write tools mutate stored state; they must never run as
+/// notifications (no `id` = no result channel, so a write would
+/// be invisible to the caller).
+fn mcp_is_write_tool(tool_name: &str) -> bool {
+    matches!(
+        mcp_canonical_tool(tool_name),
+        "vibe_router_set_alias" | "vibe_router_add_proxy"
+    )
+}
+
+fn mcp_tool_schema(tool_name: &str) -> Option<&'static [McpArgSchema]> {
+    let canonical = mcp_canonical_tool(tool_name);
     MCP_TOOLS
         .iter()
         .find(|(name, _)| *name == canonical)
         .map(|(_, args)| *args)
 }
 
-/// Validate a tools/call argument object against the tool's
-/// schema keys. Unknown tool names are reported by the caller.
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Validate a tools/call against the tool's schema *before* any
+/// storage is opened: unknown tool, unknown argument, wrong
+/// argument type, and missing required argument all fail here
+/// with the offender named.
 fn validate_mcp_arguments(
     tool_name: &str,
     arguments: &serde_json::Value,
 ) -> std::result::Result<(), String> {
-    let Some(allowed) = mcp_tool_allowed_args(tool_name) else {
-        return Ok(());
+    let Some(schema) = mcp_tool_schema(tool_name) else {
+        return Err(format!(
+            "unknown tool `{tool_name}` (known: {})",
+            MCP_TOOLS
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     };
     let Some(obj) = arguments.as_object() else {
         return Err(format!(
-            "arguments for tool `{tool_name}` must be a JSON object"
+            "arguments for tool `{tool_name}` must be a JSON object (got {})",
+            json_type_name(arguments)
         ));
     };
     for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if !schema.iter().any(|(name, _, _)| name == key) {
             return Err(format!(
                 "unknown argument `{key}` for tool `{tool_name}` (allowed: {})",
-                if allowed.is_empty() {
+                if schema.is_empty() {
                     "none".to_string()
                 } else {
-                    allowed.join(", ")
+                    schema
+                        .iter()
+                        .map(|(name, _, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 }
             ));
+        }
+    }
+    for (name, ty, required) in schema {
+        match obj.get(*name) {
+            None if *required => {
+                return Err(format!(
+                    "missing required argument `{name}` for tool `{tool_name}`"
+                ));
+            }
+            Some(value) if json_type_name(value) != *ty => {
+                return Err(format!(
+                    "argument `{name}` for tool `{tool_name}` must be a {ty} (got {})",
+                    json_type_name(value)
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2217,7 +3013,7 @@ fn mcp_tools_list() -> serde_json::Value {
         },
         {
             "name": "vibe_router_health",
-            "description": "List configured provider ids (live circuit state is on GET /api/health of a running server).",
+            "description": "List config-file provider ids only (this stdio process has no live health state; tracked models/circuits are on GET /api/health of a running server).",
             "inputSchema": schema(serde_json::json!({}), &[])
         },
         {
@@ -2304,14 +3100,32 @@ fn handle_mcp_request(
                 .get("params")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            let tool_name = params
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
+            let Some(tool_name) = params.get("name").and_then(serde_json::Value::as_str) else {
+                if is_notification {
+                    eprintln!(
+                        "vibe-router mcp: ignoring tools/call notification without a string `name`"
+                    );
+                    return None;
+                }
+                return respond(serde_json::json!({
+                    "content": [{ "type": "text", "text": "Error: tools/call requires a string `name`" }],
+                    "isError": true
+                }));
+            };
             let arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
+            if is_notification {
+                // No id = no result channel: never execute tools
+                // as notifications. Writes especially must not
+                // land invisibly.
+                eprintln!(
+                    "vibe-router mcp: refusing {} tool `{tool_name}` sent as a notification (no id); resend as a request",
+                    if mcp_is_write_tool(tool_name) { "write" } else { "read" }
+                );
+                return None;
+            }
             let (tool_result_text, is_error) = match validate_mcp_arguments(tool_name, &arguments) {
                 Ok(()) => rt.block_on(async { execute_mcp_tool(cli, tool_name, &arguments).await }),
                 Err(e) => (format!("Error: {e}"), true),
@@ -2366,20 +3180,83 @@ fn handle_mcp_message(
     }
 }
 
+/// Cap on one MCP stdin line. Tool calls are small; an unbounded
+/// `lines()` read let a hostile/buggy client grow memory without
+/// limit (and invalid UTF-8 silently ended the process with
+/// exit 0).
+const MCP_MAX_LINE_BYTES: usize = 1024 * 1024;
+
 fn cmd_mcp(args: CommonArgs) -> Result<()> {
-    use std::io::{self, BufRead, Write};
     let cli = load_cli_config(&args.config)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    run_mcp_loop(&cli, &rt, stdin.lock(), stdout.lock())
+}
 
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
+fn run_mcp_loop(
+    cli: &CliConfig,
+    rt: &tokio::runtime::Runtime,
+    mut input: impl std::io::BufRead,
+    mut output: impl std::io::Write,
+) -> Result<()> {
+    use std::io::{BufRead, Read};
+    // Write one response line; a closed stdout pipe is a clean
+    // shutdown, not an error.
+    macro_rules! respond {
+        ($value:expr) => {
+            match writeln!(output, "{}", serde_json::to_string(&$value)?)
+                .and_then(|()| output.flush())
+            {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        };
+    }
+    loop {
+        // Read at most cap+1 bytes: enough to detect an overlong
+        // line without buffering it whole.
+        let mut buf: Vec<u8> = Vec::new();
+        let read = input
+            .by_ref()
+            .take((MCP_MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .context("reading MCP stdin")?;
+        if read == 0 {
+            return Ok(());
+        }
+        if buf.len() > MCP_MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            // Discard the rest of the overlong line in chunks so
+            // the next line parses cleanly.
+            loop {
+                let mut chunk: Vec<u8> = Vec::new();
+                let n = input
+                    .by_ref()
+                    .take(64 * 1024)
+                    .read_until(b'\n', &mut chunk)
+                    .context("reading MCP stdin")?;
+                if n == 0 || chunk.ends_with(b"\n") {
+                    break;
+                }
+            }
+            eprintln!("vibe-router mcp: ignoring line over the {MCP_MAX_LINE_BYTES}-byte limit");
+            respond!(mcp_parse_error_response(&format!(
+                "line exceeds the {MCP_MAX_LINE_BYTES}-byte limit"
+            )));
+            continue;
+        }
+        let line = match String::from_utf8(buf) {
+            Ok(line) => line,
+            Err(e) => {
+                // Never silently exit: log + parse-error response,
+                // then keep serving.
+                eprintln!("vibe-router mcp: ignoring invalid UTF-8 line: {e}");
+                respond!(mcp_parse_error_response("invalid UTF-8"));
+                continue;
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -2392,18 +3269,14 @@ fn cmd_mcp(args: CommonArgs) -> Result<()> {
                 // protocol channel) and answer with a JSON-RPC parse
                 // error so the client sees the failure.
                 eprintln!("vibe-router mcp: ignoring malformed JSON line: {e}");
-                let err = mcp_parse_error_response(&e.to_string());
-                writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
-                stdout.flush()?;
+                respond!(mcp_parse_error_response(&e.to_string()));
                 continue;
             }
         };
-        if let Some(resp) = handle_mcp_message(&cli, &rt, &req) {
-            writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-            stdout.flush()?;
+        if let Some(resp) = handle_mcp_message(cli, rt, &req) {
+            respond!(resp);
         }
     }
-    Ok(())
 }
 
 async fn execute_mcp_tool(
@@ -2412,12 +3285,28 @@ async fn execute_mcp_tool(
     arguments: &serde_json::Value,
 ) -> (String, bool) {
     let cfg = &cli.cfg;
+    // Unknown tools fail before any storage is opened.
+    if mcp_tool_schema(tool_name).is_none() {
+        return (format!("Error: unknown tool `{tool_name}`"), true);
+    }
     // Health is config-only: it must not open (and thereby
     // create) the database.
     if matches!(tool_name, "vibe_router_health" | "vr_health") {
+        // Config-file only, and labelled so: this stdio process
+        // has no live health tracker, and runtime/catalog
+        // providers registered on a running server are absent.
+        // ("Tracked providers" overclaimed both.)
         let providers: Vec<_> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
         return (
-            format!("Tracked providers: {}", providers.join(", ")),
+            format!(
+                "Config-file providers ({}): {}. Live tracked models/circuits: GET /api/health on a running server.",
+                providers.len(),
+                if providers.is_empty() {
+                    "none".to_string()
+                } else {
+                    providers.join(", ")
+                }
+            ),
             false,
         );
     }
@@ -2499,8 +3388,10 @@ async fn execute_mcp_tool(
                 .get("target")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            // Same validation as POST /api/aliases and the CLI.
-            match validate_alias_input(cfg, &backend, alias, target).await {
+            // Same validation as POST /api/aliases and the CLI
+            // (config-only target scope; storage errors fail).
+            let stored = backend.get_aliases().await.map_err(|e| e.to_string());
+            match validate_alias_input(cfg, stored, alias, target) {
                 Ok((alias, target)) => match backend.save_alias(&alias, &target).await {
                     Ok(_) => format!(
                         "Success: set alias `{alias}` -> `{target}` (restart the server to apply)"
@@ -2541,9 +3432,9 @@ async fn execute_mcp_tool(
                 Err(e) => format!("Error: {e}"),
             }
         }
-        _ => format!("Unknown tool: {tool_name}"),
+        _ => format!("Error: unknown tool `{tool_name}`"),
     };
-    let is_error = text.starts_with("Error") || text.starts_with("Unknown tool");
+    let is_error = text.starts_with("Error");
     (text, is_error)
 }
 
@@ -3162,5 +4053,461 @@ id = "m"
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One-shot stub HTTP server: captures the request, answers
+    /// with `status`/`body`. Returns (endpoint, request receiver).
+    fn stub_server(status: &str, body: &str) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let status = status.to_string();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), rx)
+    }
+
+    fn live_fixture_config(dir: &Path) -> PathBuf {
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            r#"
+[[providers]]
+id = "openrouter"
+base_url = "https://example.test/v1"
+[[providers.models]]
+id = "deepseek/deepseek-chat"
+
+[[providers]]
+id = "deepseek"
+base_url = "https://example.test/v1"
+[[providers.models]]
+id = "deepseek-chat"
+
+[[combos]]
+name = "mine"
+models = ["deepseek/deepseek-chat"]
+"#,
+        )
+        .unwrap();
+        config
+    }
+
+    #[test]
+    fn models_combos_live_first_with_runtime_and_auto() {
+        let dir = temp_dir("live-models");
+        let config = live_fixture_config(&dir);
+        // Live models include a runtime-only entry with price/rpm/tier.
+        let (endpoint, rx) = stub_server(
+            "200 OK",
+            r#"{"object":"list","data":[{"id":"runtime/only","owned_by":"runtime","free":false,"price_micros":{"prompt":10,"completion":20},"tier":"strong","rpm_used":3,"rpm_limit":60}]}"#,
+        );
+        let out = cmd_live_or_config(
+            Some(endpoint.clone()),
+            &CommonArgs {
+                config: config.clone(),
+                json: false,
+            },
+            "/v1/models",
+            "models",
+            |body| body["data"].as_array().cloned(),
+            config_model_entries,
+            render_models_table,
+        )
+        .unwrap();
+        assert!(
+            rx.recv().unwrap().starts_with("GET /v1/models"),
+            "live path"
+        );
+        assert!(out.contains("live from"), "{out}");
+        assert!(out.contains("runtime/only"), "{out}");
+        assert!(out.contains("10/20"), "price rendered: {out}");
+        assert!(out.contains("3/60"), "rpm rendered: {out}");
+        assert!(out.contains("strong"), "tier rendered: {out}");
+
+        // Live combos render origin/auto/shadowed.
+        let (endpoint, _rx) = stub_server(
+            "200 OK",
+            r#"[{"name":"deepseek-chat","models":["a/x","b/x"],"origin":"auto","auto":true,"shadowed_file":false},{"name":"mine","models":["a/x"],"origin":"runtime","auto":false,"shadowed_file":true}]"#,
+        );
+        let out = cmd_live_or_config(
+            Some(endpoint),
+            &CommonArgs {
+                config: config.clone(),
+                json: true,
+            },
+            "/api/combos",
+            "combos",
+            |body| body.as_array().cloned(),
+            config_combo_entries,
+            render_combos_table,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["source"], "live");
+        assert_eq!(v["combos"][0]["origin"], "auto");
+        assert_eq!(v["combos"][1]["shadowed_file"], true);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn models_combos_refused_falls_back_labelled_and_agree_on_auto() {
+        let dir = temp_dir("fallback-models");
+        let config = live_fixture_config(&dir);
+        // Bind then drop: connection refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let args = CommonArgs {
+            config: config.clone(),
+            json: true,
+        };
+        let out = cmd_live_or_config(
+            Some(endpoint.clone()),
+            &args,
+            "/api/combos",
+            "combos",
+            |body| body.as_array().cloned(),
+            config_combo_entries,
+            render_combos_table,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["source"], "config", "fallback labelled in JSON: {out}");
+        assert_eq!(v["endpoint"], endpoint);
+        let names: Vec<&str> = v["combos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"mine"), "{names:?}");
+        assert!(
+            names.contains(&"deepseek-chat"),
+            "config combos include the auto-combo models shows: {names:?}"
+        );
+        let auto = v["combos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "deepseek-chat")
+            .unwrap();
+        assert_eq!(auto["origin"], "auto");
+        assert_eq!(auto["auto"], true);
+
+        // Text fallback is labelled config-only too.
+        let out = cmd_live_or_config(
+            Some(endpoint),
+            &CommonArgs {
+                config,
+                json: false,
+            },
+            "/v1/models",
+            "models",
+            |body| body["data"].as_array().cloned(),
+            config_model_entries,
+            render_models_table,
+        )
+        .unwrap();
+        assert!(out.contains("config-only"), "{out}");
+        assert!(out.contains("deepseek/deepseek-chat"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn models_explicit_endpoint_401_errors_implicit_falls_back() {
+        let dir = temp_dir("explicit-401");
+        let config = live_fixture_config(&dir);
+        let (endpoint, _rx) = stub_server("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
+        let err = cmd_live_or_config(
+            Some(endpoint),
+            &CommonArgs {
+                config: config.clone(),
+                json: false,
+            },
+            "/v1/models",
+            "models",
+            |body| body["data"].as_array().cloned(),
+            config_model_entries,
+            render_models_table,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("401"), "{err}");
+        assert!(err.to_string().contains("bad key"), "{err}");
+
+        // Implicit endpoint (from config host/port) answering 401
+        // falls back, labelled.
+        let (endpoint, _rx) = stub_server("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#);
+        let port: u16 = endpoint.rsplit(':').next().unwrap().parse().unwrap();
+        let implicit_config = dir.join("implicit.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text = format!("[server]\nhost = \"127.0.0.1\"\nport = {port}\n{text}");
+        std::fs::write(&implicit_config, text).unwrap();
+        let out = cmd_live_or_config(
+            None,
+            &CommonArgs {
+                config: implicit_config,
+                json: true,
+            },
+            "/v1/models",
+            "models",
+            |body| body["data"].as_array().cloned(),
+            config_model_entries,
+            render_models_table,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["source"], "config", "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rates_cli_list_flags_frontier_and_set_unset_hit_admin_api() {
+        let dir = temp_dir("rates-cli");
+        let config = live_fixture_config(&dir);
+        let args = CommonArgs {
+            config,
+            json: false,
+        };
+
+        let (endpoint, rx) = stub_server(
+            "200 OK",
+            r#"{"rates":[{"id":"a/gpt-4o","source":"frontier","effective":{"prompt_micros":2500000,"completion_micros":10000000}},{"id":"a/m","source":"unpriced","effective":null}]}"#,
+        );
+        let (_ep, _status, body) = rates_admin_call(
+            Some(endpoint),
+            &args,
+            reqwest::Method::GET,
+            "/api/rates",
+            None,
+        )
+        .unwrap();
+        assert!(rx.recv().unwrap().starts_with("GET /api/rates"));
+        let table = render_rates_table(body["rates"].as_array().unwrap());
+        assert!(table.contains("~frontier-estimate"), "{table}");
+        assert!(table.contains("2500000/10000000"), "{table}");
+        assert!(table.contains("unpriced"), "{table}");
+
+        let (endpoint, rx) = stub_server("201 Created", r#"{"model":"a/m","source":"persisted"}"#);
+        cmd_rates_set("a/m".into(), 0, 0, Some(endpoint), args.clone()).unwrap();
+        let req = rx.recv().unwrap();
+        assert!(req.starts_with("POST /api/rates"), "{req}");
+        assert!(
+            req.contains("\"prompt_micros\":0"),
+            "zero = free sent: {req}"
+        );
+
+        let (endpoint, rx) = stub_server("204 No Content", "");
+        cmd_rates_unset("a/vendor/model".into(), Some(endpoint), args).unwrap();
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("DELETE /api/rates/a/vendor/model"),
+            "wildcard path keeps slashes: {req}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mcp_validation_types_required_unknown_and_notification_writes() {
+        // Wrong type names the argument and both types.
+        let err = validate_mcp_arguments(
+            "vibe_router_set_alias",
+            &serde_json::json!({"alias": 123, "target": "good/m"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("`alias`"), "{err}");
+        assert!(err.contains("must be a string (got number)"), "{err}");
+        // Missing required.
+        let err = validate_mcp_arguments(
+            "vibe_router_set_alias",
+            &serde_json::json!({"alias": "fast"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing required argument `target`"), "{err}");
+        // Unknown tool fails validation (before any DB open).
+        let err = validate_mcp_arguments("nope_tool", &serde_json::json!({})).unwrap_err();
+        assert!(err.contains("unknown tool `nope_tool`"), "{err}");
+        // Non-object arguments name the got-type.
+        let err =
+            validate_mcp_arguments("vibe_router_status", &serde_json::json!([1])).unwrap_err();
+        assert!(err.contains("must be a JSON object (got array)"), "{err}");
+
+        let cli = mcp_cli();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Unknown tool via dispatch: error result, no DB created
+        // side effect needed to prove ordering — validation text.
+        let resp = handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": "nope_tool", "arguments": {}}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown tool"),
+            "{resp}"
+        );
+        // Write tool as notification: refused, nothing persisted.
+        let resp = handle_mcp_message(
+            &cli,
+            &rt,
+            &serde_json::json!({"jsonrpc": "2.0", "method": "tools/call",
+                                "params": {"name": "vibe_router_set_alias",
+                                           "arguments": {"alias": "sneaky", "target": "good/m"}}}),
+        );
+        assert!(resp.is_none(), "notification gets no response");
+        let aliases = rt.block_on(async {
+            let backend =
+                vibe_router_storage::SqliteAsyncBackend::open(&cli.cfg.storage.sqlite_path)
+                    .await
+                    .unwrap();
+            backend.get_aliases().await.unwrap()
+        });
+        assert!(
+            !aliases.contains_key("sneaky"),
+            "notification write must not persist: {aliases:?}"
+        );
+        // Health labels config-only scope with a count.
+        let (text, is_error) = rt.block_on(execute_mcp_tool(
+            &cli,
+            "vibe_router_health",
+            &serde_json::json!({}),
+        ));
+        assert!(!is_error);
+        assert!(text.contains("Config-file providers (1): good"), "{text}");
+        assert!(text.contains("/api/health"), "{text}");
+    }
+
+    #[test]
+    fn mcp_alias_storage_error_fails_and_scope_is_honest() {
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"good\"\nbase_url = \"https://example.test/v1\"\n\n[[providers.models]]\nid = \"m\"\n",
+        )
+        .unwrap();
+        // Storage error is not swallowed.
+        let err =
+            validate_alias_input(&cfg, Err("disk gone".to_string()), "fast", "good/m").unwrap_err();
+        assert!(err.contains("storage error reading aliases"), "{err}");
+        // Catalog/daily-free style target: config-only scope stated.
+        let err = validate_alias_input(
+            &cfg,
+            Ok(std::collections::HashMap::new()),
+            "fast",
+            "daily-free",
+        )
+        .unwrap_err();
+        assert!(err.contains("config-only"), "{err}");
+        assert!(err.contains("POST /api/aliases"), "{err}");
+    }
+
+    #[test]
+    fn mcp_loop_caps_lines_and_survives_invalid_utf8() {
+        let cli = mcp_cli();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(b"\xff\xfe not utf8\n");
+        input.extend(std::iter::repeat_n(b'x', MCP_MAX_LINE_BYTES + 10));
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n");
+        let mut output: Vec<u8> = Vec::new();
+        run_mcp_loop(&cli, &rt, std::io::Cursor::new(input), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert!(
+            lines[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("UTF-8"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1]["error"]["code"], -32700);
+        assert!(
+            lines[1]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("limit"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2]["id"], 9, "loop keeps serving after bad lines");
+    }
+
+    fn tui_fixture() -> TuiState {
+        TuiState {
+            profile: "vps".into(),
+            total_ram_mb: 4096,
+            cpu_cores: 4,
+            storage_path: "/very/long/path/that/keeps/going/and/going/router.db".into(),
+            ram_first_storage: false,
+            requests: 0,
+            succeeded: 0,
+            failed: 0,
+            spend_micros: 0,
+            unpriced_rows: 0,
+            avg_latency_ms: 0,
+            p50_latency_ms: 0,
+            p95_latency_ms: 0,
+            p99_latency_ms: 0,
+            providers: vec![],
+            aliases: (0..8)
+                .map(|i| (format!("alias-{i}"), "good/m".to_string()))
+                .collect(),
+            interval_secs: 1,
+        }
+    }
+
+    #[test]
+    fn tui_render_aligns_truncates_and_states_zero_honestly() {
+        let state = tui_fixture();
+        for width in [40usize, 60, 80, 120] {
+            let out = render_tui(&state, width);
+            let widths: std::collections::HashSet<usize> =
+                out.lines().map(|l| l.chars().count()).collect();
+            assert_eq!(widths.len(), 1, "width {width} borders align:\n{out}");
+            assert_eq!(*widths.iter().next().unwrap(), width.clamp(40, 160));
+        }
+        let out = render_tui(&state, 60);
+        assert!(out.contains("LATENCY:   — (no requests yet)"), "{out}");
+        assert!(!out.contains("0ms"), "no fabricated 0ms: {out}");
+        assert!(
+            out.contains("CONFIGURED PROVIDERS (config-only): (0)"),
+            "{out}"
+        );
+        assert!(out.contains("• none"), "zero providers say none: {out}");
+        assert!(out.contains("+2 more"), "alias truncation counted: {out}");
+        assert!(out.contains('…'), "long storage path truncated: {out}");
+
+        let json = tui_json(&state);
+        assert!(json["latency_ms"].is_null(), "JSON latency null: {json}");
+        assert_eq!(json["providers_source"], "config-only");
+        assert_eq!(json["interval_secs"], 1);
+        assert_eq!(json["aliases"].as_array().unwrap().len(), 8);
     }
 }

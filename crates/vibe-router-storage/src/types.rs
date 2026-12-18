@@ -394,10 +394,18 @@ pub struct CostBreakdown {
     pub unpriced_rows: u64,
 }
 
-/// Per-million-token rates, in micro-dollars, keyed by `provider/model`.
+/// Per-million-token rates, in micro-dollars, keyed by `provider/model`
+/// or a bare upstream model id.
 ///
-/// Prices live in storage so they can be edited at runtime; the config file
-/// seeds them. A model with no rate is *unpriced*, never free.
+/// Three tiers price a request, most authoritative first: a persisted
+/// operator rate (set via `POST /api/rates` / `vibe-router rates set`,
+/// stored in the `rates` table), then a declared `price_micros` from
+/// config/catalog/runtime declarations (in-memory only — the config
+/// file does *not* seed the rates table), then an embedded frontier
+/// estimate ([`Rates::default_frontier_rates`]). A model matched by
+/// no tier is *unpriced*, never free; an explicit zero rate is how
+/// free is stated. `GET /api/rates` shows which tier prices each
+/// model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rates {
     /// Micro-dollars per 1M prompt tokens.

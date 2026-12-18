@@ -121,6 +121,11 @@ pub trait StorageBackend: Send + Sync {
     /// rows, so historical spend stays reproducible after a price edit.
     async fn set_rate(&self, model: &str, rates: Rates) -> BackendResult<()>;
 
+    /// Remove a persisted rate by its stored key. Returns whether
+    /// a row existed; after deletion pricing falls back to the
+    /// declared price, then the embedded frontier estimate.
+    async fn delete_rate(&self, model: &str) -> BackendResult<bool>;
+
     /// Explicitly persisted rates only, keyed as stored
     /// (`provider/model` or a bare upstream model id). Embedded default
     /// rates used for cost estimation are deliberately excluded: a

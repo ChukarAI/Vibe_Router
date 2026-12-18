@@ -1537,6 +1537,9 @@ mod tests {
             ) -> vibe_router_storage::BackendResult<()> {
                 Err(BackendError::Unavailable("down".into()))
             }
+            async fn delete_rate(&self, _m: &str) -> vibe_router_storage::BackendResult<bool> {
+                Err(BackendError::Unavailable("down".into()))
+            }
             async fn get_rates(
                 &self,
             ) -> vibe_router_storage::BackendResult<HashMap<String, Rates>> {
@@ -1982,6 +1985,9 @@ mod tests {
             unimplemented!()
         }
         async fn set_rate(&self, _model: &str, _rates: Rates) -> BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_rate(&self, _model: &str) -> BackendResult<bool> {
             unimplemented!()
         }
         async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
