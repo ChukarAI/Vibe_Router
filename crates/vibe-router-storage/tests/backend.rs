@@ -194,7 +194,7 @@ async fn sqlite_backend_persists_across_reopen() {
             .await
             .unwrap();
         b.save_alias("p", "persisted/m").await.unwrap();
-        b.flush().await;
+        b.flush().await.unwrap();
     }
 
     // Reopen: everything a restart must preserve is still there.
@@ -222,7 +222,7 @@ async fn corrupt_row_is_an_error_not_a_silent_empty_result() {
         let b = vibe_router_storage::SqliteAsyncBackend::open(&path)
             .await
             .unwrap();
-        b.flush().await;
+        b.flush().await.unwrap();
     }
     // Corrupt a payload directly.
     {

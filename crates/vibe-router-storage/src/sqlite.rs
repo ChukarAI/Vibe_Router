@@ -47,7 +47,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -280,18 +280,93 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 enum Message {
     Usage(Box<UsageRecord>),
-    /// Reply once every write queued before this message is committed.
-    Flush(oneshot::Sender<()>),
+    /// Reply once every write queued before this message is
+    /// committed — or with the error for any accepted row the
+    /// writer had to drop since the previous flush, so a flush
+    /// (and every read path that flushes first) can never report
+    /// stale success over a silently lost row.
+    Flush(oneshot::Sender<BackendResult<()>>),
+}
+
+/// Bounded writer-insert retries. Each attempt already waits out
+/// the 5s busy timeout inside SQLite, so three attempts ride out
+/// an external write lock held for roughly 15 seconds; beyond
+/// that the row is dropped *loudly* (see [`WriterHealth`])
+/// rather than stalling the queue — and, once it fills, the
+/// request path — without bound. The backoff sleeps happen
+/// between attempts, outside the connection mutex, so readers
+/// are not held behind the retry loop itself.
+const WRITER_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
+
+/// Writer liveness and accepted-row loss accounting, shared
+/// between the store and its writer thread.
+///
+/// `record_usage` returns once a row is *accepted* into the
+/// bounded queue; if the writer ultimately cannot commit an
+/// accepted row (insert failure past the bounded retries, or a
+/// full/dead queue on the sync `append` path), the drop is
+/// counted here, logged at error level, and surfaced as an
+/// error by the next flush — which every spend/metrics/
+/// breakdown/aggregates read performs first. The counter is
+/// cumulative for the store's lifetime
+/// ([`SqliteStore::dropped_usage_rows`]); the pending error is
+/// reported exactly once, by the first flush after the drop, so
+/// one loss does not wedge every later read while still never
+/// passing silently.
+struct WriterHealth {
+    dropped: AtomicU64,
+    pending_error: Mutex<Option<String>>,
+    alive: AtomicBool,
+}
+
+impl WriterHealth {
+    fn new() -> Self {
+        Self {
+            dropped: AtomicU64::new(0),
+            pending_error: Mutex::new(None),
+            alive: AtomicBool::new(true),
+        }
+    }
+
+    /// Record one accepted row that will never be committed.
+    fn record_drop(&self, reason: String) {
+        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::error!(
+            dropped_usage_rows = dropped,
+            "usage writer dropped an accepted row: {reason}"
+        );
+        *self.pending_error.lock() = Some(format!(
+            "usage writer dropped {dropped} accepted row(s) in total;              most recent: {reason}"
+        ));
+    }
+
+    /// Take the not-yet-reported drop error, if any.
+    fn take_pending_error(&self) -> Option<String> {
+        self.pending_error.lock().take()
+    }
+}
+
+/// Marks the writer dead when its loop exits for any reason
+/// (queue closed at store drop, panic, runtime failure), so
+/// flush/read paths error instead of serving stale success.
+struct WriterAliveGuard(Arc<WriterHealth>);
+
+impl Drop for WriterAliveGuard {
+    fn drop(&mut self) {
+        self.0.alive.store(false, Ordering::Relaxed);
+    }
 }
 
 pub struct SqliteStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
     tx: mpsc::Sender<Message>,
+    /// Writer liveness + dropped-accepted-row accounting.
+    writer_health: Arc<WriterHealth>,
     /// Set on any mutation; cleared by a successful disk snapshot. Drives the
     /// portable-mode periodic flush so a clean store never touches the disk.
     dirty: Arc<AtomicBool>,
     /// Serializes disk snapshots. The periodic portable flush and the shutdown
-    /// flush can otherwise race on the same `tmp.<pid>` path; holding this lock
+    /// flush can otherwise race the same target file; holding this lock
     /// for the backup+rename keeps each snapshot atomic and intact.
     snapshot_lock: Arc<Mutex<()>>,
     /// Persisted operator rates, cached in memory (loaded at open,
@@ -568,10 +643,38 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     normalize_absolute(a) == normalize_absolute(b)
 }
 
+/// Unique temp path for one portable snapshot of `disk_path`:
+/// the *full* file name plus pid plus a process-wide counter,
+/// appended — never `with_extension`, which replaced the
+/// extension and made `usage.db` and `usage.sqlite` in one
+/// directory share `usage.tmp.<pid>` (concurrent flushes then
+/// corrupted/refused each other), and never pid alone, which
+/// two stores in one process flushing the same target would
+/// share.
+fn snapshot_tmp_path(disk_path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    sidecar_path(disk_path, &format!(".tmp.{}.{n}", std::process::id()))
+}
+
 impl SqliteStore {
     /// Open (creating if needed) a disk-backed store, or `:memory:`.
+    ///
+    /// An empty (or whitespace-only) path is an error, never a
+    /// silent ephemeral database: SQLite itself treats `""` as a
+    /// private temporary file, so accepting it here would lose
+    /// all state on close while looking like a successful open.
+    /// Callers that mean "no persistence" say `:memory:`
+    /// explicitly (the server already special-cases an empty
+    /// configured path before reaching this).
     pub fn open_sync(path: impl AsRef<Path>) -> BackendResult<Self> {
         let path = path.as_ref();
+        if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
+            return Err(BackendError::Invalid(
+                "empty database path: pass a file path, or \":memory:\"                  for an explicit in-memory store"
+                    .into(),
+            ));
+        }
         let path_str = path.to_string_lossy().into_owned();
         let is_memory = path_str == ":memory:";
         if !is_memory {
@@ -588,6 +691,11 @@ impl SqliteStore {
         // brief lock contention.
         conn.busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| BackendError::Query(e.to_string()))?;
+        // Refuse a newer-schema database before touching it at
+        // all — no journal-mode switch, no CREATE TABLE — so a
+        // refused open leaves the file exactly as it was found
+        // for the newer build that owns it.
+        check_schema_version(&conn)?;
         // Incremental auto-vacuum lets a prune hand freed pages back
         // to the OS a few at a time. It can only be chosen before
         // the first table exists — and before `journal_mode=WAL`
@@ -638,11 +746,19 @@ impl SqliteStore {
         let dirty = Arc::new(AtomicBool::new(false));
         let retention_days = Arc::new(AtomicI64::new(DEFAULT_USAGE_RETENTION_DAYS as i64));
         let (tx, rx) = mpsc::channel::<Message>(WRITER_CAPACITY);
-        spawn_writer(conn.clone(), rx, dirty.clone(), retention_days.clone());
+        let writer_health = Arc::new(WriterHealth::new());
+        spawn_writer(
+            conn.clone(),
+            rx,
+            dirty.clone(),
+            retention_days.clone(),
+            writer_health.clone(),
+        )?;
 
         Ok(Self {
             conn,
             tx,
+            writer_health,
             dirty,
             retention_days,
             snapshot_lock: Arc::new(Mutex::new(())),
@@ -687,6 +803,12 @@ impl SqliteStore {
     /// a snapshot over the file.
     pub fn open_portable(disk_path: impl AsRef<Path>) -> BackendResult<Self> {
         let disk_path = disk_path.as_ref();
+        if disk_path.as_os_str().is_empty() || disk_path.to_string_lossy().trim().is_empty() {
+            return Err(BackendError::Invalid(
+                "empty portable database path: pass the disk file to                  hydrate from and snapshot back to"
+                    .into(),
+            ));
+        }
         let mem = Self::open_sync(":memory:")?;
         let before = capture_disk_stamp(disk_path)
             .map_err(|e| BackendError::Io(format!("{}: {e}", disk_path.display())))?;
@@ -784,6 +906,28 @@ impl SqliteStore {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
+    /// Accepted usage rows the writer could not commit over this
+    /// store's lifetime (insert failure past the bounded
+    /// retries, or a full/dead queue on the sync `append` path).
+    /// Each drop is also logged at error level and reported once
+    /// by the next [`Self::flush`]; this counter is the
+    /// cumulative record that survives that report.
+    pub fn dropped_usage_rows(&self) -> u64 {
+        self.writer_health.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Error if the writer thread is gone: reads must not serve
+    /// stale success over a queue nobody is draining.
+    fn check_writer_alive(&self) -> BackendResult<()> {
+        if self.writer_health.alive.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            Err(BackendError::Unavailable(
+                "usage writer stopped; queued usage rows may not be committed".into(),
+            ))
+        }
+    }
+
     /// Set the raw-usage retention window. `Some(days)` folds rows
     /// older than `days` into the rollup on the writer thread's
     /// prune cadence (hourly or every 1,000 inserts); `None` and
@@ -827,13 +971,30 @@ impl SqliteStore {
         self.prune_expired_usage_at(now_secs())
     }
 
-    /// Wait until every record queued so far is committed. Tests and graceful
-    /// shutdown only; the request path never blocks on it.
-    pub async fn flush(&self) {
+    /// Wait until every record queued so far is committed.
+    /// Tests, graceful shutdown, and the read paths that must
+    /// see just-recorded rows; the request path never blocks on
+    /// it.
+    ///
+    /// Errors when the writer is dead, or when any row accepted
+    /// since the previous flush had to be dropped after the
+    /// bounded insert retries — a flush must never certify
+    /// completeness over a silently lost row. The drop error is
+    /// reported by the first flush after the drop (see
+    /// [`WriterHealth`]); [`Self::dropped_usage_rows`] keeps the
+    /// cumulative count.
+    pub async fn flush(&self) -> BackendResult<()> {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(Message::Flush(tx)).await.is_ok() {
-            let _ = rx.await;
-        }
+        self.tx.send(Message::Flush(tx)).await.map_err(|_| {
+            BackendError::Unavailable(
+                "usage writer stopped; queued usage rows may not be committed".into(),
+            )
+        })?;
+        rx.await.map_err(|_| {
+            BackendError::Unavailable(
+                "usage writer stopped; queued usage rows may not be committed".into(),
+            )
+        })?
     }
 
     /// Snapshot the in-memory database to disk via atomic write-to-temp +
@@ -875,19 +1036,30 @@ impl SqliteStore {
     /// [`Self::flush_to_disk`] body, with the snapshot lock held
     /// and dirty already cleared by the caller.
     fn flush_to_disk_locked(&self, disk_path: &Path) -> BackendResult<()> {
+        if disk_path.as_os_str().is_empty() || disk_path.to_string_lossy().trim().is_empty() {
+            return Err(BackendError::Invalid(
+                "empty snapshot path: pass the disk file to write".into(),
+            ));
+        }
         if let Some(parent) = disk_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| BackendError::Io(format!("{}: {e}", parent.display())))?;
             }
         }
-        let tmp_path = disk_path.with_extension(format!("tmp.{}", std::process::id()));
+        let tmp_path = snapshot_tmp_path(disk_path);
         let remove_tmp = |tmp_path: &Path| {
             let _ = std::fs::remove_file(tmp_path);
             for suffix in ["-wal", "-shm", "-journal"] {
                 let _ = std::fs::remove_file(sidecar_path(tmp_path, suffix));
             }
         };
+        // A stale temp file from a crashed earlier snapshot
+        // (pid reuse can reissue the same name in a later
+        // process) must not become the backup destination:
+        // backing up into a larger stale image could leave
+        // trailing pages from the old snapshot in the new one.
+        remove_tmp(&tmp_path);
         let backup_result = (|| -> BackendResult<()> {
             let mut tmp_conn = rusqlite::Connection::open(&tmp_path)
                 .map_err(|e| BackendError::Io(format!("{}: {e}", tmp_path.display())))?;
@@ -1079,7 +1251,8 @@ impl SqliteStore {
         &self,
         window: Duration,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
-        let cutoff = now_secs().saturating_sub(window.as_secs() as i64);
+        let now = now_secs();
+        let cutoff = now.saturating_sub(window.as_secs() as i64);
         // One lock across both queries: the exact-latency pass is
         // sized from the grouped pass, and a writer slipping rows
         // between them would break that bound.
@@ -1093,15 +1266,15 @@ impl SqliteStore {
             .prepare(&sql)
             .map_err(|e| BackendError::Query(e.to_string()))?;
         let mapped = stmt
-            .query_map([cutoff], |r| {
+            .query_map([cutoff, now], |r| {
                 let mut hist = [0u64; 24];
                 for (i, bucket) in hist.iter_mut().enumerate() {
-                    *bucket = r.get::<_, i64>(3 + i)? as u64;
+                    *bucket = saturating_u64(r.get::<_, f64>(3 + i)?);
                 }
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, i64>(2)? as u64,
+                    clamped_u64(r.get::<_, i64>(1)?),
+                    saturating_u64(r.get::<_, f64>(2)?),
                     hist,
                 ))
             })
@@ -1118,20 +1291,20 @@ impl SqliteStore {
         // `usage_metrics_conn` uses; beyond it the histogram
         // bucket bound stands, so a busy 24h window never
         // materializes per-key latency vectors without bound.
-        let total_success_samples: u64 = groups.iter().map(|g| g.2).sum();
+        let total_success_samples: u64 = groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.2));
         let mut exact: HashMap<String, Vec<u64>> = HashMap::new();
         if total_success_samples > 0 && total_success_samples <= EXACT_LATENCY_MAX_ROWS {
             let mut stmt = conn
                 .prepare(
                     "SELECT requested_model, served_model, provider, latency_ms
                      FROM usage
-                     WHERE ts >= ?1 AND cached = 0
+                     WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
                        AND (error_code IS NULL OR error_code != 'daily_budget_exceeded')
                        AND status BETWEEN 200 AND 299",
                 )
                 .map_err(|e| BackendError::Query(e.to_string()))?;
             let mapped = stmt
-                .query_map([cutoff], |r| {
+                .query_map([cutoff, now], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -1197,6 +1370,15 @@ impl SqliteStore {
         if record.cached {
             return (0, false);
         }
+        if record.prompt_tokens == 0 && record.completion_tokens == 0 {
+            // Nothing was consumed (e.g. a 429 budget/rate-limit
+            // row that never reached a model): cost is genuinely
+            // zero, not unknown. Marking it unpriced inflated the
+            // unknown-cost count with rows that cost nothing —
+            // and disagreed with the migration backfill, which
+            // only flags rows with tokens.
+            return (0, false);
+        }
         let keys = price_keys(record);
         let rate = [persisted, declared, frontier_rates()]
             .into_iter()
@@ -1242,27 +1424,27 @@ fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetrics
         .query_row([], |r| {
             let mut hist = [0u64; 24];
             for (i, bucket) in hist.iter_mut().enumerate() {
-                *bucket = r.get::<_, i64>(12 + i)? as u64;
+                *bucket = saturating_u64(r.get::<_, f64>(12 + i)?);
             }
             Ok((
                 UsageMetricsSummary {
-                    requests: r.get::<_, i64>(0)? as u64,
-                    succeeded: r.get::<_, i64>(1)? as u64,
-                    failed: r.get::<_, i64>(2)? as u64,
-                    prompt_tokens: r.get::<_, i64>(3)? as u64,
-                    completion_tokens: r.get::<_, i64>(4)? as u64,
-                    total_cost_micros: r.get::<_, i64>(5)? as u64,
-                    estimated_rows: r.get::<_, i64>(6)? as u64,
-                    streamed_requests: r.get::<_, i64>(7)? as u64,
-                    failovers: r.get::<_, i64>(8)? as u64,
+                    requests: saturating_u64(r.get::<_, f64>(0)?),
+                    succeeded: saturating_u64(r.get::<_, f64>(1)?),
+                    failed: saturating_u64(r.get::<_, f64>(2)?),
+                    prompt_tokens: saturating_u64(r.get::<_, f64>(3)?),
+                    completion_tokens: saturating_u64(r.get::<_, f64>(4)?),
+                    total_cost_micros: saturating_u64(r.get::<_, f64>(5)?),
+                    estimated_rows: saturating_u64(r.get::<_, f64>(6)?),
+                    streamed_requests: saturating_u64(r.get::<_, f64>(7)?),
+                    failovers: saturating_u64(r.get::<_, f64>(8)?),
                     avg_latency_ms: 0,
                     p50_latency_ms: 0,
                     p95_latency_ms: 0,
                     p99_latency_ms: 0,
                 },
-                r.get::<_, i64>(9)? as u64,
-                r.get::<_, i64>(10)? as u64,
-                r.get::<_, i64>(11)? as u64,
+                saturating_u64(r.get::<_, f64>(9)?),
+                saturating_u64(r.get::<_, f64>(10)?),
+                saturating_u64(r.get::<_, f64>(11)?),
                 hist,
             ))
         })
@@ -1318,13 +1500,13 @@ fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdo
                     served_model: r.get(1)?,
                     combo: r.get(2)?,
                     role: r.get(3)?,
-                    counted_requests: r.get::<_, i64>(4)? as u64,
-                    prompt_tokens: r.get::<_, i64>(5)? as u64,
-                    completion_tokens: r.get::<_, i64>(6)? as u64,
-                    cost_micros: r.get::<_, i64>(7)? as u64,
-                    estimated_rows: r.get::<_, i64>(8)? as u64,
-                    unpriced_rows: r.get::<_, i64>(9)? as u64,
-                    priced_cost_micros: r.get::<_, i64>(10)? as u64,
+                    counted_requests: saturating_u64(r.get::<_, f64>(4)?),
+                    prompt_tokens: saturating_u64(r.get::<_, f64>(5)?),
+                    completion_tokens: saturating_u64(r.get::<_, f64>(6)?),
+                    cost_micros: saturating_u64(r.get::<_, f64>(7)?),
+                    estimated_rows: saturating_u64(r.get::<_, f64>(8)?),
+                    unpriced_rows: saturating_u64(r.get::<_, f64>(9)?),
+                    priced_cost_micros: saturating_u64(r.get::<_, f64>(10)?),
                 })
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1337,8 +1519,10 @@ fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdo
 
     let mut breakdown = CostBreakdown::default();
     for group in &groups {
-        breakdown.total_micros += group.priced_cost_micros;
-        breakdown.unpriced_rows += group.unpriced_rows;
+        breakdown.total_micros =
+            saturating_add_capped(breakdown.total_micros, group.priced_cost_micros);
+        breakdown.unpriced_rows =
+            saturating_add_capped(breakdown.unpriced_rows, group.unpriced_rows);
         accumulate_group(&mut breakdown.by_provider, &group.provider, group);
         accumulate_group(&mut breakdown.by_model, &group.served_model, group);
         if !group.combo.is_empty() {
@@ -1374,39 +1558,39 @@ fn aliases_conn(conn: &rusqlite::Connection) -> BackendResult<HashMap<String, St
 fn totals_conn(conn: &rusqlite::Connection) -> BackendResult<Totals> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT COALESCE(SUM(requests), 0),
-                    COALESCE(SUM(succeeded), 0),
-                    COALESCE(SUM(failed), 0),
-                    COALESCE(SUM(prompt_tokens), 0),
-                    COALESCE(SUM(completion_tokens), 0),
-                    COALESCE(SUM(estimated_sum), 0)
+            "SELECT COALESCE(total(requests), 0),
+                    COALESCE(total(succeeded), 0),
+                    COALESCE(total(failed), 0),
+                    COALESCE(total(prompt_tokens), 0),
+                    COALESCE(total(completion_tokens), 0),
+                    COALESCE(total(estimated_sum), 0)
              FROM (
                 SELECT COUNT(*) AS requests,
-                       COALESCE(SUM(status BETWEEN 200 AND 299), 0) AS succeeded,
-                       COALESCE(SUM(status >= 400 AND status != 499), 0) AS failed,
-                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-                       COALESCE(SUM(usage_estimated), 0) AS estimated_sum
+                       COALESCE(total(status BETWEEN 200 AND 299), 0) AS succeeded,
+                       COALESCE(total(status >= 400 AND status != 499), 0) AS failed,
+                       COALESCE(total(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(total(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(total(usage_estimated), 0) AS estimated_sum
                 FROM usage
                 UNION ALL
-                SELECT COALESCE(SUM(requests), 0),
-                       COALESCE(SUM(succeeded), 0),
-                       COALESCE(SUM(failed), 0),
-                       COALESCE(SUM(prompt_tokens), 0),
-                       COALESCE(SUM(completion_tokens), 0),
-                       COALESCE(SUM(estimated_sum), 0)
+                SELECT COALESCE(total(requests), 0),
+                       COALESCE(total(succeeded), 0),
+                       COALESCE(total(failed), 0),
+                       COALESCE(total(prompt_tokens), 0),
+                       COALESCE(total(completion_tokens), 0),
+                       COALESCE(total(estimated_sum), 0)
                 FROM usage_rollup
              )",
         )
         .map_err(|e| BackendError::Query(e.to_string()))?;
     stmt.query_row([], |r| {
         Ok(Totals {
-            requests: r.get::<_, i64>(0)? as u64,
-            succeeded: r.get::<_, i64>(1)? as u64,
-            failed: r.get::<_, i64>(2)? as u64,
-            prompt_tokens: r.get::<_, i64>(3)? as u64,
-            completion_tokens: r.get::<_, i64>(4)? as u64,
-            estimated_usage_rows: r.get::<_, i64>(5)? as u64,
+            requests: saturating_u64(r.get::<_, f64>(0)?),
+            succeeded: saturating_u64(r.get::<_, f64>(1)?),
+            failed: saturating_u64(r.get::<_, f64>(2)?),
+            prompt_tokens: saturating_u64(r.get::<_, f64>(3)?),
+            completion_tokens: saturating_u64(r.get::<_, f64>(4)?),
+            estimated_usage_rows: saturating_u64(r.get::<_, f64>(5)?),
         })
     })
     .map_err(|e| BackendError::Query(e.to_string()))
@@ -1661,8 +1845,14 @@ impl ReadOnlyStore {
     }
 }
 
-/// Spawn the single background writer on the current runtime, or on a dedicated
-/// thread when opened outside one (CLI inspection commands).
+/// Spawn the single background writer on its own dedicated
+/// thread, always — never on the caller's runtime. A writer
+/// bound to the opening runtime died with it: accepted rows in
+/// the queue were lost and later reads served stale success
+/// over a queue nobody drained. The dedicated thread (with its
+/// own current-thread runtime for the channel/timer) lives
+/// until every sender is dropped, i.e. until the store itself
+/// is gone, whatever runtime opened or later uses the store.
 ///
 /// The writer also owns retention pruning: hourly or every
 /// [`PRUNE_EVERY_INSERTS`] usage inserts it folds expired raw rows
@@ -1670,76 +1860,109 @@ impl ReadOnlyStore {
 /// dashboard read, not at open — keeps it off every latency path;
 /// each batch holds the connection mutex only for its own
 /// transaction, exactly like a write.
+///
+/// A failing insert is retried with bounded backoff
+/// ([`WRITER_RETRY_DELAYS`]); a row that still cannot commit is
+/// recorded in [`WriterHealth`] (counter + error log + error on
+/// the next flush) instead of being silently discarded.
 fn spawn_writer(
     conn: Arc<Mutex<rusqlite::Connection>>,
     mut rx: mpsc::Receiver<Message>,
     dirty: Arc<AtomicBool>,
     retention_days: Arc<AtomicI64>,
-) {
-    let run = async move {
-        let mut inserts_since_prune: u64 = 0;
-        let mut next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
-        loop {
-            let wait = next_prune.saturating_duration_since(tokio::time::Instant::now());
-            let msg = match tokio::time::timeout(wait, rx.recv()).await {
-                Ok(Some(msg)) => Some(msg),
-                Ok(None) => break,
-                Err(_elapsed) => None,
-            };
-            match msg {
-                Some(Message::Usage(record)) => {
-                    if let Err(e) = write_usage(&conn, &record) {
-                        tracing::warn!("usage write failed: {e}");
-                    }
-                    inserts_since_prune += 1;
-                    if inserts_since_prune < PRUNE_EVERY_INSERTS {
-                        continue;
-                    }
-                }
-                Some(Message::Flush(reply)) => {
-                    let _ = reply.send(());
-                    continue;
-                }
-                None => {}
-            }
-            // Hourly tick, or the insert threshold was reached.
-            inserts_since_prune = 0;
-            next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
-            match prune_expired_usage(
-                &conn,
-                &dirty,
-                retention_days.load(Ordering::Relaxed),
-                now_secs(),
-                PRUNE_WRITER_MAX_BATCHES,
-            ) {
-                Ok(report) if report.pruned_rows > 0 => {
-                    tracing::info!(
-                        pruned_rows = report.pruned_rows,
-                        "folded expired usage rows into the rollup"
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("usage retention prune failed: {e}"),
-            }
-        }
-    };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(run);
-    } else {
-        std::thread::spawn(move || {
+    health: Arc<WriterHealth>,
+) -> BackendResult<()> {
+    std::thread::Builder::new()
+        .name("vibe-router-sqlite-writer".into())
+        .spawn(move || {
+            let _alive = WriterAliveGuard(health.clone());
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    tracing::error!("failed to create runtime for sqlite writer: {e}");
+                    // No runtime, no writer: every queued row is
+                    // a drop, and the alive guard marks the
+                    // writer dead on the way out so flush/read
+                    // paths error instead of serving stale Ok.
+                    health.record_drop(format!("failed to create runtime for sqlite writer: {e}"));
                     return;
                 }
             };
-            rt.block_on(run);
-        });
-    }
+            rt.block_on(async move {
+                let mut inserts_since_prune: u64 = 0;
+                let mut next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
+                loop {
+                    let wait = next_prune.saturating_duration_since(tokio::time::Instant::now());
+                    let msg = match tokio::time::timeout(wait, rx.recv()).await {
+                        Ok(Some(msg)) => Some(msg),
+                        Ok(None) => break,
+                        Err(_elapsed) => None,
+                    };
+                    match msg {
+                        Some(Message::Usage(record)) => {
+                            // Bounded retry: each attempt already
+                            // waits out the busy timeout inside
+                            // SQLite; the sleeps between attempts
+                            // hold no lock.
+                            let mut attempt = write_usage(&conn, &record);
+                            for delay in WRITER_RETRY_DELAYS {
+                                if attempt.is_ok() {
+                                    break;
+                                }
+                                tokio::time::sleep(delay).await;
+                                attempt = write_usage(&conn, &record);
+                            }
+                            if let Err(e) = attempt {
+                                health.record_drop(format!(
+                                    "usage insert failed after {} attempts: {e}",
+                                    WRITER_RETRY_DELAYS.len() + 1
+                                ));
+                            }
+                            inserts_since_prune += 1;
+                            if inserts_since_prune < PRUNE_EVERY_INSERTS {
+                                continue;
+                            }
+                        }
+                        Some(Message::Flush(reply)) => {
+                            // Report any drop since the previous
+                            // flush exactly once, here.
+                            let result = match health.take_pending_error() {
+                                Some(reason) => Err(BackendError::Unavailable(reason)),
+                                None => Ok(()),
+                            };
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                        None => {}
+                    }
+                    // Hourly tick, or the insert threshold was reached.
+                    inserts_since_prune = 0;
+                    next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
+                    match prune_expired_usage(
+                        &conn,
+                        &dirty,
+                        retention_days.load(Ordering::Relaxed),
+                        now_secs(),
+                        PRUNE_WRITER_MAX_BATCHES,
+                    ) {
+                        Ok(report) if report.pruned_rows > 0 => {
+                            tracing::info!(
+                                pruned_rows = report.pruned_rows,
+                                "folded expired usage rows into the rollup"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("usage retention prune failed: {e}"),
+                    }
+                }
+            });
+        })
+        .map_err(|e| {
+            BackendError::Unavailable(format!("failed to spawn sqlite writer thread: {e}"))
+        })?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- sync traits
@@ -1748,14 +1971,28 @@ impl UsageStore for SqliteStore {
     fn append(&self, record: UsageRecord) {
         // Non-blocking: a full queue drops the row rather than stalling a
         // response. The request path uses `record_usage` (priced, async); this
-        // exists for callers that already priced a row.
+        // exists for callers that already priced a row. The drop
+        // is never silent: it is counted, logged at error level,
+        // and surfaced by the next flush (see `WriterHealth`).
         self.mark_dirty();
-        if self.tx.try_send(Message::Usage(Box::new(record))).is_err() {
-            tracing::warn!("usage queue full; dropping row");
+        if let Err(e) = self.tx.try_send(Message::Usage(Box::new(record))) {
+            let reason = match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    "usage queue full on sync append; dropping row".to_string()
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    "usage writer stopped on sync append; dropping row".to_string()
+                }
+            };
+            self.writer_health.record_drop(reason);
         }
     }
 
     fn recent(&self, limit: u32) -> StorageResult<Vec<StoredUsage>> {
+        // A dead writer means queued rows may be missing from
+        // what this reads: error, never stale success. (Drops
+        // are reported by `flush`, which callers run first.)
+        self.check_writer_alive().map_err(StorageError::from)?;
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare_cached(
@@ -1771,6 +2008,7 @@ impl UsageStore for SqliteStore {
     }
 
     fn totals(&self) -> StorageResult<Totals> {
+        self.check_writer_alive().map_err(StorageError::from)?;
         totals_conn(&self.conn.lock()).map_err(StorageError::from)
     }
 }
@@ -2049,7 +2287,13 @@ impl StorageBackend for SqliteStore {
         // the connection mutex, so a dashboard scan or a writer insert
         // cannot stall a response behind it. The only wait left is
         // writer-queue backpressure, which is deliberate — blocking
-        // briefly beats silently dropping a billing row.
+        // briefly beats silently dropping a billing row. Returning
+        // Ok(cost) means the row was *accepted* into that queue:
+        // the writer retries a failing insert with bounded backoff
+        // and, if it still cannot commit, counts the drop, logs it
+        // at error level, and surfaces it on the next flush (which
+        // every spend/metrics/breakdown read performs first) —
+        // an accepted row is never lost silently.
         let persisted = self.persisted_rates_snapshot();
         let declared = self.declared_rates.read().clone();
         let (cost, unpriced) = Self::price(stat, &persisted, &declared);
@@ -2065,7 +2309,7 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
-        self.flush().await;
+        self.flush().await?;
         self.usage_metrics().await
     }
 
@@ -2075,27 +2319,36 @@ impl StorageBackend for SqliteStore {
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
         // Flush first so a just-served request is already measured when a
         // client immediately re-reads the model list.
-        self.flush().await;
+        self.flush().await?;
         self.model_usage_aggregates(window).await
     }
 
     async fn get_spend_micros_since(&self, since_unix_secs: i64) -> BackendResult<u64> {
         // Flush first: the budget gate must see spend that was just
-        // recorded, not spend still sitting in the writer queue.
-        self.flush().await;
+        // recorded, not spend still sitting in the writer queue —
+        // and a dropped accepted row errors here instead of
+        // under-reporting spend to the gate.
+        self.flush().await?;
         let conn = self.conn.lock();
-        let total: i64 = conn
+        // `total()` is SQLite's float sum: it saturates (via
+        // `saturating_u64`) instead of erroring with integer
+        // overflow on absurd/corrupt cost rows, and is exact
+        // below 2^53 micros. The upper bound keeps future-dated
+        // rows (clock skew, a peer's bad ts) out of today's
+        // spend until their time actually arrives.
+        let total: f64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(cost_micros), 0) FROM usage WHERE ts >= ?1",
-                [since_unix_secs],
+                "SELECT total(cost_micros) FROM usage
+                 WHERE ts >= ?1 AND ts <= ?2",
+                rusqlite::params![since_unix_secs, now_secs()],
                 |r| r.get(0),
             )
             .map_err(|e| BackendError::Query(e.to_string()))?;
-        Ok(total.max(0) as u64)
+        Ok(saturating_u64(total))
     }
 
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown> {
-        self.flush().await;
+        self.flush().await?;
         self.cost_breakdown().await
     }
 
@@ -2251,7 +2504,7 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn sync_to_disk(&self, path: &str) -> BackendResult<()> {
-        self.flush().await;
+        self.flush().await?;
         self.flush_to_disk(path)
     }
 }
@@ -2267,6 +2520,39 @@ impl StorageBackend for SqliteStore {
 /// price anything — this is the second, independent line.)
 fn saturating_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// A SQLite `total()` float aggregate as `u64`, saturating at
+/// `i64::MAX` — the stored columns' own ceiling, so a single
+/// saturated row still reads back exactly `i64::MAX` instead of
+/// the float rounding of it (2^63). Negative/NaN totals
+/// (corrupt rows) clamp to 0 instead of wrapping through an
+/// `as` cast, and absurd totals clamp instead of erroring
+/// with integer overflow the way integer `SUM` does. Exact
+/// below 2^53 — far beyond any real token/cost/latency total;
+/// beyond that the figure is a saturated bound, never a
+/// panic, wrap, or query error.
+fn saturating_u64(v: f64) -> u64 {
+    if v.is_nan() || v <= 0.0 {
+        0
+    } else if v >= i64::MAX as f64 {
+        i64::MAX as u64
+    } else {
+        v as u64
+    }
+}
+
+/// Saturating addition capped at the same `i64::MAX` ceiling
+/// [`saturating_u64`] applies, so merged group totals cannot
+/// exceed the per-group saturation point.
+fn saturating_add_capped(a: u64, b: u64) -> u64 {
+    a.saturating_add(b).min(i64::MAX as u64)
+}
+
+/// A stored `i64` count as `u64`, clamping corrupt negatives
+/// to 0 instead of wrapping to a huge count.
+fn clamped_u64(v: i64) -> u64 {
+    v.max(0) as u64
 }
 
 /// Rate-table keys for a usage record, most specific first:
@@ -2420,26 +2706,26 @@ struct CostGroup {
 /// combo/role expressions group NULL and `''` together.
 const COST_GROUPS_RAW_SQL: &str = "SELECT provider, served_model,
         COALESCE(combo, ''), COALESCE(role, ''),
-        COALESCE(SUM(status BETWEEN 200 AND 299), 0),
-        COALESCE(SUM(prompt_tokens), 0),
-        COALESCE(SUM(completion_tokens), 0),
-        COALESCE(SUM(cost_micros), 0),
-        COALESCE(SUM(usage_estimated != 0), 0),
-        COALESCE(SUM(unpriced != 0), 0),
-        COALESCE(SUM(CASE WHEN cost_micros > 0
-                           OR (prompt_tokens + completion_tokens) = 0
+        COALESCE(total(status BETWEEN 200 AND 299), 0),
+        COALESCE(total(prompt_tokens), 0),
+        COALESCE(total(completion_tokens), 0),
+        COALESCE(total(cost_micros), 0),
+        COALESCE(total(usage_estimated != 0), 0),
+        COALESCE(total(unpriced != 0), 0),
+        COALESCE(total(CASE WHEN cost_micros > 0
+                           OR (prompt_tokens = 0 AND completion_tokens = 0)
                           THEN cost_micros ELSE 0 END), 0)
  FROM usage GROUP BY 1, 2, 3, 4";
 
 /// The same grouping over the folded rollup days.
 const COST_GROUPS_ROLLUP_SQL: &str = "SELECT provider, served_model, combo, role,
-        COALESCE(SUM(succeeded), 0),
-        COALESCE(SUM(prompt_tokens), 0),
-        COALESCE(SUM(completion_tokens), 0),
-        COALESCE(SUM(cost_micros), 0),
-        COALESCE(SUM(estimated_rows), 0),
-        COALESCE(SUM(unpriced_rows), 0),
-        COALESCE(SUM(priced_cost_micros), 0)
+        COALESCE(total(succeeded), 0),
+        COALESCE(total(prompt_tokens), 0),
+        COALESCE(total(completion_tokens), 0),
+        COALESCE(total(cost_micros), 0),
+        COALESCE(total(estimated_rows), 0),
+        COALESCE(total(unpriced_rows), 0),
+        COALESCE(total(priced_cost_micros), 0)
  FROM usage_rollup GROUP BY 1, 2, 3, 4";
 
 fn accumulate_group(map: &mut BTreeMap<String, CostLine>, key: &str, group: &CostGroup) {
@@ -2447,11 +2733,11 @@ fn accumulate_group(map: &mut BTreeMap<String, CostLine>, key: &str, group: &Cos
         key: key.to_string(),
         ..Default::default()
     });
-    line.requests += group.counted_requests;
-    line.prompt_tokens += group.prompt_tokens;
-    line.completion_tokens += group.completion_tokens;
-    line.cost_micros += group.cost_micros;
-    line.estimated_rows += group.estimated_rows;
+    line.requests = saturating_add_capped(line.requests, group.counted_requests);
+    line.prompt_tokens = saturating_add_capped(line.prompt_tokens, group.prompt_tokens);
+    line.completion_tokens = saturating_add_capped(line.completion_tokens, group.completion_tokens);
+    line.cost_micros = saturating_add_capped(line.cost_micros, group.cost_micros);
+    line.estimated_rows = saturating_add_capped(line.estimated_rows, group.estimated_rows);
 }
 
 /// SQL condition for histogram bucket `i` over a raw `latency_ms`.
@@ -2470,13 +2756,13 @@ fn latency_bucket_condition(bucket: usize) -> String {
     }
 }
 
-/// `COALESCE(SUM(CASE WHEN <bucket> THEN 1 ELSE 0 END), 0)` for
+/// `COALESCE(total(CASE WHEN <bucket> THEN 1 ELSE 0 END), 0)` for
 /// every bucket, over raw rows.
 fn latency_hist_raw_exprs() -> Vec<String> {
     (0..=LATENCY_BUCKET_BOUNDS_MS.len())
         .map(|bucket| {
             format!(
-                "COALESCE(SUM(CASE WHEN {} THEN 1 ELSE 0 END), 0)",
+                "COALESCE(total(CASE WHEN {} THEN 1 ELSE 0 END), 0)",
                 latency_bucket_condition(bucket)
             )
         })
@@ -2502,12 +2788,14 @@ fn served_aggregate_key(provider: &str, served: String) -> String {
 /// requested id as a second key, via the `UNION ALL`. Column
 /// order is the contract `model_usage_aggregates` reads: key,
 /// samples, successes, then the 24 success-latency histogram
-/// buckets. `?1` is the window cutoff, bound once and reused.
+/// buckets. `?1` is the window cutoff and `?2` is now (the
+/// window end: future-dated rows are excluded), bound once
+/// and reused by both UNION arms.
 fn model_aggregates_sql() -> String {
     let hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
         .map(|bucket| {
             format!(
-                "COALESCE(SUM(CASE WHEN status BETWEEN 200 AND 299 AND ({}) \
+                "COALESCE(total(CASE WHEN status BETWEEN 200 AND 299 AND ({}) \
                  THEN 1 ELSE 0 END), 0)",
                 latency_bucket_condition(bucket)
             )
@@ -2524,12 +2812,12 @@ fn model_aggregates_sql() -> String {
                              ELSE provider || '/' || served_model
                         END AS served_key
                  FROM usage
-                 WHERE ts >= ?1 AND cached = 0
+                 WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
                    AND (error_code IS NULL
                         OR error_code != 'daily_budget_exceeded')";
     format!(
         "SELECT k, COUNT(*),
-                COALESCE(SUM(status BETWEEN 200 AND 299), 0), {hist}
+                COALESCE(total(status BETWEEN 200 AND 299), 0), {hist}
          FROM (
             SELECT served_key AS k, status, latency_ms FROM ({keyed})
             UNION ALL
@@ -2553,43 +2841,43 @@ fn usage_metrics_sql() -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let rollup_hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
-        .map(|i| format!("COALESCE(SUM(h{i}), 0) AS h{i}"))
+        .map(|i| format!("COALESCE(total(h{i}), 0) AS h{i}"))
         .collect::<Vec<_>>()
         .join(", ");
     let outer_hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
-        .map(|i| format!("COALESCE(SUM(h{i}), 0)"))
+        .map(|i| format!("COALESCE(total(h{i}), 0)"))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(succeeded), 0),
-                COALESCE(SUM(failed), 0), COALESCE(SUM(prompt_tokens), 0),
-                COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost_micros), 0),
-                COALESCE(SUM(estimated_sum), 0), COALESCE(SUM(streamed_sum), 0),
-                COALESCE(SUM(failovers), 0), COALESCE(SUM(latency_sum_ms), 0),
-                COALESCE(SUM(raw_requests), 0), COALESCE(SUM(rollup_requests), 0),
+        "SELECT COALESCE(total(requests), 0), COALESCE(total(succeeded), 0),
+                COALESCE(total(failed), 0), COALESCE(total(prompt_tokens), 0),
+                COALESCE(total(completion_tokens), 0), COALESCE(total(cost_micros), 0),
+                COALESCE(total(estimated_sum), 0), COALESCE(total(streamed_sum), 0),
+                COALESCE(total(failovers), 0), COALESCE(total(latency_sum_ms), 0),
+                COALESCE(total(raw_requests), 0), COALESCE(total(rollup_requests), 0),
                 {outer_hist}
          FROM (
             SELECT COUNT(*) AS requests,
-                   COALESCE(SUM(status BETWEEN 200 AND 299), 0) AS succeeded,
-                   COALESCE(SUM(status >= 400 AND status != 499), 0) AS failed,
-                   COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                   COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-                   COALESCE(SUM(cost_micros), 0) AS cost_micros,
-                   COALESCE(SUM(usage_estimated), 0) AS estimated_sum,
-                   COALESCE(SUM(streamed), 0) AS streamed_sum,
-                   COALESCE(SUM(failovers), 0) AS failovers,
-                   COALESCE(SUM(MAX(latency_ms, 0)), 0) AS latency_sum_ms,
+                   COALESCE(total(status BETWEEN 200 AND 299), 0) AS succeeded,
+                   COALESCE(total(status >= 400 AND status != 499), 0) AS failed,
+                   COALESCE(total(prompt_tokens), 0) AS prompt_tokens,
+                   COALESCE(total(completion_tokens), 0) AS completion_tokens,
+                   COALESCE(total(cost_micros), 0) AS cost_micros,
+                   COALESCE(total(usage_estimated), 0) AS estimated_sum,
+                   COALESCE(total(streamed), 0) AS streamed_sum,
+                   COALESCE(total(failovers), 0) AS failovers,
+                   COALESCE(total(MAX(latency_ms, 0)), 0) AS latency_sum_ms,
                    COUNT(*) AS raw_requests,
                    0 AS rollup_requests,
                    {raw_hist}
             FROM usage
             UNION ALL
-            SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(succeeded), 0),
-                   COALESCE(SUM(failed), 0), COALESCE(SUM(prompt_tokens), 0),
-                   COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost_micros), 0),
-                   COALESCE(SUM(estimated_sum), 0), COALESCE(SUM(streamed_sum), 0),
-                   COALESCE(SUM(failovers), 0), COALESCE(SUM(latency_sum_ms), 0),
-                   0, COALESCE(SUM(requests), 0),
+            SELECT COALESCE(total(requests), 0), COALESCE(total(succeeded), 0),
+                   COALESCE(total(failed), 0), COALESCE(total(prompt_tokens), 0),
+                   COALESCE(total(completion_tokens), 0), COALESCE(total(cost_micros), 0),
+                   COALESCE(total(estimated_sum), 0), COALESCE(total(streamed_sum), 0),
+                   COALESCE(total(failovers), 0), COALESCE(total(latency_sum_ms), 0),
+                   0, COALESCE(total(requests), 0),
                    {rollup_hist}
             FROM usage_rollup
          )"
@@ -2607,7 +2895,7 @@ fn hist_percentile(hist: &[u64; 24], total: u64, p: f64) -> u64 {
     let rank = ((total as f64 - 1.0) * p).round() as u64;
     let mut cumulative = 0u64;
     for (bucket, count) in hist.iter().enumerate() {
-        cumulative += count;
+        cumulative = cumulative.saturating_add(*count);
         if cumulative > rank {
             let bound = LATENCY_BUCKET_BOUNDS_MS
                 .get(bucket)
@@ -2629,7 +2917,43 @@ fn hist_percentile(hist: &[u64; 24], total: u64, p: f64) -> u64 {
 /// keeps even a corrupt pre-1970 `ts` in its true UTC day.
 /// Positional `GROUP BY` groups NULL and `''` combo/role together.
 fn prune_fold_sql() -> String {
-    let hist = latency_hist_raw_exprs().join(", ");
+    // Saturating aggregate for the fold: `total()` (float)
+    // clamped into the i64 column range, so folding absurd or
+    // corrupt rows saturates the rollup instead of failing the
+    // whole prune with integer overflow (which would also block
+    // the delete and wedge retention forever).
+    let sat = |expr: &str| {
+        format!(
+            "CAST(MIN(MAX(total({expr}), -9223372036854775808), \
+             9223372036854775807) AS INTEGER)"
+        )
+    };
+    // Exact saturating i64 addition for the upsert merge: plain
+    // `a + b` errors on overflow in SQLite.
+    let sat_add = |col: &str| {
+        format!(
+            "{col} = CASE \
+               WHEN usage_rollup.{col} >= 0 \
+                    AND excluded.{col} > 9223372036854775807 - usage_rollup.{col} \
+                 THEN 9223372036854775807 \
+               WHEN usage_rollup.{col} < 0 \
+                    AND excluded.{col} < -9223372036854775808 - usage_rollup.{col} \
+                 THEN -9223372036854775808 \
+               ELSE usage_rollup.{col} + excluded.{col} END"
+        )
+    };
+    let hist = latency_hist_raw_exprs()
+        .iter()
+        .map(|expr| {
+            // Histogram exprs are COALESCE(total(...), 0) counts;
+            // clamp them into i64 range the same way.
+            format!(
+                "CAST(MIN(MAX({expr}, -9223372036854775808), \
+                 9223372036854775807) AS INTEGER)"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let hist_cols = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
         .map(|i| format!("h{i}"))
         .collect::<Vec<_>>()
@@ -2650,12 +2974,9 @@ fn prune_fold_sql() -> String {
         "latency_sum_ms",
     ]
     .iter()
-    .map(|col| format!("{col} = usage_rollup.{col} + excluded.{col}"))
+    .map(|col| sat_add(col))
     .collect::<Vec<_>>();
-    updates.extend(
-        (0..=LATENCY_BUCKET_BOUNDS_MS.len())
-            .map(|i| format!("h{i} = usage_rollup.h{i} + excluded.h{i}")),
-    );
+    updates.extend((0..=LATENCY_BUCKET_BOUNDS_MS.len()).map(|i| sat_add(&format!("h{i}"))));
     format!(
         "INSERT INTO usage_rollup (
             day, provider, served_model, combo, role, requests, succeeded,
@@ -2665,20 +2986,18 @@ fn prune_fold_sql() -> String {
          SELECT ts - ((ts % 86400) + 86400) % 86400,
                 provider, served_model, COALESCE(combo, ''), COALESCE(role, ''),
                 COUNT(*),
-                COALESCE(SUM(status BETWEEN 200 AND 299), 0),
-                COALESCE(SUM(status >= 400 AND status != 499), 0),
-                COALESCE(SUM(prompt_tokens), 0),
-                COALESCE(SUM(completion_tokens), 0),
-                COALESCE(SUM(cost_micros), 0),
-                COALESCE(SUM(CASE WHEN cost_micros > 0
-                                   OR (prompt_tokens + completion_tokens) = 0
-                                  THEN cost_micros ELSE 0 END), 0),
-                COALESCE(SUM(usage_estimated), 0),
-                COALESCE(SUM(usage_estimated != 0), 0),
-                COALESCE(SUM(unpriced != 0), 0),
-                COALESCE(SUM(streamed), 0),
-                COALESCE(SUM(failovers), 0),
-                COALESCE(SUM(MAX(latency_ms, 0)), 0),
+                {succeeded},
+                {failed},
+                {prompt_tokens},
+                {completion_tokens},
+                {cost_micros},
+                {priced_cost_micros},
+                {estimated_sum},
+                {estimated_rows},
+                {unpriced_rows},
+                {streamed_sum},
+                {failovers},
+                {latency_sum_ms},
                 {hist}
          FROM usage
          WHERE id IN (SELECT id FROM usage
@@ -2687,7 +3006,21 @@ fn prune_fold_sql() -> String {
          GROUP BY 1, 2, 3, 4, 5
          ON CONFLICT(day, provider, served_model, combo, role)
          DO UPDATE SET {}",
-        updates.join(", ")
+        updates.join(", "),
+        succeeded = sat("status BETWEEN 200 AND 299"),
+        failed = sat("status >= 400 AND status != 499"),
+        prompt_tokens = sat("prompt_tokens"),
+        completion_tokens = sat("completion_tokens"),
+        cost_micros = sat("cost_micros"),
+        priced_cost_micros = sat("CASE WHEN cost_micros > 0 \
+                  OR (prompt_tokens = 0 AND completion_tokens = 0) \
+                 THEN cost_micros ELSE 0 END"),
+        estimated_sum = sat("usage_estimated"),
+        estimated_rows = sat("usage_estimated != 0"),
+        unpriced_rows = sat("unpriced != 0"),
+        streamed_sum = sat("streamed"),
+        failovers = sat("failovers"),
+        latency_sum_ms = sat("MAX(latency_ms, 0)"),
     )
 }
 
@@ -2782,11 +3115,32 @@ fn prune_expired_usage(
     })
 }
 
+/// Refuse a database stamped by a newer schema, returning the
+/// current `user_version`. Called before *any* mutation of the
+/// file (journal-mode switch, CREATE TABLE, migration): a
+/// refused open must leave a newer build's database exactly as
+/// found, not half-migrated by an older build's DDL.
+fn check_schema_version(conn: &rusqlite::Connection) -> BackendResult<i64> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    if version > SCHEMA_VERSION {
+        return Err(BackendError::Query(format!(
+            "database schema user_version {version} is newer than this build \
+             supports ({SCHEMA_VERSION}); refusing to open rather than mangle it"
+        )));
+    }
+    Ok(version)
+}
+
 /// Create any missing tables, migrate/validate what is there, then
 /// create indexes. Every step propagates its error: opening a store
 /// whose schema cannot accept writes must fail at open, loudly,
 /// instead of coming up healthy and silently losing every row.
+/// The version check runs before the CREATE TABLE batch, so a
+/// newer-schema database is refused unmutated.
 fn apply_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
+    check_schema_version(conn)?;
     conn.execute_batch(SCHEMA)
         .map_err(|e| BackendError::Query(e.to_string()))?;
     migrate_schema(conn)?;
@@ -2797,6 +3151,7 @@ fn apply_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
 /// One column of a table, as `PRAGMA table_info` reports it.
 struct ColumnInfo {
     name: String,
+    declared_type: String,
     not_null: bool,
     has_default: bool,
     primary_key: bool,
@@ -2811,6 +3166,7 @@ fn table_columns(conn: &rusqlite::Connection, table: &str) -> BackendResult<Vec<
         .query_map([], |r| {
             Ok(ColumnInfo {
                 name: r.get(1)?,
+                declared_type: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 not_null: r.get::<_, i64>(3)? != 0,
                 has_default: r.get::<_, Option<String>>(4)?.is_some(),
                 primary_key: r.get::<_, i64>(5)? != 0,
@@ -2821,92 +3177,165 @@ fn table_columns(conn: &rusqlite::Connection, table: &str) -> BackendResult<Vec<
         .map_err(|e| BackendError::Query(e.to_string()))
 }
 
-/// Columns this build requires to already exist. `cached` /
-/// `error_code` / `unpriced` are deliberately absent from the usage
-/// list: they are the additive migration below, so an old table
-/// lacking them is repaired, while a table missing a core column is
-/// incompatible and refused.
-const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
-    ("providers", &["id", "payload"]),
-    ("combos", &["name", "payload"]),
-    ("aliases", &["alias", "target"]),
-    ("proxies", &["id", "payload"]),
-    ("rates", &["model", "prompt_micros", "completion_micros"]),
-    (
-        "usage",
-        &[
-            "id",
-            "ts",
-            "requested_model",
-            "served_model",
-            "provider",
-            "combo",
-            "status",
-            "streamed",
-            "prompt_tokens",
-            "completion_tokens",
-            "usage_estimated",
-            "latency_ms",
-            "failovers",
-            "cost_micros",
-            "role",
+/// SQLite column affinity of a declared type, per SQLite's own
+/// rules. Affinity — not the literal spelling — is what decides
+/// whether this build's writes/reads behave: `VARCHAR(10)` is
+/// TEXT-affinity and fine for a text column, while an
+/// `INTEGER PRIMARY KEY` id rejects the text ids this build
+/// inserts (rowid alias) and a TEXT-affinity rate column
+/// round-trips numbers as strings the reader then rejects.
+fn column_affinity(declared_type: &str) -> &'static str {
+    let t = declared_type.to_ascii_uppercase();
+    if t.contains("INT") {
+        "INTEGER"
+    } else if t.contains("CHAR") || t.contains("CLOB") || t.contains("TEXT") {
+        "TEXT"
+    } else if t.contains("BLOB") || t.is_empty() {
+        "BLOB"
+    } else if t.contains("REAL") || t.contains("FLOA") || t.contains("DOUB") {
+        "REAL"
+    } else {
+        "NUMERIC"
+    }
+}
+
+/// One table this build requires, with the columns (and their
+/// affinities) and primary key its writes depend on. Validated
+/// at open for *every* table — including `catalog_snapshot`,
+/// whose absence from this list once let an incompatible table
+/// open fine and fail only on snapshot save. `cached` /
+/// `error_code` / `unpriced` are deliberately absent from the
+/// usage list: they are the additive migration below, so an old
+/// table lacking them is repaired, while a table missing a core
+/// column, carrying an unknown NOT NULL column with no default,
+/// lacking the primary key the upserts conflict-target, or
+/// declaring a column with the wrong affinity is incompatible
+/// and refused at open with a named error.
+struct TableSpec {
+    name: &'static str,
+    columns: &'static [(&'static str, &'static str)],
+    primary_key: &'static [&'static str],
+}
+
+const REQUIRED_TABLES: &[TableSpec] = &[
+    TableSpec {
+        name: "providers",
+        columns: &[("id", "TEXT"), ("payload", "TEXT")],
+        primary_key: &["id"],
+    },
+    TableSpec {
+        name: "combos",
+        columns: &[("name", "TEXT"), ("payload", "TEXT")],
+        primary_key: &["name"],
+    },
+    TableSpec {
+        name: "aliases",
+        columns: &[("alias", "TEXT"), ("target", "TEXT")],
+        primary_key: &["alias"],
+    },
+    TableSpec {
+        name: "proxies",
+        columns: &[("id", "TEXT"), ("payload", "TEXT")],
+        primary_key: &["id"],
+    },
+    TableSpec {
+        name: "rates",
+        columns: &[
+            ("model", "TEXT"),
+            ("prompt_micros", "INTEGER"),
+            ("completion_micros", "INTEGER"),
         ],
-    ),
-    (
-        "usage_rollup",
-        &[
-            "day",
-            "provider",
-            "served_model",
-            "combo",
-            "role",
-            "requests",
-            "succeeded",
-            "failed",
-            "prompt_tokens",
-            "completion_tokens",
-            "cost_micros",
-            "priced_cost_micros",
-            "estimated_sum",
-            "estimated_rows",
-            "unpriced_rows",
-            "streamed_sum",
-            "failovers",
-            "latency_sum_ms",
-            "h0",
-            "h1",
-            "h2",
-            "h3",
-            "h4",
-            "h5",
-            "h6",
-            "h7",
-            "h8",
-            "h9",
-            "h10",
-            "h11",
-            "h12",
-            "h13",
-            "h14",
-            "h15",
-            "h16",
-            "h17",
-            "h18",
-            "h19",
-            "h20",
-            "h21",
-            "h22",
-            "h23",
+        primary_key: &["model"],
+    },
+    TableSpec {
+        name: "usage",
+        columns: &[
+            ("id", "INTEGER"),
+            ("ts", "INTEGER"),
+            ("requested_model", "TEXT"),
+            ("served_model", "TEXT"),
+            ("provider", "TEXT"),
+            ("combo", "TEXT"),
+            ("status", "INTEGER"),
+            ("streamed", "INTEGER"),
+            ("prompt_tokens", "INTEGER"),
+            ("completion_tokens", "INTEGER"),
+            ("usage_estimated", "INTEGER"),
+            ("latency_ms", "INTEGER"),
+            ("failovers", "INTEGER"),
+            ("cost_micros", "INTEGER"),
+            ("role", "TEXT"),
         ],
-    ),
+        primary_key: &["id"],
+    },
+    TableSpec {
+        name: "usage_rollup",
+        columns: &[
+            ("day", "INTEGER"),
+            ("provider", "TEXT"),
+            ("served_model", "TEXT"),
+            ("combo", "TEXT"),
+            ("role", "TEXT"),
+            ("requests", "INTEGER"),
+            ("succeeded", "INTEGER"),
+            ("failed", "INTEGER"),
+            ("prompt_tokens", "INTEGER"),
+            ("completion_tokens", "INTEGER"),
+            ("cost_micros", "INTEGER"),
+            ("priced_cost_micros", "INTEGER"),
+            ("estimated_sum", "INTEGER"),
+            ("estimated_rows", "INTEGER"),
+            ("unpriced_rows", "INTEGER"),
+            ("streamed_sum", "INTEGER"),
+            ("failovers", "INTEGER"),
+            ("latency_sum_ms", "INTEGER"),
+            ("h0", "INTEGER"),
+            ("h1", "INTEGER"),
+            ("h2", "INTEGER"),
+            ("h3", "INTEGER"),
+            ("h4", "INTEGER"),
+            ("h5", "INTEGER"),
+            ("h6", "INTEGER"),
+            ("h7", "INTEGER"),
+            ("h8", "INTEGER"),
+            ("h9", "INTEGER"),
+            ("h10", "INTEGER"),
+            ("h11", "INTEGER"),
+            ("h12", "INTEGER"),
+            ("h13", "INTEGER"),
+            ("h14", "INTEGER"),
+            ("h15", "INTEGER"),
+            ("h16", "INTEGER"),
+            ("h17", "INTEGER"),
+            ("h18", "INTEGER"),
+            ("h19", "INTEGER"),
+            ("h20", "INTEGER"),
+            ("h21", "INTEGER"),
+            ("h22", "INTEGER"),
+            ("h23", "INTEGER"),
+        ],
+        primary_key: &["day", "provider", "served_model", "combo", "role"],
+    },
+    TableSpec {
+        name: "catalog_snapshot",
+        columns: &[
+            ("id", "INTEGER"),
+            ("url", "TEXT"),
+            ("generated_at", "INTEGER"),
+            ("saved_at", "INTEGER"),
+            ("payload", "TEXT"),
+        ],
+        primary_key: &["id"],
+    },
 ];
 
 /// Additive usage columns for databases created before they existed,
-/// with the exact DDL the current schema declares.
-const ADDITIVE_USAGE_COLUMNS: &[(&str, &str)] = &[
-    ("cached", "INTEGER NOT NULL DEFAULT 0"),
-    ("error_code", "TEXT"),
-    ("unpriced", "INTEGER NOT NULL DEFAULT 0"),
+/// with the exact DDL the current schema declares and the affinity
+/// a pre-existing column must have.
+const ADDITIVE_USAGE_COLUMNS: &[(&str, &str, &str)] = &[
+    ("cached", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
+    ("error_code", "TEXT", "TEXT"),
+    ("unpriced", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
 ];
 
 /// Validate the existing schema and run the one-time additive
@@ -2930,21 +3359,45 @@ const ADDITIVE_USAGE_COLUMNS: &[(&str, &str)] = &[
 /// may be counted — that ambiguity is inherent to the old rows, and
 /// the stamp bounds it to the one migration pass.
 fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|e| BackendError::Query(e.to_string()))?;
-    if version > SCHEMA_VERSION {
-        return Err(BackendError::Query(format!(
-            "database schema user_version {version} is newer than this build \
-             supports ({SCHEMA_VERSION}); refusing to open rather than mangle it"
-        )));
-    }
+    let version = check_schema_version(conn)?;
 
-    for (table, required) in REQUIRED_COLUMNS {
+    for spec in REQUIRED_TABLES {
+        let table = spec.name;
+        // A view (or index/trigger) squatting on the table name:
+        // CREATE TABLE IF NOT EXISTS no-ops over it and every
+        // write then fails. Name it at open instead.
+        let object_type: Option<String> = conn
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        match object_type.as_deref() {
+            Some("table") => {}
+            Some(other) => {
+                return Err(BackendError::Query(format!(
+                    "incompatible database schema: `{table}` is a {other}, \
+                     not a table; refusing to open rather than lose writes"
+                )));
+            }
+            None => {
+                return Err(BackendError::Query(format!(
+                    "incompatible database schema: table `{table}` is missing; \
+                     refusing to open rather than lose writes"
+                )));
+            }
+        }
         let columns = table_columns(conn, table)?;
-        let missing: Vec<&str> = required
+        let missing: Vec<&str> = spec
+            .columns
             .iter()
-            .copied()
+            .map(|(col, _)| *col)
             .filter(|col| !columns.iter().any(|c| c.name == *col))
             .collect();
         if !missing.is_empty() {
@@ -2954,29 +3407,76 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
                 missing.join(", ")
             )));
         }
-        if *table == "usage" {
-            // An unknown NOT NULL column with no default (e.g. from a
-            // newer schema sharing this file) would reject every
-            // insert this build makes; refuse instead of losing rows.
-            let known = |name: &str| {
-                required.contains(&name)
-                    || ADDITIVE_USAGE_COLUMNS.iter().any(|(col, _)| *col == name)
-            };
-            for col in &columns {
-                if !known(&col.name) && col.not_null && !col.has_default && !col.primary_key {
+        // Affinity of every required column (and of the additive
+        // usage columns when they already exist).
+        let mut expected: Vec<(&str, &str)> = spec.columns.to_vec();
+        if table == "usage" {
+            expected.extend(
+                ADDITIVE_USAGE_COLUMNS
+                    .iter()
+                    .map(|(col, _, affinity)| (*col, *affinity)),
+            );
+        }
+        for (col, affinity) in &expected {
+            if let Some(found) = columns.iter().find(|c| c.name == *col) {
+                let actual = column_affinity(&found.declared_type);
+                if actual != *affinity {
                     return Err(BackendError::Query(format!(
-                        "incompatible database schema: table `usage` has unknown \
-                         NOT NULL column `{}` with no default; refusing to open \
-                         rather than lose writes",
-                        col.name
+                        "incompatible database schema: column `{table}.{col}` \
+                         has {} affinity (declared `{}`), this build requires \
+                         {affinity}; refusing to open rather than lose writes",
+                        actual, found.declared_type
                     )));
                 }
+            }
+        }
+        // The primary key the upserts conflict-target (and, for
+        // usage/catalog, the row identity) must be exactly the
+        // expected one: a missing key makes every
+        // ON CONFLICT upsert fail at write time.
+        let mut actual_pk: Vec<&str> = columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .map(|c| c.name.as_str())
+            .collect();
+        actual_pk.sort_unstable();
+        let mut expected_pk: Vec<&str> = spec.primary_key.to_vec();
+        expected_pk.sort_unstable();
+        if actual_pk != expected_pk {
+            return Err(BackendError::Query(format!(
+                "incompatible database schema: table `{table}` primary key \
+                 is ({}), this build requires ({}); refusing to open \
+                 rather than lose writes",
+                actual_pk.join(", "),
+                expected_pk.join(", ")
+            )));
+        }
+        // An unknown NOT NULL column with no default (e.g. from a
+        // newer schema sharing this file) would reject every
+        // insert this build makes into this table; refuse
+        // instead of losing rows. Checked for every table, not
+        // just usage.
+        let known = |name: &str| {
+            spec.columns.iter().any(|(col, _)| *col == name)
+                || (table == "usage"
+                    && ADDITIVE_USAGE_COLUMNS
+                        .iter()
+                        .any(|(col, _, _)| *col == name))
+        };
+        for col in &columns {
+            if !known(&col.name) && col.not_null && !col.has_default && !col.primary_key {
+                return Err(BackendError::Query(format!(
+                    "incompatible database schema: table `{table}` has unknown \
+                     NOT NULL column `{}` with no default; refusing to open \
+                     rather than lose writes",
+                    col.name
+                )));
             }
         }
     }
 
     let usage_columns = table_columns(conn, "usage")?;
-    for (col, ddl) in ADDITIVE_USAGE_COLUMNS {
+    for (col, ddl, _) in ADDITIVE_USAGE_COLUMNS {
         if usage_columns.iter().any(|c| c.name == *col) {
             continue;
         }
@@ -3000,7 +3500,7 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
         conn.execute(
             "UPDATE usage SET unpriced = 1
              WHERE cached = 0 AND cost_micros = 0
-               AND (prompt_tokens + completion_tokens) > 0",
+               AND (prompt_tokens > 0 OR completion_tokens > 0)",
             [],
         )
         .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -3065,7 +3565,7 @@ fn write_usage(conn: &Arc<Mutex<rusqlite::Connection>>, record: &UsageRecord) ->
             record.prompt_tokens as i64,
             record.completion_tokens as i64,
             record.usage_estimated as i64,
-            record.latency.as_millis() as i64,
+            i64::try_from(record.latency.as_millis()).unwrap_or(i64::MAX),
             record.failovers as i64,
             saturating_i64(record.cost_micros),
             record.role,
@@ -3085,14 +3585,17 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
         served_model: r.get(3)?,
         provider: r.get(4)?,
         combo: r.get(5)?,
-        status: r.get::<_, i64>(6)? as u16,
+        // Clamp corrupt stored values instead of wrapping them
+        // through `as` casts (a negative latency/cost used to
+        // read back as an astronomically huge unsigned figure).
+        status: r.get::<_, i64>(6)?.clamp(0, u16::MAX as i64) as u16,
         streamed: r.get::<_, i64>(7)? != 0,
-        prompt_tokens: r.get::<_, i64>(8)? as u32,
-        completion_tokens: r.get::<_, i64>(9)? as u32,
+        prompt_tokens: r.get::<_, i64>(8)?.clamp(0, u32::MAX as i64) as u32,
+        completion_tokens: r.get::<_, i64>(9)?.clamp(0, u32::MAX as i64) as u32,
         usage_estimated: r.get::<_, i64>(10)? != 0,
-        latency: Duration::from_millis(r.get::<_, i64>(11)? as u64),
-        failovers: r.get::<_, i64>(12)? as u32,
-        cost_micros: r.get::<_, i64>(13)? as u64,
+        latency: Duration::from_millis(clamped_u64(r.get::<_, i64>(11)?)),
+        failovers: r.get::<_, i64>(12)?.clamp(0, u32::MAX as i64) as u32,
+        cost_micros: clamped_u64(r.get::<_, i64>(13)?),
         ts: ts_secs,
         role: r.get(14).ok(),
         cached: r.get::<_, i64>(15).unwrap_or(0) != 0,
@@ -3163,7 +3666,7 @@ mod tests {
         let (path, dir) = temp_db("roundtrip");
         let store = SqliteStore::open(&path).await.unwrap();
         store.append(record("chain"));
-        store.flush().await;
+        store.flush().await.unwrap();
         let rows = store.recent(10).unwrap();
         assert_eq!(rows.len(), 1);
         let r = &rows[0].record;
@@ -3184,7 +3687,7 @@ mod tests {
         let (path, dir) = temp_db("single-write");
         let store = SqliteStore::open(&path).await.unwrap();
         store.record_usage(&record("chain")).await.unwrap();
-        store.flush().await;
+        store.flush().await.unwrap();
         assert_eq!(store.recent(10).unwrap().len(), 1);
         assert_eq!(store.totals().unwrap().requests, 1);
         assert_eq!(store.get_usage_metrics().await.unwrap().requests, 1);
@@ -3235,7 +3738,7 @@ mod tests {
         est.usage_estimated = true;
         store.append(est);
         store.append(record("m"));
-        store.flush().await;
+        store.flush().await.unwrap();
         let rows = store.recent(10).unwrap();
         let estimated = rows.iter().filter(|x| x.record.usage_estimated).count();
         let reported = rows.iter().filter(|x| !x.record.usage_estimated).count();
@@ -3263,7 +3766,7 @@ mod tests {
         hung_up.completion_tokens = 0;
         hung_up.error_code = Some("client_disconnected".into());
         store.append(hung_up);
-        store.flush().await;
+        store.flush().await.unwrap();
         let t = store.totals().unwrap();
         assert_eq!(t.requests, 4);
         assert_eq!(t.succeeded, 2);
@@ -3280,7 +3783,7 @@ mod tests {
         for i in 0..5 {
             store.append(record(&format!("m{i}")));
         }
-        store.flush().await;
+        store.flush().await.unwrap();
         let rows = store.recent(2).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].record.requested_model, "m4");
@@ -3294,7 +3797,7 @@ mod tests {
         {
             let store = SqliteStore::open(&path).await.unwrap();
             store.append(record("m"));
-            store.flush().await;
+            store.flush().await.unwrap();
         }
         let store = SqliteStore::open(&path).await.unwrap();
         assert_eq!(store.recent(10).unwrap().len(), 1);
@@ -3336,7 +3839,7 @@ mod tests {
         assert_eq!(listed[0].models, vec!["c/z"]);
         assert_eq!(listed[0].description, None);
 
-        store.flush().await;
+        store.flush().await.unwrap();
         drop(store);
         let reopened = SqliteStore::open(&path).await.unwrap();
         assert_eq!(reopened.list_combos().unwrap()[0].models, vec!["c/z"]);
@@ -3410,7 +3913,7 @@ mod tests {
         assert_eq!(listed[0].api_keys, vec!["sk-key-1", "sk-key-2"]);
         assert_eq!(listed[0].key_strategy.as_deref(), Some("least-loaded"));
 
-        store.flush().await;
+        store.flush().await.unwrap();
         drop(store);
         let reopened = SqliteStore::open(&path).await.unwrap();
         assert_eq!(reopened.list_providers().unwrap().len(), 1);
@@ -3617,7 +4120,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cost, 1_000_000);
-        store.flush().await;
+        store.flush().await.unwrap();
         assert_eq!(
             store.get_spend_micros_since(0).await.unwrap(),
             1_000_000,
@@ -3763,7 +4266,7 @@ mod tests {
                     .unwrap(),
                 4_000_000
             );
-            store.flush().await;
+            store.flush().await.unwrap();
         }
         // Reopen: the cache loads persisted rates at open.
         let reopened = SqliteStore::open(&path).await.unwrap();
@@ -3812,7 +4315,7 @@ mod tests {
             !store.delete_rate("paid/m").await.unwrap(),
             "second delete finds nothing"
         );
-        store.flush().await;
+        store.flush().await.unwrap();
         drop(store);
         // The delete is durable: reopening does not resurrect it.
         let reopened = SqliteStore::open(&path).await.unwrap();
@@ -3826,7 +4329,7 @@ mod tests {
         {
             let store = SqliteStore::open(&path).await.unwrap();
             store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
-            store.flush().await;
+            store.flush().await.unwrap();
         }
         // Hydration replaces the in-memory image; pricing must see
         // the hydrated rates, not the empty pre-hydration cache.
@@ -3906,7 +4409,7 @@ mod tests {
             let store = SqliteStore::open(&path).await.unwrap();
             // No rate anywhere for p/m1: unpriced.
             store.record_usage(&record("p/m1")).await.unwrap();
-            store.flush().await;
+            store.flush().await.unwrap();
             assert_eq!(store.get_cost_breakdown().await.unwrap().unpriced_rows, 1);
             assert!(store.recent(1).unwrap()[0].record.unpriced);
         }
@@ -3982,7 +4485,7 @@ mod tests {
         for r in [r1, r2, r3, r4] {
             store.append(r);
         }
-        store.flush().await;
+        store.flush().await.unwrap();
 
         let t = store.totals().unwrap();
         assert_eq!((t.requests, t.succeeded, t.failed), (4, 2, 1));
@@ -4441,7 +4944,8 @@ mod tests {
         let mut stmt = conn
             .prepare(
                 "EXPLAIN QUERY PLAN
-                 SELECT COALESCE(SUM(cost_micros), 0) FROM usage WHERE ts >= 0",
+                 SELECT total(cost_micros) FROM usage
+                 WHERE ts >= 0 AND ts <= 9999999999",
             )
             .unwrap();
         let plan: Vec<String> = stmt
@@ -4463,7 +4967,7 @@ mod tests {
             std::fs::remove_file(format!("{path}{suffix}")).ok();
         }
         let store = SqliteStore::open(&path).await.unwrap();
-        store.flush().await;
+        store.flush().await.unwrap();
         drop(store);
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: i64 = conn
@@ -4571,7 +5075,7 @@ mod tests {
             },
         )]));
         store.record_usage(&record("p/m1")).await.unwrap();
-        store.flush().await;
+        store.flush().await.unwrap();
         assert_eq!(store.recent(10).unwrap().len(), 4);
         assert!(!store.recent(1).unwrap()[0].record.unpriced);
         let reopened = SqliteStore::open(&path).await.unwrap();
@@ -4748,7 +5252,7 @@ mod tests {
 
         // Writes and a reopen both work on the migrated schema.
         store.append(record("p/m1"));
-        store.flush().await;
+        store.flush().await.unwrap();
         assert_eq!(store.recent(10).unwrap().len(), 3);
         let reopened = SqliteStore::open(&path).await.unwrap();
         assert_eq!(reopened.totals().unwrap().requests, 3);
@@ -4924,7 +5428,7 @@ mod tests {
             let store = SqliteStore::open(&path).await.unwrap();
             store.record_usage(&record("chain")).await.unwrap();
             store.save_alias("free", "daily-free").await.unwrap();
-            store.flush().await;
+            store.flush().await.unwrap();
         }
         // Checkpoint so no -wal/-shm remain: the read-only open
         // must not recreate them.
@@ -5175,7 +5679,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            store.flush().await;
+            store.flush().await.unwrap();
         }
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
@@ -5268,7 +5772,7 @@ mod tests {
         {
             let store = SqliteStore::open(&path).await.unwrap();
             store.record_usage(&record("chain")).await.unwrap();
-            store.flush().await;
+            store.flush().await.unwrap();
         }
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
@@ -5297,7 +5801,7 @@ mod tests {
         {
             let store = SqliteStore::open(path).await.unwrap();
             store.append(record(model));
-            store.flush().await;
+            store.flush().await.unwrap();
         }
         let wal = sidecar_path(Path::new(path), "-wal");
         for _ in 0..500 {
@@ -5330,12 +5834,12 @@ mod tests {
         let a = SqliteStore::open_portable(&path).unwrap();
         let b = SqliteStore::open_portable(&path).unwrap();
         a.append(record("peer-a"));
-        a.flush().await;
+        a.flush().await.unwrap();
         a.flush_to_disk(&path).expect("first flusher wins the file");
         assert!(!a.is_dirty());
 
         b.append(record("peer-b"));
-        b.flush().await;
+        b.flush().await.unwrap();
         let err = b
             .flush_to_disk(&path)
             .expect_err("second flusher must refuse, not clobber");
@@ -5363,12 +5867,12 @@ mod tests {
         let a = SqliteStore::open_portable(&path).unwrap();
         let b = SqliteStore::open_portable(&path).unwrap();
         a.append(record("peer-a"));
-        a.flush().await;
+        a.flush().await.unwrap();
         a.flush_to_disk(&path)
             .expect("first flush creates the file");
 
         b.append(record("peer-b"));
-        b.flush().await;
+        b.flush().await.unwrap();
         let err = b
             .flush_to_disk(&path)
             .expect_err("file appearing after hydration must refuse");
@@ -5394,11 +5898,11 @@ mod tests {
         {
             let store = SqliteStore::open_portable(&path).unwrap();
             store.append(record("one"));
-            store.flush().await;
+            store.flush().await.unwrap();
             store.flush_to_disk(&path).expect("first flush");
             assert!(!store.is_dirty());
             store.append(record("two"));
-            store.flush().await;
+            store.flush().await.unwrap();
             store
                 .flush_to_disk(&path)
                 .expect("second flush after mutation");
@@ -5407,7 +5911,7 @@ mod tests {
         let store = SqliteStore::open_portable(&path).unwrap();
         assert_eq!(store.totals().unwrap().requests, 2);
         store.append(record("three"));
-        store.flush().await;
+        store.flush().await.unwrap();
         store.flush_to_disk(&path).expect("flush after rehydrate");
         drop(store);
         let check = SqliteStore::open_portable(&path).unwrap();
@@ -5426,10 +5930,10 @@ mod tests {
         let portable = SqliteStore::open_portable(&path).unwrap();
         let disk = SqliteStore::open(&path).await.unwrap();
         disk.append(record("disk-peer"));
-        disk.flush().await;
+        disk.flush().await.unwrap();
 
         portable.append(record("portable"));
-        portable.flush().await;
+        portable.flush().await.unwrap();
         let err = portable
             .flush_to_disk(&path)
             .expect_err("disk peer commit must block the portable flush");
@@ -5457,7 +5961,7 @@ mod tests {
         std::fs::write(sidecar_path(&path, "-wal"), b"stale").unwrap();
         std::fs::write(sidecar_path(&path, "-shm"), b"stale").unwrap();
         store.append(record("one"));
-        store.flush().await;
+        store.flush().await.unwrap();
         store.flush_to_disk(&path).expect("flush");
         assert!(!sidecar_path(&path, "-wal").exists(), "-wal removed");
         assert!(!sidecar_path(&path, "-shm").exists(), "-shm removed");
@@ -5498,7 +6002,7 @@ mod tests {
         let portable = SqliteStore::open_portable(&path).expect("hydration over WAL");
         assert_eq!(portable.totals().unwrap().requests, 2);
         portable.append(record("after"));
-        portable.flush().await;
+        portable.flush().await.unwrap();
         portable
             .flush_to_disk(&path)
             .expect("flush against own WAL baseline");
@@ -5640,5 +6144,408 @@ mod tests {
         assert!(journal_mode_is_wal(&mode), "mode is {mode}");
         drop(store);
         std::fs::remove_dir_all(dir).ok();
+    }
+    // -- wave 12 storage-bug regressions --------------------------
+
+    #[tokio::test]
+    async fn wave12_writer_retries_past_external_lock_instead_of_dropping() {
+        // External BEGIN IMMEDIATE held past the 5s busy timeout:
+        // the accepted row must survive via writer retry, not be
+        // silently discarded after record_usage returned Ok(cost).
+        let (path, dir) = temp_db("wave12-lock-retry");
+        let store = SqliteStore::open(&path).await.unwrap();
+        store
+            .set_rate(
+                "p/m1",
+                Rates {
+                    prompt_micros: 1_000_000,
+                    completion_micros: 1_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        let locker = rusqlite::Connection::open(&path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(6));
+            locker.execute_batch("ROLLBACK").unwrap();
+        });
+        let cost = store.record_usage(&record("p/m1")).await.unwrap();
+        assert_eq!(cost, 15);
+        store.flush().await.unwrap();
+        releaser.join().unwrap();
+        assert_eq!(
+            store.get_spend_micros_since(0).await.unwrap(),
+            15,
+            "row accepted by record_usage must not vanish under lock contention"
+        );
+        assert_eq!(store.totals().unwrap().requests, 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn wave12_writer_drop_surfaces_on_read_instead_of_stale_ok() {
+        // A permanently failing insert (abort trigger) exhausts
+        // bounded retries; the next flush-then-read must error
+        // loudly instead of reporting spend that omits the row.
+        let (path, dir) = temp_db("wave12-drop-surface");
+        let store = SqliteStore::open(&path).await.unwrap();
+        store
+            .set_rate(
+                "p/m1",
+                Rates {
+                    prompt_micros: 1_000_000,
+                    completion_micros: 1_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER wave12_block_usage BEFORE INSERT ON usage
+                 BEGIN SELECT RAISE(ABORT, 'wave12 blocked'); END;",
+            )
+            .unwrap();
+        }
+        assert_eq!(store.record_usage(&record("p/m1")).await.unwrap(), 15);
+        let spend = store.get_spend_micros_since(0).await;
+        assert!(
+            spend.is_err(),
+            "dropped accepted row must surface as an error, got {spend:?}"
+        );
+        assert_eq!(store.dropped_usage_rows(), 1);
+        // Once the failure is reported and the blocker removed,
+        // the writer recovers and later rows land normally.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TRIGGER wave12_block_usage")
+                .unwrap();
+        }
+        assert_eq!(store.record_usage(&record("p/m1")).await.unwrap(), 15);
+        assert_eq!(store.get_spend_micros_since(0).await.unwrap(), 15);
+        assert_eq!(
+            store.dropped_usage_rows(),
+            1,
+            "counter is cumulative even after the error was reported"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn wave12_aggregate_overflow_saturates_never_errors() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        {
+            let conn = store.conn.lock();
+            for provider in ["p1", "p2"] {
+                conn.execute(
+                    "INSERT INTO usage (ts, requested_model, served_model, provider, combo,
+                        status, streamed, prompt_tokens, completion_tokens, usage_estimated,
+                        latency_ms, failovers, cost_micros, role, cached, error_code, unpriced)
+                     VALUES (?1, 'm', 'm', ?2, NULL, 200, 0, ?3, ?3, 0, ?3, 0, ?3, NULL, 0, NULL, 0)",
+                    rusqlite::params![now, provider, i64::MAX],
+                )
+                .unwrap();
+            }
+        }
+        let metrics = store.get_usage_metrics().await.unwrap();
+        assert_eq!(metrics.total_cost_micros, i64::MAX as u64);
+        assert_eq!(metrics.prompt_tokens, i64::MAX as u64);
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.total_micros, i64::MAX as u64);
+        assert_eq!(breakdown.by_provider["p1"].cost_micros, i64::MAX as u64);
+        let totals = store.totals().unwrap();
+        assert_eq!(totals.prompt_tokens, i64::MAX as u64);
+        assert_eq!(
+            store.get_spend_micros_since(0).await.unwrap(),
+            i64::MAX as u64,
+            "spend saturates instead of integer-overflow error"
+        );
+    }
+
+    #[test]
+    fn wave12_future_schema_refused_before_any_ddl() {
+        let (path, dir) = temp_db("wave12-future-no-ddl");
+        raw_fixture(&path, "PRAGMA user_version = 999;");
+        let err = SqliteStore::open_sync(&path)
+            .err()
+            .expect("future schema must be refused");
+        assert!(err.to_string().contains("999"), "{err}");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "refused open must not create tables first");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn wave12_unwritable_schema_fails_at_open_named() {
+        // catalog_snapshot missing a column, unknown NOT NULL
+        // columns on non-usage tables, a missing primary key, and
+        // wrong column affinity: each opens fine today and only
+        // fails (or silently loses) writes later.
+        for (name, ddl, needle) in [
+            (
+                "wave12-catalog-missing",
+                "CREATE TABLE catalog_snapshot (id INTEGER PRIMARY KEY, url TEXT NOT NULL,
+                    generated_at INTEGER, saved_at INTEGER NOT NULL);",
+                "catalog_snapshot",
+            ),
+            (
+                "wave12-providers-notnull",
+                "CREATE TABLE providers (id TEXT PRIMARY KEY, payload TEXT NOT NULL,
+                    tenant TEXT NOT NULL);",
+                "tenant",
+            ),
+            (
+                "wave12-rollup-notnull",
+                "CREATE TABLE usage_rollup (day INTEGER NOT NULL, provider TEXT NOT NULL,
+                    served_model TEXT NOT NULL, combo TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT '', requests INTEGER NOT NULL DEFAULT 0,
+                    succeeded INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_micros INTEGER NOT NULL DEFAULT 0,
+                    priced_cost_micros INTEGER NOT NULL DEFAULT 0,
+                    estimated_sum INTEGER NOT NULL DEFAULT 0,
+                    estimated_rows INTEGER NOT NULL DEFAULT 0,
+                    unpriced_rows INTEGER NOT NULL DEFAULT 0,
+                    streamed_sum INTEGER NOT NULL DEFAULT 0,
+                    failovers INTEGER NOT NULL DEFAULT 0,
+                    latency_sum_ms INTEGER NOT NULL DEFAULT 0,
+                    h0 INTEGER NOT NULL DEFAULT 0, h1 INTEGER NOT NULL DEFAULT 0,
+                    h2 INTEGER NOT NULL DEFAULT 0, h3 INTEGER NOT NULL DEFAULT 0,
+                    h4 INTEGER NOT NULL DEFAULT 0, h5 INTEGER NOT NULL DEFAULT 0,
+                    h6 INTEGER NOT NULL DEFAULT 0, h7 INTEGER NOT NULL DEFAULT 0,
+                    h8 INTEGER NOT NULL DEFAULT 0, h9 INTEGER NOT NULL DEFAULT 0,
+                    h10 INTEGER NOT NULL DEFAULT 0, h11 INTEGER NOT NULL DEFAULT 0,
+                    h12 INTEGER NOT NULL DEFAULT 0, h13 INTEGER NOT NULL DEFAULT 0,
+                    h14 INTEGER NOT NULL DEFAULT 0, h15 INTEGER NOT NULL DEFAULT 0,
+                    h16 INTEGER NOT NULL DEFAULT 0, h17 INTEGER NOT NULL DEFAULT 0,
+                    h18 INTEGER NOT NULL DEFAULT 0, h19 INTEGER NOT NULL DEFAULT 0,
+                    h20 INTEGER NOT NULL DEFAULT 0, h21 INTEGER NOT NULL DEFAULT 0,
+                    h22 INTEGER NOT NULL DEFAULT 0, h23 INTEGER NOT NULL DEFAULT 0,
+                    tenant TEXT NOT NULL,
+                    PRIMARY KEY (day, provider, served_model, combo, role));",
+                "tenant",
+            ),
+            (
+                "wave12-combos-nopk",
+                "CREATE TABLE combos (name TEXT, payload TEXT NOT NULL);",
+                "combos",
+            ),
+            (
+                "wave12-providers-intpk",
+                "CREATE TABLE providers (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+                "providers",
+            ),
+            (
+                "wave12-providers-view",
+                "CREATE VIEW providers AS SELECT 'x' AS id, 'y' AS payload;",
+                "providers",
+            ),
+            (
+                "wave12-rates-texttype",
+                "CREATE TABLE rates (model TEXT PRIMARY KEY, prompt_micros TEXT NOT NULL,
+                    completion_micros INTEGER NOT NULL);",
+                "prompt_micros",
+            ),
+        ] {
+            let (path, dir) = temp_db(name);
+            raw_fixture(&path, ddl);
+            let err = SqliteStore::open_sync(&path)
+                .err()
+                .unwrap_or_else(|| panic!("{name}: unwritable schema must fail at open"));
+            assert!(
+                err.to_string().contains(needle),
+                "{name}: error must name {needle}: {err}"
+            );
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn wave12_writer_survives_opening_runtime_drop() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = rt.block_on(async { SqliteStore::open_in_memory().await.unwrap() });
+        drop(rt);
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt2.block_on(async {
+            store.record_usage(&record("p/m1")).await.unwrap();
+            store.flush().await.unwrap();
+            assert_eq!(store.totals().unwrap().requests, 1);
+        });
+    }
+
+    #[tokio::test]
+    async fn wave12_future_rows_excluded_from_spend_and_trailing_window() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store
+            .set_rate(
+                "p/m1",
+                Rates {
+                    prompt_micros: 1_000_000,
+                    completion_micros: 1_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        let now = now_secs();
+        let mut past = record("p/m1");
+        past.ts = now - 10;
+        let mut future = record("p/m1");
+        future.ts = now + 3600;
+        store.record_usage(&past).await.unwrap();
+        store.record_usage(&future).await.unwrap();
+        assert_eq!(
+            store.get_spend_micros_since(now - 86_400).await.unwrap(),
+            15,
+            "future-dated row must not count in today's spend"
+        );
+        let aggregates = store
+            .get_model_usage_aggregates(Duration::from_secs(24 * 60 * 60))
+            .await
+            .unwrap();
+        assert_eq!(aggregates["p/m1"].samples, 1);
+    }
+
+    #[tokio::test]
+    async fn wave12_empty_path_is_an_error_not_ephemeral_db() {
+        assert!(SqliteStore::open_sync("").is_err());
+        assert!(SqliteStore::open_sync("   ").is_err());
+        assert!(SqliteStore::open_portable("").is_err());
+        assert!(crate::open_backend("").await.is_err());
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        assert!(store.flush_to_disk("").is_err());
+    }
+
+    #[tokio::test]
+    async fn wave12_latency_saturates_instead_of_wrapping_negative() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let mut r = record("p/m1");
+        r.latency = Duration::from_millis(i64::MAX as u64);
+        store.append(r);
+        store.flush().await.unwrap();
+        let rows = store.recent(1).unwrap();
+        assert_eq!(
+            rows[0].record.latency,
+            Duration::from_millis(i64::MAX as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn wave12_zero_token_error_row_is_not_unpriced() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let mut r = record("unknown/model");
+        r.provider = "unknown".into();
+        r.served_model = "unknown/model".into();
+        r.status = 429;
+        r.prompt_tokens = 0;
+        r.completion_tokens = 0;
+        r.error_code = Some("daily_budget_exceeded".into());
+        assert_eq!(store.record_usage(&r).await.unwrap(), 0);
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.unpriced_rows, 0);
+        assert!(!store.recent(1).unwrap()[0].record.unpriced);
+    }
+
+    #[test]
+    fn wave12_snapshot_tmp_path_never_collides_across_extensions() {
+        // usage.db and usage.sqlite in one directory used to
+        // share usage.tmp.<pid> via with_extension.
+        let a = snapshot_tmp_path(Path::new("/tmp/x/usage.db"));
+        let b = snapshot_tmp_path(Path::new("/tmp/x/usage.sqlite"));
+        let a2 = snapshot_tmp_path(Path::new("/tmp/x/usage.db"));
+        assert_ne!(a, b);
+        assert_ne!(a, a2, "successive snapshots get unique temp names");
+        assert!(
+            a.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("usage.db.tmp."),
+            "{a:?}"
+        );
+        assert!(
+            b.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("usage.sqlite.tmp."),
+            "{b:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave12_concurrent_flushes_to_sibling_extensions_both_land() {
+        let dir = std::env::temp_dir().join(format!(
+            "vr-wave12-flush-ext-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("usage.db");
+        let sqlite_path = dir.join("usage.sqlite");
+        let a = SqliteStore::open_sync(":memory:").unwrap();
+        let b = SqliteStore::open_sync(":memory:").unwrap();
+        a.append(record("a/m"));
+        b.append(record("b/m"));
+        a.flush().await.unwrap();
+        b.flush().await.unwrap();
+        std::thread::scope(|scope| {
+            let ha = scope.spawn(|| a.flush_to_disk(&db_path));
+            let hb = scope.spawn(|| b.flush_to_disk(&sqlite_path));
+            ha.join().unwrap().unwrap();
+            hb.join().unwrap().unwrap();
+        });
+        for (path, model) in [(&db_path, "a/m"), (&sqlite_path, "b/m")] {
+            let reopened = SqliteStore::open_sync(path).unwrap();
+            let rows = reopened.recent(1).unwrap();
+            assert_eq!(rows[0].record.requested_model, model);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn wave12_prune_fold_overflow_saturates_instead_of_wedging() {
+        // 6,000 expired rows at i64::MAX cost: the fold's sums
+        // and upsert merge must saturate, not error (an erroring
+        // prune also blocks the delete, wedging retention).
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let old = now - 100 * 86_400;
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "WITH RECURSIVE seq(n) AS (
+                     SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 6000
+                 )
+                 INSERT INTO usage (ts, requested_model, served_model, provider, combo,
+                     status, streamed, prompt_tokens, completion_tokens, usage_estimated,
+                     latency_ms, failovers, cost_micros, role, cached, error_code, unpriced)
+                 SELECT ?1, 'm', 'm', 'p', NULL, 200, 0, ?2, 0, 0, 0, 0, ?2,
+                        NULL, 0, NULL, 0
+                 FROM seq",
+                rusqlite::params![old, i64::MAX],
+            )
+            .unwrap();
+        }
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 1000, "newest 5,000 stay raw");
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown.total_micros, i64::MAX as u64);
+        let metrics = store.get_usage_metrics().await.unwrap();
+        assert_eq!(metrics.requests, 6000);
+        assert_eq!(metrics.total_cost_micros, i64::MAX as u64);
     }
 }

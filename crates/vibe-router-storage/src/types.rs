@@ -338,7 +338,7 @@ pub struct UsageMetricsSummary {
 
 impl UsageMetricsSummary {
     pub fn total_tokens(&self) -> u64 {
-        self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens.saturating_add(self.completion_tokens)
     }
 }
 

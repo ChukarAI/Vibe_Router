@@ -82,17 +82,19 @@ impl UsageStore for MemoryStore {
         for row in g.iter() {
             let r = &row.record;
             if (200..300).contains(&r.status) {
-                t.succeeded += 1;
+                t.succeeded = t.succeeded.saturating_add(1);
             }
             // 499 = client disconnected mid-stream: neither a
             // success nor a provider failure (sqlite twin agrees).
             if r.status >= 400 && r.status != 499 {
-                t.failed += 1;
+                t.failed = t.failed.saturating_add(1);
             }
-            t.prompt_tokens += r.prompt_tokens as u64;
-            t.completion_tokens += r.completion_tokens as u64;
+            t.prompt_tokens = t.prompt_tokens.saturating_add(r.prompt_tokens as u64);
+            t.completion_tokens = t
+                .completion_tokens
+                .saturating_add(r.completion_tokens as u64);
             if r.usage_estimated {
-                t.estimated_usage_rows += 1;
+                t.estimated_usage_rows = t.estimated_usage_rows.saturating_add(1);
             }
         }
         Ok(t)

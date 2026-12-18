@@ -713,6 +713,8 @@ async fn usage_records_reported_vs_estimated() {
         .await
         .unwrap();
 
+    // Writer is a dedicated thread: flush before reading raw rows.
+    state.sqlite.flush().await.unwrap();
     let rows = state.store.recent(10).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].record.prompt_tokens, 7);
@@ -740,6 +742,8 @@ async fn combo_failover_is_visible_in_the_usage_record() {
         .await
         .unwrap();
 
+    // Writer is a dedicated thread: flush before reading raw rows.
+    state.sqlite.flush().await.unwrap();
     let rows = state.store.recent(10).unwrap();
     let r = &rows[0].record;
     assert_eq!(r.requested_model, "resilient");
@@ -1820,6 +1824,8 @@ async fn daily_budget_declared_price_real_first_request_trips_gate_e2e() {
     assert_eq!(paid_mock.request_count(), 1, "paid member served first");
     assert_eq!(free_mock.request_count(), 0);
 
+    // Writer is a dedicated thread: flush before reading raw rows.
+    state.sqlite.flush().await.unwrap();
     let rows = state.store.recent(10).unwrap();
     assert_eq!(rows.len(), 1, "exactly one usage row");
     assert_eq!(rows[0].record.served_model, "paid/m");
@@ -1882,6 +1888,8 @@ async fn anthropic_routing_error_records_usage_row_e2e() {
         .unwrap();
     assert_eq!(resp.status(), 404);
 
+    // Writer is a dedicated thread: flush before reading raw rows.
+    state.sqlite.flush().await.unwrap();
     let rows = state.store.recent(10).unwrap();
     assert_eq!(rows.len(), 1, "exactly one usage row for the error");
     let rec = &rows[0].record;

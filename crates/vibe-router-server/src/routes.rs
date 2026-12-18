@@ -3245,7 +3245,12 @@ pub async fn api_usage_recent(
             }
         },
     };
-    state.sqlite.flush().await;
+    // A flush error means accepted rows were dropped: report
+    // it instead of serving a recent list that silently omits
+    // them.
+    if let Err(e) = state.sqlite.flush().await {
+        return persistence_error(&e.to_string());
+    }
     match state.store.recent(limit) {
         Ok(rows) => {
             let data: Vec<Value> = rows

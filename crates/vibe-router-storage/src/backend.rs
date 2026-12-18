@@ -73,11 +73,24 @@ pub trait StorageBackend: Send + Sync {
     /// Record one request exactly once, priced against the persisted rate
     /// table (and, where the backend supports it, declared
     /// `price_micros` pushed in by the server, then embedded defaults).
-    /// Returns the cost in micro-dollars that was stored, so the caller
-    /// can echo the same figure in telemetry headers.
+    /// Returns the cost in micro-dollars priced for the row, so the
+    /// caller can echo the same figure in telemetry headers.
+    ///
+    /// `Ok` means the row was *accepted* by the backend, not
+    /// necessarily committed yet (the SQLite backend queues it
+    /// for its writer thread). An accepted row must never be
+    /// lost silently: if it ultimately cannot be committed, the
+    /// failure surfaces as an error from the next read that
+    /// flushes the queue ([`Self::get_spend_micros_since`],
+    /// [`Self::get_usage_metrics`], [`Self::get_cost_breakdown`],
+    /// [`Self::get_model_usage_aggregates`]) and is counted/logged
+    /// by the backend. A zero-token row costs 0 and is never
+    /// "unpriced" — nothing was consumed.
     async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64>;
 
-    /// Aggregate metrics over all recorded history. Counts, token
+    /// Aggregate metrics over all recorded history. Sums
+    /// saturate at `i64::MAX` on absurd/corrupt rows instead of
+    /// erroring or wrapping (exact below 2^53). Counts, token
     /// sums, costs, and mean latency are exact even after raw rows
     /// past the retention window have been folded into the rollup;
     /// latency percentiles are exact while no folded row
@@ -98,7 +111,9 @@ pub trait StorageBackend: Send + Sync {
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>>;
 
     /// Recorded spend in micro-dollars since `since_unix_secs`
-    /// (inclusive), summed over stored raw usage rows. Retention
+    /// (inclusive) up to now — future-dated rows are excluded
+    /// until their time arrives — summed over stored raw usage
+    /// rows, saturating instead of overflowing. Retention
     /// never folds rows younger than 48 hours, so the UTC-day
     /// budget window this serves is always complete; a `since`
     /// older than the retention cutoff covers only the raw
@@ -111,10 +126,17 @@ pub trait StorageBackend: Send + Sync {
 
     // -- cost --------------------------------------------------------------
     /// Cost breakdown over all recorded history, exact after
-    /// retention folding (rollup sums + raw sums).
+    /// retention folding (rollup sums + raw sums), saturating
+    /// at `i64::MAX` instead of overflowing on absurd rows.
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown>;
 
     /// Per-million-token rates, keyed by `provider/model` or a bare model id.
+    ///
+    /// Contract note: a backend may cache rates per store
+    /// instance (the SQLite backend does); a rate written
+    /// through a *different* store/process on the same database
+    /// is picked up only when this store reopens. The store is
+    /// single-owner — write rates through the owning instance.
     ///
     /// Pricing is part of the backend, not of the router: a cost breakdown is
     /// only meaningful if the rate that produced it is persisted next to the
@@ -160,6 +182,8 @@ pub trait StorageBackend: Send + Sync {
     }
 
     /// Sync in-memory state to disk (for RAM-first zero-wear portable mode).
+    /// Errors if queued usage rows could not be committed, so a
+    /// snapshot never silently certifies completeness.
     async fn sync_to_disk(&self, _path: &str) -> BackendResult<()> {
         Ok(())
     }

@@ -278,6 +278,10 @@ pub type StorageResult<T> = Result<T, StorageError>;
 /// Synchronous on purpose: `append` must never block a response on a disk
 /// write. The backend buffers and commits in the background.
 pub trait UsageStore: Send + Sync {
+    /// Queue one already-priced row without blocking. A backend
+    /// that cannot accept/commit it (full or dead queue) must
+    /// count and log the drop and surface it on the next flush
+    /// or read — never lose it silently.
     fn append(&self, record: UsageRecord);
     fn recent(&self, limit: u32) -> StorageResult<Vec<StoredUsage>>;
     fn totals(&self) -> StorageResult<Totals>;
@@ -317,6 +321,8 @@ pub fn open(path: &str) -> StorageResult<Arc<dyn Store>> {
 }
 
 /// Open the async backend at `path` (`:memory:` for a throwaway store).
+/// An empty path is an error, never a silent ephemeral database:
+/// callers that mean "no persistence" pass `:memory:` explicitly.
 pub async fn open_backend(path: impl AsRef<Path>) -> BackendResult<Arc<dyn StorageBackend>> {
     Ok(Arc::new(SqliteAsyncBackend::open(path).await?))
 }

@@ -1331,7 +1331,7 @@ impl AppState {
             }
         }
         *slot = None;
-        self.sqlite.flush().await;
+        self.sqlite.flush().await.map_err(|e| e.to_string())?;
         let totals = self.store.totals().map_err(|e| e.to_string())?;
         *slot = Some((Instant::now(), generation, totals));
         Ok(totals)

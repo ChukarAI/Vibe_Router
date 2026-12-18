@@ -1177,7 +1177,11 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         }
         // Flush queued usage rows unconditionally, not only in portable
         // mode: the writer queue can hold rows on a disk-backed store too.
-        state.sqlite.flush().await;
+        // A flush error means accepted rows were dropped: say so
+        // loudly at shutdown instead of exiting as if all landed.
+        if let Err(e) = state.sqlite.flush().await {
+            tracing::warn!("Failed to flush queued usage rows at shutdown: {e}");
+        }
 
         Ok::<(), anyhow::Error>(())
     })
