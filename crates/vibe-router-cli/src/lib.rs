@@ -334,7 +334,12 @@ pub struct ServeArgs {
     #[arg(short, long)]
     pub port: Option<u16>,
 
-    /// Operating hardware profile: auto, vps, portable, workstation
+    /// Operating hardware profile: auto, vps, portable, workstation.
+    /// Portable is RAM-first: run only one portable process per
+    /// database file, and avoid direct CLI writes to that file
+    /// while it runs — a changed file makes its snapshot flush
+    /// refuse rather than overwrite the other write, so portable
+    /// state stops persisting until it restarts and re-hydrates.
     #[arg(long)]
     pub profile: Option<String>,
 }
@@ -507,8 +512,10 @@ enum DbAccess {
 ///   to, and inventing a default database is how aliases/keys
 ///   ended up in a file no server ever opened;
 /// * a write in portable RAM-first mode warns that a running
-///   server holds state in RAM and its periodic snapshot can
-///   clobber this direct write.
+///   server holds state in RAM: its snapshot flush now refuses
+///   to overwrite a file changed under it, so this direct write
+///   blocks portable persistence until the server restarts and
+///   re-hydrates (it is not merged into the running state).
 fn ensure_direct_db(cli: &CliConfig, access: DbAccess, what: &str) -> Result<()> {
     let path = cli.cfg.storage.sqlite_path.trim();
     if is_ephemeral_storage(path) {
@@ -546,8 +553,9 @@ fn ensure_direct_db(cli: &CliConfig, access: DbAccess, what: &str) -> Result<()>
     {
         eprintln!(
             "warning: portable RAM-first mode: a running server holds {path} in RAM \
-             and snapshots it periodically — this direct write may be clobbered by \
-             the next snapshot; prefer the server's admin API while it runs"
+             and snapshots it periodically — this direct write will make its next \
+             snapshot refuse (portable state then stops persisting until it \
+             restarts and re-hydrates); prefer the server's admin API while it runs"
         );
     }
     Ok(())

@@ -215,7 +215,7 @@ curl http://127.0.0.1:20128/v1/chat/completions \
 - **Tiny Memory Footprint**: ~16 MB RSS in our live local deployment (measure on your own workload; cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MB with the measured ~16 MB baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
-  - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with periodic crash-safe atomic flush back to disk, providing zero flash wear on USB drives.
+  - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with a periodic atomic flush back to disk (temp snapshot fsynced, then renamed over the database), providing zero flash wear on USB drives. Run only one portable process per database file: if the file changes under a running portable process (a second portable process, or a direct CLI write while it runs), its next flush refuses to overwrite that state instead of clobbering it — stop the other process and restart portable mode to re-hydrate.
   - **Drive-Letter Independence**: Normalizes paths with `{{PORTABLE_ROOT}}` so changing USB drive letters on Windows never breaks the configuration.
 - **Universal Client Compatibility**:
   - **OpenAI Compatible**: OpenAI-compatible endpoint for the OpenAI SDK and tools that speak the OpenAI chat API (Cursor, Cline, OpenCode, local agents) at `http://localhost:20128/v1`.

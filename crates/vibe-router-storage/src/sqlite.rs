@@ -12,8 +12,12 @@
 //!
 //! Disk-backed stores run in WAL mode with a 5s busy timeout. RAM-first
 //! portable mode opens `:memory:`, hydrates once from disk, and snapshots back
-//! atomically (temp file + rename) on a timer and at shutdown — zero flash wear
-//! during traffic.
+//! atomically (fsynced temp file + rename) on a timer and at shutdown — zero
+//! flash wear during traffic. A portable store stamps the disk file at
+//! hydration and after each of its own flushes; a flush that finds the file
+//! changed since then (a second portable process, or a direct CLI write
+//! while it runs) refuses to overwrite that state instead of clobbering it
+//! last-flusher-wins. Run only one portable process per database file.
 //!
 //! # Usage retention and the rollup
 //!
@@ -39,7 +43,10 @@
 //! on a quiet router).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -306,6 +313,19 @@ pub struct SqliteStore {
     /// sets it from config at build and on reload.
     retention_days: Arc<AtomicI64>,
     path: String,
+    /// Portable-mode clobber guard: the disk stamp captured at
+    /// hydration and after each successful own flush. Outer
+    /// `None` = not portable-armed (disk-backed / in-memory
+    /// store, flushes unguarded); inner `None` = the file was
+    /// absent at hydration, so its later appearance is another
+    /// process's state. Compared again immediately before the
+    /// snapshot rename in [`SqliteStore::flush_to_disk`].
+    portable_stamp: Mutex<Option<Option<DiskStamp>>>,
+    /// The path `portable_stamp` was captured from; the guard
+    /// applies only to flushes back to that same file (a flush
+    /// to a different path is an export copy, not a snapshot
+    /// over the hydrated state).
+    portable_path: Mutex<Option<PathBuf>>,
 }
 
 /// Whether a `PRAGMA journal_mode` result reports WAL. SQLite
@@ -362,6 +382,190 @@ where
 /// pages per step (the batch both callers used before).
 fn run_backup_bounded(backup: &rusqlite::backup::Backup<'_, '_>, what: &str) -> BackendResult<()> {
     run_backup_bounded_with(|| backup.step(100), BACKUP_STALL_TIMEOUT, what)
+}
+
+/// Identity stamp of one SQLite sidecar file (`-wal` / `-journal`):
+/// presence is the `Option` around it. `-shm` is deliberately not
+/// stamped — mere readers rewrite its mtime on open/close, and it
+/// holds no committed data the `-wal` does not. An *empty* sidecar
+/// is normalized to absent at capture: SQLite itself creates an
+/// empty `-wal` when a WAL-mode database is opened (even
+/// read-only) and deletes it when the last connection closes, so
+/// its presence alone is not peer data — any committed peer write
+/// makes the sidecar non-empty and is caught.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidecarStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+/// Identity stamp of a database file on disk, for the portable
+/// clobber guard: length + mtime + the 100-byte SQLite header
+/// (change counter, page count, schema cookie — a peer commit
+/// that reaches the main file moves at least one) + `-wal` /
+/// `-journal` sidecar stamps (a peer commit still sitting in the
+/// WAL moves those) + device/inode where the platform exposes
+/// them (a peer portable flush renames a new file over the path,
+/// so the inode changes even if length and header happen to
+/// match). Std-only; no lock file, no new dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiskStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+    header: [u8; 100],
+    header_len: usize,
+    wal: Option<SidecarStamp>,
+    journal: Option<SidecarStamp>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl DiskStamp {
+    /// Main-file identity only, sidecars aside: the hydration
+    /// check, where closing our own read-only connection may
+    /// legitimately shrink a sidecar (checkpointing the WAL) but
+    /// must never find the main file itself replaced or rewritten
+    /// by a peer mid-hydration.
+    fn main_identity_eq(&self, other: &DiskStamp) -> bool {
+        #[cfg(unix)]
+        if self.dev != other.dev || self.ino != other.ino {
+            return false;
+        }
+        self.len == other.len
+            && self.mtime == other.mtime
+            && self.header_len == other.header_len
+            && self.header == other.header
+    }
+}
+
+/// Capture the [`DiskStamp`] for `path`: `Ok(None)` when the file
+/// does not exist, `Err` for any other failure (fail closed — an
+/// unverifiable file is never treated as unchanged).
+fn capture_disk_stamp(path: &Path) -> std::io::Result<Option<DiskStamp>> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut header = [0u8; 100];
+    let mut header_len = 0usize;
+    {
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            // Vanished between stat and open: absent, and the
+            // caller's comparison decides whether that is a
+            // change (it is, unless it was absent at hydration).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        while header_len < header.len() {
+            match file.read(&mut header[header_len..]) {
+                Ok(0) => break,
+                Ok(n) => header_len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let sidecar = |suffix: &str| -> std::io::Result<Option<SidecarStamp>> {
+        match std::fs::metadata(sidecar_path(path, suffix)) {
+            // Empty sidecar = no committed data at risk; see
+            // `SidecarStamp` for why presence alone is not stamped.
+            Ok(meta) if meta.len() == 0 => Ok(None),
+            Ok(meta) => Ok(Some(SidecarStamp {
+                len: meta.len(),
+                mtime: meta.modified().ok(),
+                #[cfg(unix)]
+                dev: meta.dev(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    Ok(Some(DiskStamp {
+        len: meta.len(),
+        mtime: meta.modified().ok(),
+        header,
+        header_len,
+        wal: sidecar("-wal")?,
+        journal: sidecar("-journal")?,
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    }))
+}
+
+/// Whether a sidecar's post-hydration stamp is acceptable as the
+/// new baseline: unchanged, gone, or shrunk (our own read-only
+/// close checkpointing the WAL). A sidecar that appeared, grew,
+/// or was replaced at the same length is peer activity.
+fn sidecar_shrank_or_same(before: &Option<SidecarStamp>, after: &Option<SidecarStamp>) -> bool {
+    match (before, after) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(b), Some(a)) => a == b || a.len < b.len,
+    }
+}
+
+/// Whether hydration may arm its guard on `after`: the main file
+/// must be exactly the one captured before hydration (a peer
+/// rename/rewrite mid-hydration would otherwise bless clobbering
+/// state this store never read), with only sidecar shrinkage
+/// accepted (see [`sidecar_shrank_or_same`]).
+fn hydration_stamp_acceptable(before: &Option<DiskStamp>, after: &Option<DiskStamp>) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(b), Some(a)) => {
+            b.main_identity_eq(a)
+                && sidecar_shrank_or_same(&b.wal, &a.wal)
+                && sidecar_shrank_or_same(&b.journal, &a.journal)
+        }
+        _ => false,
+    }
+}
+
+/// Lexically normalized absolute form, for comparing a hydrated
+/// path with a flush path that may spell the same file
+/// differently (`./x.db` vs `x.db`) when canonicalization is not
+/// available (the file does not exist yet).
+fn normalize_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether two paths name the same file: exact spelling, else
+/// canonical form when both exist, else normalized absolute form.
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+        return ca == cb;
+    }
+    normalize_absolute(a) == normalize_absolute(b)
 }
 
 impl SqliteStore {
@@ -445,6 +649,8 @@ impl SqliteStore {
             persisted_rates: RwLock::new(Arc::new(persisted_rates)),
             declared_rates: RwLock::new(Arc::new(HashMap::new())),
             path: path_str,
+            portable_stamp: Mutex::new(None),
+            portable_path: Mutex::new(None),
         })
     }
 
@@ -471,9 +677,19 @@ impl SqliteStore {
     /// any other open failure (permissions, a directory, a
     /// corrupt image) is an error rather than silently starting
     /// empty over state that exists.
+    ///
+    /// Hydration also arms the clobber guard: the file is stamped
+    /// before and after the read, the main file must be identical
+    /// across it (a peer rename mid-hydration is an error, never a
+    /// baseline blessing a later overwrite of state this store
+    /// never read), and the post-hydration stamp becomes the
+    /// baseline [`Self::flush_to_disk`] re-checks before renaming
+    /// a snapshot over the file.
     pub fn open_portable(disk_path: impl AsRef<Path>) -> BackendResult<Self> {
         let disk_path = disk_path.as_ref();
         let mem = Self::open_sync(":memory:")?;
+        let before = capture_disk_stamp(disk_path)
+            .map_err(|e| BackendError::Io(format!("{}: {e}", disk_path.display())))?;
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let disk_conn = match rusqlite::Connection::open_with_flags(disk_path, flags) {
@@ -485,7 +701,22 @@ impl SqliteStore {
                 // denied on the parent, …) must not masquerade
                 // as "no state yet" — the open error stands.
                 match std::fs::metadata(disk_path) {
-                    Err(stat) if stat.kind() == std::io::ErrorKind::NotFound => return Ok(mem),
+                    Err(stat) if stat.kind() == std::io::ErrorKind::NotFound => {
+                        if before.is_some() {
+                            // Existed at capture, gone at open: a
+                            // peer is actively replacing the file.
+                            return Err(BackendError::Io(format!(
+                                "{}: database file changed during portable \
+                                 hydration (another process is writing it); \
+                                 refusing to start portable mode over state \
+                                 that may already be stale — stop the other \
+                                 process and retry",
+                                disk_path.display()
+                            )));
+                        }
+                        mem.arm_portable(disk_path, None);
+                        return Ok(mem);
+                    }
                     _ => return Err(BackendError::Io(format!("{}: {e}", disk_path.display()))),
                 }
             }
@@ -511,7 +742,33 @@ impl SqliteStore {
         let rates = load_persisted_rates(&mem_conn)?;
         *mem.persisted_rates.write() = Arc::new(rates);
         drop(mem_conn);
+        // Close the read-only connection before stamping the
+        // baseline: its close may checkpoint/shrink the WAL, and
+        // that sidecar-only shrinkage is our own doing, accepted
+        // as the new baseline. A main file that changed identity
+        // across hydration is a peer writing under us — error
+        // rather than arm a stamp over state we never read.
+        drop(disk_conn);
+        let after = capture_disk_stamp(disk_path)
+            .map_err(|e| BackendError::Io(format!("{}: {e}", disk_path.display())))?;
+        if !hydration_stamp_acceptable(&before, &after) {
+            return Err(BackendError::Io(format!(
+                "{}: database file changed during portable hydration \
+                 (another process is writing it); refusing to start \
+                 portable mode over state that may already be stale — \
+                 stop the other process and retry",
+                disk_path.display()
+            )));
+        }
+        mem.arm_portable(disk_path, after);
         Ok(mem)
+    }
+
+    /// Arm the portable clobber guard on `path` with the stamp
+    /// captured at hydration (`None` = file absent then).
+    fn arm_portable(&self, path: &Path, stamp: Option<DiskStamp>) {
+        *self.portable_path.lock() = Some(path.to_path_buf());
+        *self.portable_stamp.lock() = Some(stamp);
     }
 
     pub fn path(&self) -> &str {
@@ -582,11 +839,42 @@ impl SqliteStore {
     /// Snapshot the in-memory database to disk via atomic write-to-temp +
     /// rename. Checkpoints and closes the temp handle before replacing the
     /// target so Windows never hits a sharing violation and Unix never orphans
-    /// `-wal` data next to the replaced file.
+    /// `-wal` data next to the replaced file. The temp file is fsynced
+    /// before the rename (and the directory after it, on Unix), so a
+    /// power loss leaves either the previous snapshot or this one,
+    /// never a torn file.
+    ///
+    /// When this store was hydrated by [`Self::open_portable`] and
+    /// `disk_path` is the hydrated file, the file is re-stamped
+    /// immediately before the rename: if it changed since hydration
+    /// (or this store's last flush) — another portable process
+    /// flushed, or a direct CLI write landed while this store runs
+    /// — the flush refuses with a named error, deletes its temp
+    /// file, and keeps the dirty flag set, instead of silently
+    /// overwriting another process's state. The periodic caller
+    /// logs the failure; the operator stops the other process and
+    /// restarts portable mode to re-hydrate.
     pub fn flush_to_disk(&self, disk_path: impl AsRef<Path>) -> BackendResult<()> {
         // Serialize with any other in-flight snapshot (periodic + shutdown).
         let _snapshot_guard = self.snapshot_lock.lock();
-        let disk_path = disk_path.as_ref();
+        // Clear dirty BEFORE the backup, under the snapshot lock:
+        // a mutation landing mid-flush re-sets it and survives for
+        // the next flush, instead of being cleared by this flush's
+        // completion after the snapshot was already taken. On
+        // error the pre-flush dirty state is restored (a refused
+        // flush keeps dirty set, so the periodic caller retries
+        // and keeps logging the refusal).
+        let was_dirty = self.dirty.swap(false, Ordering::Relaxed);
+        let result = self.flush_to_disk_locked(disk_path.as_ref());
+        if result.is_err() && was_dirty {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// [`Self::flush_to_disk`] body, with the snapshot lock held
+    /// and dirty already cleared by the caller.
+    fn flush_to_disk_locked(&self, disk_path: &Path) -> BackendResult<()> {
         if let Some(parent) = disk_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -594,7 +882,13 @@ impl SqliteStore {
             }
         }
         let tmp_path = disk_path.with_extension(format!("tmp.{}", std::process::id()));
-        {
+        let remove_tmp = |tmp_path: &Path| {
+            let _ = std::fs::remove_file(tmp_path);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(sidecar_path(tmp_path, suffix));
+            }
+        };
+        let backup_result = (|| -> BackendResult<()> {
             let mut tmp_conn = rusqlite::Connection::open(&tmp_path)
                 .map_err(|e| BackendError::Io(format!("{}: {e}", tmp_path.display())))?;
             // Same busy timeout as every other connection: a
@@ -613,16 +907,108 @@ impl SqliteStore {
             // Fold the temp WAL into the main file and release the handle
             // before the rename (the drop closes the connection).
             let _ = tmp_conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
+            Ok(())
+        })();
+        if let Err(e) = backup_result {
+            remove_tmp(&tmp_path);
+            return Err(e);
+        }
+        // Fsync the temp snapshot before it becomes the database:
+        // the rename alone is atomic against process crashes, but
+        // without this a power loss could rename a file whose
+        // contents never reached the platter.
+        let fsync_result = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)
+            .and_then(|file| file.sync_all());
+        if let Err(e) = fsync_result {
+            remove_tmp(&tmp_path);
+            return Err(BackendError::Io(format!(
+                "{}: fsync failed: {e}",
+                tmp_path.display()
+            )));
+        }
+        // Clobber guard: when portable-armed for this exact file,
+        // re-stamp immediately before the rename (after the temp
+        // backup, so the check-to-rename window is minimal). Any
+        // difference — including the file now existing where none
+        // did at hydration — is another process's state.
+        let baseline = {
+            let stamp = self.portable_stamp.lock();
+            let hydrated = self.portable_path.lock();
+            match (&*stamp, &*hydrated) {
+                (Some(baseline), Some(hydrated)) if paths_match(hydrated, disk_path) => {
+                    Some(baseline.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(baseline) = &baseline {
+            match capture_disk_stamp(disk_path) {
+                Ok(current) if current == *baseline => {}
+                Ok(_) => {
+                    remove_tmp(&tmp_path);
+                    return Err(BackendError::Io(format!(
+                        "portable snapshot refused: {} changed on disk since \
+                         hydration/last flush (another process wrote it); \
+                         refusing to overwrite another process's state — \
+                         stop the other process and restart portable mode \
+                         to re-hydrate its state",
+                        disk_path.display()
+                    )));
+                }
+                Err(e) => {
+                    remove_tmp(&tmp_path);
+                    return Err(BackendError::Io(format!(
+                        "portable snapshot refused: cannot verify {} is \
+                         unchanged before overwriting it ({e}); refusing \
+                         to overwrite another process's state",
+                        disk_path.display()
+                    )));
+                }
+            }
         }
         // Remove any stale sidecar files belonging to the old target so the
-        // renamed snapshot is the single source of truth.
-        for ext in ["wal", "shm"] {
-            let sidecar = disk_path.with_extension(format!("db-{ext}"));
-            let _ = std::fs::remove_file(sidecar);
+        // renamed snapshot is the single source of truth. Appended
+        // to the whole file name (`usage.data-wal`), never derived
+        // from an assumed `.db` extension.
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(sidecar_path(disk_path, suffix));
         }
         std::fs::rename(&tmp_path, disk_path)
             .map_err(|e| BackendError::Io(format!("atomic rename failed: {e}")))?;
-        self.dirty.store(false, Ordering::Relaxed);
+        // The snapshot landed: re-stamp from the new file so the
+        // next flush compares against our own state. A capture
+        // failure leaves the old baseline in place, so the next
+        // flush fails closed with the refusal above rather than
+        // blessing an unverified file.
+        if baseline.is_some() {
+            match capture_disk_stamp(disk_path) {
+                Ok(stamp) => *self.portable_stamp.lock() = Some(stamp),
+                Err(e) => tracing::warn!(
+                    path = %disk_path.display(),
+                    "portable snapshot landed but re-stamping it failed ({e}); \
+                     the next flush will refuse until portable mode restarts"
+                ),
+            }
+        }
+        // Fsync the directory so the rename itself survives power
+        // loss. Best-effort: the snapshot is already in place, so
+        // a failure here is a durability warning, not a flush
+        // failure. (Unix-only; Windows has no std directory fsync.)
+        #[cfg(unix)]
+        {
+            let parent = disk_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Err(e) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+                tracing::warn!(
+                    path = %disk_path.display(),
+                    "portable snapshot landed but directory fsync failed: {e}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -4857,6 +5243,285 @@ mod tests {
             "hydration is a read: the disk image must not change"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Seed a disk database with one usage row, then close it and
+    /// wait for the writer thread's connection to actually close
+    /// (checkpointing/deleting the WAL): a late checkpoint after
+    /// portable hydration is indistinguishable from a peer write
+    /// to the clobber guard, and would make these tests race the
+    /// very refusal they assert on the peer.
+    async fn seed_disk(path: &str, model: &str) {
+        {
+            let store = SqliteStore::open(path).await.unwrap();
+            store.append(record(model));
+            store.flush().await;
+        }
+        let wal = sidecar_path(Path::new(path), "-wal");
+        for _ in 0..500 {
+            if !wal.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("seed WAL never checkpointed away: {}", wal.display());
+    }
+
+    fn requested_models(store: &SqliteStore) -> Vec<String> {
+        store
+            .recent(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.record.requested_model)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn portable_peer_flush_is_refused_not_clobbered() {
+        // Two portable stores hydrated from the same file simulate
+        // two portable processes on one database: the second
+        // flusher must refuse instead of silently overwriting the
+        // first process's snapshot (last-flusher-wins), keep its
+        // dirty flag, and leave the peer's data intact on disk.
+        let (path, dir) = temp_db("portable-peer-clobber");
+        seed_disk(&path, "seed").await;
+        let a = SqliteStore::open_portable(&path).unwrap();
+        let b = SqliteStore::open_portable(&path).unwrap();
+        a.append(record("peer-a"));
+        a.flush().await;
+        a.flush_to_disk(&path).expect("first flusher wins the file");
+        assert!(!a.is_dirty());
+
+        b.append(record("peer-b"));
+        b.flush().await;
+        let err = b
+            .flush_to_disk(&path)
+            .expect_err("second flusher must refuse, not clobber");
+        assert!(
+            err.to_string().contains("refusing to overwrite"),
+            "error names the refusal: {err}"
+        );
+        assert!(b.is_dirty(), "refused flush keeps the dirty flag set");
+
+        let check = SqliteStore::open_portable(&path).unwrap();
+        assert_eq!(check.totals().unwrap().requests, 2);
+        let models = requested_models(&check);
+        assert!(models.iter().any(|m| m == "peer-a"), "{models:?}");
+        assert!(!models.iter().any(|m| m == "peer-b"), "{models:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn portable_missing_file_race_is_refused() {
+        // Both processes hydrated from a missing file (empty
+        // start). Once one creates the file, the other's flush
+        // must refuse: the file appearing where none existed at
+        // hydration is another process's state.
+        let (path, dir) = temp_db("portable-missing-race");
+        let a = SqliteStore::open_portable(&path).unwrap();
+        let b = SqliteStore::open_portable(&path).unwrap();
+        a.append(record("peer-a"));
+        a.flush().await;
+        a.flush_to_disk(&path)
+            .expect("first flush creates the file");
+
+        b.append(record("peer-b"));
+        b.flush().await;
+        let err = b
+            .flush_to_disk(&path)
+            .expect_err("file appearing after hydration must refuse");
+        assert!(
+            err.to_string().contains("refusing to overwrite"),
+            "error names the refusal: {err}"
+        );
+        assert!(b.is_dirty(), "refused flush keeps the dirty flag set");
+
+        let check = SqliteStore::open_portable(&path).unwrap();
+        assert_eq!(check.totals().unwrap().requests, 1);
+        assert_eq!(requested_models(&check), vec!["peer-a".to_string()]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn portable_legitimate_flush_sequence_passes() {
+        // The guard must not false-positive on the single-owner
+        // lifecycle: flush, mutate, flush again, drop, rehydrate,
+        // mutate, flush — plus a clean re-flush (shutdown syncs
+        // unconditionally).
+        let (path, dir) = temp_db("portable-legit-sequence");
+        {
+            let store = SqliteStore::open_portable(&path).unwrap();
+            store.append(record("one"));
+            store.flush().await;
+            store.flush_to_disk(&path).expect("first flush");
+            assert!(!store.is_dirty());
+            store.append(record("two"));
+            store.flush().await;
+            store
+                .flush_to_disk(&path)
+                .expect("second flush after mutation");
+            store.flush_to_disk(&path).expect("clean re-flush");
+        }
+        let store = SqliteStore::open_portable(&path).unwrap();
+        assert_eq!(store.totals().unwrap().requests, 2);
+        store.append(record("three"));
+        store.flush().await;
+        store.flush_to_disk(&path).expect("flush after rehydrate");
+        drop(store);
+        let check = SqliteStore::open_portable(&path).unwrap();
+        assert_eq!(check.totals().unwrap().requests, 3);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn portable_flush_refuses_after_disk_peer_commit() {
+        // A disk-mode writer committing beside a running portable
+        // store (the direct-CLI-write case) changes the file/WAL
+        // under the portable snapshot: its next flush must refuse
+        // rather than overwrite the disk writer's commit.
+        let (path, dir) = temp_db("portable-disk-peer");
+        seed_disk(&path, "seed").await;
+        let portable = SqliteStore::open_portable(&path).unwrap();
+        let disk = SqliteStore::open(&path).await.unwrap();
+        disk.append(record("disk-peer"));
+        disk.flush().await;
+
+        portable.append(record("portable"));
+        portable.flush().await;
+        let err = portable
+            .flush_to_disk(&path)
+            .expect_err("disk peer commit must block the portable flush");
+        assert!(
+            err.to_string().contains("refusing to overwrite"),
+            "error names the refusal: {err}"
+        );
+        assert!(portable.is_dirty(), "refused flush keeps dirty set");
+        assert_eq!(disk.totals().unwrap().requests, 2);
+        drop(portable);
+        drop(disk);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn portable_flush_removes_sidecars_for_non_db_extension() {
+        // Sidecar deletion must append `-wal`/`-shm` to the whole
+        // file name, not assume a `.db` extension: for
+        // `usage.data` the old `with_extension("db-wal")` deleted
+        // `usage.db-wal` and left the real sidecars beside the
+        // renamed snapshot.
+        let (_path, dir) = temp_db("portable-sidecar-ext");
+        let path = dir.join("usage.data");
+        let store = SqliteStore::open_portable(&path).unwrap();
+        std::fs::write(sidecar_path(&path, "-wal"), b"stale").unwrap();
+        std::fs::write(sidecar_path(&path, "-shm"), b"stale").unwrap();
+        store.append(record("one"));
+        store.flush().await;
+        store.flush_to_disk(&path).expect("flush");
+        assert!(!sidecar_path(&path, "-wal").exists(), "-wal removed");
+        assert!(!sidecar_path(&path, "-shm").exists(), "-shm removed");
+        let check = SqliteStore::open_portable(&path).unwrap();
+        assert_eq!(check.totals().unwrap().requests, 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn portable_hydration_with_leftover_wal_flushes_cleanly() {
+        // A crashed disk writer leaves a content-bearing -wal
+        // beside the main file. Hydration reads through it, arms
+        // its stamp on the post-hydration state, and the first
+        // flush must succeed (deleting the sidecars it absorbed)
+        // instead of refusing against its own baseline.
+        let (path, dir) = temp_db("portable-leftover-wal");
+        seed_disk(&path, "seed").await;
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO usage (ts, requested_model, served_model, provider,
+                                    status, streamed, prompt_tokens,
+                                    completion_tokens, usage_estimated,
+                                    latency_ms, failovers)
+                 VALUES (1, 'wal-row', 'p/m1', 'p', 200, 0, 10, 5, 0, 42, 0)",
+                [],
+            )
+            .unwrap();
+            // Crash-like exit: the connection never closes, so the
+            // WAL is never checkpointed away.
+            std::mem::forget(conn);
+        }
+        let wal = sidecar_path(Path::new(&path), "-wal");
+        assert!(
+            std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) > 0,
+            "leftover WAL present"
+        );
+        let portable = SqliteStore::open_portable(&path).expect("hydration over WAL");
+        assert_eq!(portable.totals().unwrap().requests, 2);
+        portable.append(record("after"));
+        portable.flush().await;
+        portable
+            .flush_to_disk(&path)
+            .expect("flush against own WAL baseline");
+        drop(portable);
+        let check = SqliteStore::open_portable(&path).unwrap();
+        assert_eq!(check.totals().unwrap().requests, 3);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn hydration_stamp_accepts_only_sidecar_shrinkage() {
+        // Closing our own read-only hydration connection may
+        // checkpoint the WAL, shrinking or deleting the sidecar:
+        // that sidecar-only shrinkage becomes the baseline. A
+        // sidecar that appeared/grew/was replaced, or any main
+        // file change, is a peer writing mid-hydration.
+        fn sidecar(len: u64) -> Option<SidecarStamp> {
+            Some(SidecarStamp {
+                len,
+                mtime: None,
+                #[cfg(unix)]
+                dev: 1,
+                #[cfg(unix)]
+                ino: 2,
+            })
+        }
+        fn stamp(wal: Option<SidecarStamp>) -> Option<DiskStamp> {
+            Some(DiskStamp {
+                len: 4096,
+                mtime: None,
+                header: [7u8; 100],
+                header_len: 100,
+                wal,
+                journal: None,
+                #[cfg(unix)]
+                dev: 1,
+                #[cfg(unix)]
+                ino: 3,
+            })
+        }
+        let before = stamp(sidecar(12_392));
+        assert!(hydration_stamp_acceptable(&before, &stamp(sidecar(12_392))));
+        assert!(hydration_stamp_acceptable(&before, &stamp(sidecar(0))));
+        assert!(hydration_stamp_acceptable(&before, &stamp(None)));
+        assert!(!hydration_stamp_acceptable(
+            &before,
+            &stamp(sidecar(16_488))
+        ));
+        // Same length, different identity (mtime): replaced.
+        let mut replaced = sidecar(12_392).unwrap();
+        replaced.mtime = Some(SystemTime::UNIX_EPOCH);
+        assert!(!hydration_stamp_acceptable(&before, &stamp(Some(replaced))));
+        // Sidecar appearing where none was: peer activity.
+        assert!(!hydration_stamp_acceptable(
+            &stamp(None),
+            &stamp(sidecar(0))
+        ));
+        // Main file changed (peer rename/rewrite): never accepted,
+        // whatever the sidecars did.
+        let mut renamed = stamp(None).unwrap();
+        renamed.header[24] = 8;
+        assert!(!hydration_stamp_acceptable(&before, &Some(renamed)));
+        assert!(!hydration_stamp_acceptable(&before, &None));
+        assert!(!hydration_stamp_acceptable(&None, &stamp(None)));
+        assert!(hydration_stamp_acceptable(&None, &None));
     }
 
     #[test]
