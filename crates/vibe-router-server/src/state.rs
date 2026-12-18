@@ -126,6 +126,11 @@ pub struct AppState {
     /// pure waste). Updated on config reload so toggling either
     /// switch takes effect without a restart.
     measured_stats_feed_enabled: AtomicBool,
+    /// `server.combo_latency_ordering`, reload-updated. While on,
+    /// the driver reorders combo candidates per request, so the
+    /// cache key cannot name the serving member and combo
+    /// answers skip the cache entirely (see routes).
+    combo_latency_ordering: AtomicBool,
     /// Bound on in-flight deferred usage records (cache-hit and
     /// error paths; see [`AppState::record_usage_deferred`]).
     deferred_records: Arc<tokio::sync::Semaphore>,
@@ -980,6 +985,7 @@ impl AppState {
             measured_stats_feed_enabled: AtomicBool::new(
                 cfg.server.combo_latency_ordering || cfg.server.auto_combos,
             ),
+            combo_latency_ordering: AtomicBool::new(cfg.server.combo_latency_ordering),
             deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
             deferred_records_dropped: AtomicU64::new(0),
             admin_mutations: tokio::sync::Mutex::new(()),
@@ -1079,6 +1085,12 @@ impl AppState {
     /// (`[cache] stream_cache`, reload-updated).
     pub fn stream_cache_enabled(&self) -> bool {
         self.stream_cache_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Whether combo candidates are latency-ordered per request
+    /// (`server.combo_latency_ordering`, reload-updated).
+    pub fn combo_latency_ordering(&self) -> bool {
+        self.combo_latency_ordering.load(Ordering::Relaxed)
     }
 
     /// Pre-header stream early-commit grace, when opted in
@@ -1443,6 +1455,8 @@ impl AppState {
             cfg.server.combo_latency_ordering || cfg.server.auto_combos,
             Ordering::Relaxed,
         );
+        self.combo_latency_ordering
+            .store(cfg.server.combo_latency_ordering, Ordering::Relaxed);
         self.budget.set_cap(cfg.limits.daily_budget_micros);
         // Retention applies live: the writer reads it at each prune
         // check, so a reload can shorten, lengthen, or disable

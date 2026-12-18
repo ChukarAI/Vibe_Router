@@ -46,12 +46,37 @@ pub struct StreamOutcome {
     /// anything for this stream. A partial recording replayed later
     /// would serve a truncated stream with no `[DONE]`.
     pub recording_truncated: bool,
+    /// True when the upstream itself signalled a proper end: a
+    /// `[DONE]` token or a non-null, non-error `finish_reason`.
+    /// Distinct from `completed`: the provider pump tolerates
+    /// content-then-EOF (no `[DONE]`, no finish_reason) as a
+    /// health success, and the relay synthesizes `[DONE]` for
+    /// the client — but that stream may be truncated mid-answer,
+    /// so it must never enter the stream cache. Caching requires
+    /// `completed && terminal_marker_seen`; health booking keeps
+    /// using `completed` alone.
+    pub terminal_marker_seen: bool,
 }
 
-/// Cap on recorded stream-cache frames (32 MiB, matching the inbound body
-/// limit). Recording is for the stream cache only; a multi-hour stream must
-/// not grow the relay's memory without bound when nobody will cache it.
+/// Absolute cap on recorded stream-cache frames (32 MiB, matching
+/// the inbound body limit). The effective cap is the smaller of
+/// this and the cache's stream partition: recording more than
+/// the partition can hold spends relay memory on a stream that
+/// can never be cached (a 1MB-partition VPS must not record
+/// 32MiB per stream).
 const MAX_RECORDED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Absolute cap on recorded frame COUNT. Bytes alone do not
+/// bound recording memory: millions of tiny frames cost an outer
+/// Vec slot plus an allocation each (~4M frames ≈ 96MB of slots
+/// for a few MB of payload). 64k frames is far beyond any real
+/// completion's chunk count.
+const MAX_RECORDED_FRAMES: usize = 65_536;
+
+/// Per-frame recording cost beyond payload: outer Vec slot +
+/// allocation header/rounding, charged against the byte cap so
+/// recorded memory tracks the cap, not just payload bytes.
+const RECORDED_FRAME_OVERHEAD: usize = size_of::<Vec<u8>>() + 32;
 
 /// Idle gap after which a streaming response emits a keep-alive
 /// comment frame. Without it, proxies and clients with read
@@ -74,22 +99,23 @@ pub const KEEPALIVE_FRAME: &[u8] = b": keep-alive\n\n";
 /// `out` carries encoded SSE frames (`data: …\n\n`). A send error means the
 /// receiver is gone — the client disconnected — and stops the relay.
 /// `requested_model` is the client's original model string, echoed into every
-/// chunk. `record` selects whether frames are accumulated for the stream
-/// cache at all: when no cache key exists there is nothing to record, and
+/// chunk. `record_cap` selects whether frames are accumulated for the
+/// stream cache at all, and up to what byte budget (the cache's stream
+/// partition): when no cache key exists there is nothing to record, and
 /// accumulating anyway would pin the whole stream in memory for no reason.
 pub async fn relay(
     candidate: &Candidate,
     response: UpstreamResponse,
     requested_model: &str,
     out: tokio::sync::mpsc::Sender<Vec<u8>>,
-    record: bool,
+    record_cap: Option<usize>,
 ) -> StreamOutcome {
     relay_with_heartbeat(
         candidate,
         response,
         requested_model,
         out,
-        record,
+        record_cap,
         HEARTBEAT_INTERVAL,
     )
     .await
@@ -102,7 +128,7 @@ pub(crate) async fn relay_with_heartbeat(
     response: UpstreamResponse,
     requested_model: &str,
     out: tokio::sync::mpsc::Sender<Vec<u8>>,
-    record: bool,
+    record_cap: Option<usize>,
     heartbeat: Duration,
 ) -> StreamOutcome {
     let UpstreamResponse::Stream { mut events, .. } = response else {
@@ -115,6 +141,7 @@ pub(crate) async fn relay_with_heartbeat(
             events_sent: 0,
             recorded_frames: Vec::new(),
             recording_truncated: false,
+            terminal_marker_seen: false,
         };
     };
 
@@ -125,13 +152,27 @@ pub(crate) async fn relay_with_heartbeat(
         events_sent: 0,
         recorded_frames: Vec::new(),
         recording_truncated: false,
+        terminal_marker_seen: false,
     };
     let mut acc = UsageAccumulator::new();
     // An in-stream error payload (top-level `error`) means the stream
     // failed even if a terminal marker follows: it must not count as
     // completed (200 usage row) and must never enter the stream cache.
     let mut saw_error = false;
-    let mut recording = record;
+    // Terminal-marker tracking for the cache gate (see
+    // `terminal_marker_seen`): `[DONE]` token or a real
+    // finish_reason, and no error finish anywhere.
+    let mut saw_done_token = false;
+    let mut saw_finish_reason = false;
+    let mut saw_error_finish = false;
+    let record_cap = record_cap.map(|cap| cap.min(MAX_RECORDED_BYTES));
+    // Frame-count bound derived from the byte cap: each frame
+    // costs at least RECORDED_FRAME_OVERHEAD of recorded memory,
+    // so cap/overhead frames already fill the budget.
+    let max_recorded_frames = record_cap
+        .map(|cap| (cap / RECORDED_FRAME_OVERHEAD).clamp(1, MAX_RECORDED_FRAMES))
+        .unwrap_or(0);
+    let mut recording = record_cap.is_some();
     let mut recorded_bytes = 0usize;
 
     // Reset-on-send heartbeat: the ticker only fires after a full
@@ -159,9 +200,17 @@ pub(crate) async fn relay_with_heartbeat(
         match event {
             StreamEvent::Chunk(data) => {
                 if data.trim() == DONE_TOKEN {
+                    saw_done_token = true;
                     // Terminate: pass [DONE] through untouched.
                     let frame = encode_frame(DONE_TOKEN);
-                    push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
+                    push_recorded(
+                        &mut outcome,
+                        &mut recording,
+                        &mut recorded_bytes,
+                        record_cap.unwrap_or(0),
+                        max_recorded_frames,
+                        &frame,
+                    );
                     if out.send(frame).await.is_err() {
                         outcome.client_disconnected = true;
                     } else if !saw_error {
@@ -169,14 +218,27 @@ pub(crate) async fn relay_with_heartbeat(
                     }
                     break 'relay;
                 }
-                if is_error_payload(&data) {
+                let (is_error, finish) = inspect_chunk(&data);
+                if is_error {
                     saw_error = true;
+                }
+                match finish.as_deref() {
+                    Some("error") => saw_error_finish = true,
+                    Some(_) => saw_finish_reason = true,
+                    None => {}
                 }
                 acc.observe(&data);
                 outcome.events_sent += 1;
                 let payload = rewrite_model(&data, requested_model);
                 let frame = encode_frame(&payload);
-                push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
+                push_recorded(
+                    &mut outcome,
+                    &mut recording,
+                    &mut recorded_bytes,
+                    record_cap.unwrap_or(0),
+                    max_recorded_frames,
+                    &frame,
+                );
                 if out.send(frame).await.is_err() {
                     // Client gone: stop relaying. Dropping `events` tears the
                     // upstream connection down via the pump task.
@@ -190,7 +252,14 @@ pub(crate) async fn relay_with_heartbeat(
                 // Upstream closed without [DONE]: synthesize it so the
                 // client's parser sees a well-formed stream end.
                 let frame = encode_frame(DONE_TOKEN);
-                push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
+                push_recorded(
+                    &mut outcome,
+                    &mut recording,
+                    &mut recorded_bytes,
+                    record_cap.unwrap_or(0),
+                    max_recorded_frames,
+                    &frame,
+                );
                 if out.send(frame).await.is_err() {
                     outcome.client_disconnected = true;
                 } else if !saw_error {
@@ -205,21 +274,36 @@ pub(crate) async fn relay_with_heartbeat(
             }
         }
     }
+    outcome.terminal_marker_seen =
+        (saw_done_token || saw_finish_reason) && !saw_error_finish && !saw_error;
     outcome.usage = acc.finish();
     outcome
 }
 
-/// True for an OpenAI-shaped in-stream error payload: a JSON object
-/// whose top-level `error` is present and non-null.
-fn is_error_payload(data: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(data)
-        .ok()
-        .and_then(|v| v.get("error").cloned())
-        .is_some_and(|e| !e.is_null())
+/// Inspect one chunk in a single parse: (is_error_payload,
+/// finish_reason). The error test is an OpenAI-shaped in-stream
+/// error: a JSON object whose top-level `error` is present and
+/// non-null. The finish reason is the first choice's non-null
+/// `finish_reason`, when any choice carries one.
+fn inspect_chunk(data: &str) -> (bool, Option<String>) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+        return (false, None);
+    };
+    let is_error = v.get("error").is_some_and(|e| !e.is_null());
+    let finish = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|choices| {
+            choices
+                .iter()
+                .find_map(|c| c.get("finish_reason").and_then(|f| f.as_str()))
+        })
+        .map(str::to_string);
+    (is_error, finish)
 }
 
 /// Record one frame for the stream cache when recording is on. Once the
-/// byte cap is hit the whole recording is discarded and marked
+/// byte or frame-count cap is hit the whole recording is discarded and marked
 /// truncated: keeping the partial frames would let the caller cache a
 /// stream that replays without its tail or `[DONE]`. The client still
 /// receives every frame either way — recording is a cache concern,
@@ -228,19 +312,23 @@ fn push_recorded(
     outcome: &mut StreamOutcome,
     recording: &mut bool,
     recorded_bytes: &mut usize,
+    byte_cap: usize,
+    frame_cap: usize,
     frame: &[u8],
 ) {
     if !*recording {
         return;
     }
-    if *recorded_bytes + frame.len() > MAX_RECORDED_BYTES {
+    let cost = frame.len().saturating_add(RECORDED_FRAME_OVERHEAD);
+    if outcome.recorded_frames.len() >= frame_cap || recorded_bytes.saturating_add(cost) > byte_cap
+    {
         *recording = false;
         outcome.recording_truncated = true;
         outcome.recorded_frames.clear();
         outcome.recorded_frames.shrink_to_fit();
         return;
     }
-    *recorded_bytes += frame.len();
+    *recorded_bytes += cost;
     outcome.recorded_frames.push(frame.to_vec());
 }
 
@@ -282,16 +370,27 @@ mod tests {
 
     /// Drive `relay` with a scripted stream and collect the frames it sends.
     async fn run(events: Vec<StreamEvent>, requested_model: &str) -> (Vec<String>, StreamOutcome) {
-        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
-        for e in events {
-            etx.send(e).await.unwrap();
-        }
-        drop(etx);
+        run_with_cap(events, requested_model, Some(MAX_RECORDED_BYTES)).await
+    }
+
+    async fn run_with_cap(
+        events: Vec<StreamEvent>,
+        requested_model: &str,
+        record_cap: Option<usize>,
+    ) -> (Vec<String>, StreamOutcome) {
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(4096);
+        tokio::spawn(async move {
+            for e in events {
+                if etx.send(e).await.is_err() {
+                    break;
+                }
+            }
+        });
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
         };
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
         // The collector holds only rx; dropping tx in the collector's scope
         // is how a "disconnect" is simulated by tests that want one.
         let collector = tokio::spawn(async move {
@@ -301,7 +400,14 @@ mod tests {
             }
             frames
         });
-        let outcome = relay(&Candidate::direct("a/x"), resp, requested_model, tx, true).await;
+        let outcome = relay(
+            &Candidate::direct("a/x"),
+            resp,
+            requested_model,
+            tx,
+            record_cap,
+        )
+        .await;
         // rx is drained by the collector; give it a moment to finish.
         let frames = tokio::time::timeout(Duration::from_secs(5), collector)
             .await
@@ -405,7 +511,14 @@ mod tests {
         };
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
         drop(rx); // client is already gone
-        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, true).await;
+        let outcome = relay(
+            &Candidate::direct("a/x"),
+            resp,
+            "a/x",
+            tx,
+            Some(MAX_RECORDED_BYTES),
+        )
+        .await;
         assert!(!outcome.completed);
         assert!(
             outcome.client_disconnected,
@@ -482,7 +595,7 @@ mod tests {
             }
             frames
         });
-        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, false).await;
+        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, None).await;
         assert!(outcome.completed);
         assert!(outcome.recorded_frames.is_empty());
         let frames = tokio::time::timeout(Duration::from_secs(5), collector)
@@ -521,7 +634,14 @@ mod tests {
             }
             n
         });
-        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, true).await;
+        let outcome = relay(
+            &Candidate::direct("a/x"),
+            resp,
+            "a/x",
+            tx,
+            Some(MAX_RECORDED_BYTES),
+        )
+        .await;
         assert!(outcome.completed);
         assert_eq!(outcome.events_sent, 33);
         // The recording is invalidated as a whole: partial frames must
@@ -572,7 +692,7 @@ mod tests {
             resp,
             "a/x",
             tx,
-            true,
+            Some(MAX_RECORDED_BYTES),
             Duration::from_millis(20),
         )
         .await;
@@ -625,7 +745,7 @@ mod tests {
                 resp,
                 "a/x",
                 tx,
-                true,
+                Some(MAX_RECORDED_BYTES),
                 Duration::from_millis(20),
             )
             .await
@@ -640,5 +760,99 @@ mod tests {
         assert!(!outcome.completed);
         assert!(outcome.client_disconnected);
         assert_eq!(outcome.events_sent, 1);
+    }
+
+    #[tokio::test]
+    async fn eof_without_terminal_marker_completes_but_is_not_cacheable() {
+        // M2: content-then-EOF (no [DONE], no finish_reason) is
+        // tolerated as completed for health booking, but the
+        // stream may be truncated mid-answer — it must not be
+        // marked cacheable.
+        let (_frames, outcome) = run(
+            vec![StreamEvent::Chunk(chunk("hi")), StreamEvent::Done],
+            "a/x",
+        )
+        .await;
+        assert!(outcome.completed, "health tolerance unchanged");
+        assert!(
+            !outcome.terminal_marker_seen,
+            "EOF without [DONE]/finish_reason must not enter the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_reason_without_done_token_is_cacheable() {
+        let fin = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+        let (_frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(fin.into()),
+                StreamEvent::Done,
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(outcome.completed);
+        assert!(outcome.terminal_marker_seen);
+    }
+
+    #[tokio::test]
+    async fn done_token_is_cacheable_and_error_finish_is_not() {
+        let (_f, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(outcome.terminal_marker_seen);
+        let err_fin = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#;
+        let (_f, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(err_fin.into()),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(
+            !outcome.terminal_marker_seen,
+            "error-finished stream must not enter the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_cap_follows_partition_not_fixed_32mib() {
+        // M3: a small stream partition must bound recording —
+        // frames past the cap discard the recording while the
+        // client still receives everything.
+        let events: Vec<StreamEvent> = (0..20)
+            .map(|_| StreamEvent::Chunk(chunk(&"x".repeat(200))))
+            .chain([StreamEvent::Chunk(DONE_TOKEN.into())])
+            .collect();
+        let (frames, outcome) = run_with_cap(events, "a/x", Some(1024)).await;
+        assert!(outcome.completed);
+        assert!(outcome.recording_truncated, "partition cap must truncate");
+        assert!(outcome.recorded_frames.is_empty());
+        assert_eq!(frames.len(), 21, "client receives every frame");
+    }
+
+    #[tokio::test]
+    async fn recording_frame_count_is_capped() {
+        // M3: tiny frames are bounded by count, not just bytes —
+        // each costs a Vec slot + allocation beyond its payload.
+        // 70k one-byte frames fit the 32MiB byte cap easily; the
+        // 65_536 frame-count cap is what truncates.
+        let events: Vec<StreamEvent> = (0..70_000)
+            .map(|_| StreamEvent::Chunk("x".into()))
+            .chain([StreamEvent::Chunk(DONE_TOKEN.into())])
+            .collect();
+        let (frames, outcome) = run_with_cap(events, "a/x", Some(MAX_RECORDED_BYTES)).await;
+        assert!(outcome.completed);
+        assert!(outcome.recording_truncated, "frame-count cap must truncate");
+        assert!(outcome.recorded_frames.is_empty());
+        assert_eq!(frames.len(), 70_001, "client receives every frame");
     }
 }

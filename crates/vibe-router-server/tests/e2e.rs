@@ -6458,3 +6458,99 @@ async fn client_supplied_vibe_markers_stripped_on_openai_ingress() {
     assert!(sent.contains("hi"), "real content sent: {sent}");
     assert_eq!(fallback.request_count(), 0);
 }
+
+#[tokio::test]
+async fn combo_member_reorder_misses_cache() {
+    // M1: a combo answer is cached under the combo name, pinning
+    // whichever member served first. Reordering the members (auto-
+    // combo regeneration does this from measured stats, without a
+    // purge) must change the key, or the old first member's answer
+    // replays for the whole TTL.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": "combo cache me"}],
+        "temperature": 0.0
+    });
+    for expected in ["MISS", "HIT"] {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get("x-vr-cache").unwrap(), expected);
+        let _ = r.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 1);
+    // Reorder members in place, no cache purge (the auto-combo path).
+    state
+        .registry
+        .set_runtime_combo(vibe_router_core::Combo::new(
+            "resilient",
+            vec!["good/m".into(), "bad/m".into()],
+        ));
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers().get("x-vr-cache").unwrap(),
+        "MISS",
+        "reordered combo must not replay the old first member's answer"
+    );
+    let _ = r.text().await.unwrap();
+    assert_eq!(mock.request_count(), 2);
+}
+
+#[tokio::test]
+async fn combo_latency_ordering_bypasses_cache() {
+    // M1: with latency ordering the driver reorders candidates per
+    // request from measured stats — the "first" member is not in
+    // the key's reach, so combo answers are not cached at all.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.server.combo_latency_ordering = true;
+    cfg.router.server.combo_latency_ordering = true;
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": "latency combo"}],
+        "temperature": 0.0
+    });
+    for _ in 0..2 {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get("x-vr-cache").unwrap(), "MISS");
+        let _ = r.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 2);
+    // A concrete model still caches under latency ordering.
+    let direct = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "latency combo"}],
+        "temperature": 0.0
+    });
+    for expected in ["MISS", "HIT"] {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&direct)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers().get("x-vr-cache").unwrap(), expected);
+        let _ = r.text().await.unwrap();
+    }
+}

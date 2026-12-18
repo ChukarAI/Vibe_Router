@@ -9,6 +9,17 @@
 //!   * Real-time metrics: hits, misses, evictions, memory_bytes, hit rate.
 //!   * Zero-cost purging and thread-safe concurrent access.
 //!   * Opt-in Stream Caching: Cleanly stores completed SSE stream frames.
+//!
+//! Semantics worth knowing: combo answers key on the ordered
+//! member list (a reorder misses; latency-ordered combos skip
+//! the cache in the server), streams cache only with a real
+//! terminal marker (`[DONE]` / finish_reason — content-then-EOF
+//! may be truncated), and weak 200s (empty/error-finished
+//! choices) are refused. Known residuals, accepted: the
+//! cosmetic denylist can stale a field that secretly shapes
+//! answers, the 75/25 partition split is fixed, concurrent
+//! identical misses stampede upstream, and replays keep the
+//! original response id/`created`.
 
 #![forbid(unsafe_code)]
 
@@ -21,51 +32,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vibe_router_core::Usage;
-
-/// Compute deterministic cache key over `(model_id, temperature,
-/// top_p, tools, messages)`. Floats key by exact bit pattern —
-/// the old `"{:.4}"` formatting collapsed distinct temperatures
-/// (0.70001 vs 0.70004) onto one entry — and tools/messages hash
-/// canonically, so object key order never splits an entry.
-pub fn compute_cache_key(
-    model_id: &str,
-    temperature: Option<f64>,
-    top_p: Option<f64>,
-    tools: Option<&serde_json::Value>,
-    messages: &serde_json::Value,
-) -> String {
-    fn float_bits(v: Option<f64>) -> serde_json::Value {
-        match v {
-            Some(f) => serde_json::Value::String(format!("{:016x}", f.to_bits())),
-            None => serde_json::Value::Null,
-        }
-    }
-    let shape = serde_json::json!([
-        model_id,
-        float_bits(temperature),
-        float_bits(top_p),
-        tools.is_some(),
-        tools.cloned().unwrap_or(serde_json::Value::Null),
-        messages,
-    ]);
-    let mut hasher = Sha256::new();
-    hash_canonical(&mut hasher, &shape);
-    let hash = hasher.finalize();
-    hash.iter().fold(String::with_capacity(64), |mut s, b| {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
-/// Convenience helper for simple prompts without tools or top_p.
-pub fn compute_simple_cache_key(
-    model_id: &str,
-    temperature: Option<f64>,
-    messages: &serde_json::Value,
-) -> String {
-    compute_cache_key(model_id, temperature, None, None, messages)
-}
 
 /// Request fields that do NOT shape the response and are excluded
 /// from the cache key. Everything else in the body is hashed: the
@@ -138,6 +104,35 @@ pub fn compute_request_cache_key(
     echo_model: &str,
     body: &serde_json::Value,
 ) -> String {
+    compute_request_cache_key_inner(model_id, echo_model, body, None)
+}
+
+/// Cache key for a combo resolution: additionally hashes the
+/// combo's *ordered* member list. A combo answer is produced by
+/// whichever member served first, so the member order is part of
+/// the answer's identity — when auto-combo regeneration (or an
+/// operator edit that reaches the registry without a purge)
+/// reorders members, the old first member's answer must not
+/// replay under the new order for the rest of the TTL. A reorder
+/// is simply a different key; the stale entry expires unused.
+/// (Latency ordering reorders per request inside the driver,
+/// beyond this key's reach — the server skips combo caching
+/// entirely while it is enabled.)
+pub fn compute_combo_request_cache_key(
+    model_id: &str,
+    echo_model: &str,
+    body: &serde_json::Value,
+    ordered_members: &[String],
+) -> String {
+    compute_request_cache_key_inner(model_id, echo_model, body, Some(ordered_members))
+}
+
+fn compute_request_cache_key_inner(
+    model_id: &str,
+    echo_model: &str,
+    body: &serde_json::Value,
+    ordered_members: Option<&[String]>,
+) -> String {
     let mut hasher = Sha256::new();
     // JSON-quoted so a `|` inside either name cannot shift the
     // boundary between them.
@@ -153,6 +148,17 @@ pub fn compute_request_cache_key(
             .as_bytes(),
     );
     hasher.update(b"|");
+    if let Some(members) = ordered_members {
+        // Ordered member fingerprint (see
+        // `compute_combo_request_cache_key`); JSON-quoted so
+        // member names cannot shift boundaries.
+        hasher.update(b"combo:");
+        for member in members {
+            hasher.update(serde_json::to_string(member).unwrap_or_default().as_bytes());
+            hasher.update(b",");
+        }
+        hasher.update(b"|");
+    }
     match body.as_object() {
         Some(map) => {
             let mut keys: Vec<&String> = map
@@ -183,6 +189,13 @@ pub fn compute_request_cache_key(
 /// map slot, allocator rounding. Calibrated against the wave-8
 /// RSS soak so accounted bytes track real bytes.
 const ENTRY_OVERHEAD_BYTES: usize = 512;
+
+/// Per-frame heap allowance beyond the frame's capacity and its
+/// outer-Vec slot: malloc header + size-class rounding for the
+/// frame allocation itself. Uncounted, a stream of tiny frames
+/// retained ~1.75x its accounted bytes; with this allowance
+/// accounted bytes cover realistic retained heap.
+const FRAME_OVERHEAD_BYTES: usize = 32;
 
 /// A cached prompt completion response (non-streaming JSON).
 ///
@@ -233,6 +246,10 @@ struct Node<T> {
     next: Option<usize>,
 }
 
+/// Old LRU containers handed back by `take_all` for the caller
+/// to drop after unlocking.
+type TakenContainers<T> = (HashMap<String, usize>, Vec<Option<Node<T>>>, Vec<usize>);
+
 struct LRUInner<T> {
     map: HashMap<String, usize>,
     nodes: Vec<Option<Node<T>>>,
@@ -242,12 +259,16 @@ struct LRUInner<T> {
     current_memory_bytes: usize,
     max_memory_bytes: usize,
     ttl: Duration,
-    /// Last expired-entry sweep. Sweeps scan every node, so
-    /// they run at most once per `PRUNE_INTERVAL` per map —
-    /// triggered by a pressured put or a stats read, whichever
-    /// comes first. `None` until the first sweep, so the first
-    /// trigger always sweeps.
+    /// Last expired-entry sweep from a pressured put. Sweeps
+    /// scan every node, so they run at most once per
+    /// `PRUNE_INTERVAL` per map. `None` until the first sweep,
+    /// so the first trigger always sweeps.
     last_prune: Option<Instant>,
+    /// Last sweep from a stats read, throttled separately: a
+    /// dashboard poll must not stamp the put path's throttle —
+    /// a pressured put inside that window would skip reclaiming
+    /// expired entries and evict a live tail entry instead.
+    last_stats_prune: Option<Instant>,
 }
 
 /// Minimum spacing between expired-entry sweeps of one map.
@@ -265,6 +286,7 @@ impl<T: Clone> LRUInner<T> {
             max_memory_bytes,
             ttl,
             last_prune: None,
+            last_stats_prune: None,
         }
     }
 
@@ -274,13 +296,23 @@ impl<T: Clone> LRUInner<T> {
     /// stats) indefinitely, and a pressured put evicts a live
     /// tail entry instead of reclaiming the dead one.
     /// Throttled by `PRUNE_INTERVAL`; returns entries dropped.
-    fn prune_expired(&mut self, evictions: &AtomicU64) -> usize {
-        if let Some(last) = self.last_prune {
+    fn prune_expired(
+        &mut self,
+        evictions: &AtomicU64,
+        graveyard: &mut Vec<T>,
+        from_stats: bool,
+    ) -> usize {
+        let stamp = if from_stats {
+            &mut self.last_stats_prune
+        } else {
+            &mut self.last_prune
+        };
+        if let Some(last) = *stamp {
             if last.elapsed() < PRUNE_INTERVAL {
                 return 0;
             }
         }
-        self.last_prune = Some(Instant::now());
+        *stamp = Some(Instant::now());
         let expired: Vec<usize> = self
             .nodes
             .iter()
@@ -293,7 +325,7 @@ impl<T: Clone> LRUInner<T> {
             .collect();
         let dropped = expired.len();
         for idx in expired {
-            self.detach_and_delete(idx);
+            graveyard.push(self.detach_and_delete(idx));
         }
         if dropped > 0 {
             evictions.fetch_add(dropped as u64, Ordering::Relaxed);
@@ -354,7 +386,7 @@ impl<T: Clone> LRUInner<T> {
         node.value
     }
 
-    fn get(&mut self, key: &str, evictions: &AtomicU64) -> Option<T> {
+    fn get(&mut self, key: &str, evictions: &AtomicU64, graveyard: &mut Vec<T>) -> Option<T> {
         let &idx = self.map.get(key)?;
         let is_expired = {
             let node = self.nodes[idx].as_ref().expect("valid index");
@@ -362,7 +394,7 @@ impl<T: Clone> LRUInner<T> {
         };
 
         if is_expired {
-            self.detach_and_delete(idx);
+            graveyard.push(self.detach_and_delete(idx));
             evictions.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -375,30 +407,40 @@ impl<T: Clone> LRUInner<T> {
 
     /// Insert; returns whether the entry was stored (false
     /// only when it exceeds the whole partition).
-    fn put(&mut self, key: String, value: T, approx_bytes: usize, evictions: &AtomicU64) -> bool {
+    fn put(
+        &mut self,
+        key: String,
+        value: T,
+        approx_bytes: usize,
+        evictions: &AtomicU64,
+        graveyard: &mut Vec<T>,
+    ) -> bool {
         if approx_bytes > self.max_memory_bytes {
             // Too big to store — but a stale entry under this key must
             // not survive either: it would keep serving the previous
             // response for a request whose fresh answer was oversized.
             if let Some(&old_idx) = self.map.get(&key) {
-                self.detach_and_delete(old_idx);
+                graveyard.push(self.detach_and_delete(old_idx));
                 evictions.fetch_add(1, Ordering::Relaxed);
             }
+            // The refused value itself is dropped by the caller,
+            // outside the lock.
+            graveyard.push(value);
             return false;
         }
 
         if let Some(&old_idx) = self.map.get(&key) {
-            self.detach_and_delete(old_idx);
+            graveyard.push(self.detach_and_delete(old_idx));
         }
 
         // Reclaim expired entries before evicting live ones.
         if self.current_memory_bytes.saturating_add(approx_bytes) > self.max_memory_bytes {
-            self.prune_expired(evictions);
+            self.prune_expired(evictions, graveyard, false);
         }
 
         while self.current_memory_bytes.saturating_add(approx_bytes) > self.max_memory_bytes {
             if let Some(tail_idx) = self.tail {
-                self.detach_and_delete(tail_idx);
+                graveyard.push(self.detach_and_delete(tail_idx));
                 evictions.fetch_add(1, Ordering::Relaxed);
             } else {
                 break;
@@ -428,33 +470,112 @@ impl<T: Clone> LRUInner<T> {
         true
     }
 
-    fn clear(&mut self) {
-        self.map.clear();
-        self.nodes.clear();
-        self.free_indices.clear();
+    /// Remove one entry by key, if present.
+    fn remove(&mut self, key: &str, graveyard: &mut Vec<T>) -> bool {
+        match self.map.get(key) {
+            Some(&idx) => {
+                graveyard.push(self.detach_and_delete(idx));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Empty the map, returning the old containers for the
+    /// caller to drop AFTER unlocking: dropping tens of MB of
+    /// cached bodies under the global mutex stalls every
+    /// request behind the purge, and merely `clear()`ing the
+    /// containers retained their capacity (stats read 0 while
+    /// 50-80MB stayed resident at the default size). Fresh
+    /// containers release that capacity with the drop. Prune
+    /// stamps reset too: a post-purge map must not inherit a
+    /// throttle window from before the purge.
+    fn take_all(&mut self) -> TakenContainers<T> {
         self.head = None;
         self.tail = None;
         self.current_memory_bytes = 0;
+        self.last_prune = None;
+        self.last_stats_prune = None;
+        (
+            std::mem::take(&mut self.map),
+            std::mem::take(&mut self.nodes),
+            std::mem::take(&mut self.free_indices),
+        )
     }
+}
+
+/// True when a non-streaming body is a real answer worth
+/// replaying. A 200 whose choices are all empty or
+/// error-finished is a weak success (a transient upstream
+/// hiccup wearing a 200): caching it pins that hiccup for the
+/// whole TTL. Guarded: no choices, every choice
+/// `finish_reason: "error"`, or every choice empty (no content,
+/// refusal, tool calls, or text). A refusal / content-filter
+/// finish WITH content is a legitimate deterministic answer and
+/// stays cacheable. Bodies without a `choices` array (other
+/// shapes this cache may be handed) are not judged here.
+fn body_is_cacheable(body: &serde_json::Value) -> bool {
+    let Some(choices) = body.get("choices").and_then(|c| c.as_array()) else {
+        return true;
+    };
+    choices.iter().any(|choice| {
+        if choice.get("finish_reason").and_then(|f| f.as_str()) == Some("error") {
+            return false;
+        }
+        choice_has_payload(choice)
+    })
+}
+
+fn choice_has_payload(choice: &serde_json::Value) -> bool {
+    fn non_empty(v: Option<&serde_json::Value>) -> bool {
+        match v {
+            Some(serde_json::Value::String(s)) => !s.is_empty(),
+            // Content-parts arrays and other structured payloads
+            // count when non-empty.
+            Some(serde_json::Value::Array(a)) => !a.is_empty(),
+            Some(serde_json::Value::Null) | None => false,
+            Some(_) => true,
+        }
+    }
+    if non_empty(choice.get("text")) {
+        return true;
+    }
+    let Some(message) = choice.get("message") else {
+        return false;
+    };
+    non_empty(message.get("content"))
+        || non_empty(message.get("refusal"))
+        || non_empty(message.get("tool_calls"))
+        || non_empty(message.get("function_call"))
+        || non_empty(message.get("reasoning_content"))
+        || non_empty(message.get("reasoning"))
 }
 
 struct CacheInner {
     json: LRUInner<CachedResponse>,
     stream: LRUInner<CachedStream>,
-    /// Purge generation. A request captures it before routing
-    /// and puts only if it is unchanged at completion: an
-    /// in-flight request that finishes after a purge (identity
-    /// change, admin mutation, manual purge) must not re-put an
-    /// answer produced under the old identity. Guarded by the
-    /// same lock as both maps so check-and-put is atomic
-    /// against purge's bump-and-clear.
-    generation: u64,
 }
 
 /// Thread-safe in-memory LRU prompt cache supporting non-streaming and opt-in streaming.
 #[derive(Clone)]
 pub struct PromptCache {
     inner: Arc<Mutex<CacheInner>>,
+    /// Purge generation. A request captures it before routing
+    /// and puts only if it is unchanged at completion: an
+    /// in-flight request that finishes after a purge (identity
+    /// change, admin mutation, manual purge) must not re-put an
+    /// answer produced under the old identity. Atomic so the
+    /// per-request capture needs no lock; check-and-put stays
+    /// atomic against purge because the put checks under the
+    /// map lock and purge bumps (SeqCst) before taking that
+    /// lock to clear — a put either completes before the clear
+    /// (and is cleared) or observes the bumped generation.
+    generation: Arc<AtomicU64>,
+    /// Partition caps, fixed at construction: readable without
+    /// the lock (the relay sizes its recording cap from the
+    /// stream partition).
+    json_partition_bytes: usize,
+    stream_partition_bytes: usize,
     hits: Arc<AtomicU64>,
     misses: Arc<AtomicU64>,
     evictions: Arc<AtomicU64>,
@@ -480,8 +601,10 @@ impl PromptCache {
             inner: Arc::new(Mutex::new(CacheInner {
                 json: LRUInner::new(json_cap, ttl),
                 stream: LRUInner::new(stream_cap, ttl),
-                generation: 0,
             })),
+            generation: Arc::new(AtomicU64::new(0)),
+            json_partition_bytes: json_cap,
+            stream_partition_bytes: stream_cap,
             hits: Arc::new(AtomicU64::new(0)),
             misses: Arc::new(AtomicU64::new(0)),
             evictions: Arc::new(AtomicU64::new(0)),
@@ -494,19 +617,43 @@ impl PromptCache {
     /// completion so a purge landing mid-request discards the
     /// put instead of resurrecting the old identity's answer.
     pub fn generation(&self) -> u64 {
-        self.inner.lock().generation
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Byte cap of the stream partition. The relay caps its
+    /// recording at this (not a fixed 32MiB): recording more
+    /// than the partition can hold is memory spent on a stream
+    /// that can never be cached — on a 1MB-partition VPS that
+    /// was 32MiB of recording per stream.
+    pub fn stream_partition_bytes(&self) -> usize {
+        self.stream_partition_bytes
+    }
+
+    /// Byte cap of the JSON partition.
+    pub fn json_partition_bytes(&self) -> usize {
+        self.json_partition_bytes
     }
 
     /// Retrieve a cached response if present and unexpired.
     pub fn get(&self, key: &str) -> Option<CachedResponse> {
-        let mut g = self.inner.lock();
-        if let Some(hit) = g.json.get(key, &self.evictions) {
+        // Evicted/expired values drop after unlocking, never
+        // under the global mutex. (Clone-on-hit still happens
+        // under the lock — the payload types are owned Strings /
+        // frame Vecs; an Arc payload would change the public
+        // shape, so that residual stays.)
+        let mut graveyard = Vec::new();
+        let hit = self
+            .inner
+            .lock()
+            .json
+            .get(key, &self.evictions, &mut graveyard);
+        drop(graveyard);
+        if hit.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            Some(hit)
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            None
         }
+        hit
     }
 
     fn response_item(
@@ -535,11 +682,23 @@ impl PromptCache {
     /// [`Self::put_if_generation`]'s contract, for request
     /// completions). Returns whether the entry was stored.
     pub fn put(&self, key: String, body: serde_json::Value, usage: Option<Usage>) -> bool {
+        if !body_is_cacheable(&body) {
+            // Weak success: refuse, and evict any stale entry —
+            // it must not keep serving as this request's answer.
+            let mut graveyard = Vec::new();
+            self.inner.lock().json.remove(&key, &mut graveyard);
+            drop(graveyard);
+            return false;
+        }
         let (item, approx_bytes) = Self::response_item(&key, body, usage);
-        self.inner
-            .lock()
-            .json
-            .put(key, item, approx_bytes, &self.evictions)
+        let mut graveyard = Vec::new();
+        let stored =
+            self.inner
+                .lock()
+                .json
+                .put(key, item, approx_bytes, &self.evictions, &mut graveyard);
+        drop(graveyard);
+        stored
     }
 
     /// Insert only if no purge has landed since `generation`
@@ -552,25 +711,48 @@ impl PromptCache {
         body: serde_json::Value,
         usage: Option<Usage>,
     ) -> bool {
-        let (item, approx_bytes) = Self::response_item(&key, body, usage);
-        let mut g = self.inner.lock();
-        if g.generation != generation {
+        if !body_is_cacheable(&body) {
+            let mut graveyard = Vec::new();
+            {
+                let mut g = self.inner.lock();
+                if self.generation.load(Ordering::SeqCst) == generation {
+                    g.json.remove(&key, &mut graveyard);
+                }
+            }
+            drop(graveyard);
             return false;
         }
-        g.json.put(key, item, approx_bytes, &self.evictions)
+        let (item, approx_bytes) = Self::response_item(&key, body, usage);
+        let mut graveyard = Vec::new();
+        let stored = {
+            let mut g = self.inner.lock();
+            if self.generation.load(Ordering::SeqCst) != generation {
+                false
+            } else {
+                g.json
+                    .put(key, item, approx_bytes, &self.evictions, &mut graveyard)
+            }
+        };
+        drop(graveyard);
+        stored
     }
 
     /// Retrieve a cached SSE stream if present and unexpired.
     pub fn get_stream(&self, key: &str) -> Option<CachedStream> {
-        let mut g = self.inner.lock();
-        if let Some(hit) = g.stream.get(key, &self.evictions) {
+        let mut graveyard = Vec::new();
+        let hit = self
+            .inner
+            .lock()
+            .stream
+            .get(key, &self.evictions, &mut graveyard);
+        drop(graveyard);
+        if hit.is_some() {
             self.stream_hits.fetch_add(1, Ordering::Relaxed);
             self.hits.fetch_add(1, Ordering::Relaxed);
-            Some(hit)
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            None
         }
+        hit
     }
 
     fn stream_item(key: &str, frames: Vec<Vec<u8>>, usage: Option<Usage>) -> (CachedStream, usize) {
@@ -586,6 +768,10 @@ impl PromptCache {
             .len()
             .saturating_add(frame_bytes)
             .saturating_add(frames.capacity().saturating_mul(size_of::<Vec<u8>>()))
+            // Per-frame allocation overhead (see
+            // FRAME_OVERHEAD_BYTES): tiny frames otherwise
+            // retain far more than they account.
+            .saturating_add(frames.len().saturating_mul(FRAME_OVERHEAD_BYTES))
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         let item = CachedStream {
             frames,
@@ -600,10 +786,14 @@ impl PromptCache {
     /// (see [`Self::put`]). Returns whether it was stored.
     pub fn put_stream(&self, key: String, frames: Vec<Vec<u8>>, usage: Option<Usage>) -> bool {
         let (item, approx_bytes) = Self::stream_item(&key, frames, usage);
-        self.inner
-            .lock()
-            .stream
-            .put(key, item, approx_bytes, &self.evictions)
+        let mut graveyard = Vec::new();
+        let stored =
+            self.inner
+                .lock()
+                .stream
+                .put(key, item, approx_bytes, &self.evictions, &mut graveyard);
+        drop(graveyard);
+        stored
     }
 
     /// Stream twin of [`Self::put_if_generation`].
@@ -615,21 +805,40 @@ impl PromptCache {
         usage: Option<Usage>,
     ) -> bool {
         let (item, approx_bytes) = Self::stream_item(&key, frames, usage);
-        let mut g = self.inner.lock();
-        if g.generation != generation {
-            return false;
-        }
-        g.stream.put(key, item, approx_bytes, &self.evictions)
+        let mut graveyard = Vec::new();
+        let stored = {
+            let mut g = self.inner.lock();
+            if self.generation.load(Ordering::SeqCst) != generation {
+                // Refused item drops with the graveyard, outside
+                // the lock.
+                graveyard.push(item);
+                false
+            } else {
+                g.stream
+                    .put(key, item, approx_bytes, &self.evictions, &mut graveyard)
+            }
+        };
+        drop(graveyard);
+        stored
     }
 
     /// Clear all cached items (both non-streaming and streaming)
     /// and bump the purge generation, invalidating puts from
     /// requests that started before the purge.
     pub fn purge(&self) {
-        let mut g = self.inner.lock();
-        g.generation = g.generation.wrapping_add(1);
-        g.json.clear();
-        g.stream.clear();
+        // Bump BEFORE taking the lock (see `generation`): a put
+        // that checks after this either sees the new generation
+        // or completed before the clear below and is cleared.
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let (json_old, stream_old) = {
+            let mut g = self.inner.lock();
+            (g.json.take_all(), g.stream.take_all())
+        };
+        // Old containers (and every cached body in them) drop
+        // here, after unlocking — and their capacity is
+        // released, not retained behind a `clear()`.
+        drop(json_old);
+        drop(stream_old);
     }
 
     /// Collect current cache statistics. Sweeps expired
@@ -637,9 +846,13 @@ impl PromptCache {
     /// counts never include entries already past TTL that
     /// nobody happened to access again.
     pub fn stats(&self) -> CacheStats {
+        let mut graveyard_json = Vec::new();
+        let mut graveyard_stream = Vec::new();
         let mut g = self.inner.lock();
-        g.json.prune_expired(&self.evictions);
-        g.stream.prune_expired(&self.evictions);
+        g.json
+            .prune_expired(&self.evictions, &mut graveyard_json, true);
+        g.stream
+            .prune_expired(&self.evictions, &mut graveyard_stream, true);
         let g1 = &g.json;
         let g2 = &g.stream;
         let hits = self.hits.load(Ordering::Relaxed);
@@ -651,7 +864,7 @@ impl PromptCache {
             0.0
         };
 
-        CacheStats {
+        let stats = CacheStats {
             hits,
             misses,
             evictions: self.evictions.load(Ordering::Relaxed),
@@ -663,7 +876,11 @@ impl PromptCache {
             cached_prompts: g1.map.len(),
             cached_streams: g2.map.len(),
             hit_rate,
-        }
+        };
+        drop(g);
+        drop(graveyard_json);
+        drop(graveyard_stream);
+        stats
     }
 }
 
@@ -680,15 +897,17 @@ mod tests {
 
     #[test]
     fn cache_key_determinism() {
-        let msgs1 = serde_json::json!([{"role": "user", "content": "hello"}]);
-        let msgs2 = serde_json::json!([{"role": "user", "content": "hello"}]);
-        let msgs3 = serde_json::json!([{"role": "user", "content": "world"}]);
-
-        let k1 = compute_simple_cache_key("gpt-4", Some(0.7), &msgs1);
-        let k2 = compute_simple_cache_key("gpt-4", Some(0.7), &msgs2);
-        let k3 = compute_simple_cache_key("gpt-4", Some(0.7), &msgs3);
-        let k4 = compute_simple_cache_key("gpt-4", Some(0.0), &msgs1);
-        let k5 = compute_simple_cache_key("gpt-3.5", Some(0.7), &msgs1);
+        let body = |content: &str, temperature: f64| {
+            serde_json::json!({
+                "messages": [{"role": "user", "content": content}],
+                "temperature": temperature
+            })
+        };
+        let k1 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.7));
+        let k2 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.7));
+        let k3 = compute_request_cache_key("gpt-4", "gpt-4", &body("world", 0.7));
+        let k4 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.0));
+        let k5 = compute_request_cache_key("gpt-3.5", "gpt-3.5", &body("hello", 0.7));
 
         assert_eq!(k1, k2, "identical inputs produce identical hash");
         assert_ne!(k1, k3, "different messages produce different hash");
@@ -702,11 +921,17 @@ mod tests {
         let msgs = serde_json::json!([{"role": "user", "content": "solve"}]);
         let tools1 = serde_json::json!([{"type": "function", "function": {"name": "calculator"}}]);
         let tools2 = serde_json::json!([{"type": "function", "function": {"name": "search"}}]);
-
-        let k_plain = compute_cache_key("gpt-4o", Some(0.7), Some(0.9), None, &msgs);
-        let k_tools1 = compute_cache_key("gpt-4o", Some(0.7), Some(0.9), Some(&tools1), &msgs);
-        let k_tools2 = compute_cache_key("gpt-4o", Some(0.7), Some(0.9), Some(&tools2), &msgs);
-        let k_top_p2 = compute_cache_key("gpt-4o", Some(0.7), Some(0.95), None, &msgs);
+        let body = |top_p: f64, tools: Option<serde_json::Value>| {
+            let mut b = serde_json::json!({"messages": msgs, "temperature": 0.7, "top_p": top_p});
+            if let Some(t) = tools {
+                b["tools"] = t;
+            }
+            b
+        };
+        let k_plain = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, None));
+        let k_tools1 = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, Some(tools1)));
+        let k_tools2 = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, Some(tools2)));
+        let k_top_p2 = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.95, None));
 
         assert_ne!(
             k_plain, k_tools1,
@@ -717,6 +942,69 @@ mod tests {
             "different tool lists produce distinct keys"
         );
         assert_ne!(k_plain, k_top_p2, "different top_p produces distinct keys");
+    }
+
+    #[test]
+    fn combo_key_fingerprints_ordered_members() {
+        // M1: the serving member is part of a combo answer's
+        // identity; reordering members must change the key.
+        let body = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        let ab = vec!["a/m".to_string(), "b/m".to_string()];
+        let ba = vec!["b/m".to_string(), "a/m".to_string()];
+        let k_ab = compute_combo_request_cache_key("combo", "combo", &body, &ab);
+        assert_eq!(
+            k_ab,
+            compute_combo_request_cache_key("combo", "combo", &body, &ab.clone())
+        );
+        assert_ne!(
+            k_ab,
+            compute_combo_request_cache_key("combo", "combo", &body, &ba),
+            "member reorder must miss, not replay the old first member"
+        );
+        assert_ne!(
+            k_ab,
+            compute_request_cache_key("combo", "combo", &body),
+            "combo and non-combo keys must not collide"
+        );
+        // Membership change (not just order) also rekeys.
+        let abc = vec!["a/m".to_string(), "b/m".to_string(), "c/m".to_string()];
+        assert_ne!(
+            k_ab,
+            compute_combo_request_cache_key("combo", "combo", &body, &abc)
+        );
+    }
+
+    #[test]
+    fn partition_caps_are_exposed() {
+        // M3: the relay sizes its recording cap from the stream
+        // partition; a 1MiB cache must not record 32MiB.
+        let cache = PromptCache::new(1024 * 1024, Duration::from_secs(60));
+        assert_eq!(cache.stream_partition_bytes(), 256 * 1024);
+        assert_eq!(cache.json_partition_bytes(), 768 * 1024);
+    }
+
+    #[test]
+    fn purge_releases_container_capacity_and_prune_stamps() {
+        // M6/L1: purge must release retained container capacity
+        // (stats 0 with 50-80MB resident) and reset prune stamps.
+        let cache = PromptCache::new(64 * 1024 * 1024, Duration::from_secs(60));
+        for i in 0..2000 {
+            cache.put(format!("key-{i:064}"), test_body("small"), None);
+        }
+        let _ = cache.stats();
+        cache.purge();
+        let g = cache.inner.lock();
+        assert_eq!(
+            g.json.map.capacity(),
+            0,
+            "map capacity retained after purge"
+        );
+        assert_eq!(g.json.nodes.capacity(), 0, "nodes capacity retained");
+        assert_eq!(g.json.free_indices.capacity(), 0);
+        assert!(g.json.last_prune.is_none(), "prune stamp not reset");
+        assert!(g.json.last_stats_prune.is_none(), "stats stamp not reset");
+        assert!(g.stream.last_prune.is_none());
+        assert_eq!(g.json.current_memory_bytes, 0);
     }
 
     #[test]
@@ -861,15 +1149,15 @@ mod tests {
     #[test]
     fn different_prompt_miss() {
         let cache = PromptCache::new(1024 * 1024, Duration::from_secs(60));
-        let k1 = compute_simple_cache_key(
+        let k1 = compute_request_cache_key(
             "m1",
-            None,
-            &serde_json::json!([{"role":"user","content":"A"}]),
+            "m1",
+            &serde_json::json!({"messages": [{"role":"user","content":"A"}]}),
         );
-        let k2 = compute_simple_cache_key(
+        let k2 = compute_request_cache_key(
             "m1",
-            None,
-            &serde_json::json!([{"role":"user","content":"B"}]),
+            "m1",
+            &serde_json::json!({"messages": [{"role":"user","content":"B"}]}),
         );
 
         cache.put(k1.clone(), test_body("answer A"), None);
@@ -1153,19 +1441,19 @@ mod tests {
     }
 
     #[test]
-    fn legacy_key_temperature_is_exact() {
-        // "{:.4}" formatting collapsed distinct temperatures
-        // onto one key: a 0.70004 answer replayed for 0.70001.
-        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+    fn request_key_temperature_is_exact() {
+        // Distinct temperatures must not collapse onto one key:
+        // a 0.70004 answer replayed for 0.70001.
+        let body = |temperature: f64| {
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": temperature
+            })
+        };
         assert_ne!(
-            compute_simple_cache_key("m", Some(0.70001), &msgs),
-            compute_simple_cache_key("m", Some(0.70004), &msgs),
-            "distinct temperatures must not share a legacy key"
-        );
-        assert_ne!(
-            compute_cache_key("m", None, Some(0.90001), None, &msgs),
-            compute_cache_key("m", None, Some(0.90004), None, &msgs),
-            "distinct top_p values must not share a legacy key"
+            compute_request_cache_key("m", "m", &body(0.70001)),
+            compute_request_cache_key("m", "m", &body(0.70004)),
+            "distinct temperatures must not share a key"
         );
     }
 
@@ -1218,5 +1506,89 @@ mod tests {
         assert_eq!(stats.cached_prompts, 0);
         assert_eq!(stats.cached_streams, 0);
         assert_eq!(stats.memory_bytes, 0);
+    }
+
+    #[test]
+    fn weak_success_shapes_are_not_cached() {
+        // L6: a 200 with no usable choice (empty choices, an
+        // error finish, or an empty message) is a weak success —
+        // replaying it for the whole TTL pins a transient upstream
+        // hiccup. A refusal is a legitimate deterministic answer
+        // and stays cacheable.
+        let cache = PromptCache::new(1024 * 1024, Duration::from_secs(60));
+        let weak = [
+            serde_json::json!({"choices": []}),
+            serde_json::json!({"choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "error"}]}),
+            serde_json::json!({"choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]}),
+            serde_json::json!({"choices": [{"message": {"role": "assistant"}, "finish_reason": null}]}),
+            serde_json::json!({"choices": [{"text": "", "finish_reason": "stop"}]}),
+        ];
+        for (i, body) in weak.into_iter().enumerate() {
+            let key = format!("weak-{i}");
+            assert!(!cache.put(key.clone(), body, None), "weak shape {i} stored");
+            assert!(cache.get(&key).is_none(), "weak shape {i} replayed");
+        }
+        // Refusal / content-filter with actual content: cacheable.
+        let refusal = serde_json::json!({"choices": [{"message": {"role": "assistant", "content": null, "refusal": "I can't help with that."}, "finish_reason": "content_filter"}]});
+        assert!(cache.put("refusal".into(), refusal, None));
+        assert!(cache.get("refusal").is_some());
+        // One good choice among bad ones is a real answer.
+        let mixed = serde_json::json!({"choices": [
+            {"message": {"content": ""}, "finish_reason": "error"},
+            {"message": {"content": "real"}, "finish_reason": "stop"}
+        ]});
+        assert!(cache.put("mixed".into(), mixed, None));
+        assert!(cache.get("mixed").is_some());
+        // Tool calls with empty content are a real answer.
+        let tool = serde_json::json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "t1"}]}, "finish_reason": "tool_calls"}]});
+        assert!(cache.put("tool".into(), tool, None));
+        assert!(cache.get("tool").is_some());
+        // A weak fresh answer must not leave a stale good one serving.
+        cache.put("stale".into(), test_body("good"), None);
+        assert!(!cache.put("stale".into(), serde_json::json!({"choices": []}), None));
+        assert!(
+            cache.get("stale").is_none(),
+            "stale entry survived weak put"
+        );
+    }
+
+    #[test]
+    fn tiny_frame_overhead_is_accounted() {
+        // M4: per-frame allocator overhead was uncounted, so a
+        // stream of tiny frames retained ~1.75x its accounted
+        // bytes. Accounted bytes must cover payload + outer slot
+        // + a per-frame allocation allowance.
+        let cache = PromptCache::new(16 * 1024 * 1024, Duration::from_secs(60));
+        let frames: Vec<Vec<u8>> = (0..10_000).map(|_| b"data: x\n\n".to_vec()).collect();
+        let payload: usize = frames.iter().map(|f| f.len()).sum();
+        assert!(cache.put_stream("s".into(), frames, None));
+        let accounted = cache.stats().memory_bytes;
+        assert!(
+            accounted >= payload + 10_000 * (size_of::<Vec<u8>>() + 32),
+            "accounted {accounted} undercounts tiny frames (payload {payload})"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_sweep_does_not_throttle_pressured_put_prune() {
+        // L1: a stats read stamped the shared prune throttle, so a
+        // pressured put inside the 1s window skipped reclaiming
+        // expired entries and evicted a live tail entry instead.
+        let cache = PromptCache::new(2700, Duration::from_millis(300));
+        cache.put("k1".into(), test_body("one"), None);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        cache.put("k2".into(), test_body("two"), None);
+        cache.put("k3".into(), test_body("three"), None);
+        assert!(cache.get("k1").is_some(), "promote k1 to head");
+        // Stats sweep while nothing is expired yet.
+        assert_eq!(cache.stats().cached_prompts, 3);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        // k1 expired (~320ms), k2/k3 live (~160ms), and the stats
+        // stamp is only ~160ms old — inside the throttle window.
+        cache.put("k4".into(), test_body("four"), None);
+        assert!(cache.get("k1").is_none(), "expired entry is gone");
+        assert!(cache.get("k2").is_some(), "live tail entry survives");
+        assert!(cache.get("k3").is_some(), "live entry survives");
+        assert!(cache.get("k4").is_some());
     }
 }
