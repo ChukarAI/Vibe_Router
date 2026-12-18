@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Dashboard honesty:** model health on `GET /api/providers`
+  (additive `health` on `GET /api/status` / `GET /api/health`
+  model entries, and the dashboard badges) is now reported as
+  observed — `cooling` / `degraded` / `healthy` / `unknown`.
+  A provider whose freshest verdict is a 5xx/timeout, 429, or
+  401/402/403 reads `degraded` once its cooldown lapses instead
+  of `healthy` merely because an entry existed and its circuit
+  never tripped; `healthy` requires an observed success, and
+  the dashboard's circuit badge names recent failures on a
+  closed circuit. Usage totals (`GET /api/usage/totals`,
+  `GET /api/status`) count cache hits as requests — they always
+  did in SQL, as zero-cost `cached` rows — and the totals cache
+  is now invalidated by every recorded row, so totals no longer
+  lag the live cache counters for up to the 10s TTL after a hit.
+- **README:** the zero-key demo moved to the top (prerequisites,
+  Unix/Bash limitation, and the exact `DEMO_KEEP_RUNNING=1`
+  command with dashboard URL and Ctrl+C stop stated before the
+  commands), Quick Start now says to remove a deleted provider's
+  combo entry and skip its key export, states the Ollama
+  prerequisites and config-file location/working directory, puts
+  the open-auth warning beside the minimal config, and names
+  where the dashboard tester lives (Combos page).
+
 - **Body-read deadline** (`server.body_read_timeout_ms`, default
   60s, hot-reloadable, `0` rejected): collecting a request body
   on the inference and admin surfaces is timed, so a slow-loris

@@ -8,6 +8,207 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
 
 ---
 
+## Try It With Zero Keys
+
+No provider account handy? [`examples/demo/`](examples/demo/) runs the
+whole story against two loopback mock upstreams — a primary that always
+answers 503 and a healthy backup — so failover, cache behavior,
+streaming, and the Anthropic surface are all visible with no API keys
+and nothing leaving 127.0.0.1.
+
+**Prerequisites, before you run anything:**
+
+- Rust 1.85+ (`rustc --version`) and a C linker (bundled SQLite is
+  compiled from C).
+- `bash`, `curl`, and `python3` on your `PATH` — the demo script is
+  Bash, drives the router with `curl`, and runs the mock upstreams
+  with `python3`. The script checks for the last two and fails with a
+  named error if either is missing.
+- A Unix-like shell environment (Linux or macOS). The demo script is
+  **not** a native Windows script: on Windows it needs a Bash
+  environment, and Git Bash / WSL runs are untested — the router
+  itself builds on Windows (see Quick Start), but this demo path is
+  only verified on Unix.
+- A few minutes for the first release build, depending on your
+  machine (a cold build on a small 1.5-CPU VM took about 9 minutes in
+  our rehearsal; a typical desktop is faster).
+
+```bash
+git clone https://github.com/ChukarAI/Vibe_Router.git
+cd Vibe_Router
+cargo build --release
+examples/demo/demo.sh
+```
+
+Run those from the repository root. The script validates the demo
+config, starts the mocks and the router on spare ports, walks the
+beats with assertions (combo failover to the backup, why a repeated
+combo request is still a cache MISS while a direct repeat HITs, a
+complete stream, `POST /v1/messages`), and cleans up after itself —
+including its demo database.
+
+To keep the demo running afterwards and look at the dashboard, run
+exactly:
+
+```bash
+DEMO_KEEP_RUNNING=1 examples/demo/demo.sh
+```
+
+Then open the dashboard at <http://127.0.0.1:20150/>. Press **Ctrl+C**
+in the terminal running the script to stop the demo; that also cleans
+up the mock upstreams and the demo database.
+
+![Vibe Router dashboard on a phone-width viewport, demo instance](docs/assets/dashboard-portrait.png)
+
+Install honesty: today Vibe Router is **build-from-source** (below).
+There are no published release binaries yet; whether/when to ship them
+is an owner decision, so this README does not promise a download.
+
+---
+
+## Quick Start
+
+### 1. Build from Source
+
+Prerequisites: Rust 1.85+ and a C linker (bundled SQLite is compiled from C).
+
+```bash
+git clone https://github.com/ChukarAI/Vibe_Router.git
+cd Vibe_Router
+cargo build --release
+```
+
+The resulting binary will be at `target/release/vibe-router` (or `target/release/vibe-router.exe` on Windows).
+The commands below run from the repository root; adjust the binary
+path if you move it.
+
+### 2. Configure Providers
+
+Write `vibe-router.toml` in the directory you will run the binary
+from (the repository root in these examples; the file is git-ignored).
+Every command looks for `./vibe-router.toml` in the current working
+directory by default — pass `-c <path>` / `--config <path>` to use a
+config somewhere else. Relative paths inside the config (such as
+`storage.sqlite_path`) resolve against the config file's directory,
+not your working directory. The fully commented reference is
+`vibe-router.toml.example`.
+
+This minimal config routes Groq first with a local Ollama backup:
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 20128
+api_keys = [] # Optional local auth keys
+
+[[providers]]
+id = "groq"
+display_name = "Groq Cloud"
+base_url = "https://api.groq.com/openai/v1/chat/completions"
+auth = { scheme = "Bearer", secret = "env:GROQ_API_KEY" }
+models = [
+    { id = "llama-3.3-70b-versatile" }
+]
+
+[[providers]]
+id = "ollama"
+display_name = "Local Ollama"
+base_url = "http://localhost:11434/v1/chat/completions"
+auth = { secret = "" }
+passthrough = true
+
+[[combos]]
+name = "smart-fallback"
+description = "Cloud Groq first, local Ollama backup"
+models = [
+    "groq/llama-3.3-70b-versatile",
+    "ollama/llama3.2"
+]
+```
+
+> **Open-auth warning:** as written, this config has **no auth at
+> all** — `api_keys = []` and no admin keys means anyone who can
+> reach the port can call the inference endpoints *and* the admin
+> API/dashboard. That is only acceptable because `host` is
+> `127.0.0.1` (loopback). Keep it on loopback or a trusted network,
+> and set `server.api_keys` (plus `server.admin_keys` for a distinct
+> dashboard key) before binding to any other interface.
+
+**Keeping only one provider?** Delete the other provider's whole
+`[[providers]]` block **and** its line in the combo's `models` list
+(a combo entry pointing at a deleted provider will not validate),
+and skip exporting its key — e.g. Ollama-only means removing the
+Groq block, removing `"groq/llama-3.3-70b-versatile",` from the
+combo, and not exporting `GROQ_API_KEY` at all.
+
+**Ollama prerequisites** (if you keep it): Ollama must be installed,
+running, and have the model pulled before the router can use it —
+the router does not install or start it:
+
+```bash
+ollama pull llama3.2   # the model named in the combo above
+ollama list            # confirm it is there; the Ollama app/service must be running
+```
+
+If you pulled a different model, change `ollama/llama3.2` in the
+combo to match.
+
+Export the key the config references, then validate (skip the export
+if you deleted the Groq provider):
+
+```bash
+export GROQ_API_KEY="gsk_..."   # the env: reference in the config above
+./target/release/vibe-router config validate
+```
+
+> **Warning:** `config validate` resolves every `env:` secret in the
+> file and **hard-fails (exit 1) if any referenced variable is unset** —
+> it lists each missing one. That includes the canonical
+> `vibe-router.toml.example`: validating it as-is fails until
+> `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and
+> `OPENROUTER_API_KEY` are all exported (or those providers are
+> deleted). Export only the keys for providers you actually keep.
+
+### 3. Run the Server
+
+From the directory containing `vibe-router.toml` (or pass
+`-c <path>`):
+
+```bash
+./target/release/vibe-router serve
+```
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                    VIBE ROUTER v0.1.0                    │
+├──────────────────────────────────────────────────────────┤
+│ Endpoint:  http://127.0.0.1:20128/v1                     │
+│ Claude:    http://127.0.0.1:20128/v1/messages            │
+│ Dashboard: http://127.0.0.1:20128/                       │
+│ Auth:      Open (no API key required)                    │
+│ Profile:   workstation (RAM: 8192MB, Cores: 4)           │
+│ Providers: 2                                             │
+│ Storage:   vibe-router.db                                │
+└──────────────────────────────────────────────────────────┘
+```
+
+Open `http://localhost:20128` in your browser to access the dashboard.
+To try a request from the dashboard itself, open the **Combos** tab:
+the **Interactive Model / Combo Tester** (the API playground) lives
+at the bottom of that page, next to the combo editor — type a model,
+combo, or alias name and a prompt, or click **Select Test** on a
+combo to fill the tester in. There is no separate Playground tab.
+
+Smoke-test the combo from another terminal:
+
+```bash
+curl http://127.0.0.1:20128/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"smart-fallback","messages":[{"role":"user","content":"Say OK"}]}'
+```
+
+---
+
 ## Key Features
 
 - **Single Lightweight Binary**: One executable, ~10.2 MB stripped on x86_64 Linux as measured on the current release build (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
@@ -43,7 +244,7 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - Advertised models overlay existing providers **without touching configured endpoints or credentials**. Radar `provider_models` only augment an existing `openrouter`. The whole `daily-free` chain (legacy chain + OpenRouter models + keyless + auto-registered catalog models, deduplicated) is then ranked globally: stated tier first (strong → weak, unknown last), then stated quality score, then tool support (known tool-capable, then unknown, then known-incapable), then feed order.
   - Public keyless endpoints become anonymous passthrough `radar-<kebab-name>` OpenAI providers; new catalog-only providers and keyless endpoints are SSRF-guarded. Candidates are deduplicated in feed order, and stale providers/overlays are removed on later syncs. A feed with no collections, or one generated before the last applied feed, is a sync error (fast retry), never a silent rollback; redirects from the feed host are not followed. The applied catalog persists as a snapshot in the local database and replays at startup before the first fetch (only while the feed URL still matches), so a restart does not start nearly empty while the mirror is down.
 - **Circuit Breakers & Health Probes**:
-  - Per-provider circuit breaker automatically trips to `OPEN` after repeated 5xx errors or timeouts, transitions to `HALF_OPEN` for probing, and resets to `CLOSED` on success.
+  - Per-provider circuit breaker automatically trips to `OPEN` after repeated 5xx errors or timeouts, transitions to `HALF_OPEN` for probing, and resets to `CLOSED` on success. Model health on `GET /api/providers` (and the dashboard) is reported as observed, never assumed: `cooling` while a cooldown runs, `degraded` when the freshest verdict is a provider fault (5xx/timeout, 429, 401/402/403) with no success after it — including after the cooldown lapses with the circuit still closed — `healthy` only once a success has been observed, and `unknown` when nothing has been observed yet.
 - **Tagged Proxy Pools & Cloudflare Worker Relay**:
   - Support proxy tier tags (`cf-worker`, `datacenter`, `residential`, `direct`).
   - Deterministic 64-bit FNV-1a sticky IP affinity ensures an API key consistently uses the same proxy to avoid anti-fraud bans.
@@ -53,7 +254,7 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - `vibe-router tui` (or `top`): Live terminal dashboard displaying RAM profile, storage, request totals, spend, latencies, config-file providers (labelled config-only), and aliases. Width-aware, `--json` honored, `--interval` minimum 1s.
   - `vibe-router mcp`: Built-in stdio Model Context Protocol (MCP) server exposing tools to external AI assistants (`vibe_router_status`, `vibe_router_costs`, `vibe_router_health` — config-file providers only, no live health state in the stdio process — `vibe_router_set_alias`, `vibe_router_add_proxy`).
 - **Embedded Web Dashboard**:
-  - Vanilla HTML/CSS/JavaScript interface embedded via `rust-embed` with industrial yellow branding (`#F5B800`; theme follows your OS light/dark preference by default, with a persisted toggle in the header), live token counters (distinguishing reported vs. estimated), USD cost & p50/p95/p99 latency metrics, combo editor, and API playground.
+  - Vanilla HTML/CSS/JavaScript interface embedded via `rust-embed` with industrial yellow branding (`#F5B800`; theme follows your OS light/dark preference by default, with a persisted toggle in the header), live token counters (distinguishing reported vs. estimated), USD cost & p50/p95/p99 latency metrics, and a combo editor with the API playground (Interactive Model / Combo Tester) on the Combos page. Usage totals count cache hits as requests (they are recorded as zero-cost rows) and are invalidated by every recorded row, so the totals cannot lag the live cache counters in the same payload.
   - Session-key authenticated: the dashboard stores the admin key in `sessionStorage` and sends it as `Authorization: Bearer` on every `/api/*` call. All dynamic values are rendered with safe DOM APIs (no `innerHTML` interpolation) under a strict Content-Security-Policy.
 - **Hardened Admin Boundary**:
   - Every `/api/*` route sits behind the admin auth check: set `server.admin_keys` / `server.admin_key_env` for a dashboard key distinct from the inference keys (`server.api_keys` / `server.api_key_env`); when no admin keys are configured, admin routes fall back to the inference keys; and when **no keys of either kind are configured the server is in open mode — no auth at all**, which is a loopback/trusted-network trust zone only, never expose it beyond that. A distinct admin key is also accepted on the read-only `GET /v1/models` and `GET /v1/assignment`, but cannot spend inference quota — chat/messages and the dashboard playground still require an inference key. `GET /api/assignment` serves the same assignment payload on the admin surface (admin key, or the inference-key fallback when no admin keys are set; admin error envelope), while `GET /v1/assignment` accepts either key kind. State-mutating requests must carry `Content-Type: application/json` or `X-Vibe-Admin: 1` (CSRF guard). Hot reload never silently opens a keyed server: removing all keys on a non-loopback bind is refused (previous config keeps serving; restart to open deliberately), and lesser downgrades warn loudly. Streaming responses emit an SSE keep-alive comment every 15s of upstream silence and carry `X-Accel-Buffering: no`, so proxies do not kill or buffer long-thinking streams. Request-body collection on the inference and admin surfaces runs under `server.body_read_timeout_ms` (default 60s, hot-reloadable, no off switch): a trickling or unfinished body answers `408` in the surface envelope instead of holding the connection indefinitely, while response streaming is never timed by it. A handler panic likewise answers a clean `500` envelope (`internal_error`) instead of dropping the connection.
@@ -89,130 +290,6 @@ vibe-router/
     ├── vibe-router-ui/             # Embedded static Web UI assets (HTML/CSS/JS) via rust-embed
     ├── vibe-router-server/         # Axum server: /v1/*, /api/*, embedded dashboard, and Vibe-Link handlers
     └── vibe-router-cli/            # Command-line interface, TUI, and stdio MCP server
-```
-
----
-
-## Try It With Zero Keys
-
-No provider account handy? [`examples/demo/`](examples/demo/) runs the
-whole story against two loopback mock upstreams — a primary that always
-answers 503 and a healthy backup — so failover, cache behavior,
-streaming, and the Anthropic surface are all visible with no API keys
-and nothing leaving 127.0.0.1:
-
-```bash
-cargo build --release
-examples/demo/demo.sh
-```
-
-The script validates the demo config, starts the mocks and the router
-on spare ports, walks the beats with assertions (combo failover to the
-backup, why a repeated combo request is still a cache MISS while a
-direct repeat HITs, a complete stream, `POST /v1/messages`), and cleans
-up after itself. Set `DEMO_KEEP_RUNNING=1` to keep it up and open the
-dashboard at `http://127.0.0.1:20150/`.
-
-![Vibe Router dashboard on a phone-width viewport, demo instance](docs/assets/dashboard-portrait.png)
-
-Install honesty: today Vibe Router is **build-from-source** (below).
-There are no published release binaries yet; whether/when to ship them
-is an owner decision, so this README does not promise a download.
-
-## Quick Start
-
-### 1. Build from Source
-
-Prerequisites: Rust 1.85+ and a C linker (bundled SQLite is compiled from C).
-
-```bash
-git clone https://github.com/ChukarAI/Vibe_Router.git
-cd Vibe_Router
-cargo build --release
-```
-
-The resulting binary will be at `target/release/vibe-router` (or `target/release/vibe-router.exe` on Windows).
-
-### 2. Configure Providers
-
-Write `vibe-router.toml` (git-ignored; the fully commented reference is
-`vibe-router.toml.example`). This minimal config routes Groq first with a
-local Ollama backup — delete whichever provider you don't have:
-
-```toml
-[server]
-host = "127.0.0.1"
-port = 20128
-api_keys = [] # Optional local auth keys
-
-[[providers]]
-id = "groq"
-display_name = "Groq Cloud"
-base_url = "https://api.groq.com/openai/v1/chat/completions"
-auth = { scheme = "Bearer", secret = "env:GROQ_API_KEY" }
-models = [
-    { id = "llama-3.3-70b-versatile" }
-]
-
-[[providers]]
-id = "ollama"
-display_name = "Local Ollama"
-base_url = "http://localhost:11434/v1/chat/completions"
-auth = { secret = "" }
-passthrough = true
-
-[[combos]]
-name = "smart-fallback"
-description = "Cloud Groq first, local Ollama backup"
-models = [
-    "groq/llama-3.3-70b-versatile",
-    "ollama/llama3.2"
-]
-```
-
-Export the key the config references, then validate:
-
-```bash
-export GROQ_API_KEY="gsk_..."   # the env: reference in the config above
-./target/release/vibe-router config validate
-```
-
-> **Warning:** `config validate` resolves every `env:` secret in the
-> file and **hard-fails (exit 1) if any referenced variable is unset** —
-> it lists each missing one. That includes the canonical
-> `vibe-router.toml.example`: validating it as-is fails until
-> `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and
-> `OPENROUTER_API_KEY` are all exported (or those providers are
-> deleted). Export only the keys for providers you actually keep.
-
-### 3. Run the Server
-
-```bash
-./target/release/vibe-router serve
-```
-
-```
-┌──────────────────────────────────────────────────────────┐
-│                    VIBE ROUTER v0.1.0                    │
-├──────────────────────────────────────────────────────────┤
-│ Endpoint:  http://127.0.0.1:20128/v1                     │
-│ Claude:    http://127.0.0.1:20128/v1/messages            │
-│ Dashboard: http://127.0.0.1:20128/                       │
-│ Auth:      Open (no API key required)                    │
-│ Profile:   workstation (RAM: 8192MB, Cores: 4)           │
-│ Providers: 2                                             │
-│ Storage:   vibe-router.db                                │
-└──────────────────────────────────────────────────────────┘
-```
-
-Open `http://localhost:20128` in your browser to access the dashboard.
-
-Smoke-test the combo from another terminal:
-
-```bash
-curl http://127.0.0.1:20128/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"smart-fallback","messages":[{"role":"user","content":"Say OK"}]}'
 ```
 
 ---
