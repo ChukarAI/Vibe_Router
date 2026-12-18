@@ -4919,6 +4919,99 @@ async fn body_vibe_retry_without_header_does_not_rotate_or_poison_cache() {
 }
 
 #[tokio::test]
+async fn alias_retry_beta_cache_key_hashes_pristine_body() {
+    // Wave-11 clone reduction: the OpenAI route now hashes the
+    // cache key on the pristine body and only then mutates it in
+    // place (alias rewrite, `_vibe_retry` from the header,
+    // `_vibe_anthropic_beta` strip) instead of cloning. The key
+    // must stay byte-identical to the clone era: it hashes the
+    // body's own (requested) `model` and a client-supplied
+    // `_vibe_anthropic_beta` field, while the upstream must see
+    // neither marker nor the alias name.
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut bad = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&good.url(), &bad.url())).await;
+    // Alias onto the combo (bad first, good fallback).
+    state.registry.set_alias("fast", "resilient");
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "fast",
+        "messages": [{"role": "user", "content": "pristine key probe"}],
+        "_vibe_retry": true,
+        "_vibe_anthropic_beta": "client-injected"
+    });
+    let post = |body: serde_json::Value| {
+        let c = c.clone();
+        let base = base.clone();
+        async move {
+            c.post(format!("{base}/v1/chat/completions"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. First send: primary serves (body `_vibe_retry` does not
+    // rotate), upstream body carries the concrete model and no
+    // internal markers.
+    let r1 = post(payload.clone()).await;
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.headers().get("x-vr-cache").unwrap(), "MISS");
+    assert_eq!(r1.headers().get("x-vr-provider").unwrap(), "bad");
+    let sent = bad.request_text(0).await;
+    assert!(sent.contains(r#""model":"m""#), "upstream model: {sent}");
+    assert!(!sent.contains("_vibe_retry"), "marker leaked: {sent}");
+    assert!(
+        !sent.contains("_vibe_anthropic_beta") && !sent.contains("client-injected"),
+        "beta field leaked: {sent}"
+    );
+
+    // 2. Identical repeat replays from cache.
+    let r2 = post(payload.clone()).await;
+    assert_eq!(r2.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert_eq!(bad.request_count(), 1);
+
+    // 3. Dropping the client beta field must MISS: it was hashed
+    // into the pristine key (had the key been computed after the
+    // strip, this would replay step 1's entry).
+    let mut no_beta = payload.clone();
+    no_beta
+        .as_object_mut()
+        .unwrap()
+        .remove("_vibe_anthropic_beta");
+    let r3 = post(no_beta).await;
+    assert_eq!(r3.headers().get("x-vr-cache").unwrap(), "MISS");
+    assert_eq!(bad.request_count(), 2);
+
+    // 4. Naming the alias target directly must MISS: the body's
+    // own model field hashes as requested ("fast"), not as the
+    // rewritten effective model ("resilient").
+    let mut direct = payload.clone();
+    direct["model"] = serde_json::json!("resilient");
+    let r4 = post(direct).await;
+    assert_eq!(r4.headers().get("x-vr-cache").unwrap(), "MISS");
+    assert_eq!(bad.request_count(), 3);
+
+    // 5. The retry HEADER still bypasses cache and rotates the
+    // combo, and the rotated upstream body is marker-free too.
+    let mut good = good;
+    let r5 = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-retry", "1")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), 200);
+    assert_eq!(r5.headers().get("x-vr-provider").unwrap(), "good");
+    assert_eq!(bad.request_count(), 3, "retry rotated past the primary");
+    let sent = good.request_text(0).await;
+    assert!(sent.contains(r#""model":"m""#), "upstream model: {sent}");
+    assert!(!sent.contains("_vibe_"), "marker leaked: {sent}");
+}
+
+#[tokio::test]
 async fn concurrent_alias_creates_cannot_form_a_cycle() {
     // a->b and b->a racing: without serialized validate+persist+
     // publish both validate against the old state and the cycle

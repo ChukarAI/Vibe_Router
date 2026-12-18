@@ -910,7 +910,7 @@ fn secret_identifier(secret: &SecretRef) -> String {
 
 #[async_trait]
 impl UpstreamClient for HttpUpstream {
-    async fn execute(&self, req: UpstreamRequest) -> UpstreamResponse {
+    async fn execute(&self, mut req: UpstreamRequest) -> UpstreamResponse {
         // One snapshot for the whole request — format, effort
         // clamping, base URL, key pool, headers, auth, and the SSRF
         // trust flag all come from this generation, however the
@@ -987,7 +987,11 @@ impl UpstreamClient for HttpUpstream {
         // passes the client's field through untouched. Applied to the
         // OpenAI-shaped body before format conversion; the Anthropic
         // converter drops the field for its own wire format anyway.
-        let mut request_body = req.body.clone();
+        // Take the body out instead of cloning it: `req` is rebuilt
+        // below with the shaped body, so the pre-shape copy would
+        // otherwise sit alive (a full extra Value tree) for the
+        // whole send.
+        let mut request_body = std::mem::replace(&mut req.body, serde_json::Value::Null);
         if let Some(levels) = provider
             .models
             .iter()

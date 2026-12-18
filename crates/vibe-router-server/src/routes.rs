@@ -576,29 +576,17 @@ pub async fn chat_completions(
     // Transparent virtual model alias resolution:
     // e.g. "gpt-4o" resolves to "openai/gpt-4o-mini" or a combo chain.
     let effective_model = state.registry.resolve_alias(&requested_model);
-    let mut routed_body = body.clone();
-    if effective_model != requested_model {
-        routed_body["model"] = Value::String(effective_model.clone());
-    }
-    // `_vibe_retry` is a router-internal marker set only from
-    // the retry headers. A client-supplied body field must not
-    // rotate candidates: the rotated fallback's answer would
-    // then be cached under the normal key (fell_back_past == 0
-    // for the rotated-first candidate).
-    if is_retry {
-        routed_body["_vibe_retry"] = Value::Bool(true);
-    } else if let Some(obj) = routed_body.as_object_mut() {
-        obj.remove("_vibe_retry");
-    }
-    // `_vibe_anthropic_beta` is set only by the Anthropic route from
-    // the client's header; an OpenAI-route body field must not
-    // inject beta flags into an Anthropic upstream.
-    if let Some(obj) = routed_body.as_object_mut() {
-        obj.remove("_vibe_anthropic_beta");
-    }
 
     // Cache lookup keyed by the full response-shaping surface of the request.
     // Bypassed if X-Vibe-Retry: 1 or Cache-Control: no-cache.
+    // The keys are computed on the PRISTINE body, before the
+    // alias/retry/beta mutations below: the key hashes the body's
+    // own `model` field (the requested name, so two aliases onto
+    // one target keep separate entries) and any client-supplied
+    // `_vibe_anthropic_beta` field. Computing after mutation would
+    // silently change every key. Doing it first also lets the
+    // body be mutated in place and moved into routing instead of
+    // cloned, so no second full Value tree lives through the send.
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     // Keyed on the effective model, not the requested name:
@@ -655,6 +643,29 @@ pub async fn chat_completions(
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             return resp;
         }
+    }
+
+    // Cache miss: mutate the body in place for routing (the keys
+    // above already hashed it pristine).
+    let mut routed_body = body;
+    if effective_model != requested_model {
+        routed_body["model"] = Value::String(effective_model);
+    }
+    // `_vibe_retry` is a router-internal marker set only from
+    // the retry headers. A client-supplied body field must not
+    // rotate candidates: the rotated fallback's answer would
+    // then be cached under the normal key (fell_back_past == 0
+    // for the rotated-first candidate).
+    if is_retry {
+        routed_body["_vibe_retry"] = Value::Bool(true);
+    } else if let Some(obj) = routed_body.as_object_mut() {
+        obj.remove("_vibe_retry");
+    }
+    // `_vibe_anthropic_beta` is set only by the Anthropic route from
+    // the client's header; an OpenAI-route body field must not
+    // inject beta flags into an Anthropic upstream.
+    if let Some(obj) = routed_body.as_object_mut() {
+        obj.remove("_vibe_anthropic_beta");
     }
 
     // Refresh the cached daily-spend total (throttled) so the
@@ -929,14 +940,23 @@ pub async fn anthropic_messages(
         }
     };
 
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    // The Anthropic-shaped original has been translated and its
+    // last field read; free it now instead of holding a second
+    // full Value tree through routing.
+    drop(body);
+
     let router = state.router();
     let effective_model = state.registry.resolve_alias(&requested_model);
-    let mut routed_body = openai_body.clone();
+    // Mutate the translated body in place. Unlike the OpenAI
+    // route, this route's cache key is computed on the MUTATED
+    // body below (effective model in the body, header beta marker
+    // included) — that order is load-bearing for key identity,
+    // so only the clone goes, not the sequencing.
+    let mut routed_body = openai_body;
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
-
-    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let is_retry = headers
         .get("x-vibe-retry")
         .and_then(|v| v.to_str().ok())
