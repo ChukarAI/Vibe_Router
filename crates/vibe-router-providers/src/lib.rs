@@ -1285,7 +1285,7 @@ fn combo_all(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
 /// header, may be perfectly healthy at the new one, and
 /// carrying its retirement/cooldown over would keep it benched
 /// for a fault that was never its own.
-fn same_pool_identity(old: &ConfigProvider, new: &ConfigProvider) -> bool {
+pub(crate) fn same_pool_identity(old: &ConfigProvider, new: &ConfigProvider) -> bool {
     old.transport == new.transport && old.auth == new.auth
 }
 

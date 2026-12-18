@@ -610,7 +610,7 @@ async fn keyless_slug_collision_keeps_both_endpoints() {
     .expect("sync ok");
     assert!(
         registry.provider("radar-foo-bar").is_some(),
-        "first endpoint keeps the plain slug"
+        "one endpoint keeps the plain slug"
     );
     assert!(
         registry.provider("radar-foo-bar-2").is_some(),
@@ -622,8 +622,164 @@ async fn keyless_slug_collision_keeps_both_endpoints() {
             .map(|p| p.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
             .unwrap_or_default()
     };
-    assert!(models("radar-foo-bar").contains(&"a".to_string()));
-    assert!(models("radar-foo-bar-2").contains(&"b".to_string()));
+    // Sorted (slug, base_url, name) assignment, not feed order:
+    // the .20 endpoint holds the bare id even listed second.
+    assert!(models("radar-foo-bar").contains(&"b".to_string()));
+    assert!(models("radar-foo-bar-2").contains(&"a".to_string()));
+}
+
+#[tokio::test]
+async fn keyless_slug_collision_ids_survive_feed_reorder() {
+    // Ordinal suffixes assigned in feed order renumber on reorder,
+    // silently retargeting combos/aliases naming radar-{slug} vs
+    // radar-{slug}-2. Assignment is sorted by (slug, base_url,
+    // name): the .20 endpoint holds the bare id either way.
+    let first = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":["a"]},
+            {"name":"Foo-Bar","base_url":"https://93.184.216.20/v1","models":["b"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let second = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo-Bar","base_url":"https://93.184.216.20/v1","models":["b"]},
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":["a"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock =
+        MockUpstream::sequence(vec![Reply::Json(200, first), Reply::Json(200, second)]).await;
+    let client = reqwest::Client::new();
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let models = |registry: &Registry, id: &str| {
+        registry
+            .provider(id)
+            .map(|p| p.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("first sync");
+    assert_eq!(models(&registry, "radar-foo-bar"), vec!["b".to_string()]);
+    assert_eq!(models(&registry, "radar-foo-bar-2"), vec!["a".to_string()]);
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("reordered sync");
+    assert_eq!(
+        models(&registry, "radar-foo-bar"),
+        vec!["b".to_string()],
+        "feed reorder must not renumber colliding keyless ids"
+    );
+    assert_eq!(models(&registry, "radar-foo-bar-2"), vec!["a".to_string()]);
+}
+
+#[tokio::test]
+async fn skipped_keyless_endpoint_still_reserves_its_slug_id() {
+    // A skipped (here: model-less) colliding endpoint must still
+    // reserve its assigned id; otherwise the surviving endpoint
+    // takes the bare id one sync and the suffixed id the next,
+    // when the skipped endpoint becomes valid.
+    let first = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":[]},
+            {"name":"Foo-Bar","base_url":"https://93.184.216.20/v1","models":["b"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let second = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":["a"]},
+            {"name":"Foo-Bar","base_url":"https://93.184.216.20/v1","models":["b"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock =
+        MockUpstream::sequence(vec![Reply::Json(200, first), Reply::Json(200, second)]).await;
+    let client = reqwest::Client::new();
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let models = |registry: &Registry, id: &str| {
+        registry
+            .provider(id)
+            .map(|p| p.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("first sync");
+    assert_eq!(models(&registry, "radar-foo-bar"), vec!["b".to_string()]);
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("second sync");
+    assert_eq!(
+        models(&registry, "radar-foo-bar"),
+        vec!["b".to_string()],
+        "endpoint becoming valid must not renumber its colliding sibling"
+    );
+    assert_eq!(models(&registry, "radar-foo-bar-2"), vec!["a".to_string()]);
+}
+
+#[tokio::test]
+async fn malformed_colliding_keyless_endpoint_keeps_suffixed_registration() {
+    // Malformed != delisting, including for the suffixed member
+    // of a slug collision: protection used to reconstruct only
+    // the bare radar-{slug} id, so stale cleanup deregistered
+    // radar-{slug}-2 when its entry turned malformed.
+    let first = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":["a"]},
+            {"name":"Foo-Bar","base_url":"https://93.184.216.20/v1","models":["b"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    // Foo Bar (the -2 holder under sorted assignment) malformed:
+    // base_url is not a string, so the entry fails to parse but
+    // its name is readable.
+    let second = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":123,"models":["a"]},
+            {"name":"Foo-Bar","base_url":"https://93.184.216.20/v1","models":["b"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock =
+        MockUpstream::sequence(vec![Reply::Json(200, first), Reply::Json(200, second)]).await;
+    let client = reqwest::Client::new();
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("first sync");
+    assert!(registry.provider("radar-foo-bar-2").is_some());
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("malformed sync");
+    let suffixed = registry
+        .provider("radar-foo-bar-2")
+        .expect("malformed colliding endpoint must keep its -2 registration");
+    assert_eq!(
+        suffixed
+            .models
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>(),
+        vec!["a".to_string()]
+    );
+    assert!(tracked.contains("radar-foo-bar-2"));
 }
 
 #[tokio::test]

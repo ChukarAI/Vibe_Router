@@ -2414,27 +2414,56 @@ async fn apply_catalog_doc(
         daily_catalog.extend(retained);
     }
 
-    let mut used_radar_ids: HashSet<String> = HashSet::new();
+    // Assign keyless ids up front, in (slug, base_url, name)
+    // order — never feed order. Two endpoint names can slug to
+    // the same id ("Foo Bar" and "Foo-Bar" both become
+    // `radar-foo-bar`); suffixing in feed order renumbered the
+    // pair whenever the feed reordered, or an endpoint was
+    // skipped one sync and valid the next, silently retargeting
+    // combos/aliases naming radar-{slug} vs radar-{slug}-2.
+    // Every seen endpoint reserves its assigned id here, skipped
+    // or not (file-provider, disabled, operator-owned,
+    // model-less, unsafe URL), so a skip cannot renumber its
+    // colliding siblings either. Registration below still runs
+    // in feed order, so daily-free candidate order is unchanged.
+    let mut assigned_keyless_ids: Vec<Option<String>> = vec![None; catalog.keyless_endpoints.len()];
+    {
+        let slugs: Vec<Option<String>> = catalog
+            .keyless_endpoints
+            .iter()
+            .map(|endpoint| radar_provider_slug(&endpoint.name))
+            .collect();
+        let mut order: Vec<usize> = (0..catalog.keyless_endpoints.len())
+            .filter(|&i| slugs[i].is_some())
+            .collect();
+        order.sort_by(|&a, &b| {
+            let (ea, eb) = (&catalog.keyless_endpoints[a], &catalog.keyless_endpoints[b]);
+            slugs[a]
+                .cmp(&slugs[b])
+                .then_with(|| ea.base_url.cmp(&eb.base_url))
+                .then_with(|| ea.name.cmp(&eb.name))
+        });
+        let mut used_radar_ids: HashSet<String> = HashSet::new();
+        for index in order {
+            let base_id = format!("radar-{}", slugs[index].as_deref().unwrap_or_default());
+            let mut id = base_id.clone();
+            let mut n = 2;
+            while used_radar_ids.contains(&id)
+                || current_legacy_runtime.contains(&id)
+                || current_catalog_runtime.contains(&id)
+            {
+                id = format!("{base_id}-{n}");
+                n += 1;
+            }
+            used_radar_ids.insert(id.clone());
+            assigned_keyless_ids[index] = Some(id);
+        }
+    }
     let mut seen_keyless_ids: HashSet<String> = HashSet::new();
     for (endpoint_index, endpoint) in catalog.keyless_endpoints.iter().enumerate() {
-        let Some(slug) = radar_provider_slug(&endpoint.name) else {
+        let Some(id) = assigned_keyless_ids[endpoint_index].clone() else {
             continue;
         };
-        // Two endpoint names can slug to the same id ("Foo Bar" and
-        // "Foo-Bar" both become `radar-foo-bar`); the second used to
-        // silently overwrite the first while `daily-free` still listed
-        // both endpoints' models. Suffix instead so both survive.
-        let base_id = format!("radar-{slug}");
-        let mut id = base_id.clone();
-        let mut n = 2;
-        while used_radar_ids.contains(&id)
-            || current_legacy_runtime.contains(&id)
-            || current_catalog_runtime.contains(&id)
-            || current_keyless_runtime.contains(&id)
-        {
-            id = format!("{base_id}-{n}");
-            n += 1;
-        }
         seen_keyless_ids.insert(id.clone());
         if registry.is_file_provider(&id) {
             tracing::warn!(
@@ -2498,7 +2527,6 @@ async fn apply_catalog_doc(
             // a partial list still registers below.
             if registry.runtime_provider(&id).is_some() {
                 protected_keyless.insert(id.clone());
-                used_radar_ids.insert(id.clone());
                 current.insert(id.clone());
                 daily_keyless.extend(
                     tracked
@@ -2557,7 +2585,6 @@ async fn apply_catalog_doc(
         // Daily-free candidates come from the filtered specs, not
         // the raw list: empty/duplicate ids never become members.
         let model_ids: Vec<String> = models.iter().map(|m| format!("{id}/{}", m.id)).collect();
-        used_radar_ids.insert(id.clone());
         // Recheck after the DNS await (see legacy None): install
         // only while the id is still absent or still this
         // collection's anonymous registration.
@@ -2607,15 +2634,31 @@ async fn apply_catalog_doc(
     }
     for name in &malformed_keyless {
         if let Some(slug) = radar_provider_slug(name) {
-            let id = format!("radar-{slug}");
-            protected_keyless.insert(id.clone());
-            daily_keyless.extend(
-                tracked
-                    .daily_keyless
-                    .iter()
-                    .filter(|c| c.starts_with(&format!("{id}/")))
-                    .cloned(),
-            );
+            // Protect every tracked registration this slug could
+            // name — bare and collision-suffixed alike. The
+            // malformed entry may be the -2 holder; reconstructing
+            // only the bare id let stale cleanup deregister it.
+            let mut ids: Vec<String> = tracked
+                .keyless_runtime
+                .iter()
+                .filter(|id| keyless_id_matches_slug(id, &slug))
+                .cloned()
+                .collect();
+            let bare_id = format!("radar-{slug}");
+            if !ids.contains(&bare_id) {
+                ids.push(bare_id);
+            }
+            for id in ids {
+                protected_keyless.insert(id.clone());
+                seen_keyless_ids.insert(id.clone());
+                daily_keyless.extend(
+                    tracked
+                        .daily_keyless
+                        .iter()
+                        .filter(|c| c.starts_with(&format!("{id}/")))
+                        .cloned(),
+                );
+            }
         }
     }
     if keyless_truncated {
@@ -2809,7 +2852,19 @@ async fn apply_catalog_doc(
     }
     for name in &malformed_keyless {
         if let Some(slug) = radar_provider_slug(name) {
+            // Stamp the suffixed registrations too (see the
+            // malformed protection above): they were stated this
+            // sync, so retention must not evict them as unseen.
             tracked.keyless_seen.insert(format!("radar-{slug}"), stamp);
+            for id in tracked
+                .keyless_runtime
+                .iter()
+                .filter(|id| keyless_id_matches_slug(id, &slug))
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                tracked.keyless_seen.insert(id, stamp);
+            }
         }
     }
     for entry in &catalog.provider_models {
@@ -3302,6 +3357,22 @@ fn radar_provider_slug(name: &str) -> Option<String> {
         }
     }
     (!slug.is_empty()).then_some(slug)
+}
+
+/// True when `id` is a keyless registration id for `slug`: the
+/// bare `radar-{slug}` or a collision suffix `radar-{slug}-<n>`.
+/// A malformed colliding endpoint's name slugs the same as its
+/// siblings', so protection keyed on the bare id alone left the
+/// suffixed registration to stale cleanup — malformed must not
+/// delist, whichever ordinal the endpoint held.
+fn keyless_id_matches_slug(id: &str, slug: &str) -> bool {
+    let base_id = format!("radar-{slug}");
+    if id == base_id {
+        return true;
+    }
+    id.strip_prefix(&base_id)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn normalize_radar_base_url(base_url: &str) -> String {

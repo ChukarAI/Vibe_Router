@@ -380,6 +380,29 @@ async fn reconcile_preserves_key_pool_across_passes() {
         0,
         "cooldown must survive a reconcile pass"
     );
+
+    // Same provider id, scheme change (http -> https, same
+    // host:port): the endpoint moved, so an auth-retired key at
+    // the old endpoint must not bench the new one — fresh pool.
+    second.key_pool.mark_auth_fault(0);
+    assert_eq!(second.key_pool.healthy_keys(), 0);
+    let moved = node("vibe-local", "https://127.0.0.1:20129");
+    reconcile(
+        &registry,
+        std::slice::from_ref(&moved),
+        &mut tracked,
+        token_env,
+    );
+    let third = registry.provider("vibe-local").unwrap();
+    assert!(
+        !Arc::ptr_eq(&second.key_pool, &third.key_pool),
+        "scheme change must not carry the old key pool over"
+    );
+    assert_eq!(
+        third.key_pool.healthy_keys(),
+        1,
+        "auth retirement at the old endpoint must not bench the new one"
+    );
     std::env::remove_var(token_env);
 }
 

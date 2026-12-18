@@ -639,45 +639,43 @@ pub fn reconcile(
         } else {
             (Auth::None, ProviderKeyPool::empty(), Vec::new())
         };
-        // Preserve the live pool (cooldowns, in-flight, backoff)
-        // when the auth state it was built for is unchanged; a
-        // token appearing/disappearing changes the key set and
-        // gets a fresh pool.
-        let key_pool = match &existing {
-            Some(existing)
-                if matches!(
-                    (&existing.auth, &auth),
-                    (Auth::None, Auth::None) | (Auth::Bearer { .. }, Auth::Bearer { .. })
-                ) && existing.transport.headers == headers =>
-            {
-                existing.key_pool.clone()
-            }
-            _ => Arc::new(fresh_pool),
-        };
-        let installed = registry.set_runtime_provider_if(
-            ConfigProvider {
-                id: node.provider_id.clone(),
-                display_name: format!("Vibe Local ({})", node.base_url),
-                transport: Transport {
-                    base_url: format!("{}/v1/chat/completions", node.base_url),
-                    format: WireFormat::OpenAi,
-                    headers,
-                },
-                auth,
-                models: node.models.clone(),
-                passthrough: true,
-                key_pool,
-                // Trust boundary (see ConfigProvider docs): this
-                // mark is what lets the transport execute a
-                // peer-validated local node under the default
-                // SSRF policy. It is set only here, from the
-                // claimed base discovery validated (UDP claims
-                // must match the replying peer; HTTP fallbacks
-                // are operator-configured), and the transport
-                // re-checks that the claim is local and the URL
-                // still matches it on every request.
-                discovery_claim_base: Some(node.base_url.clone()),
+        let mut provider = ConfigProvider {
+            id: node.provider_id.clone(),
+            display_name: format!("Vibe Local ({})", node.base_url),
+            transport: Transport {
+                base_url: format!("{}/v1/chat/completions", node.base_url),
+                format: WireFormat::OpenAi,
+                headers,
             },
+            auth,
+            models: node.models.clone(),
+            passthrough: true,
+            key_pool: Arc::new(fresh_pool),
+            // Trust boundary (see ConfigProvider docs): this
+            // mark is what lets the transport execute a
+            // peer-validated local node under the default
+            // SSRF policy. It is set only here, from the
+            // claimed base discovery validated (UDP claims
+            // must match the replying peer; HTTP fallbacks
+            // are operator-configured), and the transport
+            // re-checks that the claim is local and the URL
+            // still matches it on every request.
+            discovery_claim_base: Some(node.base_url.clone()),
+        };
+        // Preserve the live pool (cooldowns, in-flight, backoff,
+        // auth retirement) only when it was built for this exact
+        // endpoint presented the same way: a token appearing or
+        // disappearing changes the key set, and the same id
+        // surviving a scheme/host move (http -> https, same
+        // host:port) is a new endpoint — a key retired at the
+        // old one must not bench the new one.
+        if let Some(existing) = &existing {
+            if crate::same_pool_identity(existing, &provider) {
+                provider.key_pool = existing.key_pool.clone();
+            }
+        }
+        let installed = registry.set_runtime_provider_if(
+            provider,
             |current_registration, is_file, disabled| {
                 !is_file
                     && !disabled
