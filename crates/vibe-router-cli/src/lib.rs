@@ -743,6 +743,18 @@ fn catalog_payload_hash(payload: &str) -> u64 {
     hasher.finish()
 }
 
+/// One Vibe Local discovery pass: scan/reconcile, then purge
+/// the prompt cache only when discovery actually changed routing
+/// identity (node appeared/vanished/moved) — not on every 15s
+/// rescan — and refresh declared rates (discovered declarations
+/// may state prices; pricing must see them).
+async fn discovery_pass(state: &AppState, tracked: &mut std::collections::HashSet<String>) {
+    let before = state.registry.identity_fingerprint();
+    vibe_router_providers::discovery::scan_and_reconcile(&state.registry, tracked).await;
+    state.purge_cache_on_identity_change(&before);
+    state.refresh_declared_rates();
+}
+
 /// Replay the persisted catalog snapshot before the first feed
 /// fetch, so a restart serves the catalog it already had instead
 /// of starting nearly empty while the feed mirror is down.
@@ -1065,11 +1077,26 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    if snap_state.sqlite.is_dirty() {
-                        if let Err(e) = snap_state.backend.sync_to_disk(&snap_path).await {
-                            tracing::warn!("periodic portable snapshot failed: {e}");
-                        }
-                    }
+                    // Panic containment: this task's handle is
+                    // dropped, so an unwinding panic would stop
+                    // snapshots silently for the process lifetime.
+                    // contain_panic logs the panic; the next tick
+                    // retries (the dirty flag still stands).
+                    let _ = vibe_router_providers::contain_panic(
+                        "portable snapshot",
+                        async {
+                            if snap_state.sqlite.is_dirty() {
+                                if let Err(e) =
+                                    snap_state.backend.sync_to_disk(&snap_path).await
+                                {
+                                    tracing::warn!(
+                                        "periodic portable snapshot failed: {e}"
+                                    );
+                                }
+                            }
+                        },
+                    )
+                    .await;
                 }
             });
         }
@@ -1098,48 +1125,57 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    // Stamp before loading: if the file changes
-                    // again during the load, the next tick's stamp
-                    // differs from the recorded one and reloads.
-                    let stamp = ConfigStamp::read(Path::new(&path));
-                    if !watcher.should_attempt(&stamp) {
-                        continue;
-                    }
-                    // The stamp is recorded only on success: a failed
-                    // load/swap retries next tick (the file may have
-                    // been caught mid-write), warning once per stamp.
-                    match vibe_router_config::AppConfig::load(&path) {
-                        Ok(mut fresh) => {
-                            // Same {{PORTABLE_ROOT}} expansion the
-                            // startup load got, so the reload compares
-                            // (and swaps) the path the store was
-                            // actually built with.
-                            fresh.storage.sqlite_path = expand_config_path(
-                                &reload_state.hardware_profile,
-                                Path::new(&path),
-                                &fresh.storage.sqlite_path,
-                            );
-                            match reload_state.swap_config(&fresh) {
-                                Ok(_) => {
-                                    watcher.record_success(stamp);
-                                    tracing::info!(
-                                        "config hot-reloaded from {}",
-                                        sanitize_terminal(&path)
-                                    );
-                                }
-                                Err(e) => {
-                                    if watcher.record_failure(stamp.clone()) {
-                                        tracing::warn!("config reload rejected: {e}");
+                    // Panic containment (dropped handle): a panic
+                    // in load/swap must not silently stop hot
+                    // reload; contain_panic logs it, the stamp is
+                    // unrecorded, and the next tick retries.
+                    let _ = vibe_router_providers::contain_panic(
+                        "config hot-reload",
+                        async {
+                            // Stamp before loading: if the file changes
+                            // again during the load, the next tick's stamp
+                            // differs from the recorded one and reloads.
+                            let stamp = ConfigStamp::read(Path::new(&path));
+                            if watcher.should_attempt(&stamp) {
+                                // The stamp is recorded only on success: a failed
+                                // load/swap retries next tick (the file may have
+                                // been caught mid-write), warning once per stamp.
+                                match vibe_router_config::AppConfig::load(&path) {
+                                    Ok(mut fresh) => {
+                                        // Same {{PORTABLE_ROOT}} expansion the
+                                        // startup load got, so the reload compares
+                                        // (and swaps) the path the store was
+                                        // actually built with.
+                                        fresh.storage.sqlite_path = expand_config_path(
+                                            &reload_state.hardware_profile,
+                                            Path::new(&path),
+                                            &fresh.storage.sqlite_path,
+                                        );
+                                        match reload_state.swap_config(&fresh) {
+                                            Ok(_) => {
+                                                watcher.record_success(stamp);
+                                                tracing::info!(
+                                                    "config hot-reloaded from {}",
+                                                    sanitize_terminal(&path)
+                                                );
+                                            }
+                                            Err(e) => {
+                                                if watcher.record_failure(stamp.clone()) {
+                                                    tracing::warn!("config reload rejected: {e}");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if watcher.record_failure(stamp.clone()) {
+                                            tracing::warn!("config reload parse failed: {e}");
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            if watcher.record_failure(stamp.clone()) {
-                                tracing::warn!("config reload parse failed: {e}");
-                            }
-                        }
-                    }
+                        },
+                    )
+                    .await;
                 }
             });
         }
@@ -1154,15 +1190,25 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    let _ = health_state.health.circuit_snapshots();
-                    // Reap stale health entries/circuits (client-
-                    // minted passthrough names) on the timer, so
-                    // reaping does not depend on request traffic
-                    // triggering the amortized sweep. Full scan of
-                    // both maps every 15s; entries are small and
-                    // the maps are config-plus-recent-names sized
-                    // once pruning runs.
-                    health_state.health.prune();
+                    // Panic containment (dropped handle): a panic
+                    // here must not silently stop circuit
+                    // maintenance; contain_panic logs it and the
+                    // next tick retries.
+                    let _ = vibe_router_providers::contain_panic(
+                        "health maintenance",
+                        async {
+                            let _ = health_state.health.circuit_snapshots();
+                            // Reap stale health entries/circuits (client-
+                            // minted passthrough names) on the timer, so
+                            // reaping does not depend on request traffic
+                            // triggering the amortized sweep. Full scan of
+                            // both maps every 15s; entries are small and
+                            // the maps are config-plus-recent-names sized
+                            // once pruning runs.
+                            health_state.health.prune();
+                        },
+                    )
+                    .await;
                 }
             });
         }
@@ -1185,7 +1231,14 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    stats_state.refresh_measured_stats().await;
+                    // Panic containment (dropped handle): a panic
+                    // must not silently stop the stats feed;
+                    // contain_panic logs it, next tick retries.
+                    let _ = vibe_router_providers::contain_panic(
+                        "measured-stats refresh",
+                        stats_state.refresh_measured_stats(),
+                    )
+                    .await;
                 }
             });
         }
@@ -1197,31 +1250,24 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             let disc_state = state.clone();
             tokio::spawn(async move {
                 let mut tracked = std::collections::HashSet::new();
-                // Purge the prompt cache only when discovery actually
-                // changed routing identity (node appeared/vanished/
-                // moved) — not on every 15s rescan.
-                let before = disc_state.registry.identity_fingerprint();
-                vibe_router_providers::discovery::scan_and_reconcile(
-                    &disc_state.registry,
-                    &mut tracked,
+                // Panic containment (dropped handle): a panic in
+                // the initial pass or any rescan must not
+                // silently stop discovery; contain_panic logs it
+                // and the next pass reconciles from `tracked`.
+                let _ = vibe_router_providers::contain_panic(
+                    "local discovery",
+                    discovery_pass(&disc_state, &mut tracked),
                 )
                 .await;
-                disc_state.purge_cache_on_identity_change(&before);
-                // Discovered declarations may state prices; pricing
-                // must see them.
-                disc_state.refresh_declared_rates();
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    let before = disc_state.registry.identity_fingerprint();
-                    vibe_router_providers::discovery::scan_and_reconcile(
-                        &disc_state.registry,
-                        &mut tracked,
+                    let _ = vibe_router_providers::contain_panic(
+                        "local discovery",
+                        discovery_pass(&disc_state, &mut tracked),
                     )
                     .await;
-                    disc_state.purge_cache_on_identity_change(&before);
-                    disc_state.refresh_declared_rates();
                 }
             });
         }
@@ -1233,66 +1279,106 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             let cat_state = state.clone();
             let interval = cfg.server.remote_catalog_interval_secs.max(30);
             tokio::spawn(async move {
-                // No redirects: a 3xx from the feed host must not
-                // bounce the sync to an unvetted URL (sync error +
-                // backoff instead).
-                let client = vibe_router_providers::default_client();
+                let mut client: Option<reqwest::Client> = None;
                 let mut tracked = vibe_router_providers::CatalogTracked::default();
                 let mut consecutive_failures: u32 = 0;
-                // Replay the persisted snapshot before the first
-                // fetch, so a restart serves the catalog it already
-                // had instead of starting nearly empty while the
-                // feed mirror is down. Only a snapshot saved from
-                // this exact feed URL replays: repointing the feed
-                // must not resurrect the old feed's providers, and
-                // its watermark must not reject the new feed.
-                let mut saved_payload_hash =
-                    replay_catalog_snapshot(&cat_state, &url, &mut tracked).await;
+                let mut saved_payload_hash: Option<u64> = None;
+                let mut replayed = false;
                 loop {
-                    // Purge the prompt cache only when the sync
-                    // changed routing identity — not on every tick.
-                    let before = cat_state.registry.identity_fingerprint();
-                    match vibe_router_providers::catalog::sync_remote_catalog(
-                        &client,
-                        &cat_state.registry,
-                        &url,
-                        &mut tracked,
-                    )
-                    .await
-                    {
-                        Ok(n) => {
-                            cat_state.purge_cache_on_identity_change(&before);
-                            // Catalog declarations may state prices;
-                            // pricing must see them.
-                            cat_state.refresh_declared_rates();
-                            save_catalog_snapshot_if_changed(
-                                &cat_state,
-                                &url,
-                                &tracked,
-                                &mut saved_payload_hash,
-                            )
-                            .await;
-                            if consecutive_failures > 0 {
-                                tracing::info!(
-                                    "remote catalog synced after {consecutive_failures} failed attempt(s): {n} providers"
-                                );
-                            } else {
-                                tracing::debug!("remote catalog synced: {n} providers");
+                    // Panic containment (dropped handle) over the
+                    // WHOLE iteration — client construction, the
+                    // one-time snapshot replay, the sync, and the
+                    // Ok-arm purge/rates/save. The sync/replay
+                    // futures contain their own panics, but the
+                    // code around them did not: a panic there
+                    // unwound this task and catalog sync silently
+                    // stopped. contain_panic logs it; counting it
+                    // as a failed attempt below gives the same
+                    // backoff as a sync error, and a panicked
+                    // replay (replayed still false) retries next
+                    // iteration instead of being skipped forever.
+                    let contained = vibe_router_providers::contain_panic(
+                        "remote catalog loop",
+                        async {
+                            if !replayed {
+                                // Replay the persisted snapshot
+                                // before the first fetch, so a
+                                // restart serves the catalog it
+                                // already had instead of starting
+                                // nearly empty while the feed mirror
+                                // is down. Only a snapshot saved
+                                // from this exact feed URL replays:
+                                // repointing the feed must not
+                                // resurrect the old feed's
+                                // providers, and its watermark must
+                                // not reject the new feed.
+                                saved_payload_hash =
+                                    replay_catalog_snapshot(&cat_state, &url, &mut tracked)
+                                        .await;
+                                replayed = true;
                             }
-                            consecutive_failures = 0;
-                        }
-                        Err(e) => {
-                            consecutive_failures += 1;
-                            // Retry soon (30s backoff) instead of
-                            // waiting the full interval: a mirror
-                            // that was not up at startup used to
-                            // leave the registry nearly empty for
-                            // 900s (live incident).
-                            tracing::warn!(
-                                "remote catalog sync failed (attempt {consecutive_failures}, retrying in {:?}): {e}",
-                                catalog_sync_delay(interval, consecutive_failures)
-                            );
-                        }
+                            // No redirects: a 3xx from the feed
+                            // host must not bounce the sync to an
+                            // unvetted URL (sync error + backoff
+                            // instead). Built lazily inside the
+                            // containment so its expect cannot kill
+                            // the task before the first iteration.
+                            let client = client
+                                .get_or_insert_with(vibe_router_providers::default_client);
+                            // Purge the prompt cache only when the
+                            // sync changed routing identity — not
+                            // on every tick.
+                            let before = cat_state.registry.identity_fingerprint();
+                            match vibe_router_providers::catalog::sync_remote_catalog(
+                                client,
+                                &cat_state.registry,
+                                &url,
+                                &mut tracked,
+                            )
+                            .await
+                            {
+                                Ok(n) => {
+                                    cat_state.purge_cache_on_identity_change(&before);
+                                    // Catalog declarations may state
+                                    // prices; pricing must see them.
+                                    cat_state.refresh_declared_rates();
+                                    save_catalog_snapshot_if_changed(
+                                        &cat_state,
+                                        &url,
+                                        &tracked,
+                                        &mut saved_payload_hash,
+                                    )
+                                    .await;
+                                    if consecutive_failures > 0 {
+                                        tracing::info!(
+                                            "remote catalog synced after {consecutive_failures} failed attempt(s): {n} providers"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            "remote catalog synced: {n} providers"
+                                        );
+                                    }
+                                    consecutive_failures = 0;
+                                }
+                                Err(e) => {
+                                    consecutive_failures += 1;
+                                    // Retry soon (30s backoff)
+                                    // instead of waiting the full
+                                    // interval: a mirror that was
+                                    // not up at startup used to leave
+                                    // the registry nearly empty for
+                                    // 900s (live incident).
+                                    tracing::warn!(
+                                        "remote catalog sync failed (attempt {consecutive_failures}, retrying in {:?}): {e}",
+                                        catalog_sync_delay(interval, consecutive_failures)
+                                    );
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                    if contained.is_err() {
+                        consecutive_failures += 1;
                     }
                     tokio::time::sleep(catalog_sync_delay(interval, consecutive_failures)).await;
                 }

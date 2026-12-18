@@ -1207,66 +1207,17 @@ fn is_anonymous_catalog_shape(p: &ConfigProvider) -> bool {
 
 /// Run one catalog sync/replay future, converting a panic into
 /// the `Err` the serve loop already handles (log + backoff +
-/// retry). There is no in-flight flag to wedge — the loop is
-/// sequential in one spawned task — but without containment a
-/// panic unwinds that task and sync silently stops forever,
-/// which is the same failure with no flag involved. The RAII
-/// registry batch guard still drops during unwinding, publishing
-/// whatever layers were already mutated; the next sync
-/// reconciles from the tracked state as usual, and parking_lot
-/// locks do not poison. `AssertUnwindSafe` is justified on
-/// exactly those grounds: shared state stays internally
-/// consistent, only possibly one reconcile behind.
+/// retry). Delegates to [`crate::contain_panic`], which carries
+/// the `AssertUnwindSafe` justification; the catalog-specific
+/// part is only the error suffix — the previous snapshot stands
+/// and the next sync reconciles from the tracked state.
 pub(crate) async fn contain_sync_panic<F>(fut: F) -> Result<usize, String>
 where
     F: std::future::Future<Output = Result<usize, String>>,
 {
-    match CatchUnwindFuture::new(fut).await {
+    match crate::contain_panic("catalog sync", fut).await {
         Ok(result) => result,
-        Err(payload) => {
-            let detail = payload
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic payload".to_string());
-            tracing::error!(
-                panic = %detail,
-                "catalog sync panicked; contained as a sync error so the serve loop retries"
-            );
-            Err(format!(
-                "catalog sync panicked ({detail}); keeping previous snapshot"
-            ))
-        }
-    }
-}
-
-/// Hand-rolled `catch_unwind` for one future (the futures-util
-/// equivalent needs its `std` feature, which this workspace does
-/// not enable): a panic while polling is caught and returned as
-/// the payload instead of unwinding the caller.
-struct CatchUnwindFuture<F> {
-    fut: std::pin::Pin<Box<F>>,
-}
-
-impl<F> CatchUnwindFuture<F> {
-    fn new(fut: F) -> Self {
-        Self { fut: Box::pin(fut) }
-    }
-}
-
-impl<F: std::future::Future> std::future::Future for CatchUnwindFuture<F> {
-    type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.fut.as_mut().poll(cx)))
-        {
-            Ok(std::task::Poll::Ready(output)) => std::task::Poll::Ready(Ok(output)),
-            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
-            Err(payload) => std::task::Poll::Ready(Err(payload)),
-        }
+        Err(e) => Err(format!("{e}; keeping previous snapshot")),
     }
 }
 

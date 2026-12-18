@@ -44,6 +44,9 @@ pub use proxy::{
 pub mod discovery;
 pub use discovery::{discover, reconcile, scan_and_reconcile, DiscoveredNode, DiscoveryConfig};
 
+pub mod contain;
+pub use contain::contain_panic;
+
 pub mod catalog;
 pub use catalog::{
     apply_catalog_snapshot, sync_remote_catalog, CatalogModel, CatalogProvider,

@@ -446,6 +446,39 @@ impl Drop for WriterAliveGuard {
     }
 }
 
+/// Run one synchronous writer body, converting a panic into an
+/// `Err` naming `label` and the payload, logged at error level.
+/// The writer thread has no supervisor: an unwinding panic used
+/// to kill it, flip [`WriterAliveGuard`] to dead, and every later
+/// row queued behind a writer nobody respawned. Containing per
+/// message/prune keeps the loop (and the alive flag) running; the
+/// caller records the drop for a lost row.
+///
+/// `AssertUnwindSafe` is justified because the connection mutex
+/// is parking_lot (no poisoning), any in-flight transaction
+/// guard drops during unwinding and rolls back, and the next
+/// message starts from the same committed state as after an
+/// ordinary insert error. Relies on the workspace not setting
+/// `panic = "abort"`.
+fn contain_writer_panic<T>(label: &str, body: impl FnOnce() -> T) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(value) => Ok(value),
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic payload".to_string());
+            tracing::error!(
+                task = label,
+                panic = %detail,
+                "{label} panicked; contained so the sqlite writer keeps draining its queue"
+            );
+            Err(detail)
+        }
+    }
+}
+
 pub struct SqliteStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
     tx: mpsc::Sender<Message>,
@@ -2167,6 +2200,11 @@ impl ReadOnlyStore {
 /// the portable dirty flag exact — and bounded by
 /// [`WRITER_RETRY_DELAYS`] and the writer prune batch cap.
 ///
+/// Every synchronous body (insert attempt, flush, prune) runs
+/// under [`contain_writer_panic`]: a panic drops at most that
+/// row/prune instead of killing the thread and flipping the
+/// alive guard dead with nobody to respawn it.
+///
 /// A failing insert is retried with bounded backoff
 /// ([`WRITER_RETRY_DELAYS`]); a row that still cannot commit is
 /// recorded in [`WriterHealth`] (counter + error log + error on
@@ -2212,20 +2250,37 @@ fn spawn_writer(
                             // Bounded retry: each attempt already
                             // waits out the busy timeout inside
                             // SQLite; the sleeps between attempts
-                            // hold no lock.
-                            let mut attempt = write_usage(&conn, &dirty, &record);
+                            // hold no lock. Each attempt is
+                            // panic-contained: a panicking insert
+                            // drops this row (recorded below, never
+                            // retried — a deterministic panic would
+                            // just repeat) instead of killing the
+                            // writer thread.
+                            let mut attempt = contain_writer_panic("usage insert", || {
+                                write_usage(&conn, &dirty, &record)
+                            });
                             for delay in WRITER_RETRY_DELAYS {
-                                if attempt.is_ok() {
+                                if !matches!(attempt, Ok(Err(_))) {
                                     break;
                                 }
                                 tokio::time::sleep(delay).await;
-                                attempt = write_usage(&conn, &dirty, &record);
+                                attempt = contain_writer_panic("usage insert", || {
+                                    write_usage(&conn, &dirty, &record)
+                                });
                             }
-                            if let Err(e) = attempt {
-                                health.record_drop(format!(
-                                    "usage insert failed after {} attempts: {e}",
-                                    WRITER_RETRY_DELAYS.len() + 1
-                                ));
+                            match attempt {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    health.record_drop(format!(
+                                        "usage insert failed after {} attempts: {e}",
+                                        WRITER_RETRY_DELAYS.len() + 1
+                                    ));
+                                }
+                                Err(detail) => {
+                                    health.record_drop(format!(
+                                        "usage insert panicked ({detail}); row dropped, writer continues"
+                                    ));
+                                }
                             }
                             inserts_since_prune += 1;
                             if inserts_since_prune < PRUNE_EVERY_INSERTS {
@@ -2234,12 +2289,21 @@ fn spawn_writer(
                         }
                         Some(Message::Flush(reply)) => {
                             // Report any drop since the previous
-                            // flush exactly once, here.
-                            let result = match health.take_pending_error() {
-                                Some(reason) => Err(BackendError::Unavailable(reason)),
-                                None => Ok(()),
-                            };
-                            let _ = reply.send(result);
+                            // flush exactly once, here. Contained
+                            // like every writer body: on panic the
+                            // reply sender drops, which the flush
+                            // caller already surfaces as "writer
+                            // stopped" for that flush, and the loop
+                            // keeps draining.
+                            let _ = contain_writer_panic("writer flush", || {
+                                let result = match health.take_pending_error() {
+                                    Some(reason) => {
+                                        Err(BackendError::Unavailable(reason))
+                                    }
+                                    None => Ok(()),
+                                };
+                                let _ = reply.send(result);
+                            });
                             continue;
                         }
                         None => {}
@@ -2247,21 +2311,30 @@ fn spawn_writer(
                     // Hourly tick, or the insert threshold was reached.
                     inserts_since_prune = 0;
                     next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
-                    match prune_expired_usage(
-                        &conn,
-                        &dirty,
-                        retention_days.load(Ordering::Relaxed),
-                        now_secs(),
-                        PRUNE_WRITER_MAX_BATCHES,
-                    ) {
-                        Ok(report) if report.pruned_rows > 0 => {
+                    // Contained like the message bodies: a
+                    // panicking prune is logged (by the helper)
+                    // and retried next interval; it is not a
+                    // dropped accepted row, so no record_drop.
+                    match contain_writer_panic("usage retention prune", || {
+                        prune_expired_usage(
+                            &conn,
+                            &dirty,
+                            retention_days.load(Ordering::Relaxed),
+                            now_secs(),
+                            PRUNE_WRITER_MAX_BATCHES,
+                        )
+                    }) {
+                        Ok(Ok(report)) if report.pruned_rows > 0 => {
                             tracing::info!(
                                 pruned_rows = report.pruned_rows,
                                 "folded expired usage rows into the rollup"
                             );
                         }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("usage retention prune failed: {e}"),
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!("usage retention prune failed: {e}")
+                        }
+                        Err(_) => {}
                     }
                 }
             });
@@ -4189,6 +4262,12 @@ fn write_usage(
     dirty: &AtomicBool,
     record: &UsageRecord,
 ) -> BackendResult<()> {
+    // Test-only panic injection for the writer-containment
+    // regression test; compiled out of shipped builds.
+    #[cfg(test)]
+    if record.requested_model == "__vibe_test_panic__" {
+        panic!("injected writer panic (test hook)");
+    }
     let c = conn.lock();
     c.execute(
         "INSERT INTO usage (ts, requested_model, served_model, provider, combo, status,
@@ -7833,5 +7912,38 @@ mod tests {
         }
         assert_eq!(store.totals().unwrap().requests, 5_001);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn writer_survives_panicking_insert_and_keeps_writing() {
+        // A panic inside one insert used to unwind the writer
+        // thread: alive flipped false, nothing respawned it, and
+        // every later row queued behind a dead writer. Now the
+        // panicking row is a recorded drop (surfaced by flush,
+        // exactly like an insert failure past retries) and the
+        // writer keeps draining.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.append(record("__vibe_test_panic__"));
+        let flush = store.flush().await;
+        assert!(
+            flush.is_err(),
+            "panicked row must surface as a drop, got {flush:?}"
+        );
+        assert_eq!(store.dropped_usage_rows(), 1);
+        assert!(
+            store.check_writer_alive().is_ok(),
+            "writer must still be alive after containing the panic"
+        );
+        // Later rows land normally.
+        store.append(record("chain"));
+        store.flush().await.unwrap();
+        let rows = store.recent(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].record.requested_model, "chain");
+        assert_eq!(
+            store.dropped_usage_rows(),
+            1,
+            "counter is cumulative even after the error was reported"
+        );
     }
 }
