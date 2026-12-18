@@ -1155,6 +1155,17 @@ pub async fn anthropic_messages(
         routed_body["_vibe_anthropic_beta"] = Value::String(beta.to_string());
     }
 
+    // Requested stop strings, for reporting a matched
+    // stop_sequence back to Anthropic clients.
+    let requested_stops: Vec<String> = match routed_body.get("stop") {
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(many)) => many
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
+
     let cache_generation = state.cache.generation();
     let cache_key = if !streaming && state.cache_enabled() && !bypass_cache {
         request_cache_key(&state, &effective_model, &requested_model, &routed_body)
@@ -1169,8 +1180,11 @@ pub async fn anthropic_messages(
             // Cached bodies are stored serialized; parse for translation.
             let hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
-            let anthropic_resp =
-                vibe_router_translate::openai_to_anthropic_response(&hit_body, &requested_model);
+            let anthropic_resp = vibe_router_translate::openai_to_anthropic_response_with_stops(
+                &hit_body,
+                &requested_model,
+                &requested_stops,
+            );
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             return resp;
@@ -1223,6 +1237,7 @@ pub async fn anthropic_messages(
                             state,
                             task,
                             requested_model,
+                            requested_stops,
                             role,
                             started,
                             permit,
@@ -1283,10 +1298,12 @@ pub async fn anthropic_messages(
                         .health
                         .record_provider_latency(&provider, started.elapsed().as_millis() as u64);
 
-                    let anthropic_resp = vibe_router_translate::openai_to_anthropic_response(
-                        &final_openai,
-                        &requested_model,
-                    );
+                    let anthropic_resp =
+                        vibe_router_translate::openai_to_anthropic_response_with_stops(
+                            &final_openai,
+                            &requested_model,
+                            &requested_stops,
+                        );
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
@@ -1801,6 +1818,7 @@ fn anthropic_committed_stream(
     state: Arc<AppState>,
     mut task: RouteTask,
     requested_model: String,
+    requested_stops: Vec<String>,
     role: Option<String>,
     started: Instant,
     permit: ConcurrencyPermit,
@@ -1882,10 +1900,12 @@ fn anthropic_committed_stream(
                         let usage = routed
                             .usage
                             .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
-                        let anthropic_resp = vibe_router_translate::openai_to_anthropic_response(
-                            &final_openai,
-                            &requested_model,
-                        );
+                        let anthropic_resp =
+                            vibe_router_translate::openai_to_anthropic_response_with_stops(
+                                &final_openai,
+                                &requested_model,
+                                &requested_stops,
+                            );
                         for ev in vibe_router_translate::anthropic_response_to_stream_events(
                             &anthropic_resp,
                         ) {

@@ -1058,8 +1058,8 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
     if let Some(seq) = anthropic.get("stop_sequence").and_then(Value::as_str) {
         choice["stop_sequence"] = json!(seq);
     }
-    if stop_reason == "pause_turn" {
-        choice["stop_reason"] = json!("pause_turn");
+    if stop_reason == "pause_turn" || stop_reason == "model_context_window_exceeded" {
+        choice["stop_reason"] = json!(stop_reason);
     }
 
     let mut response = json!({
@@ -1099,6 +1099,7 @@ pub struct AnthropicToOpenAiStream {
     saw_tool_use: bool,
     stop_sequence: Option<String>,
     pause_turn: bool,
+    context_window_exceeded: bool,
     input_tokens: u64,
     output_tokens: u64,
     cache_read: u64,
@@ -1137,6 +1138,9 @@ impl AnthropicToOpenAiStream {
             }
             if self.pause_turn {
                 choice["stop_reason"] = json!("pause_turn");
+            }
+            if self.context_window_exceeded {
+                choice["stop_reason"] = json!("model_context_window_exceeded");
             }
         }
         json!({
@@ -1452,6 +1456,7 @@ impl AnthropicToOpenAiStream {
                             _ => "stop".to_string(),
                         };
                         self.pause_turn = sr == "pause_turn";
+                        self.context_window_exceeded = sr == "model_context_window_exceeded";
                     }
                     if let Some(seq) = delta.get("stop_sequence").and_then(Value::as_str) {
                         self.stop_sequence = Some(seq.to_string());

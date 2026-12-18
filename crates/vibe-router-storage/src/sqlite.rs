@@ -1538,13 +1538,13 @@ impl SqliteStore {
         let mut exact: HashMap<String, Vec<u64>> = HashMap::new();
         if total_success_samples > 0 && total_success_samples <= EXACT_LATENCY_MAX_ROWS {
             let mut stmt = conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT requested_model, served_model, provider, latency_ms
                      FROM usage
                      WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
-                       AND (error_code IS NULL OR error_code != 'daily_budget_exceeded')
-                       AND status BETWEEN 200 AND 299",
-                )
+                       AND (error_code IS NULL OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))
+                       AND status BETWEEN 200 AND 299"
+                ))
                 .map_err(|e| BackendError::Query(e.to_string()))?;
             let mapped = stmt
                 .query_map([cutoff, now], |r| {
@@ -3163,6 +3163,14 @@ fn served_aggregate_key(provider: &str, served: String) -> String {
 /// buckets. `?1` is the window cutoff and `?2` is now (the
 /// window end: future-dated rows are excluded), bound once
 /// and reused by both UNION arms.
+/// Error codes for outcomes the model never caused: client
+/// disconnects, local budget/overload gates, unknown-model and
+/// malformed-request rejections. Excluded from measured model
+/// aggregates so they cannot demote a model in assignment or
+/// ordering. Upstream failures (incl. upstream 429) still count.
+const NON_UPSTREAM_ERROR_CODES: &str =
+    "'client_disconnected','daily_budget_exceeded','model_not_found','overloaded','invalid_request'";
+
 fn model_aggregates_sql() -> String {
     let hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
         .map(|bucket| {
@@ -3176,7 +3184,8 @@ fn model_aggregates_sql() -> String {
         .join(", ");
     // The qualifying rows with their served key derived once;
     // used by both UNION arms.
-    let keyed = "SELECT requested_model, status, latency_ms,
+    let keyed = format!(
+        "SELECT requested_model, status, latency_ms,
                         CASE WHEN provider = ''
                                   OR substr(served_model, 1, length(provider) + 1)
                                      = provider || '/'
@@ -3186,7 +3195,8 @@ fn model_aggregates_sql() -> String {
                  FROM usage
                  WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
                    AND (error_code IS NULL
-                        OR error_code != 'daily_budget_exceeded')";
+                        OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))"
+    );
     format!(
         "SELECT k, COUNT(*),
                 COALESCE(total(status BETWEEN 200 AND 299), 0), {hist}
@@ -5640,6 +5650,15 @@ mod tests {
             0,
             Some("daily_budget_exceeded"),
         );
+        // Non-upstream outcomes never count as model failures.
+        for (status, code) in [
+            (499, "client_disconnected"),
+            (404, "model_not_found"),
+            (503, "overloaded"),
+            (400, "invalid_request"),
+        ] {
+            insert("p1/m1", "p1/m1", "p1", status, 1, 0, Some(code));
+        }
 
         let aggregates = store
             .get_model_usage_aggregates(Duration::from_secs(24 * 60 * 60))

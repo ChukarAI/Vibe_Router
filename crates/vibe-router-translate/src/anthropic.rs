@@ -923,6 +923,20 @@ fn translate_tool_choice(choice: &Value) -> Option<Value> {
 /// — then refusal/content-filter, then a real tool call, then a stop
 /// sequence, then `end_turn`.
 pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
+    openai_to_anthropic_response_with_stops(openai, model_name, &[])
+}
+
+/// As above, with the request's stop sequences: some upstreams
+/// report the matched stop only by leaving it at the content
+/// tail (or as vLLM-style `matched_stop`). When finish_reason is
+/// `stop` and the text ends with a requested stop string, report
+/// `stop_reason: "stop_sequence"` with that string — evidence,
+/// never a guess among candidates.
+pub fn openai_to_anthropic_response_with_stops(
+    openai: &Value,
+    model_name: &str,
+    requested_stops: &[String],
+) -> Value {
     let id = openai
         .get("id")
         .and_then(Value::as_str)
@@ -936,10 +950,18 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
         .unwrap_or("stop");
-    let stop_sequence = choice
-        .and_then(|c| c.get("stop_sequence"))
+    let mut stop_sequence = choice
+        .and_then(|c| c.get("stop_sequence").or_else(|| c.get("matched_stop")))
         .and_then(Value::as_str)
         .map(str::to_string);
+    if stop_sequence.is_none() && finish_reason == "stop" && !requested_stops.is_empty() {
+        let text = message_text(&message);
+        stop_sequence = requested_stops
+            .iter()
+            .filter(|s| !s.is_empty() && text.ends_with(s.as_str()))
+            .max_by_key(|s| s.len())
+            .cloned();
+    }
 
     let mut content_blocks = Vec::new();
 
@@ -1068,7 +1090,13 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
         .and_then(|c| c.get("stop_reason"))
         .and_then(Value::as_str)
         == Some("pause_turn");
-    let stop_reason = if finish_reason == "length" {
+    let context_window_exceeded = choice
+        .and_then(|c| c.get("stop_reason"))
+        .and_then(Value::as_str)
+        == Some("model_context_window_exceeded");
+    let stop_reason = if context_window_exceeded {
+        "model_context_window_exceeded"
+    } else if finish_reason == "length" {
         "max_tokens"
     } else if finish_reason == "content_filter" || !refusal.is_empty() {
         "refusal"
@@ -2396,6 +2424,30 @@ mod tests {
         let content = out["messages"][0]["content"].as_array().unwrap();
         assert_eq!(content[1]["type"], "image_url");
         assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn response_reports_matched_stop_sequence_from_tail() {
+        let resp = json!({
+            "id": "c1",
+            "choices": [{"message": {"role": "assistant", "content": "done\nSTOP"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        });
+        let stops = vec!["STOP".to_string(), "HALT".to_string()];
+        let out = openai_to_anthropic_response_with_stops(&resp, "m", &stops);
+        assert_eq!(out["stop_reason"], "stop_sequence", "{out}");
+        assert_eq!(out["stop_sequence"], "STOP", "{out}");
+        // No tail evidence: never guess among candidates.
+        let resp2 = json!({
+            "id": "c1",
+            "choices": [{"message": {"role": "assistant", "content": "done"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        });
+        let out2 = openai_to_anthropic_response_with_stops(&resp2, "m", &stops);
+        assert_eq!(out2["stop_reason"], "end_turn", "{out2}");
+        assert!(out2["stop_sequence"].is_null(), "{out2}");
     }
 
     #[test]
