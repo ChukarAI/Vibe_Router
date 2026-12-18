@@ -44,6 +44,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_core::{
+    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, openai_body_usable,
     Auth, ContactSignal, Fallback, HeaderScheme, Outcome, SecretRef, StreamEvent, TransportError,
     TransportErrorKind, UpstreamClient, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
@@ -638,19 +639,12 @@ impl HttpUpstream {
             // a 200 (and, for Anthropic providers, fabricated an empty
             // completion out of garbage) — and the server even cached it.
             // Surfacing a 502 instead lets the driver fail over.
-            let shape_ok = if format == WireFormat::Anthropic {
-                // A bare object is not a message: a 200 `{}` or
-                // `{"type":"error",...}` used to pass `is_object()`
-                // and become a fabricated empty completion booked
-                // as success. Require the message shape the
-                // converter actually reads.
-                body.get("type").and_then(|t| t.as_str()) == Some("message")
-                    || body.get("content").is_some_and(|c| c.is_array())
-            } else {
-                body.get("choices")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|a| !a.is_empty())
-            };
+            // Envelope is not a completion: `{"choices":[{}]}` and
+            // `{"type":"message","content":[]}` used to pass a
+            // shape-only gate and become fabricated empty successes
+            // (booked 200, cached, synthesized into empty Anthropic
+            // messages). Require usable payload (core predicate).
+            let shape_ok = usable_json_completion(format, &body);
             if !shape_ok {
                 return (
                     UpstreamResponse::Json {
@@ -810,14 +804,7 @@ impl HttpUpstream {
                 Ok(v) => v,
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
             };
-            let shape_ok = if format == WireFormat::Anthropic {
-                body.get("type").and_then(|t| t.as_str()) == Some("message")
-                    || body.get("content").is_some_and(|c| c.is_array())
-            } else {
-                body.get("choices")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|a| !a.is_empty())
-            };
+            let shape_ok = usable_json_completion(format, &body);
             if !shape_ok {
                 return (
                     UpstreamResponse::Json {
@@ -894,6 +881,20 @@ impl HttpUpstream {
             completion,
         ));
         (UpstreamResponse::Stream { status, events: rx }, observed)
+    }
+}
+
+/// A 2xx JSON body is a usable completion only when it carries
+/// payload (core's usable-payload predicate): an OpenAI choice
+/// with real content/tool data, or an Anthropic content array
+/// with a usable block. Shared by the non-streaming path and the
+/// stream-request-answered-with-JSON path so the two gates cannot
+/// drift.
+fn usable_json_completion(format: WireFormat, body: &serde_json::Value) -> bool {
+    if format == WireFormat::Anthropic {
+        anthropic_body_usable(body)
+    } else {
+        openai_body_usable(body)
     }
 }
 
@@ -1463,16 +1464,25 @@ async fn pump_stream(
 /// a dead provider looked perfectly healthy and kept winning
 /// failover. The verdict now requires evidence:
 ///   * an in-stream error event is a failure, whatever follows;
-///   * zero content chunks and no terminal marker
-///     (`[DONE]` / `message_stop`) is a failure;
-///   * some content chunks then EOF without a terminal marker is
+///   * zero *usable* payload chunks is a failure, terminal marker
+///     (`[DONE]` / `message_stop`) or not — envelope is not
+///     content: `{"choices":[{}]}`, an empty/role delta, a bare
+///     `finish_reason`, a garbage `content_block_delta`, and a
+///     nameless tool block all delivered no completion, and a
+///     model that truly returns only a finish reason with empty
+///     content is a failure by the same rule (the terminal-only
+///     precedent), not a clean empty success;
+///   * some usable chunks then EOF without a terminal marker is
 ///     `Done`: several OpenAI-shaped providers simply close after
 ///     the last chunk, and punishing that would cool healthy
 ///     providers for a wire quirk. The client already has the
-///     content either way.
+///     content either way. Stray malformed chunks beside real
+///     content are tolerated the same way — counted for logging,
+///     never fatal on their own.
 #[derive(Default)]
 struct StreamVerdict {
-    content_chunks: usize,
+    usable_chunks: usize,
+    malformed_chunks: usize,
     saw_terminal: bool,
     saw_error: bool,
 }
@@ -1486,6 +1496,9 @@ impl StreamVerdict {
             // — parsed, never substring-matched, so a `message_stop`
             // mentioned inside a text delta cannot end the stream.
             let payload: Option<serde_json::Value> = serde_json::from_str(data).ok();
+            if payload.is_none() {
+                self.malformed_chunks += 1;
+            }
             let payload_type = payload
                 .as_ref()
                 .and_then(|v| v.get("type"))
@@ -1500,52 +1513,71 @@ impl StreamVerdict {
                 Some("message_stop") => self.saw_terminal = true,
                 Some("error") => self.saw_error = true,
                 Some("content_block_delta") => {
-                    self.content_chunks += 1;
+                    // Only a delta carrying actual payload counts:
+                    // a garbage/empty delta used to book a shapeless
+                    // stream as a health success with a clean empty
+                    // Anthropic message and a 200 usage row.
+                    let usable = payload
+                        .as_ref()
+                        .and_then(|v| v.get("delta"))
+                        .is_some_and(anthropic_delta_usable);
+                    if usable {
+                        self.usable_chunks += 1;
+                    } else {
+                        self.malformed_chunks += 1;
+                    }
                 }
                 Some("content_block_start") => {
-                    // A tool_use block with no deltas after it (the
-                    // whole input in the block start, then EOF) is a
-                    // completion, as is a text/thinking block that
-                    // starts with content. An empty text block start
-                    // alone is not.
-                    let block = payload.as_ref().and_then(|v| v.get("content_block"));
-                    let block_type = block
-                        .and_then(|b| b.get("type"))
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("");
-                    let has_initial = ["text", "thinking"].iter().any(|field| {
-                        block
-                            .and_then(|b| b.get(field))
-                            .and_then(|t| t.as_str())
-                            .is_some_and(|t| !t.is_empty())
-                    });
-                    if matches!(
-                        block_type,
-                        "tool_use" | "server_tool_use" | "redacted_thinking"
-                    ) || has_initial
+                    // A block start counts only when the block
+                    // itself carries payload: a named tool_use (the
+                    // whole input may ride the start, with no deltas
+                    // after it), redacted thinking with data, a
+                    // server-tool block, or text/thinking that starts
+                    // non-empty. A nameless tool block or an empty
+                    // text header alone is not a completion.
+                    let usable = payload
+                        .as_ref()
+                        .and_then(|v| v.get("content_block"))
+                        .is_some_and(anthropic_block_usable);
+                    if usable {
+                        self.usable_chunks += 1;
+                    } else if payload
+                        .as_ref()
+                        .and_then(|v| v.get("content_block"))
+                        .is_none()
                     {
-                        self.content_chunks += 1;
+                        self.malformed_chunks += 1;
                     }
                 }
                 _ => {}
             }
         } else if data.trim() == "[DONE]" {
             self.saw_terminal = true;
-        } else if is_error_payload(data) {
-            self.saw_error = true;
-        } else if is_content_payload(data) {
-            self.content_chunks += 1;
+        } else {
+            match serde_json::from_str::<serde_json::Value>(data) {
+                Ok(v) => {
+                    if v.get("error").is_some_and(|e| !e.is_null()) {
+                        self.saw_error = true;
+                    } else if openai_body_usable(&v) {
+                        self.usable_chunks += 1;
+                    }
+                }
+                Err(_) => self.malformed_chunks += 1,
+            }
         }
-        // Anything else (ping/keepalive/comment-shaped payloads) is
-        // neither content nor terminal: a stream of only those is a
+        // Anything else (ping/keepalive/comment-shaped payloads,
+        // role/empty/finish-only chunks, usage-only chunks) is
+        // neither usable nor terminal: a stream of only those is a
         // dead provider, not a success.
     }
 
     fn is_failure(&self) -> bool {
-        // Zero content is failure even with a terminal marker: a bare
-        // `[DONE]` / `message_stop` stream delivered no completion, and
-        // booking it as success poisons health and the stream cache.
-        self.saw_error || self.content_chunks == 0
+        // Zero usable payload is failure even with a terminal
+        // marker: a bare `[DONE]` / `message_stop` stream — or one
+        // padded with shapeless chunks — delivered no completion,
+        // and booking it as success poisons health and the stream
+        // cache.
+        self.saw_error || self.usable_chunks == 0
     }
 }
 
@@ -1569,21 +1601,6 @@ fn anthropic_event_kind(event: Option<&str>, data: &str) -> Option<String> {
 
 /// An OpenAI-shaped in-stream error event: a JSON object whose
 /// top-level `error` is present and non-null.
-/// An OpenAI-shaped content chunk: a JSON object with a non-empty
-/// `choices` array (delta content, tool calls, or a finish reason all
-/// ride there). Usage-only final chunks have empty choices and do not
-/// count as content on their own.
-fn is_content_payload(data: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(data)
-        .ok()
-        .and_then(|v| {
-            v.get("choices")
-                .and_then(|c| c.as_array())
-                .map(|a| !a.is_empty())
-        })
-        .unwrap_or(false)
-}
-
 fn is_error_payload(data: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(data)
         .ok()
@@ -1657,6 +1674,26 @@ async fn pump_stream_inner(
             verdict.observe(format, ev.event.as_deref(), &ev.data);
             if format == WireFormat::Anthropic {
                 let kind = anthropic_event_kind(ev.event.as_deref(), &ev.data);
+                if kind.as_deref() == Some("message_stop") && verdict.is_failure() {
+                    // Terminal with no usable payload (bare
+                    // message_start+message_stop, or only shapeless
+                    // deltas): the client must get an error, not the
+                    // converted finish/usage chunks + [DONE] + Done
+                    // that used to present an empty success (and a
+                    // 200 usage row) while health booked a failure.
+                    // The converted terminal chunks are not forwarded.
+                    tracing::warn!(
+                        malformed_chunks = verdict.malformed_chunks,
+                        "anthropic stream ended without any usable content"
+                    );
+                    send_terminal(
+                        &tx,
+                        StreamEvent::Error("upstream stream ended without any content".to_string()),
+                        deadline,
+                    )
+                    .await;
+                    return PumpOutcome::Failed { timeout: false };
+                }
                 for openai_chunk in anth_stream.push(&ev.data) {
                     match forward(&tx, openai_chunk, deadline).await {
                         Ok(()) => {}
@@ -1677,10 +1714,9 @@ async fn pump_stream_inner(
                 if kind.as_deref() == Some("message_stop") {
                     // `message_stop` is terminal in Anthropic's protocol:
                     // the stream is complete now, even if the upstream
-                    // keeps the connection open afterwards. A bare
-                    // message_start+message_stop delivered no
-                    // completion and is a failure verdict, not a
-                    // success.
+                    // keeps the connection open afterwards. (The
+                    // no-usable-payload case returned above as an
+                    // error; reaching here means real content flowed.)
                     match forward(&tx, "[DONE]".to_string(), deadline).await {
                         Ok(()) => {}
                         Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
@@ -1689,13 +1725,29 @@ async fn pump_stream_inner(
                         }
                     }
                     send_terminal(&tx, StreamEvent::Done, deadline).await;
-                    return if verdict.is_failure() {
-                        PumpOutcome::Failed { timeout: false }
-                    } else {
-                        PumpOutcome::Done
-                    };
+                    return PumpOutcome::Done;
                 }
             } else {
+                if ev.data.trim() == "[DONE]" && verdict.is_failure() {
+                    // Terminal marker over a shapeless stream: do not
+                    // forward [DONE] as a clean empty success. The
+                    // garbage chunks already forwarded stand, but the
+                    // stream ends in an error the relay books as 502
+                    // and never caches. ([DONE] after real content
+                    // forwards as before; an in-stream error returns
+                    // below before any [DONE] is read.)
+                    tracing::warn!(
+                        malformed_chunks = verdict.malformed_chunks,
+                        "openai stream ended without any usable content"
+                    );
+                    send_terminal(
+                        &tx,
+                        StreamEvent::Error("upstream stream ended without any content".to_string()),
+                        deadline,
+                    )
+                    .await;
+                    return PumpOutcome::Failed { timeout: false };
+                }
                 let is_error = is_error_payload(&ev.data);
                 match forward(&tx, ev.data, deadline).await {
                     Ok(()) => {}
@@ -1732,7 +1784,7 @@ async fn pump_stream_inner(
             break 'read;
         }
     }
-    if format == WireFormat::Anthropic && verdict.content_chunks > 0 && !verdict.saw_error {
+    if format == WireFormat::Anthropic && verdict.usable_chunks > 0 && !verdict.saw_error {
         // The terminal usage chunk is normally emitted on `message_stop`;
         // when the upstream closes without one, emit it here so the usage
         // is not silently lost. Skipped for an empty stream: there is
@@ -1748,7 +1800,12 @@ async fn pump_stream_inner(
         }
     }
     if verdict.is_failure() {
-        if verdict.content_chunks == 0 && !verdict.saw_error {
+        if verdict.usable_chunks == 0 && !verdict.saw_error {
+            tracing::warn!(
+                malformed_chunks = verdict.malformed_chunks,
+                saw_terminal = verdict.saw_terminal,
+                "stream ended without any usable content"
+            );
             // The client received nothing at all: say so, instead of
             // a clean Done over an empty completion. (When an error
             // event was forwarded verbatim, the client already has
@@ -2363,6 +2420,14 @@ mod tests {
         assert!(!cache.clients.contains_key(&next_oldest), "LRU evicted");
     }
 
+    fn verdict(format: WireFormat, frames: &[(Option<&str>, &str)]) -> StreamVerdict {
+        let mut v = StreamVerdict::default();
+        for (event, data) in frames {
+            v.observe(format, *event, data);
+        }
+        v
+    }
+
     #[test]
     fn terminal_only_stream_is_failure() {
         let mut v = StreamVerdict::default();
@@ -2386,5 +2451,152 @@ mod tests {
         let mut v = StreamVerdict::default();
         v.observe(WireFormat::Anthropic, Some("message_stop"), "{}");
         assert!(v.is_failure(), "bare message_stop delivered no completion");
+    }
+
+    #[test]
+    fn shapeless_openai_chunks_are_not_content() {
+        // Envelope-only chunks used to count as content because the
+        // choices array was non-empty: a shapeless stream booked a
+        // health success, a 200 row, and a stream-cache entry.
+        for chunk in [
+            r#"{"choices":[{}]}"#,
+            r#"{"choices":[{"delta":{}}]}"#,
+            r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0}}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"","arguments":""}}]}}]}"#,
+            "not-json{{",
+        ] {
+            let v = verdict(WireFormat::OpenAi, &[(None, chunk), (None, "[DONE]")]);
+            assert!(v.is_failure(), "shapeless chunk must not complete: {chunk}");
+            assert_eq!(v.usable_chunks, 0, "{chunk}");
+        }
+    }
+
+    #[test]
+    fn usable_openai_chunks_complete() {
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            r#"{"choices":[{"delta":{"content":[{"type":"text","text":"hi"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"hmm"}}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"no"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"x\":1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"redacted_thinking":"opaque"}}]}"#,
+        ] {
+            let v = verdict(WireFormat::OpenAi, &[(None, chunk), (None, "[DONE]")]);
+            assert!(!v.is_failure(), "usable chunk must complete: {chunk}");
+        }
+        // Stray malformed chunks beside real content are tolerated.
+        let v = verdict(
+            WireFormat::OpenAi,
+            &[
+                (None, "not-json{{"),
+                (None, r#"{"choices":[{}]}"#),
+                (None, r#"{"choices":[{"delta":{"content":"hi"}}]}"#),
+                (None, "[DONE]"),
+            ],
+        );
+        assert!(!v.is_failure(), "garbage beside content stays tolerated");
+        assert_eq!(v.malformed_chunks, 1);
+    }
+
+    #[test]
+    fn shapeless_anthropic_frames_are_not_content() {
+        let start = r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":3,"output_tokens":0}}}"#;
+        let delta_end = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}"#;
+        let stop = r#"{"type":"message_stop"}"#;
+        // Clean empty message: start -> delta(end_turn/0) -> stop,
+        // zero content blocks.
+        let v = verdict(
+            WireFormat::Anthropic,
+            &[
+                (Some("message_start"), start),
+                (Some("message_delta"), delta_end),
+                (Some("message_stop"), stop),
+            ],
+        );
+        assert!(v.is_failure(), "empty Anthropic message is not a success");
+        // Garbage content_block_delta payloads.
+        for delta in [
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"garbage","x":1}}"#,
+            r#"{"type":"content_block_delta","index":0}"#,
+            "not-json{{",
+        ] {
+            let v = verdict(
+                WireFormat::Anthropic,
+                &[
+                    (Some("message_start"), start),
+                    (Some("content_block_delta"), delta),
+                    (Some("message_stop"), stop),
+                ],
+            );
+            assert!(v.is_failure(), "garbage delta must not complete: {delta}");
+        }
+        // Nameless tool_use / empty redacted thinking block starts.
+        for block_start in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu1","name":"","input":{}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":""}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        ] {
+            let v = verdict(
+                WireFormat::Anthropic,
+                &[
+                    (Some("message_start"), start),
+                    (Some("content_block_start"), block_start),
+                    (Some("message_stop"), stop),
+                ],
+            );
+            assert!(v.is_failure(), "shapeless block start: {block_start}");
+        }
+    }
+
+    #[test]
+    fn usable_anthropic_frames_complete() {
+        let start = r#"{"type":"message_start","message":{"id":"msg_1"}}"#;
+        let stop = r#"{"type":"message_stop"}"#;
+        for frame in [
+            (
+                Some("content_block_delta"),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            ),
+            (
+                Some("content_block_delta"),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#,
+            ),
+            (
+                Some("content_block_delta"),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\""}}"#,
+            ),
+            (
+                Some("content_block_delta"),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location"}}}"#,
+            ),
+            (
+                Some("content_block_start"),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu1","name":"f","input":{"x":1}}}"#,
+            ),
+            (
+                Some("content_block_start"),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#,
+            ),
+            (
+                Some("content_block_start"),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}"#,
+            ),
+        ] {
+            let v = verdict(
+                WireFormat::Anthropic,
+                &[
+                    (Some("message_start"), start),
+                    frame,
+                    (Some("message_stop"), stop),
+                ],
+            );
+            assert!(!v.is_failure(), "usable frame must complete: {}", frame.1);
+        }
     }
 }

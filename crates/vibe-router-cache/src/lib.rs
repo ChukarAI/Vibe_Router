@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vibe_router_core::Usage;
+use vibe_router_core::{openai_choice_usable, Usage};
 
 /// Request fields that do NOT shape the response and are excluded
 /// from the cache key. Everything else in the body is hashed: the
@@ -571,33 +571,11 @@ fn body_is_cacheable(body: &serde_json::Value) -> bool {
         if choice.get("finish_reason").and_then(|f| f.as_str()) == Some("error") {
             return false;
         }
-        choice_has_payload(choice)
+        // The shared usable-payload predicate (core): a nameless
+        // tool call or an empty content part is envelope, not an
+        // answer worth pinning for the TTL.
+        openai_choice_usable(choice)
     })
-}
-
-fn choice_has_payload(choice: &serde_json::Value) -> bool {
-    fn non_empty(v: Option<&serde_json::Value>) -> bool {
-        match v {
-            Some(serde_json::Value::String(s)) => !s.is_empty(),
-            // Content-parts arrays and other structured payloads
-            // count when non-empty.
-            Some(serde_json::Value::Array(a)) => !a.is_empty(),
-            Some(serde_json::Value::Null) | None => false,
-            Some(_) => true,
-        }
-    }
-    if non_empty(choice.get("text")) {
-        return true;
-    }
-    let Some(message) = choice.get("message") else {
-        return false;
-    };
-    non_empty(message.get("content"))
-        || non_empty(message.get("refusal"))
-        || non_empty(message.get("tool_calls"))
-        || non_empty(message.get("function_call"))
-        || non_empty(message.get("reasoning_content"))
-        || non_empty(message.get("reasoning"))
 }
 
 struct CacheInner {

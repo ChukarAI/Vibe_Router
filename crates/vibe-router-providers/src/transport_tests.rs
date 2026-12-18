@@ -1730,6 +1730,41 @@ async fn anthropic_unshaped_2xx_is_502() {
     );
 }
 
+/// Shapeless 2xx JSON is a 502 on both shape-gate copies
+/// (non-streaming, and stream-request-answered-with-JSON) and in
+/// both wire formats: envelope (`{"choices":[{}]}`,
+/// `{"type":"message","content":[]}`) is not a completion.
+#[tokio::test]
+async fn shapeless_2xx_json_is_502() {
+    for (anthropic, body) in [
+        (false, r#"{"id":"c1","choices":[{}]}"#),
+        (
+            false,
+            r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}"#,
+        ),
+        (true, r#"{"type":"message","id":"msg_1","content":[]}"#),
+        (
+            true,
+            r#"{"type":"message","id":"msg_1","content":[{"type":"text","text":""}],"stop_reason":"end_turn"}"#,
+        ),
+    ] {
+        for stream in [false, true] {
+            let mock = MockUpstream::json(200, "OK", body).await;
+            let mut p = provider("mock", &mock.url(), "");
+            if anthropic {
+                p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+            }
+            let resp = HttpUpstream::new(registry_for(p))
+                .execute(req("mock", stream, Duration::from_secs(5)))
+                .await;
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: 502, .. }),
+                "anthropic={anthropic} stream={stream} body {body} must 502, got {resp:?}"
+            );
+        }
+    }
+}
+
 /// M10: stream-open pacing (remaining=0) survives the pump's
 /// success mark — the key stays paced after completion.
 #[tokio::test]
@@ -1959,7 +1994,9 @@ async fn anthropic_data_only_message_stop_terminates() {
 #[tokio::test]
 async fn anthropic_bare_start_stop_is_failure_verdict() {
     // Item 8: message_start + message_stop with no content booked
-    // as health success before.
+    // as health success before. The client side now agrees: an
+    // Error terminal, not [DONE] + Done over an empty success
+    // (which also booked a 200 usage row).
     let health = Arc::new(vibe_router_health::HealthState::default());
     let mock = MockUpstream::sse(vec![
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
@@ -1971,7 +2008,20 @@ async fn anthropic_bare_start_stop_is_failure_verdict() {
     let resp = upstream
         .execute(req("mock", true, Duration::from_secs(5)))
         .await;
-    let _ = drain_chunks(resp).await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Error(_))),
+        "bare start/stop must end in Error, not Done: {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Chunk(d) if d.trim() == "[DONE]")),
+        "no [DONE] over an empty completion: {seen:?}"
+    );
     let mut verdict = None;
     for _ in 0..100 {
         if let Some(h) = health.snapshot().into_iter().find(|h| h.model == "mock/m1") {

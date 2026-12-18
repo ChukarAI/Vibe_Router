@@ -25,13 +25,16 @@
 
 use std::time::Duration;
 
-use vibe_router_core::{Candidate, StreamEvent, UpstreamResponse, Usage};
+use vibe_router_core::{openai_body_usable, Candidate, StreamEvent, UpstreamResponse, Usage};
 use vibe_router_translate::{encode_frame, UsageAccumulator, DONE_TOKEN};
 
 /// What happened when the stream finished.
 pub struct StreamOutcome {
     pub usage: Usage,
-    /// True when the client got a complete stream ending in `[DONE]`.
+    /// True when the client got a complete stream ending in `[DONE]`
+    /// carrying at least one usable payload chunk. A shapeless
+    /// stream (garbage / envelope-only chunks, then `[DONE]`) never
+    /// completes: it books 502, not 200, and never enters the cache.
     pub completed: bool,
     /// True when the relay stopped because the client went away
     /// (a send failed), as opposed to an upstream failure. Booked
@@ -205,6 +208,10 @@ pub(crate) async fn relay_with_heartbeat(
     let mut saw_done_token = false;
     let mut saw_finish_reason = false;
     let mut saw_error_finish = false;
+    // At least one chunk carried usable payload (core predicate).
+    // Garbage may forward to the client, but a stream of only
+    // garbage/envelope must not complete or cache.
+    let mut saw_usable = false;
     let record_cap = record_cap.map(|cap| cap.min(MAX_RECORDED_BYTES));
     // Frame-count bound derived from the byte cap: each frame
     // costs at least RECORDED_FRAME_OVERHEAD of recorded memory,
@@ -254,12 +261,15 @@ pub(crate) async fn relay_with_heartbeat(
                     );
                     if send_frame(&out, frame, deadline).await.is_err() {
                         outcome.client_disconnected = true;
-                    } else if !saw_error {
+                    } else if !saw_error && saw_usable {
                         outcome.completed = true;
                     }
                     break 'relay;
                 }
-                let (is_error, finish) = inspect_chunk(&data);
+                let (is_error, finish, usable) = inspect_chunk(&data);
+                if usable {
+                    saw_usable = true;
+                }
                 if is_error {
                     saw_error = true;
                 }
@@ -303,7 +313,7 @@ pub(crate) async fn relay_with_heartbeat(
                 );
                 if send_frame(&out, frame, deadline).await.is_err() {
                     outcome.client_disconnected = true;
-                } else if !saw_error {
+                } else if !saw_error && saw_usable {
                     outcome.completed = true;
                 }
                 break 'relay;
@@ -316,19 +326,22 @@ pub(crate) async fn relay_with_heartbeat(
         }
     }
     outcome.terminal_marker_seen =
-        (saw_done_token || saw_finish_reason) && !saw_error_finish && !saw_error;
+        (saw_done_token || saw_finish_reason) && !saw_error_finish && !saw_error && saw_usable;
     outcome.usage = acc.finish();
     outcome
 }
 
 /// Inspect one chunk in a single parse: (is_error_payload,
-/// finish_reason). The error test is an OpenAI-shaped in-stream
-/// error: a JSON object whose top-level `error` is present and
-/// non-null. The finish reason is the first choice's non-null
-/// `finish_reason`, when any choice carries one.
-fn inspect_chunk(data: &str) -> (bool, Option<String>) {
+/// finish_reason, has_usable_payload). The error test is an
+/// OpenAI-shaped in-stream error: a JSON object whose top-level
+/// `error` is present and non-null. The finish reason is the first
+/// choice's non-null `finish_reason`, when any choice carries one.
+/// Usable payload is core's predicate: envelope-only chunks
+/// (`{"choices":[{}]}`, role/empty/finish-only deltas, usage-only)
+/// and unparseable garbage carry none.
+fn inspect_chunk(data: &str) -> (bool, Option<String>, bool) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-        return (false, None);
+        return (false, None, false);
     };
     let is_error = v.get("error").is_some_and(|e| !e.is_null());
     let finish = v
@@ -340,7 +353,8 @@ fn inspect_chunk(data: &str) -> (bool, Option<String>) {
                 .find_map(|c| c.get("finish_reason").and_then(|f| f.as_str()))
         })
         .map(str::to_string);
-    (is_error, finish)
+    let usable = !is_error && openai_body_usable(&v);
+    (is_error, finish, usable)
 }
 
 /// Record one frame for the stream cache when recording is on. Once the
@@ -571,6 +585,12 @@ mod tests {
 
     #[tokio::test]
     async fn unparseable_chunk_passes_through_untouched() {
+        // Forwarding is unchanged — a chunk the relay cannot parse
+        // still reaches the client verbatim. What changed (shapeless
+        // stream verdict): garbage alone no longer *completes* the
+        // stream. The old assertion pinned completed=true over a
+        // stream with zero usable payload, which booked a 200 row
+        // and cached the garbage for replay.
         let (frames, outcome) = run(
             vec![
                 StreamEvent::Chunk("not-json{{".into()),
@@ -579,11 +599,52 @@ mod tests {
             "a/x",
         )
         .await;
-        assert!(outcome.completed);
+        assert!(
+            !outcome.completed,
+            "garbage + [DONE] delivered no completion"
+        );
+        assert!(
+            !outcome.terminal_marker_seen,
+            "garbage stream must never enter the cache"
+        );
         assert!(
             frames.iter().any(|s| s.contains("not-json{{")),
             "unparseable chunks must be forwarded, not dropped: {frames:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn shapeless_chunks_do_not_complete_or_cache() {
+        // Envelope-only chunks + [DONE]: forwarded, but neither
+        // completed (200 row) nor cacheable.
+        for garbage in [
+            r#"{"choices":[{}]}"#,
+            r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ] {
+            let (_frames, outcome) = run(
+                vec![
+                    StreamEvent::Chunk(garbage.into()),
+                    StreamEvent::Chunk(DONE_TOKEN.into()),
+                ],
+                "a/x",
+            )
+            .await;
+            assert!(!outcome.completed, "{garbage}");
+            assert!(!outcome.terminal_marker_seen, "{garbage}");
+        }
+        // The same garbage beside real content is tolerated.
+        let (_frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(r#"{"choices":[{}]}"#.into()),
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(outcome.completed);
+        assert!(outcome.terminal_marker_seen);
     }
 
     #[tokio::test]
@@ -932,8 +993,11 @@ mod tests {
         // each costs a Vec slot + allocation beyond its payload.
         // 70k one-byte frames fit the 32MiB byte cap easily; the
         // 65_536 frame-count cap is what truncates.
+        // Usable chunks: shapeless one-byte frames would no longer
+        // complete the stream (see shapeless_chunks_do_not_complete),
+        // and this test pins the recording cap on a completed one.
         let events: Vec<StreamEvent> = (0..70_000)
-            .map(|_| StreamEvent::Chunk("x".into()))
+            .map(|_| StreamEvent::Chunk(chunk("x")))
             .chain([StreamEvent::Chunk(DONE_TOKEN.into())])
             .collect();
         let (frames, outcome) = run_with_cap(events, "a/x", Some(MAX_RECORDED_BYTES)).await;

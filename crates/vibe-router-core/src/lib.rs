@@ -20,6 +20,7 @@ pub mod error;
 pub mod format;
 pub mod identity;
 pub mod model;
+pub mod payload;
 pub mod provider;
 pub mod registry;
 pub mod runtime;
@@ -34,6 +35,10 @@ pub use identity::canonical_model_identity;
 pub use model::{
     effort_rank, sanitize_effort_levels, Capability, Model, ModelSpec, PriceMicros, QualitySignal,
     QualityTier, StatedLatency, EFFORT_LADDER,
+};
+pub use payload::{
+    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, openai_body_usable,
+    openai_choice_usable,
 };
 pub use provider::{
     Auth, HeaderScheme, KeyPool, KeySelectionStrategy, Provider, ProviderKind, SecretRef, Transport,

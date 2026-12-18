@@ -2194,8 +2194,12 @@ fn error_response(err: &RouterError) -> Response {
 /// and every send is deadline-bounded
 /// ([`sse::CLIENT_SEND_DEADLINE`] at the production heartbeat)
 /// so a client that stops reading cannot pin the task/permit.
-/// Returns `(completed, usage)`; only termination via
-/// `StreamEvent::Done` without an in-stream error completes.
+/// Returns `(completed, client_disconnected, usage)`; only
+/// termination via `StreamEvent::Done` without an in-stream error
+/// *and* with at least one usable payload chunk completes — a
+/// shapeless stream gets an `error` event and books 502, never a
+/// clean empty message with a 200 row (defence in depth behind
+/// the transport pump's own verdict).
 pub(crate) async fn anthropic_stream_task(
     mut events: tokio::sync::mpsc::Receiver<vibe_router_core::StreamEvent>,
     requested_model: &str,
@@ -2206,6 +2210,7 @@ pub(crate) async fn anthropic_stream_task(
     let mut acc = vibe_router_translate::UsageAccumulator::new();
     let mut completed = false;
     let mut client_disconnected = false;
+    let mut saw_usable = false;
     let deadline = sse::send_deadline(heartbeat);
     let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2231,6 +2236,29 @@ pub(crate) async fn anthropic_stream_task(
         match event {
             vibe_router_core::StreamEvent::Chunk(chunk_data) => {
                 acc.observe(&chunk_data);
+                // Usable-payload gate (core predicate): envelope-only
+                // chunks are not handed to the translator until real
+                // content has flowed. Otherwise a shapeless stream's
+                // finish+usage chunks would flush a clean
+                // message_delta/message_stop before the terminal
+                // verdict could turn it into an error. Error payloads
+                // always pass (they terminate the message as an
+                // error); the first usable chunk opens the message.
+                let parsed = serde_json::from_str::<Value>(&chunk_data).ok();
+                let is_error = parsed
+                    .as_ref()
+                    .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()));
+                if !is_error
+                    && parsed
+                        .as_ref()
+                        .is_some_and(vibe_router_core::openai_body_usable)
+                {
+                    saw_usable = true;
+                }
+                if !saw_usable && !is_error {
+                    ticker.reset();
+                    continue 'stream;
+                }
                 let anthropic_events = vibe_router_translate::openai_chunk_to_anthropic_events(
                     &chunk_data,
                     &mut stream_state,
@@ -2250,10 +2278,21 @@ pub(crate) async fn anthropic_stream_task(
                 ticker.reset();
             }
             vibe_router_core::StreamEvent::Done => {
-                let done_evs = vibe_router_translate::openai_chunk_to_anthropic_events(
-                    "[DONE]",
-                    &mut stream_state,
-                );
+                // No usable payload ever arrived: an error event,
+                // not the clean empty message `[DONE]` would
+                // synthesize. (An errored stream already emitted
+                // its error event; error_events is then a no-op.)
+                let done_evs = if saw_usable || stream_state.errored {
+                    vibe_router_translate::openai_chunk_to_anthropic_events(
+                        "[DONE]",
+                        &mut stream_state,
+                    )
+                } else {
+                    vibe_router_translate::anthropic_stream_error_events(
+                        &mut stream_state,
+                        "upstream stream ended without any content",
+                    )
+                };
                 for ev in done_evs {
                     if sse::send_frame(&tx, ev.into_bytes(), deadline)
                         .await
@@ -2265,8 +2304,8 @@ pub(crate) async fn anthropic_stream_task(
                 }
                 // An in-stream error payload already terminated the
                 // message with an error event: Done after it is not
-                // success.
-                completed = !stream_state.errored;
+                // success. Neither is Done over a shapeless stream.
+                completed = saw_usable && !stream_state.errored;
                 break;
             }
             vibe_router_core::StreamEvent::Error(err) => {
@@ -2297,7 +2336,17 @@ pub(crate) async fn anthropic_stream_task(
     // is untouched — an unterminated stream still records 502
     // (or 499 when the client is the one who went away).
     if !stream_state.finished {
-        for ev in vibe_router_translate::anthropic_stream_finish_events(&mut stream_state) {
+        // Channel closed with nothing usable: error events, not a
+        // fabricated clean finish over an empty message.
+        let terminal_evs = if saw_usable || stream_state.errored {
+            vibe_router_translate::anthropic_stream_finish_events(&mut stream_state)
+        } else {
+            vibe_router_translate::anthropic_stream_error_events(
+                &mut stream_state,
+                "upstream stream ended without any content",
+            )
+        };
+        for ev in terminal_evs {
             if sse::send_frame(&tx, ev.into_bytes(), deadline)
                 .await
                 .is_err()

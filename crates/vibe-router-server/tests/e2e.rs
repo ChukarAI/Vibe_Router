@@ -3108,6 +3108,222 @@ async fn anthropic_mid_stream_failure_records_502_usage_row() {
     assert!(rows[0].record.streamed);
 }
 
+fn anthropic_frame(event: &str, data: &str) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+/// Drive one Anthropic-upstream stream scenario on `/v1/messages`
+/// and return (stream body, usage-row statuses).
+async fn anthropic_upstream_stream_scenario(chunks: Vec<String>) -> (String, Vec<u16>) {
+    let mock = MockUpstream::sse(chunks).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    // `good` (providers[1]) speaks Anthropic upstream.
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "stream to me"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    // Usage is recorded by the stream task when the stream ends.
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = state.store.recent(10).unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (body, rows.iter().map(|r| r.record.status).collect())
+}
+
+#[tokio::test]
+async fn anthropic_upstream_shapeless_stream_is_error_event_and_502_row() {
+    // A clean empty Anthropic message — start, garbage delta,
+    // message_delta(end_turn, 0 output), stop, zero usable blocks —
+    // used to surface as a clean empty success with a 200 row.
+    let (body, statuses) = anthropic_upstream_stream_scenario(vec![
+        anthropic_frame(
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        ),
+        anthropic_frame(
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        ),
+        anthropic_frame(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"garbage","x":1}}"#,
+        ),
+        anthropic_frame(
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}"#,
+        ),
+        anthropic_frame("message_stop", r#"{"type":"message_stop"}"#),
+    ])
+    .await;
+    assert!(
+        body.contains("event: error"),
+        "shapeless stream must surface an error event: {body}"
+    );
+    assert!(
+        !body.contains("event: message_delta"),
+        "shapeless stream must not report a clean stop: {body}"
+    );
+    assert_eq!(statuses, vec![502], "shapeless stream books 502, not 200");
+}
+
+#[tokio::test]
+async fn anthropic_upstream_bare_message_stop_is_error_event_and_502_row() {
+    // message_start + message_stop only: health booked a failure
+    // while the client got [DONE]/clean stop and a 200 row. The
+    // client verdict and the row must agree with health now.
+    let (body, statuses) = anthropic_upstream_stream_scenario(vec![
+        anthropic_frame(
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":3,"output_tokens":0}}}"#,
+        ),
+        anthropic_frame("message_stop", r#"{"type":"message_stop"}"#),
+    ])
+    .await;
+    assert!(
+        body.contains("event: error"),
+        "bare message_stop must surface an error event: {body}"
+    );
+    assert!(
+        !body.contains("event: message_delta"),
+        "bare message_stop must not report a clean stop: {body}"
+    );
+    assert_eq!(statuses, vec![502], "bare message_stop books 502, not 200");
+}
+
+#[tokio::test]
+async fn openai_garbage_stream_is_not_cached_and_records_502() {
+    // Shapeless chunks + [DONE] with stream caching on: the garbage
+    // forwards, but the stream neither completes (no [DONE] reaches
+    // the client, 502 row) nor enters the stream cache — the second
+    // identical request contacts the upstream again.
+    let mock = MockUpstream::sse(vec![
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{}]}\n\n"
+            .to_string(),
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            .to_string(),
+        "data: [DONE]\n\n".to_string(),
+    ])
+    .await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.cache.stream_cache = true;
+    cfg.router.cache.stream_cache = true;
+    cfg.limits.cooldown.transient_ms = 1;
+    cfg.router.limits.cooldown.transient_ms = 1;
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "stream": true,
+        "messages": [{"role": "user", "content": "garbage stream"}],
+        "temperature": 0.0
+    });
+
+    for round in 1..=2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("x-vr-cache").unwrap(),
+            "MISS",
+            "round {round}: garbage stream must never replay from cache"
+        );
+        let body = resp.text().await.unwrap();
+        assert!(
+            !body.contains("[DONE]"),
+            "round {round}: shapeless stream must not end in [DONE]: {body}"
+        );
+        // Let the recording task decide (not to store) and the 1ms
+        // failure cooldown lapse before the next round.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        mock.request_count(),
+        2,
+        "both rounds reached the upstream: nothing was cached"
+    );
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), 2, "one usage row per round: {rows:?}");
+    assert!(
+        rows.iter().all(|r| r.record.status == 502),
+        "garbage stream books 502 rows, not 200: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn shapeless_json_completion_fails_over() {
+    // `{"choices":[{}]}` is envelope, not a completion: the shape
+    // gate turns it into a 502 the driver fails over on — for a
+    // plain JSON answer and for a stream request answered with
+    // JSON alike (the two shape-gate copies).
+    let bad = MockUpstream::json(200, "OK", r#"{"id":"c1","choices":[{}]}"#).await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["content"], "hello",
+        "shapeless primary must fail over to the fallback"
+    );
+    assert_eq!(bad.request_count(), 1);
+    assert_eq!(good.request_count(), 1);
+
+    // Stream request, primary answers shapeless JSON, fallback streams.
+    let bad = MockUpstream::json(200, "OK", r#"{"id":"c1","type":"message","content":[]}"#).await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    // Primary speaks Anthropic: an empty-content message is the
+    // Anthropic twin of {"choices":[{}]}.
+    cfg.providers[0].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("Hel") && body.contains("[DONE]"),
+        "shapeless JSON primary must fail over to the streaming fallback: {body}"
+    );
+    assert_eq!(bad.request_count(), 1);
+    assert_eq!(good.request_count(), 1);
+}
+
 #[tokio::test]
 async fn portable_mode_zero_wear_sqlite_sync_e2e() {
     let dir = std::env::temp_dir().join(format!("vibe-router-portable-e2e-{}", std::process::id()));
