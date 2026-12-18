@@ -1,10 +1,15 @@
 //! Core vocabulary for Vibe Router.
 //!
-//! Zero logic, zero I/O. Everything downstream is expressed in these types so
-//! that neither side of the routing/provider boundary has to depend on the
-//! other.
+//! Mostly types and traits: everything downstream is expressed in these
+//! terms so that neither side of the routing/provider boundary has to
+//! depend on the other. The exceptions are self-contained helpers with
+//! no downstream policy in them — canonical model identity
+//! ([`identity`]), effort/quality metadata ([`model`]), and host
+//! hardware / portable-path detection ([`runtime`], the one place
+//! here that reads the environment and filesystem).
 //!
-//! Dependency direction is strictly downward: `vibe-router-core` depends on nothing.
+//! Dependency direction is strictly downward: `vibe-router-core`
+//! depends on no other workspace crate.
 
 #![forbid(unsafe_code)]
 
