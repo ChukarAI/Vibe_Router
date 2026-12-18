@@ -84,7 +84,9 @@ impl UsageStore for MemoryStore {
             if (200..300).contains(&r.status) {
                 t.succeeded += 1;
             }
-            if r.status >= 400 {
+            // 499 = client disconnected mid-stream: neither a
+            // success nor a provider failure (sqlite twin agrees).
+            if r.status >= 400 && r.status != 499 {
                 t.failed += 1;
             }
             t.prompt_tokens += r.prompt_tokens as u64;

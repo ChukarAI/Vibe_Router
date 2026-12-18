@@ -1,0 +1,47 @@
+# Vibe Router zero-key demo config.
+#
+# Two mock upstreams on loopback (see mock_upstream.py): the primary
+# always answers 503, the backup is healthy. The "demo" combo lists
+# primary first, so every combo request visibly fails over.
+# No API keys, no discovery, no catalog sync, nothing leaves 127.0.0.1.
+# Models state an explicit zero price, so the dashboard shows $0 spend
+# as priced-free rather than "unpriced".
+# Run it with ./demo.sh from this directory.
+
+[server]
+host = "127.0.0.1"
+port = 20150
+api_keys = []
+# Never probe the network in the demo: no proxy auto-discovery, no
+# Vibe Local node discovery, no generated same-model combos.
+auto_discover_proxies = false
+auto_discover_local = false
+auto_combos = false
+
+[storage]
+# Relative paths resolve against this config file's directory, so the
+# demo database lands next to this file (git-ignored), fresh each run.
+sqlite_path = "vibe-router-demo.db"
+
+[cache]
+enabled = true
+max_memory_mb = 32
+
+[[providers]]
+id = "mock-primary"
+display_name = "Mock Primary (always 503)"
+base_url = "http://127.0.0.1:20151/v1/chat/completions"
+auth = { secret = "" }
+models = [{ id = "demo-model", free = true, price_micros = { prompt = 0, completion = 0 } }]
+
+[[providers]]
+id = "mock-backup"
+display_name = "Mock Backup (healthy)"
+base_url = "http://127.0.0.1:20152/v1/chat/completions"
+auth = { secret = "" }
+models = [{ id = "demo-model", free = true, price_micros = { prompt = 0, completion = 0 } }]
+
+[[combos]]
+name = "demo"
+description = "Failover demo: primary 503s, backup answers"
+models = ["mock-primary/demo-model", "mock-backup/demo-model"]

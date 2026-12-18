@@ -879,7 +879,10 @@ impl UsageStore for SqliteStore {
 
     fn totals(&self) -> StorageResult<Totals> {
         // Rollup sums + raw sums: identical before and after a
-        // retention prune, by construction.
+        // retention prune, by construction. Status 499 (client
+        // disconnected mid-stream) is excluded from `failed`
+        // everywhere it is summed: the client hanging up is not
+        // a provider failure.
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare_cached(
@@ -892,7 +895,7 @@ impl UsageStore for SqliteStore {
                  FROM (
                     SELECT COUNT(*) AS requests,
                            COALESCE(SUM(status BETWEEN 200 AND 299), 0) AS succeeded,
-                           COALESCE(SUM(status >= 400), 0) AS failed,
+                           COALESCE(SUM(status >= 400 AND status != 499), 0) AS failed,
                            COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                            COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                            COALESCE(SUM(usage_estimated), 0) AS estimated_sum
@@ -1571,7 +1574,7 @@ fn usage_metrics_sql() -> String {
          FROM (
             SELECT COUNT(*) AS requests,
                    COALESCE(SUM(status BETWEEN 200 AND 299), 0) AS succeeded,
-                   COALESCE(SUM(status >= 400), 0) AS failed,
+                   COALESCE(SUM(status >= 400 AND status != 499), 0) AS failed,
                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                    COALESCE(SUM(cost_micros), 0) AS cost_micros,
@@ -1666,7 +1669,7 @@ fn prune_fold_sql() -> String {
                 provider, served_model, COALESCE(combo, ''), COALESCE(role, ''),
                 COUNT(*),
                 COALESCE(SUM(status BETWEEN 200 AND 299), 0),
-                COALESCE(SUM(status >= 400), 0),
+                COALESCE(SUM(status >= 400 AND status != 499), 0),
                 COALESCE(SUM(prompt_tokens), 0),
                 COALESCE(SUM(completion_tokens), 0),
                 COALESCE(SUM(cost_micros), 0),
@@ -2255,11 +2258,19 @@ mod tests {
             r.completion_tokens = 10;
             store.append(r);
         }
+        // A client-disconnected stream (499) is a request, but
+        // neither a success nor a failure.
+        let mut hung_up = record("m");
+        hung_up.status = 499;
+        hung_up.prompt_tokens = 0;
+        hung_up.completion_tokens = 0;
+        hung_up.error_code = Some("client_disconnected".into());
+        store.append(hung_up);
         store.flush().await;
         let t = store.totals().unwrap();
-        assert_eq!(t.requests, 3);
+        assert_eq!(t.requests, 4);
         assert_eq!(t.succeeded, 2);
-        assert_eq!(t.failed, 1);
+        assert_eq!(t.failed, 1, "499 must not inflate the failure count");
         assert_eq!(t.prompt_tokens, 300);
         assert_eq!(t.completion_tokens, 30);
         std::fs::remove_dir_all(dir).ok();

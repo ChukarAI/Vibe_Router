@@ -30,6 +30,12 @@ pub struct StreamOutcome {
     pub usage: Usage,
     /// True when the client got a complete stream ending in `[DONE]`.
     pub completed: bool,
+    /// True when the relay stopped because the client went away
+    /// (a send failed), as opposed to an upstream failure. Booked
+    /// as 499/`client_disconnected`, never as a 502 upstream fault:
+    /// a client that hung up (`curl | head`) did not fail the
+    /// provider, and counting it as one corrupts failure rates.
+    pub client_disconnected: bool,
     /// Data events sent to the client (for logging; not usage).
     pub events_sent: u32,
     /// Encoded frames for stream caching. Empty when recording was off
@@ -105,6 +111,7 @@ pub(crate) async fn relay_with_heartbeat(
         return StreamOutcome {
             usage: Usage::default(),
             completed: false,
+            client_disconnected: false,
             events_sent: 0,
             recorded_frames: Vec::new(),
             recording_truncated: false,
@@ -114,6 +121,7 @@ pub(crate) async fn relay_with_heartbeat(
     let mut outcome = StreamOutcome {
         usage: Usage::default(),
         completed: false,
+        client_disconnected: false,
         events_sent: 0,
         recorded_frames: Vec::new(),
         recording_truncated: false,
@@ -141,6 +149,7 @@ pub(crate) async fn relay_with_heartbeat(
             _ = ticker.tick() => {
                 if out.send(KEEPALIVE_FRAME.to_vec()).await.is_err() {
                     tracing::debug!(candidate = %candidate, "client disconnected during stream pause");
+                    outcome.client_disconnected = true;
                     break 'relay;
                 }
                 ticker.reset();
@@ -153,7 +162,9 @@ pub(crate) async fn relay_with_heartbeat(
                     // Terminate: pass [DONE] through untouched.
                     let frame = encode_frame(DONE_TOKEN);
                     push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
-                    if out.send(frame).await.is_ok() && !saw_error {
+                    if out.send(frame).await.is_err() {
+                        outcome.client_disconnected = true;
+                    } else if !saw_error {
                         outcome.completed = true;
                     }
                     break 'relay;
@@ -170,6 +181,7 @@ pub(crate) async fn relay_with_heartbeat(
                     // Client gone: stop relaying. Dropping `events` tears the
                     // upstream connection down via the pump task.
                     tracing::debug!(candidate = %candidate, "client disconnected mid-stream");
+                    outcome.client_disconnected = true;
                     break 'relay;
                 }
                 ticker.reset();
@@ -179,7 +191,9 @@ pub(crate) async fn relay_with_heartbeat(
                 // client's parser sees a well-formed stream end.
                 let frame = encode_frame(DONE_TOKEN);
                 push_recorded(&mut outcome, &mut recording, &mut recorded_bytes, &frame);
-                if out.send(frame).await.is_ok() && !saw_error {
+                if out.send(frame).await.is_err() {
+                    outcome.client_disconnected = true;
+                } else if !saw_error {
                     outcome.completed = true;
                 }
                 break 'relay;
@@ -343,6 +357,10 @@ mod tests {
         )
         .await;
         assert!(!outcome.completed, "no [DONE] after a mid-stream failure");
+        assert!(
+            !outcome.client_disconnected,
+            "upstream failure must not masquerade as a client disconnect"
+        );
         assert_eq!(outcome.events_sent, 1);
         // No usage reported → estimated from what streamed.
         assert!(outcome.usage.estimated);
@@ -389,6 +407,10 @@ mod tests {
         drop(rx); // client is already gone
         let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, true).await;
         assert!(!outcome.completed);
+        assert!(
+            outcome.client_disconnected,
+            "a gone client is a disconnect, not an upstream failure"
+        );
         // The very first send fails; at most the buffered first chunk counts.
         assert!(outcome.events_sent <= 1, "{}", outcome.events_sent);
     }
@@ -616,6 +638,7 @@ mod tests {
             .expect("relay ok");
         producer.abort();
         assert!(!outcome.completed);
+        assert!(outcome.client_disconnected);
         assert_eq!(outcome.events_sent, 1);
     }
 }

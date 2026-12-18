@@ -776,6 +776,17 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             lines[0] = format!("{title:^width$}");
             println!("{}", render_banner(&lines));
         }
+        if state.registry.provider_ids().is_empty() {
+            // Zero providers can only 404/503 every model: say so
+            // up front and point at the zero-key demo and the
+            // commented reference config instead of letting the
+            // first request discover it.
+            eprintln!(
+                "warning: no providers configured — every model request will fail.\n\
+                 Try the zero-key demo: examples/demo/demo.sh (mock upstreams, no API keys),\n\
+                 or copy vibe-router.toml.example to vibe-router.toml and add a provider."
+            );
+        }
         println!("Press Ctrl+C to stop.");
 
         // RAM-first portable mode: periodically snapshot dirty in-memory state

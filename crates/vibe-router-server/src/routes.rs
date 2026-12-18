@@ -435,6 +435,7 @@ pub async fn chat_completions(
                 let outcome = outcome_rx.await.unwrap_or(sse::StreamOutcome {
                     usage: vibe_router_core::Usage::default(),
                     completed: false,
+                    client_disconnected: false,
                     events_sent: 0,
                     recorded_frames: Vec::new(),
                     recording_truncated: false,
@@ -456,17 +457,22 @@ pub async fn chat_completions(
                 }
                 let mut candidate_rec = Candidate::direct(&served_model);
                 candidate_rec.combo = combo;
-                let rec = record_for(
+                // Client hang-up is 499/client_disconnected, not a
+                // 502 upstream fault (see StreamOutcome).
+                let mut rec = record_for(
                     &request_model,
                     &candidate_rec,
                     &provider_echo,
-                    if outcome.completed { 200 } else { 502 },
+                    stream_status(outcome.completed, outcome.client_disconnected),
                     true,
                     &outcome.usage,
                     started2,
                     failovers,
                     role_clone,
                 );
+                if outcome.client_disconnected && !outcome.completed {
+                    rec.error_code = Some("client_disconnected".to_string());
+                }
                 let _ = state2.record_usage(rec).await;
                 state2
                     .health
@@ -686,7 +692,7 @@ pub async fn anthropic_messages(
 
                     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
                     tokio::spawn(async move {
-                        let (completed, final_usage) = anthropic_stream_task(
+                        let (completed, client_disconnected, final_usage) = anthropic_stream_task(
                             events,
                             &request_model,
                             tx,
@@ -695,17 +701,20 @@ pub async fn anthropic_messages(
                         .await;
                         let mut cand_rec = Candidate::direct(&served_model);
                         cand_rec.combo = combo;
-                        let rec = record_for(
+                        let mut rec = record_for(
                             &request_model,
                             &cand_rec,
                             &provider_echo,
-                            if completed { 200 } else { 502 },
+                            stream_status(completed, client_disconnected),
                             true,
                             &final_usage,
                             started2,
                             failovers,
                             role_clone,
                         );
+                        if client_disconnected && !completed {
+                            rec.error_code = Some("client_disconnected".to_string());
+                        }
                         let _ = state2.record_usage(rec).await;
                         state2.health.record_provider_latency(
                             &provider_echo,
@@ -850,6 +859,20 @@ fn record_cache_hit(
     state.record_usage_deferred(rec);
 }
 
+/// Usage-row status for a finished stream: 200 when the client
+/// got the complete stream, 499 when the client hung up first
+/// (excluded from failed counts — see storage aggregates), 502
+/// for a genuine upstream mid-stream failure.
+fn stream_status(completed: bool, client_disconnected: bool) -> u16 {
+    if completed {
+        200
+    } else if client_disconnected {
+        499
+    } else {
+        502
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_for(
     requested: &str,
@@ -935,10 +958,11 @@ pub(crate) async fn anthropic_stream_task(
     requested_model: &str,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
-) -> (bool, vibe_router_core::Usage) {
+) -> (bool, bool, vibe_router_core::Usage) {
     let mut stream_state = vibe_router_translate::AnthropicStreamState::new(requested_model);
     let mut acc = vibe_router_translate::UsageAccumulator::new();
     let mut completed = false;
+    let mut client_disconnected = false;
     let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await; // interval's first tick is immediate; consume it
@@ -950,6 +974,7 @@ pub(crate) async fn anthropic_stream_task(
             },
             _ = ticker.tick() => {
                 if tx.send(sse::KEEPALIVE_FRAME.to_vec()).await.is_err() {
+                    client_disconnected = true;
                     break 'stream;
                 }
                 ticker.reset();
@@ -968,6 +993,7 @@ pub(crate) async fn anthropic_stream_task(
                         // Client disconnected: stop at once. Breaking
                         // drops `events`, tearing the upstream
                         // connection down instead of draining it.
+                        client_disconnected = true;
                         break 'stream;
                     }
                 }
@@ -980,6 +1006,7 @@ pub(crate) async fn anthropic_stream_task(
                 );
                 for ev in done_evs {
                     if tx.send(ev.into_bytes()).await.is_err() {
+                        client_disconnected = true;
                         break 'stream;
                     }
                 }
@@ -998,6 +1025,7 @@ pub(crate) async fn anthropic_stream_task(
                     vibe_router_translate::anthropic_stream_error_events(&mut stream_state, &err)
                 {
                     if tx.send(ev.into_bytes()).await.is_err() {
+                        client_disconnected = true;
                         break 'stream;
                     }
                 }
@@ -1010,15 +1038,17 @@ pub(crate) async fn anthropic_stream_task(
     // flush the deferred finish with the best-known usage. No-op
     // when Done/Error already terminated the message; on client
     // disconnect the send simply fails and is ignored. `completed`
-    // is untouched — an unterminated stream still records 502.
+    // is untouched — an unterminated stream still records 502
+    // (or 499 when the client is the one who went away).
     if !stream_state.finished {
         for ev in vibe_router_translate::anthropic_stream_finish_events(&mut stream_state) {
             if tx.send(ev.into_bytes()).await.is_err() {
+                client_disconnected = true;
                 break;
             }
         }
     }
-    (completed, acc.finish())
+    (completed, client_disconnected, acc.finish())
 }
 
 /// Headers every SSE response carries: event-stream content type,
@@ -3370,9 +3400,10 @@ mod batch3_tests {
             }
             frames
         });
-        let (completed, usage) =
+        let (completed, disconnected, usage) =
             anthropic_stream_task(erx, "claude-test", tx, std::time::Duration::from_millis(20))
                 .await;
+        assert!(!disconnected);
         let frames = tokio::time::timeout(std::time::Duration::from_secs(5), collector)
             .await
             .expect("collector finished")
@@ -3415,12 +3446,22 @@ mod batch3_tests {
         });
         let _first = rx.recv().await.expect("first frame");
         drop(rx);
-        let (completed, _usage) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
-            .await
-            .expect("task must terminate promptly on idle disconnect")
-            .expect("task ok");
+        let (completed, disconnected, _usage) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("task must terminate promptly on idle disconnect")
+                .expect("task ok");
         producer.abort();
         assert!(!completed);
+        assert!(disconnected, "idle hang-up books as client_disconnected");
+    }
+
+    #[test]
+    fn stream_status_distinguishes_client_disconnect() {
+        assert_eq!(stream_status(true, false), 200);
+        assert_eq!(stream_status(true, true), 200);
+        assert_eq!(stream_status(false, true), 499);
+        assert_eq!(stream_status(false, false), 502);
     }
 
     #[test]

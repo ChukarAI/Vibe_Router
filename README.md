@@ -52,7 +52,7 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`) and Anthropic (`/v1
   - `vibe-router tui` (or `top`): Live terminal dashboard displaying RAM profile, storage, request totals, spend, latencies, config-file providers (labelled config-only), and aliases. Width-aware, `--json` honored, `--interval` minimum 1s.
   - `vibe-router mcp`: Built-in stdio Model Context Protocol (MCP) server exposing tools to external AI assistants (`vibe_router_status`, `vibe_router_costs`, `vibe_router_health` — config-file providers only, no live health state in the stdio process — `vibe_router_set_alias`, `vibe_router_add_proxy`).
 - **Embedded Web Dashboard**:
-  - Vanilla HTML/CSS/JavaScript interface embedded via `rust-embed` with industrial dark/yellow branding (`#F5B800`), live token counters (distinguishing reported vs. estimated), USD cost & p50/p95/p99 latency metrics, combo editor, and API playground.
+  - Vanilla HTML/CSS/JavaScript interface embedded via `rust-embed` with industrial yellow branding (`#F5B800`; theme follows your OS light/dark preference by default, with a persisted toggle in the header), live token counters (distinguishing reported vs. estimated), USD cost & p50/p95/p99 latency metrics, combo editor, and API playground.
   - Session-key authenticated: the dashboard stores the admin key in `sessionStorage` and sends it as `Authorization: Bearer` on every `/api/*` call. All dynamic values are rendered with safe DOM APIs (no `innerHTML` interpolation) under a strict Content-Security-Policy.
 - **Hardened Admin Boundary**:
   - Every `/api/*` route requires an admin key: set `server.admin_keys` / `server.admin_key_env` for a dashboard key distinct from the inference keys (`server.api_keys` / `server.api_key_env`); when no admin keys are configured, admin routes fall back to the inference keys. A distinct admin key is also accepted on the read-only `GET /v1/models` and `GET /v1/assignment`, but cannot spend inference quota — chat/messages and the dashboard playground still require an inference key. State-mutating requests must carry `Content-Type: application/json` or `X-Vibe-Admin: 1` (CSRF guard). Hot reload never silently opens a keyed server: removing all keys on a non-loopback bind is refused (previous config keeps serving; restart to open deliberately), and lesser downgrades warn loudly. Streaming responses emit an SSE keep-alive comment every 15s of upstream silence and carry `X-Accel-Buffering: no`, so proxies do not kill or buffer long-thinking streams.
@@ -91,6 +91,32 @@ vibe-router/
 ```
 
 ---
+
+## Try It With Zero Keys
+
+No provider account handy? [`examples/demo/`](examples/demo/) runs the
+whole story against two loopback mock upstreams — a primary that always
+answers 503 and a healthy backup — so failover, cache behavior,
+streaming, and the Anthropic surface are all visible with no API keys
+and nothing leaving 127.0.0.1:
+
+```bash
+cargo build --release
+examples/demo/demo.sh
+```
+
+The script validates the demo config, starts the mocks and the router
+on spare ports, walks the beats with assertions (combo failover to the
+backup, why a repeated combo request is still a cache MISS while a
+direct repeat HITs, a complete stream, `POST /v1/messages`), and cleans
+up after itself. Set `DEMO_KEEP_RUNNING=1` to keep it up and open the
+dashboard at `http://127.0.0.1:20150/`.
+
+![Vibe Router dashboard on a phone-width viewport, demo instance](docs/assets/dashboard-portrait.png)
+
+Install honesty: today Vibe Router is **build-from-source** (below).
+There are no published release binaries yet; whether/when to ship them
+is an owner decision, so this README does not promise a download.
 
 ## Quick Start
 
@@ -149,6 +175,14 @@ Export the key the config references, then validate:
 export GROQ_API_KEY="gsk_..."   # the env: reference in the config above
 ./target/release/vibe-router config validate
 ```
+
+> **Warning:** `config validate` resolves every `env:` secret in the
+> file and **hard-fails (exit 1) if any referenced variable is unset** —
+> it lists each missing one. That includes the canonical
+> `vibe-router.toml.example`: validating it as-is fails until
+> `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, and
+> `OPENROUTER_API_KEY` are all exported (or those providers are
+> deleted). Export only the keys for providers you actually keep.
 
 ### 3. Run the Server
 

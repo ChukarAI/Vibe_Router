@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Vibe Router zero-key demo: mock primary (always 503) -> mock backup
+# (healthy), one "demo" combo, no API keys, loopback only.
+#
+# Usage:
+#   examples/demo/demo.sh [path-to-vibe-router-binary]
+#
+# With no argument the binary is taken from target/release/vibe-router
+# at the repository root (build it first: cargo build --release).
+# Ports: router 20150 (override with VIBE_DEMO_PORT), mocks 20151/20152.
+# Set DEMO_KEEP_RUNNING=1 to leave the demo up at the end (dashboard
+# inspection); Ctrl+C then cleans up. Everything started here is
+# killed on exit either way, and the demo database is removed.
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+BIN="${1:-$REPO_ROOT/target/release/vibe-router}"
+PORT="${VIBE_DEMO_PORT:-20150}"
+BASE="http://127.0.0.1:$PORT"
+CONFIG="$SCRIPT_DIR/vibe-router.toml"
+DB="$SCRIPT_DIR/vibe-router-demo.db"
+
+if [ ! -x "$BIN" ]; then
+    echo "error: vibe-router binary not found/executable: $BIN" >&2
+    echo "build it first (cargo build --release) or pass its path:" >&2
+    echo "  $0 /path/to/vibe-router" >&2
+    exit 1
+fi
+command -v curl >/dev/null || { echo "error: curl is required" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "error: python3 is required (mock upstream)" >&2; exit 1; }
+
+# The demo talks to loopback only; a proxy from the environment must
+# never see (or break) these requests.
+export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+export NO_PROXY="$no_proxy"
+
+MOCK_PID=""
+ROUTER_PID=""
+cleanup() {
+    [ -n "$ROUTER_PID" ] && kill "$ROUTER_PID" 2>/dev/null || true
+    [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null || true
+    rm -f "$DB" "$DB-wal" "$DB-shm"
+}
+trap cleanup EXIT INT TERM
+
+beat() { printf '\n== %s ==\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# Fresh database every run so dashboard counters tell this run's story.
+rm -f "$DB" "$DB-wal" "$DB-shm"
+
+beat "1. Validate the demo config (no keys to resolve)"
+"$BIN" config validate -c "$CONFIG"
+
+beat "2. Start mock upstreams (primary :20151 always 503, backup :20152 healthy)"
+python3 "$SCRIPT_DIR/mock_upstream.py" &
+MOCK_PID=$!
+for _ in $(seq 1 50); do
+    if curl -fsS http://127.0.0.1:20152/v1/models >/dev/null 2>&1; then break; fi
+    kill -0 "$MOCK_PID" 2>/dev/null || fail "mock upstream exited during startup (ports 20151/20152 busy?)"
+    sleep 0.2
+done
+curl -fsS http://127.0.0.1:20152/v1/models >/dev/null || fail "mock upstream did not come up"
+
+beat "3. Start Vibe Router on $BASE"
+"$BIN" serve -c "$CONFIG" --port "$PORT" &
+ROUTER_PID=$!
+for _ in $(seq 1 50); do
+    if curl -fsS "$BASE/v1/models" >/dev/null 2>&1; then break; fi
+    kill -0 "$ROUTER_PID" 2>/dev/null || fail "router exited during startup (port $PORT busy?)"
+    sleep 0.2
+done
+curl -fsS "$BASE/v1/models" >/dev/null || fail "router did not come up on $BASE"
+
+beat "4. Models: the demo combo is addressable next to both providers"
+curl -fsS "$BASE/v1/models" | python3 -c '
+import json, sys
+ids = [m["id"] for m in json.load(sys.stdin)["data"]]
+print("  " + ", ".join(ids))
+assert "demo" in ids, "demo combo missing from /v1/models"
+'
+
+completion() { # $1 = model, $2 = header dump file
+    curl -fsS -D "$2" "$BASE/v1/chat/completions" \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}]}"
+}
+header() { grep -i "^x-vibe-router-$1:" "$2" | tr -d '\r' | awk '{print $2}'; }
+content_of() {
+    python3 -c '
+import json, sys
+print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+}
+
+HDRS="$(mktemp)"
+trap 'rm -f "$HDRS"; cleanup' EXIT INT TERM
+
+beat "5. Completion via combo \"demo\": primary 503s, backup answers (failover)"
+BODY="$(completion demo "$HDRS")"
+echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
+echo "  content:  $(printf '%s' "$BODY" | content_of)"
+[ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected failover to mock-backup"
+
+beat "6. Same combo request again: still MISS, by design"
+BODY="$(completion demo "$HDRS")"
+echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
+echo "  A fallback-served answer is never cached under the combo name,"
+echo "  so the primary is never replayed past once it recovers (it is"
+echo "  retried after its failure cooldown, not masked by a stale hit)."
+[ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback answer must not be cached"
+
+beat "7. Direct provider model twice: MISS, then cache HIT"
+BODY="$(completion mock-backup/demo-model "$HDRS")"
+echo "  first:  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
+[ "$(header cache "$HDRS")" = "MISS" ] || fail "first direct request should MISS"
+BODY="$(completion mock-backup/demo-model "$HDRS")"
+echo "  second: provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
+echo "  content:  $(printf '%s' "$BODY" | content_of)"
+[ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
+
+beat "8. Streaming via combo \"demo\": full text, first word included"
+curl -fsS -N "$BASE/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"demo","stream":true,"messages":[{"role":"user","content":"Say hello"}]}' \
+    | python3 -c '
+import json, sys
+parts, done = [], False
+for line in sys.stdin:
+    line = line.strip()
+    if not line.startswith("data:"):
+        continue
+    payload = line[5:].strip()
+    if payload == "[DONE]":
+        done = True
+        continue
+    for choice in json.loads(payload).get("choices", []):
+        parts.append(choice.get("delta", {}).get("content") or "")
+text = "".join(parts)
+print("  streamed: " + text)
+assert done, "stream never sent [DONE]"
+assert text == "Hello from the mock-backup upstream, routed by Vibe Router.", text
+'
+
+beat "9. Anthropic surface: POST /v1/messages with the same combo"
+curl -fsS "$BASE/v1/messages" \
+    -H 'Content-Type: application/json' \
+    -H 'anthropic-version: 2023-06-01' \
+    -d '{"model":"demo","max_tokens":64,"messages":[{"role":"user","content":"Say hello"}]}' \
+    | python3 -c '
+import json, sys
+resp = json.load(sys.stdin)
+text = "".join(b.get("text", "") for b in resp.get("content", []))
+print("  type:", resp.get("type"), " model:", resp.get("model"))
+print("  content:  " + text)
+assert resp.get("type") == "message", resp
+assert "mock-backup" in text, text
+'
+
+beat "10. Dashboard"
+curl -fsS "$BASE/" | grep -q "Vibe Router" || fail "dashboard did not serve"
+echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
+echo "  Counters now show this run: failovers served by mock-backup,"
+echo "  one cache hit, zero spend (mock models are declared free)."
+
+beat "Demo complete: failover, cache honesty, streaming, Anthropic surface"
+if [ "${DEMO_KEEP_RUNNING:-}" = "1" ]; then
+    echo "DEMO_KEEP_RUNNING=1: leaving the demo up at $BASE/ — Ctrl+C to stop and clean up."
+    wait "$ROUTER_PID"
+fi

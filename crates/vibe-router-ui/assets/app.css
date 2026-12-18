@@ -676,7 +676,14 @@ select:focus {
    horizontally on their own row instead of overflowing. */
 @media (max-width: 640px) {
   header { padding: 10px 14px; }
-  nav { order: 3; flex-basis: 100%; }
+  /* Fade the right edge so the cut-off tab reads as "scroll for
+     more", not as a clipped layout. */
+  nav {
+    order: 3;
+    flex-basis: 100%;
+    mask-image: linear-gradient(to right, black calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(to right, black calc(100% - 28px), transparent);
+  }
   .header-endpoint { display: none; }
   main { padding: 16px 14px; }
   .section-head { flex-wrap: wrap; gap: 8px; }

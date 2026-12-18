@@ -4,6 +4,14 @@
 # your providers. Secrets use env: references resolved at request time;
 # never commit literal keys. For private deployment details use
 # vibe-router.local.toml (that file is git-ignored).
+#
+# WARNING: `vibe-router config validate` resolves every env: secret
+# below and HARD-FAILS (exit 1) while any referenced variable is
+# unset, listing each missing one. Validating this file as-is
+# therefore fails until OPENAI_API_KEY, ANTHROPIC_API_KEY,
+# GEMINI_API_KEY and OPENROUTER_API_KEY are all exported. Delete the
+# providers you do not use (and their keys stop being required), or
+# start from the zero-key demo in examples/demo/ instead.
 
 [server]
 host = "127.0.0.1"

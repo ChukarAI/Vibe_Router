@@ -19,3 +19,6 @@ graphify-out/
 
 # Operator config copied from vibe-router.toml.example; may hold literal keys.
 vibe-router.toml
+
+# ...but the zero-key demo config is committed on purpose.
+!examples/demo/vibe-router.toml
