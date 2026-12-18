@@ -118,8 +118,10 @@ pub struct CircuitBreaker {
     /// move the breaker, but a stolen canary's verdict counts.
     pub probe_claim: Option<u64>,
     /// Outage episode counter, bumped when the breaker trips
-    /// from Closed (a new outage) or is tripped manually — not
-    /// when a canary failure re-opens it (same outage). Claim
+    /// from Closed (a new outage), is tripped manually, or
+    /// closes (the outage is over: sibling canaries of the
+    /// closed episode stop being verdicts) — not when a canary
+    /// failure re-opens it (same outage). Claim
     /// tokens carry the episode in their high bits, so a canary
     /// whose lease was stolen still presents a verdict for
     /// *this* outage: its success closes the breaker even
@@ -231,7 +233,12 @@ impl CircuitBreaker {
     }
 
     /// Close the breaker outright: zero the failure count, clear
-    /// the trip, free any probe claim.
+    /// the trip, free any probe claim, and end the outage
+    /// episode — a sibling canary still in flight (its lease was
+    /// stolen, or it simply finishes second) must not present a
+    /// verdict against the now-Closed breaker: its late liveness
+    /// would zero failures recorded after the close, and its
+    /// late failure would count toward a fresh trip.
     fn close(&mut self) {
         self.last_touched = Instant::now();
         self.consecutive_failures = 0;
@@ -239,6 +246,7 @@ impl CircuitBreaker {
         self.tripped_until = None;
         self.tripped_at = None;
         self.release_probe_claim();
+        self.probe_episode = self.probe_episode.wrapping_add(1);
     }
 
     pub fn record_success(&mut self, latency_ms: Option<u64>) {
@@ -826,6 +834,116 @@ impl HealthState {
         }
     }
 
+    /// Re-admit an extra send inside an already-admitted
+    /// attempt (same-candidate retry, multi-key rotation) and
+    /// book its RPM slot, atomically with the half-open canary
+    /// gate. The old path peeked (non-claiming) and then
+    /// charged, so when the breaker half-opened during a retry
+    /// delay the extra send went out as an unclaimed second
+    /// probe racing the real canary — and key rotation did not
+    /// re-check the gate at all.
+    ///
+    /// * `claim` is the attempt's existing canary token, when
+    ///   it already is the probe: the gate is not re-checked
+    ///   (the probe must be allowed to finish judging the
+    ///   provider), only the RPM slot is booked.
+    /// * Without a claim, an Open breaker, a HalfOpen breaker
+    ///   with a live probe, a model cooldown, or a full RPM
+    ///   window refuses the send: `Err(reopen)` and nothing is
+    ///   booked or claimed. HalfOpen with no live probe claims
+    ///   the canary for this attempt — the returned token must
+    ///   be carried into the send and its verdict (or released
+    ///   neutrally if the send never dispatches / the verdict
+    ///   is recorded tokenless by another layer).
+    ///
+    /// `charge_rpm` books the extra send's RPM slot; it is
+    /// false when no send has contacted yet (rotation past an
+    /// unusable secret), where the reserve's slot already covers
+    /// the first contacted send but the gate must still be
+    /// honoured. `Ok((claim_to_carry, generation))`: carry the
+    /// claim, and refund the generation (when booked) via
+    /// [`Self::refund_additional`] if the send never dispatches.
+    /// Lock order (circuits before inner) matches
+    /// `reserve_claim`, and at most one RPM slot is booked, so
+    /// there is no double-charge.
+    pub fn charge_retry(
+        &self,
+        model: &str,
+        claim: Option<u64>,
+        charge_rpm: bool,
+    ) -> Result<(Option<u64>, Option<u64>), Instant> {
+        self.maybe_prune();
+        let provider = provider_of(model);
+        let mut cg = self.circuits.write();
+        let cb = cg
+            .entry(provider.to_string())
+            .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
+        let mut half_open = false;
+        if claim.is_none() {
+            match cb.current_state() {
+                CircuitState::Open => {
+                    return Err(cb.tripped_until.unwrap_or_else(Instant::now));
+                }
+                CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
+                    return Err(cb.probe_lease_expiry().unwrap_or_else(Instant::now));
+                }
+                CircuitState::HalfOpen => half_open = true,
+                CircuitState::Closed => {}
+            }
+        }
+        let mut g = self.inner.write();
+        let e = g.entry(model.to_string()).or_default();
+        e.last_touched = Instant::now();
+        if claim.is_none() {
+            if let Some(until) = e.active_cooldown(Instant::now()) {
+                return Err(until);
+            }
+        }
+        let generation = if charge_rpm {
+            match e.rpm.reserve() {
+                (Usability::Ready, Some(generation)) => Some(generation),
+                (Usability::RateLimited(t), _) | (Usability::Cooldown(t), _) => return Err(t),
+                // Ready without a generation cannot happen; refuse
+                // rather than book an unrefundable slot (as in
+                // `charge_additional`).
+                (Usability::Ready, None) => return Err(Instant::now()),
+            }
+        } else {
+            // No charge due: the reserve's slot already covers
+            // this send and is counted in the window, so the
+            // window is not re-checked — only the gate/cooldown
+            // checks above apply.
+            None
+        };
+        // Booked: only now claim the canary, so a refused send
+        // never strands the probe.
+        let claim = if half_open {
+            let seq = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
+            let token = ((cb.probe_episode & 0xffff_ffff) << 32) | (seq & 0xffff_ffff);
+            cb.claim_probe(token);
+            Some(token)
+        } else {
+            claim
+        };
+        Ok((claim, generation))
+    }
+
+    /// Release one attempt's `in_flight` count without booking
+    /// a verdict: the attempt ended neutrally (client
+    /// disconnected mid-stream, route cancelled after dispatch)
+    /// so no outcome record will decrement it. Without this the
+    /// count leaked and the entry kept prune protection
+    /// forever. Unknown models are a no-op — a release must not
+    /// mint a health entry. Callers must call this exactly once
+    /// per admitted attempt that records no outcome; outcome
+    /// records and `refund_reservation` already decrement.
+    pub fn release_in_flight(&self, model: &str) {
+        let mut g = self.inner.write();
+        if let Some(e) = g.get_mut(model) {
+            e.in_flight = e.in_flight.saturating_sub(1);
+        }
+    }
+
     /// Record the outcome of an attempted candidate.
     pub fn record(&self, model: &str, outcome: Outcome) {
         self.record_since(model, outcome, None);
@@ -869,10 +987,14 @@ impl HealthState {
     /// a stolen owner is deferred while a fresher probe is live
     /// (that probe's verdict decides — no double-count, no
     /// claim theft), re-opens when no live probe remains, and
-    /// never extends an already re-opened trip. Any other
-    /// record — a stale pre-trip attempt, a tokenless manual
-    /// record — leaves the HalfOpen breaker and the claim
-    /// exactly as they are. The per-model cooldown/error entry
+    /// never extends an already re-opened trip. Once a canary
+    /// verdict closes the breaker the episode ends (`close`
+    /// bumps it): a sibling canary finishing afterwards carries
+    /// a stale claim and must not move the Closed breaker in
+    /// either direction. Any other record — a stale pre-trip
+    /// attempt, a tokenless manual record — leaves the HalfOpen
+    /// breaker and the claim exactly as they are. The per-model
+    /// cooldown/error entry
     /// is still updated: that verdict is about the model,
     /// whoever recorded it.
     pub fn record_since_claim(
@@ -898,9 +1020,21 @@ impl HealthState {
             };
             let owns_probe = cb.owns_probe(claim);
             let episode_claim = cb.claim_is_episode(claim);
+            // A claim token from an episode that already ended
+            // (a sibling canary closed the breaker, or a manual
+            // trip/reset superseded it): this attempt was admitted
+            // as a probe of an outage that is over, so its verdict
+            // must not move the breaker at all — falling through
+            // to the ordinary paths would let its late success
+            // zero post-close failures or its late failure count
+            // toward a fresh trip. Ordinary attempts carry no
+            // claim and are unaffected.
+            let stale_claim = claim.is_some() && !episode_claim;
             let failure = matches!(&outcome, Outcome::TimedOut)
                 || matches!(&outcome, Outcome::Fallback(f) if f.status >= 500);
-            if failure {
+            if stale_claim {
+                cb.last_touched = Instant::now();
+            } else if failure {
                 if owns_probe {
                     // The live canary's verdict: re-open.
                     cb.record_failure(true);
@@ -1200,6 +1334,7 @@ impl HealthState {
                 model: model.clone(),
                 cooling_until: e.active_cooldown(now),
                 backoff_level: e.backoff_level,
+                in_flight: e.in_flight,
                 rpm_used: e.rpm.used(),
                 // The tracker's unbounded sentinel is not a stated
                 // limit; snapshot reports 0 = "no configured limit".
@@ -1492,6 +1627,9 @@ pub struct ModelHealth {
     pub model: String,
     pub cooling_until: Option<Instant>,
     pub backoff_level: u32,
+    /// Attempts admitted by `reserve_claim` that have not yet
+    /// recorded an outcome or been neutrally released.
+    pub in_flight: u32,
     pub rpm_used: u32,
     pub rpm_limit: u32,
     /// Milliseconds until the RPM window resets, when a finite
@@ -1606,6 +1744,28 @@ pub trait HealthView: Send + Sync {
     /// in-flight count. Default no-op for views without
     /// accounting.
     fn refund_additional(&self, _candidate: &Candidate, _generation: u64) {}
+    /// Re-admit an extra send and book its RPM slot, claiming
+    /// the half-open canary when the breaker half-opened since
+    /// admission (see [`HealthState::charge_retry`]).
+    /// `Ok((claim_to_carry, generation))`, or `Err(reopen)` =
+    /// do not send. Default: no gate, just the RPM charge.
+    fn charge_retry(
+        &self,
+        candidate: &Candidate,
+        claim: Option<u64>,
+        charge_rpm: bool,
+    ) -> Result<(Option<u64>, Option<u64>), Instant> {
+        if charge_rpm {
+            self.charge_additional(candidate)
+                .map(|generation| (claim, Some(generation)))
+        } else {
+            Ok((claim, None))
+        }
+    }
+    /// Release one attempt's in-flight count without a verdict
+    /// (see [`HealthState::release_in_flight`]). Default no-op
+    /// for views without accounting.
+    fn release_in_flight(&self, _candidate: &Candidate) {}
 }
 
 impl HealthView for HealthState {
@@ -1650,6 +1810,17 @@ impl HealthView for HealthState {
     }
     fn refund_additional(&self, candidate: &Candidate, generation: u64) {
         self.refund_additional(&candidate.model, generation)
+    }
+    fn charge_retry(
+        &self,
+        candidate: &Candidate,
+        claim: Option<u64>,
+        charge_rpm: bool,
+    ) -> Result<(Option<u64>, Option<u64>), Instant> {
+        self.charge_retry(&candidate.model, claim, charge_rpm)
+    }
+    fn release_in_flight(&self, candidate: &Candidate) {
+        self.release_in_flight(&candidate.model)
     }
 }
 
@@ -2977,6 +3148,53 @@ mod tests {
             h.circuit_state("p"),
             CircuitState::Open,
             "canary failure re-opens: the count was not zeroed while Open"
+        );
+    }
+
+    #[test]
+    fn sibling_canary_verdicts_after_close_do_not_move_the_breaker() {
+        // Wave-26 audit: close() did not bump the probe episode,
+        // so a stolen canary whose sibling had already closed
+        // the breaker still presented an episode verdict: its
+        // late liveness zeroed failures recorded after the
+        // close, and its late failure counted toward a fresh
+        // trip. The first completing canary verdict ends the
+        // episode; sibling verdicts after the close are stale.
+        // Liveness variant: B closes, an ordinary failure lands,
+        // then A's late 400 must not zero the count — one more
+        // ordinary failure reaches the threshold (2) and trips.
+        let h = half_open_health();
+        h.circuits.write().get_mut("p").unwrap().probe_lease = Duration::from_millis(50);
+        let (_, a) = h.reserve_claim("p/m");
+        std::thread::sleep(Duration::from_millis(80));
+        let (_, b) = h.reserve_claim("p/m");
+        h.record_since_claim("p/m", Outcome::Success, None, b.claim);
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed, "B closes");
+        h.record("p/m", Outcome::fallback(500));
+        h.record_since_claim("p/m", Outcome::ClientError { status: 400 }, None, a.claim);
+        h.record("p/m", Outcome::fallback(500));
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Open,
+            "A's post-close liveness must not zero post-close failures"
+        );
+
+        // Failure variant: B closes, then A's late 5xx must not
+        // count toward a fresh trip — one ordinary failure after
+        // it is only 1 of 2.
+        let h = half_open_health();
+        h.circuits.write().get_mut("p").unwrap().probe_lease = Duration::from_millis(50);
+        let (_, a) = h.reserve_claim("p/m");
+        std::thread::sleep(Duration::from_millis(80));
+        let (_, b) = h.reserve_claim("p/m");
+        h.record_since_claim("p/m", Outcome::Success, None, b.claim);
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed, "B closes");
+        h.record_since_claim("p/m", Outcome::fallback(500), None, a.claim);
+        h.record("p/m", Outcome::fallback(500));
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Closed,
+            "A's post-close failure must not count toward a fresh trip"
         );
     }
 }

@@ -6,6 +6,21 @@ such change is called out below.
 
 ## Unreleased
 
+- **Routing/health audit fixes (wave 26 batch A)**: latency
+  ordering now runs within capability tiers (a fast
+  stated-incapable candidate no longer jumps ahead of capable
+  ones); budget expiry during a same-candidate retry sleep
+  keeps the contacted verdict (429/401) instead of a
+  breaker-counted 504; same-candidate retries and key rotation
+  re-admit through the half-open canary gate atomically,
+  claiming the probe when it is free; client disconnect
+  mid-stream releases the health in-flight count; error text
+  rules only match on plausible statuses (a 400 mentioning
+  "capacity" is a client error again) and fixed-cooldown
+  fallbacks no longer reset the exponential-backoff level;
+  an unusable key secret no longer masks a cooling key's
+  reopen; sibling canary verdicts after the breaker closes no
+  longer move it.
 - **Docs/help accuracy pass**: quickstart now disables the
   default-on proxy/local auto-discovery explicitly (banner
   "Providers: 2" holds as written); binary/RSS figures corrected

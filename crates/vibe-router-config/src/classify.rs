@@ -6,7 +6,11 @@
 //!
 //! Evaluation order is the semantics:
 //!   1. Text rules, in declaration order (a `429` whose body says
-//!      "quota exceeded" should back off exponentially, not sleep 5s).
+//!      "quota exceeded" should back off exponentially, not sleep 5s),
+//!      but only on statuses where the wording is plausible
+//!      evidence of a provider/account fault (401/402/403/408/429
+//!      and 5xx): a 400 mentioning "capacity" is the client's bad
+//!      request, not an overloaded provider.
 //!   2. Status rules, in declaration order.
 //!   3. Built-in fallbacks: non-account 4xx are request-scoped (do NOT fall
 //!      over, do NOT cool down — that would remove a healthy connection from
@@ -71,11 +75,10 @@ impl ConfigClassifier {
             .cooldown_ms
             .map(Duration::from_millis)
             .unwrap_or_else(|| Duration::from_millis(self.transient_ms));
-        Outcome::Fallback(
-            Fallback::new(status)
-                .with_cooldown(self.capped(cooldown))
-                .with_backoff(0),
-        )
+        // No `with_backoff`: a fixed-cooldown fallback leaves the
+        // stored exponential-backoff level untouched — only a
+        // success resets it, and only a backoff rule raises it.
+        Outcome::Fallback(Fallback::new(status).with_cooldown(self.capped(cooldown)))
     }
 
     fn builtin(&self, status: u16) -> Outcome {
@@ -90,10 +93,10 @@ impl ConfigClassifier {
         if (400..500).contains(&status) && !matches!(status, 402 | 429) {
             return Outcome::ClientError { status };
         }
+        // As above: leave the backoff level untouched.
         Outcome::Fallback(
             Fallback::new(status)
-                .with_cooldown(self.capped(Duration::from_millis(self.transient_ms)))
-                .with_backoff(0),
+                .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
         )
     }
 
@@ -107,10 +110,20 @@ impl ErrorClassifier for ConfigClassifier {
     fn classify(&self, status: u16, body_text: &str, prev_level: u32) -> Outcome {
         let lower = body_text.to_ascii_lowercase();
 
-        for rule in &self.rules {
-            if let ErrorRuleMatch::Text(needle) = &rule.match_ {
-                if !lower.is_empty() && lower.contains(&needle.to_ascii_lowercase()) {
-                    return self.verdict(rule, status, prev_level);
+        // Text rules are gated to statuses where overload/quota
+        // wording is plausible provider/account evidence. Without
+        // the gate a 400 "context capacity exceeded" matched the
+        // default "capacity" rule and fell over with exponential
+        // backoff instead of returning the client's bad request.
+        // 529 (Anthropic overloaded) is 5xx; quota wording also
+        // arrives on 402/403, rate-limit wording on 429/503.
+        let text_plausible = matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500;
+        if text_plausible {
+            for rule in &self.rules {
+                if let ErrorRuleMatch::Text(needle) = &rule.match_ {
+                    if !lower.is_empty() && lower.contains(&needle.to_ascii_lowercase()) {
+                        return self.verdict(rule, status, prev_level);
+                    }
                 }
             }
         }
@@ -210,7 +223,10 @@ mod tests {
         let o = c.classify(503, "upstream went away", 0);
         let f = fb(&o);
         assert_eq!(f.cooldown, Some(Duration::from_millis(5_000)));
-        assert_eq!(f.backoff_level, Some(0));
+        assert_eq!(
+            f.backoff_level, None,
+            "fixed-cooldown fallback leaves the backoff level untouched"
+        );
     }
 
     #[test]
@@ -281,6 +297,75 @@ mod tests {
         assert_eq!(
             c.classify(401, "invalid api key", 0),
             Outcome::FailoverNoCooldown { status: 401 }
+        );
+    }
+
+    #[test]
+    fn text_rules_do_not_turn_client_errors_into_fallbacks() {
+        // Wave-26 audit: text rules were status-blind, so a 400
+        // whose body mentioned "capacity" (context window) or
+        // "overloaded" matched the default overload rules and
+        // fell over with exponential backoff instead of handing
+        // the client its own bad request back.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for body in [
+            "context capacity exceeded: too many tokens",
+            "request overloaded with parameters",
+            "rate limit field must be a positive integer",
+        ] {
+            assert_eq!(
+                c.classify(400, body, 3),
+                Outcome::ClientError { status: 400 },
+                "400 mentioning overload wording is still a client error: {body}"
+            );
+        }
+        assert_eq!(
+            c.classify(422, "capacity must be at least 1", 0),
+            Outcome::ClientError { status: 422 }
+        );
+        // Genuine overload wording on plausible statuses still
+        // falls back with backoff: 529 overloaded, 503 capacity,
+        // 402 quota, 429 rate limit.
+        for (status, body) in [
+            (529, "overloaded_error"),
+            (503, "service at capacity"),
+            (402, "quota exceeded"),
+            (429, "rate limit exceeded"),
+        ] {
+            let o = c.classify(status, body, 2);
+            assert_eq!(o.status(), status, "{status} {body}");
+            assert_eq!(
+                fb(&o).backoff_level,
+                Some(3),
+                "{status} {body} backs off from the previous level"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_cooldown_fallbacks_leave_backoff_level_untouched() {
+        // Wave-26 audit: a fixed-cooldown fallback (503 status
+        // rule, builtin transient) carried `with_backoff(0)`,
+        // resetting an earned exponential-backoff level even
+        // though only a success should reset it. `None` is the
+        // "do not touch the stored level" verdict.
+        let c = classifier(rules());
+        assert_eq!(
+            fb(&c.classify(503, "upstream went away", 7)).backoff_level,
+            None,
+            "status-rule fallback must not reset the backoff level"
+        );
+        assert_eq!(
+            fb(&c.classify(401, "bad key", 7)).backoff_level,
+            None,
+            "fixed auth cooldown must not reset the backoff level"
+        );
+        let c = classifier(vec![]);
+        assert_eq!(
+            fb(&c.classify(502, "", 7)).backoff_level,
+            None,
+            "builtin transient fallback must not reset the level"
         );
     }
 }

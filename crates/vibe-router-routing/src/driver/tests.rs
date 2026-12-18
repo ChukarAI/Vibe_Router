@@ -2323,3 +2323,214 @@ async fn huge_request_budget_and_retry_delay_do_not_panic() {
     let err = r.route(body).await.unwrap_err();
     assert_eq!(err.status(), 503, "huge delay overruns budget, 503 stands");
 }
+
+// -- wave 26 batch A: routing/health audit regressions ----------------------
+
+#[tokio::test]
+async fn latency_ordering_does_not_repromote_capability_demoted() {
+    // Audit MED-HIGH: latency ordering ran on the whole list
+    // after the capability partition, so a stated-incapable
+    // candidate with the fastest p50 jumped back ahead of every
+    // capable one. Ordering must stay within capability tiers.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(true), None, None));
+    metadata.insert("b/y".to_string(), (Some(false), None, None));
+    metadata.insert("c/z".to_string(), (Some(true), None, None));
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert("b/y".to_string(), measured(10, 10));
+    stats.insert("c/z".to_string(), measured(100, 10));
+    let mut scripts = HashMap::new();
+    for m in ["x", "y", "z"] {
+        scripts.insert(m.to_string(), vec![Script::Json(200, ok_body(m))]);
+    }
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_metadata(metadata)
+            .with_measured(stats),
+    );
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        Policy {
+            combo_latency_ordering: true,
+            ..quick_policy()
+        },
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [],
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    });
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.provider, "c",
+        "fastest capable candidate serves; demoted b/y stays last resort"
+    );
+    assert_eq!(routed.fell_back_past, 1, "demoted b/y stood ahead of c/z");
+}
+
+#[tokio::test]
+async fn budget_expiry_during_retry_sleep_keeps_contacted_verdict() {
+    // Audit MED: the deadline check at the top of the retry
+    // loop overwrote a contacted 429 with a breaker-counted
+    // TimedOut/504 when the budget expired during the retry
+    // sleep. The contacted verdict must stand, like the
+    // adjacent retry-overrun / budget / peek paths.
+    struct Retry429Classifier;
+    impl ErrorClassifier for Retry429Classifier {
+        fn classify(&self, status: u16, _body: &str, _prev: u32) -> Outcome {
+            Outcome::fallback(status)
+        }
+        fn retry_for(&self, status: u16) -> Option<RetryHint> {
+            (status == 429).then_some(RetryHint {
+                attempts: 1,
+                delay: Duration::from_millis(10),
+            })
+        }
+    }
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![Script::Json(429, err_body("rate limit"))],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let health = Arc::new(vibe_router_health::HealthState::with_circuit_breaker(
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        1,
+        Duration::from_secs(60),
+    ));
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(Retry429Classifier),
+        upstream.clone(),
+        Policy {
+            request_budget: Duration::from_millis(40),
+            ..quick_policy()
+        },
+    );
+    // Block the single-threaded runtime while the driver is in
+    // its retry sleep, so the sleep wakes after the deadline
+    // (scheduler overshoot under load, made deterministic).
+    tokio::spawn(async {
+        std::thread::sleep(Duration::from_millis(120));
+    });
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(
+        err.status(),
+        429,
+        "contacted 429 stands, not a fabricated 504: {}",
+        err.message()
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1, "no second send");
+    assert_eq!(
+        health.circuit_state("p"),
+        vibe_router_health::CircuitState::Closed,
+        "a 429 verdict is liveness, never a breaker-counted timeout"
+    );
+}
+
+#[tokio::test]
+async fn same_candidate_retry_claims_half_open_canary() {
+    // Audit MED: the retry re-check was a non-claiming peek, so
+    // when the breaker half-opened during the retry delay the
+    // retry sent as an unclaimed extra probe racing the real
+    // canary. Re-admission must claim the canary atomically and
+    // carry the claim into the send and the verdict.
+    struct Retry502Classifier;
+    impl ErrorClassifier for Retry502Classifier {
+        fn classify(&self, status: u16, _body: &str, _prev: u32) -> Outcome {
+            Outcome::fallback(status)
+        }
+        fn retry_for(&self, status: u16) -> Option<RetryHint> {
+            (status == 502).then_some(RetryHint {
+                attempts: 1,
+                delay: Duration::from_millis(90),
+            })
+        }
+    }
+    struct TripThenSucceed {
+        health: Arc<vibe_router_health::HealthState>,
+        calls: AtomicUsize,
+        retry_claim: Mutex<Option<Option<u64>>>,
+        reserve_during_retry_ready: Mutex<Option<bool>>,
+    }
+    #[async_trait::async_trait]
+    impl UpstreamClient for TripThenSucceed {
+        async fn execute(&self, req: UpstreamRequest) -> UpstreamResponse {
+            req.contact.mark_contacted();
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Concurrent failures trip the breaker (threshold
+                // 2, recovery 40ms) while this attempt is in its
+                // retry delay: by retry time it is HalfOpen with
+                // no probe claimed.
+                self.health.record("p/m", Outcome::fallback(500));
+                self.health.record("p/m", Outcome::fallback(500));
+                UpstreamResponse::Json {
+                    status: 502,
+                    body: err_body("bad gateway"),
+                    usage: None,
+                }
+            } else {
+                *self.retry_claim.lock() = Some(req.probe_claim);
+                *self.reserve_during_retry_ready.lock() =
+                    Some(self.health.reserve("p/other").is_ready());
+                UpstreamResponse::Json {
+                    status: 200,
+                    body: ok_body("m"),
+                    usage: Some(Usage::reported(1, 2)),
+                }
+            }
+        }
+    }
+    let health = Arc::new(vibe_router_health::HealthState::with_circuit_breaker(
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        2,
+        Duration::from_millis(40),
+    ));
+    let upstream = Arc::new(TripThenSucceed {
+        health: health.clone(),
+        calls: AtomicUsize::new(0),
+        retry_claim: Mutex::new(None),
+        reserve_during_retry_ready: Mutex::new(None),
+    });
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["p/m".to_string()]);
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(Retry502Classifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.expect("retry serves");
+    assert_eq!(routed.provider, "p");
+    assert!(
+        upstream.retry_claim.lock().expect("retry ran").is_some(),
+        "retry send carries the claimed canary token"
+    );
+    assert_eq!(
+        *upstream.reserve_during_retry_ready.lock(),
+        Some(false),
+        "single canary: no other reserve admitted during the retry"
+    );
+    assert_eq!(
+        health.circuit_state("p"),
+        vibe_router_health::CircuitState::Closed,
+        "the claimed canary's success closes the breaker"
+    );
+}

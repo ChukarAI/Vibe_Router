@@ -2410,3 +2410,249 @@ async fn padded_and_uppercase_header_refs_resolve_like_auth_secrets() {
     }
     std::env::remove_var("VIBE_ROUTER_TEST_HEADER_KEY");
 }
+
+// -- wave 26 batch A: routing/health audit regressions ----------------------
+
+/// Audit MED-LOW: a client disconnect mid-stream took the
+/// neutral path, which released the canary claim but never
+/// decremented health `in_flight` — the attempt leaked prune
+/// protection forever. Neutral release must decrement without
+/// booking a verdict.
+#[tokio::test]
+async fn abandoned_stream_releases_health_in_flight_without_verdict() {
+    use vibe_router_health::HealthState;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    // The driver's reserve books the attempt.
+    assert!(health.reserve("mock/m1").is_ready());
+    let chunks: Vec<String> = (0..100)
+        .map(|i| format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{i}\"}}}}]}}\n\n"))
+        .collect();
+    let mock = MockUpstream::sse(chunks).await;
+    let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(events); // client disconnects mid-stream
+    wait_until(
+        || {
+            health
+                .snapshot()
+                .iter()
+                .find(|m| m.model == "mock/m1")
+                .is_some_and(|m| m.in_flight == 0)
+        },
+        "neutral release decrements health in_flight",
+    )
+    .await;
+    let snap = health.snapshot();
+    let entry = snap.iter().find(|m| m.model == "mock/m1").unwrap();
+    assert!(entry.last_error.is_none(), "no failure verdict booked");
+    assert!(entry.last_success_at.is_none(), "no success verdict booked");
+}
+
+/// Audit LOW: one key's secret is unusable and the only other
+/// key is cooling — the terminal local error was the bare
+/// missing-secret fault with no reopen, masking the cooling
+/// key's known reopen from the driver's wait/Retry-After path.
+#[tokio::test]
+async fn unusable_secret_terminal_error_carries_cooling_reopen() {
+    std::env::remove_var("VIBE_ROUTER_TEST_MISSING_KEY_W26");
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let registry = registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["env:VIBE_ROUTER_TEST_MISSING_KEY_W26", "sk-cooling"],
+    ));
+    let pool = registry.provider("mock").unwrap().key_pool.clone();
+    pool.mark_cooldown(1, Some(Duration::from_secs(30)));
+    let upstream = HttpUpstream::new(registry);
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NoCredential);
+            let retry = e
+                .retry_after
+                .expect("cooling key's reopen must ride the terminal error");
+            assert!(
+                retry > Duration::from_secs(25) && retry <= Duration::from_secs(31),
+                "earliest cooling key reopens in ~30s, got {retry:?}"
+            );
+        }
+        other => panic!("expected Transport, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0, "nothing was sent");
+}
+
+/// Audit MED: key rotation had no health re-check, so a
+/// rotation send bypassed the half-open canary gate (another
+/// request's probe in flight) and an open breaker. Rotation
+/// must stop with the last contacted verdict instead.
+#[tokio::test]
+async fn key_rotation_stops_when_canary_gate_is_held_by_another() {
+    use vibe_router_core::Outcome;
+    use vibe_router_health::{CircuitState, HealthState};
+    let health = Arc::new(HealthState::with_circuit_breaker(
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        2,
+        Duration::from_millis(40),
+    ));
+    health.record("mock/m1", Outcome::fallback(500));
+    health.record("mock/m1", Outcome::fallback(500));
+    assert_eq!(health.circuit_state("mock"), CircuitState::Open);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(health.circuit_state("mock"), CircuitState::HalfOpen);
+    // Another request holds the single canary claim.
+    let (usability, _canary) = health.reserve_claim("mock/m1");
+    assert!(usability.is_ready());
+
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(429, r#"{"error":{"message":"rate limit"}}"#.into()),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let upstream = HttpUpstream::new(registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-a", "sk-b"],
+    )))
+    .with_health(health.clone());
+    // This attempt was admitted before the breaker half-opened
+    // (no claim of its own); its first key 429s.
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 429, .. }),
+        "rotation stops, last contacted verdict stands: {resp:?}"
+    );
+    assert_eq!(
+        mock.request_count(),
+        1,
+        "no rotation send past the canary gate"
+    );
+}
+
+/// Audit MED (claiming side): HalfOpen with no probe claimed —
+/// rotation re-admission claims the canary atomically for the
+/// rotation send instead of sending unclaimed, and releases it
+/// neutrally on return (the driver's verdict is tokenless, so
+/// the breaker stays HalfOpen for the next probe).
+#[tokio::test]
+async fn key_rotation_claims_free_half_open_canary() {
+    use vibe_router_core::Outcome;
+    use vibe_router_health::{CircuitState, HealthState};
+    let health = Arc::new(HealthState::with_circuit_breaker(
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        2,
+        Duration::from_millis(40),
+    ));
+    health.record("mock/m1", Outcome::fallback(500));
+    health.record("mock/m1", Outcome::fallback(500));
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(health.circuit_state("mock"), CircuitState::HalfOpen);
+
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(429, r#"{"error":{"message":"rate limit"}}"#.into()),
+        crate::mock::Reply::DelayedJson {
+            status: 200,
+            body: OK_JSON.into(),
+            header_delay: Duration::from_millis(400),
+            body_delay: Duration::ZERO,
+        },
+    ])
+    .await;
+    let upstream = Arc::new(
+        HttpUpstream::new(registry_for(pooled_provider(
+            "mock",
+            &mock.url(),
+            vec!["sk-a", "sk-b"],
+        )))
+        .with_health(health.clone()),
+    );
+    let task = {
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            upstream
+                .execute(req("mock", false, Duration::from_secs(5)))
+                .await
+        })
+    };
+    // The first key 429s immediately; the rotation send's
+    // headers are delayed 400ms, so at 150ms it is in flight
+    // holding the claim (the mock only captures a request once
+    // its response completes, so poll the clock, not the mock).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !health.reserve("mock/other").is_ready(),
+        "rotation send holds the single canary claim"
+    );
+    let resp = task.await.unwrap();
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    assert_eq!(
+        health.circuit_state("mock"),
+        CircuitState::HalfOpen,
+        "claim released neutrally; verdict belongs to the driver"
+    );
+    assert!(
+        health.reserve("mock/m1").is_ready(),
+        "next request can probe"
+    );
+}
+
+/// Audit MED (no-contact rotation): rotating past an unusable
+/// secret is still an extra send past the gate — the first key
+/// never contacted, so no RPM charge is due, but the canary
+/// gate must still refuse while another request probes.
+#[tokio::test]
+async fn rotation_past_unusable_secret_still_honours_canary_gate() {
+    use vibe_router_core::Outcome;
+    use vibe_router_health::{CircuitState, HealthState};
+    std::env::remove_var("VIBE_ROUTER_TEST_MISSING_KEY_W26B");
+    let health = Arc::new(HealthState::with_circuit_breaker(
+        Duration::from_millis(20),
+        Duration::from_secs(60),
+        2,
+        Duration::from_millis(40),
+    ));
+    health.record("mock/m1", Outcome::fallback(500));
+    health.record("mock/m1", Outcome::fallback(500));
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(health.circuit_state("mock"), CircuitState::HalfOpen);
+    let (usability, _canary) = health.reserve_claim("mock/m1");
+    assert!(usability.is_ready());
+
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let upstream = HttpUpstream::new(registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["env:VIBE_ROUTER_TEST_MISSING_KEY_W26B", "sk-good"],
+    )))
+    .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(
+            resp,
+            UpstreamResponse::Transport(ref e)
+                if e.kind == TransportErrorKind::NoCredential
+        ),
+        "gate refusal surfaces the local fault, no send: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 0, "no rotation send past the gate");
+}

@@ -242,6 +242,16 @@ struct ReservationGuard<H: HealthView> {
     contact: Option<ContactSignal>,
     claim: Option<u64>,
     release_claim: bool,
+    /// True while this guard owns the attempt's health
+    /// `in_flight` count: cleared when a verdict is recorded
+    /// (the record decrements) or a stream is handed to the
+    /// pump (its terminal/neutral path decrements). On drop
+    /// with ownership still held — cancellation after dispatch,
+    /// during the retry sleep — the count is released
+    /// neutrally instead of leaking prune protection forever;
+    /// the pre-dispatch initial-slot refund already decrements,
+    /// so that path does not release twice.
+    in_flight_owned: bool,
 }
 
 impl<H: HealthView> ReservationGuard<H> {
@@ -253,6 +263,7 @@ impl<H: HealthView> ReservationGuard<H> {
 
 impl<H: HealthView> Drop for ReservationGuard<H> {
     fn drop(&mut self) {
+        let mut in_flight_released = false;
         if let Some(generation) = self.refundable {
             let dispatched = self
                 .contact
@@ -262,9 +273,15 @@ impl<H: HealthView> Drop for ReservationGuard<H> {
                 if self.refundable_is_additional {
                     self.health.refund_additional(&self.candidate, generation);
                 } else {
+                    // The initial-slot refund also releases the
+                    // attempt's in-flight count.
                     self.health.refund_reservation(&self.candidate, generation);
+                    in_flight_released = true;
                 }
             }
+        }
+        if self.in_flight_owned && !in_flight_released {
+            self.health.release_in_flight(&self.candidate);
         }
         if self.release_claim {
             self.health.release_probe_claim(&self.candidate, self.claim);
@@ -439,9 +456,33 @@ where
         // candidates (≥5 success samples with a p50) first by ascending p50,
         // unmeasured candidates keep their relative order after them,
         // known-bad candidates last. Ordering never drops a candidate.
+        // It runs *within* capability tiers: ordering the whole
+        // list after the capability partition re-promoted a
+        // stated-incapable candidate with a fast p50 ahead of
+        // every capable one, undoing the demotion.
         if self.policy.combo_latency_ordering && is_chain && candidates.len() > 1 {
-            candidates =
-                order_by_measured_latency(candidates, |model| self.registry.measured_stats(model));
+            let incapable = |c: &Candidate| {
+                (needs_tools && c.supports_tools == Some(false))
+                    || (has_image && c.supports_vision == Some(false))
+            };
+            let stats = |model: &str| self.registry.measured_stats(model);
+            if (needs_tools || has_image) && candidates.iter().any(&incapable) {
+                let (capable, demoted): (Vec<Candidate>, Vec<Candidate>) =
+                    candidates.into_iter().partition(|c| !incapable(c));
+                if capable.is_empty() {
+                    // Safety valve above kept the original list
+                    // (every candidate stated-incapable): one
+                    // tier, order it whole.
+                    candidates = order_by_measured_latency(demoted, stats);
+                } else {
+                    candidates = order_by_measured_latency(capable, stats)
+                        .into_iter()
+                        .chain(order_by_measured_latency(demoted, stats))
+                        .collect();
+                }
+            } else {
+                candidates = order_by_measured_latency(candidates, stats);
+            }
         }
 
         // Vibe-Link Judge Retry: rotate by the retry ordinal so
@@ -867,7 +908,7 @@ where
         stream: bool,
         deadline: Instant,
         attempt_started: Instant,
-        gate: AttemptGate,
+        mut gate: AttemptGate,
     ) -> Result<Routed, AttemptFailure> {
         // Owns the reserve's RPM slot (refundable until contact)
         // and the canary claim until a verdict is recorded. Every
@@ -882,6 +923,7 @@ where
             contact: None,
             claim: gate.claim,
             release_claim: true,
+            in_flight_owned: true,
         };
         let (provider, upstream_model) = match split_model(&cand.model) {
             Some(parts) => parts,
@@ -988,6 +1030,14 @@ where
         // after a contacted failure, or a full RPM window refused
         // an extra send: surfaced for `Retry-After`.
         let mut blocked_until: Option<Instant> = None;
+        // The canary claim was acquired by a retry re-admission
+        // (the breaker half-opened during the retry delay), not
+        // at reserve: if that retry send then refuses locally
+        // without dispatching, the claim is released neutrally
+        // and the previous contacted verdict records tokenless,
+        // instead of judging the half-open breaker on evidence
+        // from before it half-opened.
+        let mut retry_claim_acquired = false;
 
         loop {
             if Instant::now() >= deadline {
@@ -1007,9 +1057,15 @@ where
                         blocked_until: None,
                     });
                 }
-                timed_out = true;
-                status = 504;
-                detail = "request budget exhausted".to_string();
+                // Budget expired during the retry sleep
+                // (scheduler overshoot past the delay check
+                // below): the last contacted verdict stands.
+                // Overwriting it with TimedOut/504 converted a
+                // contacted 429/401 into a breaker-counted
+                // timeout and masked the actionable status —
+                // every adjacent stop path (retry overrun,
+                // budget gate, gate refusal, local refusal)
+                // already preserves the contacted verdict.
                 break;
             }
             // Budget re-check per execute, not just at route
@@ -1051,27 +1107,29 @@ where
             // exists to avoid. (Multi-key rotation inside one
             // execute charges the same way in the transport.)
             if failures > 0 {
-                // Re-check the health gate after the retry delay:
-                // a concurrent failure may have cooled this
-                // candidate (or opened its breaker) while we
-                // slept, and the retry must not send into that
-                // cooldown. The last contacted verdict stands,
-                // exactly as when the RPM window refuses. The
-                // canary claim owner is exempt: peek reports its
-                // own busy probe as cooling, and the probe must
-                // be allowed to finish judging the provider.
-                if gate.claim.is_none() {
-                    match self.health.peek(cand) {
-                        Usability::Ready => {}
-                        Usability::Cooldown(t) | Usability::RateLimited(t) => {
-                            blocked_until = Some(t);
-                            break;
+                // Re-admit through the health gate after the
+                // retry delay, atomically with the extra send's
+                // RPM charge: a concurrent failure may have
+                // cooled this candidate or opened its breaker
+                // while we slept, and the retry must not send
+                // into that cooldown. When the breaker instead
+                // half-opened with no probe claimed, the retry
+                // claims the canary itself — the old non-claiming
+                // peek let it send as an unclaimed second probe
+                // racing the real canary. The last contacted
+                // verdict stands on refusal. A claim owner is
+                // exempt from the gate re-check (inside
+                // `charge_retry`): the probe must be allowed to
+                // finish judging the provider.
+                match self.health.charge_retry(cand, gate.claim, true) {
+                    Ok((claim, generation)) => {
+                        if gate.claim.is_none() && claim.is_some() {
+                            retry_claim_acquired = true;
                         }
-                    }
-                }
-                match self.health.charge_additional(cand) {
-                    Ok(generation) => {
-                        guard.refundable = Some(generation);
+                        gate.claim = claim;
+                        guard.claim = claim;
+                        req.probe_claim = claim;
+                        guard.refundable = generation;
                         guard.refundable_is_additional = true;
                     }
                     Err(reopen) => {
@@ -1098,8 +1156,11 @@ where
                     guard.contacted();
                     // Verdict recorded below (JSON) or owned by
                     // the stream pump from here (Stream): the
-                    // guard must not release the claim.
+                    // guard must not release the claim, and the
+                    // in-flight count is the record's / pump's to
+                    // decrement.
                     guard.release_claim = false;
+                    guard.in_flight_owned = false;
                     let usage = match &response {
                         UpstreamResponse::Json { usage, .. } => *usage,
                         _ => None,
@@ -1194,6 +1255,16 @@ where
                             format_mismatch,
                         });
                     }
+                    if retry_claim_acquired {
+                        // The retry claimed the canary but never
+                        // dispatched: release it neutrally and
+                        // record the previous contacted verdict
+                        // tokenless (see `retry_claim_acquired`).
+                        self.health.release_probe_claim(cand, gate.claim);
+                        gate.claim = None;
+                        guard.claim = None;
+                        req.probe_claim = None;
+                    }
                     blocked_until = retry_after.map(|d| instant_plus(Instant::now(), d));
                     break;
                 }
@@ -1241,10 +1312,12 @@ where
         self.health
             .record_since_claim(cand, outcome.clone(), attempt_started, gate.claim);
         // The verdict moved (or deliberately did not move) the
-        // breaker; the guard's neutral release no longer applies.
-        // A still-refundable extra slot (local refusal after a
-        // contacted failure) is refunded on drop.
+        // breaker; the guard's neutral release no longer applies,
+        // and the record already decremented the in-flight
+        // count. A still-refundable extra slot (local refusal
+        // after a contacted failure) is refunded on drop.
         guard.release_claim = false;
+        guard.in_flight_owned = false;
         if budget_blocked {
             return Err(AttemptFailure {
                 status: 429,

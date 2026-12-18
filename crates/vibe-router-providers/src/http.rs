@@ -82,6 +82,49 @@ impl Drop for ExtraSendGuard {
     }
 }
 
+/// RAII owner of a half-open canary claim acquired by key
+/// rotation re-admission (`HealthState::charge_retry`): the
+/// breaker half-opened after this attempt was admitted, so the
+/// rotation send claims the single probe instead of sending
+/// unclaimed past the gate. Released neutrally on drop — the
+/// attempt's verdict is recorded by the driver tokenless, so
+/// the breaker stays HalfOpen for the next probe — unless the
+/// claim is handed to a stream pump (which records the verdict
+/// with it), in which case the guard is disarmed.
+struct RotationClaimGuard {
+    health: Option<Arc<HealthState>>,
+    model_id: String,
+    claim: Option<u64>,
+}
+
+impl Drop for RotationClaimGuard {
+    fn drop(&mut self) {
+        if let (Some(health), Some(claim)) = (&self.health, self.claim) {
+            health.release_probe_claim(&self.model_id, Some(claim));
+        }
+    }
+}
+
+/// Attach the pool's earliest cooling-key reopen to a terminal
+/// local (no-contact) error that does not already carry one:
+/// when one key's secret is unusable and the only other keys
+/// are cooling, the bare missing-secret fault masked the known
+/// reopen from the driver's wait-and-retry / `Retry-After`
+/// path. Contacted errors are returned untouched — their
+/// verdict stands on its own.
+fn attach_cooling_reopen(
+    resp: UpstreamResponse,
+    pool: &crate::ProviderKeyPool,
+) -> UpstreamResponse {
+    match resp {
+        UpstreamResponse::Transport(mut e) if e.retry_after.is_none() => {
+            e.retry_after = pool.earliest_cooldown();
+            UpstreamResponse::Transport(e)
+        }
+        other => other,
+    }
+}
+
 /// How many buffered chunks a slow client may lag behind the upstream before
 /// backpressure pauses the read.
 const STREAM_BUFFER: usize = 32;
@@ -1197,6 +1240,14 @@ impl UpstreamClient for HttpUpstream {
         // when a 429/401 already happened.
         let mut last_contacted_error: Option<UpstreamResponse> = None;
         let model_id = format!("{}/{}", req.provider_id, req.model);
+        // Canary claim acquired by rotation re-admission, when
+        // the breaker half-opened after admission (see
+        // `RotationClaimGuard`).
+        let mut rotation_claim = RotationClaimGuard {
+            health: self.health.clone(),
+            model_id: model_id.clone(),
+            claim: None,
+        };
 
         loop {
             // The rotation loop itself is deadline-bound: without
@@ -1207,26 +1258,34 @@ impl UpstreamClient for HttpUpstream {
             // execute_json/execute_stream; this check stops starting
             // a fresh key with nothing left.
             if remaining_budget(&req).is_some_and(|r| r.is_zero()) {
-                return last_contacted_error.or(last_key_error).unwrap_or_else(|| {
-                    UpstreamResponse::Transport(transport(
-                        TransportErrorKind::Timeout,
-                        "request budget exhausted before key attempt",
-                    ))
-                });
+                return last_contacted_error
+                    .or_else(|| {
+                        last_key_error.map(|e| attach_cooling_reopen(e, &provider.key_pool))
+                    })
+                    .unwrap_or_else(|| {
+                        UpstreamResponse::Transport(transport(
+                            TransportErrorKind::Timeout,
+                            "request budget exhausted before key attempt",
+                        ))
+                    });
             }
             let Some((idx, secret_ref)) = provider.key_pool.select_healthy_except(&attempted)
             else {
-                return last_contacted_error.or(last_key_error).unwrap_or_else(|| {
-                    // Every key is cooling: surface the earliest
-                    // reopen so the driver can wait for it /
-                    // advertise Retry-After, instead of a bare
-                    // 503 with the wait pass suppressed.
-                    UpstreamResponse::Transport(transport_after(
-                        TransportErrorKind::NoCredential,
-                        "all API keys in the pool are cooling down or exhausted".to_string(),
-                        provider.key_pool.earliest_cooldown(),
-                    ))
-                });
+                return last_contacted_error
+                    .or_else(|| {
+                        last_key_error.map(|e| attach_cooling_reopen(e, &provider.key_pool))
+                    })
+                    .unwrap_or_else(|| {
+                        // Every key is cooling: surface the earliest
+                        // reopen so the driver can wait for it /
+                        // advertise Retry-After, instead of a bare
+                        // 503 with the wait pass suppressed.
+                        UpstreamResponse::Transport(transport_after(
+                            TransportErrorKind::NoCredential,
+                            "all API keys in the pool are cooling down or exhausted".to_string(),
+                            provider.key_pool.earliest_cooldown(),
+                        ))
+                    });
             };
             attempted.push(idx);
             // Per-send dispatch signal: marking it also marks
@@ -1239,18 +1298,43 @@ impl UpstreamClient for HttpUpstream {
             // never dispatches (unusable secret, cancellation
             // before dispatch); a dispatched send keeps it.
             let mut extra_generation = None;
-            if contacted {
+            if attempted.len() > 1 {
                 if let Some(health) = &self.health {
-                    match health.charge_additional(&model_id) {
-                        Ok(generation) => extra_generation = Some(generation),
+                    // Re-admit every rotation send through the
+                    // health gate, not just the RPM window:
+                    // rotation used to send past an open breaker
+                    // / another request's canary claim, and
+                    // unclaimed when the breaker had half-opened
+                    // with no probe. `charge_retry` refuses in
+                    // the first cases (the last verdict stands)
+                    // and claims the canary in the last (held by
+                    // `rotation_claim`). The RPM slot is charged
+                    // only once a previous key contacted: before
+                    // that (rotation past an unusable secret)
+                    // the driver's reserve already covers the
+                    // first contacted send.
+                    match health.charge_retry(
+                        &model_id,
+                        req.probe_claim.or(rotation_claim.claim),
+                        contacted,
+                    ) {
+                        Ok((claim, generation)) => {
+                            if req.probe_claim.is_none() {
+                                rotation_claim.claim = claim;
+                            }
+                            extra_generation = generation;
+                        }
                         Err(_) => {
                             tracing::debug!(
                                 provider = %provider.id,
-                                "RPM window full: stopping key rotation instead of an uncharged send"
+                                "health gate refused rotation send: stopping key rotation"
                             );
                             return last_contacted_error
-                                .or(last_key_error)
-                                .expect("contacted implies a contacted error was kept");
+                                .or_else(|| {
+                                    last_key_error
+                                        .map(|e| attach_cooling_reopen(e, &provider.key_pool))
+                                })
+                                .expect("rotation implies a previous key fault was kept");
                         }
                     }
                 }
@@ -1282,7 +1366,7 @@ impl UpstreamClient for HttpUpstream {
                 (
                     Some(Arc::new(StreamCompletion {
                         started,
-                        probe_claim: req.probe_claim,
+                        probe_claim: req.probe_claim.or(rotation_claim.claim),
                         guard: Some(guard),
                         health: self.health.clone(),
                         model: format!("{}/{}", req.provider_id, req.model),
@@ -1306,6 +1390,13 @@ impl UpstreamClient for HttpUpstream {
                     &contact,
                 )
                 .await;
+
+            if matches!(resp, UpstreamResponse::Stream { .. }) {
+                // The pump owns the rotation-acquired canary
+                // claim from here (it records the verdict with
+                // it); the guard must not release it neutrally.
+                rotation_claim.claim = None;
+            }
 
             // Nothing was sent with an unusable key: the extra
             // slot booked for it is refunded by `_extra_guard`
@@ -2213,10 +2304,14 @@ impl StreamCompletion {
 
     /// Client disconnected: no success/failure verdict, but release
     /// a half-open canary claim so the provider is not stranded in
-    /// HalfOpen until the probe lease expires.
+    /// HalfOpen until the probe lease expires, and release the
+    /// attempt's health in-flight count — no outcome record will
+    /// decrement it, so without this it leaked prune protection
+    /// forever.
     fn neutral(&self) {
         if let Some(health) = &self.health {
             health.release_probe_claim(&self.model, self.probe_claim);
+            health.release_in_flight(&self.model);
         }
     }
 }
