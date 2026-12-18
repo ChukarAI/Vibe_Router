@@ -1570,10 +1570,13 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
 
         if portable {
             tracing::info!("Syncing in-memory SQLite state to disk...");
+            // Final variant, not the periodic one: the snapshot
+            // must land before exit, never run detached behind
+            // the timeout (see `sync_to_disk_final`).
             if let Err(e) = shutdown_phase(
                 std::time::Duration::from_secs(10),
                 "final snapshot sync to disk",
-                state.backend.sync_to_disk(&cfg.storage.sqlite_path),
+                state.backend.sync_to_disk_final(&cfg.storage.sqlite_path),
             )
             .await
             {

@@ -183,8 +183,21 @@ pub trait StorageBackend: Send + Sync {
 
     /// Sync in-memory state to disk (for RAM-first zero-wear portable mode).
     /// Errors if queued usage rows could not be committed, so a
-    /// snapshot never silently certifies completeness.
+    /// snapshot never silently certifies completeness. The
+    /// periodic caller: implementations may run the snapshot on
+    /// a blocking thread, so dropping the future does not
+    /// guarantee the snapshot stopped.
     async fn sync_to_disk(&self, _path: &str) -> BackendResult<()> {
         Ok(())
+    }
+
+    /// [`Self::sync_to_disk`] for the final shutdown snapshot:
+    /// when this returns (or its caller times out), no snapshot
+    /// work may still be running detached behind it — the
+    /// process is about to exit and would cut it off. The
+    /// default delegates to `sync_to_disk`; the SQLite backend
+    /// overrides it to run the snapshot inline.
+    async fn sync_to_disk_final(&self, path: &str) -> BackendResult<()> {
+        self.sync_to_disk(path).await
     }
 }

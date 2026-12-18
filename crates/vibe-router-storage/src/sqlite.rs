@@ -631,12 +631,12 @@ pub struct SqliteStore {
     /// absent at hydration, so its later appearance is another
     /// process's state. Compared again immediately before the
     /// snapshot rename in [`SqliteStore::flush_to_disk`].
-    portable_stamp: Mutex<Option<Option<DiskStamp>>>,
+    portable_stamp: Arc<Mutex<Option<Option<DiskStamp>>>>,
     /// The path `portable_stamp` was captured from; the guard
     /// applies only to flushes back to that same file (a flush
     /// to a different path is an export copy, not a snapshot
     /// over the hydrated state).
-    portable_path: Mutex<Option<PathBuf>>,
+    portable_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// Whether a `PRAGMA journal_mode` result reports WAL. SQLite
@@ -1009,6 +1009,41 @@ fn rename_snapshot_into_place(tmp_path: &Path, disk_path: &Path) -> std::io::Res
     Ok(())
 }
 
+/// The cloneable pieces a portable snapshot needs, so the
+/// backup+fsync body can run on a blocking thread
+/// (`sync_to_disk`) without holding the whole store. The
+/// snapshot lock and dirty flag are the store's own, shared —
+/// a snapshot taken through these parts is indistinguishable
+/// from one taken through [`SqliteStore::flush_to_disk`].
+#[derive(Clone)]
+struct SnapshotParts {
+    conn: Arc<Mutex<rusqlite::Connection>>,
+    dirty: Arc<AtomicBool>,
+    snapshot_lock: Arc<Mutex<()>>,
+    portable_stamp: Arc<Mutex<Option<Option<DiskStamp>>>>,
+    portable_path: Arc<Mutex<Option<PathBuf>>>,
+}
+
+/// Run one synchronous storage scan/snapshot body on the
+/// blocking pool: the dashboard aggregates/metrics/cost scans
+/// and the portable snapshot each hold the single connection
+/// mutex for their whole run (hundreds of ms at 100k usage
+/// rows, longer for backup+fsync), and running them inline
+/// stalled a tokio worker for that long on top of the mutex
+/// wait every other storage caller already pays. The mutex
+/// discipline and error values are unchanged; only the thread
+/// moves. A panicked/cancelled blocking task surfaces as
+/// `Unavailable` instead of unwinding through the caller.
+async fn run_blocking_backend<T, F>(what: &'static str, body: F) -> BackendResult<T>
+where
+    F: FnOnce() -> BackendResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(body)
+        .await
+        .map_err(|e| BackendError::Unavailable(format!("{what} task failed: {e}")))?
+}
+
 impl SqliteStore {
     /// Open (creating if needed) a disk-backed store, or `:memory:`.
     ///
@@ -1154,8 +1189,8 @@ impl SqliteStore {
             persisted_rates: RwLock::new(Arc::new(persisted_rates)),
             declared_rates: RwLock::new(Arc::new(HashMap::new())),
             path: path_str,
-            portable_stamp: Mutex::new(None),
-            portable_path: Mutex::new(None),
+            portable_stamp: Arc::new(Mutex::new(None)),
+            portable_path: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1433,6 +1468,23 @@ impl SqliteStore {
     /// logs the failure; the operator stops the other process and
     /// restarts portable mode to re-hydrate.
     pub fn flush_to_disk(&self, disk_path: impl AsRef<Path>) -> BackendResult<()> {
+        self.snapshot_parts().flush_to_disk(disk_path.as_ref())
+    }
+
+    /// The shared pieces a snapshot needs (see [`SnapshotParts`]).
+    fn snapshot_parts(&self) -> SnapshotParts {
+        SnapshotParts {
+            conn: self.conn.clone(),
+            dirty: self.dirty.clone(),
+            snapshot_lock: self.snapshot_lock.clone(),
+            portable_stamp: self.portable_stamp.clone(),
+            portable_path: self.portable_path.clone(),
+        }
+    }
+}
+
+impl SnapshotParts {
+    fn flush_to_disk(&self, disk_path: &Path) -> BackendResult<()> {
         // Serialize with any other in-flight snapshot (periodic + shutdown).
         let _snapshot_guard = self.snapshot_lock.lock();
         // Clear dirty BEFORE the backup, under the snapshot lock:
@@ -1443,7 +1495,7 @@ impl SqliteStore {
         // flush keeps dirty set, so the periodic caller retries
         // and keeps logging the refusal).
         let was_dirty = self.dirty.swap(false, Ordering::Relaxed);
-        let result = self.flush_to_disk_locked(disk_path.as_ref());
+        let result = self.flush_to_disk_locked(disk_path);
         if result.is_err() && was_dirty {
             self.dirty.store(true, Ordering::Relaxed);
         }
@@ -1612,7 +1664,9 @@ impl SqliteStore {
         }
         Ok(())
     }
+}
 
+impl SqliteStore {
     /// Replace the declared-price map (stated `price_micros` per
     /// concrete `provider/model`, from config / catalog / runtime
     /// declarations). The server pushes a fresh map on build, on
@@ -1680,105 +1734,120 @@ impl SqliteStore {
         &self,
         window: Duration,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
-        let now = now_secs();
-        let cutoff = now.saturating_sub(window.as_secs() as i64);
-        // One lock across both queries: the exact-latency pass is
-        // sized from the grouped pass, and a writer slipping rows
-        // between them would break that bound.
-        let conn = self.conn.lock();
-        // Grouped in SQL: one row per distinct key crosses into
-        // Rust, never every usage row in the window. Counts and
-        // success counts are exact; success latencies ride the
-        // same fixed-bucket histogram as `usage_metrics_conn`.
-        let sql = model_aggregates_sql();
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mapped = stmt
-            .query_map([cutoff, now], |r| {
-                let mut hist = [0u64; 24];
-                for (i, bucket) in hist.iter_mut().enumerate() {
-                    *bucket = saturating_u64(r.get::<_, f64>(3 + i)?);
-                }
-                Ok((
-                    r.get::<_, String>(0)?,
-                    clamped_u64(r.get::<_, i64>(1)?),
-                    saturating_u64(r.get::<_, f64>(2)?),
-                    hist,
-                ))
-            })
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut groups: Vec<(String, u64, u64, [u64; 24])> = Vec::new();
-        for row in mapped {
-            groups.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
-        }
-        drop(stmt);
+        let conn = self.conn.clone();
+        run_blocking_backend("model usage aggregates scan", move || {
+            let conn = conn.lock();
+            model_usage_aggregates_conn(&conn, window)
+        })
+        .await
+    }
+}
 
-        // Exact p50 while the window's success samples (counted
-        // per key, so combo-addressed rows count twice — exactly
-        // the vectors the fold below builds) fit the same cap
-        // `usage_metrics_conn` uses; beyond it the histogram
-        // bucket bound stands, so a busy 24h window never
-        // materializes per-key latency vectors without bound.
-        let total_success_samples: u64 = groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.2));
-        let mut exact: HashMap<String, Vec<u64>> = HashMap::new();
-        if total_success_samples > 0 && total_success_samples <= EXACT_LATENCY_MAX_ROWS {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT requested_model, served_model, provider, latency_ms
+/// [`SqliteStore::model_usage_aggregates`] body over a locked
+/// connection (see that method for the semantics).
+fn model_usage_aggregates_conn(
+    conn: &rusqlite::Connection,
+    window: Duration,
+) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
+    let now = now_secs();
+    let cutoff = now.saturating_sub(window.as_secs() as i64);
+    // One lock across both queries (held by the caller): the
+    // exact-latency pass is sized from the grouped pass, and a
+    // writer slipping rows between them would break that bound.
+    // Grouped in SQL: one row per distinct key crosses into
+    // Rust, never every usage row in the window. Counts and
+    // success counts are exact; success latencies ride the
+    // same fixed-bucket histogram as `usage_metrics_conn`.
+    let sql = model_aggregates_sql();
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mapped = stmt
+        .query_map([cutoff, now], |r| {
+            let mut hist = [0u64; 24];
+            for (i, bucket) in hist.iter_mut().enumerate() {
+                *bucket = saturating_u64(r.get::<_, f64>(3 + i)?);
+            }
+            Ok((
+                r.get::<_, String>(0)?,
+                clamped_u64(r.get::<_, i64>(1)?),
+                saturating_u64(r.get::<_, f64>(2)?),
+                hist,
+            ))
+        })
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mut groups: Vec<(String, u64, u64, [u64; 24])> = Vec::new();
+    for row in mapped {
+        groups.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
+    }
+    drop(stmt);
+
+    // Exact p50 while the window's success samples (counted
+    // per key, so combo-addressed rows count twice — exactly
+    // the vectors the fold below builds) fit the same cap
+    // `usage_metrics_conn` uses; beyond it the histogram
+    // bucket bound stands, so a busy 24h window never
+    // materializes per-key latency vectors without bound.
+    let total_success_samples: u64 = groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.2));
+    let mut exact: HashMap<String, Vec<u64>> = HashMap::new();
+    if total_success_samples > 0 && total_success_samples <= EXACT_LATENCY_MAX_ROWS {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT requested_model, served_model, provider, latency_ms
                      FROM usage
                      WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
                        AND (error_code IS NULL OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))
                        AND status BETWEEN 200 AND 299"
+            ))
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        let mapped = stmt
+            .query_map([cutoff, now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-            let mapped = stmt
-                .query_map([cutoff, now], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                })
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-            // Streaming fold: rows are consumed one at a time and
-            // only the (cap-bounded) latency samples are kept.
-            for row in mapped {
-                let (requested, served, provider, latency_ms) =
-                    row.map_err(|e| BackendError::Query(e.to_string()))?;
-                let latency = latency_ms.max(0) as u64;
-                let served_key = served_aggregate_key(&provider, served);
-                if !requested.is_empty() && requested != served_key {
-                    exact.entry(requested).or_default().push(latency);
-                }
-                exact.entry(served_key).or_default().push(latency);
-            }
-        }
-
-        Ok(groups
-            .into_iter()
-            .map(|(model, samples, successes, hist)| {
-                let latency_p50_ms = if successes == 0 {
-                    None
-                } else if let Some(latencies) = exact.get_mut(&model) {
-                    latencies.sort_unstable();
-                    Some(percentile(latencies, 0.50))
-                } else {
-                    Some(hist_percentile(&hist, successes, 0.50))
-                };
-                let aggregate = ModelUsageAggregate {
-                    model: model.clone(),
-                    latency_p50_ms,
-                    success_rate: successes as f64 / samples as f64,
-                    samples,
-                    success_samples: successes,
-                };
-                (model, aggregate)
             })
-            .collect())
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        // Streaming fold: rows are consumed one at a time and
+        // only the (cap-bounded) latency samples are kept.
+        for row in mapped {
+            let (requested, served, provider, latency_ms) =
+                row.map_err(|e| BackendError::Query(e.to_string()))?;
+            let latency = latency_ms.max(0) as u64;
+            let served_key = served_aggregate_key(&provider, served);
+            if !requested.is_empty() && requested != served_key {
+                exact.entry(requested).or_default().push(latency);
+            }
+            exact.entry(served_key).or_default().push(latency);
+        }
     }
 
+    Ok(groups
+        .into_iter()
+        .map(|(model, samples, successes, hist)| {
+            let latency_p50_ms = if successes == 0 {
+                None
+            } else if let Some(latencies) = exact.get_mut(&model) {
+                latencies.sort_unstable();
+                Some(percentile(latencies, 0.50))
+            } else {
+                Some(hist_percentile(&hist, successes, 0.50))
+            };
+            let aggregate = ModelUsageAggregate {
+                model: model.clone(),
+                latency_p50_ms,
+                success_rate: successes as f64 / samples as f64,
+                samples,
+                success_samples: successes,
+            };
+            (model, aggregate)
+        })
+        .collect())
+}
+
+impl SqliteStore {
     /// Compute the cost of a record, marking it unpriced when no rate
     /// exists. An unknown price is never reported as zero-cost-by-
     /// statement: it stores 0 and counts as unpriced.
@@ -1827,13 +1896,19 @@ impl SqliteStore {
     }
 
     async fn usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
-        let conn = self.conn.lock();
-        usage_metrics_conn(&conn)
+        let conn = self.conn.clone();
+        run_blocking_backend("usage metrics scan", move || {
+            usage_metrics_conn(&conn.lock())
+        })
+        .await
     }
 
     async fn cost_breakdown(&self) -> BackendResult<CostBreakdown> {
-        let conn = self.conn.lock();
-        cost_breakdown_conn(&conn)
+        let conn = self.conn.clone();
+        run_blocking_backend("cost breakdown scan", move || {
+            cost_breakdown_conn(&conn.lock())
+        })
+        .await
     }
 }
 
@@ -3157,6 +3232,27 @@ impl StorageBackend for SqliteStore {
 
     async fn sync_to_disk(&self, path: &str) -> BackendResult<()> {
         self.flush().await?;
+        // Backup + fsync on the blocking pool (see
+        // `run_blocking_backend`): the periodic portable snapshot
+        // must not stall a tokio worker. If the caller drops this
+        // future the snapshot still runs to completion detached —
+        // harmless for the periodic caller, which is why the
+        // shutdown path uses `sync_to_disk_final` instead.
+        let parts = self.snapshot_parts();
+        let path = path.to_string();
+        run_blocking_backend("portable snapshot", move || {
+            parts.flush_to_disk(Path::new(&path))
+        })
+        .await
+    }
+
+    async fn sync_to_disk_final(&self, path: &str) -> BackendResult<()> {
+        self.flush().await?;
+        // Inline on purpose: at shutdown the snapshot must land
+        // before the process exits, and a detached blocking task
+        // could be cut off by exit after the caller's timeout
+        // fires. The server is already drained here, so blocking
+        // this worker costs nothing.
         self.flush_to_disk(path)
     }
 }
@@ -4712,6 +4808,76 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1, "concurrent snapshots must not corrupt the image");
         drop(conn);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // Holding the mutexes across the timer await is the point
+    // of the test: it simulates a scan/snapshot in progress.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn scans_and_snapshot_do_not_stall_the_async_worker() {
+        // Regression: the aggregates/metrics/cost scans and the
+        // portable snapshot ran synchronously on the async
+        // worker under the single connection mutex, so a
+        // dashboard poll (or the periodic snapshot) stalled the
+        // worker for the whole scan. With one worker thread and
+        // the connection mutex held by this test, each call must
+        // still let a timer on the worker fire; the scan itself
+        // completes once the mutex is released. (Inline, the
+        // first call would block the only worker on the mutex
+        // and the timer could never fire.)
+        let (path, dir) = temp_db("blocking-scans");
+        let store = Arc::new(SqliteStore::open(&path).await.unwrap());
+        store.record_usage(&record("chain")).await.unwrap();
+        store.flush().await.unwrap();
+
+        let guard = store.conn.lock();
+        let metrics = tokio::spawn({
+            let store = store.clone();
+            async move { store.get_usage_metrics().await }
+        });
+        let aggregates = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .get_model_usage_aggregates(Duration::from_secs(3600))
+                    .await
+            }
+        });
+        let costs = tokio::spawn({
+            let store = store.clone();
+            async move { store.get_cost_breakdown().await }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(50)),
+        )
+        .await
+        .expect("async worker stays responsive while scans wait on the mutex");
+        drop(guard);
+        assert_eq!(metrics.await.unwrap().unwrap().requests, 1);
+        assert!(!aggregates.await.unwrap().unwrap().is_empty());
+        assert_eq!(costs.await.unwrap().unwrap().by_provider["p"].requests, 1);
+
+        // Same for the periodic snapshot path: hold the snapshot
+        // lock, the worker must stay responsive, and the
+        // snapshot lands after release.
+        let snap_path = dir.join("snap.db");
+        let snap_str = snap_path.to_string_lossy().into_owned();
+        let guard = store.snapshot_lock.lock();
+        let snapshot = tokio::spawn({
+            let store = store.clone();
+            async move { store.sync_to_disk(&snap_str).await }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::time::sleep(Duration::from_millis(50)),
+        )
+        .await
+        .expect("async worker stays responsive while the snapshot waits");
+        drop(guard);
+        snapshot.await.unwrap().unwrap();
+        assert!(snap_path.exists(), "snapshot landed after release");
         std::fs::remove_dir_all(dir).ok();
     }
 

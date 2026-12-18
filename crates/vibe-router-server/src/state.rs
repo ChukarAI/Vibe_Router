@@ -1740,7 +1740,14 @@ impl AppState {
         }
         *slot = None;
         self.sqlite.flush().await.map_err(|e| e.to_string())?;
-        let totals = self.store.totals().map_err(|e| e.to_string())?;
+        // The totals scan holds the connection mutex like the
+        // other dashboard scans: run it on the blocking pool so
+        // a dashboard poll never stalls a tokio worker.
+        let store = self.store.clone();
+        let totals = tokio::task::spawn_blocking(move || store.totals())
+            .await
+            .map_err(|e| format!("usage totals scan task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
         *slot = Some((Instant::now(), generation, totals));
         Ok(totals)
     }
