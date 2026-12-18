@@ -1096,3 +1096,34 @@ async fn tool_choice_none_does_not_filter_tool_incapable_candidate() {
     let routed = r.route(body).await.unwrap();
     assert_eq!(routed.provider, "a");
 }
+
+#[test]
+fn html_error_body_is_sanitized() {
+    // Kilo-style HTML auth wall must not leak raw markup to clients.
+    let body = serde_json::Value::String(
+        "<!DOCTYPE html><html><head><title>Sign in</title></head></html>".to_string(),
+    );
+    let msg = super::extract_error_message(&body, 404);
+    assert_eq!(
+        msg,
+        "upstream returned a non-JSON error response (HTTP 404)"
+    );
+    assert!(!msg.contains('<'));
+}
+
+#[test]
+fn plain_text_and_json_error_messages_pass_through() {
+    let body = serde_json::Value::String("Service Unavailable: overloaded".to_string());
+    assert_eq!(
+        super::extract_error_message(&body, 503),
+        "Service Unavailable: overloaded"
+    );
+    let body = serde_json::json!({"error": {"message": "quota exceeded"}});
+    assert_eq!(super::extract_error_message(&body, 429), "quota exceeded");
+    // HTML smuggled inside error.message is sanitized too.
+    let body = serde_json::json!({"error": {"message": "<html>blocked</html>"}});
+    assert_eq!(
+        super::extract_error_message(&body, 403),
+        "upstream returned a non-JSON error response (HTTP 403)"
+    );
+}

@@ -793,7 +793,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
             } else {
                 ResponseClass::Fail {
                     status: *status,
-                    body: extract_error_message(body),
+                    body: extract_error_message(body, *status),
                 }
             }
         }
@@ -816,14 +816,26 @@ fn transport_kind(kind: TransportErrorKind) -> &'static str {
 /// Pull `error.message` out of an OpenAI-shaped error body, falling back to a
 /// compact rendering so the classifier's text rules still see the provider's
 /// own wording ("overloaded", "quota exceeded", …).
-fn extract_error_message(body: &serde_json::Value) -> String {
+///
+/// HTML error pages (auth walls, CDN blocks, captive portals) are replaced
+/// with a clean sentence: raw markup in the client-facing error message is
+/// useless to callers and leaks upstream page internals. Plain-text errors
+/// pass through, capped.
+fn extract_error_message(body: &serde_json::Value, status: u16) -> String {
+    let clean = |s: &str| -> String {
+        if s.trim_start().starts_with('<') {
+            format!("upstream returned a non-JSON error response (HTTP {status})")
+        } else {
+            truncate(s)
+        }
+    };
     if let Some(m) = body.pointer("/error/message").and_then(|m| m.as_str()) {
-        return m.to_string();
+        return clean(m);
     }
     if let Some(s) = body.as_str() {
-        return s.to_string();
+        return clean(s);
     }
-    body.to_string()
+    truncate(&body.to_string())
 }
 
 fn truncate(s: &str) -> String {
