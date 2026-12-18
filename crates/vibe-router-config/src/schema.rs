@@ -5,6 +5,7 @@
 //! touching routing logic.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -77,13 +78,96 @@ fn merge_error_rules(custom: Vec<ErrorRule>, replace: bool) -> Vec<ErrorRule> {
     merged
 }
 
+/// Directory containing the config file, made absolute against the
+/// current CWD when the config path itself is relative (so a later
+/// open cannot drift if the process working directory differs from
+/// load time). `None` only when the path has no parent at all.
+fn config_dir(config_path: &str) -> Option<PathBuf> {
+    let parent = Path::new(config_path).parent()?;
+    if parent.as_os_str().is_empty() {
+        // Bare filename: the config sits in the CWD, which is also
+        // the anchor relative paths already resolve against.
+        return std::env::current_dir().ok();
+    }
+    if parent.is_absolute() {
+        Some(parent.to_path_buf())
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(parent))
+    }
+}
+
+/// Rewrite one relative path value in place against `dir`; values
+/// that are not plain relative filesystem paths stay untouched.
+fn resolve_path_value(value: &mut String, dir: &Path) {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed == ":memory:"
+        || trimmed.contains("{{PORTABLE_ROOT}}")
+        || trimmed.starts_with("~/")
+        || Path::new(trimmed).is_absolute()
+    {
+        return;
+    }
+    *value = dir.join(trimmed).to_string_lossy().into_owned();
+}
+
+/// Rewrite a `file:<relative>` secret reference against `dir`;
+/// `env:` references, literals, and absolute `file:` paths are
+/// untouched.
+fn resolve_secret_ref(value: &mut String, dir: &Path) {
+    let Some(rest) = value.trim().strip_prefix("file:") else {
+        return;
+    };
+    let mut path = rest.to_string();
+    resolve_path_value(&mut path, dir);
+    if path != rest {
+        *value = format!("file:{path}");
+    }
+}
+
 impl RouterConfig {
     pub fn load(path: &str) -> ConfigResult<Self> {
         let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::read(path, e))?;
         let mut cfg: Self = toml::from_str(&raw).map_err(|e| ConfigError::parse(path, e))?;
         cfg.error_rules = merge_error_rules(cfg.error_rules, cfg.replace_default_error_rules);
+        cfg.resolve_relative_paths(path);
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Anchor relative filesystem paths in the config to the config
+    /// file's directory instead of the process CWD. Hosts that launch
+    /// the binary with an arbitrary working directory (MCP hosts,
+    /// TUI/CLI invocations from elsewhere, service managers) pass an
+    /// absolute `--config`; resolving `sqlite_path` against the CWD
+    /// there opened a different, empty database than the server's —
+    /// silent wrong-DB reads. The same applies to `file:` secret
+    /// references. Absolute paths, `:memory:`/empty (ephemeral),
+    /// `{{PORTABLE_ROOT}}` placeholders (expanded later against the
+    /// portable root), and `~/…` (never expanded anywhere) are left
+    /// exactly as written. With no config file (`parse_str` /
+    /// minimal defaults) nothing is rewritten and the CWD remains
+    /// the anchor, as before.
+    fn resolve_relative_paths(&mut self, config_path: &str) {
+        let Some(dir) = config_dir(config_path) else {
+            return;
+        };
+        resolve_path_value(&mut self.storage.sqlite_path, &dir);
+        for p in &mut self.providers {
+            resolve_secret_ref(&mut p.auth.secret, &dir);
+            for s in &mut p.auth.secrets {
+                resolve_secret_ref(s, &dir);
+            }
+            for s in &mut p.auth.api_keys {
+                resolve_secret_ref(s, &dir);
+            }
+            for s in &mut p.api_keys {
+                resolve_secret_ref(s, &dir);
+            }
+            for (_, value) in &mut p.headers {
+                resolve_secret_ref(value, &dir);
+            }
+        }
     }
 
     /// Parse from TOML text (used by tests, `config validate`, and the
@@ -1991,5 +2075,61 @@ id = "gpt-x"
             "[server]\nremote_catalog_url = \"https://example.test/feed.json\"\n[cache]\nmax_memory_mb = 1\nttl_seconds = 1\n[limits.rate_limits.\"openai/gpt-x\"]\nscope = \"RequestsPerMinute\"\nlimit = 10\nsafety_margin_pct = 100\n[strategy.retry.by_status.503]\nattempts = 10\ndelay_ms = 0\n{MINIMAL_PROVIDER}"
         );
         RouterConfig::parse_str(&ok).expect("boundary values are valid");
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_config_dir_not_cwd() {
+        // MCP/TUI/CLI hosts launch with an arbitrary CWD: a relative
+        // sqlite_path (or file: secret) in a config loaded by absolute
+        // path must anchor to the config file's directory, or the
+        // process opens a different (empty) database than the server.
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-cfg-relpath-{}", std::process::id()));
+        let cfg_dir = dir.join("conf");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("vibe-router.toml");
+        std::fs::write(
+            &cfg_path,
+            "[storage]\nsqlite_path = \"data/router.db\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:keys/p.key\", \"file:/abs/k.key\", \"env:MY_KEY\"]\n\
+             headers = [[\"x-a\", \"file:keys/h.key\"]]\n\
+             [providers.auth]\nsecret = \"file:keys/main.key\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .unwrap();
+        let cfg = RouterConfig::load(cfg_path.to_str().unwrap()).unwrap();
+        let expect = |rel: &str| cfg_dir.join(rel).to_string_lossy().into_owned();
+        assert_eq!(cfg.storage.sqlite_path, expect("data/router.db"));
+        let p = &cfg.providers[0];
+        assert_eq!(p.auth.secret, format!("file:{}", expect("keys/main.key")));
+        assert_eq!(p.api_keys[0], format!("file:{}", expect("keys/p.key")));
+        assert_eq!(p.api_keys[1], "file:/abs/k.key", "absolute refs untouched");
+        assert_eq!(p.api_keys[2], "env:MY_KEY", "env refs untouched");
+        assert_eq!(p.headers[0].1, format!("file:{}", expect("keys/h.key")));
+
+        // The default sqlite_path anchors too; ephemeral and portable
+        // placeholders must not be rewritten.
+        for (toml, want) in [
+            ("", expect("vibe-router.db")),
+            (
+                "[storage]\nsqlite_path = \":memory:\"\n",
+                ":memory:".to_string(),
+            ),
+            ("[storage]\nsqlite_path = \"\"\n", String::new()),
+            (
+                "[storage]\nsqlite_path = \"{{PORTABLE_ROOT}}/data/router.db\"\n",
+                "{{PORTABLE_ROOT}}/data/router.db".to_string(),
+            ),
+            (
+                "[storage]\nsqlite_path = \"/abs/router.db\"\n",
+                "/abs/router.db".to_string(),
+            ),
+        ] {
+            std::fs::write(&cfg_path, toml).unwrap();
+            let cfg = RouterConfig::load(cfg_path.to_str().unwrap()).unwrap();
+            assert_eq!(cfg.storage.sqlite_path, want, "toml: {toml:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

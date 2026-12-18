@@ -325,12 +325,7 @@ pub async fn chat_completions(
                     .map(Ok::<_, std::convert::Infallible>),
             );
             let mut resp = Response::new(Body::from_stream(stream));
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream"),
-            );
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             return resp;
         }
@@ -479,12 +474,7 @@ pub async fn chat_completions(
             });
             let latency_ms = started.elapsed().as_millis() as u64;
             let mut resp = Response::new(body);
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream"),
-            );
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), latency_ms, false, &provider);
             resp
         }
@@ -684,7 +674,7 @@ pub async fn anthropic_messages(
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     resp
                 }
-                UpstreamResponse::Stream { mut events, .. } => {
+                UpstreamResponse::Stream { events, .. } => {
                     let combo = candidate.combo.clone();
                     let served_model = candidate.model.clone();
                     let provider_echo = provider.clone();
@@ -695,91 +685,14 @@ pub async fn anthropic_messages(
                     let role_clone = role.clone();
 
                     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-                    let mut stream_state =
-                        vibe_router_translate::AnthropicStreamState::new(&requested_model);
-
                     tokio::spawn(async move {
-                        let mut acc = vibe_router_translate::UsageAccumulator::new();
-                        // Mirrors the OpenAI streaming path: only a stream
-                        // that terminates via [DONE] / StreamEvent::Done
-                        // counts as completed (200). A mid-stream error, an
-                        // incomplete termination, or a client disconnect
-                        // records 502.
-                        let mut completed = false;
-                        'stream: while let Some(event) = events.recv().await {
-                            match event {
-                                vibe_router_core::StreamEvent::Chunk(chunk_data) => {
-                                    acc.observe(&chunk_data);
-                                    let anthropic_events =
-                                        vibe_router_translate::openai_chunk_to_anthropic_events(
-                                            &chunk_data,
-                                            &mut stream_state,
-                                        );
-                                    for ev in anthropic_events {
-                                        if tx.send(ev.into_bytes()).await.is_err() {
-                                            // Client disconnected: stop at
-                                            // once. Breaking the loop drops
-                                            // `events`, tearing the upstream
-                                            // connection down instead of
-                                            // draining it to nowhere.
-                                            break 'stream;
-                                        }
-                                    }
-                                }
-                                vibe_router_core::StreamEvent::Done => {
-                                    let done_evs =
-                                        vibe_router_translate::openai_chunk_to_anthropic_events(
-                                            "[DONE]",
-                                            &mut stream_state,
-                                        );
-                                    for ev in done_evs {
-                                        if tx.send(ev.into_bytes()).await.is_err() {
-                                            break 'stream;
-                                        }
-                                    }
-                                    // An in-stream error payload already
-                                    // terminated the message with an error
-                                    // event: Done after it is not success.
-                                    completed = !stream_state.errored;
-                                    break;
-                                }
-                                vibe_router_core::StreamEvent::Error(err) => {
-                                    tracing::warn!("anthropic stream error: {err}");
-                                    // The client must learn the stream died:
-                                    // an `error` event followed by
-                                    // `message_stop`, instead of a silent
-                                    // hang with no terminal event.
-                                    for ev in vibe_router_translate::anthropic_stream_error_events(
-                                        &mut stream_state,
-                                        &err,
-                                    ) {
-                                        if tx.send(ev.into_bytes()).await.is_err() {
-                                            break 'stream;
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        // A stream that ended without [DONE] (channel
-                        // closed, no Done/Error event) still owes the
-                        // client its terminal events: flush the
-                        // deferred finish with the best-known usage.
-                        // No-op when Done/Error already terminated the
-                        // message; on client disconnect the send simply
-                        // fails and is ignored. `completed` is
-                        // untouched — an unterminated stream still
-                        // records 502 below.
-                        if !stream_state.finished {
-                            for ev in vibe_router_translate::anthropic_stream_finish_events(
-                                &mut stream_state,
-                            ) {
-                                if tx.send(ev.into_bytes()).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        let final_usage = acc.finish();
+                        let (completed, final_usage) = anthropic_stream_task(
+                            events,
+                            &request_model,
+                            tx,
+                            sse::HEARTBEAT_INTERVAL,
+                        )
+                        .await;
                         let mut cand_rec = Candidate::direct(&served_model);
                         cand_rec.combo = combo;
                         let rec = record_for(
@@ -803,12 +716,7 @@ pub async fn anthropic_messages(
                     let stream = tokio_stream_from_receiver(rx);
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = Response::new(Body::from_stream(stream));
-                    resp.headers_mut().insert(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("text/event-stream; charset=utf-8"),
-                    );
-                    resp.headers_mut()
-                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                    attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, Some(0), latency_ms, false, &provider);
                     resp
                 }
@@ -1011,6 +919,119 @@ fn attach_telemetry_headers(
 
 fn error_response(err: &RouterError) -> Response {
     crate::error::into_response(err)
+}
+
+/// Drive one Anthropic streaming response: translate upstream
+/// OpenAI chunks to Anthropic SSE events into `tx`, with the same
+/// reset-on-send keep-alive heartbeat as the OpenAI relay (shared
+/// [`sse::HEARTBEAT_INTERVAL`] / [`sse::KEEPALIVE_FRAME`] — an SSE
+/// comment, not a synthetic Anthropic `ping`, so no client sees a
+/// protocol event the upstream never sent). A failed keep-alive
+/// send is the client-disconnect signal during an upstream pause.
+/// Returns `(completed, usage)`; only termination via
+/// `StreamEvent::Done` without an in-stream error completes.
+pub(crate) async fn anthropic_stream_task(
+    mut events: tokio::sync::mpsc::Receiver<vibe_router_core::StreamEvent>,
+    requested_model: &str,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    heartbeat: std::time::Duration,
+) -> (bool, vibe_router_core::Usage) {
+    let mut stream_state = vibe_router_translate::AnthropicStreamState::new(requested_model);
+    let mut acc = vibe_router_translate::UsageAccumulator::new();
+    let mut completed = false;
+    let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // interval's first tick is immediate; consume it
+    'stream: loop {
+        let event = tokio::select! {
+            event = events.recv() => match event {
+                Some(event) => event,
+                None => break 'stream,
+            },
+            _ = ticker.tick() => {
+                if tx.send(sse::KEEPALIVE_FRAME.to_vec()).await.is_err() {
+                    break 'stream;
+                }
+                ticker.reset();
+                continue 'stream;
+            }
+        };
+        match event {
+            vibe_router_core::StreamEvent::Chunk(chunk_data) => {
+                acc.observe(&chunk_data);
+                let anthropic_events = vibe_router_translate::openai_chunk_to_anthropic_events(
+                    &chunk_data,
+                    &mut stream_state,
+                );
+                for ev in anthropic_events {
+                    if tx.send(ev.into_bytes()).await.is_err() {
+                        // Client disconnected: stop at once. Breaking
+                        // drops `events`, tearing the upstream
+                        // connection down instead of draining it.
+                        break 'stream;
+                    }
+                }
+                ticker.reset();
+            }
+            vibe_router_core::StreamEvent::Done => {
+                let done_evs = vibe_router_translate::openai_chunk_to_anthropic_events(
+                    "[DONE]",
+                    &mut stream_state,
+                );
+                for ev in done_evs {
+                    if tx.send(ev.into_bytes()).await.is_err() {
+                        break 'stream;
+                    }
+                }
+                // An in-stream error payload already terminated the
+                // message with an error event: Done after it is not
+                // success.
+                completed = !stream_state.errored;
+                break;
+            }
+            vibe_router_core::StreamEvent::Error(err) => {
+                tracing::warn!("anthropic stream error: {err}");
+                // The client must learn the stream died: an `error`
+                // event followed by `message_stop`, instead of a
+                // silent hang with no terminal event.
+                for ev in
+                    vibe_router_translate::anthropic_stream_error_events(&mut stream_state, &err)
+                {
+                    if tx.send(ev.into_bytes()).await.is_err() {
+                        break 'stream;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // A stream that ended without [DONE] (channel closed, no
+    // Done/Error event) still owes the client its terminal events:
+    // flush the deferred finish with the best-known usage. No-op
+    // when Done/Error already terminated the message; on client
+    // disconnect the send simply fails and is ignored. `completed`
+    // is untouched — an unterminated stream still records 502.
+    if !stream_state.finished {
+        for ev in vibe_router_translate::anthropic_stream_finish_events(&mut stream_state) {
+            if tx.send(ev.into_bytes()).await.is_err() {
+                break;
+            }
+        }
+    }
+    (completed, acc.finish())
+}
+
+/// Headers every SSE response carries: event-stream content type,
+/// no caching, and `X-Accel-Buffering: no` so nginx-style reverse
+/// proxies stream frames (and heartbeats) instead of buffering
+/// them into uselessness.
+fn attach_sse_headers(resp: &mut Response, content_type: &'static str) {
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
 }
 
 /// Bridge the channel-based SSE relay into an axum response body.
@@ -3159,5 +3180,93 @@ mod batch3_tests {
             .unwrap()
             .unwrap();
         assert!(admin.verify(Some("sk-admin")));
+    }
+    #[tokio::test]
+    async fn anthropic_stream_heartbeat_keepalive_and_terminal_intact() {
+        // Same idle-gap contract as the OpenAI relay: SSE comment
+        // keep-alives during the pause (not synthetic ping events),
+        // terminal message_stop intact, usage unaffected.
+        let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+        tokio::spawn(async move {
+            let chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+            let _ = etx
+                .send(vibe_router_core::StreamEvent::Chunk(chunk.into()))
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let _ = etx
+                .send(vibe_router_core::StreamEvent::Chunk(
+                    r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#.into(),
+                ))
+                .await;
+            let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(bytes) = rx.recv().await {
+                frames.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            frames
+        });
+        let (completed, usage) =
+            anthropic_stream_task(erx, "claude-test", tx, std::time::Duration::from_millis(20))
+                .await;
+        let frames = tokio::time::timeout(std::time::Duration::from_secs(5), collector)
+            .await
+            .expect("collector finished")
+            .expect("collector ok");
+        assert!(completed, "{frames:?}");
+        assert_eq!(usage, vibe_router_core::Usage::reported(3, 1));
+        let keepalives = frames
+            .iter()
+            .filter(|f| f.as_str() == ": keep-alive\n\n")
+            .count();
+        assert!(
+            keepalives >= 2,
+            "idle gap must yield keep-alives: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| f.contains("message_stop")),
+            "terminal event intact: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|f| f.contains("event: ping")),
+            "no synthetic ping events: {frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_idle_disconnect_terminates_promptly() {
+        let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+        let producer = tokio::spawn(async move {
+            let chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+            let _ = etx
+                .send(vibe_router_core::StreamEvent::Chunk(chunk.into()))
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(etx);
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let task = tokio::spawn(async move {
+            anthropic_stream_task(erx, "claude-test", tx, std::time::Duration::from_millis(20))
+                .await
+        });
+        let _first = rx.recv().await.expect("first frame");
+        drop(rx);
+        let (completed, _usage) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("task must terminate promptly on idle disconnect")
+            .expect("task ok");
+        producer.abort();
+        assert!(!completed);
+    }
+
+    #[test]
+    fn sse_headers_disable_proxy_buffering() {
+        let mut resp = Response::new(Body::empty());
+        attach_sse_headers(&mut resp, "text/event-stream");
+        assert_eq!(resp.headers()["x-accel-buffering"], "no");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
     }
 }

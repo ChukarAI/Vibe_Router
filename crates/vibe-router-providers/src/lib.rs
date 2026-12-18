@@ -28,7 +28,7 @@ pub mod auto;
 pub use auto::{generate_auto_combos, AutoMember, OTHERS_COMBO};
 
 mod http;
-pub use http::HttpUpstream;
+pub use http::{default_client, HttpUpstream};
 
 pub mod pool;
 pub use pool::{InFlightGuard, KeySlot, ProviderKeyPool};

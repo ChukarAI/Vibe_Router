@@ -59,6 +59,16 @@ use crate::{ConfigProvider, Registry};
 pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 /// Bounded wall-clock budget for fetching the catalog.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Count caps per feed: the 2 MiB body cap bounds bytes, not
+/// registry entries (a feed of tiny entries could still register
+/// tens of thousands of providers/models). Excess is truncated
+/// with a warning, never silently.
+const MAX_FEED_PROVIDERS: usize = 2000;
+const MAX_FEED_MODELS: usize = 20000;
+const MAX_FEED_CHAIN: usize = 2000;
+/// Clock-skew tolerance for the `generated_at` monotonic guard.
+const GENERATED_AT_SKEW_SECS: i64 = 300;
+
 /// Name of the auto-generated free-tier combo.
 pub const DAILY_FREE_COMBO: &str = "daily-free";
 /// Alias pointing at [`DAILY_FREE_COMBO`], registered only when unset.
@@ -662,6 +672,14 @@ pub struct CatalogTracked {
     /// (existing combo differs) and ownership ends instead of
     /// the next sync clobbering the operator's chain.
     daily_free_written: Option<Combo>,
+    /// Newest feed `generated_at` (epoch seconds) applied so far:
+    /// a mirror serving an older snapshot must not roll the
+    /// registry back. In-memory only — a restart accepts the first
+    /// feed it sees, then guards from there. (Persisting the
+    /// catalog snapshot + this watermark across restarts is a
+    /// known remaining gap: it needs storage schema and tracked-
+    /// state serialization, deliberately not bolted on here.)
+    last_feed_generated_at: Option<i64>,
 }
 
 impl CatalogTracked {
@@ -771,16 +789,69 @@ pub async fn sync_remote_catalog(
         && !keyless_present
         && !providers_catalog_present
     {
-        tracing::warn!("catalog feed carried no collections; leaving previous snapshot untouched");
-        return Ok(0);
+        // Err, not Ok(0): a no-collection document is a truncated
+        // or rolled-back publish, and the serve loop must
+        // fast-retry it instead of waiting the full interval on a
+        // stale snapshot. The registry stays untouched either way.
+        return Err(
+            "catalog feed carried no collections; leaving previous snapshot untouched".to_string(),
+        );
     }
-    let (providers, malformed_legacy) = parse_entries(&doc, "providers", &["id"]);
-    let (provider_models, malformed_provider_models) =
+    // Monotonic guard: reject a feed generated before the last
+    // applied one (beyond skew tolerance) so a lagging mirror
+    // cannot deregister providers a fresher feed registered.
+    // Absent/unparseable timestamps are accepted (legacy feeds)
+    // and simply do not move the watermark.
+    let feed_generated_at = doc
+        .get("generated_at")
+        .and_then(parse_feed_timestamp)
+        .or_else(|| doc.get("updated_at").and_then(parse_feed_timestamp));
+    if let (Some(feed_ts), Some(last_ts)) = (feed_generated_at, tracked.last_feed_generated_at) {
+        if feed_ts < last_ts - GENERATED_AT_SKEW_SECS {
+            return Err(format!(
+                "catalog feed is stale: generated_at {feed_ts} is older than last applied {last_ts}"
+            ));
+        }
+    }
+    let (mut providers, malformed_legacy) = parse_entries(&doc, "providers", &["id"]);
+    let (mut provider_models, malformed_provider_models) =
         parse_entries(&doc, "provider_models", &["id"]);
-    let (keyless_endpoints, malformed_keyless) =
+    let (mut keyless_endpoints, malformed_keyless) =
         parse_entries(&doc, "keyless_endpoints", &["name"]);
-    let (providers_catalog, malformed_catalog) =
+    let (mut providers_catalog, malformed_catalog) =
         parse_entries(&doc, "providers_catalog", &["provider_id"]);
+    truncate_logged(&mut providers, MAX_FEED_PROVIDERS, "providers");
+    truncate_logged(
+        &mut providers_catalog,
+        MAX_FEED_PROVIDERS,
+        "providers_catalog",
+    );
+    truncate_logged(
+        &mut keyless_endpoints,
+        MAX_FEED_PROVIDERS,
+        "keyless_endpoints",
+    );
+    truncate_logged(&mut provider_models, MAX_FEED_MODELS, "provider_models");
+    // One shared model budget across every collection.
+    let mut model_budget = MAX_FEED_MODELS;
+    cap_nested_models(
+        &mut providers,
+        &mut model_budget,
+        "providers",
+        |p: &mut CatalogProvider| &mut p.models,
+    );
+    cap_nested_models(
+        &mut providers_catalog,
+        &mut model_budget,
+        "providers_catalog",
+        |p: &mut RadarCatalogProvider| &mut p.models,
+    );
+    cap_nested_models(
+        &mut keyless_endpoints,
+        &mut model_budget,
+        "keyless_endpoints",
+        |e: &mut RadarKeylessEndpoint| &mut e.models,
+    );
     let catalog = RemoteCatalog {
         updated_at: doc
             .get("updated_at")
@@ -794,9 +865,12 @@ pub async fn sync_remote_catalog(
             .get("daily_free_chain")
             .and_then(|v| v.as_array())
             .map(|arr| {
-                arr.iter()
+                let mut chain: Vec<String> = arr
+                    .iter()
                     .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
+                    .collect();
+                truncate_logged(&mut chain, MAX_FEED_CHAIN, "daily_free_chain");
+                chain
             })
             .unwrap_or_default(),
     };
@@ -867,6 +941,15 @@ pub async fn sync_remote_catalog(
 
     let mut seen_providers: HashSet<String> = HashSet::new();
     for cp in &catalog.providers {
+        // Same id rule as providers_catalog: empty, padded, or
+        // `/`-carrying ids break the provider/model namespace.
+        if cp.id.trim().is_empty() || cp.id != cp.id.trim() || cp.id.contains('/') {
+            tracing::warn!(
+                provider = %cp.id,
+                "catalog provider skipped: unusable provider id"
+            );
+            continue;
+        }
         // A feed listing the same provider twice must not let the second
         // entry silently overwrite (or duplicate into) the first.
         if !seen_providers.insert(cp.id.clone()) {
@@ -913,8 +996,29 @@ pub async fn sync_remote_catalog(
         }
         match existing {
             Some(_) if owned_anonymous => {
-                let mut refreshed =
-                    (**runtime_existing.as_ref().expect("owned implies present")).clone();
+                // A moved base_url refreshes like providers_catalog:
+                // SSRF-guarded, and a rejected move keeps the
+                // previous registration whole (protected) instead
+                // of redirecting it or deregistering it. An
+                // unchanged URL was vetted at registration and the
+                // transport re-checks per request, so only a move
+                // pays the DNS check.
+                let previous = runtime_existing.as_ref().expect("owned implies present");
+                if cp.base_url != previous.transport.base_url
+                    && !catalog_url_is_safe(&cp.base_url).await
+                {
+                    tracing::warn!(
+                        provider = %cp.id,
+                        "catalog refresh rejected: base_url is not a public http(s) host; keeping previous registration"
+                    );
+                    protected_runtime.insert(cp.id.clone());
+                    continue;
+                }
+                let mut refreshed = (**previous).clone();
+                refreshed.transport.base_url = cp.base_url.clone();
+                if let Some(name) = &cp.display_name {
+                    refreshed.display_name = name.clone();
+                }
                 refreshed.models =
                     dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect());
                 // Conditional install: the registration checked
@@ -1794,7 +1898,122 @@ pub async fn sync_remote_catalog(
         }
     }
 
+    if let Some(feed_ts) = feed_generated_at {
+        // Clamp a far-future timestamp to now+skew so one poisoned
+        // or clock-skewed feed cannot make every later real feed
+        // look stale until wall-clock catches up.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(feed_ts);
+        let clamped = feed_ts.min(now + GENERATED_AT_SKEW_SECS);
+        tracked.last_feed_generated_at = Some(
+            tracked
+                .last_feed_generated_at
+                .map_or(clamped, |last| last.max(clamped)),
+        );
+    }
     Ok(registered)
+}
+
+/// Truncate `v` to `cap`, logging the truncation: a capped feed
+/// must be visible in the log, never a silent partial sync.
+fn truncate_logged<T>(v: &mut Vec<T>, cap: usize, what: &str) {
+    if v.len() > cap {
+        tracing::warn!(
+            collection = what,
+            entries = v.len(),
+            cap,
+            "catalog feed collection truncated at cap"
+        );
+        v.truncate(cap);
+    }
+}
+
+/// Apply the shared per-feed model budget to one collection's
+/// nested model lists, in feed order.
+fn cap_nested_models<T, M>(
+    items: &mut [T],
+    budget: &mut usize,
+    what: &str,
+    models: impl Fn(&mut T) -> &mut Vec<M>,
+) {
+    for item in items {
+        let list = models(item);
+        if list.len() > *budget {
+            tracing::warn!(
+                collection = what,
+                cap = MAX_FEED_MODELS,
+                "catalog feed model budget exhausted; truncating model lists"
+            );
+            list.truncate(*budget);
+        }
+        *budget -= list.len();
+    }
+}
+
+/// Parse a feed timestamp to epoch seconds: a number (seconds, or
+/// milliseconds when far beyond any plausible seconds value), a
+/// numeric string, or an RFC 3339 string. Anything else is
+/// `None` — unknown, never guessed.
+pub(crate) fn parse_feed_timestamp(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(n) => {
+            let v = n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?;
+            // > ~5138 in seconds means the feed stated millis.
+            Some(if v > 100_000_000_000 { v / 1000 } else { v })
+        }
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            s.parse::<i64>()
+                .ok()
+                .map(|v| if v > 100_000_000_000 { v / 1000 } else { v })
+                .or_else(|| parse_rfc3339(s))
+        }
+        _ => None,
+    }
+}
+
+/// Minimal RFC 3339 parser (`YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM]`)
+/// to epoch seconds — the legacy feed's `updated_at` shape. No
+/// date crate for one comparison; invalid fields are `None`.
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') {
+        return None;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> { s.get(from..from + len)?.parse().ok() };
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, min, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Zone: Z, or ±HH:MM after optional fractional seconds.
+    let rest = &s[19..];
+    let rest = rest.strip_prefix(|c: char| c == '.').map_or(rest, |frac| {
+        let digits = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+        &frac[digits..]
+    });
+    let offset_secs: i64 = if rest.eq_ignore_ascii_case("z") || rest.is_empty() {
+        0
+    } else {
+        let sign: i64 = match rest.as_bytes().first() {
+            Some(b'+') => 1,
+            Some(b'-') => -1,
+            _ => return None,
+        };
+        let (oh, om) = rest[1..].split_once(':')?;
+        sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60)
+    };
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + min * 60 + sec - offset_secs)
 }
 
 /// Parse one catalog collection leniently: each entry is deserialized on

@@ -381,3 +381,151 @@ async fn reconcile_preserves_key_pool_across_passes() {
     );
     std::env::remove_var(token_env);
 }
+
+#[tokio::test]
+async fn invalid_and_excess_model_ids_are_dropped_and_capped() {
+    // A node advertising empty/whitespace ids or thousands of
+    // models must not pollute the registry: invalid ids are
+    // dropped and the per-node list is capped.
+    let mut data = vec![
+        serde_json::json!({"id": ""}),
+        serde_json::json!({"id": "has space"}),
+        serde_json::json!({"id": "  padded  "}),
+        serde_json::json!({"id": "ok-model"}),
+    ];
+    for i in 0..600 {
+        data.push(serde_json::json!({"id": format!("m{i}")}));
+    }
+    let body = serde_json::json!({"data": data}).to_string();
+    let mock = MockUpstream::json(200, "OK", &body).await;
+    let base = base_of(&mock);
+    let cfg = cfg_with(vec![], vec![base]);
+    let nodes = discover(&cfg, &reqwest::Client::new()).await;
+    assert_eq!(nodes.len(), 1);
+    let ids: Vec<&str> = nodes[0].models.iter().map(|m| m.id.as_str()).collect();
+    assert!(ids.contains(&"ok-model"), "{ids:?}");
+    assert!(!ids
+        .iter()
+        .any(|id| id.trim().is_empty() || id.contains(char::is_whitespace)));
+    assert!(ids.len() <= 512, "model cap: {}", ids.len());
+}
+
+#[tokio::test]
+async fn token_is_trimmed_and_empty_or_unsafe_token_is_unset() {
+    // Surrounding whitespace is trimmed before the token rides a
+    // header; an empty or non-header-safe token is treated as
+    // unset (no header, no auth) instead of breaking the probe.
+    for (name, value, expect_header) in [
+        ("VIBE_LOCAL_TOKEN_TRIM_TEST", "  node-secret-xyz  ", true),
+        ("VIBE_LOCAL_TOKEN_EMPTY_TEST", "   ", false),
+        ("VIBE_LOCAL_TOKEN_UNSAFE_TEST", "bad\ntoken", false),
+    ] {
+        std::env::set_var(name, value);
+        let mut mock = MockUpstream::json(200, "OK", MODELS_JSON).await;
+        let base = base_of(&mock);
+        let mut cfg = cfg_with(vec![], vec![base]);
+        cfg.token_env = name.to_string();
+        let nodes = discover(&cfg, &reqwest::Client::new()).await;
+        assert_eq!(nodes.len(), 1, "{name}");
+        let wire = mock.request_text(0).await.to_lowercase();
+        if expect_header {
+            assert!(
+                wire.contains("x-vibe-local-token: node-secret-xyz"),
+                "trimmed token header: {wire}"
+            );
+        } else {
+            assert!(
+                !wire.contains("x-vibe-local-token"),
+                "no token header for {name}: {wire}"
+            );
+        }
+        // Reconcile agrees: unsafe/empty token registers no auth.
+        let registry = Registry::from_config(&AppConfig::minimal());
+        let mut tracked = HashSet::new();
+        reconcile(&registry, &nodes, &mut tracked, name);
+        let provider = registry
+            .provider(&nodes[0].provider_id)
+            .expect("registered");
+        if expect_header {
+            assert!(matches!(provider.auth, Auth::Bearer { .. }), "{name}");
+        } else {
+            assert!(matches!(provider.auth, Auth::None), "{name}");
+        }
+        std::env::remove_var(name);
+    }
+}
+
+#[tokio::test]
+async fn udp_reply_flood_cannot_evict_http_fallback() {
+    // 40 distinct dead claims must not fill the 32-base cap and
+    // starve the configured HTTP fallback: dedupe happens before
+    // the cap and fallback slots are reserved.
+    let mock = MockUpstream::json(200, "OK", MODELS_JSON).await;
+    let base = base_of(&mock);
+    let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp");
+    let addr = sock.local_addr().expect("udp addr");
+    let responder = tokio::spawn(async move {
+        let mut buf = [0u8; 256];
+        if let Ok((_n, peer)) = sock.recv_from(&mut buf).await {
+            for i in 0..40 {
+                let claim = format!("http://127.0.0.1:{}", 49152 + i);
+                let _ = sock.send_to(claim.as_bytes(), peer).await;
+                // Pace replies so none are dropped by a full
+                // receive buffer: the cap, not packet loss, is
+                // what this test exercises.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    });
+    let mut cfg = cfg_with(vec![addr], vec![base.clone()]);
+    cfg.recv_window = Duration::from_secs(2);
+    let nodes = discover(&cfg, &reqwest::Client::new()).await;
+    responder.abort();
+    assert!(
+        nodes.iter().any(|n| n.base_url == base),
+        "fallback node must survive the flood: {nodes:?}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_claimed_port_is_skipped_not_fatal() {
+    let mock = MockUpstream::json(200, "OK", MODELS_JSON).await;
+    let base = base_of(&mock);
+    let (addr, responder) = udp_responder("http://127.0.0.1:99999".to_string()).await;
+    let cfg = cfg_with(vec![addr], vec![base.clone()]);
+    let nodes = discover(&cfg, &reqwest::Client::new()).await;
+    responder.abort();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].base_url, base);
+}
+
+#[tokio::test]
+async fn redirect_from_claimed_node_is_not_followed_with_token() {
+    // A claimed node answering 302 to another host must not bounce
+    // the probe — with X-Vibe-Local-Token, which reqwest does not
+    // strip cross-host — to the redirect target. The production
+    // client never follows redirects; a 3xx is "not a node".
+    let token_env = "VIBE_LOCAL_TOKEN_REDIRECT_TEST";
+    std::env::set_var(token_env, "node-secret-redirect");
+    let target = MockUpstream::json(200, "OK", MODELS_JSON).await;
+    let redirector = MockUpstream::json_with_headers(
+        302,
+        "",
+        vec![(
+            "location".to_string(),
+            format!("{}/v1/models", base_of(&target)),
+        )],
+    )
+    .await;
+    let mut cfg = cfg_with(vec![], vec![base_of(&redirector)]);
+    cfg.token_env = token_env.to_string();
+    let nodes = discover(&cfg, &crate::default_client()).await;
+    assert!(nodes.is_empty(), "3xx is not a node: {nodes:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        target.request_count(),
+        0,
+        "redirect target must never be contacted"
+    );
+    std::env::remove_var(token_env);
+}

@@ -852,7 +852,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             let cat_state = state.clone();
             let interval = cfg.server.remote_catalog_interval_secs.max(30);
             tokio::spawn(async move {
-                let client = reqwest::Client::new();
+                // No redirects: a 3xx from the feed host must not
+                // bounce the sync to an unvetted URL (sync error +
+                // backoff instead).
+                let client = vibe_router_providers::default_client();
                 let mut tracked = vibe_router_providers::CatalogTracked::default();
                 let mut consecutive_failures: u32 = 0;
                 loop {
@@ -1463,7 +1466,7 @@ fn cmd_cache_purge(endpoint: Option<String>, config: PathBuf) -> Result<()> {
         .context("Failed to start runtime")?;
     rt.block_on(async {
         let url = format!("{endpoint}/api/cache/purge");
-        let mut req = reqwest::Client::new()
+        let mut req = vibe_router_providers::default_client()
             .post(&url)
             .header("X-Vibe-Admin", "1");
         if let Some(key) = admin_key {
@@ -1489,7 +1492,9 @@ fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Res
         .context("Failed to start runtime")?;
     rt.block_on(async {
         let url = format!("{endpoint}/api/cache/stats");
-        let mut req = reqwest::Client::new().get(&url).header("X-Vibe-Admin", "1");
+        let mut req = vibe_router_providers::default_client()
+            .get(&url)
+            .header("X-Vibe-Admin", "1");
         if let Some(key) = admin_key {
             req = req.bearer_auth(key);
         }

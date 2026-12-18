@@ -44,21 +44,37 @@ pub const TOKEN_ENV: &str = "VIBE_LOCAL_TOKEN";
 const MAX_NODE_MODELS_BYTES: usize = 2 * 1024 * 1024;
 /// Cap on distinct bases one discovery pass will fetch (reply-flood bound).
 const MAX_DISCOVERED_BASES: usize = 32;
+/// Cap on models ingested from one node: a LAN node is trusted to
+/// exist, not to advertise an unbounded model list.
+const MAX_NODE_MODELS: usize = 512;
 
-/// Host part of an `http(s)://host[:port]` base with no userinfo/path.
-fn claimed_base_host(base: &str) -> Option<&str> {
-    let rest = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))?;
-    if rest.contains('@') || rest.contains(['/', '?', '#']) {
+/// Parse and validate a claimed node base (`http(s)://host[:port]`,
+/// nothing else). One `Url::parse` up front rejects what the old
+/// string-splitting accepted — out-of-range or non-numeric ports,
+/// userinfo, paths, queries — so a malformed claim is skipped here
+/// instead of failing (or worse, panicking) inside reqwest's
+/// request builder at fetch time.
+fn parse_claimed_base(base: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(base).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    let host = rest.rsplit_once(':').map_or(rest, |(h, _)| h);
-    let host = host
-        .strip_prefix('[')
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    url.host_str()?;
+    Some(url)
+}
+
+/// Host of a validated base, brackets stripped for IPv6 literals.
+fn claimed_host(url: &reqwest::Url) -> &str {
+    let host = url.host_str().unwrap_or("");
+    host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    (!host.is_empty()).then_some(host)
+        .unwrap_or(host)
 }
 
 fn ip_is_local(ip: std::net::IpAddr) -> bool {
@@ -76,9 +92,11 @@ fn ip_is_local(ip: std::net::IpAddr) -> bool {
 /// loopback/private/link-local IP literal. Public hostnames never qualify:
 /// discovery is a LAN mechanism, and the node token rides on this check.
 fn claimed_base_is_local(base: &str) -> bool {
-    match claimed_base_host(base) {
-        Some("localhost") => true,
-        Some(host) => host.parse::<std::net::IpAddr>().is_ok_and(ip_is_local),
+    match parse_claimed_base(base) {
+        Some(url) => {
+            let host = claimed_host(&url);
+            host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(ip_is_local)
+        }
         None => false,
     }
 }
@@ -87,16 +105,77 @@ fn claimed_base_is_local(base: &str) -> bool {
 /// when the peer is loopback), so a responder cannot point the router —
 /// and its token — at a third party.
 fn claimed_base_is_local_peer(base: &str, peer: std::net::IpAddr) -> bool {
-    if !claimed_base_is_local(base) {
+    let Some(url) = parse_claimed_base(base) else {
         return false;
+    };
+    let host = claimed_host(&url);
+    if host == "localhost" {
+        return peer.is_loopback();
     }
-    match claimed_base_host(base) {
-        Some("localhost") => peer.is_loopback(),
-        Some(host) => host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip == peer || (ip.is_loopback() && peer.is_loopback())),
-        None => false,
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip_is_local(ip) && (ip == peer || (ip.is_loopback() && peer.is_loopback())))
+}
+
+/// The shared node token from `token_env`, trimmed. An empty or
+/// whitespace-only value is unset (a token file with a stray
+/// newline must not register bearer auth with an empty secret),
+/// and a value that is not header-safe visible ASCII is rejected
+/// as unset rather than breaking the probe request builder.
+/// `warn` is set on the fetch path; reconcile re-checks silently
+/// so one pass warns once, not twice.
+fn node_token(token_env: &str, warn: bool) -> Option<String> {
+    let raw = std::env::var(token_env).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if warn {
+            tracing::warn!(
+                env = token_env,
+                "local-node token is set but empty; treating it as unset"
+            );
+        }
+        return None;
     }
+    if !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        if warn {
+            tracing::warn!(
+                env = token_env,
+                "local-node token is not header-safe; treating it as unset"
+            );
+        }
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Choose the bases one pass will fetch: configured HTTP fallbacks
+/// first (their slots are reserved — a UDP reply flood must not
+/// evict the operator's configured node), then distinct UDP claims,
+/// deduplicated *before* the cap so duplicates cannot fill it.
+fn select_bases(udp_bases: Vec<String>, http_fallbacks: &[String], cap: usize) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for base in http_fallbacks {
+        let base = base.trim().trim_end_matches('/');
+        if parse_claimed_base(base).is_none() {
+            tracing::warn!(
+                base,
+                "discovery HTTP fallback is not a valid node base; skipping"
+            );
+            continue;
+        }
+        if out.len() < cap && seen.insert(base.to_string()) {
+            out.push(base.to_string());
+        }
+    }
+    for base in udp_bases {
+        if out.len() >= cap {
+            break;
+        }
+        if seen.insert(base.clone()) {
+            out.push(base);
+        }
+    }
+    out
 }
 
 /// Where and how to probe. Defaults target the real local/LAN surfaces; tests
@@ -143,9 +222,17 @@ pub struct DiscoveredNode {
 }
 
 /// Run one discovery pass: probe UDP targets and HTTP fallbacks, then fetch the
-/// model list of every unique responding endpoint.
+/// model list of every unique responding endpoint. Fetches run
+/// concurrently, so one pass is bounded by roughly one
+/// `http_timeout` instead of `MAX_DISCOVERED_BASES` sequential
+/// timeouts stalling the rescan loop. `client` must not follow
+/// redirects (see [`crate::default_client`]): the node token rides
+/// on these requests and reqwest does not strip custom headers
+/// cross-host, so a 3xx from a claimed node is "not a node", never
+/// a bounce to an unvetted URL.
 pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<DiscoveredNode> {
-    let mut bases: Vec<String> = Vec::new();
+    let mut udp_bases: Vec<String> = Vec::new();
+    let mut seen_claims: HashSet<String> = HashSet::new();
 
     if !cfg.udp_targets.is_empty() {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
@@ -165,14 +252,17 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
                         if let Ok(text) = std::str::from_utf8(&buf[..n]) {
                             let text = text.trim().trim_end_matches('/');
                             // A UDP reply is unauthenticated: only accept a
-                            // claimed base that is a local address AND
-                            // matches the replying peer, so a LAN host
-                            // cannot redirect the node token (sent below)
-                            // to an arbitrary URL.
-                            if bases.len() < MAX_DISCOVERED_BASES
+                            // claimed base that parses as a bare local
+                            // base AND matches the replying peer, so a
+                            // LAN host cannot redirect the node token
+                            // (sent below) to an arbitrary URL.
+                            // Dedupe before the cap: duplicate claims
+                            // must not fill it.
+                            if udp_bases.len() < MAX_DISCOVERED_BASES
                                 && claimed_base_is_local_peer(text, peer.ip())
+                                && seen_claims.insert(text.to_string())
                             {
-                                bases.push(text.to_string());
+                                udp_bases.push(text.to_string());
                             }
                         }
                     }
@@ -182,73 +272,21 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
         }
     }
 
-    for base in &cfg.http_fallbacks {
-        bases.push(base.trim_end_matches('/').to_string());
+    let bases = select_bases(udp_bases, &cfg.http_fallbacks, MAX_DISCOVERED_BASES);
+    let token = node_token(&cfg.token_env, true);
+    let mut fetches = tokio::task::JoinSet::new();
+    for base in bases {
+        let client = client.clone();
+        let token = token.clone();
+        let http_timeout = cfg.http_timeout;
+        fetches
+            .spawn(async move { fetch_node(&client, &base, token.as_deref(), http_timeout).await });
     }
-
-    let mut seen = HashSet::new();
-    bases.retain(|b| seen.insert(b.clone()));
-
-    let token = std::env::var(&cfg.token_env).ok();
     let mut nodes = Vec::new();
-    for base in bases.into_iter().take(MAX_DISCOVERED_BASES) {
-        let mut req = client
-            .get(format!("{base}/v1/models"))
-            .timeout(cfg.http_timeout);
-        // The shared token only ever goes to a validated local base —
-        // never to a public or userinfo-carrying URL.
-        if let Some(t) = &token {
-            if claimed_base_is_local(&base) {
-                req = req
-                    .header("Authorization", format!("Bearer {t}"))
-                    .header("X-Vibe-Local-Token", t);
-            }
+    while let Some(joined) = fetches.join_next().await {
+        if let Ok(Some(node)) = joined {
+            nodes.push(node);
         }
-        let Ok(mut resp) = req.send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        // A node is LAN-trusted, not memory-trusted: stream the model
-        // list under a 2 MiB cap, aborting as soon as it is exceeded
-        // instead of allocating the whole body first.
-        let mut bytes = Vec::new();
-        let mut over_cap = false;
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    if bytes.len() + chunk.len() > MAX_NODE_MODELS_BYTES {
-                        over_cap = true;
-                        break;
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    over_cap = true;
-                    break;
-                }
-            }
-        }
-        if over_cap {
-            continue;
-        }
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        let Some(arr) = json.get("data").and_then(|d| d.as_array()) else {
-            continue;
-        };
-        let models: Vec<ModelSpec> = arr.iter().filter_map(model_spec_from_entry).collect();
-        if models.is_empty() {
-            continue;
-        }
-        nodes.push(DiscoveredNode {
-            provider_id: provider_id_for(&base),
-            base_url: base,
-            models,
-        });
     }
     // Deterministic id assignment: sort by base so collision
     // resolution does not depend on UDP reply order. The
@@ -289,11 +327,88 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
     nodes
 }
 
+/// Fetch one candidate base's model list. `None` for anything that
+/// is not a healthy node: unparseable base, transport failure,
+/// non-2xx (a 3xx included — redirects are never followed with the
+/// node token), oversized/unparseable body, or no usable models.
+async fn fetch_node(
+    client: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    http_timeout: Duration,
+) -> Option<DiscoveredNode> {
+    let models_url = parse_claimed_base(base)?.join("/v1/models").ok()?;
+    let mut req = client.get(models_url).timeout(http_timeout);
+    // The shared token only ever goes to a validated local base —
+    // never to a public or userinfo-carrying URL.
+    if let Some(t) = token {
+        if claimed_base_is_local(base) {
+            req = req
+                .header("Authorization", format!("Bearer {t}"))
+                .header("X-Vibe-Local-Token", t);
+        }
+    }
+    let mut resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        tracing::debug!(base, status = %resp.status(), "discovery candidate is not a node");
+        return None;
+    }
+    // A node is LAN-trusted, not memory-trusted: stream the model
+    // list under a 2 MiB cap, aborting as soon as it is exceeded
+    // instead of allocating the whole body first.
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > MAX_NODE_MODELS_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let arr = json.get("data")?.as_array()?;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut models: Vec<ModelSpec> = Vec::new();
+    for entry in arr {
+        if models.len() >= MAX_NODE_MODELS {
+            tracing::warn!(
+                base,
+                cap = MAX_NODE_MODELS,
+                "node model list truncated at cap"
+            );
+            break;
+        }
+        if let Some(spec) = model_spec_from_entry(entry) {
+            if seen_ids.insert(spec.id.clone()) {
+                models.push(spec);
+            }
+        }
+    }
+    if models.is_empty() {
+        return None;
+    }
+    Some(DiscoveredNode {
+        provider_id: provider_id_for(base),
+        base_url: base.to_string(),
+        models,
+    })
+}
+
 /// Parse one `/v1/models` entry from a discovered node. Advertised
 /// metadata is carried through only when it has the exact stated type;
 /// malformed or absent fields stay unknown (`None`), never coerced.
 fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
     let id = entry.get("id")?.as_str()?;
+    // An empty or whitespace-carrying id cannot be addressed as
+    // `provider/model`; drop the entry instead of registering a
+    // model no request can name.
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return None;
+    }
     let u32_field = |name: &str| {
         entry
             .get(name)
@@ -417,7 +532,7 @@ pub fn reconcile(
     tracked: &mut HashSet<String>,
     token_env: &str,
 ) {
-    let token_set = std::env::var(token_env).is_ok();
+    let token_set = node_token(token_env, false).is_some();
     // One rebuild for the whole reconcile, not one per node: readers
     // keep the pre-scan snapshot until the batch publishes.
     let _batch = registry.batch();
@@ -534,7 +649,7 @@ pub fn reconcile(
 /// a fresh HTTP client, reconciled into `registry`.
 pub async fn scan_and_reconcile(registry: &Registry, tracked: &mut HashSet<String>) {
     let cfg = DiscoveryConfig::default();
-    let client = reqwest::Client::new();
+    let client = crate::default_client();
     let nodes = discover(&cfg, &client).await;
     reconcile(registry, &nodes, tracked, &cfg.token_env);
 }
@@ -581,7 +696,10 @@ fn provider_id_for(base: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{claimed_base_is_local, claimed_base_is_local_peer, provider_id_for};
+    use super::{
+        claimed_base_is_local, claimed_base_is_local_peer, parse_claimed_base, provider_id_for,
+        select_bases,
+    };
 
     #[test]
     fn canonical_loopback_node_is_vibe_local() {
@@ -657,5 +775,48 @@ mod tests {
         assert!(!claimed_base_is_local_peer("http://localhost:20129", peer));
         assert!(claimed_base_is_local("http://10.0.0.5:20129"));
         assert!(!claimed_base_is_local("https://api.example.com"));
+    }
+    #[test]
+    fn claimed_base_validation_rejects_bad_ports_and_shapes() {
+        assert!(parse_claimed_base("http://127.0.0.1:20129").is_some());
+        assert!(parse_claimed_base("http://[::1]:20129").is_some());
+        assert!(parse_claimed_base("https://192.168.1.50").is_some());
+        for bad in [
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "http://user:pass@127.0.0.1:20129",
+            "http://127.0.0.1:20129/path",
+            "http://127.0.0.1:20129/?q=1",
+            "ftp://127.0.0.1:20129",
+            "127.0.0.1:20129",
+            "",
+        ] {
+            assert!(parse_claimed_base(bad).is_none(), "{bad}");
+        }
+        // IPv6 loopback without a port is local (the old string
+        // split mangled it).
+        assert!(claimed_base_is_local("http://[::1]"));
+    }
+
+    #[test]
+    fn select_bases_dedupes_before_cap_and_reserves_fallback() {
+        let fallbacks = vec!["http://127.0.0.1:20129".to_string()];
+        // 40 duplicate claims + 40 distinct: fallback survives and
+        // duplicates consume one slot.
+        let mut udp: Vec<String> = (0..40)
+            .map(|_| "http://127.0.0.1:30000".to_string())
+            .collect();
+        udp.extend((0..40).map(|i| format!("http://127.0.0.1:{}", 31000 + i)));
+        let selected = select_bases(udp, &fallbacks, 32);
+        assert_eq!(selected.len(), 32);
+        assert_eq!(selected[0], "http://127.0.0.1:20129", "fallback reserved");
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|b| b.as_str() == "http://127.0.0.1:30000")
+                .count(),
+            1,
+            "duplicates deduped before the cap"
+        );
     }
 }

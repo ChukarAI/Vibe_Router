@@ -587,6 +587,24 @@ impl Auth {
     }
 }
 
+/// True when the built bind address (`host:port` as stored at
+/// startup) is loopback-only: `localhost`, a loopback IP, or a
+/// bracketed loopback IPv6. Anything else — `0.0.0.0`, `::`, a LAN
+/// address, or a hostname that could resolve anywhere — counts as
+/// network-exposed for the auth-downgrade guard.
+fn bind_is_loopback(bind_addr: &str) -> bool {
+    let host = bind_addr
+        .rsplit_once(':')
+        .map_or(bind_addr, |(h, _port)| h)
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     // No early return on length mismatch: fold over the longer input with
     // zero padding and combine the length difference into the accumulator,
@@ -1057,6 +1075,50 @@ impl AppState {
     pub fn swap_config(&self, cfg: &AppConfig) -> Result<(), String> {
         let auth = Auth::from_config(cfg)?;
         let admin_auth = Auth::from_admin_config(cfg)?;
+        // Auth-downgrade guard: deleting keys from the TOML must not
+        // silently turn a keyed server open (or drop admin keys into
+        // the inference-key fallback) — the startup warnings for
+        // those states never fire on reload. On a non-loopback bind
+        // a transition that leaves inference or admin access open
+        // is refused outright and the old config keeps serving;
+        // opening a keyed server exposed to the network is a
+        // deliberate restart-time decision, not a hot-reload side
+        // effect. Lesser downgrades (loopback open, admin fallback
+        // onto still-keyed inference) apply with a loud warning.
+        {
+            let old_auth_enabled = self.auth.lock().enabled();
+            let old_admin_keyed = self.admin_auth.lock().is_some();
+            let inference_opens = old_auth_enabled && !auth.enabled();
+            let admin_falls_back = old_admin_keyed && admin_auth.is_none();
+            let admin_opens = admin_falls_back && !auth.enabled();
+            if (inference_opens || admin_opens) && !bind_is_loopback(&self.bind_addr) {
+                tracing::error!(
+                    bind = %self.bind_addr,
+                    "config reload refused: it would remove all {} keys and leave the \
+                     server open on a non-loopback bind; keeping the previous config \
+                     (restart to open the server deliberately)",
+                    if inference_opens { "inference" } else { "admin" }
+                );
+                return Err(
+                    "config reload refused: removing all keys would leave the server \
+                     open on a non-loopback bind; previous config kept"
+                        .to_string(),
+                );
+            }
+            if inference_opens {
+                tracing::warn!(
+                    bind = %self.bind_addr,
+                    "config reload removed all inference keys: server is now OPEN \
+                     (loopback bind only)"
+                );
+            }
+            if admin_falls_back {
+                tracing::warn!(
+                    "config reload removed all admin keys: /api/* admin routes now \
+                     fall back to the inference keys"
+                );
+            }
+        }
         let router = Arc::new(build_router(
             cfg,
             self.registry.clone(),
@@ -2275,5 +2337,75 @@ mod tests {
             state2.registry.measured_stats("good/m").is_none(),
             "disabled feed must not populate stats"
         );
+    }
+
+    fn keyed_cfg(host: &str) -> AppConfig {
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.host = host.to_string();
+        c.router.server.host = host.to_string();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        c
+    }
+
+    #[tokio::test]
+    async fn hot_reload_refuses_keyed_to_open_on_non_loopback() {
+        // Deleting api_keys from the TOML must not silently turn a
+        // network-exposed keyed server into an open one: the reload
+        // is refused and the old keys stay live.
+        let mut c = keyed_cfg("0.0.0.0");
+        c.server.api_keys = vec!["sk-live".into()];
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        let open = keyed_cfg("0.0.0.0");
+        let err = state.swap_config(&open).expect_err("downgrade refused");
+        assert!(err.contains("open"), "{err}");
+        assert!(state.auth.lock().enabled(), "old keys still live");
+        assert!(state.auth.lock().verify(Some("sk-live")));
+    }
+
+    #[tokio::test]
+    async fn hot_reload_keyed_to_open_allowed_on_loopback() {
+        let mut c = keyed_cfg("127.0.0.1");
+        c.server.api_keys = vec!["sk-live".into()];
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        state
+            .swap_config(&keyed_cfg("127.0.0.1"))
+            .expect("loopback downgrade allowed (warned)");
+        assert!(!state.auth.lock().enabled());
+    }
+
+    #[tokio::test]
+    async fn hot_reload_admin_keys_to_fallback_applies_but_admin_to_open_refused() {
+        // Admin keys deleted while inference keys remain: fallback
+        // applies (warned). Admin keys deleted while inference is
+        // open on a non-loopback bind: admin would become open —
+        // refused like the inference downgrade.
+        let mut c = keyed_cfg("0.0.0.0");
+        c.server.api_keys = vec!["sk-infer".into()];
+        c.server.admin_keys = vec!["sk-admin".into()];
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        let mut fallback = keyed_cfg("0.0.0.0");
+        fallback.server.api_keys = vec!["sk-infer".into()];
+        state.swap_config(&fallback).expect("fallback allowed");
+        assert!(state.admin_auth.lock().is_none());
+
+        let mut c = keyed_cfg("0.0.0.0");
+        c.server.admin_keys = vec!["sk-admin".into()];
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        let err = state
+            .swap_config(&keyed_cfg("0.0.0.0"))
+            .expect_err("admin-to-open refused");
+        assert!(err.contains("open"), "{err}");
+        assert!(state.admin_auth.lock().is_some(), "old admin keys live");
     }
 }

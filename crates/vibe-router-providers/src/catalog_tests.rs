@@ -264,10 +264,12 @@ async fn ssrf_rejects_private_and_non_http_base_urls() {
 
 #[tokio::test]
 async fn empty_feed_without_collections_leaves_snapshot_untouched() {
-    // `{}` carries no collections: it must be a no-op, not a wipe of every
-    // catalog provider and combo (the old code could not tell `{}` from an
-    // intentionally empty feed). An *explicit* empty list still wipes —
-    // see stale_providers_and_empty_chain_are_removed.
+    // `{}` carries no collections: it must not wipe every catalog
+    // provider and combo (the old code could not tell `{}` from an
+    // intentionally empty feed), and it is an error so the serve
+    // loop fast-retries instead of waiting the full interval. An
+    // *explicit* empty list still wipes — see
+    // stale_providers_and_empty_chain_are_removed.
     let first = serde_json::json!({
         "providers": [
             {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
@@ -288,10 +290,9 @@ async fn empty_feed_without_collections_leaves_snapshot_untouched() {
         .await
         .expect("first sync");
     assert!(registry.provider("catpub").is_some());
-    let n = sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
         .await
-        .expect("empty feed must not error");
-    assert_eq!(n, 0);
+        .expect_err("empty feed is a sync error (fast retry), not Ok(0)");
     assert!(
         registry.provider("catpub").is_some(),
         "an empty feed must not wipe catalog providers"
@@ -2426,4 +2427,298 @@ async fn keyless_endpoint_never_overwrites_untracked_operator_provider() {
     );
     assert_eq!(p.models.len(), 1);
     assert_eq!(p.models[0].id, "operator-model");
+}
+
+#[tokio::test]
+async fn empty_feed_is_an_error_not_a_successful_noop() {
+    // `{}` carries no collections: reporting Ok(0) made the serve
+    // loop wait the full interval instead of fast-retrying a
+    // truncated/rolled-back publish.
+    let mock = MockUpstream::json(200, "OK", "{}").await;
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let err = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect_err("no-collection feed must fail");
+    assert!(err.contains("no collections"), "{err}");
+}
+
+#[tokio::test]
+async fn stale_generated_at_feed_is_rejected() {
+    // A mirror serving an older snapshot must not roll the registry
+    // back: feeds older than the last applied (beyond clock-skew
+    // tolerance) are rejected; absent generated_at still syncs.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let fresh = serde_json::json!({
+        "generated_at": 1_700_000_000,
+        "providers": [{"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                       "models":[{"id":"m1"}]}],
+        "daily_free_chain": ["catpub/m1"]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &fresh).await;
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("fresh sync ok");
+    assert!(registry.provider("catpub").is_some());
+
+    // One hour older, and it would deregister catpub: rejected.
+    let stale = serde_json::json!({
+        "generated_at": 1_700_000_000 - 3600,
+        "providers": [],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &stale).await;
+    let err = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect_err("stale feed rejected");
+    assert!(err.contains("stale"), "{err}");
+    assert!(registry.provider("catpub").is_some(), "no rollback");
+
+    // Within the 5-minute skew tolerance: accepted.
+    let skewed = serde_json::json!({
+        "generated_at": 1_700_000_000 - 120,
+        "providers": [{"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                       "models":[{"id":"m1"}]}],
+        "daily_free_chain": ["catpub/m1"]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &skewed).await;
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("skew-tolerated sync ok");
+
+    // No generated_at at all: accepted (legacy feeds).
+    let legacy = serde_json::json!({"providers": [], "daily_free_chain": []}).to_string();
+    let mock = MockUpstream::json(200, "OK", &legacy).await;
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("absent generated_at syncs");
+}
+
+#[tokio::test]
+async fn legacy_provider_id_validation_matches_providers_catalog() {
+    // Legacy ids with `/` or surrounding whitespace break the
+    // provider/model namespace exactly like providers_catalog ids;
+    // they must be skipped, not registered.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"a/b","base_url":"https://api.example/v1/chat/completions","models":[{"id":"m"}]},
+            {"id":" padded ","base_url":"https://api.example/v1/chat/completions","models":[{"id":"m"}]},
+            {"id":"","base_url":"https://api.example/v1/chat/completions","models":[{"id":"m"}]},
+            {"id":"good","base_url":"https://api.example/v1/chat/completions","models":[{"id":"m"}]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+    assert!(registry.provider("a/b").is_none());
+    assert!(registry.provider(" padded ").is_none());
+    assert!(registry.provider("good").is_some());
+}
+
+#[tokio::test]
+async fn legacy_base_url_refresh_applies_only_when_ssrf_safe() {
+    // A moved legacy endpoint refreshes like providers_catalog; a
+    // move to a private/loopback URL is rejected and the previous
+    // registration kept (not deregistered, not redirected).
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let feed1 = serde_json::json!({
+        "providers": [{"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                       "models":[{"id":"m1"}]}],
+        "daily_free_chain": ["catpub/m1"]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed1).await;
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync1 ok");
+
+    let feed2 = serde_json::json!({
+        "providers": [{"id":"catpub","base_url":"https://moved.example/v1/chat/completions",
+                       "models":[{"id":"m2"}]}],
+        "daily_free_chain": ["catpub/m2"]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed2).await;
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync2 ok");
+    let p = registry.provider("catpub").expect("still registered");
+    assert_eq!(
+        p.transport.base_url,
+        "https://moved.example/v1/chat/completions"
+    );
+    assert_eq!(p.models[0].id, "m2");
+
+    let feed3 = serde_json::json!({
+        "providers": [{"id":"catpub","base_url":"http://127.0.0.1:20129/v1/chat/completions",
+                       "models":[{"id":"m3"}]}],
+        "daily_free_chain": ["catpub/m3"]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed3).await;
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync3 ok");
+    let p = registry
+        .provider("catpub")
+        .expect("previous registration kept");
+    assert_eq!(
+        p.transport.base_url, "https://moved.example/v1/chat/completions",
+        "SSRF-unsafe refresh must not redirect the registration"
+    );
+    assert_eq!(
+        p.models[0].id, "m2",
+        "rejected refresh keeps previous models"
+    );
+}
+
+#[tokio::test]
+async fn feed_count_caps_truncate_providers_and_chain() {
+    // A hostile/broken feed must not register unbounded providers
+    // or chain entries; truncation is capped, the sync still works.
+    // IP-literal base URLs keep the SSRF DNS check instant.
+    let providers: Vec<serde_json::Value> = (0..2001)
+        .map(|i| {
+            serde_json::json!({"id": format!("p{i}"),
+                "base_url": "https://93.184.216.34/v1/chat/completions",
+                "models": [{"id": "m0"}, {"id": "m1"}]})
+        })
+        .collect();
+    // 4000 resolvable chain entries: only the chain cap can cut this.
+    let chain: Vec<String> = (0..2000)
+        .flat_map(|i| [format!("p{i}/m0"), format!("p{i}/m1")])
+        .collect();
+    let feed = serde_json::json!({"providers": providers, "daily_free_chain": chain}).to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+    assert!(registry.provider("p1999").is_some(), "within cap");
+    assert!(registry.provider("p2000").is_none(), "beyond provider cap");
+    let combo = registry.combo("daily-free").expect("combo");
+    assert!(
+        combo.models.len() <= 2000,
+        "chain capped: {}",
+        combo.models.len()
+    );
+}
+
+#[tokio::test]
+async fn catalog_redirect_is_a_sync_error_not_followed() {
+    // The production catalog client never follows redirects: a 3xx
+    // from the feed host is a sync error (fast-retry backoff), not
+    // a bounce to an unvetted URL.
+    let feed = serde_json::json!({"providers": [], "daily_free_chain": []}).to_string();
+    let target = MockUpstream::json(200, "OK", &feed).await;
+    let redirector =
+        MockUpstream::json_with_headers(302, "", vec![("location".to_string(), target.url())])
+            .await;
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let err = sync_remote_catalog(
+        &crate::default_client(),
+        &registry,
+        &redirector.url(),
+        &mut tracked,
+    )
+    .await
+    .expect_err("3xx feed must fail");
+    assert!(err.contains("302"), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(target.request_count(), 0, "redirect target not contacted");
+}
+
+#[test]
+fn feed_timestamp_parsing_covers_feed_shapes() {
+    use crate::catalog::parse_feed_timestamp;
+    // Numeric seconds (Radar), millis, numeric string, RFC 3339.
+    assert_eq!(
+        parse_feed_timestamp(&serde_json::json!(1_700_000_000)),
+        Some(1_700_000_000)
+    );
+    assert_eq!(
+        parse_feed_timestamp(&serde_json::json!(1_700_000_000_000i64)),
+        Some(1_700_000_000)
+    );
+    assert_eq!(
+        parse_feed_timestamp(&serde_json::json!("1700000000")),
+        Some(1_700_000_000)
+    );
+    // 2023-11-14T22:13:20Z == 1700000000.
+    assert_eq!(
+        parse_feed_timestamp(&serde_json::json!("2023-11-14T22:13:20Z")),
+        Some(1_700_000_000)
+    );
+    assert_eq!(
+        parse_feed_timestamp(&serde_json::json!("2023-11-15T03:43:20+05:30")),
+        Some(1_700_000_000)
+    );
+    assert_eq!(
+        parse_feed_timestamp(&serde_json::json!("2023-11-14T22:13:20.123Z")),
+        Some(1_700_000_000)
+    );
+    assert_eq!(parse_feed_timestamp(&serde_json::json!("not a date")), None);
+    assert_eq!(parse_feed_timestamp(&serde_json::json!(null)), None);
 }

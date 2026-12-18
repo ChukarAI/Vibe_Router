@@ -20,6 +20,8 @@
 //! still recorded with whatever was streamed, and the stream simply ends
 //! without `[DONE]` so well-behaved clients notice truncation.
 
+use std::time::Duration;
+
 use vibe_router_core::{Candidate, StreamEvent, UpstreamResponse, Usage};
 use vibe_router_translate::{encode_frame, UsageAccumulator, DONE_TOKEN};
 
@@ -45,6 +47,22 @@ pub struct StreamOutcome {
 /// not grow the relay's memory without bound when nobody will cache it.
 const MAX_RECORDED_BYTES: usize = 32 * 1024 * 1024;
 
+/// Idle gap after which a streaming response emits a keep-alive
+/// comment frame. Without it, proxies and clients with read
+/// timeouts kill a healthy stream whose upstream is thinking
+/// (long first-token or tool-call pauses), and a client that
+/// disconnected during the pause is only noticed when the next
+/// real frame finally arrives. Shared by the OpenAI relay and
+/// the Anthropic stream loop so the two paths cannot drift.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// SSE comment frame sent on heartbeat ticks. A comment is
+/// ignored by every SSE parser (OpenAI and Anthropic clients
+/// alike), so it needs no protocol-specific ping event. It is
+/// never recorded for the stream cache, never counted in
+/// `events_sent`, and never touches usage.
+pub const KEEPALIVE_FRAME: &[u8] = b": keep-alive\n\n";
+
 /// Stream `response` into `out`, then report the outcome.
 ///
 /// `out` carries encoded SSE frames (`data: …\n\n`). A send error means the
@@ -59,6 +77,27 @@ pub async fn relay(
     requested_model: &str,
     out: tokio::sync::mpsc::Sender<Vec<u8>>,
     record: bool,
+) -> StreamOutcome {
+    relay_with_heartbeat(
+        candidate,
+        response,
+        requested_model,
+        out,
+        record,
+        HEARTBEAT_INTERVAL,
+    )
+    .await
+}
+
+/// [`relay`] with an explicit heartbeat interval (tests use a
+/// short one; production always passes [`HEARTBEAT_INTERVAL`]).
+pub(crate) async fn relay_with_heartbeat(
+    candidate: &Candidate,
+    response: UpstreamResponse,
+    requested_model: &str,
+    out: tokio::sync::mpsc::Sender<Vec<u8>>,
+    record: bool,
+    heartbeat: Duration,
 ) -> StreamOutcome {
     let UpstreamResponse::Stream { mut events, .. } = response else {
         // Callers only invoke this for streams; anything else is a bug.
@@ -87,7 +126,27 @@ pub async fn relay(
     let mut recording = record;
     let mut recorded_bytes = 0usize;
 
-    while let Some(event) = events.recv().await {
+    // Reset-on-send heartbeat: the ticker only fires after a full
+    // idle interval with nothing sent, and a failed keep-alive
+    // send is the client-disconnect signal during a pause.
+    let mut ticker = tokio::time::interval(heartbeat.max(Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // interval's first tick is immediate; consume it
+    'relay: loop {
+        let event = tokio::select! {
+            event = events.recv() => match event {
+                Some(event) => event,
+                None => break 'relay,
+            },
+            _ = ticker.tick() => {
+                if out.send(KEEPALIVE_FRAME.to_vec()).await.is_err() {
+                    tracing::debug!(candidate = %candidate, "client disconnected during stream pause");
+                    break 'relay;
+                }
+                ticker.reset();
+                continue 'relay;
+            }
+        };
         match event {
             StreamEvent::Chunk(data) => {
                 if data.trim() == DONE_TOKEN {
@@ -97,7 +156,7 @@ pub async fn relay(
                     if out.send(frame).await.is_ok() && !saw_error {
                         outcome.completed = true;
                     }
-                    break;
+                    break 'relay;
                 }
                 if is_error_payload(&data) {
                     saw_error = true;
@@ -111,8 +170,9 @@ pub async fn relay(
                     // Client gone: stop relaying. Dropping `events` tears the
                     // upstream connection down via the pump task.
                     tracing::debug!(candidate = %candidate, "client disconnected mid-stream");
-                    break;
+                    break 'relay;
                 }
+                ticker.reset();
             }
             StreamEvent::Done => {
                 // Upstream closed without [DONE]: synthesize it so the
@@ -122,12 +182,12 @@ pub async fn relay(
                 if out.send(frame).await.is_ok() && !saw_error {
                     outcome.completed = true;
                 }
-                break;
+                break 'relay;
             }
             StreamEvent::Error(message) => {
                 // Terminal: bytes already went out; failover is impossible.
                 tracing::warn!(candidate = %candidate, "stream failed mid-flight: {message}");
-                break;
+                break 'relay;
             }
         }
     }
@@ -455,5 +515,107 @@ mod tests {
             .expect("collector finished")
             .expect("collector ok");
         assert_eq!(sent, 34, "all frames + [DONE] reach the client");
+    }
+    #[tokio::test]
+    async fn heartbeat_keepalive_on_idle_gap_without_touching_counters_or_cache() {
+        // Upstream pauses longer than the heartbeat interval: the
+        // client gets SSE comment keep-alives, but they must not
+        // count as events, enter the stream-cache recording, or
+        // affect usage — and [DONE] still terminates the stream.
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+        tokio::spawn(async move {
+            let _ = etx.send(StreamEvent::Chunk(chunk("Hel"))).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = etx
+                .send(StreamEvent::Chunk(
+                    r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#.into(),
+                ))
+                .await;
+            let _ = etx.send(StreamEvent::Chunk(DONE_TOKEN.into())).await;
+        });
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(bytes) = rx.recv().await {
+                frames.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            frames
+        });
+        let outcome = relay_with_heartbeat(
+            &Candidate::direct("a/x"),
+            resp,
+            "a/x",
+            tx,
+            true,
+            Duration::from_millis(20),
+        )
+        .await;
+        let frames = tokio::time::timeout(Duration::from_secs(5), collector)
+            .await
+            .expect("collector finished")
+            .expect("collector ok");
+        assert!(outcome.completed);
+        assert_eq!(outcome.events_sent, 2, "keep-alives are not events");
+        assert_eq!(outcome.usage, Usage::reported(4, 2));
+        let keepalives = frames
+            .iter()
+            .filter(|f| f.as_str() == ": keep-alive\n\n")
+            .count();
+        assert!(
+            keepalives >= 2,
+            "idle gap must yield keep-alives: {frames:?}"
+        );
+        assert_eq!(frames.last().map(|f| f.trim()), Some("data: [DONE]"));
+        // Recording holds exactly the real frames + [DONE].
+        assert_eq!(outcome.recorded_frames.len(), 3, "{frames:?}");
+        assert!(
+            outcome
+                .recorded_frames
+                .iter()
+                .all(|f| !f.starts_with(b": keep-alive")),
+            "keep-alives must never enter the stream cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_disconnect_terminates_relay_promptly() {
+        // Client goes away during an upstream pause: the failed
+        // keep-alive send ends the relay within ~one interval
+        // instead of hanging until the next real frame.
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+        let producer = tokio::spawn(async move {
+            let _ = etx.send(StreamEvent::Chunk(chunk("hi"))).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(etx);
+        });
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let relay = tokio::spawn(async move {
+            relay_with_heartbeat(
+                &Candidate::direct("a/x"),
+                resp,
+                "a/x",
+                tx,
+                true,
+                Duration::from_millis(20),
+            )
+            .await
+        });
+        let _first = rx.recv().await.expect("first frame");
+        drop(rx); // client disconnects mid-pause
+        let outcome = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay must terminate promptly on idle disconnect")
+            .expect("relay ok");
+        producer.abort();
+        assert!(!outcome.completed);
+        assert_eq!(outcome.events_sent, 1);
     }
 }
