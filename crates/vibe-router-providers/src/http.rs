@@ -36,6 +36,7 @@
 //! custom-header credentials to a host the SSRF check never vetted.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -192,9 +193,12 @@ pub struct HttpUpstream {
     /// (`ObservedLimit`) and proactive pacing cooldowns. Optional so the
     /// transport stays usable standalone (tests, tooling).
     health: Option<Arc<HealthState>>,
-    /// When true, runtime-authored providers may target loopback/link-local/
-    /// private networks (operator opt-in for trusted local upstreams).
-    allow_local_upstreams: bool,
+    /// When true, runtime-authored providers/proxies may target
+    /// loopback/link-local/private networks (operator opt-in for
+    /// trusted local upstreams). Shared with the server state so
+    /// a config reload is observed here and at admin validation
+    /// at the same instant, not one router generation apart.
+    allow_local_upstreams: Arc<AtomicBool>,
 }
 
 impl HttpUpstream {
@@ -208,7 +212,7 @@ impl HttpUpstream {
             registry,
             proxy_clients: Mutex::new(ProxyClientCache::default()),
             health: None,
-            allow_local_upstreams: false,
+            allow_local_upstreams: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -222,8 +226,20 @@ impl HttpUpstream {
     /// Allow runtime-authored providers to target loopback/link-local/
     /// private networks (mirrors `server.allow_local_upstreams`).
     pub fn with_allow_local_upstreams(mut self, allow: bool) -> Self {
+        self.allow_local_upstreams = Arc::new(AtomicBool::new(allow));
+        self
+    }
+
+    /// Share the server's live `allow_local_upstreams` atomic:
+    /// reloads store into it and every router generation's
+    /// transport reads the same value.
+    pub fn with_allow_local_upstreams_shared(mut self, allow: Arc<AtomicBool>) -> Self {
         self.allow_local_upstreams = allow;
         self
+    }
+
+    fn allow_local_upstreams(&self) -> bool {
+        self.allow_local_upstreams.load(Ordering::Relaxed)
     }
 
     /// Parse rate-limit headers off a response and record the observation
@@ -297,7 +313,7 @@ impl HttpUpstream {
         // `base_url` this is: re-reading the registry here could
         // apply a newer generation's trust decision to this
         // generation's endpoint.
-        if self.allow_local_upstreams || is_file_provider {
+        if self.allow_local_upstreams() || is_file_provider {
             return false;
         }
         let base_url = &provider.transport.base_url;

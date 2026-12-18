@@ -136,7 +136,12 @@ pub struct AppState {
     pub hardware_profile: HardwareProfile,
     /// When false (default), runtime-authored providers/proxies may not target
     /// loopback, link-local, or private networks (SSRF guard).
-    pub allow_local_upstreams: AtomicBool,
+    /// One shared atomic: the same `Arc` is wired into every
+    /// router generation's transport, so a reload tightening or
+    /// loosening the flag is observed by the admin validation
+    /// here and the transport's per-request checks at the same
+    /// instant — never one generation apart.
+    pub allow_local_upstreams: Arc<AtomicBool>,
     /// Daily spend cap + cached recorded-spend total. Shared across
     /// router rebuilds so a config reload updates the cap in place
     /// and the spend cache survives.
@@ -147,11 +152,6 @@ pub struct AppState {
     /// pure waste). Updated on config reload so toggling either
     /// switch takes effect without a restart.
     measured_stats_feed_enabled: AtomicBool,
-    /// `server.combo_latency_ordering`, reload-updated. While on,
-    /// the driver reorders combo candidates per request, so the
-    /// cache key cannot name the serving member and combo
-    /// answers skip the cache entirely (see routes).
-    combo_latency_ordering: AtomicBool,
     /// Bound on in-flight deferred usage records (cache-hit and
     /// error paths; see [`AppState::record_usage_deferred`]).
     deferred_records: Arc<tokio::sync::Semaphore>,
@@ -677,6 +677,15 @@ const BUDGET_ERROR_BACKOFF_BASE: Duration = Duration::from_secs(2);
 /// Storage-error backoff ceiling: a broken store is retried at most
 /// once a minute, never per request.
 const BUDGET_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Bound on one refresh's storage query. The claimer awaits the
+/// writer-queue flush inside `get_spend_micros_since`; a wedged
+/// writer wedged the claimer — and, through the single-flight
+/// notify, every waiter behind it — forever. On expiry the
+/// refresh takes the ordinary storage-error arm (backoff +
+/// notify + fail-closed/open per same-day cache). Waiters get
+/// no timeout of their own: releasing them early would reopen
+/// the paid bypass the single flight exists to close.
+const BUDGET_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn budget_error_backoff(consecutive_failures: u32) -> Duration {
     let shift = consecutive_failures.saturating_sub(1).min(5);
@@ -789,6 +798,13 @@ impl DailyBudget {
     /// `over_budget`) until a refresh succeeds, without hammering
     /// a broken store on every request.
     pub async fn refresh(&self, backend: &Arc<dyn StorageBackend>) {
+        self.refresh_bounded(backend, BUDGET_REFRESH_TIMEOUT).await
+    }
+
+    /// [`DailyBudget::refresh`] with the claimer bound explicit
+    /// (tests shrink it; production always passes
+    /// [`BUDGET_REFRESH_TIMEOUT`]).
+    async fn refresh_bounded(&self, backend: &Arc<dyn StorageBackend>, timeout: Duration) {
         // Force generation captured at claim time (below): this
         // flight may clear `force_refresh` only if no cap
         // re-enable landed while its query was in flight. Note
@@ -851,7 +867,12 @@ impl DailyBudget {
             budget: self,
             armed: true,
         };
-        match backend.get_spend_micros_since(day_start).await {
+        let spend_result =
+            match tokio::time::timeout(timeout, backend.get_spend_micros_since(day_start)).await {
+                Ok(result) => result.map_err(|e| e.to_string()),
+                Err(_) => Err(format!("spend query timed out after {timeout:?}")),
+            };
+        match spend_result {
             Ok(spend_micros) => {
                 let mut inner = self.inner.lock();
                 // The query flushed the writer queue, so its total
@@ -1181,11 +1202,13 @@ impl AppState {
             registry.proxies().auto_discover_local_proxies();
         }
         let budget = Arc::new(DailyBudget::new(cfg.limits.daily_budget_micros));
+        let allow_local_upstreams = Arc::new(AtomicBool::new(cfg.server.allow_local_upstreams));
         let router = Arc::new(build_router(
             cfg,
             registry.clone(),
             health.clone(),
             budget.clone(),
+            allow_local_upstreams.clone(),
         ));
 
         // An explicit `cache.max_memory_mb` always wins; `None` defers to
@@ -1236,12 +1259,11 @@ impl AppState {
             cache_built_capacity_mb: cache_mb,
             restart_only: RestartOnlyConfig::from_config(cfg),
             hardware_profile,
-            allow_local_upstreams: AtomicBool::new(cfg.server.allow_local_upstreams),
+            allow_local_upstreams,
             budget,
             measured_stats_feed_enabled: AtomicBool::new(
                 cfg.server.combo_latency_ordering || cfg.server.auto_combos,
             ),
-            combo_latency_ordering: AtomicBool::new(cfg.server.combo_latency_ordering),
             deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
             deferred_records_dropped: AtomicU64::new(0),
             failed_auth: AtomicU64::new(0),
@@ -1387,12 +1409,6 @@ impl AppState {
     /// (`[cache] stream_cache`, reload-updated).
     pub fn stream_cache_enabled(&self) -> bool {
         self.stream_cache_enabled.load(Ordering::Relaxed)
-    }
-
-    /// Whether combo candidates are latency-ordered per request
-    /// (`server.combo_latency_ordering`, reload-updated).
-    pub fn combo_latency_ordering(&self) -> bool {
-        self.combo_latency_ordering.load(Ordering::Relaxed)
     }
 
     /// Pre-header stream early-commit grace, when opted in
@@ -1859,6 +1875,7 @@ impl AppState {
             self.registry.clone(),
             self.health.clone(),
             self.budget.clone(),
+            self.allow_local_upstreams.clone(),
         ));
 
         // Restart-only fields a reload cannot rewire: warn, naming
@@ -1889,8 +1906,6 @@ impl AppState {
             cfg.server.combo_latency_ordering || cfg.server.auto_combos,
             Ordering::Relaxed,
         );
-        self.combo_latency_ordering
-            .store(cfg.server.combo_latency_ordering, Ordering::Relaxed);
         self.budget.set_cap(cfg.limits.daily_budget_micros);
         // Retention applies live: the writer reads it at each prune
         // check, so a reload can shorten, lengthen, or disable
@@ -2010,6 +2025,7 @@ fn build_router(
     registry: Arc<Registry>,
     health: Arc<HealthState>,
     budget: Arc<DailyBudget>,
+    allow_local_upstreams: Arc<AtomicBool>,
 ) -> AppRouter {
     let classifier = Arc::new(ConfigClassifier::new(
         &cfg.limits,
@@ -2022,7 +2038,7 @@ fn build_router(
     let upstream = Arc::new(
         HttpUpstream::new(registry.clone())
             .with_health(health.clone())
-            .with_allow_local_upstreams(cfg.server.allow_local_upstreams),
+            .with_allow_local_upstreams_shared(allow_local_upstreams),
     );
     Router::new(
         registry,
@@ -3698,6 +3714,63 @@ mod tests {
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 2);
         assert_eq!(cached_spend(&budget), Some(50));
+    }
+
+    #[tokio::test]
+    async fn budget_refresh_wedged_query_times_out_and_wakes_waiters() {
+        // The claimer awaited the writer-flush inside the spend
+        // query unbounded, and every single-flight waiter behind
+        // it wedged with it. The claimer is now bounded: on
+        // expiry it takes the storage-error arm (backoff +
+        // notify), the waiter wakes and respects the backoff
+        // instead of re-querying, and with no same-day total
+        // the gate stays fail-closed.
+        let stub = StubBackend::new(vec![Ok(50)]);
+        *stub.delay.lock() = Duration::from_secs(60);
+        let backend = stub.as_backend();
+        let budget = Arc::new(DailyBudget::new(Some(100)));
+
+        let leader = {
+            let budget = budget.clone();
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                budget
+                    .refresh_bounded(&backend, Duration::from_millis(100))
+                    .await
+            })
+        };
+        for _ in 0..200 {
+            if stub.entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(stub.entered.load(Ordering::Relaxed), "leader entered query");
+        let follower = {
+            let budget = budget.clone();
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                budget
+                    .refresh_bounded(&backend, Duration::from_millis(100))
+                    .await
+            })
+        };
+        // Both must finish well inside this bound (pre-fix the
+        // leader sat in the minute-long query and this expired).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            leader.await.unwrap();
+            follower.await.unwrap();
+        })
+        .await
+        .expect("claimer and waiter both bounded");
+        assert_eq!(stub.calls(), 1, "waiter woke to the backoff, no re-query");
+        assert_eq!(budget.inner.lock().consecutive_failures, 1);
+        assert!(budget.inner.lock().next_retry_at.is_some(), "backoff armed");
+        assert_eq!(cached_spend(&budget), None, "no total invented");
+        assert!(budget.over_budget(), "no same-day total: fail closed");
+        // Backoff respected: an immediate refresh does not hammer.
+        budget.refresh(&backend).await;
+        assert_eq!(stub.calls(), 1, "backoff respected after timeout");
     }
 
     /// AppState over a stub backend (in-memory storage path,

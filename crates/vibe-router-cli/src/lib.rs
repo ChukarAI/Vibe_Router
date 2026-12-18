@@ -1486,6 +1486,17 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             _ = shutdown_signal() => ServerPhase::Signal,
             joined = &mut server_handle => ServerPhase::Ended(joined),
         };
+        // After the first signal, further signals are log-only:
+        // an impatient second Ctrl-C / SIGTERM during the drain
+        // must be acknowledged, never silently swallowed (and
+        // never force-exit — that semantics is not implemented).
+        if matches!(phase, ServerPhase::Signal) {
+            tokio::spawn(watch_second_signals(shutdown_signal, || {
+                tracing::warn!(
+                    "shutdown in progress; second signal ignored (force-exit not implemented)"
+                );
+            }));
+        }
         // Shutdown start: stop the background producers now.
         // They are joined below, before the barriers; aborting
         // first means a catalog sync / reload / snapshot cannot
@@ -1706,6 +1717,22 @@ where
             "{what} did not complete within {timeout:?} at shutdown; \
              queued rows may be lost"
         )),
+    }
+}
+
+/// Log-only watcher for signals after the first: each further
+/// signal invokes `on_signal` and re-arms. Zero behaviour
+/// change otherwise — the drain/flush sequence runs to its
+/// bounded end regardless.
+async fn watch_second_signals<F, Fut, G>(mut next_signal: F, mut on_signal: G)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    G: FnMut(),
+{
+    loop {
+        next_signal().await;
+        on_signal();
     }
 }
 
@@ -7240,6 +7267,38 @@ models = ["deepseek/deepseek-chat"]
         assert!(!tui_should_exit(0));
         assert!(!tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES - 1));
         assert!(tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES));
+    }
+
+    #[tokio::test]
+    async fn second_signal_watcher_logs_each_extra_signal_and_rearms() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let logged = Arc::new(AtomicUsize::new(0));
+        let counter = logged.clone();
+        // Two signals arrive, then the source pends forever:
+        // both are logged and the watcher stays armed.
+        let mut remaining = 2usize;
+        let watcher = tokio::spawn(watch_second_signals(
+            move || {
+                let ready = remaining > 0;
+                remaining = remaining.saturating_sub(1);
+                async move {
+                    if !ready {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            },
+            move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            logged.load(Ordering::Relaxed),
+            2,
+            "each extra signal logged"
+        );
+        assert!(!watcher.is_finished(), "watcher re-arms, never exits");
+        watcher.abort();
     }
 
     #[tokio::test]

@@ -240,6 +240,52 @@ async fn bearer_scheme_with_empty_pool_is_no_credential_not_connect() {
 }
 
 #[tokio::test]
+async fn allow_local_upstreams_shared_atomic_is_read_live() {
+    // The transport and the server state share one atomic: a
+    // reload flipping it must be observed by this already-built
+    // transport, not only by the next router generation.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    registry.set_runtime_provider(ConfigProvider {
+        id: "mock".into(),
+        display_name: "mock".into(),
+        transport: Transport {
+            base_url: "http://127.0.0.1:9/v1/chat/completions".into(),
+            format: WireFormat::OpenAi,
+            headers: vec![],
+        },
+        auth: Auth::None,
+        models: vec![],
+        passthrough: true,
+        key_pool: Arc::new(ProviderKeyPool::empty()),
+        discovery_claim_base: None,
+    });
+    let shared = Arc::new(AtomicBool::new(false));
+    let upstream = HttpUpstream::new(registry).with_allow_local_upstreams_shared(shared.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(2)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NotContacted, "{}", e.message)
+        }
+        other => panic!("expected SSRF refusal, got {other:?}"),
+    }
+    shared.store(true, Ordering::Relaxed);
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(2)))
+        .await;
+    match resp {
+        // Past the SSRF check now: the closed port is a connect
+        // error, proving the flip was read live.
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::Connect, "{}", e.message)
+        }
+        other => panic!("expected connect error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn loopback_upstream_bypasses_a_dead_proxy() {
     // The live regression: a loopback upstream (local key-relay)
     // routed through the discovered egress proxy failed with a

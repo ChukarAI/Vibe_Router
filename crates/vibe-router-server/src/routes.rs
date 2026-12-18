@@ -563,13 +563,14 @@ fn retry_ordinal(headers: &axum::http::HeaderMap) -> Option<usize> {
 /// concrete models cache as usual.
 fn request_cache_key(
     state: &AppState,
+    combo_latency_ordering: bool,
     effective_model: &str,
     requested_model: &str,
     body: &Value,
 ) -> Option<String> {
     match state.registry.combo(effective_model) {
         Some(combo) => {
-            if state.combo_latency_ordering() {
+            if combo_latency_ordering {
                 None
             } else {
                 Some(vibe_router_cache::compute_combo_request_cache_key(
@@ -769,14 +770,26 @@ pub async fn chat_completions(
     // discarded if a purge lands while routing.
     let cache_generation = state.cache.generation();
     let cache_key = if !streaming && state.cache_enabled() && !bypass_cache {
-        request_cache_key(&state, &effective_model, &requested_model, &body)
+        request_cache_key(
+            &state,
+            router.combo_latency_ordering(),
+            &effective_model,
+            &requested_model,
+            &body,
+        )
     } else {
         None
     };
 
     let stream_cache_key =
         if streaming && state.cache_enabled() && state.stream_cache_enabled() && !bypass_cache {
-            request_cache_key(&state, &effective_model, &requested_model, &body)
+            request_cache_key(
+                &state,
+                router.combo_latency_ordering(),
+                &effective_model,
+                &requested_model,
+                &body,
+            )
         } else {
             None
         };
@@ -1216,7 +1229,13 @@ pub async fn anthropic_messages(
 
     let cache_generation = state.cache.generation();
     let cache_key = if !streaming && state.cache_enabled() && !bypass_cache {
-        request_cache_key(&state, &effective_model, &requested_model, &routed_body)
+        request_cache_key(
+            &state,
+            router.combo_latency_ordering(),
+            &effective_model,
+            &requested_model,
+            &routed_body,
+        )
     } else {
         None
     };

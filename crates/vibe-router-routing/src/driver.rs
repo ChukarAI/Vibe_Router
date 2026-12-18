@@ -344,6 +344,14 @@ where
         &self.policy
     }
 
+    /// Whether this generation latency-orders combo candidates
+    /// per request. The cache layer reads it from the same
+    /// router snapshot it routes through, so cache and driver
+    /// can never disagree across a config reload.
+    pub fn combo_latency_ordering(&self) -> bool {
+        self.policy.combo_latency_ordering
+    }
+
     /// Route `body` (a client request already validated) to a provider.
     pub async fn route(&self, body: serde_json::Value) -> RouterResult<Routed> {
         let requested = body
