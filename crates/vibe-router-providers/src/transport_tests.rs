@@ -97,6 +97,10 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         chunk_stall_timeout: timeout,
         deadline: None,
         stream_total_timeout: None,
+        probe_claim: None,
+        require_free: false,
+        require_tools: false,
+        require_vision: false,
     }
 }
 
@@ -1070,7 +1074,8 @@ async fn runtime_provider_targeting_loopback_is_blocked_at_request_time() {
         .await;
     match resp {
         UpstreamResponse::Transport(e) => {
-            assert_eq!(e.kind, TransportErrorKind::Connect);
+            // SSRF block: no upstream contacted, no health verdict.
+            assert_eq!(e.kind, TransportErrorKind::NotContacted);
             assert!(
                 e.message.contains("local-network safety check"),
                 "{}",
@@ -1298,8 +1303,10 @@ async fn abandoned_canary_stream_releases_probe_claim() {
     assert_eq!(health.circuit_state("mock"), CircuitState::Open);
     tokio::time::sleep(Duration::from_millis(70)).await;
     assert_eq!(health.circuit_state("mock"), CircuitState::HalfOpen);
-    // Claim the canary the way the driver does.
-    assert!(health.reserve("mock/m1").is_ready());
+    // Claim the canary the way the driver does, carrying the
+    // claim token into the execute request.
+    let (usability, claim) = health.reserve_claim("mock/m1");
+    assert!(usability.is_ready());
     assert!(!health.reserve("mock/m1").is_ready(), "single canary");
 
     let chunks: Vec<String> = (0..100)
@@ -1308,9 +1315,9 @@ async fn abandoned_canary_stream_releases_probe_claim() {
     let mock = MockUpstream::sse(chunks).await;
     let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
         .with_health(health.clone());
-    let resp = upstream
-        .execute(req("mock", true, Duration::from_secs(5)))
-        .await;
+    let mut request = req("mock", true, Duration::from_secs(5));
+    request.probe_claim = claim;
+    let resp = upstream.execute(request).await;
     let UpstreamResponse::Stream { events, .. } = resp else {
         panic!("expected Stream, got {resp:?}");
     };
@@ -1468,7 +1475,8 @@ async fn invalid_header_name_is_error_not_panic() {
         .execute(req("mock", false, Duration::from_secs(5)))
         .await;
     match resp {
-        UpstreamResponse::Transport(e) => assert_eq!(e.kind, TransportErrorKind::Connect),
+        // Unbuildable header: local failure, upstream never contacted.
+        UpstreamResponse::Transport(e) => assert_eq!(e.kind, TransportErrorKind::NotContacted),
         other => panic!("expected Transport, got {other:?}"),
     }
     assert_eq!(mock.request_count(), 0);
@@ -1742,5 +1750,66 @@ async fn reload_mid_rotation_keeps_one_provider_generation() {
     assert!(
         !second.to_lowercase().contains("x-generation: new"),
         "attempt 2 must not carry new-generation headers: {second}"
+    );
+}
+
+#[tokio::test]
+async fn execute_revalidates_free_and_capability_against_current_generation() {
+    // Candidate resolved as known-free/tool-capable in an earlier
+    // generation; the live provider no longer states either.
+    // Execution must refuse locally without contacting upstream.
+    let mock = MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.models[0].free = Some(false);
+    p.models[0].supports_tools = Some(false);
+    let upstream = HttpUpstream::new(registry_for(p));
+
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.require_free = true;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(
+            resp,
+            UpstreamResponse::Transport(ref e)
+                if e.kind == TransportErrorKind::NotContacted
+        ),
+        "now-paid provider must refuse an over-budget execute: {resp:?}"
+    );
+
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.require_tools = true;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(
+            resp,
+            UpstreamResponse::Transport(ref e)
+                if e.kind == TransportErrorKind::NotContacted
+        ),
+        "now-incapable provider must refuse a tool execute: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 0, "upstream never contacted");
+
+    // Without the requirements, the same provider serves normally.
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert_eq!(mock.request_count(), 1);
+}
+
+#[tokio::test]
+async fn vanished_provider_is_not_contacted() {
+    let registry = Arc::new(Registry::from_config(&AppConfig::minimal()));
+    let upstream = HttpUpstream::new(registry);
+    let resp = upstream
+        .execute(req("ghost", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(
+            resp,
+            UpstreamResponse::Transport(ref e)
+                if e.kind == TransportErrorKind::NotContacted
+        ),
+        "vanished provider is a local failure: {resp:?}"
     );
 }

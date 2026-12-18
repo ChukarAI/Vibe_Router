@@ -97,12 +97,20 @@ pub struct ScriptedUpstream {
     pub calls: AtomicUsize,
     /// The connect_timeout each execute() was handed, in order.
     pub seen_connect_timeouts: Mutex<Vec<Duration>>,
+    /// The require_free flag each execute() was handed, in order.
+    pub seen_require_free: Mutex<Vec<bool>>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Script {
     Json(u16, serde_json::Value),
-    Transport { timeout: bool, msg: String },
+    Transport {
+        timeout: bool,
+        msg: String,
+    },
+    /// Local/no-contact failure (vanished provider, SSRF block,
+    /// all keys cooling, missing secret).
+    Local(String),
 }
 
 impl ScriptedUpstream {
@@ -111,6 +119,7 @@ impl ScriptedUpstream {
             scripts: Mutex::new(scripts),
             calls: AtomicUsize::new(0),
             seen_connect_timeouts: Mutex::new(Vec::new()),
+            seen_require_free: Mutex::new(Vec::new()),
         }
     }
 
@@ -130,6 +139,7 @@ impl UpstreamClient for ScriptedUpstream {
     async fn execute(&self, req: UpstreamRequest) -> UpstreamResponse {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen_connect_timeouts.lock().push(req.connect_timeout);
+        self.seen_require_free.lock().push(req.require_free);
         match self.next(&req.model) {
             Script::Json(status, body) => UpstreamResponse::Json {
                 status,
@@ -142,6 +152,10 @@ impl UpstreamClient for ScriptedUpstream {
                 } else {
                     TransportErrorKind::Connect
                 },
+                message: msg,
+            }),
+            Script::Local(msg) => UpstreamResponse::Transport(TransportError {
+                kind: TransportErrorKind::NotContacted,
                 message: msg,
             }),
         }
@@ -1125,5 +1139,130 @@ fn plain_text_and_json_error_messages_pass_through() {
     assert_eq!(
         super::extract_error_message(&body, 403),
         "upstream returned a non-JSON error response (HTTP 403)"
+    );
+}
+
+#[tokio::test]
+async fn local_no_contact_failure_books_no_health_verdict() {
+    // All keys cooling / missing secret / SSRF-blocked / vanished
+    // provider: the driver fails over, but the candidate is not
+    // cooled and its breaker does not count the failure — no
+    // upstream was contacted, so there is no 5xx evidence.
+    use vibe_router_health::{CircuitState, HealthState, Usability};
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Local("all API keys are cooling down".into())],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let health = Arc::new(HealthState::with_circuit_breaker(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        2,
+        Duration::from_secs(30),
+    ));
+    let router = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    for _ in 0..3 {
+        let body = serde_json::json!({"model": "chain", "messages": []});
+        let routed = router.route(body).await.unwrap();
+        assert_eq!(routed.provider, "b", "local failure fails over");
+    }
+    assert!(
+        matches!(health.peek("a/x"), Usability::Ready),
+        "no cooldown may be booked for a no-contact failure"
+    );
+    assert_eq!(
+        health.circuit_state("a"),
+        CircuitState::Closed,
+        "no-contact failures must not trip the breaker"
+    );
+}
+
+#[tokio::test]
+async fn budget_tripping_mid_chain_blocks_later_paid_candidate() {
+    // Under cap at route start; the first candidate's failure
+    // crosses the cap (spend recorded elsewhere). The next paid
+    // candidate must not execute.
+    use std::sync::atomic::AtomicBool;
+    struct FlipBudget(Arc<AtomicBool>);
+    impl BudgetGate for FlipBudget {
+        fn over_budget(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    struct FlipUpstream {
+        over: Arc<AtomicBool>,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl UpstreamClient for FlipUpstream {
+        async fn execute(&self, _req: UpstreamRequest) -> UpstreamResponse {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.over.store(true, Ordering::SeqCst);
+            UpstreamResponse::Json {
+                status: 503,
+                body: err_body("down"),
+                usage: None,
+            }
+        }
+    }
+    let over = Arc::new(AtomicBool::new(false));
+    let upstream = Arc::new(FlipUpstream {
+        over: over.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(false)));
+    metadata.insert("b/y".to_string(), (None, None, Some(false)));
+    let router = Router::new(
+        Arc::new(MapRegistry::new(chains).with_metadata(metadata)),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(FlipBudget(over)));
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = router.route(body).await.unwrap_err();
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "second paid candidate must not execute after the cap trips"
+    );
+    // The contacted 503 is the terminal verdict; the budget
+    // block only stops further paid execution.
+    assert_eq!(err.code(), "service_unavailable");
+}
+
+#[tokio::test]
+async fn over_budget_free_candidate_carries_require_free_to_execute() {
+    // Execution-time re-validation input: a known-free candidate
+    // serving an over-budget request must tell the transport to
+    // re-check the current generation's free statement.
+    let (r, upstream) = chain_router(&["a/x", "b/y"], budget_metadata(), quick_policy());
+    let r = r.with_budget_gate(Arc::new(FixedBudget(true)));
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(
+        upstream.seen_require_free.lock().as_slice(),
+        [true],
+        "execute must re-validate free state for over-budget requests"
     );
 }

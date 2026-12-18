@@ -52,6 +52,28 @@ pub struct UpstreamRequest {
     /// generation time when the operator asks for it. Ignored
     /// for non-streaming requests.
     pub stream_total_timeout: Option<Duration>,
+    /// Half-open canary claim token issued by the health tracker's
+    /// reserve, when this attempt is the provider's single probe.
+    /// The transport carries it into the stream-completion verdict
+    /// so only the claim's owner can move the breaker or release
+    /// the claim; a stale attempt's late verdict cannot. `None`
+    /// for ordinary (closed-breaker) attempts.
+    pub probe_claim: Option<u64>,
+    /// The daily-budget gate restricted this request to known-free
+    /// candidates at resolve time. The transport re-validates the
+    /// *current* provider generation's stated free state before
+    /// contacting it: a provider that became paid (or unknown)
+    /// between resolution and execution must not serve an
+    /// over-budget request.
+    pub require_free: bool,
+    /// The request carries tools and the candidate was not stated
+    /// incapable at resolve time. Re-validated at execution like
+    /// `require_free`: a candidate that became stated-incapable
+    /// must not receive a tool request.
+    pub require_tools: bool,
+    /// The request carries image content; same re-validation as
+    /// `require_tools` for stated vision support.
+    pub require_vision: bool,
 }
 
 /// Token accounting extracted from a completed response.
@@ -148,9 +170,21 @@ pub enum TransportErrorKind {
     Connect,
     /// Any timeout budget was exceeded.
     Timeout,
-    /// The provider has no credential configured (a config problem, treated
-    /// as a transient fallback: cools the candidate, shows in the UI).
+    /// A key's secret cannot be resolved or sent (missing env var,
+    /// unreadable file, invalid header bytes), or every key in the
+    /// pool is cooling down. The transport rotates past per-key
+    /// faults; when this surfaces to the driver no upstream was
+    /// contacted, so it is booked like [`Self::NotContacted`].
     NoCredential,
+    /// The attempt never contacted an upstream for a local reason:
+    /// the provider vanished from the registry, the SSRF guard
+    /// blocked its target, every key is cooling down, the secret
+    /// is missing/unusable, or execution-time re-validation
+    /// (free/capability) refused the current provider generation.
+    /// The driver fails over without booking a health verdict —
+    /// no upstream evidence exists, so the candidate must not be
+    /// cooled or counted toward the circuit breaker.
+    NotContacted,
 }
 
 /// The outcome of one upstream attempt.

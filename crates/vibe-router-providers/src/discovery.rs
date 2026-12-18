@@ -250,6 +250,42 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
             models,
         });
     }
+    // Deterministic id assignment: sort by base so collision
+    // resolution does not depend on UDP reply order. The
+    // canonical loopback spellings (127.0.0.1 / localhost) are
+    // the same node answering twice — keep one. Any other id
+    // collision (sanitized hosts that differ only in
+    // punctuation) gets a stable hash suffix from its base URL
+    // instead of silently overwriting the first node in
+    // reconcile.
+    nodes.sort_by(|a, b| a.base_url.cmp(&b.base_url));
+    let mut seen_canonical = false;
+    nodes.retain(|node| {
+        if node.provider_id == "vibe-local" {
+            if seen_canonical {
+                return false;
+            }
+            seen_canonical = true;
+        }
+        true
+    });
+    let mut used: HashSet<String> = HashSet::new();
+    for node in &mut nodes {
+        if used.contains(&node.provider_id) {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            node.base_url.hash(&mut hasher);
+            let mut candidate = format!("{}-{:x}", node.provider_id, hasher.finish() & 0xffff);
+            let mut n = 2;
+            while used.contains(&candidate) {
+                candidate = format!("{}-{:x}-{n}", node.provider_id, hasher.finish() & 0xffff);
+                n += 1;
+            }
+            node.provider_id = candidate;
+        }
+        used.insert(node.provider_id.clone());
+    }
     nodes
 }
 
@@ -324,9 +360,57 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
     })
 }
 
+/// The shape of a discovery-owned registration, exactly as
+/// [`reconcile`] writes it: passthrough OpenAI transport to
+/// `<base>/v1/chat/completions`, display name naming that base,
+/// and either no auth or the single env-token bearer + token
+/// header. Anything else under a discovery id is the operator's
+/// (authored via dashboard/API or restored from storage) and
+/// discovery must never overwrite or delete it.
+fn is_discovery_shape(p: &ConfigProvider) -> bool {
+    if !p.passthrough || p.transport.format != WireFormat::OpenAi {
+        return false;
+    }
+    let Some(base) = p
+        .display_name
+        .strip_prefix("Vibe Local (")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    if p.transport.base_url != format!("{base}/v1/chat/completions") {
+        return false;
+    }
+    match &p.auth {
+        Auth::None => p.key_pool.is_empty() && p.transport.headers.is_empty(),
+        Auth::Bearer { key_pool } => {
+            // Single env-token key, mirrored in the token header.
+            let [SecretRef::Env(var)] = key_pool.keys.as_slice() else {
+                return false;
+            };
+            p.key_pool.total_keys() == 1
+                && p.transport.headers
+                    == vec![("X-Vibe-Local-Token".to_string(), format!("env:{var}"))]
+        }
+        Auth::Header { .. } => false,
+    }
+}
+
 /// Register discovered nodes as passthrough OpenAI runtime providers and remove
 /// previously-discovered ids that no longer respond. `tracked` carries the ids
 /// registered by earlier passes so staleness can be detected across scans.
+///
+/// Ownership: discovery only manages registrations it wrote —
+/// an id in `tracked` whose current registration is still in
+/// discovery shape (see `is_discovery_shape`). An operator
+/// provider under a discovery id (never tracked, or a takeover
+/// of a tracked id) is left exactly as authored, and ownership
+/// is relinquished. Installs/removals are conditional
+/// (`set_runtime_provider_if` / `remove_runtime_provider_if`)
+/// so an operator write racing a pass cannot be clobbered.
+/// The key pool is preserved across passes while the token
+/// state is unchanged, so key cooldowns/in-flight survive the
+/// 15s rescan instead of resetting every pass.
 pub fn reconcile(
     registry: &Registry,
     nodes: &[DiscoveredNode],
@@ -338,16 +422,45 @@ pub fn reconcile(
     // keep the pre-scan snapshot until the batch publishes.
     let _batch = registry.batch();
     let mut current = HashSet::new();
+    let mut seen = HashSet::new();
     for node in nodes {
-        current.insert(node.provider_id.clone());
+        if !seen.insert(node.provider_id.clone()) {
+            tracing::warn!(
+                provider = %node.provider_id,
+                "discovery pass listed the same provider id twice; keeping the first node"
+            );
+            continue;
+        }
+        let owned = tracked.contains(&node.provider_id);
+        let existing = registry.runtime_provider(&node.provider_id);
+        if let Some(existing) = &existing {
+            if !(owned && is_discovery_shape(existing)) {
+                tracing::warn!(
+                    provider = %node.provider_id,
+                    "discovered node id is owned by an operator provider; discovery skipping it"
+                );
+                continue;
+            }
+        }
+        if registry.is_file_provider(&node.provider_id) {
+            // The file declaration serves this id; do not write a
+            // shadow registration under it. A previously tracked
+            // discovery shadow keeps its ownership claim so stale
+            // cleanup can still remove it when the node vanishes.
+            if owned && existing.is_some() {
+                current.insert(node.provider_id.clone());
+            }
+            continue;
+        }
         if registry.is_provider_disabled(&node.provider_id) {
             // Operator disabled this id: discovery must not
             // re-register it. It stays in `current` (the node is
             // still responding), so re-enabling lets the next pass
             // register it again.
+            current.insert(node.provider_id.clone());
             continue;
         }
-        let (auth, key_pool, headers) = if token_set {
+        let (auth, fresh_pool, headers) = if token_set {
             let secret = SecretRef::Env(token_env.to_string());
             (
                 Auth::Bearer {
@@ -359,23 +472,60 @@ pub fn reconcile(
         } else {
             (Auth::None, ProviderKeyPool::empty(), Vec::new())
         };
-        registry.set_runtime_provider(ConfigProvider {
-            id: node.provider_id.clone(),
-            display_name: format!("Vibe Local ({})", node.base_url),
-            transport: Transport {
-                base_url: format!("{}/v1/chat/completions", node.base_url),
-                format: WireFormat::OpenAi,
-                headers,
+        // Preserve the live pool (cooldowns, in-flight, backoff)
+        // when the auth state it was built for is unchanged; a
+        // token appearing/disappearing changes the key set and
+        // gets a fresh pool.
+        let key_pool = match &existing {
+            Some(existing)
+                if matches!(
+                    (&existing.auth, &auth),
+                    (Auth::None, Auth::None) | (Auth::Bearer { .. }, Auth::Bearer { .. })
+                ) && existing.transport.headers == headers =>
+            {
+                existing.key_pool.clone()
+            }
+            _ => Arc::new(fresh_pool),
+        };
+        let installed = registry.set_runtime_provider_if(
+            ConfigProvider {
+                id: node.provider_id.clone(),
+                display_name: format!("Vibe Local ({})", node.base_url),
+                transport: Transport {
+                    base_url: format!("{}/v1/chat/completions", node.base_url),
+                    format: WireFormat::OpenAi,
+                    headers,
+                },
+                auth,
+                models: node.models.clone(),
+                passthrough: true,
+                key_pool,
             },
-            auth,
-            models: node.models.clone(),
-            passthrough: true,
-            key_pool: Arc::new(key_pool),
-        });
+            |current_registration, is_file, disabled| {
+                !is_file
+                    && !disabled
+                    && match current_registration {
+                        None => true,
+                        Some(p) => owned && is_discovery_shape(p),
+                    }
+            },
+        );
+        if installed {
+            current.insert(node.provider_id.clone());
+        } else {
+            tracing::warn!(
+                provider = %node.provider_id,
+                "discovered node registration refused: id changed hands during the pass"
+            );
+        }
     }
 
     for id in tracked.difference(&current) {
-        registry.remove_runtime_provider(id);
+        // Only a still-discovery-shaped registration is ours to
+        // remove; an operator takeover survives the node vanishing.
+        registry.remove_runtime_provider_if(id, |current_registration| {
+            current_registration.is_some_and(is_discovery_shape)
+        });
     }
     *tracked = current;
 }
@@ -389,22 +539,44 @@ pub async fn scan_and_reconcile(registry: &Registry, tracked: &mut HashSet<Strin
     reconcile(registry, &nodes, tracked, &cfg.token_env);
 }
 
-/// `vibe-local` for the canonical loopback node, otherwise
-/// `vibe-local-<sanitized-host>` for LAN workers.
+/// `vibe-local` for the canonical loopback node
+/// (127.0.0.1/localhost on the default port — this id is
+/// stable and must not gain a suffix), otherwise
+/// `vibe-local-<sanitized-host>`, with `-<port>` appended when
+/// the effective port is non-default so two nodes on one host
+/// at different ports never collide.
 fn provider_id_for(base: &str) -> String {
-    let hostport = base.split("://").nth(1).unwrap_or(base);
-    let hostport = hostport.split('/').next().unwrap_or(hostport);
-    if hostport == format!("127.0.0.1:{DEFAULT_HTTP_PORT}")
-        || hostport == format!("localhost:{DEFAULT_HTTP_PORT}")
-    {
+    let (scheme, rest) = base.split_once("://").unwrap_or(("http", base));
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        match after_bracket.split_once(']') {
+            Some((host, tail)) => (
+                host,
+                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+            ),
+            None => (authority, None),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                (host, p.parse::<u16>().ok())
+            }
+            _ => (authority, None),
+        }
+    };
+    if (host == "127.0.0.1" || host == "localhost") && port == Some(DEFAULT_HTTP_PORT) {
         return "vibe-local".to_string();
     }
-    let host = hostport.split(':').next().unwrap_or(hostport);
     let sanitized: String = host
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    format!("vibe-local-{sanitized}")
+    let effective_port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    if effective_port == DEFAULT_HTTP_PORT {
+        format!("vibe-local-{sanitized}")
+    } else {
+        format!("vibe-local-{sanitized}-{effective_port}")
+    }
 }
 
 #[cfg(test)]
@@ -433,7 +605,25 @@ mod tests {
     fn non_default_loopback_port_is_not_canonical() {
         assert_eq!(
             provider_id_for("http://127.0.0.1:20999"),
-            "vibe-local-127-0-0-1"
+            "vibe-local-127-0-0-1-20999"
+        );
+    }
+
+    #[test]
+    fn same_host_different_ports_do_not_collide() {
+        assert_eq!(
+            provider_id_for("http://192.168.1.50:20129"),
+            "vibe-local-192-168-1-50"
+        );
+        assert_eq!(
+            provider_id_for("http://192.168.1.50:20999"),
+            "vibe-local-192-168-1-50-20999"
+        );
+        // No explicit port: the effective port is non-default
+        // and must be named, or it collides with the :20129 node.
+        assert_eq!(
+            provider_id_for("http://192.168.1.50"),
+            "vibe-local-192-168-1-50-80"
         );
     }
 

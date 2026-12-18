@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,13 @@ pub struct CircuitBreaker {
     /// stranded the provider in HalfOpen until restart. After
     /// `probe_lease` the claim is stealable by the next reserve.
     pub half_open_probe_since: Option<Instant>,
+    /// Ownership token of the outstanding probe claim, issued by
+    /// `reserve_claim`. Only a verdict/release carrying this
+    /// token may move the half-open breaker or free the claim:
+    /// a stale pre-trip attempt (or a canary whose lease was
+    /// stolen) recording late must not close/re-open the breaker
+    /// or release the current canary's claim.
+    pub probe_claim: Option<u64>,
     /// How long a probe claim may live before it is stealable:
     /// `max(recovery_cooldown, 60s)` — long enough that a healthy
     /// canary (bounded by the request budget) is never pre-empted in
@@ -99,15 +107,18 @@ impl CircuitBreaker {
             last_latency_ms: None,
             half_open_probe: false,
             half_open_probe_since: None,
+            probe_claim: None,
             probe_lease: recovery_cooldown.max(Duration::from_secs(60)),
             last_touched: Instant::now(),
         }
     }
 
-    /// Claim the single canary slot, stamping the lease start.
-    fn claim_probe(&mut self) {
+    /// Claim the single canary slot, stamping the lease start
+    /// and the ownership token the claim's verdict must carry.
+    fn claim_probe(&mut self, token: u64) {
         self.half_open_probe = true;
         self.half_open_probe_since = Some(Instant::now());
+        self.probe_claim = Some(token);
         self.last_touched = Instant::now();
     }
 
@@ -115,6 +126,12 @@ impl CircuitBreaker {
     fn release_probe_claim(&mut self) {
         self.half_open_probe = false;
         self.half_open_probe_since = None;
+        self.probe_claim = None;
+    }
+
+    /// True when `claim` owns the outstanding probe.
+    fn owns_probe(&self, claim: Option<u64>) -> bool {
+        claim.is_some() && self.probe_claim == claim
     }
 
     /// Instant at which the current claim becomes stealable, if any.
@@ -296,6 +313,8 @@ pub struct HealthState {
     max_cooldown: Duration,
     /// Rotating prune-sweep cursors (last examined key per map).
     prune_cursors: Arc<Mutex<PruneCursors>>,
+    /// Monotonic canary claim tokens (see `CircuitBreaker::probe_claim`).
+    next_probe_claim: Arc<AtomicU64>,
 }
 
 /// Sweep position for the amortized prune: the last key examined
@@ -330,6 +349,7 @@ impl Default for HealthState {
             transient: Duration::from_secs(30),
             max_cooldown: Duration::from_secs(30 * 60),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
+            next_probe_claim: Arc::new(AtomicU64::new(1)),
         }
     }
 }
@@ -349,6 +369,7 @@ impl HealthState {
             transient,
             max_cooldown: max_cooldown.max(Duration::from_millis(1)),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
+            next_probe_claim: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -367,6 +388,7 @@ impl HealthState {
             transient,
             max_cooldown: max_cooldown.max(Duration::from_millis(1)),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
+            next_probe_claim: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -411,6 +433,17 @@ impl HealthState {
     /// Ask whether the model may serve a request now, and if so, consume one slot.
     /// Checks provider Circuit Breaker first; if OPEN, trips to Cooldown.
     pub fn reserve(&self, model: &str) -> Usability {
+        self.reserve_claim(model).0
+    }
+
+    /// [`Self::reserve`], also returning the half-open canary
+    /// claim token when this reservation is the provider's single
+    /// probe. The caller must carry the token into its outcome
+    /// record (or neutral release): only the token's owner may
+    /// move the half-open breaker, so a stale attempt recording
+    /// late cannot steal the verdict. `None` for ordinary
+    /// closed-breaker reservations and for blocked ones.
+    pub fn reserve_claim(&self, model: &str) -> (Usability, Option<u64>) {
         self.maybe_prune();
         let provider = provider_of(model);
         // The circuits lock is held across the whole reservation (check,
@@ -429,7 +462,10 @@ impl HealthState {
             .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
         match cb.current_state() {
             CircuitState::Open => {
-                return Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now));
+                return (
+                    Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now)),
+                    None,
+                );
             }
             CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
                 // A canary is already probing; step aside until it
@@ -438,17 +474,21 @@ impl HealthState {
                 // reported `now`, which the driver mislabelled as a
                 // 429 with a fabricated 1s Retry-After).
                 let expiry = cb.probe_lease_expiry().unwrap_or_else(Instant::now);
-                return Usability::Cooldown(expiry);
+                return (Usability::Cooldown(expiry), None);
             }
             _ => {}
         }
         let half_open = cb.state == CircuitState::HalfOpen;
+        let mut claim = None;
         if half_open {
             // Fresh claim, or stealing an expired lease whose owner
             // never recorded (abandoned stream, cancelled route).
             // Single-canary semantics hold: the steal happens under
-            // the same lock as the check above.
-            cb.claim_probe();
+            // the same lock as the check above, and the new token
+            // invalidates the old owner's verdict.
+            let token = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
+            cb.claim_probe(token);
+            claim = Some(token);
         }
 
         let mut g = self.inner.write();
@@ -459,15 +499,16 @@ impl HealthState {
             if half_open {
                 cb.release_probe_claim();
             }
-            return Usability::Cooldown(until);
+            return (Usability::Cooldown(until), None);
         }
         e.cooldown_until = e.cooldown_until.filter(|t| *t > now);
         e.observed_cooldown_until = e.observed_cooldown_until.filter(|t| *t > now);
         let usability = e.rpm.reserve();
         if half_open && !matches!(usability, Usability::Ready) {
             cb.release_probe_claim();
+            claim = None;
         }
-        usability
+        (usability, claim)
     }
 
     /// Non-consuming usability read (for `Retry-After` reporting).
@@ -521,12 +562,34 @@ impl HealthState {
     /// * a 5xx/timeout from an attempt that started before the
     ///   breaker tripped does not extend the trip.
     ///
+    /// Tokenless records never move a HalfOpen breaker (see
+    /// [`Self::record_since_claim`]).
+    ///
     /// Cooldown writes are additionally max(existing, new) with or
     /// without a stamp, so a short transient never shrinks a
     /// longer quota/auth cooldown. `None` keeps the unconditional
     /// behaviour for callers with no attempt start (tests, manual
     /// records).
     pub fn record_since(&self, model: &str, outcome: Outcome, started: Option<Instant>) {
+        self.record_since_claim(model, outcome, started, None);
+    }
+
+    /// [`Self::record_since`] carrying the canary claim token
+    /// from `reserve_claim`. While the breaker is HalfOpen, only
+    /// the claim owner's verdict moves it (closes on
+    /// success/liveness, re-opens on 5xx/timeout) or releases
+    /// the claim; any other record — a stale pre-trip attempt, a
+    /// canary whose lease was stolen, a tokenless manual record —
+    /// leaves the breaker and the claim exactly as they are. The
+    /// per-model cooldown/error entry is still updated: that
+    /// verdict is about the model, whoever recorded it.
+    pub fn record_since_claim(
+        &self,
+        model: &str,
+        outcome: Outcome,
+        started: Option<Instant>,
+        claim: Option<u64>,
+    ) {
         self.maybe_prune();
         let provider = provider_of(model);
         {
@@ -541,35 +604,52 @@ impl HealthState {
                 (Some(s), Some(t)) => s < t,
                 _ => false,
             };
-            match &outcome {
-                Outcome::Success => {
-                    if stale_vs_trip && cb.state == CircuitState::Open {
-                        cb.release_probe_claim();
-                    } else {
-                        cb.record_success(None);
+            let owns_probe = cb.owns_probe(claim);
+            // HalfOpen verdicts belong to the canary alone. A
+            // record that does not own the claim — stale pre-trip
+            // attempt, stolen-lease canary, tokenless record —
+            // must not close/re-open the breaker or release the
+            // current canary's claim.
+            let breaker_verdict = cb.state != CircuitState::HalfOpen || owns_probe;
+            if breaker_verdict {
+                match &outcome {
+                    Outcome::Success => {
+                        if stale_vs_trip && cb.state == CircuitState::Open {
+                            if owns_probe {
+                                cb.release_probe_claim();
+                            }
+                        } else {
+                            cb.record_success(None);
+                        }
                     }
-                }
-                Outcome::Fallback(f) if f.status >= 500 => {
-                    if stale_vs_trip && cb.state == CircuitState::Open {
-                        cb.release_probe_claim();
-                    } else {
-                        cb.record_failure(true);
+                    Outcome::Fallback(f) if f.status >= 500 => {
+                        if stale_vs_trip && cb.state == CircuitState::Open {
+                            if owns_probe {
+                                cb.release_probe_claim();
+                            }
+                        } else {
+                            cb.record_failure(true);
+                        }
                     }
-                }
-                Outcome::TimedOut => {
-                    if stale_vs_trip && cb.state == CircuitState::Open {
-                        cb.release_probe_claim();
-                    } else {
-                        cb.record_failure(true);
+                    Outcome::TimedOut => {
+                        if stale_vs_trip && cb.state == CircuitState::Open {
+                            if owns_probe {
+                                cb.release_probe_claim();
+                            }
+                        } else {
+                            cb.record_failure(true);
+                        }
                     }
-                }
-                // 429 / 401 / 403 / client error: the provider
-                // answered, so it is alive (see record_liveness).
-                _ => {
-                    if stale_vs_trip && cb.state == CircuitState::Open {
-                        cb.release_probe_claim();
-                    } else {
-                        cb.record_liveness();
+                    // 429 / 401 / 403 / client error: the provider
+                    // answered, so it is alive (see record_liveness).
+                    _ => {
+                        if stale_vs_trip && cb.state == CircuitState::Open {
+                            if owns_probe {
+                                cb.release_probe_claim();
+                            }
+                        } else {
+                            cb.record_liveness();
+                        }
                     }
                 }
             }
@@ -627,19 +707,27 @@ impl HealthState {
     /// attempt says nothing about provider health. Releases the
     /// probe claim so the next request becomes the canary, without
     /// closing the breaker (no success was observed) or re-opening
-    /// it (no failure was observed either). No-op unless the
-    /// provider is HalfOpen with a claim outstanding; the lease in
-    /// `reserve` remains the backstop for paths that cannot call
-    /// this (a cancelled `route()` future runs no cleanup).
-    pub fn release_probe(&self, model: &str) {
+    /// it (no failure was observed either). Only the claim's
+    /// owner (the token from `reserve_claim`) can release it: a
+    /// non-canary attempt abandoning late must not free another
+    /// request's probe. The lease in `reserve_claim` remains the
+    /// backstop for paths that cannot call this (a cancelled
+    /// `route()` future runs no cleanup).
+    pub fn release_probe_claim(&self, model: &str, claim: Option<u64>) {
         let provider = provider_of(model);
         let mut cg = self.circuits.write();
         if let Some(cb) = cg.get_mut(provider) {
-            if cb.current_state() == CircuitState::HalfOpen {
+            if cb.current_state() == CircuitState::HalfOpen && cb.owns_probe(claim) {
                 cb.release_probe_claim();
             }
         }
     }
+
+    /// Tokenless release: without the claim token ownership
+    /// cannot be proven, so this is a no-op kept for callers
+    /// that never held a claim. Owners use
+    /// [`Self::release_probe_claim`].
+    pub fn release_probe(&self, _model: &str) {}
 
     /// Record the latest provider-reported rate limit for a
     /// `provider/model`, replacing any previous observation. Surfaced in
@@ -703,6 +791,7 @@ impl HealthState {
             .entry(provider.to_string())
             .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
         cb.state = CircuitState::Open;
+        cb.release_probe_claim();
         cb.consecutive_failures = cb.failure_threshold;
         cb.tripped_at = Some(Instant::now());
         cb.tripped_until = Some(Instant::now() + dur);
@@ -993,6 +1082,12 @@ impl ModelHealth {
 
 pub trait HealthView: Send + Sync {
     fn reserve(&self, candidate: &Candidate) -> Usability;
+    /// Reserve, also returning the half-open canary claim token
+    /// when this attempt is the single probe (see
+    /// [`HealthState::reserve_claim`]). Default: no claim.
+    fn reserve_claim(&self, candidate: &Candidate) -> (Usability, Option<u64>) {
+        (self.reserve(candidate), None)
+    }
     fn peek(&self, candidate: &Candidate) -> Usability;
     fn record(&self, candidate: &Candidate, outcome: Outcome);
     /// Record with the attempt's start instant, so stale
@@ -1001,16 +1096,36 @@ pub trait HealthView: Send + Sync {
     fn record_since(&self, candidate: &Candidate, outcome: Outcome, _started: Instant) {
         self.record(candidate, outcome);
     }
+    /// Record with the attempt's start instant and canary claim
+    /// token (see [`HealthState::record_since_claim`]). Default:
+    /// ignore the token.
+    fn record_since_claim(
+        &self,
+        candidate: &Candidate,
+        outcome: Outcome,
+        started: Instant,
+        _claim: Option<u64>,
+    ) {
+        self.record_since(candidate, outcome, started);
+    }
     fn backoff_level(&self, model: &str) -> u32;
     /// Neutral release of a half-open canary claim that will never
-    /// record an outcome (see [`HealthState::release_probe`]).
+    /// record an outcome (see [`HealthState::release_probe_claim`]).
     /// Default no-op for views without a breaker.
     fn release_probe(&self, _candidate: &Candidate) {}
+    /// Token-carrying neutral release: only the claim owner may
+    /// free the probe. Default: tokenless release.
+    fn release_probe_claim(&self, candidate: &Candidate, _claim: Option<u64>) {
+        self.release_probe(candidate);
+    }
 }
 
 impl HealthView for HealthState {
     fn reserve(&self, candidate: &Candidate) -> Usability {
         self.reserve(&candidate.model)
+    }
+    fn reserve_claim(&self, candidate: &Candidate) -> (Usability, Option<u64>) {
+        self.reserve_claim(&candidate.model)
     }
     fn peek(&self, candidate: &Candidate) -> Usability {
         self.peek(&candidate.model)
@@ -1021,11 +1136,23 @@ impl HealthView for HealthState {
     fn record_since(&self, candidate: &Candidate, outcome: Outcome, started: Instant) {
         self.record_since(&candidate.model, outcome, Some(started))
     }
+    fn record_since_claim(
+        &self,
+        candidate: &Candidate,
+        outcome: Outcome,
+        started: Instant,
+        claim: Option<u64>,
+    ) {
+        self.record_since_claim(&candidate.model, outcome, Some(started), claim)
+    }
     fn backoff_level(&self, model: &str) -> u32 {
         self.backoff_level(model)
     }
     fn release_probe(&self, candidate: &Candidate) {
         self.release_probe(&candidate.model)
+    }
+    fn release_probe_claim(&self, candidate: &Candidate, claim: Option<u64>) {
+        self.release_probe_claim(&candidate.model, claim)
     }
 }
 
@@ -1101,10 +1228,11 @@ mod tests {
 
         // Transitions to HALF_OPEN and allows probe request
         assert_eq!(h.circuit_state("beta"), CircuitState::HalfOpen);
-        assert!(h.reserve("beta/m").is_ready());
+        let (usability, claim) = h.reserve_claim("beta/m");
+        assert!(usability.is_ready());
 
         // On success, transitions back to CLOSED!
-        h.record("beta/m", Outcome::Success);
+        h.record_since_claim("beta/m", Outcome::Success, None, claim);
         assert_eq!(h.circuit_state("beta"), CircuitState::Closed);
     }
 
@@ -1123,7 +1251,8 @@ mod tests {
         assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
 
         // First reserve admits the canary; a concurrent second is blocked.
-        assert!(h.reserve("p/m").is_ready());
+        let (usability, claim) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
         assert!(!h.reserve("p/m").is_ready(), "only one canary at a time");
         assert!(
             !h.reserve("p/other").is_ready(),
@@ -1131,7 +1260,7 @@ mod tests {
         );
 
         // The canary succeeds -> CLOSED, traffic flows again.
-        h.record("p/m", Outcome::Success);
+        h.record_since_claim("p/m", Outcome::Success, None, claim);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
         assert!(h.reserve("p/m").is_ready());
     }
@@ -1342,19 +1471,58 @@ mod tests {
     #[test]
     fn release_probe_frees_canary_without_a_verdict() {
         let h = half_open_health();
-        assert!(h.reserve("p/m").is_ready());
+        let (usability, claim) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
         assert!(!h.reserve("p/m").is_ready(), "single canary");
-        // Neutral release (abandoned canary): next request may
-        // probe, breaker neither closed nor re-opened.
+        // A tokenless (non-owner) release must not free the claim.
         h.release_probe("p/m");
+        assert!(!h.reserve("p/m").is_ready(), "non-owner release is a no-op");
+        // Neutral release by the owner (abandoned canary): next
+        // request may probe, breaker neither closed nor re-opened.
+        h.release_probe_claim("p/m", claim);
         assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
-        assert!(h.reserve("p/m").is_ready());
+        let (usability, claim) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
         assert!(!h.reserve("p/other").is_ready(), "still single canary");
-        h.record("p/m", Outcome::Success);
+        h.record_since_claim("p/m", Outcome::Success, None, claim);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
         // Release with no claim outstanding is a no-op.
-        h.release_probe("p/m");
+        h.release_probe_claim("p/m", claim);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
+    }
+
+    #[test]
+    fn stale_pre_trip_record_does_not_move_half_open_breaker_or_steal_claim() {
+        // Attempt A started before the trip; the breaker then
+        // tripped, half-opened, and canary B claimed the probe.
+        // A's late verdict (success or 5xx) is about the provider
+        // as it was: it must neither close/re-open the breaker
+        // nor release B's claim.
+        for outcome in [Outcome::Success, Outcome::fallback(500)] {
+            let h = HealthState::with_circuit_breaker(
+                Duration::from_millis(20),
+                Duration::from_secs(60),
+                2,
+                Duration::from_millis(40),
+            );
+            let a_started = Instant::now();
+            std::thread::sleep(Duration::from_millis(2));
+            h.record("p/m", Outcome::fallback(500));
+            h.record("p/m", Outcome::fallback(500));
+            std::thread::sleep(Duration::from_millis(70));
+            assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
+            assert!(h.reserve("p/m").is_ready(), "canary B admitted");
+            h.record_since("p/m", outcome, Some(a_started));
+            assert_eq!(
+                h.circuit_state("p"),
+                CircuitState::HalfOpen,
+                "stale pre-trip record must not move the half-open breaker"
+            );
+            assert!(
+                !h.reserve("p/other").is_ready(),
+                "canary B's claim must survive A's late record"
+            );
+        }
     }
 
     #[test]
@@ -1368,9 +1536,10 @@ mod tests {
         // lease, the claim is stealable instead of stranding the
         // provider in HalfOpen forever.
         std::thread::sleep(Duration::from_millis(80));
-        assert!(h.reserve("p/m").is_ready(), "expired lease stolen");
+        let (usability, claim) = h.reserve_claim("p/m");
+        assert!(usability.is_ready(), "expired lease stolen");
         assert!(!h.reserve("p/m").is_ready(), "new claim is exclusive");
-        h.record("p/m", Outcome::Success);
+        h.record_since_claim("p/m", Outcome::Success, None, claim);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
     }
 
@@ -1465,8 +1634,9 @@ mod tests {
         // serialising the provider one probe at a time.
         for outcome in [Outcome::fallback(429), Outcome::ClientError { status: 400 }] {
             let h = half_open_health();
-            assert!(h.reserve("p/m").is_ready(), "canary admitted");
-            h.record("p/m", outcome);
+            let (usability, claim) = h.reserve_claim("p/m");
+            assert!(usability.is_ready(), "canary admitted");
+            h.record_since_claim("p/m", outcome, None, claim);
             assert_eq!(
                 h.circuit_state("p"),
                 CircuitState::Closed,
@@ -1680,7 +1850,7 @@ mod tests {
             let mut cg = h.circuits.write();
             let cb = cg.get_mut("probing").unwrap();
             cb.state = CircuitState::HalfOpen;
-            cb.claim_probe();
+            cb.claim_probe(999);
         }
         // Fresh closed circuit: kept.
         h.record("fresh/m", Outcome::Success);

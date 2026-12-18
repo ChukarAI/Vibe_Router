@@ -378,56 +378,88 @@ fn parse_profile_override(raw: Option<&str>) -> Result<Option<vibe_router_core::
     }
 }
 
-/// Hot-reload bookkeeping: which config mtime is live, and which
-/// failed mtime has already been warned about.
+/// Identity of the config file at a moment: mtime, length, and
+/// a content hash. Mtime alone misses edits that preserve the
+/// timestamp (touch -r, some editors, coarse filesystem ticks,
+/// a same-tick rewrite), so the watcher compares content.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ConfigStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    hash: u64,
+}
+
+impl ConfigStamp {
+    /// Stamp the file as it is now; `None` when it cannot be
+    /// read (absent/unreadable is itself a state to compare).
+    fn read(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Some(Self {
+            modified,
+            len: bytes.len() as u64,
+            hash: hasher.finish(),
+        })
+    }
+}
+
+/// Hot-reload bookkeeping: which config stamp is live, and which
+/// failed stamp has already been warned about.
 ///
-/// The mtime is recorded only after a successful load+swap. The old
-/// loop recorded it *before* loading, so a parse failure (an editor
-/// caught mid-write, a half-saved file) was never retried: the
-/// completed write could land within the same mtime tick and the
-/// running server kept the old config forever, silently. A failed
-/// mtime is retried on the next tick — but warned about only once,
-/// so a persistently broken file does not spam the log every poll.
+/// The stamp is recorded only after a successful load+swap. The
+/// old loop recorded the mtime *before* loading, so a parse
+/// failure (an editor caught mid-write, a half-saved file) was
+/// never retried. A failed stamp is retried on the next tick —
+/// but warned about only once, so a persistently broken file
+/// does not spam the log every poll.
 struct ReloadWatcher {
-    /// Mtime of the config currently live (or last successfully
+    /// Stamp of the config currently live (or last successfully
     /// swapped in).
-    loaded: Option<std::time::SystemTime>,
-    /// Mtime whose load/swap failure was already logged.
-    warned: Option<std::time::SystemTime>,
+    loaded: Option<ConfigStamp>,
+    /// Stamp whose load/swap failure was already logged.
+    warned: Option<ConfigStamp>,
 }
 
 impl ReloadWatcher {
-    fn new(loaded: Option<std::time::SystemTime>) -> Self {
+    fn new(loaded: Option<ConfigStamp>) -> Self {
         Self {
             loaded,
             warned: None,
         }
     }
 
-    /// Attempt a reload whenever the file's mtime differs from the
-    /// live one — including a retry of an mtime that failed before.
-    fn should_attempt(&self, modified: Option<std::time::SystemTime>) -> bool {
-        modified != self.loaded
+    /// Attempt a reload whenever the file's stamp differs from
+    /// the live one — including a retry of a stamp that failed
+    /// before, and a same-mtime edit caught by the content hash.
+    fn should_attempt(&self, stamp: &Option<ConfigStamp>) -> bool {
+        stamp != &self.loaded
     }
 
-    fn record_success(&mut self, modified: Option<std::time::SystemTime>) {
-        self.loaded = modified;
+    fn record_success(&mut self, stamp: Option<ConfigStamp>) {
+        self.loaded = stamp;
         self.warned = None;
     }
 
-    /// Record a failed attempt; returns true when the caller should
-    /// log it (first failure for this mtime only).
-    fn record_failure(&mut self, modified: Option<std::time::SystemTime>) -> bool {
-        if self.warned == modified {
+    /// Record a failed attempt; returns true when the caller
+    /// should log it (first failure for this stamp only).
+    fn record_failure(&mut self, stamp: Option<ConfigStamp>) -> bool {
+        if self.warned == stamp {
             return false;
         }
-        self.warned = modified;
+        self.warned = stamp;
         true
     }
 }
 
 fn cmd_serve(args: ServeArgs) -> Result<()> {
     init_tracing();
+    // Stamp BEFORE the initial load: the watcher seeds from
+    // this, so an edit landing between load and watcher spawn
+    // is still seen (its stamp differs from the seed).
+    let initial_config_stamp = ConfigStamp::read(&args.config);
     let mut cfg = load_config_or_default(&args.config)?;
 
     let profile_override = parse_profile_override(args.profile.as_deref())?;
@@ -526,26 +558,29 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             });
         }
 
-        // Hot reload: watch the config file's mtime and swap the router/auth/
+        // Hot reload: watch the config file's stamp (mtime +
+        // content hash) and swap the router/auth/
         // registry on change. In-flight requests finish on their old snapshot;
         // health and storage are preserved. A parse/validation failure keeps
         // the previous config rather than breaking the running server.
         if let Some(path) = config_path.clone() {
             let reload_state = state.clone();
             tokio::spawn(async move {
-                let mut watcher =
-                    ReloadWatcher::new(std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+                let mut watcher = ReloadWatcher::new(initial_config_stamp);
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    if !watcher.should_attempt(modified) {
+                    // Stamp before loading: if the file changes
+                    // again during the load, the next tick's stamp
+                    // differs from the recorded one and reloads.
+                    let stamp = ConfigStamp::read(Path::new(&path));
+                    if !watcher.should_attempt(&stamp) {
                         continue;
                     }
-                    // The mtime is recorded only on success: a failed
+                    // The stamp is recorded only on success: a failed
                     // load/swap retries next tick (the file may have
-                    // been caught mid-write), warning once per mtime.
+                    // been caught mid-write), warning once per stamp.
                     match vibe_router_config::AppConfig::load(&path) {
                         Ok(mut fresh) => {
                             // Same {{PORTABLE_ROOT}} expansion the
@@ -557,18 +592,18 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                 .expand_path(&fresh.storage.sqlite_path);
                             match reload_state.swap_config(&fresh) {
                                 Ok(_) => {
-                                    watcher.record_success(modified);
+                                    watcher.record_success(stamp);
                                     tracing::info!("config hot-reloaded from {path}");
                                 }
                                 Err(e) => {
-                                    if watcher.record_failure(modified) {
+                                    if watcher.record_failure(stamp.clone()) {
                                         tracing::warn!("config reload rejected: {e}");
                                     }
                                 }
                             }
                         }
                         Err(e) => {
-                            if watcher.record_failure(modified) {
+                            if watcher.record_failure(stamp.clone()) {
                                 tracing::warn!("config reload parse failed: {e}");
                             }
                         }
@@ -2020,25 +2055,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reload_watcher_retries_failed_mtime_and_warns_once() {
+    fn reload_watcher_retries_failed_stamp_and_warns_once() {
         // Regression (batch 4a): the watcher recorded the mtime
         // before loading, so a parse failure was never retried.
         let t0 = std::time::SystemTime::UNIX_EPOCH;
-        let t1 = t0 + std::time::Duration::from_secs(10);
-        let t2 = t0 + std::time::Duration::from_secs(20);
-        let mut watcher = ReloadWatcher::new(Some(t0));
-        assert!(!watcher.should_attempt(Some(t0)), "live mtime: no reload");
-        assert!(watcher.should_attempt(Some(t1)), "changed mtime: reload");
-        // Load fails: same mtime retries next tick, warns once.
-        assert!(watcher.record_failure(Some(t1)), "first failure logs");
-        assert!(watcher.should_attempt(Some(t1)), "failed mtime retries");
-        assert!(!watcher.record_failure(Some(t1)), "retry does not re-warn");
-        // Retry succeeds (mid-write completed): mtime goes live.
-        watcher.record_success(Some(t1));
-        assert!(!watcher.should_attempt(Some(t1)));
-        // A later change failing warns again (new mtime).
-        assert!(watcher.should_attempt(Some(t2)));
-        assert!(watcher.record_failure(Some(t2)));
+        let stamp = |secs: u64, hash: u64| {
+            Some(ConfigStamp {
+                modified: Some(t0 + std::time::Duration::from_secs(secs)),
+                len: 10,
+                hash,
+            })
+        };
+        let mut watcher = ReloadWatcher::new(stamp(0, 1));
+        assert!(
+            !watcher.should_attempt(&stamp(0, 1)),
+            "live stamp: no reload"
+        );
+        assert!(
+            watcher.should_attempt(&stamp(10, 2)),
+            "changed stamp: reload"
+        );
+        // Load fails: same stamp retries next tick, warns once.
+        assert!(watcher.record_failure(stamp(10, 2)), "first failure logs");
+        assert!(
+            watcher.should_attempt(&stamp(10, 2)),
+            "failed stamp retries"
+        );
+        assert!(
+            !watcher.record_failure(stamp(10, 2)),
+            "retry does not re-warn"
+        );
+        // Retry succeeds (mid-write completed): stamp goes live.
+        watcher.record_success(stamp(10, 2));
+        assert!(!watcher.should_attempt(&stamp(10, 2)));
+        // Same mtime, different content: the hash catches the edit
+        // mtime-only comparison missed.
+        assert!(
+            watcher.should_attempt(&stamp(10, 3)),
+            "same-mtime edit must reload"
+        );
+        assert!(
+            watcher.record_failure(stamp(10, 3)),
+            "new content warns again"
+        );
+        // File appearing/disappearing is a change too.
+        assert!(watcher.should_attempt(&None));
+    }
+
+    #[test]
+    fn config_stamp_tracks_content_not_just_mtime() {
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-stamp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vibe-router.toml");
+        std::fs::write(&path, "a = 1\n").unwrap();
+        let first = ConfigStamp::read(&path).expect("stamp");
+        // Same length, different content, rewritten immediately
+        // (mtime may not tick).
+        std::fs::write(&path, "a = 2\n").unwrap();
+        let second = ConfigStamp::read(&path).expect("stamp");
+        assert_ne!(first, second, "content change must change the stamp");
+        assert_eq!(ConfigStamp::read(&dir.join("missing.toml")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

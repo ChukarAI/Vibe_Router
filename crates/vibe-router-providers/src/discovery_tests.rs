@@ -6,14 +6,19 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
+
 use vibe_router_config::AppConfig;
-use vibe_router_core::{Auth, ModelSpec, SecretRef, WireFormat};
+use vibe_router_core::{
+    Auth, KeyPool, KeySelectionStrategy, ModelSpec, SecretRef, Transport, WireFormat,
+};
 
 use crate::discovery::{discover, reconcile, DiscoveredNode, DiscoveryConfig};
 use crate::mock::MockUpstream;
-use crate::Registry;
+use crate::pool::ProviderKeyPool;
+use crate::{ConfigProvider, Registry};
 
 const MODELS_JSON: &str = r#"{"data":[{"id":"local-llama"},{"id":"local-embed"}]}"#;
 
@@ -61,7 +66,9 @@ async fn udp_probe_discovers_node_and_ingests_models() {
     assert_eq!(nodes.len(), 1, "exactly one node should answer the probe");
     let node = &nodes[0];
     assert_eq!(node.base_url, base);
-    assert_eq!(node.provider_id, "vibe-local-127-0-0-1");
+    // Non-default (ephemeral) port is part of the id.
+    let port = base.rsplit(':').next().unwrap();
+    assert_eq!(node.provider_id, format!("vibe-local-127-0-0-1-{port}"));
     let ids: Vec<&str> = node.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, vec!["local-llama", "local-embed"]);
 }
@@ -248,4 +255,129 @@ async fn reconcile_skips_operator_disabled_node_id() {
         registry.provider("vibe-local").is_some(),
         "re-enabled node registers on the next pass"
     );
+}
+
+fn node(id: &str, base: &str) -> DiscoveredNode {
+    DiscoveredNode {
+        provider_id: id.to_string(),
+        base_url: base.to_string(),
+        models: vec![],
+    }
+}
+
+fn operator_provider(id: &str) -> ConfigProvider {
+    let secret = SecretRef::Literal("operator-key".to_string());
+    ConfigProvider {
+        id: id.to_string(),
+        display_name: "Operator's own".to_string(),
+        transport: Transport {
+            base_url: "https://operator.example/v1/chat/completions".to_string(),
+            format: WireFormat::OpenAi,
+            headers: vec![],
+        },
+        auth: Auth::Bearer {
+            key_pool: KeyPool::single(secret.clone()),
+        },
+        models: vec![],
+        passthrough: false,
+        key_pool: Arc::new(ProviderKeyPool::new(
+            vec![secret],
+            KeySelectionStrategy::RoundRobin,
+        )),
+    }
+}
+
+#[tokio::test]
+async fn reconcile_never_overwrites_or_deletes_operator_provider() {
+    // The operator authored `vibe-local` themselves (credentialed,
+    // different endpoint). A discovery pass for the canonical node
+    // must not clobber it, and a later pass where the node is gone
+    // must not delete it.
+    let registry = Registry::from_config(&AppConfig::minimal());
+    registry.set_runtime_provider(operator_provider("vibe-local"));
+    let mut tracked = HashSet::new();
+    reconcile(
+        &registry,
+        &[node("vibe-local", "http://127.0.0.1:20129")],
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    let p = registry.provider("vibe-local").expect("operator provider");
+    assert_eq!(p.display_name, "Operator's own");
+    assert_eq!(
+        p.transport.base_url,
+        "https://operator.example/v1/chat/completions"
+    );
+    assert!(!tracked.contains("vibe-local"), "not discovery-owned");
+
+    reconcile(&registry, &[], &mut tracked, "VIBE_LOCAL_TOKEN_UNSET_TEST");
+    assert!(
+        registry.provider("vibe-local").is_some(),
+        "operator provider must survive a node-less pass"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_relinquishes_id_after_operator_takeover() {
+    // Discovery registers the node; the operator then overwrites
+    // the id with their own credentialed provider. The next pass
+    // (node still up, then node gone) must leave it alone.
+    let registry = Registry::from_config(&AppConfig::minimal());
+    let mut tracked = HashSet::new();
+    let n = node("vibe-local", "http://127.0.0.1:20129");
+    reconcile(
+        &registry,
+        std::slice::from_ref(&n),
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    assert!(tracked.contains("vibe-local"));
+    registry.set_runtime_provider(operator_provider("vibe-local"));
+
+    reconcile(
+        &registry,
+        std::slice::from_ref(&n),
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    assert_eq!(
+        registry.provider("vibe-local").unwrap().display_name,
+        "Operator's own",
+        "takeover must not be overwritten back"
+    );
+    reconcile(&registry, &[], &mut tracked, "VIBE_LOCAL_TOKEN_UNSET_TEST");
+    assert!(
+        registry.provider("vibe-local").is_some(),
+        "takeover must not be deleted as stale"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_preserves_key_pool_across_passes() {
+    // A fresh pool every 15s pass resets key cooldowns/in-flight.
+    // With the token unchanged, the pool Arc must be reused.
+    let token_env = "VIBE_LOCAL_TOKEN_DISC_POOL_TEST";
+    std::env::set_var(token_env, "node-secret");
+    let registry = Registry::from_config(&AppConfig::minimal());
+    let mut tracked = HashSet::new();
+    let n = node("vibe-local", "http://127.0.0.1:20129");
+    reconcile(&registry, std::slice::from_ref(&n), &mut tracked, token_env);
+    let first = registry.provider("vibe-local").unwrap();
+    first
+        .key_pool
+        .mark_cooldown(0, Some(Duration::from_secs(60)));
+    assert_eq!(first.key_pool.healthy_keys(), 0);
+
+    reconcile(&registry, std::slice::from_ref(&n), &mut tracked, token_env);
+    let second = registry.provider("vibe-local").unwrap();
+    assert!(
+        Arc::ptr_eq(&first.key_pool, &second.key_pool),
+        "key pool must survive a reconcile pass"
+    );
+    assert_eq!(
+        second.key_pool.healthy_keys(),
+        0,
+        "cooldown must survive a reconcile pass"
+    );
+    std::env::remove_var(token_env);
 }

@@ -99,6 +99,14 @@ pub struct AppState {
     deferred_records: Arc<tokio::sync::Semaphore>,
     /// Deferred records dropped because the bound above was full.
     deferred_records_dropped: AtomicU64,
+    /// Serializes admin mutations (provider/combo/alias/proxy
+    /// create/delete) across validate + persist + publish, so
+    /// concurrent mutations cannot lose updates: an alias cycle
+    /// formed by two racing creates, an `enabled` preservation
+    /// read overtaken by a disable, or a delete publishing
+    /// before the create it raced. Held across storage awaits,
+    /// hence a tokio mutex. Read paths never take it.
+    pub admin_mutations: tokio::sync::Mutex<()>,
 }
 
 /// The restart-only slice of the built config: the listener bind,
@@ -200,14 +208,18 @@ const MAX_DEFERRED_RECORDS: usize = 256;
 pub struct DailyBudget {
     cap_micros: Mutex<Option<u64>>,
     inner: Mutex<BudgetInner>,
+    /// Wakes refresh waiters when the single-flight refresh
+    /// completes (or its future is dropped).
+    refresh_done: tokio::sync::Notify,
 }
 
 #[derive(Default)]
 struct BudgetInner {
     cached: Option<CachedSpend>,
     /// Single-flight claim: exactly one refresher queries storage;
-    /// concurrent callers return immediately on the last known total
-    /// instead of queueing a flush+SUM burst behind it.
+    /// concurrent callers await that flight instead of queueing
+    /// their own flush+SUM behind it — or routing paid traffic on
+    /// a stale/missing total while it runs.
     refreshing: bool,
     /// Set when the cap transitions disabled → enabled: spend may
     /// have accrued while the gate was off, so the next refresh must
@@ -252,6 +264,9 @@ impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.budget.inner.lock().refreshing = false;
+            // Wake waiters so one of them can claim the retry
+            // instead of waiting on a dead flight forever.
+            self.budget.refresh_done.notify_waiters();
         }
     }
 }
@@ -261,6 +276,7 @@ impl DailyBudget {
         Self {
             cap_micros: Mutex::new(cap_micros),
             inner: Mutex::new(BudgetInner::default()),
+            refresh_done: tokio::sync::Notify::new(),
         }
     }
 
@@ -305,41 +321,61 @@ impl DailyBudget {
     /// the cap is disabled.
     ///
     /// Single-flight: the caller that claims the refresh awaits the
-    /// storage query (as every caller did before); concurrent
-    /// callers return immediately and route on the last known total.
+    /// storage query; concurrent callers await that same flight
+    /// and then re-evaluate, instead of routing on whatever total
+    /// happens to be cached. Routing on the last known total was
+    /// a paid bypass whenever no same-day total existed yet
+    /// (startup, UTC day rollover, cap just enabled): the waiter
+    /// saw "not over budget" and spent against an unknown total.
     /// Within a UTC day the cached total never regresses — spend is
     /// monotonic, so a slower query returning an older total must
     /// not re-stamp it as fresh. Day rollover resets the total. A
     /// storage error keeps the last known total, logs, and backs
-    /// off exponentially — the gate fails open on a storage hiccup
-    /// rather than bricking routing, without hammering a broken
-    /// store on every request.
+    /// off exponentially — with a same-day cached total the gate
+    /// fails open on a storage hiccup rather than bricking
+    /// routing; with no same-day total it fails closed (see
+    /// `over_budget`) until a refresh succeeds, without hammering
+    /// a broken store on every request.
     pub async fn refresh(&self, backend: &Arc<dyn StorageBackend>) {
-        if self.cap_micros.lock().is_none() {
-            return;
-        }
-        let day_start = utc_day_start(now_unix_secs());
-        {
-            let mut inner = self.inner.lock();
-            if inner.refreshing {
+        loop {
+            if self.cap_micros.lock().is_none() {
                 return;
             }
-            if let Some(next_retry_at) = inner.next_retry_at {
-                if Instant::now() < next_retry_at {
+            let day_start = utc_day_start(now_unix_secs());
+            // Register as a waiter before checking the claim, so
+            // a completion landing between the check and the
+            // await cannot be missed.
+            let notified = self.refresh_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.inner.lock();
+                if inner.refreshing {
+                    // Await the flight below, then re-evaluate:
+                    // the total it lands (or the backoff it sets)
+                    // decides, not the pre-flight cache.
+                } else if inner
+                    .next_retry_at
+                    .is_some_and(|next| Instant::now() < next)
+                {
                     return;
+                } else {
+                    let fresh = !inner.force_refresh
+                        && matches!(
+                            inner.cached,
+                            Some(c) if c.day_start == day_start
+                                && c.refreshed_at.elapsed() < BUDGET_REFRESH_INTERVAL
+                        );
+                    if fresh {
+                        return;
+                    }
+                    inner.refreshing = true;
+                    break;
                 }
             }
-            let fresh = !inner.force_refresh
-                && matches!(
-                    inner.cached,
-                    Some(c) if c.day_start == day_start
-                        && c.refreshed_at.elapsed() < BUDGET_REFRESH_INTERVAL
-                );
-            if fresh {
-                return;
-            }
-            inner.refreshing = true;
+            notified.await;
         }
+        let day_start = utc_day_start(now_unix_secs());
         let mut guard = RefreshGuard {
             budget: self,
             armed: true,
@@ -363,6 +399,8 @@ impl DailyBudget {
                 inner.next_retry_at = None;
                 inner.force_refresh = false;
                 inner.refreshing = false;
+                drop(inner);
+                self.refresh_done.notify_waiters();
             }
             Err(e) => {
                 tracing::warn!("daily-budget spend refresh failed, keeping last known total: {e}");
@@ -371,6 +409,8 @@ impl DailyBudget {
                 inner.next_retry_at =
                     Some(Instant::now() + budget_error_backoff(inner.consecutive_failures));
                 inner.refreshing = false;
+                drop(inner);
+                self.refresh_done.notify_waiters();
             }
         }
         guard.armed = false;
@@ -383,13 +423,21 @@ impl BudgetGate for DailyBudget {
             return false;
         };
         let inner = self.inner.lock();
+        // A forced refresh is pending (cap just enabled): the
+        // cached total predates the cap and spend may have
+        // accrued while it was off, so it cannot answer yet.
+        if inner.force_refresh {
+            return true;
+        }
         match inner.cached {
-            // A total from a previous UTC day says nothing about
-            // today; the pre-route refresh replaces it. Never-yet-
-            // refreshed likewise answers open — routes refresh
-            // before routing whenever a cap is configured.
             Some(c) if c.day_start == utc_day_start(now_unix_secs()) => c.spend_micros >= cap,
-            _ => false,
+            // No same-day total (startup, day rollover, storage
+            // error before any successful refresh): fail closed.
+            // Answering open here let paid traffic spend against
+            // an unknown total; known-free candidates still serve.
+            // The documented fail-open applies only with a
+            // same-day cached total in hand (above).
+            _ => true,
         }
     }
 }
@@ -611,6 +659,7 @@ impl AppState {
             ),
             deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
             deferred_records_dropped: AtomicU64::new(0),
+            admin_mutations: tokio::sync::Mutex::new(()),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -1755,7 +1804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn budget_refresh_is_single_flight_and_followers_do_not_wait() {
+    async fn budget_refresh_is_single_flight_and_followers_wait_for_the_flight() {
         let stub = StubBackend::new(vec![Ok(50)]);
         *stub.delay.lock() = Duration::from_millis(500);
         let backend = stub.as_backend();
@@ -1775,16 +1824,29 @@ mod tests {
         }
         assert!(stub.entered.load(Ordering::Relaxed), "leader entered query");
 
-        // Followers return immediately on the last known total
-        // instead of queueing their own flush+SUM behind the leader.
-        tokio::time::timeout(Duration::from_millis(100), budget.refresh(&backend))
-            .await
-            .expect("follower must not wait for the refresh");
+        // No same-day total exists yet: a follower must await the
+        // flight, not route paid traffic on a missing total.
+        assert!(
+            budget.over_budget(),
+            "no same-day total yet: gate fails closed"
+        );
+        let follower = {
+            let budget = budget.clone();
+            let backend = backend.clone();
+            tokio::spawn(async move { budget.refresh(&backend).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !follower.is_finished(),
+            "follower must wait for the in-flight refresh"
+        );
         assert_eq!(stub.calls(), 1, "exactly one storage query");
 
         leader.await.unwrap();
-        assert_eq!(stub.calls(), 1);
+        follower.await.unwrap();
+        assert_eq!(stub.calls(), 1, "follower must not re-query");
         assert_eq!(cached_spend(&budget), Some(50));
+        assert!(!budget.over_budget());
     }
 
     #[tokio::test]
@@ -1832,7 +1894,11 @@ mod tests {
 
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 1);
-        assert_eq!(cached_spend(&budget), None, "fail-open: no total invented");
+        assert_eq!(cached_spend(&budget), None, "no total invented");
+        assert!(
+            budget.over_budget(),
+            "storage error with no same-day total fails closed"
+        );
 
         // Immediate retries are suppressed by backoff, not per-request.
         budget.refresh(&backend).await;
@@ -1856,6 +1922,28 @@ mod tests {
         assert!(budget.inner.lock().next_retry_at.is_none());
     }
 
+    #[tokio::test]
+    async fn budget_storage_error_with_cached_total_fails_open() {
+        // Documented fail-open: a same-day cached total in hand
+        // keeps answering through a storage hiccup instead of
+        // bricking paid routing.
+        let stub = StubBackend::new(vec![Ok(10), Err(())]);
+        let backend = stub.as_backend();
+        let budget = DailyBudget::new(Some(100));
+        budget.refresh(&backend).await;
+        assert!(!budget.over_budget());
+        budget.inner.lock().force_refresh = true;
+        budget.refresh(&backend).await;
+        assert_eq!(cached_spend(&budget), Some(10), "last known total kept");
+        // force_refresh is still pending, so the gate stays
+        // closed until a refresh actually re-reads spend...
+        assert!(budget.over_budget());
+        // ...but once the forced flag is not in play, the cached
+        // total answers (fail-open).
+        budget.inner.lock().force_refresh = false;
+        assert!(!budget.over_budget(), "cached total fails open");
+    }
+
     #[test]
     fn budget_error_backoff_doubles_to_a_ceiling() {
         assert_eq!(budget_error_backoff(1), Duration::from_secs(2));
@@ -1871,10 +1959,11 @@ mod tests {
         let budget = DailyBudget::new(Some(15));
 
         // No cache yet: a partial local sum must not suppress the
-        // authoritative first fill.
+        // authoritative first fill, and the gate fails closed
+        // until that fill lands.
         budget.note_spend(100);
         assert_eq!(cached_spend(&budget), None);
-        assert!(!budget.over_budget());
+        assert!(budget.over_budget(), "no same-day total: fail closed");
 
         budget.refresh(&backend).await;
         assert!(!budget.over_budget());
@@ -1893,9 +1982,14 @@ mod tests {
         assert_eq!(stub.calls(), 0, "disabled gate never queries");
 
         budget.set_cap(Some(100));
+        assert!(
+            budget.over_budget(),
+            "cap just enabled: gate fails closed until the forced refresh lands"
+        );
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 1);
         assert_eq!(cached_spend(&budget), Some(50));
+        assert!(!budget.over_budget());
 
         // Disable + re-enable within the fresh window: spend may
         // have accrued while off, so the cached total is not trusted.

@@ -4713,3 +4713,77 @@ async fn fallback_served_stream_is_not_cached() {
     );
     assert_eq!(bad.wait_for_requests(2).await, 2);
 }
+
+#[tokio::test]
+async fn body_vibe_retry_without_header_does_not_rotate_or_poison_cache() {
+    // `_vibe_retry` is router-internal, set only from the retry
+    // headers. A client body field used to rotate the combo so
+    // the fallback served first (fell_back_past == 0) and its
+    // answer was cached under the normal key.
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&cached_cfg(&good.url(), &bad.url())).await;
+    let c = client();
+
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "body retry probe"}],
+            "_vibe_retry": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vr-provider").unwrap(),
+        "bad",
+        "primary candidate serves: no rotation without the header"
+    );
+    assert_eq!(bad.request_count(), 1);
+    assert_eq!(good.request_count(), 0, "fallback never contacted");
+}
+
+#[tokio::test]
+async fn concurrent_alias_creates_cannot_form_a_cycle() {
+    // a->b and b->a racing: without serialized validate+persist+
+    // publish both validate against the old state and the cycle
+    // lands. With the mutation lock exactly one wins.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    for alias in ["aa", "bb"] {
+        let resp = c
+            .post(format!("{base}/api/aliases"))
+            .json(&serde_json::json!({"alias": alias, "target": "good/m"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "seed alias {alias}");
+    }
+    let post = |alias: &'static str, target: &'static str| {
+        let c = c.clone();
+        let base = base.clone();
+        async move {
+            c.post(format!("{base}/api/aliases"))
+                .json(&serde_json::json!({"alias": alias, "target": target}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    let (s1, s2) = tokio::join!(post("aa", "bb"), post("bb", "aa"));
+    let mut statuses = [s1, s2];
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [201, 400],
+        "exactly one racing alias create may succeed"
+    );
+    // Whichever won, both names still resolve to the real model.
+    assert_eq!(state.registry.resolve_alias("aa"), "good/m");
+    assert_eq!(state.registry.resolve_alias("bb"), "good/m");
+}

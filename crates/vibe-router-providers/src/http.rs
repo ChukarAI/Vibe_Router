@@ -714,12 +714,47 @@ impl UpstreamClient for HttpUpstream {
             Some(snapshot) => snapshot,
             None => {
                 return UpstreamResponse::Transport(transport(
-                    TransportErrorKind::Connect,
+                    TransportErrorKind::NotContacted,
                     format!("provider `{}` vanished from registry", req.provider_id),
                 ))
             }
         };
         let format = provider.transport.format;
+
+        // Execution-time re-validation against this generation:
+        // the candidate was resolved (free/tools/vision filtered)
+        // against an earlier registry generation, and the
+        // provider may have been replaced since — an over-budget
+        // request must not execute a now-paid provider, and a
+        // tool/image request must not land on a now-incapable
+        // one. Refusal is local: no upstream contacted, no
+        // health verdict, the driver fails over.
+        if req.require_free || req.require_tools || req.require_vision {
+            let spec = provider.models.iter().find(|m| m.id == req.model);
+            let refused = if req.require_free && spec.and_then(|m| m.effective_free()) != Some(true)
+            {
+                Some("provider is no longer known-free")
+            } else if req.require_tools
+                && spec.and_then(|m| m.effective_supports_tools()) == Some(false)
+            {
+                Some("provider no longer states tool support")
+            } else if req.require_vision
+                && spec.and_then(|m| m.effective_supports_vision()) == Some(false)
+            {
+                Some("provider no longer states vision support")
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
+                return UpstreamResponse::Transport(transport(
+                    TransportErrorKind::NotContacted,
+                    format!(
+                        "execution refused for `{}/{}`: {reason}",
+                        req.provider_id, req.model
+                    ),
+                ));
+            }
+        }
 
         // Request-time SSRF check (DNS rebinding): a runtime-authored
         // provider's hostname is re-resolved immediately before connect.
@@ -733,7 +768,7 @@ impl UpstreamClient for HttpUpstream {
             .await
         {
             return UpstreamResponse::Transport(transport(
-                TransportErrorKind::Connect,
+                TransportErrorKind::NotContacted,
                 "upstream target failed the local-network safety check",
             ));
         }
@@ -783,6 +818,7 @@ impl UpstreamClient for HttpUpstream {
             let completion = if req.stream {
                 Some(Arc::new(StreamCompletion {
                     started: Instant::now(),
+                    probe_claim: req.probe_claim,
                     guard: None,
                     health: self.health.clone(),
                     model: format!("{}/{}", req.provider_id, req.model),
@@ -869,6 +905,7 @@ impl UpstreamClient for HttpUpstream {
                 (
                     Some(Arc::new(StreamCompletion {
                         started,
+                        probe_claim: req.probe_claim,
                         guard: Some(guard),
                         health: self.health.clone(),
                         model: format!("{}/{}", req.provider_id, req.model),
@@ -1429,7 +1466,7 @@ async fn total_timeout_kill(
 /// and secrets are all operator-controlled strings that were never
 /// validated on this path, so one bad byte crashed the request task
 /// (and leaked the in-flight slot and canary claim with it).
-/// Configured-header failures are Connect-class (the request cannot
+/// Configured-header failures are NotContacted-class (the request cannot
 /// be built as configured); secret failures are NoCredential (this
 /// key is unusable — the pool rotates past it like a missing env
 /// var). Error messages name the header, never the value.
@@ -1438,7 +1475,9 @@ fn set_header(
     name: &str,
     value: &str,
 ) -> Result<reqwest::RequestBuilder, TransportError> {
-    set_header_as(builder, name, value, TransportErrorKind::Connect)
+    // A request that cannot even be built never contacts the
+    // upstream: local failure, no health verdict.
+    set_header_as(builder, name, value, TransportErrorKind::NotContacted)
 }
 
 fn set_secret_header(
@@ -1603,6 +1642,11 @@ struct StreamCompletion {
     /// late cannot clear health/key state a concurrent attempt
     /// recorded while it was running.
     started: Instant,
+    /// Half-open canary claim token for this attempt, when it is
+    /// the provider's single probe. The terminal verdict and the
+    /// neutral release carry it so only the claim owner moves
+    /// the breaker.
+    probe_claim: Option<u64>,
     /// RAII in-flight slot owner. Dropping the completion — pump
     /// exit, pre-stream failure, cancellation — releases the slot
     /// exactly once. `None` for pool-less providers.
@@ -1615,7 +1659,12 @@ struct StreamCompletion {
 impl StreamCompletion {
     fn success(&self) {
         if let Some(health) = &self.health {
-            health.record_since(&self.model, Outcome::Success, Some(self.started));
+            health.record_since_claim(
+                &self.model,
+                Outcome::Success,
+                Some(self.started),
+                self.probe_claim,
+            );
         }
         if let Some(guard) = &self.guard {
             // Clears the failure cooldown only; a pacing window
@@ -1629,7 +1678,7 @@ impl StreamCompletion {
 
     fn failure(&self, timeout: bool) {
         if let Some(health) = &self.health {
-            health.record_since(
+            health.record_since_claim(
                 &self.model,
                 if timeout {
                     Outcome::TimedOut
@@ -1637,6 +1686,7 @@ impl StreamCompletion {
                     Outcome::Fallback(Fallback::new(502))
                 },
                 Some(self.started),
+                self.probe_claim,
             );
         }
         if let Some(guard) = &self.guard {
@@ -1657,7 +1707,7 @@ impl StreamCompletion {
     /// HalfOpen until the probe lease expires.
     fn neutral(&self) {
         if let Some(health) = &self.health {
-            health.release_probe(&self.model);
+            health.release_probe_claim(&self.model, self.probe_claim);
         }
     }
 }

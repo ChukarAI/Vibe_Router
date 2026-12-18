@@ -356,11 +356,23 @@ impl<T: Clone> LRUInner<T> {
     }
 }
 
+struct CacheInner {
+    json: LRUInner<CachedResponse>,
+    stream: LRUInner<CachedStream>,
+    /// Purge generation. A request captures it before routing
+    /// and puts only if it is unchanged at completion: an
+    /// in-flight request that finishes after a purge (identity
+    /// change, admin mutation, manual purge) must not re-put an
+    /// answer produced under the old identity. Guarded by the
+    /// same lock as both maps so check-and-put is atomic
+    /// against purge's bump-and-clear.
+    generation: u64,
+}
+
 /// Thread-safe in-memory LRU prompt cache supporting non-streaming and opt-in streaming.
 #[derive(Clone)]
 pub struct PromptCache {
-    inner: Arc<Mutex<LRUInner<CachedResponse>>>,
-    stream_inner: Arc<Mutex<LRUInner<CachedStream>>>,
+    inner: Arc<Mutex<CacheInner>>,
     hits: Arc<AtomicU64>,
     misses: Arc<AtomicU64>,
     evictions: Arc<AtomicU64>,
@@ -380,8 +392,11 @@ impl PromptCache {
         let json_cap = (max_memory_bytes * 3) / 4;
         let stream_cap = max_memory_bytes - json_cap;
         Self {
-            inner: Arc::new(Mutex::new(LRUInner::new(json_cap, ttl))),
-            stream_inner: Arc::new(Mutex::new(LRUInner::new(stream_cap, ttl))),
+            inner: Arc::new(Mutex::new(CacheInner {
+                json: LRUInner::new(json_cap, ttl),
+                stream: LRUInner::new(stream_cap, ttl),
+                generation: 0,
+            })),
             hits: Arc::new(AtomicU64::new(0)),
             misses: Arc::new(AtomicU64::new(0)),
             evictions: Arc::new(AtomicU64::new(0)),
@@ -389,10 +404,18 @@ impl PromptCache {
         }
     }
 
+    /// Current purge generation. Capture before routing; pass
+    /// to `put_if_generation` / `put_stream_if_generation` at
+    /// completion so a purge landing mid-request discards the
+    /// put instead of resurrecting the old identity's answer.
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().generation
+    }
+
     /// Retrieve a cached response if present and unexpired.
     pub fn get(&self, key: &str) -> Option<CachedResponse> {
         let mut g = self.inner.lock();
-        if let Some(hit) = g.get(key, &self.evictions) {
+        if let Some(hit) = g.json.get(key, &self.evictions) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             Some(hit)
         } else {
@@ -403,6 +426,19 @@ impl PromptCache {
 
     /// Insert or update a cached response.
     pub fn put(&self, key: String, body: serde_json::Value, usage: Option<Usage>) {
+        let generation = self.generation();
+        self.put_if_generation(generation, key, body, usage);
+    }
+
+    /// Insert only if no purge has landed since `generation`
+    /// was captured. Returns whether the entry was stored.
+    pub fn put_if_generation(
+        &self,
+        generation: u64,
+        key: String,
+        body: serde_json::Value,
+        usage: Option<Usage>,
+    ) -> bool {
         let body_str = serde_json::to_string(&body).unwrap_or_default();
         let approx_bytes = key.len() + body_str.len() + 128;
         let item = CachedResponse {
@@ -412,13 +448,17 @@ impl PromptCache {
             approx_bytes,
         };
         let mut g = self.inner.lock();
-        g.put(key, item, approx_bytes, &self.evictions);
+        if g.generation != generation {
+            return false;
+        }
+        g.json.put(key, item, approx_bytes, &self.evictions);
+        true
     }
 
     /// Retrieve a cached SSE stream if present and unexpired.
     pub fn get_stream(&self, key: &str) -> Option<CachedStream> {
-        let mut g = self.stream_inner.lock();
-        if let Some(hit) = g.get(key, &self.evictions) {
+        let mut g = self.inner.lock();
+        if let Some(hit) = g.stream.get(key, &self.evictions) {
             self.stream_hits.fetch_add(1, Ordering::Relaxed);
             self.hits.fetch_add(1, Ordering::Relaxed);
             Some(hit)
@@ -430,6 +470,18 @@ impl PromptCache {
 
     /// Cache a clean, completed SSE stream.
     pub fn put_stream(&self, key: String, frames: Vec<Vec<u8>>, usage: Option<Usage>) {
+        let generation = self.generation();
+        self.put_stream_if_generation(generation, key, frames, usage);
+    }
+
+    /// Stream twin of [`Self::put_if_generation`].
+    pub fn put_stream_if_generation(
+        &self,
+        generation: u64,
+        key: String,
+        frames: Vec<Vec<u8>>,
+        usage: Option<Usage>,
+    ) -> bool {
         let frame_bytes: usize = frames.iter().map(|f| f.len()).sum();
         let approx_bytes = key.len() + frame_bytes + 128;
         let item = CachedStream {
@@ -438,20 +490,29 @@ impl PromptCache {
             created_at: Instant::now(),
             approx_bytes,
         };
-        let mut g = self.stream_inner.lock();
-        g.put(key, item, approx_bytes, &self.evictions);
+        let mut g = self.inner.lock();
+        if g.generation != generation {
+            return false;
+        }
+        g.stream.put(key, item, approx_bytes, &self.evictions);
+        true
     }
 
-    /// Clear all cached items (both non-streaming and streaming).
+    /// Clear all cached items (both non-streaming and streaming)
+    /// and bump the purge generation, invalidating puts from
+    /// requests that started before the purge.
     pub fn purge(&self) {
-        self.inner.lock().clear();
-        self.stream_inner.lock().clear();
+        let mut g = self.inner.lock();
+        g.generation = g.generation.wrapping_add(1);
+        g.json.clear();
+        g.stream.clear();
     }
 
     /// Collect current cache statistics.
     pub fn stats(&self) -> CacheStats {
-        let g1 = self.inner.lock();
-        let g2 = self.stream_inner.lock();
+        let g = self.inner.lock();
+        let g1 = &g.json;
+        let g2 = &g.stream;
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
         let total = hits + misses;
@@ -717,6 +778,29 @@ mod tests {
         assert!(cache.get("k1").is_none());
         assert!(cache.get_stream("k2").is_none());
     }
+    #[test]
+    fn put_from_before_a_purge_is_discarded() {
+        // In-flight request captures the generation, a purge
+        // lands (identity change), then the request completes:
+        // its old-identity answer must not re-enter the cache.
+        let cache = PromptCache::new(1024 * 1024, Duration::from_secs(60));
+        let generation = cache.generation();
+        cache.purge();
+        assert!(!cache.put_if_generation(generation, "k".into(), test_body("old identity"), None));
+        assert!(cache.get("k").is_none());
+        assert!(!cache.put_stream_if_generation(
+            generation,
+            "s".into(),
+            vec![b"frame".to_vec()],
+            None
+        ));
+        assert!(cache.get_stream("s").is_none());
+        // A request starting after the purge puts normally.
+        let generation = cache.generation();
+        assert!(cache.put_if_generation(generation, "k".into(), test_body("new"), None));
+        assert!(cache.get("k").is_some());
+    }
+
     #[test]
     fn oversized_put_evicts_the_stale_entry() {
         // json_cap = 300 bytes; the small body fits, the huge one does not.

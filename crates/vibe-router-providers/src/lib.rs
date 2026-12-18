@@ -421,6 +421,64 @@ impl Registry {
         self.remerge();
     }
 
+    /// Conditionally add/replace a runtime provider: `condition`
+    /// is evaluated against the current runtime-layer registration
+    /// (plus file-declared and operator-disabled state) under the
+    /// same locks that then perform the insert, so a check made
+    /// before an `.await` (catalog DNS validation, discovery scan)
+    /// cannot clobber an operator provider created — or an id
+    /// disabled — during that await. Returns whether the provider
+    /// was installed. Lock order inner -> disabled ->
+    /// runtime_providers; no other path holds runtime_providers
+    /// while acquiring inner/disabled (rebuilds clone layers and
+    /// drop the guards before writing the merged view).
+    pub fn set_runtime_provider_if(
+        &self,
+        provider: ConfigProvider,
+        condition: impl FnOnce(Option<&ConfigProvider>, bool, bool) -> bool,
+    ) -> bool {
+        let id = provider.id.clone();
+        {
+            let data = self.inner.read();
+            let is_file = data.file_providers.contains_key(&id);
+            let disabled = self.disabled_providers.read();
+            let mut runtime = self.runtime_providers.write();
+            if !condition(
+                runtime.get(&id).map(|p| p.as_ref()),
+                is_file,
+                disabled.contains(&id),
+            ) {
+                return false;
+            }
+            runtime.insert(id, Arc::new(provider));
+        }
+        self.remerge();
+        true
+    }
+
+    /// Conditionally remove a runtime provider (see
+    /// [`Self::set_runtime_provider_if`]): stale-cleanup paths
+    /// re-check ownership under the removal lock, so a
+    /// registration the operator took over in the meantime is
+    /// never deleted. Returns whether anything was removed.
+    pub fn remove_runtime_provider_if(
+        &self,
+        id: &str,
+        condition: impl FnOnce(Option<&ConfigProvider>) -> bool,
+    ) -> bool {
+        let removed = {
+            let mut runtime = self.runtime_providers.write();
+            if !condition(runtime.get(id).map(|p| p.as_ref())) {
+                return false;
+            }
+            runtime.remove(id).is_some()
+        };
+        if removed {
+            self.remerge();
+        }
+        removed
+    }
+
     /// Remove a runtime provider. A file provider of the same id is
     /// unaffected (it was already the one serving); with no file
     /// provider, the id stops resolving.
@@ -534,6 +592,53 @@ impl Registry {
         let name = combo.name.clone();
         self.runtime.write().insert(name, combo);
         self.remerge();
+    }
+
+    /// Conditionally add/replace a runtime combo: `condition`
+    /// sees the current runtime combo and whether a file combo
+    /// owns the name, evaluated under the insert locks (see
+    /// [`Self::set_runtime_provider_if`]). The catalog's
+    /// daily-free ownership check uses this so an operator combo
+    /// created between check and set is never clobbered.
+    pub fn set_runtime_combo_if(
+        &self,
+        combo: Combo,
+        condition: impl FnOnce(Option<&Combo>, bool) -> bool,
+    ) -> bool {
+        let name = combo.name.clone();
+        {
+            let data = self.inner.read();
+            let is_file = data.file_combos.contains_key(&name);
+            let mut runtime = self.runtime.write();
+            if !condition(runtime.get(&name), is_file) {
+                return false;
+            }
+            runtime.insert(name, combo);
+        }
+        self.remerge();
+        true
+    }
+
+    /// Conditionally remove a runtime combo (see
+    /// [`Self::set_runtime_combo_if`]).
+    pub fn remove_runtime_combo_if(
+        &self,
+        name: &str,
+        condition: impl FnOnce(Option<&Combo>, bool) -> bool,
+    ) -> bool {
+        let removed = {
+            let data = self.inner.read();
+            let is_file = data.file_combos.contains_key(name);
+            let mut runtime = self.runtime.write();
+            if !condition(runtime.get(name), is_file) {
+                return false;
+            }
+            runtime.remove(name).is_some()
+        };
+        if removed {
+            self.remerge();
+        }
+        removed
     }
 
     /// Remove a runtime combo, unmasking a file combo of the same name if one
@@ -714,6 +819,22 @@ impl Registry {
         // An alias name is reserved: regenerate so an auto-combo of
         // the same name yields instead of shadowing/duplicating it.
         self.remerge();
+    }
+
+    /// Register an alias only while the name is still unset,
+    /// atomically (the catalog's `free` alias must not overwrite
+    /// an operator alias created between its check and set).
+    /// Returns whether the alias was installed.
+    pub fn set_alias_if_absent(&self, alias: &str, target: &str) -> bool {
+        {
+            let mut aliases = self.aliases.write();
+            if aliases.contains_key(alias) {
+                return false;
+            }
+            aliases.insert(alias.to_string(), target.to_string());
+        }
+        self.remerge();
+        true
     }
 
     /// Remove a virtual model alias.
@@ -2281,5 +2402,61 @@ mod tests {
                 assert!(r.resolve(&format!("alias{t}-{i}")).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn conditional_setters_refuse_changed_hands() {
+        // The catalog/discovery check-then-set race: a condition
+        // evaluated at install time must refuse when an operator
+        // provider appeared, the id was disabled, or a combo/alias
+        // was taken between the caller's check and its set.
+        let r = Registry::from_config(&cfg(vec![provider("a", vec!["x"], false)], vec![]));
+        let absent_only = |cur: Option<&ConfigProvider>, is_file: bool, disabled: bool| {
+            cur.is_none() && !is_file && !disabled
+        };
+        assert!(r.set_runtime_provider_if(
+            build_provider(&provider("b", vec!["m"], false)),
+            absent_only
+        ));
+        assert!(
+            !r.set_runtime_provider_if(
+                build_provider(&provider("b", vec!["m"], false)),
+                absent_only
+            ),
+            "existing registration must refuse an absent-only install"
+        );
+        r.set_provider_disabled("c", true);
+        assert!(
+            !r.set_runtime_provider_if(
+                build_provider(&provider("c", vec!["m"], false)),
+                absent_only
+            ),
+            "disabled id must refuse install"
+        );
+        assert!(
+            !r.set_runtime_provider_if(
+                build_provider(&provider("a", vec!["m"], false)),
+                absent_only
+            ),
+            "file-declared id must refuse install"
+        );
+        // Conditional removal only removes what the condition accepts.
+        assert!(!r.remove_runtime_provider_if("b", |_| false));
+        assert!(r.provider("b").is_some());
+        assert!(r.remove_runtime_provider_if("b", |cur| cur.is_some()));
+        assert!(r.provider("b").is_none());
+
+        // Combo: expected-value condition.
+        assert!(r.set_runtime_combo_if(
+            Combo::new("daily-free", vec!["a/x".into()]),
+            |cur, is_file| { cur.is_none() && !is_file }
+        ));
+        assert!(!r
+            .set_runtime_combo_if(Combo::new("daily-free", vec!["a/x".into()]), |cur, _| cur
+                .is_none()));
+        // Alias: install only while unset.
+        assert!(r.set_alias_if_absent("free", "daily-free"));
+        assert!(!r.set_alias_if_absent("free", "a/x"));
+        assert_eq!(r.get_alias("free").as_deref(), Some("daily-free"));
     }
 }

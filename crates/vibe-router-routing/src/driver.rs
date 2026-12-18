@@ -46,6 +46,21 @@ pub struct Routed {
 struct AttemptFailure {
     status: u16,
     err: RouterError,
+    /// The daily-budget gate blocked this attempt before contact
+    /// (paid candidate, cap reached mid-chain). Terminal
+    /// selection surfaces it as `BudgetExceeded`, not a generic
+    /// 429, when it is the best failure.
+    budget: bool,
+}
+
+/// Per-attempt gate state resolved at route time: the canary
+/// claim token from health reserve, and the request's stated
+/// capability needs for execution-time re-validation.
+#[derive(Clone, Copy)]
+struct AttemptGate {
+    claim: Option<u64>,
+    needs_tools: bool,
+    has_image: bool,
 }
 
 /// One failed attempt, reduced to what terminal-status selection
@@ -55,6 +70,8 @@ struct TerminalFailure {
     status: u16,
     detail: String,
     malformed: bool,
+    /// Budget-blocked before contact (see `AttemptFailure`).
+    budget: bool,
 }
 
 /// How informative a terminal status is, most first: 429 (the
@@ -68,6 +85,12 @@ struct TerminalFailure {
 fn terminal_rank(f: &TerminalFailure) -> i32 {
     if f.malformed {
         return -1;
+    }
+    if f.budget {
+        // Above malformed, below every real upstream verdict: a
+        // free candidate's actual failure is more informative
+        // than a paid candidate the gate never let run.
+        return 0;
     }
     match f.status {
         429 => 4,
@@ -92,8 +115,9 @@ fn record_failure(
             let (new, old) = (terminal_rank(&f), terminal_rank(b));
             // Strictly more informative wins; among equally
             // uninformative (rank 0) failures the last one wins,
-            // preserving the previous detail choice there.
-            new > old || (new == 0 && old == 0)
+            // preserving the previous detail choice there — except
+            // a budget block never replaces a real rank-0 failure.
+            new > old || (new == 0 && old == 0 && !f.budget)
         }
     };
     if replace {
@@ -308,6 +332,7 @@ where
                             status: 504,
                             detail: "request budget exhausted".to_string(),
                             malformed: false,
+                            budget: false,
                         },
                     );
                     break;
@@ -337,6 +362,7 @@ where
                                 cand.model
                             ),
                             malformed: true,
+                            budget: false,
                         },
                     );
                     continue;
@@ -344,7 +370,8 @@ where
                 // Lazy reservation: a slot is consumed only when we are about
                 // to execute this candidate, never upfront for the whole chain.
                 let attempt_started = Instant::now();
-                match self.health.reserve(cand) {
+                let (usability, claim) = self.health.reserve_claim(cand);
+                match usability {
                     Usability::Ready => {}
                     Usability::Cooldown(t) => {
                         blocked_cooldown = Some(blocked_cooldown.map_or(t, |x| x.min(t)));
@@ -359,7 +386,18 @@ where
                 attempted.insert(cand.model.clone());
                 attempted_any = true;
                 match self
-                    .attempt(cand, &body, stream, deadline, attempt_started)
+                    .attempt(
+                        cand,
+                        &body,
+                        stream,
+                        deadline,
+                        attempt_started,
+                        AttemptGate {
+                            claim,
+                            needs_tools,
+                            has_image,
+                        },
+                    )
                     .await
                 {
                     Ok(mut routed) => {
@@ -380,6 +418,7 @@ where
                                 status: f.status,
                                 detail: f.err.message(),
                                 malformed: matches!(f.err, RouterError::ModelNotFound { .. }),
+                                budget: f.budget,
                             },
                         );
                     }
@@ -412,6 +451,12 @@ where
             // availability failure (503).
             if all_malformed {
                 return Err(RouterError::ModelNotFound {
+                    requested,
+                    detail: best.detail,
+                });
+            }
+            if best.budget {
+                return Err(RouterError::BudgetExceeded {
                     requested,
                     detail: best.detail,
                 });
@@ -483,6 +528,7 @@ where
         stream: bool,
         deadline: Instant,
         attempt_started: Instant,
+        gate: AttemptGate,
     ) -> Result<Routed, AttemptFailure> {
         let (provider, upstream_model) = match split_model(&cand.model) {
             Some(parts) => parts,
@@ -492,13 +538,14 @@ where
                 // release any canary claim neutrally — the
                 // provider was never contacted, so no outcome is
                 // recorded against it.
-                self.health.release_probe(cand);
+                self.health.release_probe_claim(cand, gate.claim);
                 return Err(AttemptFailure {
                     status: 404,
                     err: RouterError::ModelNotFound {
                         requested: cand.model.clone(),
                         detail: "malformed `provider/model` id".into(),
                     },
+                    budget: false,
                 });
             }
         };
@@ -529,25 +576,80 @@ where
             chunk_stall_timeout: self.policy.chunk_stall_timeout,
             deadline: Some(deadline),
             stream_total_timeout: self.policy.stream_total_timeout,
+            probe_claim: gate.claim,
+            // Re-validated against the provider generation that
+            // actually executes (see UpstreamRequest): candidates
+            // were resolved against an earlier generation whose
+            // free/capability statements may no longer hold.
+            // `require_free` is refreshed per execute below, as
+            // the gate can trip mid-chain.
+            require_free: false,
+            require_tools: gate.needs_tools && cand.supports_tools != Some(false),
+            require_vision: gate.has_image && cand.supports_vision != Some(false),
         };
 
         let mut failures = 0u32;
-        // Assigned on every non-Ok path through the loop before the read
-        // below the loop; left uninitialized until then.
-        let mut status;
-        let mut detail;
-        let mut timed_out;
+        // Assigned on every contacted-failure path through the
+        // loop before the read below it; the defaults only cover
+        // the local/budget break paths, which return or record
+        // the previous contacted verdict.
+        let mut status = 503u16;
+        let mut detail = String::new();
+        let mut timed_out = false;
         // Whether the last failure produced no upstream HTTP status at
         // all (connect/DNS/read error): the Fallback detail must not then
         // fabricate an "(upstream N)" for a response that never existed.
         let mut transport_failure = false;
+        // The budget gate tripped after a contacted failure, so
+        // the retry is blocked: record the contacted verdict,
+        // then surface the budget error.
+        let mut budget_blocked = false;
 
         loop {
             if Instant::now() >= deadline {
+                if failures == 0 {
+                    // Never contacted this candidate: no health
+                    // verdict, and a canary claim is released
+                    // neutrally for the next probe.
+                    self.health.release_probe_claim(cand, gate.claim);
+                    return Err(AttemptFailure {
+                        status: 504,
+                        err: RouterError::Timeout {
+                            requested: cand.model.clone(),
+                            detail: "request budget exhausted".into(),
+                        },
+                        budget: false,
+                    });
+                }
                 timed_out = true;
                 status = 504;
                 detail = "request budget exhausted".to_string();
                 break;
+            }
+            // Budget re-check per execute, not just at route
+            // start: spend can cross the cap while earlier
+            // candidates fail over, and a paid candidate later in
+            // the chain must not then execute. Known-free
+            // candidates carry `require_free` into execution-time
+            // re-validation instead.
+            if self.budget.over_budget() {
+                if cand.free != Some(true) {
+                    if failures == 0 {
+                        self.health.release_probe_claim(cand, gate.claim);
+                        return Err(AttemptFailure {
+                            status: 429,
+                            err: RouterError::BudgetExceeded {
+                                requested: cand.model.clone(),
+                                detail: "daily spend cap reached and this candidate is not                                          known-free; the budget resets at UTC midnight"
+                                    .into(),
+                            },
+                            budget: true,
+                        });
+                    }
+                    budget_blocked = true;
+                    break;
+                }
+                req.require_free = true;
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -567,8 +669,12 @@ where
                     // applied at open). JSON responses are complete, so
                     // they still book immediately.
                     if !matches!(response, UpstreamResponse::Stream { .. }) {
-                        self.health
-                            .record_since(cand, Outcome::Success, attempt_started);
+                        self.health.record_since_claim(
+                            cand,
+                            Outcome::Success,
+                            attempt_started,
+                            gate.claim,
+                        );
                     }
                     return Ok(Routed {
                         candidate: cand.clone(),
@@ -589,6 +695,29 @@ where
                     detail = message;
                     timed_out = timeout;
                     transport_failure = true;
+                }
+                ResponseClass::Local { message } => {
+                    // No upstream was contacted (vanished
+                    // provider, SSRF block, all keys cooling,
+                    // missing secret, re-validation refusal):
+                    // fail over without booking a health verdict
+                    // — this is not provider 5xx evidence and
+                    // must not cool the candidate or trip the
+                    // breaker. After a contacted failure, keep
+                    // that verdict instead.
+                    if failures == 0 {
+                        self.health.release_probe_claim(cand, gate.claim);
+                        return Err(AttemptFailure {
+                            status: 503,
+                            err: RouterError::AllUnavailable {
+                                requested: cand.model.clone(),
+                                detail: format!("{}: {}", cand.model, truncate(&message)),
+                                retry_after_secs: None,
+                            },
+                            budget: false,
+                        });
+                    }
+                    break;
                 }
             }
 
@@ -625,7 +754,18 @@ where
             self.classifier.classify(status, &detail, prev_level)
         };
         self.health
-            .record_since(cand, outcome.clone(), attempt_started);
+            .record_since_claim(cand, outcome.clone(), attempt_started, gate.claim);
+        if budget_blocked {
+            return Err(AttemptFailure {
+                status: 429,
+                err: RouterError::BudgetExceeded {
+                    requested: cand.model.clone(),
+                    detail: "daily spend cap reached during failover and this candidate is                              not known-free; the budget resets at UTC midnight"
+                        .into(),
+                },
+                budget: true,
+            });
+        }
 
         match outcome {
             Outcome::ClientError { status } => Err(AttemptFailure {
@@ -634,6 +774,7 @@ where
                     status,
                     message: truncate(&detail),
                 },
+                budget: false,
             }),
             Outcome::TimedOut => Err(AttemptFailure {
                 status: 504,
@@ -641,6 +782,7 @@ where
                     requested: cand.model.clone(),
                     detail: truncate(&detail),
                 },
+                budget: false,
             }),
             Outcome::Fallback(f) => Err(AttemptFailure {
                 status: f.status,
@@ -657,6 +799,7 @@ where
                         )
                     },
                 },
+                budget: false,
             }),
             Outcome::Success => unreachable!("a success returns before classification"),
         }
@@ -783,6 +926,9 @@ enum ResponseClass {
     Fail { status: u16, body: String },
     /// Never got a parseable HTTP response.
     Transport { timeout: bool, message: String },
+    /// Never contacted an upstream for a local reason; no
+    /// health verdict may be booked for it.
+    Local { message: String },
 }
 
 fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
@@ -798,6 +944,16 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
             }
         }
         UpstreamResponse::Stream { .. } => ResponseClass::Ok,
+        UpstreamResponse::Transport(e)
+            if matches!(
+                e.kind,
+                TransportErrorKind::NotContacted | TransportErrorKind::NoCredential
+            ) =>
+        {
+            ResponseClass::Local {
+                message: e.message.clone(),
+            }
+        }
         UpstreamResponse::Transport(e) => ResponseClass::Transport {
             timeout: matches!(e.kind, TransportErrorKind::Timeout),
             message: format!("{}: {}", transport_kind(e.kind), e.message),
@@ -810,6 +966,7 @@ fn transport_kind(kind: TransportErrorKind) -> &'static str {
         TransportErrorKind::Connect => "connect",
         TransportErrorKind::Timeout => "timeout",
         TransportErrorKind::NoCredential => "no-credential",
+        TransportErrorKind::NotContacted => "not-contacted",
     }
 }
 

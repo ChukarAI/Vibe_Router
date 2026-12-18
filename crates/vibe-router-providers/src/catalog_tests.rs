@@ -2386,3 +2386,44 @@ async fn file_combo_daily_free_added_after_catalog_runtime_unmasks_on_sync() {
         "catalog runtime shadow must be dropped"
     );
 }
+
+#[tokio::test]
+async fn keyless_endpoint_never_overwrites_untracked_operator_provider() {
+    // An operator-authored anonymous provider under the id a
+    // keyless endpoint would slug to: anonymous shape alone is
+    // not catalog ownership (this sync never registered it), so
+    // the feed must not redirect it to the endpoint's base_url.
+    let registry = empty_registry();
+    registry.set_runtime_provider(crate::build_provider(&file_provider(
+        "radar-keyless-one",
+        "https://operator.example/v1/chat/completions",
+        "",
+        vec!["operator-model"],
+    )));
+    let feed = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Keyless One","base_url":"https://keyless.example/v1",
+             "models":["keyless-model"]}
+        ]
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let mut tracked = CatalogTracked::default();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+    let p = registry
+        .provider("radar-keyless-one")
+        .expect("still present");
+    assert_eq!(
+        p.transport.base_url, "https://operator.example/v1/chat/completions",
+        "untracked operator provider must not be overwritten by keyless feed"
+    );
+    assert_eq!(p.models.len(), 1);
+    assert_eq!(p.models[0].id, "operator-model");
+}

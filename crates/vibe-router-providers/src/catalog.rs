@@ -917,8 +917,36 @@ pub async fn sync_remote_catalog(
                     (**runtime_existing.as_ref().expect("owned implies present")).clone();
                 refreshed.models =
                     dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect());
-                registry.set_runtime_provider(refreshed);
-                current_legacy_runtime.insert(cp.id.clone());
+                // Conditional install: the registration checked
+                // above must still be the live one (same Arc, not
+                // disabled, not file-shadowed) at set time, or an
+                // operator write racing this sync is clobbered.
+                let expected = runtime_existing.clone();
+                let installed = registry.set_runtime_provider_if(
+                    refreshed,
+                    |current_registration, is_file, disabled| {
+                        !is_file
+                            && !disabled
+                            && match (current_registration, expected.as_deref()) {
+                                (Some(cur), Some(exp)) => std::ptr::eq(cur, exp),
+                                _ => false,
+                            }
+                    },
+                );
+                if installed {
+                    current_legacy_runtime.insert(cp.id.clone());
+                } else {
+                    tracing::info!(
+                        provider = %cp.id,
+                        "catalog refresh refused: registration changed hands during sync; overlay only"
+                    );
+                    legacy_overlays
+                        .entry(cp.id.clone())
+                        .or_default()
+                        .extend(cp.models.iter().map(CatalogModel::to_spec));
+                    protected_runtime.insert(cp.id.clone());
+                    untracked.insert(cp.id.clone());
+                }
             }
             Some(_) => {
                 // Existing file or externally authored runtime provider: overlay
@@ -945,20 +973,58 @@ pub async fn sync_remote_catalog(
                     );
                     continue;
                 }
-                registry.set_runtime_provider(ConfigProvider {
-                    id: cp.id.clone(),
-                    display_name: cp.display_name.clone().unwrap_or_else(|| cp.id.clone()),
-                    transport: Transport {
-                        base_url: cp.base_url.clone(),
-                        format: WireFormat::OpenAi,
-                        headers: Vec::new(),
+                // Recheck after the DNS await, atomically with
+                // the install: an operator provider created (or
+                // the id disabled / file-declared) while DNS
+                // resolved must not be clobbered by this
+                // anonymous registration.
+                let installed = registry.set_runtime_provider_if(
+                    ConfigProvider {
+                        id: cp.id.clone(),
+                        display_name: cp.display_name.clone().unwrap_or_else(|| cp.id.clone()),
+                        transport: Transport {
+                            base_url: cp.base_url.clone(),
+                            format: WireFormat::OpenAi,
+                            headers: Vec::new(),
+                        },
+                        auth: Auth::None,
+                        models: dedupe_models(
+                            cp.models.iter().map(CatalogModel::to_spec).collect(),
+                        ),
+                        passthrough: true,
+                        key_pool: Arc::new(ProviderKeyPool::empty()),
                     },
-                    auth: Auth::None,
-                    models: dedupe_models(cp.models.iter().map(CatalogModel::to_spec).collect()),
-                    passthrough: true,
-                    key_pool: Arc::new(ProviderKeyPool::empty()),
-                });
-                current_legacy_runtime.insert(cp.id.clone());
+                    |current_registration, is_file, disabled| {
+                        current_registration.is_none() && !is_file && !disabled
+                    },
+                );
+                if installed {
+                    current_legacy_runtime.insert(cp.id.clone());
+                } else if registry.is_provider_disabled(&cp.id)
+                    && !registry.is_file_provider(&cp.id)
+                {
+                    tracing::info!(
+                        provider = %cp.id,
+                        "catalog provider skipped: disabled by operator during sync"
+                    );
+                    continue;
+                } else {
+                    // Operator/file provider appeared during the
+                    // await: overlay only, as if it had existed
+                    // at check time.
+                    legacy_overlays
+                        .entry(cp.id.clone())
+                        .or_default()
+                        .extend(cp.models.iter().map(CatalogModel::to_spec));
+                    protected_runtime.insert(cp.id.clone());
+                    if registry
+                        .runtime_provider(&cp.id)
+                        .as_deref()
+                        .is_some_and(|p| !is_anonymous_catalog_shape(p))
+                    {
+                        untracked.insert(cp.id.clone());
+                    }
+                }
             }
         }
         current.insert(cp.id.clone());
@@ -1153,10 +1219,50 @@ pub async fn sync_remote_catalog(
                     refreshed.display_name = name.clone();
                 }
                 refreshed.models = auto_specs();
-                daily_catalog.extend(refreshed.models.iter().map(|m| format!("{id}/{}", m.id)));
-                registry.set_runtime_provider(refreshed);
-                current.insert(id.clone());
-                current_catalog_runtime.insert(id);
+                let refreshed_models: Vec<String> = refreshed
+                    .models
+                    .iter()
+                    .map(|m| format!("{id}/{}", m.id))
+                    .collect();
+                // Conditional install (see legacy refresh): the
+                // owned registration must still be live after
+                // the DNS await.
+                let expected = runtime_existing.clone();
+                let installed = registry.set_runtime_provider_if(
+                    refreshed,
+                    |current_registration, is_file, disabled| {
+                        !is_file
+                            && !disabled
+                            && match (current_registration, expected.as_deref()) {
+                                (Some(cur), Some(exp)) => std::ptr::eq(cur, exp),
+                                _ => false,
+                            }
+                    },
+                );
+                if installed {
+                    daily_catalog.extend(refreshed_models);
+                    current.insert(id.clone());
+                    current_catalog_runtime.insert(id);
+                } else {
+                    tracing::info!(
+                        provider = %id,
+                        "providers_catalog refresh refused: registration changed hands during sync; overlay only"
+                    );
+                    catalog_overlays
+                        .entry(id.clone())
+                        .or_default()
+                        .extend(overlay_specs());
+                    current.insert(id.clone());
+                    protected_runtime.insert(id.clone());
+                    untracked.insert(id.clone());
+                    daily_catalog.extend(
+                        tracked
+                            .daily_catalog
+                            .iter()
+                            .filter(|c| c.starts_with(&format!("{id}/")))
+                            .cloned(),
+                    );
+                }
             }
             Some(_) if owned_anonymous => {
                 // Was auto-registered when it qualified; it no longer
@@ -1196,22 +1302,52 @@ pub async fn sync_remote_catalog(
                     continue;
                 }
                 let models = auto_specs();
-                daily_catalog.extend(models.iter().map(|m| format!("{id}/{}", m.id)));
-                registry.set_runtime_provider(ConfigProvider {
-                    id: id.clone(),
-                    display_name: entry.name.clone().unwrap_or_else(|| id.clone()),
-                    transport: Transport {
-                        base_url,
-                        format: WireFormat::OpenAi,
-                        headers: Vec::new(),
+                let model_ids: Vec<String> =
+                    models.iter().map(|m| format!("{id}/{}", m.id)).collect();
+                // Recheck after the DNS await (see legacy None).
+                let installed = registry.set_runtime_provider_if(
+                    ConfigProvider {
+                        id: id.clone(),
+                        display_name: entry.name.clone().unwrap_or_else(|| id.clone()),
+                        transport: Transport {
+                            base_url,
+                            format: WireFormat::OpenAi,
+                            headers: Vec::new(),
+                        },
+                        auth: Auth::None,
+                        models,
+                        passthrough: true,
+                        key_pool: Arc::new(ProviderKeyPool::empty()),
                     },
-                    auth: Auth::None,
-                    models,
-                    passthrough: true,
-                    key_pool: Arc::new(ProviderKeyPool::empty()),
-                });
-                current.insert(id.clone());
-                current_catalog_runtime.insert(id);
+                    |current_registration, is_file, disabled| {
+                        current_registration.is_none() && !is_file && !disabled
+                    },
+                );
+                if installed {
+                    daily_catalog.extend(model_ids);
+                    current.insert(id.clone());
+                    current_catalog_runtime.insert(id);
+                } else if registry.is_provider_disabled(&id) && !registry.is_file_provider(&id) {
+                    tracing::info!(
+                        provider = %id,
+                        "providers_catalog entry skipped: disabled by operator during sync"
+                    );
+                    continue;
+                } else {
+                    catalog_overlays
+                        .entry(id.clone())
+                        .or_default()
+                        .extend(overlay_specs());
+                    current.insert(id.clone());
+                    protected_runtime.insert(id.clone());
+                    if registry
+                        .runtime_provider(&id)
+                        .as_deref()
+                        .is_some_and(|p| !is_anonymous_catalog_shape(p))
+                    {
+                        untracked.insert(id);
+                    }
+                }
             }
             None => {
                 // Not qualifying and not configured: never register
@@ -1282,19 +1418,28 @@ pub async fn sync_remote_catalog(
             );
             continue;
         }
-        // Never overwrite a credentialed registration: the operator
-        // took this id over, the feed does not get it back.
-        if registry
-            .runtime_provider(&id)
-            .as_deref()
-            .is_some_and(|p| !is_anonymous_catalog_shape(p))
-        {
-            tracing::warn!(
-                provider = %id,
-                "catalog keyless endpoint skipped: id is owned by a credentialed runtime provider"
-            );
-            untracked.insert(id);
-            continue;
+        // Only manage a registration this collection owns in
+        // anonymous shape. Any other existing registration — the
+        // operator's, credentialed or not — is never overwritten
+        // or deregistered by the feed.
+        let keyless_owned = tracked.keyless_runtime.contains(&id);
+        if let Some(existing) = registry.runtime_provider(&id) {
+            if !(keyless_owned && is_anonymous_catalog_shape(&existing)) {
+                tracing::warn!(
+                    provider = %id,
+                    "catalog keyless endpoint skipped: id is owned by an operator runtime provider"
+                );
+                protected_runtime.insert(id.clone());
+                untracked.insert(id.clone());
+                daily_keyless.extend(
+                    tracked
+                        .daily_keyless
+                        .iter()
+                        .filter(|c| c.starts_with(&format!("{id}/")))
+                        .cloned(),
+                );
+                continue;
+            }
         }
         let base_url = normalize_radar_base_url(&endpoint.base_url);
         if !catalog_url_is_safe(&base_url).await {
@@ -1315,27 +1460,56 @@ pub async fn sync_remote_catalog(
         let models: Vec<ModelSpec> =
             dedupe_models(endpoint.models.iter().map(KeylessModel::to_spec).collect());
         used_radar_ids.insert(id.clone());
-        registry.set_runtime_provider(ConfigProvider {
-            id: id.clone(),
-            display_name: endpoint.name.clone(),
-            transport: Transport {
-                base_url,
-                format: WireFormat::OpenAi,
-                headers: Vec::new(),
+        // Recheck after the DNS await (see legacy None): install
+        // only while the id is still absent or still this
+        // collection's anonymous registration.
+        let installed = registry.set_runtime_provider_if(
+            ConfigProvider {
+                id: id.clone(),
+                display_name: endpoint.name.clone(),
+                transport: Transport {
+                    base_url,
+                    format: WireFormat::OpenAi,
+                    headers: Vec::new(),
+                },
+                auth: Auth::None,
+                models,
+                passthrough: true,
+                key_pool: Arc::new(ProviderKeyPool::empty()),
             },
-            auth: Auth::None,
-            models,
-            passthrough: true,
-            key_pool: Arc::new(ProviderKeyPool::empty()),
-        });
-        current.insert(id.clone());
-        current_keyless_runtime.insert(id.clone());
-        daily_keyless.extend(
-            endpoint
-                .models
-                .iter()
-                .map(|model| format!("{id}/{}", model.id())),
+            |current_registration, is_file, disabled| {
+                !is_file
+                    && !disabled
+                    && match current_registration {
+                        None => true,
+                        Some(p) => keyless_owned && is_anonymous_catalog_shape(p),
+                    }
+            },
         );
+        if installed {
+            current.insert(id.clone());
+            current_keyless_runtime.insert(id.clone());
+            daily_keyless.extend(
+                endpoint
+                    .models
+                    .iter()
+                    .map(|model| format!("{id}/{}", model.id())),
+            );
+        } else {
+            tracing::info!(
+                provider = %id,
+                "catalog keyless endpoint refused: id changed hands during sync"
+            );
+            protected_runtime.insert(id.clone());
+            untracked.insert(id.clone());
+            daily_keyless.extend(
+                tracked
+                    .daily_keyless
+                    .iter()
+                    .filter(|c| c.starts_with(&format!("{id}/")))
+                    .cloned(),
+            );
+        }
     }
     for name in &malformed_keyless {
         if let Some(slug) = radar_provider_slug(name) {
@@ -1430,7 +1604,12 @@ pub async fn sync_remote_catalog(
                     );
                     continue;
                 }
-                registry.remove_runtime_provider(id);
+                // Conditional removal: re-check shape under the
+                // removal lock so a takeover racing cleanup is
+                // never deleted.
+                registry.remove_runtime_provider_if(id, |current_registration| {
+                    current_registration.is_some_and(is_anonymous_catalog_shape)
+                });
             }
         }
         final_set
@@ -1565,15 +1744,27 @@ pub async fn sync_remote_catalog(
             // operator's chain forever.
             if tracked.daily_free_owned && existing_runtime.is_some() {
                 let _batch = registry.batch();
-                registry.remove_runtime_combo(DAILY_FREE_COMBO);
+                let expected = existing_runtime.clone();
+                registry.remove_runtime_combo_if(DAILY_FREE_COMBO, |current_combo, _is_file| {
+                    current_combo == expected.as_ref()
+                });
             }
             tracked.daily_free_owned = false;
             tracked.daily_free_written = None;
         } else {
             // Combo + alias publish in one rebuild.
             let _batch = registry.batch();
+            // Conditional publish: the ownership check above and
+            // this set are not atomic against an operator combo
+            // created in between, so the install re-checks that
+            // the runtime combo is still exactly the one checked
+            // (and no file combo appeared). The `free` alias is
+            // likewise installed only while still unset.
+            let expected = existing_runtime.clone();
             if chain.is_empty() {
-                registry.remove_runtime_combo(DAILY_FREE_COMBO);
+                registry.remove_runtime_combo_if(DAILY_FREE_COMBO, |current_combo, _is_file| {
+                    current_combo == expected.as_ref()
+                });
                 tracked.daily_free_owned = false;
                 tracked.daily_free_written = None;
             } else {
@@ -1583,11 +1774,21 @@ pub async fn sync_remote_catalog(
                     models: chain,
                     strategy: Default::default(),
                 };
-                registry.set_runtime_combo(combo.clone());
-                tracked.daily_free_owned = true;
-                tracked.daily_free_written = Some(combo);
-                if registry.get_alias(FREE_ALIAS).is_none() {
-                    registry.set_alias(FREE_ALIAS, DAILY_FREE_COMBO);
+                let installed = registry
+                    .set_runtime_combo_if(combo.clone(), |current_combo, is_file| {
+                        !is_file && current_combo == expected.as_ref()
+                    });
+                if installed {
+                    tracked.daily_free_owned = true;
+                    tracked.daily_free_written = Some(combo);
+                    registry.set_alias_if_absent(FREE_ALIAS, DAILY_FREE_COMBO);
+                } else {
+                    tracing::info!(
+                        combo = DAILY_FREE_COMBO,
+                        "operator combo took over daily-free during sync; catalog ownership ended"
+                    );
+                    tracked.daily_free_owned = false;
+                    tracked.daily_free_written = None;
                 }
             }
         }

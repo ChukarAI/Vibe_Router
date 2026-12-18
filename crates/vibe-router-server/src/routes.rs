@@ -260,8 +260,15 @@ pub async fn chat_completions(
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
+    // `_vibe_retry` is a router-internal marker set only from
+    // the retry headers. A client-supplied body field must not
+    // rotate candidates: the rotated fallback's answer would
+    // then be cached under the normal key (fell_back_past == 0
+    // for the rotated-first candidate).
     if is_retry {
         routed_body["_vibe_retry"] = Value::Bool(true);
+    } else if let Some(obj) = routed_body.as_object_mut() {
+        obj.remove("_vibe_retry");
     }
 
     // Cache lookup keyed by the full response-shaping surface of the request.
@@ -270,6 +277,9 @@ pub async fn chat_completions(
 
     // Keyed on the effective model, not the requested name:
     // retargeting an alias must not replay the old target's answer.
+    // Purge generation at request start: the completion put is
+    // discarded if a purge lands while routing.
+    let cache_generation = state.cache.generation();
     let cache_key = if !streaming && state.cache_enabled() && !is_retry {
         Some(vibe_router_cache::compute_request_cache_key(
             &effective_model,
@@ -361,7 +371,12 @@ pub async fn chat_completions(
                 // the fallback after the primary recovers.
                 if routed.fell_back_past == 0 {
                     if let Some(key) = &cache_key {
-                        state.cache.put(key.clone(), resp_body.clone(), Some(usage));
+                        state.cache.put_if_generation(
+                            cache_generation,
+                            key.clone(),
+                            resp_body.clone(),
+                            Some(usage),
+                        );
                     }
                 }
                 let rec = record_for(
@@ -430,9 +445,12 @@ pub async fn chat_completions(
                         && !outcome.recording_truncated
                         && !outcome.recorded_frames.is_empty()
                     {
-                        state2
-                            .cache
-                            .put_stream(key, outcome.recorded_frames, Some(outcome.usage));
+                        state2.cache.put_stream_if_generation(
+                            cache_generation,
+                            key,
+                            outcome.recorded_frames,
+                            Some(outcome.usage),
+                        );
                     }
                 }
                 let mut candidate_rec = Candidate::direct(&served_model);
@@ -542,8 +560,15 @@ pub async fn anthropic_messages(
             .map(|s| s.contains("no-cache") || s.contains("no-store"))
             .unwrap_or(false);
 
+    // `_vibe_retry` is a router-internal marker set only from
+    // the retry headers. A client-supplied body field must not
+    // rotate candidates: the rotated fallback's answer would
+    // then be cached under the normal key (fell_back_past == 0
+    // for the rotated-first candidate).
     if is_retry {
         routed_body["_vibe_retry"] = Value::Bool(true);
+    } else if let Some(obj) = routed_body.as_object_mut() {
+        obj.remove("_vibe_retry");
     }
 
     let role = headers
@@ -551,6 +576,7 @@ pub async fn anthropic_messages(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
+    let cache_generation = state.cache.generation();
     let cache_key = if !streaming && state.cache_enabled() && !is_retry {
         Some(vibe_router_cache::compute_request_cache_key(
             &effective_model,
@@ -598,9 +624,12 @@ pub async fn anthropic_messages(
                     // the OpenAI path).
                     if routed.fell_back_past == 0 {
                         if let Some(key) = &cache_key {
-                            state
-                                .cache
-                                .put(key.clone(), final_openai.clone(), Some(usage));
+                            state.cache.put_if_generation(
+                                cache_generation,
+                                key.clone(),
+                                final_openai.clone(),
+                                Some(usage),
+                            );
                         }
                     }
                     let rec = record_for(
@@ -1542,6 +1571,17 @@ pub async fn api_provider_create(
         return bad_request(&e);
     }
 
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
+    // Re-check under the mutation lock: the enabled-preservation
+    // read, persist, and publish below are one atomic unit
+    // against other admin mutations.
+    if state.registry.is_file_provider(&id) {
+        return file_managed_error(format!(
+            "provider `{id}` is declared in the config file and cannot be overridden at runtime"
+        ));
+    }
     let rp = vibe_router_storage::RuntimeProvider {
         id: id.clone(),
         display_name: input.display_name.clone(),
@@ -1638,6 +1678,9 @@ pub async fn api_provider_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
     if state.registry.is_file_provider(&id) && !state.registry.runtime_provider_ids().contains(&id)
     {
         return file_managed_error(format!(
@@ -1738,6 +1781,9 @@ pub async fn api_combo_create(
     if input.models.is_empty() {
         return bad_request("a combo needs at least one model");
     }
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
     let registry = state.registry.clone();
     // Members must be concrete provider/model ids: a combo,
     // alias, or self reference used to pass via resolve() and
@@ -1779,6 +1825,9 @@ pub async fn api_combo_delete(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Response {
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
     if state.registry.is_file_combo(&name) && !state.registry.runtime_combo_names().contains(&name)
     {
         return file_managed_error(format!(
@@ -1952,8 +2001,12 @@ pub async fn api_alias_create(
     if alias.contains('/') {
         return bad_request("alias names cannot contain `/`");
     }
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
     // No shadowing a combo name, no cycles (constructible by
-    // update before this check existed).
+    // update before this check existed, or by two racing
+    // creates without the mutation lock).
     if let Err(e) = state.registry.validate_alias(&alias, &target) {
         return bad_request(&e);
     }
@@ -1981,6 +2034,9 @@ pub async fn api_alias_delete(
     State(state): State<Arc<AppState>>,
     Path(alias): Path<String>,
 ) -> Response {
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
     if let Err(e) = state.backend.delete_alias(&alias).await {
         return persistence_error(&e.to_string());
     }
@@ -2049,6 +2105,9 @@ pub async fn api_proxy_create(
         enabled: input.enabled,
         weight: input.weight.max(1),
     };
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
     let record = crate::state::proxy_record_from_entry(&proxy);
     if let Err(e) = state.backend.save_proxy(&record).await {
         return persistence_error(&e.to_string());
@@ -2064,6 +2123,9 @@ pub async fn api_proxy_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
+    // Serialize admin mutations across validate+persist+publish
+    // (see AppState::admin_mutations).
+    let _mutation = state.admin_mutations.lock().await;
     if let Err(e) = state.backend.delete_proxy(&id).await {
         return persistence_error(&e.to_string());
     }
