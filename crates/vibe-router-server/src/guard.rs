@@ -88,10 +88,9 @@ pub(crate) fn admin_auth_failure(
 
     // Admin keys (`server.admin_keys`) when configured; otherwise the
     // inference keys, so the single-key dashboard keeps working.
-    let authorized = match &*state.admin_auth.lock() {
-        Some(admin) => admin.verify(presented),
-        None => state.auth.lock().verify(presented),
-    };
+    // One auth-pair snapshot: a reload cannot pair new inference
+    // keys with the previous config's absent admin keys here.
+    let authorized = state.verify_admin_auth(presented);
     if !authorized {
         // Counted + throttled-warned like every other surface
         // (never the presented key). The CSRF rejection below
@@ -192,14 +191,14 @@ fn host_guard_failure(state: &Arc<AppState>, req: &Request) -> Option<Response> 
     if !bind_is_loopback(&state.bind_addr) {
         return None;
     }
-    let inference_open = !state.auth.lock().enabled();
-    if !inference_open {
+    let (inference_keyed, admin_keyed) = state.auth_flags();
+    if inference_keyed {
         // Inference keyed: /v1/* and the dashboard are behind
         // the key, and /api/* falls back to it when no admin
         // keys are set. Nothing unauthenticated to rebind to.
         return None;
     }
-    if surface_of(req.uri().path()) == Surface::Admin && state.admin_auth.lock().is_some() {
+    if surface_of(req.uri().path()) == Surface::Admin && admin_keyed {
         // Keyed admin surface: the admin key is the boundary.
         return None;
     }

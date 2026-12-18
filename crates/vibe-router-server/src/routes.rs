@@ -1982,7 +1982,7 @@ pub(crate) fn check_auth(
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
     let presented = presented_key(headers);
-    if state.auth.lock().verify(presented) {
+    if state.verify_inference_auth(presented) {
         None
     } else {
         state.note_failed_auth("inference");
@@ -2015,13 +2015,9 @@ pub(crate) fn check_auth_readonly_surface(
     admin_surface: bool,
 ) -> Option<Response> {
     let presented = presented_key(headers);
-    if state.auth.lock().verify(presented) {
+    // Either key set, from one auth-pair snapshot.
+    if state.verify_readonly_auth(presented) {
         return None;
-    }
-    if let Some(admin) = &*state.admin_auth.lock() {
-        if admin.verify(presented) {
-            return None;
-        }
     }
     // Counted once, only on the final verdict: an admin key
     // failing the inference check above is a success, not a
@@ -2048,7 +2044,7 @@ pub(crate) fn check_auth_anthropic(
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
     let presented = presented_key(headers);
-    if state.auth.lock().verify(presented) {
+    if state.verify_inference_auth(presented) {
         None
     } else {
         state.note_failed_auth("anthropic");
@@ -2666,8 +2662,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     // `auth_required` describes this admin surface: with distinct
     // admin keys configured it is true even when inference is open.
     // The explicit additive fields say which surface is which.
-    let inference_auth_required = state.auth.lock().enabled();
-    let admin_keys_configured = state.admin_auth.lock().is_some();
+    let (inference_auth_required, admin_keys_configured) = state.auth_flags();
     let admin_auth_required = admin_keys_configured || inference_auth_required;
     let registry = state.registry.clone();
     let (concurrency_limit, concurrency_in_flight, concurrency_rejected) =

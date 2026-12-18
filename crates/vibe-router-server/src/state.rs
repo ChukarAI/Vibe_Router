@@ -49,13 +49,25 @@ pub struct AppState {
     pub backend: Arc<dyn StorageBackend>,
     /// The concrete single owner, for snapshot/flush and path access.
     pub sqlite: Arc<SqliteStore>,
-    /// Auth may be re-resolved from a reloaded config.
-    pub auth: Mutex<Auth>,
-    /// Admin key set for `/api/*` (`server.admin_keys` /
-    /// `server.admin_key_env`). `None` means no admin keys are configured
-    /// and admin routes fall back to the inference keys (with a startup
-    /// warning), preserving the single-key dashboard setup.
-    pub admin_auth: Mutex<Option<Auth>>,
+    /// Inference and admin auth as one pair behind one lock,
+    /// re-resolved together from a reloaded config. They were
+    /// two locks swapped in sequence, so a request landing
+    /// between the assignments paired the new inference keys
+    /// with the previous config's admin keys — when the previous
+    /// config had no admin keys, the fallback briefly granted
+    /// `/api/*` admin access to a new inference-only key. Every
+    /// reader goes through the `*_auth*` accessors, which take
+    /// this one lock, so a verdict always comes from a single
+    /// config's pair.
+    auth_pair: Mutex<AuthPair>,
+    /// Serializes [`AppState::refresh_declared_rates`] across
+    /// list + build + set. Without it, concurrent refreshers
+    /// (config reload, admin provider create/delete, catalog
+    /// sync, discovery) could interleave so a refresh that
+    /// listed before a provider was deleted set its stale map
+    /// after the delete's own refresh, resurrecting the deleted
+    /// provider's prices until the next refresh.
+    declared_rates_refresh: Mutex<()>,
     /// `host:port` the server is (or will be) bound to, for display.
     pub bind_addr: String,
     pub config_path: Option<String>,
@@ -872,6 +884,19 @@ fn utc_day_start(unix_secs: i64) -> i64 {
     unix_secs - unix_secs.rem_euclid(86_400)
 }
 
+/// The inference/admin auth pair from one config, swapped as a
+/// unit on reload (see `AppState::auth_pair`).
+struct AuthPair {
+    /// Inference key set (`server.api_keys` / `server.api_key_env`).
+    inference: Auth,
+    /// Admin key set for `/api/*` (`server.admin_keys` /
+    /// `server.admin_key_env`). `None` means no admin keys are
+    /// configured and admin routes fall back to the inference
+    /// keys (with a startup warning), preserving the single-key
+    /// dashboard setup.
+    admin: Option<Auth>,
+}
+
 /// Client-facing API key checking.
 #[derive(Debug, Clone)]
 pub enum Auth {
@@ -1093,8 +1118,11 @@ impl AppState {
             store,
             backend,
             sqlite,
-            auth: Mutex::new(auth),
-            admin_auth: Mutex::new(admin_auth),
+            auth_pair: Mutex::new(AuthPair {
+                inference: auth,
+                admin: admin_auth,
+            }),
+            declared_rates_refresh: Mutex::new(()),
             bind_addr: cfg.bind_addr(),
             config_path: None,
             roles: RwLock::new(cfg.roles.clone()),
@@ -1203,6 +1231,51 @@ impl AppState {
         self.router.read().clone()
     }
 
+    /// Whether inference keys are configured. Read from the same
+    /// auth-pair snapshot every other auth verdict uses, so a
+    /// reload can never pair one config's inference keys with
+    /// another config's admin keys.
+    pub fn inference_auth_enabled(&self) -> bool {
+        self.auth_pair.lock().inference.enabled()
+    }
+
+    /// `(inference keys configured, admin keys configured)` from
+    /// one auth-pair snapshot.
+    pub fn auth_flags(&self) -> (bool, bool) {
+        let pair = self.auth_pair.lock();
+        (pair.inference.enabled(), pair.admin.is_some())
+    }
+
+    /// Inference-surface verdict for a presented key.
+    pub fn verify_inference_auth(&self, presented: Option<&str>) -> bool {
+        self.auth_pair.lock().inference.verify(presented)
+    }
+
+    /// Admin-surface verdict: the admin keys when configured,
+    /// otherwise the inference keys (the single-key dashboard
+    /// fallback). Both halves come from one auth-pair snapshot —
+    /// pairing a new inference key set with the previous
+    /// config's absent admin keys would briefly grant admin
+    /// access to an inference-only key.
+    pub fn verify_admin_auth(&self, presented: Option<&str>) -> bool {
+        let pair = self.auth_pair.lock();
+        match &pair.admin {
+            Some(admin) => admin.verify(presented),
+            None => pair.inference.verify(presented),
+        }
+    }
+
+    /// Read-only-surface verdict: either key set, from one
+    /// auth-pair snapshot.
+    pub fn verify_readonly_auth(&self, presented: Option<&str>) -> bool {
+        let pair = self.auth_pair.lock();
+        pair.inference.verify(presented)
+            || pair
+                .admin
+                .as_ref()
+                .is_some_and(|admin| admin.verify(presented))
+    }
+
     pub fn allow_local_upstreams(&self) -> bool {
         self.allow_local_upstreams.load(Ordering::Relaxed)
     }
@@ -1272,6 +1345,11 @@ impl AppState {
     /// Called on build, on config reload, after a catalog sync or
     /// discovery reconcile, and after runtime provider edits.
     pub fn refresh_declared_rates(&self) {
+        // List + build + set under one lock (see the field
+        // docs): the last refresher to run lists a registry at
+        // least as new as every completed refresh's mutation,
+        // so no stale map can land after a fresher one.
+        let _serialized = self.declared_rates_refresh.lock();
         let mut declared: HashMap<String, Rates> = HashMap::new();
         for info in self.registry.list() {
             if info.owned_by == "combo" || info.owned_by == "alias" {
@@ -1603,8 +1681,7 @@ impl AppState {
         // effect. Lesser downgrades (loopback open, admin fallback
         // onto still-keyed inference) apply with a loud warning.
         {
-            let old_auth_enabled = self.auth.lock().enabled();
-            let old_admin_keyed = self.admin_auth.lock().is_some();
+            let (old_auth_enabled, old_admin_keyed) = self.auth_flags();
             let inference_opens = old_auth_enabled && !auth.enabled();
             let admin_falls_back = old_admin_keyed && admin_auth.is_none();
             let admin_opens = admin_falls_back && !auth.enabled();
@@ -1648,8 +1725,12 @@ impl AppState {
         self.restart_only.warn_if_changed(cfg, &self.bind_addr);
 
         // Everything below is infallible.
-        *self.auth.lock() = auth;
-        *self.admin_auth.lock() = admin_auth;
+        // One lock, one assignment: no request can observe the
+        // new inference keys paired with the old admin keys.
+        *self.auth_pair.lock() = AuthPair {
+            inference: auth,
+            admin: admin_auth,
+        };
         apply_rate_limits(&self.health, cfg);
         *self.roles.write() = cfg.roles.clone();
         self.allow_local_upstreams
@@ -3444,8 +3525,8 @@ mod tests {
         let open = keyed_cfg("0.0.0.0");
         let err = state.swap_config(&open).expect_err("downgrade refused");
         assert!(err.contains("open"), "{err}");
-        assert!(state.auth.lock().enabled(), "old keys still live");
-        assert!(state.auth.lock().verify(Some("sk-live")));
+        assert!(state.inference_auth_enabled(), "old keys still live");
+        assert!(state.verify_inference_auth(Some("sk-live")));
     }
 
     #[tokio::test]
@@ -3458,7 +3539,7 @@ mod tests {
         state
             .swap_config(&keyed_cfg("127.0.0.1"))
             .expect("loopback downgrade allowed (warned)");
-        assert!(!state.auth.lock().enabled());
+        assert!(!state.inference_auth_enabled());
     }
 
     #[tokio::test]
@@ -3476,7 +3557,7 @@ mod tests {
         let mut fallback = keyed_cfg("0.0.0.0");
         fallback.server.api_keys = vec!["sk-infer".into()];
         state.swap_config(&fallback).expect("fallback allowed");
-        assert!(state.admin_auth.lock().is_none());
+        assert!(!state.auth_flags().1, "admin keys fell back");
 
         let mut c = keyed_cfg("0.0.0.0");
         c.server.admin_keys = vec!["sk-admin".into()];
@@ -3487,6 +3568,157 @@ mod tests {
             .swap_config(&keyed_cfg("0.0.0.0"))
             .expect_err("admin-to-open refused");
         assert!(err.contains("open"), "{err}");
-        assert!(state.admin_auth.lock().is_some(), "old admin keys live");
+        assert!(state.auth_flags().1, "old admin keys live");
+    }
+
+    #[tokio::test]
+    async fn auth_pair_swaps_atomically_under_concurrent_reload() {
+        // Config A separates the surfaces (infer-a / admin-a);
+        // config B has only infer-b, so admin falls back to it.
+        // `infer-a` is admin-authorized in NEITHER steady state.
+        // If a reload ever pairs A's inference keys with B's
+        // absent admin keys, infer-a briefly gains admin access
+        // through the fallback — hammer the admin verdict while
+        // toggling the reload and require it never does.
+        let mut a = keyed_cfg("127.0.0.1");
+        a.server.api_keys = vec!["infer-a".into()];
+        a.server.admin_keys = vec!["admin-a".into()];
+        let mut b = keyed_cfg("127.0.0.1");
+        b.server.api_keys = vec!["infer-b".into()];
+        let state = Arc::new(
+            AppState::build(&b, Some(RuntimeProfile::Vps))
+                .await
+                .unwrap(),
+        );
+        assert!(!state.verify_admin_auth(Some("infer-a")));
+        assert!(state.verify_admin_auth(Some("infer-b")), "fallback");
+        state.swap_config(&a).unwrap();
+        assert!(!state.verify_admin_auth(Some("infer-a")));
+        assert!(state.verify_admin_auth(Some("admin-a")));
+        assert!(state.verify_inference_auth(Some("infer-a")));
+        state.swap_config(&b).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let violated = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let state = state.clone();
+                let stop = stop.clone();
+                let violated = violated.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if state.verify_admin_auth(Some("infer-a")) {
+                            violated.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..200 {
+            state.swap_config(&a).unwrap();
+            state.swap_config(&b).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert!(
+            !violated.load(Ordering::Relaxed),
+            "inference-only key was admin-authorized during a reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_declared_rates_refresh_cannot_resurrect_deleted_providers() {
+        // A refresh lists the registry, builds the rates map, then
+        // sets it. Racing a delete-everything + refresh, a refresh
+        // that listed before the deletion must not set its stale
+        // map afterwards and resurrect the deleted providers'
+        // prices. Many priced models widen the list+build window
+        // so the race is actually exercised; the final map must
+        // be empty whichever refresh runs first.
+        const PROVIDERS: usize = 64;
+        const MODELS: usize = 1_000;
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        let state = Arc::new(
+            AppState::build(&c, Some(RuntimeProfile::Vps))
+                .await
+                .unwrap(),
+        );
+        {
+            let _batch = state.registry.batch();
+            for p in 0..PROVIDERS {
+                let rp = vibe_router_storage::RuntimeProvider {
+                    id: format!("priced-{p}"),
+                    display_name: None,
+                    base_url: "https://93.184.216.40/v1/chat/completions".into(),
+                    format: None,
+                    auth_scheme: None,
+                    auth_secret: None,
+                    api_keys: Vec::new(),
+                    key_strategy: None,
+                    headers: Vec::new(),
+                    models: (0..MODELS)
+                        .map(|m| vibe_router_storage::RuntimeModel {
+                            id: format!("m{p}-{m}"),
+                            name: None,
+                            context: None,
+                            max_output: None,
+                            effort_levels: None,
+                            supports_tools: None,
+                            supports_vision: None,
+                            free: None,
+                            price_micros: Some(vibe_router_storage::PriceMicros {
+                                prompt: 100,
+                                completion: 200,
+                            }),
+                            tier: None,
+                            quality_score: None,
+                            quality_source: None,
+                        })
+                        .collect(),
+                    passthrough: false,
+                    enabled: Some(true),
+                    last_health_check: None,
+                };
+                state
+                    .registry
+                    .set_runtime_provider(vibe_router_providers::build_provider(
+                        &provider_from_runtime(&rp),
+                    ));
+            }
+        }
+        state.refresh_declared_rates();
+        assert_eq!(
+            state.sqlite.declared_rates_snapshot().len(),
+            PROVIDERS * MODELS
+        );
+
+        let refresher_state = state.clone();
+        let refresher = std::thread::spawn(move || {
+            refresher_state.refresh_declared_rates();
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        {
+            let _batch = state.registry.batch();
+            for p in 0..PROVIDERS {
+                state
+                    .registry
+                    .remove_runtime_provider(&format!("priced-{p}"));
+            }
+        }
+        state.refresh_declared_rates();
+        refresher.join().unwrap();
+        let snapshot = state.sqlite.declared_rates_snapshot();
+        assert!(
+            snapshot.is_empty(),
+            "deleted providers' prices resurrected: {} entries",
+            snapshot.len()
+        );
     }
 }

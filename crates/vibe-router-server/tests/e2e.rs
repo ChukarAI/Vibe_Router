@@ -4798,13 +4798,11 @@ async fn rejected_swap_config_leaves_every_component_untouched() {
 
     // Nothing moved: old keys still verify, new ones do not, and
     // registry / roles / budget / cache are exactly as before.
-    assert!(state.auth.lock().verify(Some("old-key")));
-    assert!(!state.auth.lock().verify(Some("new-key")));
-    {
-        let admin = state.admin_auth.lock();
-        assert!(admin.as_ref().unwrap().verify(Some("old-admin")));
-        assert!(!admin.as_ref().unwrap().verify(Some("new-admin")));
-    }
+    assert!(state.verify_inference_auth(Some("old-key")));
+    assert!(!state.verify_inference_auth(Some("new-key")));
+    assert!(state.auth_flags().1, "admin keys configured");
+    assert!(state.verify_admin_auth(Some("old-admin")));
+    assert!(!state.verify_admin_auth(Some("new-admin")));
     assert_eq!(
         state
             .roles
@@ -4837,13 +4835,11 @@ async fn rejected_swap_config_leaves_every_component_untouched() {
     cfg3.server.admin_key_env = vec![];
     cfg3.server.admin_keys = vec!["new-admin".into()];
     state.swap_config(&cfg3).expect("swap ok");
-    assert!(!state.auth.lock().verify(Some("old-key")));
-    assert!(state.auth.lock().verify(Some("new-key")));
-    {
-        let admin = state.admin_auth.lock();
-        assert!(admin.as_ref().unwrap().verify(Some("new-admin")));
-        assert!(!admin.as_ref().unwrap().verify(Some("old-admin")));
-    }
+    assert!(!state.verify_inference_auth(Some("old-key")));
+    assert!(state.verify_inference_auth(Some("new-key")));
+    assert!(state.auth_flags().1, "admin keys configured");
+    assert!(state.verify_admin_auth(Some("new-admin")));
+    assert!(!state.verify_admin_auth(Some("old-admin")));
     assert_eq!(
         state
             .roles

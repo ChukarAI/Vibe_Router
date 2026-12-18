@@ -85,7 +85,7 @@ pub async fn serve(
     (std::net::SocketAddr, tokio::task::JoinHandle<()>),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    if !state.auth.lock().enabled() {
+    if !state.inference_auth_enabled() {
         // Open mode on anything but loopback is a live footgun: anyone on
         // the network can spend inference quota. Say so loudly at startup.
         let host = bind.split(':').next().unwrap_or("");

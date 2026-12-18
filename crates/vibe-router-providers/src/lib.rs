@@ -263,17 +263,18 @@ impl Registry {
 
     fn load(&self, cfg: &AppConfig) {
         // Key-pool state survives a reload when the provider's
-        // declared key set is unchanged: rebuilding fresh pools
-        // on every TOML touch forgot auth retirements and 429
+        // pool identity is unchanged: rebuilding fresh pools on
+        // every TOML touch forgot auth retirements and 429
         // backoff, so dead keys were retried after any edit.
-        // A changed key set (or strategy) gets a fresh pool —
-        // slot indices/cooldowns no longer refer to the same keys.
+        // A changed identity gets a fresh pool — slot
+        // indices/cooldowns no longer refer to the same keys
+        // presented the same way to the same endpoint.
         let previous = self.inner.read().file_providers.clone();
         let mut file_providers = HashMap::new();
         for p in &cfg.providers {
             let mut provider = build_provider(p);
             if let Some(old) = previous.get(&provider.id) {
-                if same_declared_keys(old, &provider) {
+                if same_pool_identity(old, &provider) {
                     provider.key_pool = old.key_pool.clone();
                     provider.key_pool.set_auth_cooldown(auth_cooldown_of(p));
                 }
@@ -1273,15 +1274,19 @@ fn combo_all(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     (any && all_known_true).then_some(true)
 }
 
-/// True when two builds of a provider declare the same keys in
-/// the same order with the same strategy, so the existing pool's
-/// per-slot state still refers to the same keys.
-fn same_declared_keys(old: &ConfigProvider, new: &ConfigProvider) -> bool {
-    match (old.auth.key_pool(), new.auth.key_pool()) {
-        (Some(a), Some(b)) => a.keys == b.keys && a.strategy == b.strategy,
-        (None, None) => true,
-        _ => false,
-    }
+/// True when two builds of a provider share a key-pool
+/// identity, so the existing pool's per-slot state still refers
+/// to the same keys presented the same way to the same
+/// endpoint: identical transport (`base_url`, wire format,
+/// static headers) and identical auth (scheme, header name,
+/// keys in the same order, strategy — `Auth` equality covers
+/// all four). Keys alone are not identity: the same key
+/// retired at one endpoint, or presented under a different
+/// header, may be perfectly healthy at the new one, and
+/// carrying its retirement/cooldown over would keep it benched
+/// for a fault that was never its own.
+fn same_pool_identity(old: &ConfigProvider, new: &ConfigProvider) -> bool {
+    old.transport == new.transport && old.auth == new.auth
 }
 
 /// The configured auth-fault cooldown, defaulting when unset. A
@@ -2412,7 +2417,7 @@ mod tests {
         // retried. Same declared keys => same pool Arc.
         let mut p = provider("a", vec!["x"], false);
         p.api_keys = vec!["env:A_KEY_2".into()];
-        let c = cfg(vec![p], vec![]);
+        let c = cfg(vec![p.clone()], vec![]);
         let r = Registry::from_config(&c);
         let pool_before = r.provider("a").unwrap().key_pool.clone();
         assert_eq!(pool_before.total_keys(), 2);
@@ -2427,13 +2432,62 @@ mod tests {
         );
         assert_eq!(pool_after.healthy_keys(), 1, "retirement survives reload");
 
+        // Same keys under a different pool identity are not the
+        // same pool: a key retired at the old endpoint (wrong
+        // account/tenant there) must not stay retired when the
+        // provider moves. Identity is the whole transport plus
+        // how the keys are presented — base_url, wire format,
+        // static headers, auth scheme/header name. Each variant
+        // differs from the base in exactly one of those; moving
+        // back to the base is likewise an identity change.
+        let mut moved_url = p.clone();
+        moved_url.base_url = "https://api.other.test/v1/chat/completions".into();
+        let mut moved_format = p.clone();
+        moved_format.format.0 = "anthropic".into();
+        let mut moved_headers = p.clone();
+        moved_headers.headers = vec![("x-tenant".into(), "other".into())];
+        let mut moved_auth = p.clone();
+        moved_auth.auth.scheme = vibe_router_config::AuthScheme::Custom {
+            header_name: "x-api-key".into(),
+        };
+        let mut current = pool_after;
+        for (what, variant) in [
+            ("base_url", moved_url),
+            ("wire format", moved_format),
+            ("headers", moved_headers),
+            ("auth scheme/header", moved_auth),
+        ] {
+            r.reload(&cfg(vec![variant], vec![]));
+            let fresh = r.provider("a").unwrap().key_pool.clone();
+            assert!(
+                !Arc::ptr_eq(&current, &fresh),
+                "changed {what} must not carry the pool over"
+            );
+            assert_eq!(
+                fresh.healthy_keys(),
+                2,
+                "changed {what}: fresh pool, all keys healthy"
+            );
+            fresh.mark_auth_fault(0);
+            assert_eq!(fresh.healthy_keys(), 1);
+            r.reload(&c);
+            current = r.provider("a").unwrap().key_pool.clone();
+            assert!(
+                !Arc::ptr_eq(&fresh, &current),
+                "moving back from changed {what} must not carry the pool over"
+            );
+            assert_eq!(current.healthy_keys(), 2);
+            current.mark_auth_fault(0);
+            assert_eq!(current.healthy_keys(), 1);
+        }
+
         // Changed key set => fresh pool, no stale slot state.
         let mut p2 = provider("a", vec!["x"], false);
         p2.api_keys = vec!["env:A_KEY_3".into()];
         let c2 = cfg(vec![p2], vec![]);
         r.reload(&c2);
         let pool_fresh = r.provider("a").unwrap().key_pool.clone();
-        assert!(!Arc::ptr_eq(&pool_before, &pool_fresh));
+        assert!(!Arc::ptr_eq(&current, &pool_fresh));
         assert_eq!(pool_fresh.healthy_keys(), 2, "fresh pool, all keys healthy");
     }
 

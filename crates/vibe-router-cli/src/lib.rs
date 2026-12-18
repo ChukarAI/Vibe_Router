@@ -1021,7 +1021,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 format!("Endpoint:  http://{bound}/v1"),
                 format!("Claude:    http://{bound}/v1/messages"),
                 format!("Dashboard: http://{bound}/"),
-                if state.auth.lock().enabled() {
+                if state.inference_auth_enabled() {
                     "Auth:      API Key required".to_string()
                 } else {
                     "Auth:      Open (no API key required)".to_string()
