@@ -427,7 +427,19 @@ pub async fn chat_completions(
     // Absent the config, this is exactly the old await.
     let routed = if streaming {
         match state.stream_early_commit() {
-            Some(grace) => match race_route(router, routed_body, grace).await {
+            Some(grace) => match race_route(
+                router,
+                routed_body,
+                grace,
+                DisconnectBooking {
+                    state: state.clone(),
+                    requested_model: requested_model.clone(),
+                    role: role.clone(),
+                    started,
+                },
+            )
+            .await
+            {
                 Ok(routed) => routed,
                 Err(task) => {
                     return openai_committed_stream(
@@ -735,7 +747,19 @@ pub async fn anthropic_messages(
     state.refresh_budget().await;
     let routed = if streaming {
         match state.stream_early_commit() {
-            Some(grace) => match race_route(router, routed_body, grace).await {
+            Some(grace) => match race_route(
+                router,
+                routed_body,
+                grace,
+                DisconnectBooking {
+                    state: state.clone(),
+                    requested_model: requested_model.clone(),
+                    role: role.clone(),
+                    started,
+                },
+            )
+            .await
+            {
                 Ok(routed) => routed,
                 Err(task) => {
                     return anthropic_committed_stream(state, task, requested_model, role, started)
@@ -885,24 +909,86 @@ pub async fn anthropic_messages(
 type RouteTask =
     tokio::task::JoinHandle<vibe_router_core::RouterResult<vibe_router_routing::Routed>>;
 
+/// What to book when the client disconnects during the
+/// early-commit grace: the same 499 row a disconnect during
+/// committed silence books.
+struct DisconnectBooking {
+    state: Arc<AppState>,
+    requested_model: String,
+    role: Option<String>,
+    started: Instant,
+}
+
+/// Abort-on-drop owner of the spawned route task.
+///
+/// Dropping a bare `JoinHandle` *detaches* the task: a client
+/// disconnect during the grace period (the handler future is
+/// cancelled, dropping `race_route`) used to leave routing
+/// running to completion for a client that was gone — spending
+/// upstream quota, booking nothing. This guard aborts the task
+/// on drop and books the 499 row. Both normal exits disarm it:
+/// routing resolved inside the grace (ordinary path books its
+/// own row), or the grace expired and the committed-stream
+/// path took ownership (it books its own 499 on disconnect).
+struct RouteTaskGuard {
+    task: Option<RouteTask>,
+    booking: Option<DisconnectBooking>,
+}
+
+impl Drop for RouteTaskGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            if let Some(booking) = self.booking.take() {
+                // The handler future is being cancelled; book
+                // from a detached task on the same runtime.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        record_committed_disconnect(
+                            &booking.state,
+                            &booking.requested_model,
+                            booking.role,
+                            booking.started,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Race `route()` against the early-commit grace period. Routing
 /// runs in a spawned task either way (only when the operator
 /// opted in): completing inside the grace returns the result for
 /// the ordinary path — real status, real envelope, telemetry
 /// headers — while the timer firing hands the still-running task
-/// to the committed-stream path.
+/// to the committed-stream path. A disconnect during the grace
+/// cancels this future; the guard then aborts routing and books
+/// 499 instead of detaching it.
 async fn race_route(
     router: Arc<crate::state::AppRouter>,
     body: Value,
     grace: std::time::Duration,
+    booking: DisconnectBooking,
 ) -> Result<vibe_router_core::RouterResult<vibe_router_routing::Routed>, RouteTask> {
-    let mut task = tokio::spawn(async move { router.route(body).await });
+    let mut guard = RouteTaskGuard {
+        task: Some(tokio::spawn(async move { router.route(body).await })),
+        booking: Some(booking),
+    };
     tokio::select! {
         biased;
-        joined = &mut task => Ok(joined.unwrap_or_else(|_| {
-            Err(RouterError::Internal("routing task failed".into()))
-        })),
-        _ = tokio::time::sleep(grace) => Err(task),
+        joined = guard.task.as_mut().expect("task present until disarmed") => {
+            guard.task = None;
+            guard.booking = None;
+            Ok(joined.unwrap_or_else(|_| {
+                Err(RouterError::Internal("routing task failed".into()))
+            }))
+        },
+        _ = tokio::time::sleep(grace) => {
+            guard.booking = None;
+            Err(guard.task.take().expect("task present until disarmed"))
+        },
     }
 }
 
@@ -4143,5 +4229,48 @@ mod batch3_tests {
         assert_eq!(resp.headers()["x-accel-buffering"], "no");
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache");
         assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
+    }
+}
+
+#[cfg(test)]
+mod early_commit_guard_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn dropping_the_guard_aborts_the_route_task() {
+        // Regression: dropping a bare JoinHandle detaches the
+        // task, so a disconnect during the grace left routing
+        // running for a gone client. The guard must abort it.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = dropped.clone();
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let task: RouteTask = tokio::spawn(async move {
+            let _set = SetOnDrop(flag);
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Err(RouterError::Internal("unreachable".into()))
+        });
+        let guard = RouteTaskGuard {
+            task: Some(task),
+            booking: None,
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!dropped.load(Ordering::SeqCst), "task still running");
+        drop(guard);
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "guard drop aborted the route task instead of detaching it"
+        );
     }
 }

@@ -4,8 +4,11 @@
 //! interpret failures through the classifier, and either return a response,
 //! hand back a client error, or fail over. Rate limiting participates in the
 //! same walk: a full window makes a candidate unreservable, and if *only*
-//! window-limited models remain we wait for the earliest reopen rather than
-//! returning 429 — waiting beats provoking.
+//! blocked models remain we wait for the earliest reopen rather than
+//! returning 429 — waiting beats provoking — but only up to
+//! `strategy.max_blocked_wait_ms` (default 2s): beyond the cap the request
+//! fails fast with the terminal 429/503 + `Retry-After` instead of
+//! sleeping inside the request for a whole cooldown.
 //!
 //! Note on model ids: a candidate's `model` is `provider/upstream-model`, and
 //! the upstream part may itself contain slashes (`openrouter/anthropic/claude-
@@ -16,8 +19,8 @@ use std::time::Instant;
 
 use tokio::time::sleep;
 use vibe_router_core::{
-    Candidate, ErrorClassifier, ModelRegistry, Outcome, Resolution, RouterError, RouterResult,
-    TransportErrorKind, UpstreamClient, UpstreamRequest, UpstreamResponse, Usage,
+    Candidate, ContactSignal, ErrorClassifier, ModelRegistry, Outcome, Resolution, RouterError,
+    RouterResult, TransportErrorKind, UpstreamClient, UpstreamRequest, UpstreamResponse, Usage,
 };
 use vibe_router_health::{HealthView, Usability};
 
@@ -70,6 +73,10 @@ struct AttemptFailure {
 #[derive(Clone, Copy)]
 struct AttemptGate {
     claim: Option<u64>,
+    /// RPM window generation of the slot booked by the reserve;
+    /// the guard presents it on refund so a stale refund cannot
+    /// decrement a later window.
+    rpm_generation: Option<u64>,
     needs_tools: bool,
     has_image: bool,
 }
@@ -148,22 +155,33 @@ fn secs_until(t: Instant) -> u32 {
 /// RAII owner of one attempt's RPM booking(s) and canary claim.
 ///
 /// The initial reserve books one slot before the attempt runs.
-/// That slot is *refundable* until a send actually contacts an
-/// upstream; each extra send (same-candidate retry) books
-/// another refundable slot the same way. Dropping the guard —
-/// local refusal, deadline/budget stop before contact, or the
-/// whole `route()` future being cancelled mid-await — refunds
-/// whatever is still refundable and neutrally releases a canary
+/// That slot is *refundable* until a send is actually
+/// dispatched to an upstream; each extra send (same-candidate
+/// retry) books another refundable slot the same way. The
+/// transport marks the pending send's [`ContactSignal`] at
+/// dispatch time, so dropping the guard — local refusal,
+/// deadline/budget stop before contact, or the whole `route()`
+/// future being cancelled mid-await — refunds only a slot
+/// whose send never dispatched, and neutrally releases a canary
 /// claim no verdict was recorded for, instead of leaking the
 /// slot (and stranding the probe until its lease) for a request
-/// that never reached the provider. Contacted sends clear the
-/// refundable count; a recorded verdict (or a stream handed to
+/// that never reached the provider. A disconnect *after*
+/// dispatch never refunds: the upstream may already be
+/// processing (and billing) that send, and refunding it would
+/// bypass the per-model RPM limit. The refund also carries the
+/// slot's window generation, so it cannot decrement a later
+/// window's count. A recorded verdict (or a stream handed to
 /// the pump, which owns the claim from there) clears the claim
 /// release.
 struct ReservationGuard<H: HealthView> {
     health: Arc<H>,
     candidate: Candidate,
-    refundable: u32,
+    /// Window generation of the pending send's booked slot,
+    /// while it is still refundable.
+    refundable: Option<u64>,
+    /// Dispatch signal of the pending send, set just before
+    /// `execute` and marked by the transport at dispatch.
+    contact: Option<ContactSignal>,
     claim: Option<u64>,
     release_claim: bool,
 }
@@ -171,15 +189,20 @@ struct ReservationGuard<H: HealthView> {
 impl<H: HealthView> ReservationGuard<H> {
     /// The pending send contacted an upstream: its slot is spent.
     fn contacted(&mut self) {
-        self.refundable = 0;
+        self.refundable = None;
     }
 }
 
 impl<H: HealthView> Drop for ReservationGuard<H> {
     fn drop(&mut self) {
-        if self.refundable > 0 {
-            self.health
-                .refund_reservation(&self.candidate, self.refundable);
+        if let Some(generation) = self.refundable {
+            let dispatched = self
+                .contact
+                .as_ref()
+                .is_some_and(|signal| signal.is_contacted());
+            if !dispatched {
+                self.health.refund_reservation(&self.candidate, generation);
+            }
         }
         if self.release_claim {
             self.health.release_probe_claim(&self.candidate, self.claim);
@@ -372,8 +395,19 @@ where
         let mut blocked_cooldown: Option<Instant> = None;
         let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut fell_back_past = 0usize;
+        // Any contacted attempt across both passes: a budget
+        // that runs out while *waiting* for blocked candidates
+        // (nothing ever contacted) must surface as the blocked
+        // 429/503 + Retry-After, never as an upstream 504 — no
+        // upstream was ever asked anything.
+        let mut contacted_ever = false;
 
         for pass in 0..2u32 {
+            // The previous pass's blocked state, kept so a budget
+            // that expires before this pass re-derives it (the
+            // wait pass slept right up to the deadline) still
+            // reports the block instead of a fabricated timeout.
+            let prev_blocked = (blocked_rate_limited, blocked_cooldown);
             blocked_rate_limited = None;
             blocked_cooldown = None;
             // Only a *contacted* attempt suppresses the wait pass:
@@ -384,17 +418,34 @@ where
 
             for cand in &candidates {
                 if Instant::now() >= deadline {
-                    record_failure(
-                        &mut best_failure,
-                        &mut failures,
-                        &mut all_malformed,
-                        TerminalFailure {
-                            status: 504,
-                            detail: "request budget exhausted".to_string(),
-                            malformed: false,
-                            budget: false,
-                        },
-                    );
+                    let blocked_known = blocked_rate_limited.is_some()
+                        || blocked_cooldown.is_some()
+                        || prev_blocked.0.is_some()
+                        || prev_blocked.1.is_some();
+                    if contacted_ever || !blocked_known {
+                        record_failure(
+                            &mut best_failure,
+                            &mut failures,
+                            &mut all_malformed,
+                            TerminalFailure {
+                                status: 504,
+                                detail: "request budget exhausted".to_string(),
+                                malformed: false,
+                                budget: false,
+                            },
+                        );
+                    } else {
+                        // Budget spent waiting for blocked
+                        // candidates: restore the block so the
+                        // terminal report is the honest
+                        // 429/503 + Retry-After.
+                        if blocked_rate_limited.is_none() {
+                            blocked_rate_limited = prev_blocked.0;
+                        }
+                        if blocked_cooldown.is_none() {
+                            blocked_cooldown = prev_blocked.1;
+                        }
+                    }
                     break;
                 }
                 // Skip candidates already attempted in this request
@@ -432,7 +483,7 @@ where
                 // Lazy reservation: a slot is consumed only when we are about
                 // to execute this candidate, never upfront for the whole chain.
                 let attempt_started = Instant::now();
-                let (usability, claim) = self.health.reserve_claim(cand);
+                let (usability, reservation) = self.health.reserve_claim(cand);
                 match usability {
                     Usability::Ready => {}
                     Usability::Cooldown(t) => {
@@ -454,7 +505,8 @@ where
                         deadline,
                         attempt_started,
                         AttemptGate {
-                            claim,
+                            claim: reservation.claim,
+                            rpm_generation: reservation.rpm_generation,
                             needs_tools,
                             has_image,
                         },
@@ -470,6 +522,7 @@ where
                     Err(f) if matches!(f.err, RouterError::Upstream { .. }) => return Err(f.err),
                     Err(f) => {
                         contacted_any = contacted_any || f.contacted;
+                        contacted_ever = contacted_ever || f.contacted;
                         if let Some(until) = f.blocked_until {
                             blocked_cooldown =
                                 Some(blocked_cooldown.map_or(until, |x| x.min(until)));
@@ -483,35 +536,74 @@ where
                         }
                         fell_back_past += 1;
                         tracing::warn!(candidate = %cand, "falling over: {}", f.err);
-                        record_failure(
-                            &mut best_failure,
-                            &mut failures,
-                            &mut all_malformed,
-                            TerminalFailure {
-                                status: f.status,
-                                detail: f.err.message(),
-                                malformed: matches!(f.err, RouterError::ModelNotFound { .. }),
-                                budget: f.budget,
-                            },
-                        );
+                        // A pre-contact budget exhaustion (the
+                        // wait pass slept to the deadline, then
+                        // this candidate's attempt found no budget
+                        // left) is not an upstream timeout: when
+                        // a block is known and nothing was ever
+                        // contacted, the blocked 429/503 +
+                        // Retry-After below is the honest report.
+                        let budget_spent_waiting = !f.contacted
+                            && f.status == 504
+                            && !contacted_ever
+                            && (blocked_rate_limited.is_some()
+                                || blocked_cooldown.is_some()
+                                || prev_blocked.0.is_some()
+                                || prev_blocked.1.is_some());
+                        if budget_spent_waiting {
+                            if blocked_rate_limited.is_none() {
+                                blocked_rate_limited = prev_blocked.0;
+                            }
+                            if blocked_cooldown.is_none() {
+                                blocked_cooldown = prev_blocked.1;
+                            }
+                        } else {
+                            record_failure(
+                                &mut best_failure,
+                                &mut failures,
+                                &mut all_malformed,
+                                TerminalFailure {
+                                    status: f.status,
+                                    detail: f.err.message(),
+                                    malformed: matches!(f.err, RouterError::ModelNotFound { .. }),
+                                    budget: f.budget,
+                                },
+                            );
+                        }
                     }
                 }
             }
 
-            // Nothing succeeded. Only wait-and-retry when *no* candidate could
-            // be attempted (all blocked) and a window reopens inside the budget
-            // — "wait instead of provoking", scoped to the remaining budget.
+            // Nothing succeeded. Only wait-and-retry when *no*
+            // candidate could be attempted (all blocked), the
+            // earliest reopen is inside the remaining budget, and
+            // the wait is within `max_blocked_wait` — "wait
+            // instead of provoking", but capped: sleeping inside
+            // the request for a whole 30s cooldown (the old
+            // behaviour, bounded only by the 180s budget) queued
+            // every request behind the block and collapsed
+            // throughput under load. Beyond the cap, fail fast:
+            // the terminal reporting below answers the honest
+            // 429/503 + Retry-After and the client decides.
             if pass == 0 && !contacted_any {
                 let reopen = [blocked_rate_limited, blocked_cooldown]
                     .into_iter()
                     .flatten()
                     .min();
                 if let Some(until) = reopen {
-                    let wait = until.saturating_duration_since(Instant::now());
-                    if !wait.is_zero() && Instant::now() + wait < deadline {
+                    let now = Instant::now();
+                    let wait = until.saturating_duration_since(now);
+                    let remaining = deadline.saturating_duration_since(now);
+                    if !wait.is_zero() && wait <= self.policy.max_blocked_wait && wait < remaining {
                         tracing::info!("all candidates blocked; waiting {wait:?}");
                         sleep(wait).await;
                         continue;
+                    }
+                    if !wait.is_zero() {
+                        tracing::info!(
+                            "all candidates blocked; reopen in {wait:?} exceeds                              max_blocked_wait {:?} or the remaining budget;                              failing fast",
+                            self.policy.max_blocked_wait
+                        );
                     }
                 }
             }
@@ -617,7 +709,8 @@ where
         let mut guard = ReservationGuard {
             health: self.health.clone(),
             candidate: cand.clone(),
-            refundable: 1,
+            refundable: gate.rpm_generation,
+            contact: None,
             claim: gate.claim,
             release_claim: true,
         };
@@ -689,6 +782,9 @@ where
             require_tools: gate.needs_tools && cand.supports_tools != Some(false),
             require_vision: gate.has_image && cand.supports_vision != Some(false),
             anthropic_beta,
+            // Replaced with a fresh signal per send below; the
+            // guard holds the same signal to decide refunds.
+            contact: ContactSignal::new(),
         };
 
         let mut failures = 0u32;
@@ -771,16 +867,26 @@ where
             // exists to avoid. (Multi-key rotation inside one
             // execute charges the same way in the transport.)
             if failures > 0 {
-                if let Some(reopen) = self.health.charge_additional(cand) {
-                    blocked_until = Some(reopen);
-                    break;
+                match self.health.charge_additional(cand) {
+                    Ok(generation) => guard.refundable = Some(generation),
+                    Err(reopen) => {
+                        blocked_until = Some(reopen);
+                        break;
+                    }
                 }
-                guard.refundable = 1;
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             req.connect_timeout = self.policy.connect_timeout.min(remaining);
             req.first_chunk_timeout = self.policy.first_chunk_timeout.min(remaining);
+            // Fresh dispatch signal for this send: the transport
+            // marks it at dispatch, the guard consults it on
+            // drop. A cancellation after dispatch therefore
+            // never refunds this send's slot; before dispatch it
+            // still does.
+            let contact = ContactSignal::new();
+            req.contact = contact.clone();
+            guard.contact = Some(contact);
             let response = self.upstream.execute(req.clone()).await;
             match classify_response(&response) {
                 ResponseClass::Ok => {

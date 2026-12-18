@@ -17,9 +17,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TEXT = "Hello from the mock-backup upstream, routed by Vibe Router."
 
+# Demo requests are tiny; anything larger is a client bug (or a
+# probe). Reject instead of buffering unbounded input.
+MAX_BODY_BYTES = 1024 * 1024
+# Per-connection socket timeout: a client that stalls mid-body
+# must not pin a handler thread forever.
+SOCKET_TIMEOUT_SECS = 10
+
 
 def make_handler(name, healthy):
     class Handler(BaseHTTPRequestHandler):
+        timeout = SOCKET_TIMEOUT_SECS
+
         def log_message(self, fmt, *args):
             print(f"[{name}] {self.command} {self.path}", flush=True)
 
@@ -40,7 +49,17 @@ def make_handler(name, healthy):
                                             "type": "invalid_request_error"}})
 
         def do_POST(self):
-            n = int(self.headers.get("Content-Length") or 0)
+            raw_length = self.headers.get("Content-Length")
+            try:
+                n = int(raw_length) if raw_length is not None else 0
+            except ValueError:
+                self._json(400, {"error": {"message": "invalid Content-Length",
+                                            "type": "invalid_request_error"}})
+                return
+            if n < 0 or n > MAX_BODY_BYTES:
+                self._json(413, {"error": {"message": "request body too large",
+                                            "type": "invalid_request_error"}})
+                return
             try:
                 req = json.loads(self.rfile.read(n) or b"{}")
             except json.JSONDecodeError:

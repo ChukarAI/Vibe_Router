@@ -6,6 +6,18 @@ such change is called out below.
 
 ## Unreleased
 
+- **Behavior change:** when every candidate is cooling down /
+  rate-limited, a request now waits for the earliest reopen only
+  up to `strategy.max_blocked_wait_ms` (default 2000; `0` = never
+  wait). Beyond the cap it fails fast with 429/503 + `Retry-After`
+  instead of sleeping inside the request for a whole cooldown.
+- RPM accounting: a send is charged from dispatch, so a client
+  disconnect after dispatch no longer refunds its slot (pre-dispatch
+  local refusals still refund), and refunds carry the window
+  generation so a stale refund cannot decrement a later window.
+- Early-commit: a client disconnect during the grace period now
+  cancels routing and books `499` instead of detaching it.
+
 - The remote catalog snapshot persists across restarts: after each
   changed sync the applied collections are saved (8 MiB cap) and
   replayed at startup before the first fetch, so a restart serves

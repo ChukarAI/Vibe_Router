@@ -5357,6 +5357,35 @@ async fn early_commit_disconnect_during_silence_books_499() {
 }
 
 #[tokio::test]
+async fn early_commit_disconnect_during_grace_books_499() {
+    // Regression: a disconnect *during* the grace (before
+    // commit) dropped the route task's JoinHandle, detaching
+    // routing — it ran on for a gone client and booked
+    // nothing. The abort-on-drop guard cancels routing and
+    // books the same 499 as a committed-silence disconnect.
+    let good = MockUpstream::blackhole().await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 5_000)).await;
+    let client_task = tokio::spawn(async move {
+        let _ = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+            .send()
+            .await;
+    });
+    // Let routing get in flight, then hang up pre-headers.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client_task.abort();
+    let _ = client_task.await;
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 499);
+    assert_eq!(
+        rows[0].record.error_code.as_deref(),
+        Some("client_disconnected")
+    );
+    assert!(rows[0].record.streamed);
+}
+
+#[tokio::test]
 async fn early_commit_json_success_for_stream_request() {
     let good = MockUpstream::sequence(vec![Reply::DelayedJson {
         status: 200,

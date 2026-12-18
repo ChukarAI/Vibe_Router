@@ -45,7 +45,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_core::{
-    Auth, Fallback, HeaderScheme, Outcome, SecretRef, StreamEvent, TransportError,
+    Auth, ContactSignal, Fallback, HeaderScheme, Outcome, SecretRef, StreamEvent, TransportError,
     TransportErrorKind, UpstreamClient, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
@@ -54,6 +54,29 @@ use vibe_router_translate::SseDecoder;
 use crate::pool::InFlightGuard;
 use crate::proxy::{redact_proxy_url, ProxyEntry, ProxyTag};
 use crate::{ConfigProvider, Registry};
+
+/// RAII owner of an extra RPM slot booked for a key-rotation
+/// send. Refunds on drop only when that send never dispatched
+/// (its contact signal unmarked): an unusable secret, or
+/// cancellation before dispatch. A dispatched send — including
+/// one abandoned by a client disconnect mid-flight — keeps its
+/// charge, exactly like the driver's first-send slot.
+struct ExtraSendGuard {
+    health: Option<Arc<HealthState>>,
+    model_id: String,
+    generation: Option<u64>,
+    contact: ContactSignal,
+}
+
+impl Drop for ExtraSendGuard {
+    fn drop(&mut self) {
+        if let (Some(health), Some(generation)) = (&self.health, self.generation) {
+            if !self.contact.is_contacted() {
+                health.refund_reservation(&self.model_id, generation);
+            }
+        }
+    }
+}
 
 /// How many buffered chunks a slow client may lag behind the upstream before
 /// backpressure pauses the read.
@@ -404,6 +427,7 @@ impl HttpUpstream {
         url: &str,
         relay_target: Option<&str>,
         format: WireFormat,
+        contact: &ContactSignal,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         let builder =
             match self.build_request(provider, client, req, key, url, relay_target, format) {
@@ -417,6 +441,12 @@ impl HttpUpstream {
         // case inside one key attempt.
         let budget = capped(req, req.connect_timeout);
         let started = Instant::now();
+        // Dispatch point: from here the send may reach the
+        // upstream, so its RPM slot is spent even if the client
+        // disconnects mid-flight. Everything before this —
+        // re-validation, SSRF check, translation, secret
+        // resolution in `build_request` — is local and refundable.
+        contact.mark_contacted();
         let sent = tokio::time::timeout(budget, builder.send()).await;
         let response = match sent {
             Err(_) => {
@@ -542,6 +572,7 @@ impl HttpUpstream {
         relay_target: Option<&str>,
         format: WireFormat,
         completion: Option<Arc<StreamCompletion>>,
+        contact: &ContactSignal,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         let builder =
             match self.build_request(provider, client, req, key, url, relay_target, format) {
@@ -555,6 +586,8 @@ impl HttpUpstream {
         // before any byte had to arrive.
         let started = Instant::now();
         let header_budget = capped(req, req.connect_timeout);
+        // Dispatch point (see execute_json): slot spent from here.
+        contact.mark_contacted();
         let response = match tokio::time::timeout(header_budget, builder.send()).await {
             Err(_) => {
                 return (
@@ -956,6 +989,7 @@ impl UpstreamClient for HttpUpstream {
             } else {
                 None
             };
+            let contact = req.contact.child();
             let (resp, observed) = self
                 .run_once(
                     &provider,
@@ -966,6 +1000,7 @@ impl UpstreamClient for HttpUpstream {
                     relay.as_deref(),
                     format,
                     completion,
+                    &contact,
                 )
                 .await;
             // Single-key pacing: there is no other key to rotate to, so an
@@ -1035,23 +1070,38 @@ impl UpstreamClient for HttpUpstream {
                 });
             };
             attempted.push(idx);
+            // Per-send dispatch signal: marking it also marks
+            // the driver's parent signal, while this iteration's
+            // extra-slot guard consults only its own send.
+            let contact = req.contact.child();
             // Charge this send if a previous key already
             // contacted the upstream (see `contacted` above).
-            let mut extra_charged = false;
+            // The guard refunds the extra slot iff this send
+            // never dispatches (unusable secret, cancellation
+            // before dispatch); a dispatched send keeps it.
+            let mut extra_generation = None;
             if contacted {
                 if let Some(health) = &self.health {
-                    if health.charge_additional(&model_id).is_some() {
-                        tracing::debug!(
-                            provider = %provider.id,
-                            "RPM window full: stopping key rotation instead of an uncharged send"
-                        );
-                        return last_contacted_error
-                            .or(last_key_error)
-                            .expect("contacted implies a contacted error was kept");
+                    match health.charge_additional(&model_id) {
+                        Ok(generation) => extra_generation = Some(generation),
+                        Err(_) => {
+                            tracing::debug!(
+                                provider = %provider.id,
+                                "RPM window full: stopping key rotation instead of an uncharged send"
+                            );
+                            return last_contacted_error
+                                .or(last_key_error)
+                                .expect("contacted implies a contacted error was kept");
+                        }
                     }
-                    extra_charged = true;
                 }
             }
+            let _extra_guard = ExtraSendGuard {
+                health: self.health.clone(),
+                model_id: model_id.clone(),
+                generation: extra_generation,
+                contact: contact.clone(),
+            };
             let started = Instant::now();
             // RAII slot owner from selection on: dropped at the end
             // of this iteration for non-streaming, transferred to
@@ -1094,19 +1144,14 @@ impl UpstreamClient for HttpUpstream {
                     relay.as_deref(),
                     format,
                     completion,
+                    &contact,
                 )
                 .await;
 
-            if is_no_credential(&resp) {
-                // Nothing was sent with this key: refund the
-                // extra slot booked for it, if any. The detailed
-                // rotation handling is below.
-                if extra_charged {
-                    if let Some(health) = &self.health {
-                        health.refund_reservation(&model_id, 1);
-                    }
-                }
-            } else {
+            // Nothing was sent with an unusable key: the extra
+            // slot booked for it is refunded by `_extra_guard`
+            // on drop (its contact signal was never marked).
+            if !is_no_credential(&resp) {
                 contacted = true;
             }
 
@@ -1216,6 +1261,7 @@ impl HttpUpstream {
         relay_target: Option<&str>,
         format: WireFormat,
         completion: Option<Arc<StreamCompletion>>,
+        contact: &ContactSignal,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         if req.stream {
             self.execute_stream(
@@ -1227,11 +1273,21 @@ impl HttpUpstream {
                 relay_target,
                 format,
                 completion,
+                contact,
             )
             .await
         } else {
-            self.execute_json(provider, client, req, key, url, relay_target, format)
-                .await
+            self.execute_json(
+                provider,
+                client,
+                req,
+                key,
+                url,
+                relay_target,
+                format,
+                contact,
+            )
+            .await
         }
     }
 }

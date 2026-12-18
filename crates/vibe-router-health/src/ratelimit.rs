@@ -44,14 +44,22 @@ impl Usability {
 ///
 /// Extension point for future dimensions. v0.1 has one implementor.
 pub trait RateLimiter: Send + Sync {
-    /// Book one slot. Implementations must not book when capacity is full.
-    fn reserve(&mut self) -> Usability;
+    /// Book one slot. Implementations must not book when capacity
+    /// is full. On success also returns the window-generation
+    /// token identifying the window the slot was booked in; the
+    /// caller carries it into [`Self::refund`] so a stale refund
+    /// can never decrement a later window's count. `None` when
+    /// nothing was booked.
+    fn reserve(&mut self) -> (Usability, Option<u64>);
     /// Give back one previously booked slot that never reached an
     /// upstream (local refusal, deadline/budget stop before
-    /// contact, cancelled future). A refund after the window has
-    /// rolled over must not decrement the new window's count —
-    /// that slot belongs to a different request.
-    fn refund(&mut self);
+    /// contact, cancelled future). Applies only when `generation`
+    /// is the current window's: a refund arriving after the
+    /// window rolled over must not decrement the new window's
+    /// count — that slot belongs to a different request. (A
+    /// time-based check alone cannot tell: the new window is
+    /// also "within its minute" when the stale refund lands.)
+    fn refund(&mut self, generation: u64);
     /// Read usability without booking (for honest `Retry-After`).
     fn peek(&self) -> Usability;
     fn used(&self) -> u32;
@@ -75,6 +83,9 @@ pub struct FixedWindowRpm {
     count: u32,
     /// Start of the current minute.
     window_start: Instant,
+    /// Identity of the current window, bumped on every rollover
+    /// (and re-anchor). Bookings carry it; refunds must match it.
+    generation: u64,
 }
 
 impl FixedWindowRpm {
@@ -86,6 +97,7 @@ impl FixedWindowRpm {
             effective_limit: effective_limit.max(1),
             count: 0,
             window_start: Instant::now(),
+            generation: 0,
         }
     }
 
@@ -98,11 +110,37 @@ impl FixedWindowRpm {
         self.effective_limit = (declared_limit.saturating_mul(pct) / 100).max(1);
     }
 
+    /// Restart accounting under a new limit (config applied to a
+    /// previously untracked model): fresh count and anchor, and
+    /// a new generation so refunds booked against the old
+    /// tracker state cannot decrement the new window.
+    pub fn restart_with_limit(&mut self, declared_limit: u32, safety_margin_pct: u32) {
+        let pct = safety_margin_pct.clamp(1, 100);
+        self.effective_limit = (declared_limit.saturating_mul(pct) / 100).max(1);
+        self.count = 0;
+        self.window_start = Instant::now();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Stop enforcing a limit (removed from config): unbounded,
+    /// fresh count, new generation — a refund booked while the
+    /// limit existed must not decrement post-removal bookings.
+    pub fn reset_unbounded(&mut self) {
+        self.effective_limit = u32::MAX;
+        self.count = 0;
+        self.window_start = Instant::now();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn rollover(&mut self, now: Instant) {
-        // A minute has elapsed: start a fresh window.
+        // A minute has elapsed: start a fresh window. The new
+        // window is a new generation, so refunds booked against
+        // the old one become no-ops instead of decrementing this
+        // window's count.
         if now.duration_since(self.window_start) >= WINDOW {
             self.count = 0;
             self.window_start = now;
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -114,7 +152,7 @@ impl FixedWindowRpm {
 const WINDOW: Duration = Duration::from_secs(60);
 
 impl RateLimiter for FixedWindowRpm {
-    fn reserve(&mut self) -> Usability {
+    fn reserve(&mut self) -> (Usability, Option<u64>) {
         let now = Instant::now();
         self.rollover(now);
         if self.count < self.effective_limit {
@@ -123,21 +161,32 @@ impl RateLimiter for FixedWindowRpm {
                 // tracker construction / config application: a
                 // limit applied at T with the first request at
                 // T+50s must not reopen at T+60s after one slot.
+                // Re-anchoring starts a new window identity too:
+                // a refund booked against the pre-anchor window
+                // must not decrement this one. (When the anchor
+                // is the very first booking the bump is harmless
+                // — no refund can carry the old generation.)
                 self.window_start = now;
+                self.generation = self.generation.wrapping_add(1);
             }
             self.count += 1;
-            return Usability::Ready;
+            return (Usability::Ready, Some(self.generation));
         }
         // Window is full. Report when it rolls over so the caller can decide
         // whether waiting is worthwhile.
-        Usability::RateLimited(self.reopen_at())
+        (Usability::RateLimited(self.reopen_at()), None)
     }
 
-    fn refund(&mut self) {
-        // Only refund inside the window the slot was booked in.
-        // After rollover the count is the new window's, and
-        // decrementing it would refund a stranger's slot.
-        if Instant::now().duration_since(self.window_start) < WINDOW {
+    fn refund(&mut self, generation: u64) {
+        // Only refund inside the window the slot was booked in,
+        // identified by generation — not by elapsed time, which
+        // the *new* window also satisfies. The elapsed check
+        // stays for the window that expired without a successor:
+        // its count is dead and must not be decremented either
+        // (the next reserve resets it anyway).
+        if generation == self.generation
+            && Instant::now().duration_since(self.window_start) < WINDOW
+        {
             self.count = self.count.saturating_sub(1);
         }
     }
@@ -183,6 +232,7 @@ impl Default for FixedWindowRpm {
             effective_limit: u32::MAX,
             count: 0,
             window_start: Instant::now(),
+            generation: 0,
         }
     }
 }
@@ -200,10 +250,10 @@ mod tests {
         let mut r = FixedWindowRpm::with_margin(100, 90);
         assert_eq!(r.limit(), 90);
         for _ in 0..90 {
-            assert!(matches!(r.reserve(), Usability::Ready));
+            assert!(matches!(r.reserve().0, Usability::Ready));
         }
         // 91st within the same minute is refused.
-        assert!(matches!(r.reserve(), Usability::RateLimited(_)));
+        assert!(matches!(r.reserve().0, Usability::RateLimited(_)));
     }
 
     #[test]
@@ -217,16 +267,16 @@ mod tests {
     fn peek_does_not_consume() {
         let mut r = FixedWindowRpm::with_margin(2, 100);
         assert!(r.peek().is_ready());
-        assert!(r.reserve().is_ready());
-        assert!(r.reserve().is_ready());
-        assert!(!r.reserve().is_ready());
+        assert!(r.reserve().0.is_ready());
+        assert!(r.reserve().0.is_ready());
+        assert!(!r.reserve().0.is_ready());
         assert!(!r.peek().is_ready());
     }
 
     #[test]
     fn used_rolls_over_after_the_window() {
         let mut r = FixedWindowRpm::with_margin(10, 100);
-        assert!(r.reserve().is_ready());
+        assert!(r.reserve().0.is_ready());
         assert_eq!(r.used(), 1);
         r.window_start = Instant::now() - WINDOW;
         assert_eq!(r.used(), 0);
@@ -235,27 +285,51 @@ mod tests {
     #[test]
     fn refund_returns_the_slot() {
         let mut r = FixedWindowRpm::with_margin(1, 100);
-        assert!(r.reserve().is_ready());
-        assert!(!r.reserve().is_ready(), "window full");
-        r.refund();
+        let (u, gen) = r.reserve();
+        assert!(u.is_ready());
+        assert!(!r.reserve().0.is_ready(), "window full");
+        r.refund(gen.expect("booked slot carries its generation"));
         assert_eq!(r.used(), 0);
-        assert!(r.reserve().is_ready(), "refunded slot is bookable again");
+        assert!(r.reserve().0.is_ready(), "refunded slot is bookable again");
     }
 
     #[test]
-    fn refund_after_rollover_does_not_touch_the_new_window() {
+    fn stale_refund_does_not_decrement_the_new_window() {
+        // Regression: reserve in window A, let it roll, book in
+        // window B, then A's refund arrives. B is well within
+        // its own minute, so a time-based check alone decrements
+        // B's count — refunding a stranger's slot and admitting
+        // one send over the limit. The generation token is what
+        // tells the windows apart.
         let mut r = FixedWindowRpm::with_margin(2, 100);
-        assert!(r.reserve().is_ready());
-        // Window rolls; a new request books in the fresh window.
+        let (u, gen_a) = r.reserve();
+        assert!(u.is_ready());
+        let gen_a = gen_a.expect("generation token");
+        // Window A expires; a new request books in window B.
         r.window_start = Instant::now() - WINDOW;
-        assert!(r.reserve().is_ready());
+        let (u, gen_b) = r.reserve();
+        assert!(u.is_ready());
+        let gen_b = gen_b.expect("generation token");
+        assert_ne!(gen_a, gen_b, "rollover mints a new generation");
         assert_eq!(r.used(), 1);
-        // A late refund for the old window's slot must not
-        // decrement the new window's count.
-        r.window_start = Instant::now() - WINDOW;
-        r.refund();
-        r.window_start = Instant::now();
+        // A's late refund must be a no-op in window B.
+        r.refund(gen_a);
         assert_eq!(r.used(), 1, "new window's slot survives a stale refund");
+        // B's own refund still works.
+        r.refund(gen_b);
+        assert_eq!(r.used(), 0, "current-generation refund applies");
+    }
+
+    #[test]
+    fn refund_after_expiry_without_successor_is_noop() {
+        let mut r = FixedWindowRpm::with_margin(2, 100);
+        let (_, gen) = r.reserve();
+        r.window_start = Instant::now() - WINDOW;
+        r.refund(gen.expect("generation token"));
+        assert_eq!(r.used(), 0);
+        // And the next booking starts a clean window.
+        assert!(r.reserve().0.is_ready());
+        assert_eq!(r.used(), 1);
     }
 
     #[test]
@@ -263,7 +337,7 @@ mod tests {
         let mut r = FixedWindowRpm::with_margin(1, 100);
         // Simulate a limit applied 50s before the first request.
         r.window_start = Instant::now() - Duration::from_secs(50);
-        assert!(r.reserve().is_ready());
+        assert!(r.reserve().0.is_ready());
         let reset = r.reset_after().expect("window running");
         assert!(
             reset > Duration::from_secs(59),
@@ -274,7 +348,7 @@ mod tests {
     #[test]
     fn reset_after_is_none_when_untracked_or_idle() {
         let mut r = FixedWindowRpm::default();
-        assert!(r.reserve().is_ready());
+        assert!(r.reserve().0.is_ready());
         assert_eq!(r.reset_after(), None, "unbounded: no phase to report");
         let r = FixedWindowRpm::with_margin(10, 100);
         assert_eq!(r.reset_after(), None, "idle: window not running");
@@ -284,7 +358,7 @@ mod tests {
     fn unbounded_by_default() {
         let mut r = FixedWindowRpm::default();
         for _ in 0..1000 {
-            assert!(matches!(r.reserve(), Usability::Ready));
+            assert!(matches!(r.reserve().0, Usability::Ready));
         }
     }
 }

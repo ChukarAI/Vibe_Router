@@ -7,10 +7,68 @@
 //! second implementation registered by provider id — the extension point
 //! stays open without the core knowing about it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
+
+/// Shared "a send actually left for the upstream" signal.
+///
+/// The routing driver books an RPM slot before each send and may
+/// refund it only while nothing was dispatched (local refusal,
+/// deadline/budget stop, cancellation *before* dispatch). The
+/// transport marks this signal at dispatch time — immediately
+/// before the HTTP request is sent — so a client disconnect
+/// *after* dispatch can never refund a send the upstream may
+/// already be processing (which would bypass the per-model RPM
+/// limit and under-record spend). Cancellation before dispatch
+/// leaves it unmarked and the refund still happens.
+///
+/// [`Self::child`] mints a per-send signal whose mark also marks
+/// the parent: the driver holds the parent for the whole
+/// `execute`, the transport marks a child per actual send (key
+/// rotation sends several), and each side can ask about exactly
+/// the send(s) it booked.
+#[derive(Debug, Clone, Default)]
+pub struct ContactSignal {
+    own: Arc<AtomicBool>,
+    parents: Vec<Arc<AtomicBool>>,
+}
+
+impl ContactSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A per-send child: marking it marks this signal too, but
+    /// [`Self::is_contacted`] on the child reports only the
+    /// child's own send.
+    pub fn child(&self) -> Self {
+        let mut parents = Vec::with_capacity(self.parents.len() + 1);
+        parents.push(Arc::clone(&self.own));
+        parents.extend(self.parents.iter().cloned());
+        Self {
+            own: Arc::new(AtomicBool::new(false)),
+            parents,
+        }
+    }
+
+    /// Record that this send was dispatched to the upstream.
+    pub fn mark_contacted(&self) {
+        self.own.store(true, Ordering::SeqCst);
+        for parent in &self.parents {
+            parent.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether this signal's own send (or, for a parent, any of
+    /// its children) was dispatched.
+    pub fn is_contacted(&self) -> bool {
+        self.own.load(Ordering::SeqCst)
+    }
+}
 
 /// One fully-prepared attempt against a specific provider.
 ///
@@ -81,6 +139,12 @@ pub struct UpstreamRequest {
     /// disables the feature the client asked for. `None` when the
     /// client sent none. Never forwarded to OpenAI-shaped upstreams.
     pub anthropic_beta: Option<String>,
+    /// Dispatch signal for this attempt's booked RPM slot: the
+    /// transport marks a child of it at the moment a send is
+    /// dispatched (see [`ContactSignal`]). The driver creates a
+    /// fresh one per `execute` and consults it when deciding
+    /// whether a cancelled/refused attempt may refund its slot.
+    pub contact: ContactSignal,
 }
 
 /// Token accounting extracted from a completed response.
@@ -239,4 +303,27 @@ impl std::fmt::Debug for UpstreamResponse {
 #[async_trait]
 pub trait UpstreamClient: Send + Sync {
     async fn execute(&self, req: UpstreamRequest) -> UpstreamResponse;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContactSignal;
+
+    #[test]
+    fn child_mark_marks_parent_but_not_siblings() {
+        let parent = ContactSignal::new();
+        let first = parent.child();
+        let second = parent.child();
+        assert!(!parent.is_contacted());
+        first.mark_contacted();
+        assert!(first.is_contacted());
+        assert!(
+            parent.is_contacted(),
+            "any dispatched send marks the parent"
+        );
+        assert!(
+            !second.is_contacted(),
+            "a sibling send that never dispatched stays refundable"
+        );
+    }
 }

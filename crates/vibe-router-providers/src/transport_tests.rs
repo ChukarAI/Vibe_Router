@@ -9,8 +9,8 @@ use crate::{HttpUpstream, Registry};
 use vibe_router_config::schema::{AuthConfig, ModelConfig, ProviderConfig};
 use vibe_router_config::AppConfig;
 use vibe_router_core::{
-    SecretRef, StreamEvent, TransportErrorKind, UpstreamClient, UpstreamRequest, UpstreamResponse,
-    Usage, WireFormat,
+    ContactSignal, SecretRef, StreamEvent, TransportErrorKind, UpstreamClient, UpstreamRequest,
+    UpstreamResponse, Usage, WireFormat,
 };
 
 fn provider(id: &str, base_url: &str, secret: &str) -> ProviderConfig {
@@ -102,6 +102,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         require_tools: false,
         require_vision: false,
         anthropic_beta: None,
+        contact: ContactSignal::new(),
     }
 }
 
@@ -1306,7 +1307,7 @@ async fn abandoned_canary_stream_releases_probe_claim() {
     assert_eq!(health.circuit_state("mock"), CircuitState::HalfOpen);
     // Claim the canary the way the driver does, carrying the
     // claim token into the execute request.
-    let (usability, claim) = health.reserve_claim("mock/m1");
+    let (usability, reservation) = health.reserve_claim("mock/m1");
     assert!(usability.is_ready());
     assert!(!health.reserve("mock/m1").is_ready(), "single canary");
 
@@ -1317,7 +1318,7 @@ async fn abandoned_canary_stream_releases_probe_claim() {
     let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
         .with_health(health.clone());
     let mut request = req("mock", true, Duration::from_secs(5));
-    request.probe_claim = claim;
+    request.probe_claim = reservation.claim;
     let resp = upstream.execute(request).await;
     let UpstreamResponse::Stream { events, .. } = resp else {
         panic!("expected Stream, got {resp:?}");
@@ -2098,4 +2099,37 @@ async fn key_rotation_stops_when_rpm_window_is_full() {
         "contacted 429 surfaces: {resp:?}"
     );
     assert_eq!(mock.request_count(), 1, "no uncharged rotation send");
+}
+
+#[tokio::test]
+async fn contact_signal_marks_at_dispatch_not_before() {
+    // Wave 6: the RPM refund decision hangs on this signal.
+    // A dispatched send (here: hanging upstream, cancelled
+    // mid-flight like a client disconnect) must be marked; a
+    // local no-contact refusal must not be.
+    let mock = MockUpstream::blackhole().await;
+    let upstream = upstream_for(&mock);
+    let request = req("mock", false, Duration::from_secs(30));
+    let contact = request.contact.clone();
+    assert!(!contact.is_contacted(), "unmarked before dispatch");
+    let task = tokio::spawn(async move { upstream.execute(request).await });
+    // The upstream never answers, so the mark can only come
+    // from dispatch — not from response classification.
+    wait_until(|| contact.is_contacted(), "contact marked at dispatch").await;
+    task.abort();
+    let _ = task.await;
+    assert!(contact.is_contacted(), "cancellation does not unmark");
+
+    // Local refusal (vanished provider): never dispatched.
+    let request = req("ghost", false, Duration::from_secs(5));
+    let contact = request.contact.clone();
+    let resp = upstream_for(&mock).execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Transport(ref e) if e.kind == TransportErrorKind::NotContacted),
+        "local refusal: {resp:?}"
+    );
+    assert!(
+        !contact.is_contacted(),
+        "no dispatch, refund stays possible"
+    );
 }

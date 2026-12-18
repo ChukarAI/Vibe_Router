@@ -1291,6 +1291,7 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
             .strategy
             .stream_total_timeout_ms
             .map(Duration::from_millis),
+        max_blocked_wait: Duration::from_millis(cfg.strategy.max_blocked_wait_ms),
     }
 }
 

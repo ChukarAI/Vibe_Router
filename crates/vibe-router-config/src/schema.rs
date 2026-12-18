@@ -1139,6 +1139,19 @@ pub struct StrategyConfig {
     /// opened stream. `0` is a config error (omit to disable).
     #[serde(default)]
     pub stream_total_timeout_ms: Option<u64>,
+    /// Cap on how long one request may sleep waiting for the
+    /// earliest blocked candidate to reopen when *every*
+    /// candidate is cooling down / rate-limited (ms). Default
+    /// 2000: a reopen inside the cap (and inside
+    /// `request_budget_ms`) waits and retries; a reopen beyond
+    /// it fails fast with the terminal 429/503 and an honest
+    /// `Retry-After` instead of holding the request (and a
+    /// connection) for the whole cooldown — under load that
+    /// queueing collapsed throughput. `0` = never wait. Large
+    /// explicit values are allowed (the request budget still
+    /// bounds the actual sleep).
+    #[serde(default = "default_max_blocked_wait_ms")]
+    pub max_blocked_wait_ms: u64,
     /// Opt-in pre-header stream early-commit grace period (ms).
     /// Absent (the default) = the streaming handlers wait for
     /// `route()` to resolve before sending response headers, so a
@@ -1169,6 +1182,9 @@ fn default_first_chunk_timeout_ms() -> u64 {
 fn default_stall_timeout_ms() -> u64 {
     360_000
 }
+fn default_max_blocked_wait_ms() -> u64 {
+    2_000
+}
 
 impl Default for StrategyConfig {
     fn default() -> Self {
@@ -1180,6 +1196,7 @@ impl Default for StrategyConfig {
             stall_timeout_ms: default_stall_timeout_ms(),
             stream_total_timeout_ms: None,
             stream_early_commit_ms: None,
+            max_blocked_wait_ms: default_max_blocked_wait_ms(),
         }
     }
 }
@@ -1712,6 +1729,24 @@ id = "gpt-plain:free"
         let toml = format!("[strategy]\nstream_early_commit_ms = 5000\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert_eq!(cfg.strategy.stream_early_commit_ms, Some(5_000));
+    }
+
+    #[test]
+    fn max_blocked_wait_defaults_2s_zero_and_large_parse() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(
+            cfg.strategy.max_blocked_wait_ms, 2_000,
+            "default caps the all-blocked sleep at 2s"
+        );
+        // 0 is a policy (never wait), not a typo.
+        let toml = format!("[strategy]\nmax_blocked_wait_ms = 0\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("zero = never wait");
+        assert_eq!(cfg.strategy.max_blocked_wait_ms, 0);
+        // Large explicit values are allowed; the request budget
+        // still bounds the actual sleep.
+        let toml = format!("[strategy]\nmax_blocked_wait_ms = 180000\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("large explicit cap");
+        assert_eq!(cfg.strategy.max_blocked_wait_ms, 180_000);
     }
 
     #[test]

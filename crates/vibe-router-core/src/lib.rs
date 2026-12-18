@@ -39,6 +39,6 @@ pub use runtime::{
     RuntimeProfile,
 };
 pub use upstream::{
-    StreamEvent, TransportError, TransportErrorKind, UpstreamClient, UpstreamRequest,
-    UpstreamResponse, Usage,
+    ContactSignal, StreamEvent, TransportError, TransportErrorKind, UpstreamClient,
+    UpstreamRequest, UpstreamResponse, Usage,
 };

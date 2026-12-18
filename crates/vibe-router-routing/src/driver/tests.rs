@@ -143,7 +143,14 @@ impl UpstreamClient for ScriptedUpstream {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen_connect_timeouts.lock().push(req.connect_timeout);
         self.seen_require_free.lock().push(req.require_free);
-        match self.next(&req.model) {
+        let script = self.next(&req.model);
+        // Mirror the real transport: a send that reaches the
+        // upstream (JSON answer or transport failure) marks the
+        // dispatch signal; a local no-contact refusal does not.
+        if !matches!(script, Script::Local(_) | Script::LocalCooling(_)) {
+            req.contact.mark_contacted();
+        }
+        match script {
             Script::Json(status, body) => UpstreamResponse::Json {
                 status,
                 body,
@@ -1567,4 +1574,217 @@ async fn cancelled_route_refunds_the_rpm_slot() {
     let _ = task.await;
     assert_eq!(rpm_used(&health, "a/x"), 0, "cancellation refunds");
     assert!(health.reserve("a/x").is_ready());
+}
+
+// -- dispatch-time contact + blocked-wait cap (wave 6 batch 1) -------------
+
+fn health_router_policy(
+    chains: HashMap<String, Vec<String>>,
+    scripts: HashMap<String, Vec<Script>>,
+    health: Arc<vibe_router_health::HealthState>,
+    policy: Policy,
+) -> Router<MapRegistry, vibe_router_health::HealthState, TestClassifier, ScriptedUpstream> {
+    Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health,
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        policy,
+    )
+}
+
+#[tokio::test]
+async fn cancelled_after_dispatch_does_not_refund_the_rpm_slot() {
+    // Regression (HIGH): the guard used to refund on any
+    // cancellation, including after the send had dispatched —
+    // disconnect-after-send bypassed the per-model RPM limit.
+    // The transport marks the contact signal at dispatch; a
+    // cancellation after that must keep the charge. (The
+    // pre-dispatch twin is `cancelled_route_refunds_the_rpm_slot`.)
+    struct DispatchedSlowUpstream;
+    #[async_trait::async_trait]
+    impl UpstreamClient for DispatchedSlowUpstream {
+        async fn execute(&self, req: UpstreamRequest) -> UpstreamResponse {
+            req.contact.mark_contacted();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            unreachable!("aborted long before this")
+        }
+    }
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let health = rpm_health(1, &["a/x"]);
+    let router = Arc::new(Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(TestClassifier),
+        Arc::new(DispatchedSlowUpstream),
+        quick_policy(),
+    ));
+    let task = {
+        let router = router.clone();
+        tokio::spawn(async move {
+            router
+                .route(serde_json::json!({"model": "chain", "messages": []}))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rpm_used(&health, "a/x"), 1, "slot booked while in flight");
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        rpm_used(&health, "a/x"),
+        1,
+        "dispatched send keeps its charge after disconnect"
+    );
+    assert!(
+        !health.reserve("a/x").is_ready(),
+        "window stays full: no RPM bypass via disconnect"
+    );
+}
+
+#[tokio::test]
+async fn all_blocked_beyond_cap_fails_fast_503_with_retry_after() {
+    // Soak pathology: healthy member transient-cools 30s while
+    // the other is in backoff; the old code slept inside the
+    // request up to the full budget. Beyond the cap it must
+    // fail fast with the terminal 503 + Retry-After.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("a/x", Outcome::fallback(503));
+    health.record("b/y", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let policy = Policy {
+        request_budget: Duration::from_secs(60),
+        max_blocked_wait: Duration::from_millis(100),
+        ..Policy::default()
+    };
+    let r = health_router_policy(chains, HashMap::new(), health, policy);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let started = std::time::Instant::now();
+    let err = r.route(body).await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "fails fast, does not sleep out the cooldown: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(err.status(), 503, "cooling chain: {}", err.message());
+    let retry = err.retry_after_secs().expect("known reopen is advertised");
+    assert!((1..=30).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn all_rate_limited_beyond_cap_fails_fast_429_with_retry_after() {
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    health.set_rpm("a/x", 1, 100);
+    assert!(health.reserve("a/x").is_ready(), "consume the only slot");
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let policy = Policy {
+        request_budget: Duration::from_secs(60),
+        max_blocked_wait: Duration::from_millis(100),
+        ..Policy::default()
+    };
+    let r = health_router_policy(chains, HashMap::new(), health, policy);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let started = std::time::Instant::now();
+    let err = r.route(body).await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "fails fast instead of sleeping to the window reopen"
+    );
+    assert_eq!(err.status(), 429, "rate-limited chain: {}", err.message());
+    let retry = err.retry_after_secs().expect("window reopen advertised");
+    assert!((1..=60).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn all_blocked_within_cap_waits_and_retries() {
+    // Reopen inside the cap: the wait-and-retry still happens.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_millis(150),
+        Duration::from_secs(60),
+    ));
+    health.record("a/x", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    let policy = Policy {
+        request_budget: Duration::from_secs(5),
+        max_blocked_wait: Duration::from_secs(2),
+        ..Policy::default()
+    };
+    let r = health_router_policy(chains, scripts, health, policy);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let started = std::time::Instant::now();
+    let routed = r.route(body).await.expect("waits for reopen, then serves");
+    assert_eq!(routed.provider, "a");
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "actually waited for the cooldown: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn max_blocked_wait_zero_never_waits() {
+    // 0 = never wait, even for a reopen that would succeed.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_millis(150),
+        Duration::from_secs(60),
+    ));
+    health.record("a/x", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    let policy = Policy {
+        request_budget: Duration::from_secs(5),
+        max_blocked_wait: Duration::ZERO,
+        ..Policy::default()
+    };
+    let r = health_router_policy(chains, scripts, health, policy);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 503, "no wait at cap 0: {}", err.message());
+    assert!(err.retry_after_secs().is_some(), "reopen still advertised");
+}
+
+#[tokio::test]
+async fn blocked_reopen_beyond_budget_is_503_not_upstream_504() {
+    // Even with a generous cap, a reopen beyond the request
+    // budget fails fast as the blocked 503 + Retry-After —
+    // nothing was contacted, so it is not an upstream timeout.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("a/x", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let policy = Policy {
+        request_budget: Duration::from_secs(5),
+        max_blocked_wait: Duration::from_secs(60),
+        ..Policy::default()
+    };
+    let r = health_router_policy(chains, HashMap::new(), health, policy);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let started = std::time::Instant::now();
+    let err = r.route(body).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2), "fails fast");
+    assert_eq!(
+        err.status(),
+        503,
+        "blocked, not timed out: {}",
+        err.message()
+    );
+    let retry = err.retry_after_secs().expect("reopen advertised");
+    assert!((1..=30).contains(&retry), "retry-after {retry}");
 }

@@ -160,8 +160,16 @@ after commit can then only be an in-stream error frame (OpenAI
 `data: {"error": {...}}` with no `[DONE]`; Anthropic `error` event +
 `message_stop`), telemetry headers are omitted (unknown at commit), the usage
 row keeps the real terminal status and error code, and a client disconnect
-during committed silence cancels routing and books `499`. Absent the setting,
-behaviour is byte-identical to the uncommitted path.
+during the grace or during committed silence cancels routing and books
+`499`. Absent the setting, behaviour is byte-identical to the uncommitted
+path.
+
+When every candidate is blocked (cooldown / rate-limit window), routing
+waits for the earliest reopen only up to `strategy.max_blocked_wait_ms`
+(default 2s, 0 = never wait) and inside the request budget; beyond the cap
+it fails fast with the terminal 429/503 + `Retry-After` instead of sleeping
+inside the request for a whole cooldown, which queued every request behind
+the block under load.
 
 ### Failover, retry, and rate limits — separated
 

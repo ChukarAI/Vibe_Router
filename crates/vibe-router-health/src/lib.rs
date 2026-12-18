@@ -31,6 +31,21 @@ mod ratelimit;
 pub use observed::{ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
 pub use ratelimit::{FixedWindowRpm, RateLimiter, Usability};
 
+/// Tokens issued with a successful reservation, carried by the
+/// caller for the attempt's lifetime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reservation {
+    /// Half-open canary claim token, when this reservation is
+    /// the provider's single probe (see
+    /// [`HealthState::reserve_claim`]).
+    pub claim: Option<u64>,
+    /// RPM window-generation token for the booked slot, when a
+    /// slot was booked. A refund must present it: only a refund
+    /// whose generation is still current may decrement the
+    /// window (see [`RateLimiter::refund`]).
+    pub rpm_generation: Option<u64>,
+}
+
 /// State of a provider's circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CircuitState {
@@ -429,7 +444,7 @@ impl HealthState {
         let mut g = self.inner.write();
         for (model, e) in g.iter_mut() {
             if e.rpm_config.is_some() && !desired.contains_key(model) {
-                e.rpm = FixedWindowRpm::default();
+                e.rpm.reset_unbounded();
                 e.rpm_config = None;
             }
         }
@@ -451,14 +466,15 @@ impl HealthState {
         self.reserve_claim(model).0
     }
 
-    /// [`Self::reserve`], also returning the half-open canary
-    /// claim token when this reservation is the provider's single
-    /// probe. The caller must carry the token into its outcome
-    /// record (or neutral release): only the token's owner may
-    /// move the half-open breaker, so a stale attempt recording
-    /// late cannot steal the verdict. `None` for ordinary
-    /// closed-breaker reservations and for blocked ones.
-    pub fn reserve_claim(&self, model: &str) -> (Usability, Option<u64>) {
+    /// [`Self::reserve`], also returning the reservation tokens:
+    /// the half-open canary claim when this reservation is the
+    /// provider's single probe (the caller must carry it into
+    /// its outcome record or neutral release — only the token's
+    /// owner may move the half-open breaker, so a stale attempt
+    /// recording late cannot steal the verdict), and the RPM
+    /// window generation of the booked slot for refund identity.
+    /// Both are `None` for blocked reservations.
+    pub fn reserve_claim(&self, model: &str) -> (Usability, Reservation) {
         self.maybe_prune();
         let provider = provider_of(model);
         // The circuits lock is held across the whole reservation (check,
@@ -479,7 +495,7 @@ impl HealthState {
             CircuitState::Open => {
                 return (
                     Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now)),
-                    None,
+                    Reservation::default(),
                 );
             }
             CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
@@ -489,7 +505,7 @@ impl HealthState {
                 // reported `now`, which the driver mislabelled as a
                 // 429 with a fabricated 1s Retry-After).
                 let expiry = cb.probe_lease_expiry().unwrap_or_else(Instant::now);
-                return (Usability::Cooldown(expiry), None);
+                return (Usability::Cooldown(expiry), Reservation::default());
             }
             _ => {}
         }
@@ -514,16 +530,22 @@ impl HealthState {
             if half_open {
                 cb.release_probe_claim();
             }
-            return (Usability::Cooldown(until), None);
+            return (Usability::Cooldown(until), Reservation::default());
         }
         e.cooldown_until = e.cooldown_until.filter(|t| *t > now);
         e.observed_cooldown_until = e.observed_cooldown_until.filter(|t| *t > now);
-        let usability = e.rpm.reserve();
+        let (usability, rpm_generation) = e.rpm.reserve();
         if half_open && !matches!(usability, Usability::Ready) {
             cb.release_probe_claim();
             claim = None;
         }
-        (usability, claim)
+        (
+            usability,
+            Reservation {
+                claim,
+                rpm_generation,
+            },
+        )
     }
 
     /// Non-consuming usability read (for `Retry-After` reporting).
@@ -590,21 +612,19 @@ impl HealthState {
         }
     }
 
-    /// Give back `count` RPM slots booked by `reserve_claim` for
-    /// sends that never reached an upstream (local refusal,
-    /// deadline/budget stop before contact, cancelled future).
-    /// No cooldown/breaker state moves: the attempt produced no
-    /// upstream evidence. Unknown models are a no-op — a refund
-    /// must not mint a health entry.
-    pub fn refund_reservation(&self, model: &str, count: u32) {
-        if count == 0 {
-            return;
-        }
+    /// Give back the RPM slot booked under `generation` (from
+    /// `reserve_claim` / `charge_additional`) for a send that
+    /// never reached an upstream (local refusal, deadline/budget
+    /// stop before contact, cancellation before dispatch). The
+    /// generation must still be the current window's — a stale
+    /// refund after rollover is a no-op, never a decrement of
+    /// the new window. No cooldown/breaker state moves: the
+    /// attempt produced no upstream evidence. Unknown models
+    /// are a no-op — a refund must not mint a health entry.
+    pub fn refund_reservation(&self, model: &str, generation: u64) {
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
-            for _ in 0..count {
-                e.rpm.refund();
-            }
+            e.rpm.refund(generation);
         }
     }
 
@@ -613,16 +633,20 @@ impl HealthState {
     /// multi-key rotation): every actual send is charged, not
     /// just the first. Cooldown/breaker are not re-checked — the
     /// attempt was admitted and its verdict is not yet recorded.
-    /// `None` = charged; `Some(reopen)` = window full, the extra
-    /// send must not happen.
-    pub fn charge_additional(&self, model: &str) -> Option<Instant> {
+    /// `Ok(generation)` = charged (carry the generation into a
+    /// refund if the send never dispatches); `Err(reopen)` =
+    /// window full, the extra send must not happen.
+    pub fn charge_additional(&self, model: &str) -> Result<u64, Instant> {
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
         e.last_touched = Instant::now();
         match e.rpm.reserve() {
-            Usability::Ready => None,
-            Usability::RateLimited(t) => Some(t),
-            Usability::Cooldown(t) => Some(t),
+            (Usability::Ready, Some(generation)) => Ok(generation),
+            (Usability::RateLimited(t), _) | (Usability::Cooldown(t), _) => Err(t),
+            // Ready without a generation cannot happen (reserve
+            // always tokens a booking); refuse rather than book
+            // an unrefundable, unidentifiable slot.
+            (Usability::Ready, None) => Err(Instant::now()),
         }
     }
 
@@ -1136,7 +1160,7 @@ fn apply_rpm(g: &mut BTreeMap<String, Entry>, model: &str, limit: u32, safety_ma
             e.rpm_config = Some((limit, safety_margin_pct));
         }
         None => {
-            e.rpm = FixedWindowRpm::with_margin(limit, safety_margin_pct);
+            e.rpm.restart_with_limit(limit, safety_margin_pct);
             e.rpm_config = Some((limit, safety_margin_pct));
         }
     }
@@ -1199,11 +1223,11 @@ impl ModelHealth {
 
 pub trait HealthView: Send + Sync {
     fn reserve(&self, candidate: &Candidate) -> Usability;
-    /// Reserve, also returning the half-open canary claim token
-    /// when this attempt is the single probe (see
-    /// [`HealthState::reserve_claim`]). Default: no claim.
-    fn reserve_claim(&self, candidate: &Candidate) -> (Usability, Option<u64>) {
-        (self.reserve(candidate), None)
+    /// Reserve, also returning the reservation tokens (canary
+    /// claim + RPM window generation; see
+    /// [`HealthState::reserve_claim`]). Default: no tokens.
+    fn reserve_claim(&self, candidate: &Candidate) -> (Usability, Reservation) {
+        (self.reserve(candidate), Reservation::default())
     }
     fn peek(&self, candidate: &Candidate) -> Usability;
     fn record(&self, candidate: &Candidate, outcome: Outcome);
@@ -1235,16 +1259,17 @@ pub trait HealthView: Send + Sync {
     fn release_probe_claim(&self, candidate: &Candidate, _claim: Option<u64>) {
         self.release_probe(candidate);
     }
-    /// Give back RPM slots for sends that never contacted an
-    /// upstream (see [`HealthState::refund_reservation`]).
-    /// Default no-op for views without accounting.
-    fn refund_reservation(&self, _candidate: &Candidate, _count: u32) {}
+    /// Give back the RPM slot booked under `generation` for a
+    /// send that never contacted an upstream (see
+    /// [`HealthState::refund_reservation`]). Default no-op for
+    /// views without accounting.
+    fn refund_reservation(&self, _candidate: &Candidate, _generation: u64) {}
     /// Book one additional RPM slot for an extra send inside an
     /// admitted attempt (see [`HealthState::charge_additional`]).
-    /// `None` = charged (or no accounting); `Some(reopen)` =
-    /// window full, do not send.
-    fn charge_additional(&self, _candidate: &Candidate) -> Option<Instant> {
-        None
+    /// `Ok(generation)` = charged (or no accounting);
+    /// `Err(reopen)` = window full, do not send.
+    fn charge_additional(&self, _candidate: &Candidate) -> Result<u64, Instant> {
+        Ok(0)
     }
 }
 
@@ -1252,7 +1277,7 @@ impl HealthView for HealthState {
     fn reserve(&self, candidate: &Candidate) -> Usability {
         self.reserve(&candidate.model)
     }
-    fn reserve_claim(&self, candidate: &Candidate) -> (Usability, Option<u64>) {
+    fn reserve_claim(&self, candidate: &Candidate) -> (Usability, Reservation) {
         self.reserve_claim(&candidate.model)
     }
     fn peek(&self, candidate: &Candidate) -> Usability {
@@ -1282,10 +1307,10 @@ impl HealthView for HealthState {
     fn release_probe_claim(&self, candidate: &Candidate, claim: Option<u64>) {
         self.release_probe_claim(&candidate.model, claim)
     }
-    fn refund_reservation(&self, candidate: &Candidate, count: u32) {
-        self.refund_reservation(&candidate.model, count)
+    fn refund_reservation(&self, candidate: &Candidate, generation: u64) {
+        self.refund_reservation(&candidate.model, generation)
     }
-    fn charge_additional(&self, candidate: &Candidate) -> Option<Instant> {
+    fn charge_additional(&self, candidate: &Candidate) -> Result<u64, Instant> {
         self.charge_additional(&candidate.model)
     }
 }
@@ -1362,11 +1387,11 @@ mod tests {
 
         // Transitions to HALF_OPEN and allows probe request
         assert_eq!(h.circuit_state("beta"), CircuitState::HalfOpen);
-        let (usability, claim) = h.reserve_claim("beta/m");
+        let (usability, reservation) = h.reserve_claim("beta/m");
         assert!(usability.is_ready());
 
         // On success, transitions back to CLOSED!
-        h.record_since_claim("beta/m", Outcome::Success, None, claim);
+        h.record_since_claim("beta/m", Outcome::Success, None, reservation.claim);
         assert_eq!(h.circuit_state("beta"), CircuitState::Closed);
     }
 
@@ -1385,7 +1410,7 @@ mod tests {
         assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
 
         // First reserve admits the canary; a concurrent second is blocked.
-        let (usability, claim) = h.reserve_claim("p/m");
+        let (usability, reservation) = h.reserve_claim("p/m");
         assert!(usability.is_ready());
         assert!(!h.reserve("p/m").is_ready(), "only one canary at a time");
         assert!(
@@ -1394,7 +1419,7 @@ mod tests {
         );
 
         // The canary succeeds -> CLOSED, traffic flows again.
-        h.record_since_claim("p/m", Outcome::Success, None, claim);
+        h.record_since_claim("p/m", Outcome::Success, None, reservation.claim);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
         assert!(h.reserve("p/m").is_ready());
     }
@@ -1559,14 +1584,22 @@ mod tests {
     fn refund_and_charge_additional_account_per_send() {
         let h = HealthState::default();
         h.set_rpm("p/m", 2, 100);
-        assert!(h.reserve("p/m").is_ready());
+        let (usability, reservation) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
+        let generation = reservation.rpm_generation.expect("slot token");
         // Extra send inside the admitted attempt charges again.
-        assert_eq!(h.charge_additional("p/m"), None);
+        assert!(h.charge_additional("p/m").is_ok());
         // Window full: a third send must not happen.
-        assert!(h.charge_additional("p/m").is_some());
+        assert!(h.charge_additional("p/m").is_err());
+        // A refund carrying a foreign generation frees nothing.
+        h.refund_reservation("p/m", generation.wrapping_add(999));
+        assert!(
+            h.charge_additional("p/m").is_err(),
+            "stale refund is a no-op"
+        );
         // Refund (a send that never contacted) frees a slot.
-        h.refund_reservation("p/m", 1);
-        assert_eq!(h.charge_additional("p/m"), None);
+        h.refund_reservation("p/m", generation);
+        assert!(h.charge_additional("p/m").is_ok());
         let entry = h.snapshot().into_iter().find(|s| s.model == "p/m").unwrap();
         assert_eq!(entry.rpm_used, 2);
         assert_eq!(entry.rpm_limit, 2);
@@ -1647,7 +1680,7 @@ mod tests {
     #[test]
     fn release_probe_frees_canary_without_a_verdict() {
         let h = half_open_health();
-        let (usability, claim) = h.reserve_claim("p/m");
+        let (usability, reservation) = h.reserve_claim("p/m");
         assert!(usability.is_ready());
         assert!(!h.reserve("p/m").is_ready(), "single canary");
         // A tokenless (non-owner) release must not free the claim.
@@ -1655,15 +1688,15 @@ mod tests {
         assert!(!h.reserve("p/m").is_ready(), "non-owner release is a no-op");
         // Neutral release by the owner (abandoned canary): next
         // request may probe, breaker neither closed nor re-opened.
-        h.release_probe_claim("p/m", claim);
+        h.release_probe_claim("p/m", reservation.claim);
         assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
-        let (usability, claim) = h.reserve_claim("p/m");
+        let (usability, reservation) = h.reserve_claim("p/m");
         assert!(usability.is_ready());
         assert!(!h.reserve("p/other").is_ready(), "still single canary");
-        h.record_since_claim("p/m", Outcome::Success, None, claim);
+        h.record_since_claim("p/m", Outcome::Success, None, reservation.claim);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
         // Release with no claim outstanding is a no-op.
-        h.release_probe_claim("p/m", claim);
+        h.release_probe_claim("p/m", reservation.claim);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
     }
 
@@ -1712,10 +1745,10 @@ mod tests {
         // lease, the claim is stealable instead of stranding the
         // provider in HalfOpen forever.
         std::thread::sleep(Duration::from_millis(80));
-        let (usability, claim) = h.reserve_claim("p/m");
+        let (usability, reservation) = h.reserve_claim("p/m");
         assert!(usability.is_ready(), "expired lease stolen");
         assert!(!h.reserve("p/m").is_ready(), "new claim is exclusive");
-        h.record_since_claim("p/m", Outcome::Success, None, claim);
+        h.record_since_claim("p/m", Outcome::Success, None, reservation.claim);
         assert_eq!(h.circuit_state("p"), CircuitState::Closed);
     }
 
@@ -1810,9 +1843,9 @@ mod tests {
         // serialising the provider one probe at a time.
         for outcome in [Outcome::fallback(429), Outcome::ClientError { status: 400 }] {
             let h = half_open_health();
-            let (usability, claim) = h.reserve_claim("p/m");
+            let (usability, reservation) = h.reserve_claim("p/m");
             assert!(usability.is_ready(), "canary admitted");
-            h.record_since_claim("p/m", outcome, None, claim);
+            h.record_since_claim("p/m", outcome, None, reservation.claim);
             assert_eq!(
                 h.circuit_state("p"),
                 CircuitState::Closed,

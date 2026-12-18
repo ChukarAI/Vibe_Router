@@ -153,6 +153,12 @@ stall_timeout_ms = 360000
 # omitted. Enable only behind proxies/clients whose header
 # timeout is shorter than worst-case failover.
 # stream_early_commit_ms = 10000
+# Cap on sleeping inside a request when every candidate is
+# cooling down / rate-limited (ms, default 2000). A reopen
+# inside the cap waits and retries; beyond it the request
+# fails fast with 429/503 + Retry-After instead of queueing
+# behind the whole cooldown. 0 = never wait.
+max_blocked_wait_ms = 2000
 
 # Same-candidate automatic retries before falling over to the next provider.
 [strategy.retry.by_status.502]

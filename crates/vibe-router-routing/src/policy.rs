@@ -30,6 +30,17 @@ pub struct Policy {
     /// Separate from `request_budget`, which never kills an
     /// opened stream.
     pub stream_total_timeout: Option<Duration>,
+    /// Cap on the all-candidates-blocked wait
+    /// (`strategy.max_blocked_wait_ms`, default 2s): when every
+    /// candidate is cooling down / rate-limited and the earliest
+    /// reopen is further away than this, fail fast with the
+    /// terminal 429/503 + `Retry-After` instead of sleeping
+    /// inside the request. Sleeping up to the full request
+    /// budget (the old behaviour) collapsed throughput under
+    /// load: every request queued behind a 30s cooldown.
+    /// `Duration::ZERO` = never wait. A reopen inside the cap
+    /// (and inside the request budget) still waits and retries.
+    pub max_blocked_wait: Duration,
 }
 
 impl Default for Policy {
@@ -42,6 +53,7 @@ impl Default for Policy {
             default_retry_delay: Duration::from_millis(500),
             combo_latency_ordering: false,
             stream_total_timeout: None,
+            max_blocked_wait: Duration::from_millis(2_000),
         }
     }
 }
