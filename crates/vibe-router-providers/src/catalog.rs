@@ -2910,9 +2910,14 @@ async fn catalog_url_is_safe(raw: &str) -> bool {
     match lookup {
         // One shared range policy with the transport's per-request
         // check (crate::ssrf): the duplicate tables here drifted.
+        // Resolved answers use the resolved predicate: fake-IP DNS
+        // placeholders (198.18.0.0/15, documentation ranges) are
+        // how Clash-style resolvers answer for public hostnames,
+        // not routable targets. The literal check above already
+        // applied the full table to an IP written in the URL.
         Ok(Ok(addrs)) => !addrs
             .into_iter()
-            .any(|a| crate::ssrf::is_blocked_ip(&a.ip())),
+            .any(|a| crate::ssrf::is_blocked_resolved_ip(&a.ip())),
         // Unresolvable here does NOT reject the entry: a transient DNS
         // outage during a refresh must not wipe every catalog provider
         // via stale cleanup. The transport re-checks per request and

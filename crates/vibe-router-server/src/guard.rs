@@ -10,7 +10,13 @@
 //!   metadata, RFC1918, CGNAT, benchmarking, documentation,
 //!   reserved, multicast, and IPv4-embedding forms like NAT64
 //!   whose embedded address is non-public) are rejected unless
-//!   `server.allow_local_upstreams = true`.
+//!   `server.allow_local_upstreams = true`. A literal IP in the
+//!   URL gets the full table; a DNS answer exempts only the
+//!   fake-IP placeholder ranges (198.18.0.0/15 benchmarking and
+//!   the documentation ranges), which Clash-style fake-IP
+//!   resolvers hand out for public hostnames and intercept —
+//!   they are not routable targets, so blocking them breaks
+//!   every public upstream behind such a resolver.
 //! * [`is_forbidden_runtime_secret`] — runtime providers may not smuggle
 //!   `env:` / `file:` secret references that would exfiltrate host secrets to
 //!   an attacker-controlled base URL. Those references are trusted only in the
@@ -332,7 +338,11 @@ pub async fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), S
     .await;
     match lookup {
         Ok(Ok(addrs)) => {
-            if addrs.into_iter().any(|a| is_blocked_ip(a.ip())) {
+            // Resolved answers: fake-IP placeholders allowed,
+            // reachable non-public ranges blocked (module docs).
+            // The literal check above already applied the full
+            // table to an IP written in the URL.
+            if addrs.into_iter().any(|a| is_blocked_resolved_ip(a.ip())) {
                 return Err(format!(
                     "host `{host}` resolves to a loopback, link-local, or private address; \
                      set server.allow_local_upstreams = true to permit trusted local upstreams"
@@ -365,17 +375,27 @@ fn host_is_blocked(host: &str) -> bool {
     }
 }
 
-/// One blocked-address policy for literal hosts and resolved
-/// addresses alike — the two used to carry separate copies of
-/// the v6 rules, free to drift.
+/// Blocked-address policy for a literal IP written in the URL:
+/// the full table, no exemptions.
 fn is_blocked_ip(ip: IpAddr) -> bool {
+    is_blocked(ip, false)
+}
+
+/// Blocked-address policy for a DNS answer: identical except
+/// the fake-IP placeholder ranges (198.18.0.0/15 and the
+/// documentation ranges) are allowed — see module docs.
+fn is_blocked_resolved_ip(ip: IpAddr) -> bool {
+    is_blocked(ip, true)
+}
+
+fn is_blocked(ip: IpAddr, resolved: bool) -> bool {
     match ip {
-        IpAddr::V4(v4) => is_blocked_v4(v4),
-        IpAddr::V6(v6) => is_blocked_v6(v6),
+        IpAddr::V4(v4) => is_blocked_v4(v4, resolved),
+        IpAddr::V6(v6) => is_blocked_v6(v6, resolved),
     }
 }
 
-fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
+fn is_blocked_v4(v4: std::net::Ipv4Addr, resolved: bool) -> bool {
     let o = v4.octets();
     v4.is_loopback()
         || v4.is_link_local()
@@ -383,16 +403,18 @@ fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
         || v4.is_unspecified()
         || v4.is_broadcast()
         || v4.is_multicast() // 224.0.0.0/4
-        || v4.is_documentation() // TEST-NET-1/2/3
+        // Fake-IP placeholders: blocked as literals, allowed
+        // as DNS answers (module docs).
+        || (!resolved && v4.is_documentation()) // TEST-NET-1/2/3
         || o[0] == 0 // 0.0.0.0/8 "this network": not routable
         || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64.0.0/10 CGNAT shared space
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
+        || (!resolved && o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
         || o[0] >= 240 // 240.0.0.0/4 reserved (incl. limited broadcast)
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF special registry
         || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 deprecated 6to4 relay
 }
 
-fn is_blocked_v6(v6: std::net::Ipv6Addr) -> bool {
+fn is_blocked_v6(v6: std::net::Ipv6Addr, resolved: bool) -> bool {
     let seg = v6.segments();
     if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
         return true;
@@ -404,21 +426,23 @@ fn is_blocked_v6(v6: std::net::Ipv6Addr) -> bool {
     // IPv4-mapped (::ffff:127.0.0.1) and IPv4-compatible
     // (::127.0.0.1).
     if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-        return is_blocked_v4(v4);
+        return is_blocked_v4(v4, resolved);
     }
     // NAT64 well-known prefix 64:ff9b::/96: embedded IPv4 in
     // the last 32 bits. The local-use prefix 64:ff9b:1::/48
     // falls through to the non-global check below and is
     // blocked whole — its embedding is operator-defined.
     if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-        return is_blocked_v4(embedded_v4(seg[6], seg[7]));
+        return is_blocked_v4(embedded_v4(seg[6], seg[7]), resolved);
     }
     // 6to4 2002::/16: embedded IPv4 in segments 1-2.
     if seg[0] == 0x2002 {
-        return is_blocked_v4(embedded_v4(seg[1], seg[2]));
+        return is_blocked_v4(embedded_v4(seg[1], seg[2]), resolved);
     }
     // Special ranges inside global unicast space.
-    let special_global = (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+    // 2001:db8::/32 documentation is a fake-IP placeholder
+    // when resolved, so it only blocks as a literal.
+    let special_global = (!resolved && seg[0] == 0x2001 && seg[1] == 0x0db8)
         || (seg[0] == 0x2001 && seg[1] == 0) // 2001::/32 Teredo
         || (seg[0] == 0x2001 && seg[1] == 2 && seg[2] == 0) // 2001:2::/48 benchmarking
         || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2
@@ -494,9 +518,10 @@ mod tests {
     #[tokio::test]
     async fn ssrf_allows_public_targets_and_rejects_bad_schemes() {
         // Public IP literal, not a real hostname: the test must
-        // not depend on external DNS (fake-IP proxy resolvers
-        // answer public names from 198.18.0.0/15, which is now
-        // correctly blocked as benchmarking space).
+        // not depend on external DNS. (A fake-IP resolver
+        // answering a public name from 198.18.0.0/15 is allowed
+        // by the resolved predicate; a literal 198.18.x URL is
+        // still blocked — see the table test below.)
         assert!(validate_upstream_url("https://93.184.216.34/v1", false)
             .await
             .is_ok());
@@ -623,6 +648,61 @@ mod tests {
             "2002:808:808::1",
         ] {
             assert!(!host_is_blocked(good), "{good} must stay allowed");
+        }
+    }
+
+    #[test]
+    fn ssrf_resolved_fake_ip_placeholders_allowed() {
+        let resolved = |s: &str| is_blocked_resolved_ip(s.parse::<IpAddr>().unwrap());
+        // Fake-IP DNS placeholders: allowed as DNS answers…
+        for good in [
+            "198.18.0.1",
+            "198.18.12.34",
+            "198.19.255.255",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "2001:db8::1",
+            "::ffff:198.18.0.1",
+            "64:ff9b::198.18.0.1", // NAT64 embedding a placeholder
+            "8.8.8.8",
+        ] {
+            assert!(!resolved(good), "resolved {good} must be allowed");
+        }
+        // …but blocked written literally in the URL.
+        for bad in [
+            "198.18.0.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "2001:db8::1",
+            "::ffff:198.18.0.1",
+        ] {
+            assert!(host_is_blocked(bad), "literal {bad} must be blocked");
+        }
+        // Reachable non-public ranges stay blocked resolved.
+        for bad in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "0.0.0.0",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "fec0::1",
+            "ff02::1",
+            "2001::1", // Teredo, blocked whole
+            "::ffff:169.254.169.254",
+            "64:ff9b::169.254.169.254", // NAT64 embedding metadata
+            "64:ff9b:1::1",
+            "2002:a9fe:a9fe::1", // 6to4 embedding metadata
+        ] {
+            assert!(resolved(bad), "resolved {bad} must be blocked");
         }
     }
 

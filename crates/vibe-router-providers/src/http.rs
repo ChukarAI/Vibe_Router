@@ -295,8 +295,26 @@ impl HttpUpstream {
                     !addrs
                         .iter()
                         .all(|a| crate::ssrf::is_discovery_local_ip(&a.ip()))
-                } else {
+                } else if host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok()
+                {
+                    // The URL itself names an IP literal: the full
+                    // table applies, fake-IP placeholders included.
+                    // (This check has no separate literal pre-check;
+                    // lookup_host just echoes the literal back, so
+                    // without this branch a literal 198.18.x base
+                    // URL would ride the resolved exemption.)
                     addrs.iter().any(|a| crate::ssrf::is_blocked_ip(&a.ip()))
+                } else {
+                    // DNS answers: fake-IP placeholders (198.18/15,
+                    // documentation ranges) are allowed, every
+                    // reachable non-public range stays blocked.
+                    addrs
+                        .iter()
+                        .any(|a| crate::ssrf::is_blocked_resolved_ip(&a.ip()))
                 }
             }
             _ => true,

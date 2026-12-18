@@ -1,10 +1,10 @@
 //! Hermetic tests for remote-catalog synchronization. The catalog feed is
 //! served by the loopback mock upstream; provider base URLs inside the feed are
 //! public IP literals that are never actually contacted (registration only).
-//! IP literals, not example hostnames: the SSRF policy blocks the
-//! benchmarking range, and fake-IP DNS resolvers answer example
-//! hostnames from exactly that range, which would reject every
-//! fixture provider at registration. Each former hostname maps to
+//! IP literals, not example hostnames: registration resolves
+//! hostnames, and these tests must not depend on the host's DNS
+//! (fake-IP resolvers answer from 198.18.0.0/15 — allowed as a
+//! resolved answer, but still not hermetic). Each former hostname maps to
 //! a distinct 93.184.216.x literal so moved/attacker/configured
 //! endpoints stay distinguishable.
 
