@@ -79,9 +79,11 @@ pub struct AppState {
     /// validation rejects an explicit 0 and the default is 60s,
     /// so there is no disabled state to encode.
     body_read_timeout_ms: AtomicU64,
-    /// Global concurrent-inference-request gate
+    /// Global concurrent-inference-request gate: a count cap
     /// (`server.max_concurrent_requests`, absent = hardware
-    /// profile default). Inference handlers acquire a permit
+    /// profile default) plus a byte budget over summed declared
+    /// request-body sizes (`server.max_concurrent_body_mb`,
+    /// same deferral). Inference handlers acquire a permit
     /// after auth, before the body is read, and hold it until
     /// the response stream ends; excess requests are rejected
     /// `503` + `Retry-After: 1`, never queued. Resized in place
@@ -187,65 +189,130 @@ pub struct AppState {
     totals_generation: AtomicU64,
 }
 
+/// Hard cap on one inference/admin request body (the axum
+/// `DefaultBodyLimit` in routes). Also the cap on a single
+/// request's byte-gate charge: a declared length above it is
+/// charged as exactly this, so one max-size request is always
+/// admissible to an empty gate.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Accounting unit of the byte-weighted gate. 64 KiB keeps the
+/// arithmetic in small integers (a max-size body is 512 units)
+/// while rounding any real prompt up by at most one unit; a
+/// request at or under one unit is charged one unit, so small
+/// requests stay count-bound exactly as before the byte gate.
+pub(crate) const BODY_WEIGHT_UNIT_BYTES: usize = 64 * 1024;
+
+/// Charge for a request with no usable `Content-Length`
+/// (chunked transfer, or an unparsable header): 4 MiB, well
+/// above a typical prompt and well below the body limit.
+/// Residual, stated plainly: a chunked body larger than this
+/// is under-charged, so the byte budget bounds declared-length
+/// traffic exactly and chunked traffic only at this assumed
+/// size — the count cap and the 32 MiB body limit still bound
+/// the chunked worst case.
+pub(crate) const UNKNOWN_BODY_WEIGHT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Byte-gate charge, in [`BODY_WEIGHT_UNIT_BYTES`] units, for a
+/// request whose `Content-Length` header value is `declared`
+/// (`None` when absent or not valid UTF-8). The declared
+/// length is a trustworthy upper bound — hyper enforces it on
+/// the wire — so charging it before the body is read bounds
+/// the bytes the handler will ever hold for this request. It
+/// is capped at [`MAX_REQUEST_BODY_BYTES`] (a larger declared
+/// body is rejected `413` at collection, but must not be
+/// charged more than a max-size one) and floored at one unit.
+pub(crate) fn declared_body_weight_units(declared: Option<&str>) -> usize {
+    let bytes = declared
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| {
+            usize::try_from(n)
+                .unwrap_or(usize::MAX)
+                .min(MAX_REQUEST_BODY_BYTES)
+        })
+        .unwrap_or(UNKNOWN_BODY_WEIGHT_BYTES);
+    bytes.div_ceil(BODY_WEIGHT_UNIT_BYTES).max(1)
+}
+
 /// Global cap on a concurrently held resource — served
 /// inference requests (`AppState::concurrency`) and accepted
-/// client connections (`AppState::connections`): a resizable
-/// semaphore plus the bookkeeping a plain semaphore cannot
-/// express.
+/// client connections (`AppState::connections`).
 ///
-/// Reject, don't queue: [`Self::try_acquire`] never waits, so a
-/// saturated router answers `503` + `Retry-After: 1` immediately
-/// (and the accept loop closes excess connections at once)
-/// instead of stacking handler tasks, bodies, and upstream
-/// connections behind a queue — the unbounded count is exactly
-/// the resource hole being closed (measured ~84 KB RSS + 2 FDs
-/// per sleeping request, ~5.9 MB per 1 MiB-body request,
-/// ~13 KiB RSS + 1 FD per idle/pre-header connection).
+/// Two dimensions, one admission decision under one mutex:
+/// a count cap (`limit` permits) and, for the inference gate,
+/// a byte budget (`byte_limit_units`) over the summed
+/// declared body sizes of held permits. The count cap alone
+/// admitted `limit` x the 32 MiB body limit — 32 x 32 MiB =
+/// 1 GiB of request bodies on the VPS profile, before
+/// JSON-parse expansion; the byte budget bounds that side
+/// while small requests (one unit each) stay count-bound
+/// exactly as before. The connection gate carries no byte
+/// budget (`None`): a connection has no declared body.
 ///
-/// Resize (config reload) never revokes a held permit. Growing
-/// adds permits; shrinking forgets idle permits first and
-/// records the rest as `shrink_debt`: permits released while
-/// debt is outstanding are forgotten instead of returned, so
-/// the effective limit converges to the shrunken value as
-/// in-flight requests finish rather than bouncing back to the
-/// old total. Growing again cancels outstanding debt before
-/// adding permits, so it cannot admit new requests while
-/// in-flight still exceeds the new limit.
+/// Reject, don't queue: [`Self::try_acquire_weighted`] never
+/// waits, so a saturated router answers `503` +
+/// `Retry-After: 1` immediately (and the accept loop closes
+/// excess connections at once) instead of stacking handler
+/// tasks, bodies, and upstream connections behind a queue —
+/// the unbounded count is exactly the resource hole being
+/// closed (measured ~84 KB RSS + 2 FDs per sleeping request,
+/// ~5.9 MB per 1 MiB-body request, ~13 KiB RSS + 1 FD per
+/// idle/pre-header connection).
 ///
-/// Every semaphore mutation (acquire, release, resize) runs
-/// under `inner`, which keeps `available + in_flight -
-/// shrink_debt == limit` exact at all times; the critical
-/// sections are non-blocking (`try_acquire`, permit return), so
-/// the mutex is never held across an await.
+/// Lone-request rule: when no byte charge is held, a request
+/// is admitted on the byte dimension even if its charge
+/// exceeds the whole budget (an explicit
+/// `max_concurrent_body_mb` below 32, or a shrink below a
+/// held charge). One max-size body can therefore never
+/// starve against an empty gate; it only waits — rejected,
+/// retryable — while other charges are held.
+///
+/// Resize (config reload) never revokes a held permit, on
+/// either dimension: admission is the pure predicate
+/// `in_flight < limit && (held == 0 || held + weight <=
+/// byte_limit)`, so a shrink below the held count/bytes
+/// simply admits nothing new until releases drain below the
+/// new cap, and growing back cannot admit while held still
+/// exceeds the grown cap. (This replaces the previous
+/// semaphore + shrink-debt bookkeeping, which emulated
+/// exactly this predicate; the gate is try-only, so no
+/// waiter ever needs waking and the mutex accounting is the
+/// whole mechanism.)
 pub struct ConcurrencyGate {
-    semaphore: Arc<tokio::sync::Semaphore>,
     inner: Mutex<ConcurrencyInner>,
-    /// Acquisitions rejected because the gate was saturated,
-    /// since process start (surfaced on `GET /api/status`).
+    /// Acquisitions rejected because the gate was saturated
+    /// on either dimension, since process start (surfaced on
+    /// `GET /api/status`).
     rejected: AtomicU64,
 }
 
 struct ConcurrencyInner {
-    /// Effective cap (explicit config, else profile default).
+    /// Effective count cap (explicit config, else profile
+    /// default).
     limit: usize,
+    /// Effective byte budget in
+    /// [`BODY_WEIGHT_UNIT_BYTES`] units, or `None` for a
+    /// count-only gate (connections).
+    byte_limit_units: Option<usize>,
     /// Permits currently held (requests or connections).
     in_flight: usize,
-    /// Released permits still to forget after a shrink below
-    /// the then-held count. Invariant: `shrink_debt <=
-    /// in_flight` (debt is only created against held permits
-    /// and is paid down by their release).
-    shrink_debt: usize,
+    /// Summed byte charge of held permits, in units. May
+    /// exceed `byte_limit_units` after a lone oversize
+    /// admission or a shrink; admission then waits for drain.
+    held_weight_units: usize,
 }
 
-/// One held slot. Dropping it releases the slot (or pays down
-/// shrink debt — see [`ConcurrencyGate`]). For inference it is
+/// One held slot. Dropping it releases the slot and its byte
+/// charge — on completion, on error return, and on client
+/// disconnect alike, since every one of those paths drops
+/// the handler/stream task that owns it. For inference it is
 /// moved into the stream relay/outcome task so the slot is
 /// held until the response stream ends, not merely until
 /// headers are sent; for connections it is moved into the
 /// connection task and held until the connection closes.
 pub struct ConcurrencyPermit {
     gate: Arc<ConcurrencyGate>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    weight_units: usize,
 }
 
 impl std::fmt::Debug for ConcurrencyPermit {
@@ -256,94 +323,92 @@ impl std::fmt::Debug for ConcurrencyPermit {
 
 impl Drop for ConcurrencyPermit {
     fn drop(&mut self) {
-        let Some(permit) = self.permit.take() else {
-            return;
-        };
         let mut inner = self.gate.inner.lock();
         inner.in_flight -= 1;
-        if inner.shrink_debt > 0 {
-            inner.shrink_debt -= 1;
-            permit.forget();
-        } else {
-            drop(permit);
-        }
+        inner.held_weight_units -= self.weight_units;
     }
 }
 
 impl ConcurrencyGate {
+    /// Count-only gate (accepted connections).
     pub fn new(limit: usize) -> Arc<Self> {
+        Self::with_byte_limit(limit, None)
+    }
+
+    /// Count + byte-budget gate (inference requests).
+    /// `byte_limit_units` is in [`BODY_WEIGHT_UNIT_BYTES`]
+    /// units.
+    pub fn with_byte_limit(limit: usize, byte_limit_units: Option<usize>) -> Arc<Self> {
         // Config validation rejects 0 and profile defaults are
         // positive; clamp anyway so no caller can build a
-        // reject-everything gate or exceed the semaphore's
-        // permit ceiling (which would panic).
-        let limit = limit.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        // reject-everything gate.
         Arc::new(Self {
-            semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
             inner: Mutex::new(ConcurrencyInner {
-                limit,
+                limit: limit.max(1),
+                byte_limit_units: byte_limit_units.map(|b| b.max(1)),
                 in_flight: 0,
-                shrink_debt: 0,
+                held_weight_units: 0,
             }),
             rejected: AtomicU64::new(0),
         })
     }
 
-    /// Take a slot without waiting. Saturation is
-    /// [`RouterError::Overloaded`] (the inference surface
-    /// answers 503 + `Retry-After: 1`; the accept loop just
-    /// closes the excess connection), counted for
-    /// `GET /api/status`.
+    /// Take a count-only slot without waiting (connections).
     pub fn try_acquire(self: &Arc<Self>) -> Result<ConcurrencyPermit, RouterError> {
+        self.try_acquire_weighted(0)
+    }
+
+    /// Take a slot charged `weight_units` against the byte
+    /// budget, without waiting. Saturation on either
+    /// dimension is [`RouterError::Overloaded`] (the inference
+    /// surface answers 503 + `Retry-After: 1`; the accept loop
+    /// just closes the excess connection), counted for
+    /// `GET /api/status`.
+    pub fn try_acquire_weighted(
+        self: &Arc<Self>,
+        weight_units: usize,
+    ) -> Result<ConcurrencyPermit, RouterError> {
         let mut inner = self.inner.lock();
-        match self.semaphore.clone().try_acquire_owned() {
-            Ok(permit) => {
-                inner.in_flight += 1;
-                Ok(ConcurrencyPermit {
-                    gate: self.clone(),
-                    permit: Some(permit),
-                })
+        let count_ok = inner.in_flight < inner.limit;
+        let byte_ok = match inner.byte_limit_units {
+            None => true,
+            // Lone-request rule: an empty byte gate always
+            // admits, even a charge above the whole budget.
+            Some(budget) => {
+                inner.held_weight_units == 0
+                    || inner.held_weight_units.saturating_add(weight_units) <= budget
             }
-            Err(_) => {
-                self.rejected.fetch_add(1, Ordering::Relaxed);
-                Err(RouterError::Overloaded { limit: inner.limit })
-            }
+        };
+        if count_ok && byte_ok {
+            inner.in_flight += 1;
+            inner.held_weight_units += weight_units;
+            Ok(ConcurrencyPermit {
+                gate: self.clone(),
+                weight_units,
+            })
+        } else {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            Err(RouterError::Overloaded { limit: inner.limit })
         }
     }
 
-    /// Apply a reloaded cap in place. Held permits are never
-    /// revoked; see the type docs for shrink-debt convergence.
+    /// Apply a reloaded count cap in place. Held permits are
+    /// never revoked; see the type docs for convergence.
     pub fn resize(&self, limit: usize) {
-        let limit = limit.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
-        let mut inner = self.inner.lock();
-        let total = self.semaphore.available_permits() + inner.in_flight - inner.shrink_debt;
-        if limit > total {
-            let grow = limit - total;
-            // Cancel shrink debt first: adding fresh permits
-            // while in-flight still exceeds the new limit would
-            // admit requests the cap says must wait for drain.
-            let cancel = inner.shrink_debt.min(grow);
-            inner.shrink_debt -= cancel;
-            let add = grow - cancel;
-            if add > 0 {
-                self.semaphore.add_permits(add);
-            }
-        } else if limit < total {
-            let shrink = total - limit;
-            let forget = shrink.min(self.semaphore.available_permits());
-            let forgotten = if forget > 0 {
-                self.semaphore.forget_permits(forget)
-            } else {
-                0
-            };
-            // Whatever could not be forgotten from the idle
-            // pool is owed by held permits as they release.
-            inner.shrink_debt += shrink - forgotten;
-        }
-        inner.limit = limit;
+        self.inner.lock().limit = limit.max(1);
+    }
+
+    /// Apply a reloaded byte budget (in
+    /// [`BODY_WEIGHT_UNIT_BYTES`] units) in place. Held
+    /// charges are never revoked; see the type docs.
+    pub fn resize_byte_limit(&self, byte_limit_units: usize) {
+        self.inner.lock().byte_limit_units = Some(byte_limit_units.max(1));
     }
 
     /// `(limit, in_flight, rejected_total)` for
-    /// `GET /api/status`.
+    /// `GET /api/status`. The byte dimension is deliberately
+    /// not on the wire; `rejected_total` counts rejections on
+    /// either dimension.
     pub fn snapshot(&self) -> (usize, usize, u64) {
         let inner = self.inner.lock();
         (
@@ -351,6 +416,17 @@ impl ConcurrencyGate {
             inner.in_flight,
             self.rejected.load(Ordering::Relaxed),
         )
+    }
+
+    /// `(byte_limit_units, held_weight_units)`, or `None` for
+    /// a count-only gate. Test observability only; the byte
+    /// dimension is not part of the status wire shape.
+    #[cfg(test)]
+    pub(crate) fn byte_snapshot(&self) -> Option<(usize, usize)> {
+        let inner = self.inner.lock();
+        inner
+            .byte_limit_units
+            .map(|budget| (budget, inner.held_weight_units))
     }
 }
 
@@ -362,6 +438,20 @@ fn effective_max_concurrent_requests(cfg: &AppConfig, profile: &HardwareProfile)
     cfg.server
         .max_concurrent_requests
         .unwrap_or(profile.max_concurrent_requests)
+}
+
+/// Effective concurrent request-body byte budget, in
+/// [`BODY_WEIGHT_UNIT_BYTES`] units: an explicit
+/// `server.max_concurrent_body_mb` always wins; absent defers
+/// to the hardware profile (VPS 64, Portable 256, Workstation
+/// 512 MiB). Saturating conversion: an absurd explicit value
+/// must not wrap into a tiny budget.
+fn effective_max_concurrent_body_units(cfg: &AppConfig, profile: &HardwareProfile) -> usize {
+    let mb = cfg
+        .server
+        .max_concurrent_body_mb
+        .unwrap_or(profile.max_concurrent_body_mb);
+    mb.saturating_mul(1024 * 1024 / BODY_WEIGHT_UNIT_BYTES)
 }
 
 /// Effective accepted-connection cap: an explicit
@@ -983,8 +1073,10 @@ impl AppState {
             .cache
             .max_memory_mb
             .unwrap_or(hardware_profile.cache_capacity_mb);
-        let concurrency =
-            ConcurrencyGate::new(effective_max_concurrent_requests(cfg, &hardware_profile));
+        let concurrency = ConcurrencyGate::with_byte_limit(
+            effective_max_concurrent_requests(cfg, &hardware_profile),
+            Some(effective_max_concurrent_body_units(cfg, &hardware_profile)),
+        );
         let connections = ConcurrencyGate::new(effective_max_connections(cfg, &hardware_profile));
         warn_if_connection_cap_starves(cfg, &hardware_profile);
         let cache = Arc::new(vibe_router_cache::PromptCache::new(
@@ -1597,6 +1689,14 @@ impl AppState {
             cfg,
             &self.hardware_profile,
         ));
+        // The byte budget applies live the same way: held
+        // charges are never revoked, a shrink converges as
+        // in-flight requests finish.
+        self.concurrency
+            .resize_byte_limit(effective_max_concurrent_body_units(
+                cfg,
+                &self.hardware_profile,
+            ));
         // The connection cap applies live the same way: the
         // accept loop reads the gate per connection, and
         // shrinking never revokes a held connection.
@@ -2167,30 +2267,30 @@ mod tests {
         gate.resize(1);
         assert_eq!(gate.snapshot(), (1, 3, 0));
         assert!(gate.try_acquire().is_err());
-        drop(a); // pays shrink debt, does not free a slot
+        drop(a); // drains toward the cap, does not free a slot
         assert!(gate.try_acquire().is_err(), "2 held > limit 1");
-        drop(b); // pays the last debt
+        drop(b); // drains to the cap
         assert!(gate.try_acquire().is_err(), "1 held == limit 1");
-        drop(c); // returns the one surviving permit
+        drop(c); // drains below the cap
         let _d = gate.try_acquire().expect("converged to limit 1");
         assert!(gate.try_acquire().is_err());
         assert_eq!(gate.snapshot().0, 1);
     }
 
     #[test]
-    fn concurrency_gate_grow_cancels_shrink_debt_before_adding() {
+    fn concurrency_gate_grow_waits_for_drain_before_admitting() {
         let gate = ConcurrencyGate::new(3);
         let a = gate.try_acquire().unwrap();
         let b = gate.try_acquire().unwrap();
         let c = gate.try_acquire().unwrap();
-        gate.resize(1); // debt 2 against the 3 held
+        gate.resize(1); // 3 held against a cap of 1
                         // Growing back to 2 must not admit a 4th request while
-                        // 3 are in flight: it cancels debt, adds nothing.
+                        // 3 are in flight.
         gate.resize(2);
         assert!(gate.try_acquire().is_err(), "3 held > limit 2");
-        drop(a); // forgotten (remaining debt)
+        drop(a); // still at the grown cap
         assert!(gate.try_acquire().is_err(), "2 held == limit 2");
-        drop(b); // returned: one slot free
+        drop(b); // below the cap: one slot free
         let _d = gate.try_acquire().expect("drained below limit 2");
         assert!(gate.try_acquire().is_err());
         drop(c);
@@ -2201,6 +2301,174 @@ mod tests {
         let _g = gate.try_acquire().unwrap();
         assert!(gate.try_acquire().is_err(), "limit 4 saturated");
         assert_eq!(gate.snapshot().0, 4);
+    }
+
+    #[test]
+    fn declared_body_weight_caps_rounds_and_defaults() {
+        // No usable Content-Length (chunked / unparsable):
+        // the fixed 4 MiB assumed charge = 64 units.
+        assert_eq!(declared_body_weight_units(None), 64);
+        assert_eq!(declared_body_weight_units(Some("chunked")), 64);
+        assert_eq!(declared_body_weight_units(Some("-5")), 64);
+        // Floor of one unit; exact units do not round up, one
+        // byte over does.
+        assert_eq!(declared_body_weight_units(Some("0")), 1);
+        assert_eq!(declared_body_weight_units(Some("1")), 1);
+        assert_eq!(declared_body_weight_units(Some("65536")), 1);
+        assert_eq!(declared_body_weight_units(Some("65537")), 2);
+        assert_eq!(declared_body_weight_units(Some(" 1048576 ")), 16);
+        // Capped at the 32 MiB body limit (512 units), however
+        // large the declared length: a lone max-size request
+        // is never charged more than the limit it must fit.
+        assert_eq!(declared_body_weight_units(Some("33554432")), 512);
+        assert_eq!(declared_body_weight_units(Some("1073741824")), 512);
+        assert_eq!(
+            declared_body_weight_units(Some("18446744073709551615")),
+            512
+        );
+    }
+
+    #[test]
+    fn byte_gate_bounds_many_large_bodies_below_count_cap() {
+        // VPS shape: count 32, byte budget 64 MiB = 1024
+        // units. The count gate alone admitted 32 x 32 MiB;
+        // the byte gate admits exactly two max-size bodies.
+        let gate = ConcurrencyGate::with_byte_limit(32, Some(1024));
+        let max = declared_body_weight_units(Some("33554432"));
+        let a = gate.try_acquire_weighted(max).expect("first max body");
+        let _b = gate.try_acquire_weighted(max).expect("second max body");
+        assert_eq!(gate.byte_snapshot(), Some((1024, 1024)));
+        assert!(
+            gate.try_acquire_weighted(max).is_err(),
+            "third max body exceeds the byte budget at count 2 of 32"
+        );
+        assert!(
+            gate.try_acquire_weighted(1).is_err(),
+            "budget fully held: even a small body waits for drain"
+        );
+        assert_eq!(gate.snapshot(), (32, 2, 2), "byte rejections counted");
+        // Release frees exactly the held charge.
+        drop(a);
+        assert_eq!(gate.byte_snapshot(), Some((1024, 512)));
+        let _c = gate
+            .try_acquire_weighted(max)
+            .expect("released charge is reusable");
+    }
+
+    #[test]
+    fn byte_gate_leaves_small_requests_count_bound() {
+        // VPS shape again: 32 one-unit requests fill the count
+        // cap while using 32 of 1024 byte units — identical
+        // admission to the count-only gate.
+        let gate = ConcurrencyGate::with_byte_limit(32, Some(1024));
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            held.push(gate.try_acquire_weighted(1).expect("small request"));
+        }
+        assert_eq!(gate.byte_snapshot(), Some((1024, 32)));
+        assert!(gate.try_acquire_weighted(1).is_err(), "count cap binds");
+        drop(held.pop());
+        let _again = gate.try_acquire_weighted(1).expect("count slot freed");
+    }
+
+    #[test]
+    fn lone_oversize_request_admitted_to_empty_byte_gate() {
+        // Budget 1 MiB (16 units), charge a max-size body
+        // (512 units): admitted when the gate is empty, so a
+        // single large request can never starve — including
+        // under an explicit budget below the body limit.
+        let gate = ConcurrencyGate::with_byte_limit(32, Some(16));
+        let lone = gate
+            .try_acquire_weighted(512)
+            .expect("lone max-size request admitted");
+        assert_eq!(gate.byte_snapshot(), Some((16, 512)));
+        assert!(
+            gate.try_acquire_weighted(1).is_err(),
+            "nothing else joins an over-budget lone request"
+        );
+        drop(lone);
+        let _again = gate
+            .try_acquire_weighted(512)
+            .expect("empty gate admits the next lone request");
+    }
+
+    #[test]
+    fn byte_gate_resize_shrink_converges_and_grow_waits_for_drain() {
+        let gate = ConcurrencyGate::with_byte_limit(32, Some(1024));
+        let a = gate.try_acquire_weighted(512).unwrap();
+        let b = gate.try_acquire_weighted(512).unwrap();
+        // Shrink below the held charge: held permits keep
+        // serving; nothing new until held drains under 512.
+        gate.resize_byte_limit(512);
+        assert!(gate.try_acquire_weighted(1).is_err());
+        drop(a);
+        assert!(
+            gate.try_acquire_weighted(1).is_err(),
+            "512 held == budget 512"
+        );
+        // Growing back to 768 admits only what fits beside
+        // the still-held 512, not a fresh 768.
+        gate.resize_byte_limit(768);
+        let c = gate.try_acquire_weighted(256).expect("512 + 256 fits");
+        assert!(gate.try_acquire_weighted(1).is_err(), "768 held == budget");
+        drop(b);
+        drop(c);
+        let _d = gate.try_acquire_weighted(768).expect("drained gate");
+    }
+
+    #[test]
+    fn byte_charge_released_on_unwind() {
+        // The error/panic path: a permit dropped by unwinding
+        // (handler panic, cancelled future) releases its byte
+        // charge exactly like a normal return.
+        let gate = ConcurrencyGate::with_byte_limit(32, Some(16));
+        let gate2 = gate.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _permit = gate2.try_acquire_weighted(512).unwrap();
+            panic!("simulated handler panic");
+        }));
+        assert!(result.is_err());
+        assert_eq!(gate.snapshot(), (32, 0, 0));
+        assert_eq!(gate.byte_snapshot(), Some((16, 0)));
+        let _next = gate
+            .try_acquire_weighted(512)
+            .expect("charge released by unwind");
+    }
+
+    #[tokio::test]
+    async fn max_concurrent_body_mb_explicit_wins_absent_defers_and_reloads() {
+        // Absent on the VPS profile defers to its default
+        // (64 MiB = 1024 units of 64 KiB).
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert_eq!(state.concurrency.byte_snapshot(), Some((1024, 0)));
+        assert_eq!(
+            state.connections.byte_snapshot(),
+            None,
+            "connections stay count-only"
+        );
+
+        // Reload with an explicit budget resizes in place;
+        // reload back to absent restores the profile default.
+        let mut c2 = c.clone();
+        c2.server.max_concurrent_body_mb = Some(1);
+        c2.router.server.max_concurrent_body_mb = Some(1);
+        state.swap_config(&c2).unwrap();
+        assert_eq!(state.concurrency.byte_snapshot(), Some((16, 0)));
+        state.swap_config(&c).unwrap();
+        assert_eq!(state.concurrency.byte_snapshot(), Some((1024, 0)));
+
+        // Explicit at build wins over the profile default
+        // (Workstation would otherwise allow 512 MiB).
+        let state = AppState::build(&c2, Some(RuntimeProfile::Workstation))
+            .await
+            .unwrap();
+        assert_eq!(state.concurrency.byte_snapshot(), Some((16, 0)));
     }
 
     #[tokio::test]

@@ -577,6 +577,13 @@ impl RouterConfig {
                  concurrent-request count is the resource hole it closes)",
             ));
         }
+        if self.server.max_concurrent_body_mb == Some(0) {
+            return Err(ConfigError::invalid(
+                "server.max_concurrent_body_mb must be > 0 when set (omit it to defer \
+                 to the hardware profile; there is no off switch: an unbounded \
+                 concurrent request-body byte total is the memory hole it closes)",
+            ));
+        }
         if self.server.max_connections == Some(0) {
             return Err(ConfigError::invalid(
                 "server.max_connections must be > 0 when set (omit it to defer \
@@ -1003,6 +1010,35 @@ pub struct ServerConfig {
     /// switch.
     #[serde(default)]
     pub max_concurrent_requests: Option<usize>,
+    /// Budget, in MiB, on the summed declared request-body sizes
+    /// of concurrently served inference requests — the
+    /// byte-weighted side of the concurrency gate. The count
+    /// cap alone admits `max_concurrent_requests` x the 32 MiB
+    /// body limit (32 x 32 MiB = 1 GiB of bodies on the VPS
+    /// profile, before JSON-parse expansion); this bounds the
+    /// bytes. Each request is charged its `Content-Length`
+    /// (rounded up to 64 KiB units, capped at the 32 MiB body
+    /// limit) before its body is read; a request without a
+    /// usable `Content-Length` (chunked transfer) is charged a
+    /// fixed 4 MiB. Small requests stay count-bound exactly as
+    /// before: the profile budgets (VPS 64, Portable 256,
+    /// Workstation 512 MiB) hold the full profile request count
+    /// at a 2 MiB average body. A lone request is always
+    /// admitted, even one larger than the whole budget, so a
+    /// single max-size body can never starve. Excess requests
+    /// are rejected like count saturation: `503` (`overloaded`
+    /// / Anthropic `overloaded_error`) + `Retry-After: 1`,
+    /// never queued, before the body is read; the charge is
+    /// held until the response stream ends and released on
+    /// completion, error, and client disconnect alike.
+    /// Dashboard, models, and admin routes are exempt. Absent
+    /// defers to the hardware profile, like
+    /// `max_concurrent_requests`; an explicit value is honored
+    /// and applies on config reload without a restart
+    /// (shrinking never revokes held charges). Zero is a config
+    /// error, not "no budget" — there is no off switch.
+    #[serde(default)]
+    pub max_concurrent_body_mb: Option<usize>,
     /// Cap on simultaneously accepted client connections, all
     /// routes included. The concurrent-request cap cannot bound
     /// these: a connection that never (or slowly) sends headers
@@ -1064,6 +1100,7 @@ impl Default for ServerConfig {
             combo_latency_ordering: false,
             body_read_timeout_ms: default_body_read_timeout_ms(),
             max_concurrent_requests: None,
+            max_concurrent_body_mb: None,
             max_connections: None,
         }
     }
@@ -1929,6 +1966,29 @@ id = "gpt-plain:free"
         assert!(
             err.to_string()
                 .contains("server.max_concurrent_requests must be > 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn max_concurrent_body_mb_absent_defers_and_explicit_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(
+            cfg.server.max_concurrent_body_mb, None,
+            "absent = defer to the hardware profile"
+        );
+        let toml = format!("[server]\nmax_concurrent_body_mb = 96\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(cfg.server.max_concurrent_body_mb, Some(96));
+    }
+
+    #[test]
+    fn zero_max_concurrent_body_mb_is_rejected() {
+        let toml = format!("[server]\nmax_concurrent_body_mb = 0\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("zero budget is not a policy");
+        assert!(
+            err.to_string()
+                .contains("server.max_concurrent_body_mb must be > 0"),
             "{err}"
         );
     }

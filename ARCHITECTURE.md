@@ -198,11 +198,44 @@ release at return), and excess requests are rejected — never
 queued — with `503` (`overloaded` / Anthropic `overloaded_error`,
 distinct from a 429 quota window) + `Retry-After: 1`. Dashboard,
 models, and admin routes are exempt. The gate resizes on config
-reload: shrinking forgets idle permits and records the rest as
-debt paid by releasing permits, so held permits are never revoked
-and the limit converges as in-flight requests drain; growing
-cancels debt before adding permits. `GET /api/status` reports
+reload: held permits are never revoked, a shrink admits nothing
+new until in-flight drains below the new limit, and growing
+back cannot admit while held still exceeds the grown limit.
+`GET /api/status` reports
 `concurrency.{limit,in_flight,rejected_total}`.
+
+The same gate carries a second, byte-weighted dimension,
+`server.max_concurrent_body_mb` (absent = hardware-profile
+default: VPS 64, Portable 256, Workstation 512 MiB; explicit
+values honored, `0` rejected, no off switch): a budget over
+the summed declared request-body sizes of in-flight inference
+requests. The count cap alone admitted count x the 32 MiB
+body limit — 32 x 32 MiB = 1 GiB of bodies on the VPS profile,
+before JSON-parse expansion. Each permit is charged its
+request's `Content-Length` (rounded up to 64 KiB units,
+capped at the 32 MiB body limit; no usable length — chunked
+transfer — is charged a fixed 4 MiB, so chunked bodies larger
+than that are under-charged and only the count cap plus body
+limit bound that worst case) in the same extractor, before
+the body is read, and the charge is held and released with
+the permit: completion, error return, stream end, and client
+disconnect all drop it. Small requests stay count-bound
+exactly as before — the profile budgets hold the full profile
+request count at a 2 MiB average body — while many large
+bodies are bounded by bytes (two max-size bodies at once on
+VPS, not 32). A lone request is always admitted to an empty
+byte gate, even one larger than the whole budget, so a single
+max-size body never starves; it is only rejected, retryably,
+while other charges are held. Byte saturation answers the
+same `503` (`overloaded` / `overloaded_error`) +
+`Retry-After: 1` as count saturation and counts into the same
+`concurrency.rejected_total`; the byte dimension itself is
+not on the wire. The budget resizes on config reload like
+the count cap: shrinking never revokes held charges and
+converges as in-flight requests drain. Admission is one
+predicate under one mutex (`in_flight < limit && (held == 0
+|| held + weight <= budget)`), which replaced the earlier
+semaphore + shrink-debt emulation of the count-only case.
 
 Accepted connections are bounded one layer below that, by
 `server.max_connections` (absent = hardware-profile default:

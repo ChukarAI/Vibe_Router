@@ -70,6 +70,17 @@ pub struct HardwareProfile {
     /// bodies — measured ~84 KB RSS + 2 FDs per idle request and
     /// ~5.9 MB per 1 MiB-body request, retained after disconnect.
     pub max_concurrent_requests: usize,
+    /// Default budget, in MiB, on the summed declared request-body
+    /// sizes of concurrently served inference requests when
+    /// `server.max_concurrent_body_mb` is absent. The count cap
+    /// alone admits `max_concurrent_requests` x the 32 MiB body
+    /// limit (32 x 32 MiB = 1 GiB of bodies on VPS) before any
+    /// JSON-parse expansion; this bounds the byte side while
+    /// leaving small requests count-bound exactly as before
+    /// (VPS: 32 requests averaging 2 MiB still fit the 64 MiB
+    /// budget). A lone request is always admitted, even one
+    /// larger than the whole budget.
+    pub max_concurrent_body_mb: usize,
     /// Default cap on simultaneously accepted client connections
     /// when `server.max_connections` is absent. The request cap
     /// above cannot bound these: a connection that never sends
@@ -148,25 +159,30 @@ impl HardwareProfile {
             }
         };
 
-        let (cache_capacity_mb, memory_first_storage, max_concurrent_requests, max_connections) =
-            match effective_profile {
-                // 4MB cache, low RSS; 32 in flight bounds idle-request
-                // RSS/FDs on a small VPS while leaving headroom for
-                // parallel agents. 128 connections = 4x the request
-                // cap: the fixed dashboard/admin/pooled-idle overhead
-                // does not shrink with the profile, so the smallest
-                // profile gets the largest ratio (worst case ~170 FDs
-                // including upstream connections).
-                RuntimeProfile::Vps => (4, false, 32, 128),
-                // 256MB cache, RAM-first zero wear. 256 connections =
-                // 2x the request cap (worst case ~394 FDs).
-                RuntimeProfile::Portable => (256, true, 128, 256),
-                // 512 connections = 2x the request cap (worst case
-                // ~778 FDs, still under a 1024 soft limit — Auto
-                // resolves here on any >=1 GiB non-portable host,
-                // including small VPSes that keep that limit).
-                RuntimeProfile::Workstation | RuntimeProfile::Auto => (256, false, 256, 512),
-            };
+        let (
+            cache_capacity_mb,
+            memory_first_storage,
+            max_concurrent_requests,
+            max_concurrent_body_mb,
+            max_connections,
+        ) = match effective_profile {
+            // 4MB cache, low RSS; 32 in flight bounds idle-request
+            // RSS/FDs on a small VPS while leaving headroom for
+            // parallel agents. 128 connections = 4x the request
+            // cap: the fixed dashboard/admin/pooled-idle overhead
+            // does not shrink with the profile, so the smallest
+            // profile gets the largest ratio (worst case ~170 FDs
+            // including upstream connections).
+            RuntimeProfile::Vps => (4, false, 32, 64, 128),
+            // 256MB cache, RAM-first zero wear. 256 connections =
+            // 2x the request cap (worst case ~394 FDs).
+            RuntimeProfile::Portable => (256, true, 128, 256, 256),
+            // 512 connections = 2x the request cap (worst case
+            // ~778 FDs, still under a 1024 soft limit — Auto
+            // resolves here on any >=1 GiB non-portable host,
+            // including small VPSes that keep that limit).
+            RuntimeProfile::Workstation | RuntimeProfile::Auto => (256, false, 256, 512, 512),
+        };
 
         Self {
             profile: effective_profile,
@@ -177,6 +193,7 @@ impl HardwareProfile {
             cache_capacity_mb,
             memory_first_storage,
             max_concurrent_requests,
+            max_concurrent_body_mb,
             max_connections,
         }
     }
@@ -424,6 +441,7 @@ mod tests {
         assert_eq!(hp.cache_capacity_mb, 256);
         assert!(!hp.memory_first_storage);
         assert_eq!(hp.max_concurrent_requests, 256);
+        assert_eq!(hp.max_concurrent_body_mb, 512);
         assert_eq!(hp.max_connections, 512);
     }
 
@@ -434,6 +452,7 @@ mod tests {
         assert_eq!(hp.cache_capacity_mb, 4);
         assert!(!hp.memory_first_storage);
         assert_eq!(hp.max_concurrent_requests, 32);
+        assert_eq!(hp.max_concurrent_body_mb, 64);
         assert_eq!(hp.max_connections, 128);
     }
 
@@ -444,6 +463,7 @@ mod tests {
         assert_eq!(hp.cache_capacity_mb, 256);
         assert!(hp.memory_first_storage);
         assert_eq!(hp.max_concurrent_requests, 128);
+        assert_eq!(hp.max_concurrent_body_mb, 256);
         assert_eq!(hp.max_connections, 256);
     }
 

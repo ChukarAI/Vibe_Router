@@ -96,6 +96,22 @@ auto_combos = true
 # Hot-reloadable (shrinking never revokes held slots).
 # 0 is rejected — no off switch.
 # max_concurrent_requests = 128
+# Budget in MiB on the summed declared request-body sizes of
+# concurrent inference requests (the byte-weighted side of
+# the gate above: the count cap alone admits 32 x 32 MiB =
+# 1 GiB of bodies on the VPS profile). Each request is
+# charged its Content-Length (64 KiB rounding, capped at the
+# 32 MiB body limit; no usable length = charged 4 MiB)
+# before its body is read, held until the response stream
+# ends. Small requests stay count-bound: the profile budgets
+# hold the full request count at a 2 MiB average body. A
+# lone request is always admitted, even over the whole
+# budget. Omit to defer to the hardware profile (VPS 64,
+# Portable 256, Workstation 512). Excess requests get the
+# same 503 + Retry-After: 1 as count saturation, never
+# queued. Hot-reloadable (shrinking never revokes held
+# charges). 0 is rejected — no off switch.
+# max_concurrent_body_mb = 256
 # Cap on simultaneously accepted client connections (all
 # routes). The request cap above cannot bound connections
 # that never finish sending headers: they sit pre-auth,

@@ -55,8 +55,12 @@ pub enum RouterError {
     },
     /// 504 — every candidate exceeded its timeout budget.
     Timeout { requested: String, detail: String },
-    /// 503 — the global concurrent-request cap
-    /// (`server.max_concurrent_requests`) is saturated. Distinct
+    /// 503 — the global concurrency gate is saturated: either
+    /// the concurrent-request cap
+    /// (`server.max_concurrent_requests`) or the concurrent
+    /// request-body byte budget
+    /// (`server.max_concurrent_body_mb`). `limit` carries the
+    /// count cap either way. Distinct
     /// from [`Self::RateLimited`] (429: a model's quota window)
     /// and [`Self::AllUnavailable`] (503: candidates down): the
     /// router itself is full, the request was rejected before its
@@ -161,8 +165,8 @@ impl RouterError {
                 format!("Request for `{requested}` timed out: {detail}")
             }
             RouterError::Overloaded { limit } => format!(
-                "Server is at its concurrent-request limit ({limit} in flight); \
-                 retry shortly"
+                "Server is at its concurrency limit ({limit} concurrent \
+                 requests max, request-body byte budget included); retry shortly"
             ),
             RouterError::Internal(m) => m.clone(),
             RouterError::Upstream { message, .. } => message.clone(),

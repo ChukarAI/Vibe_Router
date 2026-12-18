@@ -6,6 +6,31 @@ such change is called out below.
 
 ## Unreleased
 
+- **Byte-weighted concurrency gate**
+  (`server.max_concurrent_body_mb`, absent = hardware-profile
+  default VPS 64 / Portable 256 / Workstation 512 MiB,
+  hot-reloadable, `0` rejected, no off switch): the
+  concurrent-request count cap alone admitted count x the
+  32 MiB body limit — 32 x 32 MiB = 1 GiB of request bodies
+  on the VPS profile, before JSON-parse expansion. The
+  inference gate now also budgets the summed declared
+  request-body sizes in flight: each request is charged its
+  `Content-Length` (rounded up to 64 KiB units, capped at
+  the 32 MiB body limit; no usable length, e.g. chunked
+  transfer, is charged a fixed 4 MiB) after auth and before
+  its body is read, held until the response stream ends and
+  released on completion, error, and client disconnect
+  alike. Small requests stay count-bound exactly as before
+  (the profile budgets hold the full profile request count
+  at a 2 MiB average body); many large bodies are bounded by
+  bytes (two max-size bodies at once on VPS, not 32); a lone
+  request is always admitted to an empty byte gate, even
+  over the whole budget. Byte saturation answers the same
+  `503` (`overloaded` / Anthropic `overloaded_error`) +
+  `Retry-After: 1` as count saturation, never queued, and
+  counts into `concurrency.rejected_total`; no wire-format
+  change. Shrinking the budget on reload never revokes held
+  charges.
 - **Accepted-connection cap** (`server.max_connections`,
   absent = hardware-profile default VPS 128 / Portable 256 /
   Workstation 512, hot-reloadable, `0` rejected, no off

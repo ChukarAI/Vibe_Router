@@ -6435,6 +6435,199 @@ async fn stream_permit_held_until_stream_ends() {
     }
 }
 
+/// Count cap wide open, byte budget 1 MiB: only the
+/// byte-weighted dimension can reject.
+fn byte_gate_cfg(good_url: &str, bad_url: &str) -> AppConfig {
+    let mut cfg = concurrency_cfg(good_url, bad_url, 32);
+    cfg.server.max_concurrent_body_mb = Some(1);
+    cfg.router.server.max_concurrent_body_mb = Some(1);
+    cfg
+}
+
+/// A chat body padded to roughly `pad` bytes of content
+/// (declared Content-Length is what the gate charges).
+fn padded_chat_body(pad: usize) -> serde_json::Value {
+    serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "x".repeat(pad)}]
+    })
+}
+
+#[tokio::test]
+async fn byte_gate_bounds_large_bodies_small_requests_unaffected() {
+    // First upstream answer slow; later answers instant.
+    let mock = MockUpstream::sequence(vec![
+        Reply::DelayedJson {
+            status: 200,
+            body: OK_BODY.into(),
+            header_delay: Duration::from_millis(900),
+            body_delay: Duration::ZERO,
+        },
+        Reply::Json(200, OK_BODY.into()),
+        Reply::Json(200, OK_BODY.into()),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&byte_gate_cfg(&mock.url(), &mock.url())).await;
+
+    // ~600 KiB body: charged 10 of the 16 budget units.
+    let first = {
+        let base = base.clone();
+        tokio::spawn(async move {
+            client()
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&padded_chat_body(600_000))
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    let status = wait_in_flight(&base, 1).await;
+    assert_eq!(status["concurrency"]["limit"], 32, "{status}");
+
+    // A small request fits beside it (10 + 1 <= 16 units):
+    // small traffic is unaffected by the byte gate.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "small request admitted beside large");
+
+    // A second ~600 KiB body would take the held charge to
+    // 20 > 16 units: rejected by bytes at count 1 of 32, on
+    // both surfaces, before its body is read or routed.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&padded_chat_body(600_000))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503, "byte budget rejects second large body");
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "overloaded", "{v}");
+
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "x".repeat(600_000)}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503, "byte budget rejects (Anthropic)");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "overloaded_error", "{v}");
+
+    // First completes; its charge is released and the same
+    // large body now serves. Rejections never routed.
+    let resp = first.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&padded_chat_body(600_000))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "large body admitted after release");
+    assert_eq!(mock.request_count(), 3, "byte rejections never routed");
+    let status = wait_in_flight(&base, 0).await;
+    assert_eq!(
+        status["concurrency"]["rejected_total"], 2,
+        "byte rejections counted like count rejections: {status}"
+    );
+}
+
+#[tokio::test]
+async fn lone_body_over_byte_budget_admitted_and_error_releases_charge() {
+    // Budget 1 MiB, body ~2 MiB: over the whole budget, but a
+    // lone request is always admitted to an empty gate.
+    let mock = MockUpstream::sequence(vec![
+        Reply::Json(
+            400,
+            r#"{"error":{"message":"bad request","type":"invalid_request_error"}}"#.into(),
+        ),
+        Reply::Json(200, OK_BODY.into()),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&byte_gate_cfg(&mock.url(), &mock.url())).await;
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&padded_chat_body(2_000_000))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        400,
+        "lone over-budget body admitted (upstream verdict, not gate 503)"
+    );
+
+    // The error return released the charge: the next lone
+    // over-budget body is admitted too, not stuck behind a
+    // leaked charge.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&padded_chat_body(2_000_000))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "charge released on the error path");
+    assert_eq!(mock.request_count(), 2);
+}
+
+#[tokio::test]
+async fn byte_charge_released_on_client_disconnect() {
+    // First answer delayed well past the disconnect; the
+    // second is instant, so post-disconnect admission is
+    // observable as a fast 200.
+    let mock = MockUpstream::sequence(vec![
+        Reply::DelayedJson {
+            status: 200,
+            body: OK_BODY.into(),
+            header_delay: Duration::from_millis(1500),
+            body_delay: Duration::ZERO,
+        },
+        Reply::Json(200, OK_BODY.into()),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&byte_gate_cfg(&mock.url(), &mock.url())).await;
+
+    let client_task = {
+        let base = base.clone();
+        tokio::spawn(async move {
+            let _ = client()
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&padded_chat_body(600_000))
+                .send()
+                .await;
+        })
+    };
+    wait_in_flight(&base, 1).await;
+    client_task.abort();
+    let _ = client_task.await;
+    // The cancelled handler drops its permit: count and byte
+    // charge release together.
+    wait_in_flight(&base, 0).await;
+
+    // A body that needs the freed charge (10 of 16 units;
+    // a leaked charge would leave 6 and reject it) serves.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&padded_chat_body(600_000))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "byte charge released on disconnect");
+}
+
 // ------------------------------------------------- wave 14 routing audit
 
 fn ok_body_content(content: &str) -> String {

@@ -32,7 +32,9 @@ use crate::guard::{
     self, admin_auth_failure, bearer_token, is_forbidden_runtime_secret, validate_upstream_url, CSP,
 };
 use crate::sse;
-use crate::state::{AppState, ConcurrencyPermit};
+use crate::state::{
+    declared_body_weight_units, AppState, ConcurrencyPermit, MAX_REQUEST_BODY_BYTES,
+};
 
 /// Extract the bearer token from an Authorization header value (case-insensitive).
 fn bearer(auth: &str) -> Option<&str> {
@@ -429,13 +431,21 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
 /// after [`InferenceAuth`] (an unauthenticated request must not
 /// consume a slot, and saturation must not mask a 401) and
 /// before the JSON body extractor (a rejected request's body —
-/// up to 32 MiB — is never read). Saturation answers `503`
-/// (`overloaded`) + `Retry-After: 1` immediately; requests are
-/// never queued. The handler holds the permit until the
-/// response finishes — moved into the stream relay/outcome
-/// task for streaming, dropped at return otherwise (cache hits
-/// included). Only the two inference routes take a permit;
-/// dashboard, models, and admin routes are exempt.
+/// up to 32 MiB — is never read). The permit is charged
+/// against both gate dimensions: the count cap and the
+/// byte budget over summed declared body sizes
+/// (`server.max_concurrent_body_mb`), weighted by the
+/// request's `Content-Length` — see
+/// [`declared_body_weight_units`] for the cap, the rounding,
+/// and the no-length default. Saturation on either dimension
+/// answers `503` (`overloaded`) + `Retry-After: 1`
+/// immediately; requests are never queued. The handler holds
+/// the permit until the response finishes — moved into the
+/// stream relay/outcome task for streaming, dropped at return
+/// otherwise (cache hits included), and dropped with the
+/// handler task on client disconnect, releasing count and
+/// byte charge together. Only the two inference routes take a
+/// permit; dashboard, models, and admin routes are exempt.
 pub struct InferencePermit(pub ConcurrencyPermit);
 
 #[async_trait]
@@ -443,12 +453,18 @@ impl FromRequestParts<Arc<AppState>> for InferencePermit {
     type Rejection = Response;
 
     async fn from_request_parts(
-        _parts: &mut Parts,
+        parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        let weight = declared_body_weight_units(
+            parts
+                .headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+        );
         state
             .concurrency
-            .try_acquire()
+            .try_acquire_weighted(weight)
             .map(InferencePermit)
             .map_err(|err| error_response(&err))
     }
@@ -463,12 +479,18 @@ impl FromRequestParts<Arc<AppState>> for AnthropicPermit {
     type Rejection = Response;
 
     async fn from_request_parts(
-        _parts: &mut Parts,
+        parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        let weight = declared_body_weight_units(
+            parts
+                .headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+        );
         state
             .concurrency
-            .try_acquire()
+            .try_acquire_weighted(weight)
             .map(AnthropicPermit)
             .map_err(|err| anthropic_error_for(&err))
     }
@@ -4449,7 +4471,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/*path", get(asset).fallback(unknown_path))
         .fallback(unknown_path)
         // Vision payloads (base64 images) need headroom above axum's 2MB default.
-        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         // DNS-rebinding guard over every surface (dashboard,
         // /api/*, /v1/*), per surface: bites on loopback binds
         // wherever that surface is unauthenticated — admin keys

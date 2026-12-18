@@ -639,6 +639,6 @@ mod tests {
             .await
             .expect("closed promptly")
             .unwrap_or(0);
-        assert_eq!(n, 0, "excess closed while shrink debt outstanding");
+        assert_eq!(n, 0, "excess closed while held exceeds shrunken cap");
     }
 }
