@@ -3913,9 +3913,90 @@ fn tui_should_exit(consecutive_failures: u32) -> bool {
     consecutive_failures >= TUI_MAX_CONSECUTIVE_FAILURES
 }
 
+/// The dashboard's config-file provider list, reloaded when the
+/// config file's stamp changes. It used to be the startup
+/// config's list forever, so adding a provider while the
+/// dashboard ran never showed up (unlike the database totals,
+/// which refresh every frame). Reload semantics mirror the
+/// serve hot-reload: a parse failure (an editor caught
+/// mid-write) keeps the previous list, warns once per stamp,
+/// and retries next frame instead of killing the dashboard or
+/// silently freezing the list.
+struct TuiProviders {
+    config_path: PathBuf,
+    /// `sqlite_path` the dashboard opened at startup. A config
+    /// edit can move it, but the dashboard keeps reading the
+    /// startup database (like a running server), so that edit
+    /// warns instead of silently splitting providers and totals
+    /// across two databases.
+    startup_sqlite_path: String,
+    watcher: ReloadWatcher,
+    providers: Vec<(String, usize)>,
+}
+
+impl TuiProviders {
+    fn new(cli: &CliConfig) -> Self {
+        Self {
+            config_path: cli.config_path.clone(),
+            startup_sqlite_path: cli.cfg.storage.sqlite_path.clone(),
+            watcher: ReloadWatcher::new(cli.config_stamp.clone()),
+            providers: cli
+                .cfg
+                .providers
+                .iter()
+                .map(|p| (p.id.clone(), p.models.len()))
+                .collect(),
+        }
+    }
+
+    /// The current provider list, reloading first if the config
+    /// file changed since the live copy was loaded.
+    fn refresh(&mut self) -> &[(String, usize)] {
+        if !self.config_path.as_os_str().is_empty() {
+            let stamp = ConfigStamp::read(&self.config_path);
+            if self.watcher.should_attempt(&stamp) {
+                match load_cli_config(&self.config_path) {
+                    Ok(fresh) => {
+                        self.watcher.record_success(stamp);
+                        if fresh.cfg.storage.sqlite_path != self.startup_sqlite_path {
+                            warn_line(&format!(
+                                "warning: storage.sqlite_path changed since dashboard \
+                                 startup ({} -> {}); the dashboard keeps reading {} — \
+                                 restart it to switch databases",
+                                sanitize_terminal(&self.startup_sqlite_path),
+                                sanitize_terminal(&fresh.cfg.storage.sqlite_path),
+                                sanitize_terminal(&self.startup_sqlite_path)
+                            ));
+                        }
+                        self.providers = fresh
+                            .cfg
+                            .providers
+                            .iter()
+                            .map(|p| (p.id.clone(), p.models.len()))
+                            .collect();
+                    }
+                    Err(e) => {
+                        if self.watcher.record_failure(stamp) {
+                            warn_line(&format!(
+                                "warning: config file {} changed but failed to reload \
+                                 ({}); the dashboard keeps the previous provider list \
+                                 — fix the config and it will be picked up",
+                                sanitize_terminal(&self.config_path.display().to_string()),
+                                sanitize_terminal(&e.to_string())
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        &self.providers
+    }
+}
+
 fn cmd_tui(args: TuiArgs) -> Result<()> {
     let cli = load_cli_config(&args.args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "render the dashboard")?;
+    let tui_providers = std::cell::RefCell::new(TuiProviders::new(&cli));
     let cfg = cli.cfg;
     let hp = vibe_router_core::HardwareProfile::detect(None);
     // --interval 0 used to display "every 0s" while sleeping 1s.
@@ -3930,7 +4011,11 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
     // must never mutate (or fabricate) the database it inspects.
     // The ensure_direct_db guard above already refuses a missing
     // DB; open_readonly additionally names an old/newer schema
-    // instead of reporting fabricated zeros.
+    // instead of reporting fabricated zeros. Reuse is safe
+    // against portable mode's rename-per-snapshot: the store
+    // stats the path before every query and reopens when the
+    // file was replaced, instead of reading the unlinked old
+    // inode forever.
     let backend = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
 
     let snapshot = || -> Result<TuiState> {
@@ -3955,11 +4040,7 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
             p50_latency_ms: totals.p50_latency_ms,
             p95_latency_ms: totals.p95_latency_ms,
             p99_latency_ms: totals.p99_latency_ms,
-            providers: cfg
-                .providers
-                .iter()
-                .map(|p| (p.id.clone(), p.models.len()))
-                .collect(),
+            providers: tui_providers.borrow_mut().refresh().to_vec(),
             aliases,
             interval_secs,
         })
@@ -6222,6 +6303,59 @@ models = ["deepseek/deepseek-chat"]
         assert_eq!(json["providers_source"], "config-only");
         assert_eq!(json["interval_secs"], 1);
         assert_eq!(json["aliases"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn tui_providers_reload_on_config_change_and_keep_previous_on_bad_edit() {
+        // The dashboard provider list used to be the startup
+        // config's forever. It must follow config edits, keep
+        // the previous list through a broken edit (editor
+        // mid-write), and pick the fix up without a restart.
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-router-tui-providers-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vibe-router.toml");
+        let config = |providers: &str| {
+            format!(
+                "[storage]\nsqlite_path = {:?}\n{providers}",
+                dir.join("usage.db").to_string_lossy()
+            )
+        };
+        let one = "[[providers]]\nid = \"good\"\nbase_url = \"https://example.test/v1\"\n\n\
+                   [[providers.models]]\nid = \"m\"\n";
+        std::fs::write(&path, config(one)).unwrap();
+        let cli = load_cli_config(&path).expect("fixture config loads");
+        let mut providers = TuiProviders::new(&cli);
+        assert_eq!(providers.refresh(), [("good".to_string(), 1)]);
+
+        let two = format!(
+            "{one}\n[[providers]]\nid = \"extra\"\n\
+             base_url = \"https://example.test/v1\"\n\n\
+             [[providers.models]]\nid = \"m\"\n\n[[providers.models]]\nid = \"n\"\n"
+        );
+        std::fs::write(&path, config(&two)).unwrap();
+        assert_eq!(
+            providers.refresh(),
+            [("good".to_string(), 1), ("extra".to_string(), 2)],
+            "config edit must reach the dashboard without a restart"
+        );
+
+        std::fs::write(&path, "this is not toml = = =\n").unwrap();
+        assert_eq!(
+            providers.refresh(),
+            [("good".to_string(), 1), ("extra".to_string(), 2)],
+            "broken edit keeps the previous list"
+        );
+
+        std::fs::write(&path, config(one)).unwrap();
+        assert_eq!(
+            providers.refresh(),
+            [("good".to_string(), 1)],
+            "fixed config is picked up on the next frame"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

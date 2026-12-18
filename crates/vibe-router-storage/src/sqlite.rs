@@ -2126,8 +2126,62 @@ fn proxies_conn(conn: &rusqlite::Connection) -> BackendResult<Vec<ProxyRecord>> 
 /// A missing file, a schema newer than this build, or a
 /// database missing a table the read set needs is a named error —
 /// never fabricated zeros that look like a fresh install.
+///
+/// The store remembers the path and the identity of the file it
+/// opened, and re-stats the path before every query. Portable
+/// mode replaces the database by atomic rename on every snapshot
+/// flush; a connection held across that rename points at the
+/// unlinked old inode and would keep answering from the frozen
+/// snapshot forever (the TUI dashboard silently froze this way).
+/// When the identity changes the store reopens — re-validating
+/// the schema exactly as [`open_readonly`] does — and swaps the
+/// connection. When the path cannot be stat'ed or the
+/// replacement cannot be opened, the query errors instead of
+/// serving the frozen snapshot; the old connection and identity
+/// are kept, so the next query retries and a later valid file
+/// recovers without restarting the reader.
 pub struct ReadOnlyStore {
-    conn: Mutex<rusqlite::Connection>,
+    path: PathBuf,
+    inner: Mutex<ReadOnlyInner>,
+}
+
+/// The live connection plus the identity of the file it was
+/// opened from, under one lock so a query and a reopen can
+/// never interleave.
+struct ReadOnlyInner {
+    conn: rusqlite::Connection,
+    identity: FileIdentity,
+}
+
+/// Identity of the database file at a moment. On Unix the
+/// `(dev, ino)` pair is exact: a snapshot temp file is created
+/// while the old database still exists, so the rename always
+/// lands a different inode. Elsewhere there is no portable
+/// inode, so length + mtime stand in — a replacement that
+/// preserves both to the tick would be missed, which is still
+/// strictly better than never checking.
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = (u64, Option<SystemTime>);
+
+/// Stat `path` for its [`FileIdentity`]. A failure is a named
+/// error, never a reason to keep serving the previous file.
+fn readonly_file_identity(path: &Path) -> BackendResult<FileIdentity> {
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        BackendError::Io(format!(
+            "cannot open database read-only at {}: {e}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((metadata.len(), metadata.modified().ok()))
+    }
 }
 
 /// Tables the read-only read set (usage metrics, cost breakdown,
@@ -2141,10 +2195,32 @@ const READONLY_REQUIRED_TABLES: &[&str] =
 /// Open `path` read-only (see [`ReadOnlyStore`]).
 pub fn open_readonly(path: impl AsRef<Path>) -> BackendResult<ReadOnlyStore> {
     let path = path.as_ref();
+    // Stat BEFORE opening: if a rename lands between the stat
+    // and the open, the stored identity is the old file's, so
+    // the next query sees the mismatch and reopens — the race
+    // costs one extra reopen, never a frozen snapshot. (Stat'ing
+    // after the open could pair the new file's identity with a
+    // connection to the old inode and miss the replacement
+    // forever.)
+    let identity = readonly_file_identity(path)?;
+    let conn = open_readonly_conn_with_fallback(path)?;
+    Ok(ReadOnlyStore {
+        path: path.to_path_buf(),
+        inner: Mutex::new(ReadOnlyInner { conn, identity }),
+    })
+}
+
+/// One read-only open of `path`, with the checkpointed-WAL
+/// `immutable=1` fallback. Used for the initial open and for
+/// every reopen after a replacement, so a swapped-in file gets
+/// exactly the same treatment (and schema validation) as the
+/// file the store started with. The fallback's `immutable=1`
+/// assumption — the file never changes — is safe under the
+/// identity check: a replacement reopens instead of being read
+/// through the stale immutable connection.
+fn open_readonly_conn_with_fallback(path: &Path) -> BackendResult<rusqlite::Connection> {
     match open_readonly_conn(path, false) {
-        Ok(conn) => Ok(ReadOnlyStore {
-            conn: Mutex::new(conn),
-        }),
+        Ok(conn) => Ok(conn),
         Err(e) => {
             // A checkpointed WAL database with no -shm/-wal in a
             // directory this process cannot write cannot be opened
@@ -2177,9 +2253,7 @@ pub fn open_readonly(path: impl AsRef<Path>) -> BackendResult<ReadOnlyStore> {
                     )));
                 }
                 if let Ok(conn) = open_readonly_conn(path, true) {
-                    return Ok(ReadOnlyStore {
-                        conn: Mutex::new(conn),
-                    });
+                    return Ok(conn);
                 }
             }
             Err(e)
@@ -2294,37 +2368,60 @@ impl ReadOnlyStore {
         open_readonly(path)
     }
 
+    /// Run one read query, first reopening if the database file
+    /// was replaced since the connection was opened (see the
+    /// [`ReadOnlyStore`] docs). The fast path is one stat; the
+    /// identity is taken before any reopen for the same reason
+    /// [`open_readonly`] stats before opening.
+    fn with_conn<T>(
+        &self,
+        query: impl FnOnce(&rusqlite::Connection) -> BackendResult<T>,
+    ) -> BackendResult<T> {
+        let mut inner = self.inner.lock();
+        let identity = readonly_file_identity(&self.path)?;
+        if identity != inner.identity {
+            // On failure the old connection and identity stand,
+            // so the next query retries the reopen instead of
+            // this error (or the frozen snapshot) becoming
+            // permanent.
+            let conn = open_readonly_conn_with_fallback(&self.path)?;
+            inner.conn = conn;
+            inner.identity = identity;
+        }
+        query(&inner.conn)
+    }
+
     /// Aggregate usage metrics (same query as the writable store).
     pub fn usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
-        usage_metrics_conn(&self.conn.lock())
+        self.with_conn(usage_metrics_conn)
     }
 
     /// Cost breakdown (same query as the writable store).
     pub fn cost_breakdown(&self) -> BackendResult<CostBreakdown> {
-        cost_breakdown_conn(&self.conn.lock())
+        self.with_conn(cost_breakdown_conn)
     }
 
     /// `alias -> target` (same query as the writable store).
     pub fn aliases(&self) -> BackendResult<HashMap<String, String>> {
-        aliases_conn(&self.conn.lock())
+        self.with_conn(aliases_conn)
     }
 
     /// Aggregate counters (same query as the writable store's
     /// `totals`).
     pub fn totals(&self) -> BackendResult<Totals> {
-        totals_conn(&self.conn.lock())
+        self.with_conn(totals_conn)
     }
 
     /// Runtime providers (same query as the writable store's
     /// `list_providers`).
     pub fn list_providers(&self) -> BackendResult<Vec<RuntimeProvider>> {
-        list_providers_conn(&self.conn.lock())
+        self.with_conn(list_providers_conn)
     }
 
     /// Registered proxies (same query as the writable store's
     /// `get_proxies`).
     pub fn proxies(&self) -> BackendResult<Vec<ProxyRecord>> {
-        proxies_conn(&self.conn.lock())
+        self.with_conn(proxies_conn)
     }
 }
 
@@ -6861,6 +6958,87 @@ mod tests {
             bytes_before,
             "read-only reads must not modify the database file"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn readonly_store_reopens_when_database_file_is_replaced() {
+        // Regression (audit): portable mode replaces the database
+        // by atomic rename every snapshot flush, but the read-only
+        // store held one connection forever — after the first
+        // rename it pointed at the unlinked old inode and every
+        // query kept succeeding on the frozen snapshot, so the
+        // TUI dashboard silently froze. A query after a rename
+        // must see the new file; a replacement that cannot be
+        // opened (or a vanished file) must error rather than
+        // serve the frozen snapshot, and a later valid
+        // replacement must recover.
+        async fn seed(path: &str, requests: usize) {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                std::fs::remove_file(format!("{path}{suffix}")).ok();
+            }
+            let store = SqliteStore::open(path).await.unwrap();
+            for _ in 0..requests {
+                store.record_usage(&record("chain")).await.unwrap();
+            }
+            store.flush().await.unwrap();
+            drop(store);
+            // Checkpoint so every row is in the main file the
+            // rename carries (the portable snapshot temp is a
+            // standalone file the same way).
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            drop(conn);
+            for suffix in ["-wal", "-shm"] {
+                std::fs::remove_file(format!("{path}{suffix}")).ok();
+            }
+        }
+
+        let (path, dir) = temp_db("readonly-replaced");
+        let replacement = dir.join("replacement.db");
+        let recovery = dir.join("recovery.db");
+        seed(&path, 1).await;
+        seed(&replacement.to_string_lossy(), 3).await;
+        seed(&recovery.to_string_lossy(), 2).await;
+
+        let ro = open_readonly(&path).expect("read-only open");
+        assert_eq!(ro.usage_metrics().unwrap().requests, 1);
+
+        // The portable snapshot rename, sidecars and all.
+        rename_snapshot_into_place(&replacement, Path::new(&path)).unwrap();
+        assert_eq!(
+            ro.usage_metrics().unwrap().requests,
+            3,
+            "query after an atomic rename must read the new file, \
+             not the unlinked old inode"
+        );
+        // Every read surface follows the replacement, not just
+        // the one that happened to reopen.
+        assert_eq!(ro.totals().unwrap().requests, 3);
+
+        // A replacement that is not a database errors instead of
+        // serving the frozen snapshot...
+        let garbage = dir.join("garbage.db");
+        std::fs::write(&garbage, b"not a database").unwrap();
+        rename_snapshot_into_place(&garbage, Path::new(&path)).unwrap();
+        assert!(
+            ro.usage_metrics().is_err(),
+            "unopenable replacement must error, not serve frozen data"
+        );
+
+        // ...and the failed reopen does not poison the store: the
+        // next valid replacement is picked up.
+        rename_snapshot_into_place(&recovery, Path::new(&path)).unwrap();
+        assert_eq!(ro.usage_metrics().unwrap().requests, 2);
+
+        // A vanished file errors too, never frozen success.
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            ro.usage_metrics().is_err(),
+            "deleted database must error, not serve frozen data"
+        );
+        drop(ro);
         std::fs::remove_dir_all(dir).ok();
     }
 
