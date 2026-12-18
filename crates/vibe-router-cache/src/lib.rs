@@ -164,7 +164,7 @@ pub fn compute_request_cache_key(model_id: &str, body: &serde_json::Value) -> St
 /// Per-entry heap overhead beyond key + payload: LRU node, hash
 /// map slot, allocator rounding. Calibrated against the wave-8
 /// RSS soak so accounted bytes track real bytes.
-const ENTRY_OVERHEAD_BYTES: usize = 256;
+const ENTRY_OVERHEAD_BYTES: usize = 512;
 
 /// A cached prompt completion response (non-streaming JSON).
 ///
@@ -708,10 +708,10 @@ mod tests {
         }
         let stats = cache.stats();
         assert!(stats.memory_bytes <= stats.max_memory_bytes);
-        // JSON share is 48 KiB; each entry accounts >= 256 B
-        // overhead + 68 B key, so at most ~150 entries fit.
+        // JSON share is 48 KiB; each entry accounts >= 512 B
+        // overhead + 68 B key, so at most ~84 entries fit.
         assert!(
-            stats.cached_prompts <= 160,
+            stats.cached_prompts <= 90,
             "cached_prompts={} memory_bytes={}",
             stats.cached_prompts,
             stats.memory_bytes
@@ -786,9 +786,9 @@ mod tests {
 
     #[test]
     fn size_limit_eviction() {
-        // Small cache budget of 800 bytes (json_cap = 600 bytes,
-        // each item accounts ~370 bytes incl. entry overhead)
-        let cache = PromptCache::new(800, Duration::from_secs(60));
+        // Small cache budget of 1400 bytes (json_cap = 1050 bytes,
+        // each item accounts ~630 bytes incl. entry overhead)
+        let cache = PromptCache::new(1400, Duration::from_secs(60));
 
         let k1 = "item_one".to_string();
         let k2 = "item_two".to_string();
@@ -796,7 +796,7 @@ mod tests {
         cache.put(k1.clone(), test_body("content 1"), None);
         assert!(cache.get(&k1).is_some());
 
-        // Insert k2 which will exceed budget (~370 * 2 > 600) and evict LRU (k1)
+        // Insert k2 which will exceed budget (~630 * 2 > 1050) and evict LRU (k1)
         cache.put(k2.clone(), test_body("content 2"), None);
 
         // k1 was evicted, k2 is present
@@ -845,8 +845,8 @@ mod tests {
 
     #[test]
     fn oversized_put_evicts_the_stale_entry() {
-        // json_cap = 600 bytes; the small body fits, the huge one does not.
-        let cache = PromptCache::new(800, Duration::from_secs(60));
+        // json_cap = 1050 bytes; the small body fits, the huge one does not.
+        let cache = PromptCache::new(1400, Duration::from_secs(60));
         cache.put("k".into(), test_body("small"), None);
         assert!(cache.get("k").is_some());
         cache.put("k".into(), test_body(&"x".repeat(1000)), None);
@@ -859,9 +859,9 @@ mod tests {
 
     #[test]
     fn get_promotes_to_most_recently_used() {
-        // Items account ~370 bytes each incl. entry overhead;
-        // 1600 total -> 1200 JSON partition fits three but not four.
-        let cache = PromptCache::new(1600, Duration::from_secs(60));
+        // Items account ~630 bytes each incl. entry overhead;
+        // 2700 total -> 2025 JSON partition fits three but not four.
+        let cache = PromptCache::new(2700, Duration::from_secs(60));
         cache.put("k1".into(), test_body("one"), None);
         cache.put("k2".into(), test_body("two"), None);
         cache.put("k3".into(), test_body("three"), None);
