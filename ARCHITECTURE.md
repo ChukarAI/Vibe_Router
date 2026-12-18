@@ -272,7 +272,7 @@ with older stored payloads reading back as unknown.
 
 ### Role assignment ranking
 
-`GET /v1/assignment` keeps its exact response shape. Configured roles
+`GET /v1/assignment` keeps its response shape, plus an additive per-role `readiness` evidence object (observed success/error ages and retry-after from this process's real traffic; `never_observed` = no success observed by this process, never probed). Configured roles
 (`[roles]`) always win. For an unconfigured role, candidates are
 ranked from the same stated metadata plus measured aggregates and
 live health — boss/debug by tier then score then success rate, code

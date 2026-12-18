@@ -252,6 +252,13 @@ struct Entry {
     observed_cooldown_until: Option<Instant>,
     backoff_level: u32,
     last_error: Option<LastError>,
+    /// When this process last observed a successful outcome for
+    /// the model. `None` = never observed succeeding *by this
+    /// process* — the assignment readiness evidence reports that
+    /// honestly instead of implying a ready-but-untested route
+    /// is proven. A later failure does not clear it: it is the
+    /// last success, not a claim about the present.
+    last_success_at: Option<Instant>,
     rpm: FixedWindowRpm,
     /// The configured `(limit, safety_margin_pct)` currently
     /// applied to `rpm`, if any. Tracked so a config reload can
@@ -277,6 +284,7 @@ impl Default for Entry {
             observed_cooldown_until: None,
             backoff_level: 0,
             last_error: None,
+            last_success_at: None,
             rpm: FixedWindowRpm::default(),
             rpm_config: None,
             observed_limit: None,
@@ -551,6 +559,37 @@ impl HealthState {
         e.rpm.peek()
     }
 
+    /// Readiness evidence for one model, without consuming a
+    /// slot and without minting an entry for a model this process
+    /// has never seen: current usability, how long ago a success
+    /// was last observed (if ever, by this process), the last
+    /// error with its age, and how long until a cooling /
+    /// rate-limited model reopens. This is observation only — it
+    /// never probes the upstream, so a `Ready` usability with no
+    /// last success means "not known to be down", not "proven".
+    pub fn evidence(&self, model: &str) -> ReadinessEvidence {
+        let usability = self.peek(model);
+        let now = Instant::now();
+        let cooldown_remaining = match usability {
+            Usability::Ready => None,
+            Usability::Cooldown(until) | Usability::RateLimited(until) => {
+                Some(until.saturating_duration_since(now))
+            }
+        };
+        let g = self.inner.read();
+        let entry = g.get(model);
+        ReadinessEvidence {
+            usability,
+            last_success_age: entry
+                .and_then(|e| e.last_success_at)
+                .map(|at| now.saturating_duration_since(at)),
+            last_error: entry
+                .and_then(|e| e.last_error.as_ref())
+                .map(|err| (err.status, now.saturating_duration_since(err.at))),
+            cooldown_remaining,
+        }
+    }
+
     /// Give back `count` RPM slots booked by `reserve_claim` for
     /// sends that never reached an upstream (local refusal,
     /// deadline/budget stop before contact, cancelled future).
@@ -704,6 +743,7 @@ impl HealthState {
         e.last_touched = now;
         match outcome {
             Outcome::Success => {
+                e.last_success_at = Some(now);
                 let cooldown_predates = match (started, e.cooldown_recorded_at) {
                     (Some(s), Some(at)) => at <= s,
                     _ => true,
@@ -1108,6 +1148,25 @@ fn capped(d: Duration, max: Duration) -> Duration {
     } else {
         d
     }
+}
+
+/// Snapshot of what this process has actually observed about a
+/// model's readiness (see [`HealthState::evidence`]). Ages are
+/// durations before the read; `None` means never observed, never
+/// a fabricated zero.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadinessEvidence {
+    pub usability: Usability,
+    /// Age of the last observed success, if any.
+    pub last_success_age: Option<Duration>,
+    /// `(status, age)` of the last observed error, if any. An
+    /// error recorded before a succeeding attempt started is
+    /// cleared by that success; one recorded mid-flight stands,
+    /// so both fields can be present with either the fresher.
+    pub last_error: Option<(u16, Duration)>,
+    /// Time until a cooling / rate-limited model reopens;
+    /// `None` while ready.
+    pub cooldown_remaining: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -2039,6 +2098,50 @@ mod tests {
         assert!(
             h.inner.read().len() <= PRUNE_MAP_THRESHOLD,
             "cursor sweeps eventually reap the stale bulk"
+        );
+    }
+
+    #[test]
+    fn evidence_never_observed_then_success_then_failure() {
+        let h = HealthState::default();
+        // Never seen: ready usability, no evidence, and the read
+        // mints no entry.
+        let e = h.evidence("p/m");
+        assert!(matches!(e.usability, Usability::Ready));
+        assert_eq!(e.last_success_age, None);
+        assert_eq!(e.last_error, None);
+        assert_eq!(e.cooldown_remaining, None);
+        assert!(h.last_touched("p/m").is_none(), "evidence must not mint");
+
+        h.record("p/m", Outcome::Success);
+        let e = h.evidence("p/m");
+        assert!(e.last_success_age.is_some(), "success observed");
+        assert_eq!(e.last_error, None);
+
+        // Failure after success: cooling, error shown, last
+        // success retained (it is history, not a present claim).
+        h.record("p/m", Outcome::fallback(503));
+        let e = h.evidence("p/m");
+        assert!(matches!(e.usability, Usability::Cooldown(_)));
+        assert!(e.cooldown_remaining.is_some_and(|d| !d.is_zero()));
+        assert_eq!(e.last_error.map(|(status, _)| status), Some(503));
+        assert!(e.last_success_age.is_some());
+    }
+
+    #[test]
+    fn evidence_after_cooldown_expiry_shows_error_without_success() {
+        // Tiny transient so the cooldown lapses within the test.
+        let h = HealthState::new(Duration::from_millis(1), Duration::from_secs(60));
+        h.record("p/m", Outcome::fallback(502));
+        std::thread::sleep(Duration::from_millis(10));
+        let e = h.evidence("p/m");
+        assert!(matches!(e.usability, Usability::Ready), "cooldown expired");
+        assert_eq!(e.cooldown_remaining, None);
+        assert_eq!(e.last_success_age, None, "never observed succeeding");
+        assert_eq!(
+            e.last_error.map(|(status, _)| status),
+            Some(502),
+            "the failure is still the evidence on record"
         );
     }
 }

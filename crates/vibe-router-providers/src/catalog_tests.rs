@@ -2722,3 +2722,320 @@ fn feed_timestamp_parsing_covers_feed_shapes() {
     assert_eq!(parse_feed_timestamp(&serde_json::json!("not a date")), None);
     assert_eq!(parse_feed_timestamp(&serde_json::json!(null)), None);
 }
+
+// -- catalog snapshot persistence (replay) -----------------------------------
+
+fn snapshot_cfg() -> AppConfig {
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["existing-model"],
+    )];
+    cfg
+}
+
+fn rich_feed() -> serde_json::Value {
+    serde_json::json!({
+        "generated_at": 1_700_000_000,
+        "providers": [
+            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+             "models":[{"id":"m1","context":8000}]}
+        ],
+        "daily_free_chain": ["catpub/m1"],
+        "provider_models": [{"id":"vendor/free-model:free","context_length":64000}],
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":"https://foo.example/v1","models":["a"]}
+        ],
+        "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")]
+    })
+}
+
+#[tokio::test]
+async fn snapshot_replay_rebuilds_providers_overlays_and_daily_free() {
+    let registry = Registry::from_config(&snapshot_cfg());
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, rich_feed()).await;
+    let payload = tracked
+        .snapshot_payload("https://feed.example/catalog.json")
+        .expect("snapshot after sync");
+    let daily_before = registry
+        .combo("daily-free")
+        .expect("daily-free")
+        .models
+        .clone();
+    assert!(!daily_before.is_empty());
+
+    // Fresh process: file config only, no catalog state.
+    let fresh = Registry::from_config(&snapshot_cfg());
+    assert!(fresh.provider("catpub").is_none());
+    let mut fresh_tracked = CatalogTracked::default();
+    let n = crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
+        .await
+        .expect("replay ok");
+    assert!(n > 0);
+    for id in ["catpub", "radar-foo-bar", "freeprov"] {
+        assert!(fresh.provider(id).is_some(), "{id} replayed");
+        assert!(fresh_tracked.contains(id), "{id} tracked after replay");
+    }
+    // Overlay onto the file provider replayed too, endpoint intact.
+    let or = fresh.provider("openrouter").expect("file provider");
+    assert_eq!(
+        or.transport.base_url,
+        "https://openrouter.ai/api/v1/chat/completions"
+    );
+    assert!(
+        or.models.iter().any(|m| m.id == "vendor/free-model:free"),
+        "provider_models overlay replayed"
+    );
+    assert_eq!(
+        fresh
+            .combo("daily-free")
+            .expect("daily-free replayed")
+            .models,
+        daily_before,
+        "daily-free chain identical after replay"
+    );
+    assert_eq!(fresh.get_alias("free").as_deref(), Some("daily-free"));
+    assert_eq!(fresh_tracked.feed_generated_at(), Some(1_700_000_000));
+    // Replaying then re-snapshotting is a fixed point (the CLI's
+    // hash check relies on this to skip redundant saves).
+    assert_eq!(
+        fresh_tracked.snapshot_payload("https://feed.example/catalog.json"),
+        Some(payload)
+    );
+}
+
+#[tokio::test]
+async fn snapshot_retains_absent_collections_across_partial_feeds() {
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, rich_feed()).await;
+    // Partial publish: only providers_catalog, now empty. The other
+    // collections are absent and must retain their snapshot.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"providers_catalog": []}),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_none(),
+        "present-empty cleans up"
+    );
+    assert!(registry.provider("catpub").is_some(), "absent retains live");
+    let payload = tracked
+        .snapshot_payload("https://feed.example/c.json")
+        .unwrap();
+
+    let fresh = empty_registry();
+    let mut fresh_tracked = CatalogTracked::default();
+    crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
+        .await
+        .expect("replay ok");
+    assert!(
+        fresh.provider("catpub").is_some(),
+        "absent collection replayed"
+    );
+    assert!(fresh.provider("radar-foo-bar").is_some());
+    assert!(
+        fresh.provider("freeprov").is_none(),
+        "explicitly emptied collection stays empty after replay"
+    );
+}
+
+#[tokio::test]
+async fn stale_feed_after_restart_rejected_by_persisted_watermark() {
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, rich_feed()).await;
+    let payload = tracked
+        .snapshot_payload("https://feed.example/c.json")
+        .unwrap();
+    let stored_generated_at = tracked.feed_generated_at();
+
+    // Restart: replay, then seed with the stored watermark (the
+    // CLI does exactly this), then a lagging mirror serves an
+    // older feed.
+    let fresh = empty_registry();
+    let mut fresh_tracked = CatalogTracked::default();
+    crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
+        .await
+        .expect("replay ok");
+    fresh_tracked.seed_feed_generated_at(stored_generated_at);
+    let stale = serde_json::json!({
+        "generated_at": 1_600_000_000,
+        "providers": [],
+        "daily_free_chain": []
+    });
+    let mock = MockUpstream::json(200, "OK", &stale.to_string()).await;
+    let err = sync_remote_catalog(
+        &reqwest::Client::new(),
+        &fresh,
+        &mock.url(),
+        &mut fresh_tracked,
+    )
+    .await
+    .expect_err("stale feed rejected after restart");
+    assert!(err.contains("stale"), "{err}");
+    assert!(
+        fresh.provider("catpub").is_some(),
+        "replayed registry not rolled back by the stale feed"
+    );
+}
+
+#[tokio::test]
+async fn operator_takeover_and_disabled_id_survive_replay() {
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, rich_feed()).await;
+    let payload = tracked
+        .snapshot_payload("https://feed.example/c.json")
+        .unwrap();
+
+    // Restart with operator state restored from storage: groq-like
+    // takeover of a catalog id (here freeprov, credentialed) and a
+    // disabled catalog id (catpub).
+    let fresh = empty_registry();
+    fresh.set_runtime_provider(crate::ConfigProvider {
+        id: "freeprov".to_string(),
+        display_name: "freeprov".to_string(),
+        transport: vibe_router_core::Transport {
+            base_url: "https://operator.example/v1/chat/completions".to_string(),
+            format: WireFormat::OpenAi,
+            headers: Vec::new(),
+        },
+        auth: Auth::bearer_single(SecretRef::Literal("operator-key".to_string())),
+        models: Vec::new(),
+        passthrough: false,
+        key_pool: std::sync::Arc::new(crate::pool::ProviderKeyPool::new(
+            vec![SecretRef::Literal("operator-key".to_string())],
+            vibe_router_core::KeySelectionStrategy::RoundRobin,
+        )),
+    });
+    fresh.set_provider_disabled("catpub", true);
+    let mut fresh_tracked = CatalogTracked::default();
+    crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
+        .await
+        .expect("replay ok");
+    assert_operator_provider(
+        &fresh,
+        "freeprov",
+        "https://operator.example/v1/chat/completions",
+    );
+    assert!(
+        fresh.provider("catpub").is_none(),
+        "disabled id not resurrected by replay"
+    );
+    assert!(!fresh_tracked.contains("catpub"));
+}
+
+#[tokio::test]
+async fn file_provider_not_shadowed_by_replay() {
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "catpub",
+        "https://operator.example/v1/chat/completions",
+        "env:CATPUB_KEY",
+        vec!["operator-model"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, rich_feed()).await;
+    let payload = tracked
+        .snapshot_payload("https://feed.example/c.json")
+        .unwrap();
+
+    let fresh = Registry::from_config(&cfg);
+    let mut fresh_tracked = CatalogTracked::default();
+    crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
+        .await
+        .expect("replay ok");
+    let p = fresh.provider("catpub").expect("file provider");
+    assert_eq!(
+        p.transport.base_url, "https://operator.example/v1/chat/completions",
+        "replay must not redirect a file provider"
+    );
+    assert!(!matches!(p.auth, Auth::None), "file credentials preserved");
+    assert!(
+        p.models.iter().any(|m| m.id == "m1"),
+        "catalog models overlaid only"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_snapshot_payload_errors_without_panic_or_mutation() {
+    let fresh = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    for payload in ["not json", "{}", "{\"providers\": \"nope\"}", ""] {
+        let err = crate::catalog::apply_catalog_snapshot(&fresh, &mut tracked, payload)
+            .await
+            .expect_err("corrupt payload rejected");
+        assert!(!err.is_empty());
+    }
+    assert!(fresh.provider("catpub").is_none(), "registry untouched");
+    assert!(tracked.is_empty());
+    assert!(
+        tracked
+            .snapshot_payload("https://feed.example/c.json")
+            .is_none(),
+        "nothing applied, nothing to save"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_payload_over_cap_is_skipped_not_truncated() {
+    // Each feed body stays under the 2 MiB fetch cap, but retained
+    // collections accumulate across partial feeds past the 8 MiB
+    // snapshot cap: saving must skip (None), never truncate.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let big = "x".repeat(1_800_000);
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"providers": [
+            {"id":"catpub","display_name":big.as_str(),"base_url":"https://api.catpub.example/v1/chat/completions","models":[{"id":"m1"}]}
+        ]}),
+    )
+    .await;
+    assert!(tracked
+        .snapshot_payload("https://feed.example/c.json")
+        .is_some());
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"daily_free_chain": [big.as_str()]}),
+    )
+    .await;
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"provider_models": [{"id": big.as_str()}]}),
+    )
+    .await;
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"keyless_endpoints": [
+            {"name":big.as_str(),"base_url":"https://foo.example/v1","models":["a"]}
+        ]}),
+    )
+    .await;
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({"providers_catalog": [
+            {"provider_id":"freeprov","name":big.as_str(),"base_url":"https://api.freeprov.example/v1",
+             "access_section":"truly_free","requires_key":false,"wire_format":"openai_compat",
+             "models":[{"id":"model-a"}]}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        tracked.snapshot_payload("https://feed.example/c.json"),
+        None,
+        "over-cap snapshot skipped whole"
+    );
+}

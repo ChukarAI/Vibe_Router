@@ -394,6 +394,26 @@ pub struct CostBreakdown {
     pub unpriced_rows: u64,
 }
 
+/// The last successfully applied remote-catalog snapshot, persisted
+/// so a restart can replay it before (or instead of) the first feed
+/// fetch: the registry then serves the catalog it already had
+/// rather than starting nearly empty while a mirror is down.
+/// `payload` is the opaque replay document the providers crate
+/// produced — storage never parses it. `url` records which feed it
+/// came from: a snapshot is only replayed while the configured
+/// feed URL still matches, so repointing the feed never resurrects
+/// the old feed's providers. `generated_at` is the feed's own
+/// timestamp (epoch seconds) when it stated one; it seeds the
+/// monotonic stale-feed guard across restarts. `saved_at` is when
+/// this process wrote the row (epoch seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    pub url: String,
+    pub generated_at: Option<i64>,
+    pub saved_at: i64,
+    pub payload: String,
+}
+
 /// Per-million-token rates, in micro-dollars, keyed by `provider/model`
 /// or a bare upstream model id.
 ///

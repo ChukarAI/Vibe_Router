@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 /// Whether a candidate may be used right now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Usability {
     /// Good to go.
     Ready,

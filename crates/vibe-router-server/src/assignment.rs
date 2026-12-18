@@ -3,6 +3,17 @@
 //! Tailored for orchestration tools (specifically Vibe Assembly). Returns live
 //! role assignments (`boss`, `code`, `debug`, `chat`), their capability class,
 //! context window, ticket size, and real-time availability/health status.
+//!
+//! Each role also carries an additive `readiness` evidence object:
+//! what this process has actually observed about the assigned
+//! route (last success / last error ages, retry-after), with
+//! `basis` naming how the `status` is grounded. `never_observed`
+//! means no successful outcome has been observed *by this
+//! process* — the route is not known to be down, but it is not
+//! proven either (a `last_error` may still be reported). There is
+//! no active probing behind it: evidence accrues from real
+//! traffic only, and `status` / `offline_fallback_recommended`
+//! semantics are unchanged by its presence.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use vibe_router_core::{ModelInfo, ModelRegistry, QualityTier};
-use vibe_router_health::Usability;
+use vibe_router_health::{ReadinessEvidence, Usability};
 use vibe_router_storage::ModelUsageAggregate;
 
 use crate::routes::check_auth_readonly;
@@ -128,6 +139,102 @@ pub fn get_model_status(model_str: &str, state: &AppState) -> String {
     }
 }
 
+/// Readiness evidence for a model or combo (see module docs):
+/// the additive `readiness` object each role carries. Combo
+/// rules: the last-success age is the freshest among *ready*
+/// members (the route that would actually serve); `never_observed`
+/// requires at least one ready member and no observed success on
+/// any resolvable member; a cooling / rate-limited combo reports
+/// the soonest member reopening as `retry_after_secs`. The last
+/// error is the freshest across resolvable members. Unknowns are
+/// null, never zero. An unresolvable model/combo is
+/// `unavailable` with every field null.
+pub fn get_model_readiness(model_str: &str, state: &AppState) -> serde_json::Value {
+    let resolved = state.registry.resolve_alias(model_str);
+    let model_str = resolved.as_str();
+    let members: Vec<String> = if let Some(combo) = state.registry.combo(model_str) {
+        combo
+            .models
+            .iter()
+            .filter(|m| state.registry.resolve(m).is_ok())
+            .cloned()
+            .collect()
+    } else if state.registry.resolve(model_str).is_ok() {
+        vec![model_str.to_string()]
+    } else {
+        Vec::new()
+    };
+    if members.is_empty() {
+        return readiness_json("unavailable", None, None, None);
+    }
+    let evidence: Vec<ReadinessEvidence> =
+        members.iter().map(|m| state.health.evidence(m)).collect();
+    let ready: Vec<&ReadinessEvidence> = evidence
+        .iter()
+        .filter(|e| matches!(e.usability, Usability::Ready))
+        .collect();
+    let freshest_success =
+        |pool: &[&ReadinessEvidence]| pool.iter().filter_map(|e| e.last_success_age).min();
+    let last_error = evidence
+        .iter()
+        .filter_map(|e| e.last_error)
+        .min_by_key(|(_, age)| *age);
+    if !ready.is_empty() {
+        // Ready now: no retry-after (a route can serve), and the
+        // basis distinguishes a proven route from an untested one.
+        let ready_success = freshest_success(&ready);
+        let any_success = freshest_success(&evidence.iter().collect::<Vec<_>>());
+        let (basis, age) = match (ready_success, any_success) {
+            (Some(age), _) => ("observed_success", Some(age)),
+            // No ready member has succeeded, but a non-ready one
+            // has: the combo has observed success, just not on a
+            // currently-ready route — that is not `never_observed`.
+            (None, Some(age)) => ("observed_success", Some(age)),
+            (None, None) => ("never_observed", None),
+        };
+        return readiness_json(basis, age, last_error, None);
+    }
+    // Nothing ready. Status precedence (rate_limited before
+    // cooling) mirrors `get_model_status`; the retry-after is
+    // the soonest reopening among members in that state.
+    let soonest = |want_rate_limited: bool| {
+        evidence
+            .iter()
+            .filter(|e| {
+                matches!(e.usability, Usability::RateLimited(_)) == want_rate_limited
+                    && !matches!(e.usability, Usability::Ready)
+            })
+            .filter_map(|e| e.cooldown_remaining)
+            .min()
+    };
+    let any_success = freshest_success(&evidence.iter().collect::<Vec<_>>());
+    if let Some(retry) = soonest(true) {
+        readiness_json("rate_limited", any_success, last_error, Some(retry))
+    } else if let Some(retry) = soonest(false) {
+        readiness_json("cooling", any_success, last_error, Some(retry))
+    } else {
+        readiness_json("unavailable", None, None, None)
+    }
+}
+
+/// Assemble the `readiness` object. Ages floor to whole seconds
+/// (the evidence is at least that old); retry-after ceils, so a
+/// sub-second reopening never reads as "retry now" (0).
+fn readiness_json(
+    basis: &str,
+    last_success_age: Option<std::time::Duration>,
+    last_error: Option<(u16, std::time::Duration)>,
+    retry_after: Option<std::time::Duration>,
+) -> serde_json::Value {
+    json!({
+        "basis": basis,
+        "last_success_age_secs": last_success_age.map(|d| d.as_secs()),
+        "last_error_status": last_error.map(|(status, _)| status),
+        "last_error_age_secs": last_error.map(|(_, age)| age.as_secs()),
+        "retry_after_secs": retry_after.map(|d| d.as_millis().div_ceil(1000) as u64),
+    })
+}
+
 /// Resolve context window for a model or combo. A combo's
 /// context is the minimum over members with a known context
 /// (min-known): failover may land on any member, so the first
@@ -228,6 +335,24 @@ pub async fn get_assignment(
         status
     };
     let ready = |id: &str| status_of(id) == "ready";
+    // Readiness evidence, cached per id for the same consistency
+    // reason as statuses: roles sharing a model report identical
+    // evidence within one assignment read.
+    let readiness_snapshot: std::cell::RefCell<HashMap<String, serde_json::Value>> =
+        std::cell::RefCell::new(HashMap::new());
+    let readiness_of = |present: &Option<String>, model: &str| -> serde_json::Value {
+        if present.is_none() {
+            return readiness_json("unavailable", None, None, None);
+        }
+        if let Some(cached) = readiness_snapshot.borrow().get(model) {
+            return cached.clone();
+        }
+        let readiness = get_model_readiness(model, &state);
+        readiness_snapshot
+            .borrow_mut()
+            .insert(model.to_string(), readiness.clone());
+        readiness
+    };
 
     // 1. Boss role (flagship)
     let boss_cfg = roles_cfg.as_ref().and_then(|r| r.boss.clone());
@@ -360,7 +485,8 @@ pub async fn get_assignment(
         "class": boss_class,
         "context_window": boss_present.as_ref().map(|_| boss_context),
         "context_window_defaulted": boss_present.is_some() && boss_context_known.is_none(),
-        "status": if boss_present.is_some() { boss_status.as_str() } else { "unavailable" }
+        "status": if boss_present.is_some() { boss_status.as_str() } else { "unavailable" },
+        "readiness": readiness_of(&boss_present, &boss_model)
     });
     let code_obj = json!({
         "model": code_present,
@@ -369,7 +495,8 @@ pub async fn get_assignment(
         "context_window": code_present.as_ref().map(|_| code_context),
         "context_window_defaulted": code_present.is_some() && code_context_known.is_none(),
         "recommended_ticket_size": code_present.as_ref().map(|_| code_ticket.as_str()),
-        "status": if code_present.is_some() { code_status.as_str() } else { "unavailable" }
+        "status": if code_present.is_some() { code_status.as_str() } else { "unavailable" },
+        "readiness": readiness_of(&code_present, &code_model)
     });
     let debug_context = debug_cfg
         .and_then(|c| c.context_window)
@@ -380,7 +507,8 @@ pub async fn get_assignment(
         "class": debug_class,
         "context_window": debug_present.as_ref().and(debug_context),
         "context_window_defaulted": false,
-        "status": if debug_present.is_some() { debug_status.as_str() } else { "unavailable" }
+        "status": if debug_present.is_some() { debug_status.as_str() } else { "unavailable" },
+        "readiness": readiness_of(&debug_present, &debug_model)
     });
     let chat_context = chat_cfg
         .and_then(|c| c.context_window)
@@ -391,7 +519,8 @@ pub async fn get_assignment(
         "class": chat_class,
         "context_window": chat_present.as_ref().and(chat_context),
         "context_window_defaulted": false,
-        "status": if chat_present.is_some() { chat_status.as_str() } else { "unavailable" }
+        "status": if chat_present.is_some() { chat_status.as_str() } else { "unavailable" },
+        "readiness": readiness_of(&chat_present, &chat_model)
     });
 
     let payload = json!({
@@ -937,5 +1066,190 @@ mod tests {
         assert!(!is_leap_year(1900));
         assert!(!is_leap_year(2025));
         assert!(!is_leap_year(2026));
+    }
+
+    // -- readiness evidence ----------------------------------------------
+
+    const READINESS_TOML: &str = "[storage]\nsqlite_path = \"\"\n\
+        [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+        [[providers.models]]\nid = \"m\"\n\
+        [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+        [[providers.models]]\nid = \"m\"\n\
+        [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n\
+        [roles.boss]\nmodel = \"p/m\"\n\
+        [roles.code]\nmodel = \"q/m\"\n\
+        [roles.debug]\nmodel = \"chain\"\n\
+        [roles.chat]\nmodel = \"p/m\"\n";
+
+    async fn readiness_state() -> Arc<AppState> {
+        let cfg = vibe_router_config::AppConfig::parse_str(READINESS_TOML).expect("fixture");
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn assignment_json(state: &Arc<AppState>) -> serde_json::Value {
+        let resp = get_assignment(State(state.clone()), axum::http::HeaderMap::new()).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn readiness_fresh_roles_are_ready_but_never_observed() {
+        let state = readiness_state().await;
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}");
+            let r = &v["roles"][role]["readiness"];
+            assert_eq!(r["basis"], "never_observed", "{role}: {r}");
+            assert!(r["last_success_age_secs"].is_null(), "{role}");
+            assert!(r["last_error_status"].is_null(), "{role}");
+            assert!(r["last_error_age_secs"].is_null(), "{role}");
+            assert!(r["retry_after_secs"].is_null(), "{role}");
+        }
+        assert_eq!(v["offline_fallback_recommended"], false);
+    }
+
+    #[tokio::test]
+    async fn readiness_after_success_is_observed_success() {
+        let state = readiness_state().await;
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        // Configured-role path carries readiness too.
+        assert_eq!(v["roles"]["boss"]["model"], "p/m");
+        let r = &v["roles"]["boss"]["readiness"];
+        assert_eq!(r["basis"], "observed_success", "{r}");
+        assert_eq!(r["last_success_age_secs"], 0);
+        assert!(r["last_error_status"].is_null());
+        // The combo's ready members include the proven p/m.
+        assert_eq!(
+            v["roles"]["debug"]["readiness"]["basis"],
+            "observed_success"
+        );
+        // q/m alone is still untested.
+        assert_eq!(v["roles"]["code"]["readiness"]["basis"], "never_observed");
+    }
+
+    #[tokio::test]
+    async fn readiness_failure_is_cooling_with_error_and_retry_after() {
+        let state = readiness_state().await;
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::fallback(503));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "cooling");
+        let r = &v["roles"]["boss"]["readiness"];
+        assert_eq!(r["basis"], "cooling", "{r}");
+        assert_eq!(r["last_error_status"], 503);
+        assert_eq!(r["last_error_age_secs"], 0);
+        assert!(r["last_success_age_secs"].is_null());
+        assert!(
+            r["retry_after_secs"].as_u64().is_some_and(|s| s >= 1),
+            "retry-after present while cooling: {r}"
+        );
+        // Combo still ready via q/m; offline semantics unchanged
+        // (code role ready, so no fallback recommendation).
+        assert_eq!(v["roles"]["debug"]["status"], "ready");
+        assert_eq!(v["offline_fallback_recommended"], false);
+    }
+
+    #[tokio::test]
+    async fn readiness_cooldown_expiry_shows_last_error_no_success() {
+        let state = readiness_state().await;
+        state.health.record(
+            "p/m",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(502)
+                    .with_cooldown(std::time::Duration::from_millis(1)),
+            ),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "ready");
+        let r = &v["roles"]["boss"]["readiness"];
+        // No success observed by this process, but the failure is
+        // on record and must not be hidden behind the basis.
+        assert_eq!(r["basis"], "never_observed", "{r}");
+        assert!(r["last_success_age_secs"].is_null());
+        assert_eq!(r["last_error_status"], 502);
+        assert!(r["retry_after_secs"].is_null());
+    }
+
+    #[tokio::test]
+    async fn readiness_rate_limited_basis() {
+        let state = readiness_state().await;
+        state.health.set_rpm("p/m", 1, 0);
+        assert!(state.health.reserve("p/m").is_ready());
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "rate_limited");
+        let r = &v["roles"]["boss"]["readiness"];
+        assert_eq!(r["basis"], "rate_limited", "{r}");
+        assert!(r["retry_after_secs"].as_u64().is_some_and(|s| s >= 1));
+    }
+
+    #[tokio::test]
+    async fn readiness_combo_mixed_members() {
+        let state = readiness_state().await;
+        // p/m cooling after a failure, q/m ready but untested:
+        // combo is ready, never_observed (no member has succeeded),
+        // freshest error shown, no retry-after (a route can serve).
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::fallback(503));
+        let v = assignment_json(&state).await;
+        let r = &v["roles"]["debug"]["readiness"];
+        assert_eq!(v["roles"]["debug"]["status"], "ready");
+        assert_eq!(r["basis"], "never_observed", "{r}");
+        assert_eq!(r["last_error_status"], 503);
+        assert!(r["retry_after_secs"].is_null());
+
+        // q/m succeeds: freshest ready-member success grounds it.
+        state
+            .health
+            .record("q/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        let r = &v["roles"]["debug"]["readiness"];
+        assert_eq!(r["basis"], "observed_success", "{r}");
+        assert_eq!(r["last_success_age_secs"], 0);
+
+        // Both cooling: soonest reopening wins.
+        state.health.record(
+            "q/m",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(500)
+                    .with_cooldown(std::time::Duration::from_secs(5)),
+            ),
+        );
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["debug"]["status"], "cooling");
+        let r = &v["roles"]["debug"]["readiness"];
+        assert_eq!(r["basis"], "cooling", "{r}");
+        let retry = r["retry_after_secs"].as_u64().expect("retry-after");
+        assert!((1..=5).contains(&retry), "soonest member reopening: {r}");
+    }
+
+    #[tokio::test]
+    async fn readiness_unavailable_role_has_null_evidence() {
+        // Programmatic config: TOML validation rightly rejects a
+        // role naming an unknown model, but a provider can also
+        // vanish after config load (runtime deregistration), so
+        // the endpoint must still answer honestly.
+        let mut cfg = vibe_router_config::AppConfig::parse_str(READINESS_TOML).expect("fixture");
+        if let Some(roles) = cfg.roles.as_mut() {
+            if let Some(boss) = roles.boss.as_mut() {
+                boss.model = "ghost/nope".to_string();
+            }
+        }
+        cfg.router.roles = cfg.roles.clone();
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "unavailable");
+        let r = &v["roles"]["boss"]["readiness"];
+        assert_eq!(r["basis"], "unavailable", "{r}");
+        assert!(r["last_success_age_secs"].is_null());
+        assert!(r["last_error_status"].is_null());
+        assert!(r["retry_after_secs"].is_null());
     }
 }

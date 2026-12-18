@@ -50,8 +50,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::backend::{BackendError, BackendResult, StorageBackend};
 use crate::types::{
-    Combo, CostBreakdown, CostLine, ModelUsageAggregate, Provider, ProxyRecord, Rates,
-    UsageMetricsSummary, UsageRecord,
+    CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelUsageAggregate, Provider, ProxyRecord,
+    Rates, UsageMetricsSummary, UsageRecord,
 };
 use crate::{
     ComboStore, ProviderStore, RuntimeCombo, RuntimeProvider, StorageError, StorageResult,
@@ -145,6 +145,13 @@ CREATE TABLE IF NOT EXISTS usage_rollup (
     h23 INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, provider, served_model, combo, role)
 );
+CREATE TABLE IF NOT EXISTS catalog_snapshot (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    url          TEXT NOT NULL,
+    generated_at INTEGER,
+    saved_at     INTEGER NOT NULL,
+    payload      TEXT NOT NULL
+);
 "#;
 
 /// Indexes are applied only after [`migrate_schema`] has validated
@@ -171,7 +178,12 @@ CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 /// retry. Version 1 added the columns + backfill; version 2 adds
 /// the `usage_rollup` table and drops the unused per-dimension
 /// usage indexes in favour of the covering `(ts, cost_micros)`
-/// index. Bump when a future migration must run once.
+/// index. Bump when a future migration must run once. (The
+/// `catalog_snapshot` table is additive `CREATE TABLE IF NOT
+/// EXISTS` in SCHEMA with no backfill, so it deliberately does
+/// not bump the version: an older build opening a newer file
+/// ignores the extra table, and this build creates it on any
+/// database it opens.)
 const SCHEMA_VERSION: i64 = 2;
 
 /// Default raw-usage retention: rows older than this are folded
@@ -639,132 +651,300 @@ impl SqliteStore {
         }
     }
 
-    /// Aggregate metrics over all recorded history: rollup sums +
-    /// raw sums in a single query, so a dashboard poll costs one
-    /// pass over the (retention-bounded) raw table plus the small
-    /// rollup — never a materialized latency vector. Counts, sums,
-    /// costs, and the mean latency are exact forever; percentiles
-    /// are exact only while no rollup row contributes and the raw
-    /// table is small (see the module docs), and otherwise report
-    /// the histogram bucket bound containing the rank.
     async fn usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
         let conn = self.conn.lock();
-        let sql = usage_metrics_sql();
+        usage_metrics_conn(&conn)
+    }
+
+    async fn cost_breakdown(&self) -> BackendResult<CostBreakdown> {
+        let conn = self.conn.lock();
+        cost_breakdown_conn(&conn)
+    }
+}
+
+/// Shared read queries over a bare connection: the writable
+/// store and the read-only store ([`ReadOnlyStore`]) run the
+/// exact same SQL, so a dashboard reading a database file
+/// directly can never drift from what the server reports.
+/// Aggregate metrics over all recorded history: rollup sums +
+/// raw sums in a single query, so a dashboard poll costs one
+/// pass over the (retention-bounded) raw table plus the small
+/// rollup — never a materialized latency vector. Counts, sums,
+/// costs, and the mean latency are exact forever; percentiles
+/// are exact only while no rollup row contributes and the raw
+/// table is small (see the module docs), and otherwise report
+/// the histogram bucket bound containing the rank.
+fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetricsSummary> {
+    let sql = usage_metrics_sql();
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let (mut summary, latency_sum, raw_requests, rollup_requests, hist) = stmt
+        .query_row([], |r| {
+            let mut hist = [0u64; 24];
+            for (i, bucket) in hist.iter_mut().enumerate() {
+                *bucket = r.get::<_, i64>(12 + i)? as u64;
+            }
+            Ok((
+                UsageMetricsSummary {
+                    requests: r.get::<_, i64>(0)? as u64,
+                    succeeded: r.get::<_, i64>(1)? as u64,
+                    failed: r.get::<_, i64>(2)? as u64,
+                    prompt_tokens: r.get::<_, i64>(3)? as u64,
+                    completion_tokens: r.get::<_, i64>(4)? as u64,
+                    total_cost_micros: r.get::<_, i64>(5)? as u64,
+                    estimated_rows: r.get::<_, i64>(6)? as u64,
+                    streamed_requests: r.get::<_, i64>(7)? as u64,
+                    failovers: r.get::<_, i64>(8)? as u64,
+                    avg_latency_ms: 0,
+                    p50_latency_ms: 0,
+                    p95_latency_ms: 0,
+                    p99_latency_ms: 0,
+                },
+                r.get::<_, i64>(9)? as u64,
+                r.get::<_, i64>(10)? as u64,
+                r.get::<_, i64>(11)? as u64,
+                hist,
+            ))
+        })
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    drop(stmt);
+    summary.avg_latency_ms = latency_sum.checked_div(summary.requests).unwrap_or(0);
+    if rollup_requests == 0 && raw_requests > 0 && raw_requests <= EXACT_LATENCY_MAX_ROWS {
+        // Exact percentiles from the samples, bounded by
+        // EXACT_LATENCY_MAX_ROWS so the vector stays small.
+        let mut stmt = conn
+            .prepare("SELECT latency_ms FROM usage")
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64))
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        let mut latencies = Vec::with_capacity(raw_requests as usize);
+        for row in rows {
+            latencies.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
+        }
+        latencies.sort_unstable();
+        summary.p50_latency_ms = percentile(&latencies, 0.50);
+        summary.p95_latency_ms = percentile(&latencies, 0.95);
+        summary.p99_latency_ms = percentile(&latencies, 0.99);
+    } else if summary.requests > 0 {
+        summary.p50_latency_ms = hist_percentile(&hist, summary.requests, 0.50);
+        summary.p95_latency_ms = hist_percentile(&hist, summary.requests, 0.95);
+        summary.p99_latency_ms = hist_percentile(&hist, summary.requests, 0.99);
+    }
+    Ok(summary)
+}
+
+/// Cost breakdown over all recorded history. The raw part is a
+/// SQL `GROUP BY` (one grouped row per dimension combination
+/// crosses into Rust, not every usage row); the rollup part is
+/// the same grouping over the folded days. Merging the two
+/// preserves the historical semantics exactly: lines count only
+/// 2xx rows as `requests` but accumulate tokens, cost, and
+/// estimated rows from every row, and empty combo/role produce
+/// no line.
+fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdown> {
+    // One statement, one snapshot: a prune committing in
+    // another process (CLI reader vs server writer) can never
+    // be half-seen as raw + rollup double-count.
+    let groups: Vec<CostGroup> = {
+        let sql = format!("{COST_GROUPS_RAW_SQL} UNION ALL {COST_GROUPS_ROLLUP_SQL}");
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| BackendError::Query(e.to_string()))?;
-        let (mut summary, latency_sum, raw_requests, rollup_requests, hist) = stmt
-            .query_row([], |r| {
-                let mut hist = [0u64; 24];
-                for (i, bucket) in hist.iter_mut().enumerate() {
-                    *bucket = r.get::<_, i64>(12 + i)? as u64;
-                }
-                Ok((
-                    UsageMetricsSummary {
-                        requests: r.get::<_, i64>(0)? as u64,
-                        succeeded: r.get::<_, i64>(1)? as u64,
-                        failed: r.get::<_, i64>(2)? as u64,
-                        prompt_tokens: r.get::<_, i64>(3)? as u64,
-                        completion_tokens: r.get::<_, i64>(4)? as u64,
-                        total_cost_micros: r.get::<_, i64>(5)? as u64,
-                        estimated_rows: r.get::<_, i64>(6)? as u64,
-                        streamed_requests: r.get::<_, i64>(7)? as u64,
-                        failovers: r.get::<_, i64>(8)? as u64,
-                        avg_latency_ms: 0,
-                        p50_latency_ms: 0,
-                        p95_latency_ms: 0,
-                        p99_latency_ms: 0,
-                    },
-                    r.get::<_, i64>(9)? as u64,
-                    r.get::<_, i64>(10)? as u64,
-                    r.get::<_, i64>(11)? as u64,
-                    hist,
-                ))
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CostGroup {
+                    provider: r.get(0)?,
+                    served_model: r.get(1)?,
+                    combo: r.get(2)?,
+                    role: r.get(3)?,
+                    counted_requests: r.get::<_, i64>(4)? as u64,
+                    prompt_tokens: r.get::<_, i64>(5)? as u64,
+                    completion_tokens: r.get::<_, i64>(6)? as u64,
+                    cost_micros: r.get::<_, i64>(7)? as u64,
+                    estimated_rows: r.get::<_, i64>(8)? as u64,
+                    unpriced_rows: r.get::<_, i64>(9)? as u64,
+                    priced_cost_micros: r.get::<_, i64>(10)? as u64,
+                })
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(stmt);
-        summary.avg_latency_ms = latency_sum.checked_div(summary.requests).unwrap_or(0);
-        if rollup_requests == 0 && raw_requests > 0 && raw_requests <= EXACT_LATENCY_MAX_ROWS {
-            // Exact percentiles from the samples, bounded by
-            // EXACT_LATENCY_MAX_ROWS so the vector stays small.
-            let mut stmt = conn
-                .prepare("SELECT latency_ms FROM usage")
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64))
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-            let mut latencies = Vec::with_capacity(raw_requests as usize);
-            for row in rows {
-                latencies.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
-            }
-            latencies.sort_unstable();
-            summary.p50_latency_ms = percentile(&latencies, 0.50);
-            summary.p95_latency_ms = percentile(&latencies, 0.95);
-            summary.p99_latency_ms = percentile(&latencies, 0.99);
-        } else if summary.requests > 0 {
-            summary.p50_latency_ms = hist_percentile(&hist, summary.requests, 0.50);
-            summary.p95_latency_ms = hist_percentile(&hist, summary.requests, 0.95);
-            summary.p99_latency_ms = hist_percentile(&hist, summary.requests, 0.99);
+        let mut groups = Vec::new();
+        for row in rows {
+            groups.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
         }
-        Ok(summary)
+        groups
+    };
+
+    let mut breakdown = CostBreakdown::default();
+    for group in &groups {
+        breakdown.total_micros += group.priced_cost_micros;
+        breakdown.unpriced_rows += group.unpriced_rows;
+        accumulate_group(&mut breakdown.by_provider, &group.provider, group);
+        accumulate_group(&mut breakdown.by_model, &group.served_model, group);
+        if !group.combo.is_empty() {
+            accumulate_group(&mut breakdown.by_combo, &group.combo, group);
+        }
+        if !group.role.is_empty() {
+            accumulate_group(&mut breakdown.by_role, &group.role, group);
+        }
+    }
+    Ok(breakdown)
+}
+
+fn aliases_conn(conn: &rusqlite::Connection) -> BackendResult<HashMap<String, String>> {
+    let mut stmt = conn
+        .prepare("SELECT alias, target FROM aliases")
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (alias, target) = row.map_err(|e| BackendError::Query(e.to_string()))?;
+        out.insert(alias, target);
+    }
+    Ok(out)
+}
+
+/// A truly read-only view of an existing database file, for
+/// inspection commands (the TUI dashboard) that must never mutate
+/// what they read: no directory creation, no WAL/schema setup, no
+/// writer thread. The connection is opened `READ_ONLY | NO_MUTEX`
+/// with `query_only=ON`, so even a bug in a read query cannot
+/// write. A missing file, a schema newer than this build, or a
+/// database missing a table the read set needs is a named error —
+/// never fabricated zeros that look like a fresh install.
+pub struct ReadOnlyStore {
+    conn: Mutex<rusqlite::Connection>,
+}
+
+/// Tables the read-only read set (usage metrics, cost breakdown,
+/// aliases) queries. `catalog_snapshot` is deliberately not
+/// required: it is additive and older databases legitimately lack
+/// it, and nothing here reads it.
+const READONLY_REQUIRED_TABLES: &[&str] = &["usage", "usage_rollup", "aliases"];
+
+/// Open `path` read-only (see [`ReadOnlyStore`]).
+pub fn open_readonly(path: impl AsRef<Path>) -> BackendResult<ReadOnlyStore> {
+    let path = path.as_ref();
+    match open_readonly_conn(path, false) {
+        Ok(conn) => Ok(ReadOnlyStore {
+            conn: Mutex::new(conn),
+        }),
+        Err(e) => {
+            // A checkpointed WAL database with no -shm/-wal in a
+            // directory this process cannot write cannot be opened
+            // plain read-only: SQLite wants to create the -shm
+            // index and fails with "attempt to write a readonly
+            // database". With no WAL content outstanding (no -wal
+            // file, or an empty one) every committed row is in the
+            // main file, so an `immutable=1` open reads exactly
+            // the same data without creating sidecar files. A
+            // non-empty -wal is never bypassed this way — its rows
+            // would be silently invisible — the original error
+            // stands instead.
+            let wal_has_content = std::fs::metadata(format!("{}-wal", path.display()))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+            let recoverable = matches!(&e, BackendError::Query(msg)
+                if msg.contains("readonly") || msg.contains("unable to open"));
+            if recoverable && !wal_has_content {
+                if let Ok(conn) = open_readonly_conn(path, true) {
+                    return Ok(ReadOnlyStore {
+                        conn: Mutex::new(conn),
+                    });
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+/// One read-only open attempt: flags, busy timeout, `query_only`,
+/// and schema validation. `immutable` selects the URI form used
+/// only as the checkpointed-WAL fallback in [`open_readonly`].
+fn open_readonly_conn(path: &Path, immutable: bool) -> BackendResult<rusqlite::Connection> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = if immutable {
+        // Minimal URI escaping for the path characters that would
+        // otherwise terminate or fragment the URI.
+        let escaped = path
+            .display()
+            .to_string()
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        rusqlite::Connection::open_with_flags(
+            format!("file:{escaped}?mode=ro&immutable=1"),
+            flags | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+    } else {
+        rusqlite::Connection::open_with_flags(path, flags)
+    }
+    .map_err(|e| {
+        BackendError::Io(format!(
+            "cannot open database read-only at {}: {e}",
+            path.display()
+        ))
+    })?;
+    // A router may hold the write lock briefly; wait rather than
+    // fail, exactly like the writable store.
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    conn.pragma_update(None, "query_only", "ON")
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    if version > SCHEMA_VERSION {
+        return Err(BackendError::Query(format!(
+            "database schema user_version {version} is newer than this build \
+             supports ({SCHEMA_VERSION}); refusing to read it rather than \
+             misreport its contents"
+        )));
+    }
+    for table in READONLY_REQUIRED_TABLES {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                 WHERE type = 'table' AND name = ?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        if !exists {
+            return Err(BackendError::Query(format!(
+                "database at {} has no `{table}` table (schema user_version \
+                 {version}); it predates this build's schema or is not a \
+                 vibe-router database — refusing to report fabricated zeros",
+                path.display()
+            )));
+        }
+    }
+    Ok(conn)
+}
+
+impl ReadOnlyStore {
+    /// Open `path` read-only (see [`open_readonly`]).
+    pub fn open(path: impl AsRef<Path>) -> BackendResult<Self> {
+        open_readonly(path)
     }
 
-    /// Cost breakdown over all recorded history. The raw part is a
-    /// SQL `GROUP BY` (one grouped row per dimension combination
-    /// crosses into Rust, not every usage row); the rollup part is
-    /// the same grouping over the folded days. Merging the two
-    /// preserves the historical semantics exactly: lines count only
-    /// 2xx rows as `requests` but accumulate tokens, cost, and
-    /// estimated rows from every row, and empty combo/role produce
-    /// no line.
-    async fn cost_breakdown(&self) -> BackendResult<CostBreakdown> {
-        // One statement, one snapshot: a prune committing in
-        // another process (CLI reader vs server writer) can never
-        // be half-seen as raw + rollup double-count.
-        let groups: Vec<CostGroup> = {
-            let conn = self.conn.lock();
-            let sql = format!("{COST_GROUPS_RAW_SQL} UNION ALL {COST_GROUPS_ROLLUP_SQL}");
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok(CostGroup {
-                        provider: r.get(0)?,
-                        served_model: r.get(1)?,
-                        combo: r.get(2)?,
-                        role: r.get(3)?,
-                        counted_requests: r.get::<_, i64>(4)? as u64,
-                        prompt_tokens: r.get::<_, i64>(5)? as u64,
-                        completion_tokens: r.get::<_, i64>(6)? as u64,
-                        cost_micros: r.get::<_, i64>(7)? as u64,
-                        estimated_rows: r.get::<_, i64>(8)? as u64,
-                        unpriced_rows: r.get::<_, i64>(9)? as u64,
-                        priced_cost_micros: r.get::<_, i64>(10)? as u64,
-                    })
-                })
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-            let mut groups = Vec::new();
-            for row in rows {
-                groups.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
-            }
-            groups
-        };
+    /// Aggregate usage metrics (same query as the writable store).
+    pub fn usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
+        usage_metrics_conn(&self.conn.lock())
+    }
 
-        let mut breakdown = CostBreakdown::default();
-        for group in &groups {
-            breakdown.total_micros += group.priced_cost_micros;
-            breakdown.unpriced_rows += group.unpriced_rows;
-            accumulate_group(&mut breakdown.by_provider, &group.provider, group);
-            accumulate_group(&mut breakdown.by_model, &group.served_model, group);
-            if !group.combo.is_empty() {
-                accumulate_group(&mut breakdown.by_combo, &group.combo, group);
-            }
-            if !group.role.is_empty() {
-                accumulate_group(&mut breakdown.by_role, &group.role, group);
-            }
-        }
-        Ok(breakdown)
+    /// Cost breakdown (same query as the writable store).
+    pub fn cost_breakdown(&self) -> BackendResult<CostBreakdown> {
+        cost_breakdown_conn(&self.conn.lock())
+    }
+
+    /// `alias -> target` (same query as the writable store).
+    pub fn aliases(&self) -> BackendResult<HashMap<String, String>> {
+        aliases_conn(&self.conn.lock())
     }
 }
 
@@ -1151,18 +1331,7 @@ impl StorageBackend for SqliteStore {
 
     async fn get_aliases(&self) -> BackendResult<HashMap<String, String>> {
         let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT alias, target FROM aliases")
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (alias, target) = row.map_err(|e| BackendError::Query(e.to_string()))?;
-            out.insert(alias, target);
-        }
-        Ok(out)
+        aliases_conn(&conn)
     }
 
     async fn save_alias(&self, alias: &str, target: &str) -> BackendResult<()> {
@@ -1342,6 +1511,50 @@ impl StorageBackend for SqliteStore {
 
     async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
         Ok((*self.persisted_rates_snapshot()).clone())
+    }
+
+    async fn get_catalog_snapshot(&self) -> BackendResult<Option<CatalogSnapshot>> {
+        let conn = self.conn.lock();
+        // No row = no snapshot saved yet (a fresh database, or
+        // one written before snapshot persistence existed).
+        let row = conn.query_row(
+            "SELECT url, generated_at, saved_at, payload FROM catalog_snapshot WHERE id = 1",
+            [],
+            |r| {
+                Ok(CatalogSnapshot {
+                    url: r.get(0)?,
+                    generated_at: r.get(1)?,
+                    saved_at: r.get(2)?,
+                    payload: r.get(3)?,
+                })
+            },
+        );
+        match row {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(BackendError::Query(e.to_string())),
+        }
+    }
+
+    async fn save_catalog_snapshot(&self, snapshot: &CatalogSnapshot) -> BackendResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                url = ?1, generated_at = ?2, saved_at = ?3, payload = ?4",
+            rusqlite::params![
+                snapshot.url,
+                snapshot.generated_at,
+                snapshot.saved_at,
+                snapshot.payload
+            ],
+        )
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+        drop(conn);
+        // Portable mode must snapshot the catalog row to disk too.
+        self.mark_dirty();
+        Ok(())
     }
 
     async fn sync_to_disk(&self, path: &str) -> BackendResult<()> {
@@ -3594,6 +3807,211 @@ mod tests {
         let combo = &store.get_combos().await.unwrap()[0];
         assert_eq!(combo.name, "oldc");
         assert_eq!(combo.models, vec!["oldp/m1".to_string()]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn catalog_snapshot_round_trips_and_upserts_single_row() {
+        let (path, dir) = temp_db("catalog-snapshot");
+        let store = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(store.get_catalog_snapshot().await.unwrap(), None);
+        let snap = CatalogSnapshot {
+            url: "https://feed.example/catalog.json".to_string(),
+            generated_at: Some(1_700_000_000),
+            saved_at: 1_700_000_100,
+            payload: "{\"providers\":[]}".to_string(),
+        };
+        store.save_catalog_snapshot(&snap).await.unwrap();
+        assert!(store.is_dirty(), "portable mode must flush the snapshot");
+        assert_eq!(store.get_catalog_snapshot().await.unwrap(), Some(snap));
+        // Upsert replaces the single row, never accumulates.
+        let snap2 = CatalogSnapshot {
+            url: "https://other.example/feed.json".to_string(),
+            generated_at: None,
+            saved_at: 1_700_000_200,
+            payload: "{\"providers_catalog\":[]}".to_string(),
+        };
+        store.save_catalog_snapshot(&snap2).await.unwrap();
+        assert_eq!(store.get_catalog_snapshot().await.unwrap(), Some(snap2));
+        drop(store);
+        // Survives reopen (the restart-replay path), schema version
+        // unchanged by the additive table.
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert!(reopened.get_catalog_snapshot().await.unwrap().is_some());
+        let version: i64 = reopened
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn readonly_store_reads_seeded_db_without_mutating_it() {
+        let (path, dir) = temp_db("readonly");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.record_usage(&record("chain")).await.unwrap();
+            store.save_alias("free", "daily-free").await.unwrap();
+            store.flush().await;
+        }
+        // Checkpoint so no -wal/-shm remain: the read-only open
+        // must not recreate them.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        for suffix in ["-wal", "-shm"] {
+            std::fs::remove_file(format!("{path}{suffix}")).ok();
+        }
+        let mtime_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        // Read-only file and directory: any write attempt (WAL
+        // setup, schema creation, journal) would fail here.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // Root bypasses file permissions, so under root the
+        // chmod above would not actually constrain the open
+        // (SQLite would happily create -wal/-shm). Run the reads
+        // in a privilege-dropped child then, so the read-only
+        // directory is genuinely enforced either way.
+        #[cfg(unix)]
+        let as_root = std::fs::read_to_string("/proc/self/status")
+            .map(|status| {
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Uid:"))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .is_some_and(|uid| uid == "0")
+            })
+            .unwrap_or(false);
+        #[cfg(not(unix))]
+        let as_root = false;
+        if as_root {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                use std::os::unix::process::CommandExt;
+                // The test binary lives under a home directory the
+                // dropped-privilege child cannot traverse; stage a
+                // world-executable copy next to the database.
+                let child_bin = dir.join("readonly-child-bin");
+                std::fs::copy(std::env::current_exe().unwrap(), &child_bin).unwrap();
+                std::fs::set_permissions(&child_bin, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let status = std::process::Command::new(&child_bin)
+                    .args([
+                        "--exact",
+                        "sqlite::tests::readonly_child_helper",
+                        "--nocapture",
+                    ])
+                    .env("VR_READONLY_CHILD_PATH", &path)
+                    .uid(65534)
+                    .gid(65534)
+                    .output()
+                    .expect("spawn privilege-dropped child");
+                assert!(
+                    status.status.success(),
+                    "read-only child reads failed: {} {}",
+                    String::from_utf8_lossy(&status.stdout),
+                    String::from_utf8_lossy(&status.stderr)
+                );
+            }
+        } else {
+            let ro = open_readonly(&path).expect("read-only open");
+            assert_eq!(ro.usage_metrics().unwrap().requests, 1);
+            assert_eq!(ro.cost_breakdown().unwrap().by_provider.len(), 1);
+            assert_eq!(
+                ro.aliases().unwrap().get("free").map(String::as_str),
+                Some("daily-free")
+            );
+            drop(ro);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            mtime_before,
+            "read-only reads must not touch the file"
+        );
+        for suffix in ["-wal", "-shm"] {
+            assert!(
+                !std::path::Path::new(&format!("{path}{suffix}")).exists(),
+                "read-only open created {suffix}"
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Child-process half of
+    /// `readonly_store_reads_seeded_db_without_mutating_it` when
+    /// the suite runs as root: opened via `VR_READONLY_CHILD_PATH`
+    /// with privileges dropped so the read-only directory binds.
+    /// A no-op in a normal test run.
+    #[test]
+    fn readonly_child_helper() {
+        let Ok(path) = std::env::var("VR_READONLY_CHILD_PATH") else {
+            return;
+        };
+        let ro = open_readonly(&path).expect("read-only open in child");
+        assert_eq!(ro.usage_metrics().unwrap().requests, 1);
+        assert_eq!(ro.cost_breakdown().unwrap().by_provider.len(), 1);
+        assert_eq!(
+            ro.aliases().unwrap().get("free").map(String::as_str),
+            Some("daily-free")
+        );
+    }
+
+    #[test]
+    fn readonly_store_missing_file_errors_and_creates_nothing() {
+        let (path, dir) = temp_db("readonly-missing");
+        let missing = dir.join("nope").join("usage.db");
+        let err = open_readonly(&missing).err().expect("missing file errors");
+        assert!(err.to_string().contains("read-only"), "{err}");
+        assert!(!missing.exists(), "no file fabricated");
+        assert!(!missing.parent().unwrap().exists(), "no directory created");
+        let _ = path;
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn readonly_store_old_schema_is_a_named_error_not_zeros() {
+        let (path, dir) = temp_db("readonly-old");
+        // Pre-rollup schema: usage + aliases, no usage_rollup.
+        raw_fixture(
+            &path,
+            "CREATE TABLE usage (id INTEGER PRIMARY KEY, ts INTEGER);
+             CREATE TABLE aliases (alias TEXT PRIMARY KEY, target TEXT NOT NULL);",
+        );
+        let err = open_readonly(&path).err().expect("old schema refused");
+        assert!(
+            err.to_string().contains("usage_rollup"),
+            "error names the missing table: {err}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn readonly_store_newer_schema_is_a_named_error() {
+        let (path, dir) = temp_db("readonly-newer");
+        raw_fixture(
+            &path,
+            "CREATE TABLE usage (id INTEGER PRIMARY KEY);
+             CREATE TABLE usage_rollup (day INTEGER);
+             CREATE TABLE aliases (alias TEXT PRIMARY KEY, target TEXT NOT NULL);
+             PRAGMA user_version = 99;",
+        );
+        let err = open_readonly(&path).err().expect("newer schema refused");
+        assert!(err.to_string().contains("newer"), "{err}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

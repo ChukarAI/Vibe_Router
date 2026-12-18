@@ -44,9 +44,9 @@ pub use discovery::{discover, reconcile, scan_and_reconcile, DiscoveredNode, Dis
 
 pub mod catalog;
 pub use catalog::{
-    sync_remote_catalog, CatalogModel, CatalogProvider, CatalogTracked, KeylessModel,
-    RadarCatalogModel, RadarCatalogProvider, RadarKeylessEndpoint, RadarProviderModel,
-    RemoteCatalog,
+    apply_catalog_snapshot, sync_remote_catalog, CatalogModel, CatalogProvider, CatalogTracked,
+    KeylessModel, RadarCatalogModel, RadarCatalogProvider, RadarKeylessEndpoint,
+    RadarProviderModel, RemoteCatalog,
 };
 
 #[cfg(any(test, feature = "test-mock"))]

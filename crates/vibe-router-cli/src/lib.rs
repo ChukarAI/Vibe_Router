@@ -602,6 +602,110 @@ fn catalog_sync_delay(interval_secs: u64, consecutive_failures: u32) -> std::tim
     std::time::Duration::from_secs((30u64 << shift).min(interval_secs.max(30)))
 }
 
+/// Change-detection hash for the persisted catalog snapshot
+/// payload: re-saving an identical payload every sync interval
+/// would churn the database (and portable-mode snapshots) for
+/// nothing. Not a security hash — collision only risks a skipped
+/// save, healed by the next changed payload.
+fn catalog_payload_hash(payload: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    payload.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Replay the persisted catalog snapshot before the first feed
+/// fetch, so a restart serves the catalog it already had instead
+/// of starting nearly empty while the feed mirror is down.
+/// Returns the saved payload's hash (so an unchanged first sync
+/// does not re-save it), or `None` when nothing replayed.
+///
+/// Only a snapshot saved from this exact feed URL replays:
+/// repointing the feed must not resurrect the old feed's
+/// providers, and its watermark must not reject the new feed —
+/// on a URL mismatch the snapshot is ignored *and* the watermark
+/// is not seeded. A corrupt payload warns and starts empty; the
+/// first live sync repopulates and re-saves.
+async fn replay_catalog_snapshot(
+    state: &AppState,
+    url: &str,
+    tracked: &mut vibe_router_providers::CatalogTracked,
+) -> Option<u64> {
+    match state.backend.get_catalog_snapshot().await {
+        Ok(Some(snapshot)) if snapshot.url == url => {
+            let before = state.registry.identity_fingerprint();
+            match vibe_router_providers::apply_catalog_snapshot(
+                &state.registry,
+                tracked,
+                &snapshot.payload,
+            )
+            .await
+            {
+                Ok(n) => {
+                    // Seed the stale-feed guard with the stored
+                    // watermark too: the replayed payload's own
+                    // timestamp may be older than the newest feed
+                    // applied before shutdown.
+                    tracked.seed_feed_generated_at(snapshot.generated_at);
+                    state.purge_cache_on_identity_change(&before);
+                    state.refresh_declared_rates();
+                    tracing::info!("remote catalog snapshot replayed: {n} providers");
+                    Some(catalog_payload_hash(&snapshot.payload))
+                }
+                Err(e) => {
+                    tracing::warn!("remote catalog snapshot replay failed, starting empty: {e}");
+                    None
+                }
+            }
+        }
+        Ok(Some(snapshot)) => {
+            tracing::info!(
+                "remote catalog snapshot ignored: saved from a different feed URL ({})",
+                snapshot.url
+            );
+            None
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!("remote catalog snapshot load failed: {e}");
+            None
+        }
+    }
+}
+
+/// Persist the catalog snapshot for the next restart, only when
+/// the payload changed since the last save/replay. A save failure
+/// is warn-only: the live sync already succeeded, and the next
+/// changed payload retries the save. An over-cap payload is
+/// skipped inside `snapshot_payload` (with its own warning).
+async fn save_catalog_snapshot_if_changed(
+    state: &AppState,
+    url: &str,
+    tracked: &vibe_router_providers::CatalogTracked,
+    saved_payload_hash: &mut Option<u64>,
+) {
+    let Some(payload) = tracked.snapshot_payload(url) else {
+        return;
+    };
+    let hash = catalog_payload_hash(&payload);
+    if *saved_payload_hash == Some(hash) {
+        return;
+    }
+    let snapshot = vibe_router_storage::CatalogSnapshot {
+        url: url.to_string(),
+        generated_at: tracked.feed_generated_at(),
+        saved_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+        payload,
+    };
+    match state.backend.save_catalog_snapshot(&snapshot).await {
+        Ok(()) => *saved_payload_hash = Some(hash),
+        Err(e) => tracing::warn!("remote catalog snapshot save failed: {e}"),
+    }
+}
+
 /// `--profile` is strict: a typo errors instead of silently falling
 /// back to auto-detection.
 fn parse_profile_override(raw: Option<&str>) -> Result<Option<vibe_router_core::RuntimeProfile>> {
@@ -953,6 +1057,15 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 let client = vibe_router_providers::default_client();
                 let mut tracked = vibe_router_providers::CatalogTracked::default();
                 let mut consecutive_failures: u32 = 0;
+                // Replay the persisted snapshot before the first
+                // fetch, so a restart serves the catalog it already
+                // had instead of starting nearly empty while the
+                // feed mirror is down. Only a snapshot saved from
+                // this exact feed URL replays: repointing the feed
+                // must not resurrect the old feed's providers, and
+                // its watermark must not reject the new feed.
+                let mut saved_payload_hash =
+                    replay_catalog_snapshot(&cat_state, &url, &mut tracked).await;
                 loop {
                     // Purge the prompt cache only when the sync
                     // changed routing identity — not on every tick.
@@ -970,6 +1083,13 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                             // Catalog declarations may state prices;
                             // pricing must see them.
                             cat_state.refresh_declared_rates();
+                            save_catalog_snapshot_if_changed(
+                                &cat_state,
+                                &url,
+                                &tracked,
+                                &mut saved_payload_hash,
+                            )
+                            .await;
                             if consecutive_failures > 0 {
                                 tracing::info!(
                                     "remote catalog synced after {consecutive_failures} failed attempt(s): {n} providers"
@@ -2143,91 +2263,85 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "read costs")?;
     let cfg = cli.cfg;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("Failed to start runtime for costs inspection")?;
+    // Same read set as the TUI: truly read-only open, no writer
+    // or schema setup against a database being inspected.
+    let backend = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
+    let breakdown = backend.cost_breakdown()?;
+    let metrics = backend.usage_metrics()?;
 
-    rt.block_on(async {
-        let backend =
-            vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
-        let breakdown = backend.get_cost_breakdown().await?;
-        let metrics = backend.get_usage_metrics().await?;
+    if args.json {
+        let json_costs = serde_json::json!({
+            "database": cfg.storage.sqlite_path,
+            "total_cost_usd": (breakdown.total_micros as f64) / 1_000_000.0,
+            "total_cost_micros": breakdown.total_micros,
+            "metrics": {
+                "requests": metrics.requests,
+                "succeeded": metrics.succeeded,
+                "failed": metrics.failed,
+                "prompt_tokens": metrics.prompt_tokens,
+                "completion_tokens": metrics.completion_tokens,
+                "total_tokens": metrics.total_tokens(),
+                "avg_latency_ms": metrics.avg_latency_ms,
+                "p50_latency_ms": metrics.p50_latency_ms,
+                "p95_latency_ms": metrics.p95_latency_ms,
+                "p99_latency_ms": metrics.p99_latency_ms,
+                "estimated_rows": metrics.estimated_rows,
+            },
+            "by_provider": breakdown.by_provider,
+            "by_model": breakdown.by_model,
+            "unpriced_rows": breakdown.unpriced_rows,
+        });
+        println!("{}", serde_json::to_string_pretty(&json_costs)?);
+        return Ok(());
+    }
 
-        if args.json {
-            let json_costs = serde_json::json!({
-                "database": cfg.storage.sqlite_path,
-                "total_cost_usd": (breakdown.total_micros as f64) / 1_000_000.0,
-                "total_cost_micros": breakdown.total_micros,
-                "metrics": {
-                    "requests": metrics.requests,
-                    "succeeded": metrics.succeeded,
-                    "failed": metrics.failed,
-                    "prompt_tokens": metrics.prompt_tokens,
-                    "completion_tokens": metrics.completion_tokens,
-                    "total_tokens": metrics.total_tokens(),
-                    "avg_latency_ms": metrics.avg_latency_ms,
-                    "p50_latency_ms": metrics.p50_latency_ms,
-                    "p95_latency_ms": metrics.p95_latency_ms,
-                    "p99_latency_ms": metrics.p99_latency_ms,
-                    "estimated_rows": metrics.estimated_rows,
-                },
-                "by_provider": breakdown.by_provider,
-                "by_model": breakdown.by_model,
-                "unpriced_rows": breakdown.unpriced_rows,
-            });
-            println!("{}", serde_json::to_string_pretty(&json_costs)?);
-            return Ok(());
-        }
+    println!("Database:   {}", cfg.storage.sqlite_path);
+    println!(
+        "Total Cost: ${:.4} ({} µ$)",
+        (breakdown.total_micros as f64) / 1_000_000.0,
+        breakdown.total_micros
+    );
+    println!(
+        "Requests:   {} ({} succeeded, {} failed)",
+        metrics.requests, metrics.succeeded, metrics.failed
+    );
+    println!(
+        "Tokens:     {} total ({} prompt, {} completion)",
+        metrics.total_tokens(),
+        metrics.prompt_tokens,
+        metrics.completion_tokens
+    );
+    println!(
+        "Latency:    avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms",
+        metrics.avg_latency_ms,
+        metrics.p50_latency_ms,
+        metrics.p95_latency_ms,
+        metrics.p99_latency_ms
+    );
+    if breakdown.unpriced_rows > 0 {
+        println!(
+            "Unpriced:   {} requests served without declared pricing rate",
+            breakdown.unpriced_rows
+        );
+    }
 
-        println!("Database:   {}", cfg.storage.sqlite_path);
+    if !breakdown.by_provider.is_empty() {
         println!(
-            "Total Cost: ${:.4} ({} µ$)",
-            (breakdown.total_micros as f64) / 1_000_000.0,
-            breakdown.total_micros
+            "\n{:<20} {:<10} {:<14} {:<12}",
+            "PROVIDER", "REQUESTS", "TOKENS", "COST (USD)"
         );
-        println!(
-            "Requests:   {} ({} succeeded, {} failed)",
-            metrics.requests, metrics.succeeded, metrics.failed
-        );
-        println!(
-            "Tokens:     {} total ({} prompt, {} completion)",
-            metrics.total_tokens(),
-            metrics.prompt_tokens,
-            metrics.completion_tokens
-        );
-        println!(
-            "Latency:    avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms",
-            metrics.avg_latency_ms,
-            metrics.p50_latency_ms,
-            metrics.p95_latency_ms,
-            metrics.p99_latency_ms
-        );
-        if breakdown.unpriced_rows > 0 {
+        println!("{}", "-".repeat(60));
+        for (p, line) in &breakdown.by_provider {
             println!(
-                "Unpriced:   {} requests served without declared pricing rate",
-                breakdown.unpriced_rows
+                "{:<20} {:<10} {:<14} ${:.4}",
+                p,
+                line.requests,
+                line.prompt_tokens + line.completion_tokens,
+                (line.cost_micros as f64) / 1_000_000.0
             );
         }
-
-        if !breakdown.by_provider.is_empty() {
-            println!(
-                "\n{:<20} {:<10} {:<14} {:<12}",
-                "PROVIDER", "REQUESTS", "TOKENS", "COST (USD)"
-            );
-            println!("{}", "-".repeat(60));
-            for (p, line) in &breakdown.by_provider {
-                println!(
-                    "{:<20} {:<10} {:<14} ${:.4}",
-                    p,
-                    line.requests,
-                    line.prompt_tokens + line.completion_tokens,
-                    (line.cost_micros as f64) / 1_000_000.0
-                );
-            }
-        }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// Shared alias validation for the CLI and MCP surfaces, mirroring
@@ -2329,28 +2443,23 @@ fn cmd_alias_list(args: CommonArgs) -> Result<()> {
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "list aliases")?;
     let cfg = cli.cfg;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let backend =
-            vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
-        let aliases = backend.get_aliases().await?;
-        if args.json {
-            println!("{}", serde_json::to_string_pretty(&aliases)?);
-            return Ok(());
-        }
-        if aliases.is_empty() {
-            println!("No model aliases configured in {}", cfg.storage.sqlite_path);
-            return Ok(());
-        }
-        println!("{:<24} TARGET", "ALIAS");
-        println!("{}", "-".repeat(60));
-        for (a, target) in &aliases {
-            println!("{:<24} {}", a, target);
-        }
-        Ok(())
-    })
+    // Same read set as the TUI: truly read-only open.
+    let backend = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
+    let aliases = backend.aliases()?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&aliases)?);
+        return Ok(());
+    }
+    if aliases.is_empty() {
+        println!("No model aliases configured in {}", cfg.storage.sqlite_path);
+        return Ok(());
+    }
+    println!("{:<24} TARGET", "ALIAS");
+    println!("{}", "-".repeat(60));
+    for (a, target) in &aliases {
+        println!("{:<24} {}", a, target);
+    }
+    Ok(())
 }
 
 fn cmd_proxy_add(url: String, tag_str: String, id: Option<String>, args: CommonArgs) -> Result<()> {
@@ -2741,50 +2850,44 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
         eprintln!("warning: --interval 0 clamped to 1s (minimum refresh interval)");
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     // Open the store once and reuse it across refreshes (it used
-    // to reopen per frame). A truly read-only open is not small:
-    // SqliteStore owns a writer thread + WAL schema; the
-    // ensure_direct_db guard above already refuses a missing DB
-    // so a read never fabricates one.
-    let backend = rt.block_on(vibe_router_storage::SqliteAsyncBackend::open(
-        &cfg.storage.sqlite_path,
-    ))?;
+    // to reopen per frame). Truly read-only: no writer thread, no
+    // WAL/schema setup, no directory creation — the dashboard
+    // must never mutate (or fabricate) the database it inspects.
+    // The ensure_direct_db guard above already refuses a missing
+    // DB; open_readonly additionally names an old/newer schema
+    // instead of reporting fabricated zeros.
+    let backend = vibe_router_storage::open_readonly(&cfg.storage.sqlite_path)?;
 
     let snapshot = || -> Result<TuiState> {
-        rt.block_on(async {
-            // A storage failure bails: a dashboard of fabricated
-            // zeros looks exactly like a fresh install.
-            let totals = backend.get_usage_metrics().await?;
-            let costs = backend.get_cost_breakdown().await?;
-            let mut aliases: Vec<(String, String)> =
-                backend.get_aliases().await?.into_iter().collect();
-            aliases.sort();
-            Ok(TuiState {
-                profile: hp.profile.to_string(),
-                total_ram_mb: hp.total_ram_mb,
-                cpu_cores: hp.cpu_cores,
-                storage_path: cfg.storage.sqlite_path.clone(),
-                ram_first_storage: hp.memory_first_storage,
-                requests: totals.requests,
-                succeeded: totals.succeeded,
-                failed: totals.failed,
-                spend_micros: costs.total_micros,
-                unpriced_rows: costs.unpriced_rows,
-                avg_latency_ms: totals.avg_latency_ms,
-                p50_latency_ms: totals.p50_latency_ms,
-                p95_latency_ms: totals.p95_latency_ms,
-                p99_latency_ms: totals.p99_latency_ms,
-                providers: cfg
-                    .providers
-                    .iter()
-                    .map(|p| (p.id.clone(), p.models.len()))
-                    .collect(),
-                aliases,
-                interval_secs,
-            })
+        // A storage failure bails: a dashboard of fabricated
+        // zeros looks exactly like a fresh install.
+        let totals = backend.usage_metrics()?;
+        let costs = backend.cost_breakdown()?;
+        let mut aliases: Vec<(String, String)> = backend.aliases()?.into_iter().collect();
+        aliases.sort();
+        Ok(TuiState {
+            profile: hp.profile.to_string(),
+            total_ram_mb: hp.total_ram_mb,
+            cpu_cores: hp.cpu_cores,
+            storage_path: cfg.storage.sqlite_path.clone(),
+            ram_first_storage: hp.memory_first_storage,
+            requests: totals.requests,
+            succeeded: totals.succeeded,
+            failed: totals.failed,
+            spend_micros: costs.total_micros,
+            unpriced_rows: costs.unpriced_rows,
+            avg_latency_ms: totals.avg_latency_ms,
+            p50_latency_ms: totals.p50_latency_ms,
+            p95_latency_ms: totals.p95_latency_ms,
+            p99_latency_ms: totals.p99_latency_ms,
+            providers: cfg
+                .providers
+                .iter()
+                .map(|p| (p.id.clone(), p.models.len()))
+                .collect(),
+            aliases,
+            interval_secs,
         })
     };
 
@@ -4520,5 +4623,87 @@ models = ["deepseek/deepseek-chat"]
         assert_eq!(json["providers_source"], "config-only");
         assert_eq!(json["interval_secs"], 1);
         assert_eq!(json["aliases"].as_array().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn catalog_snapshot_replay_url_match_mismatch_and_corrupt() {
+        let cfg = AppConfig::parse_str("[storage]\nsqlite_path = \"\"\n").expect("fixture");
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        let payload = serde_json::json!({
+            "url": "https://feed.example/catalog.json",
+            "generated_at": 1_700_000_000,
+            "providers": [
+                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"]
+        })
+        .to_string();
+        state
+            .backend
+            .save_catalog_snapshot(&vibe_router_storage::CatalogSnapshot {
+                url: "https://feed.example/catalog.json".to_string(),
+                // Stored watermark newer than the payload's own
+                // timestamp: seeding must take the max.
+                generated_at: Some(1_700_100_000),
+                saved_at: 1_700_100_100,
+                payload: payload.clone(),
+            })
+            .await
+            .unwrap();
+
+        // URL mismatch: ignored entirely — no providers, and the
+        // watermark is NOT seeded (it must not reject the new feed).
+        let mut tracked = vibe_router_providers::CatalogTracked::default();
+        let hash =
+            replay_catalog_snapshot(&state, "https://other.example/feed.json", &mut tracked).await;
+        assert_eq!(hash, None);
+        assert!(state.registry.provider("catpub").is_none());
+        assert_eq!(tracked.feed_generated_at(), None);
+
+        // Matching URL: replayed, watermark seeded to the max.
+        let hash =
+            replay_catalog_snapshot(&state, "https://feed.example/catalog.json", &mut tracked)
+                .await;
+        assert_eq!(hash, Some(catalog_payload_hash(&payload)));
+        assert!(state.registry.provider("catpub").is_some());
+        assert_eq!(tracked.feed_generated_at(), Some(1_700_100_000));
+
+        // Save-on-change: the replayed payload re-snapshots to the
+        // same hash, so no save happens (saved_at untouched); a
+        // changed tracked state saves.
+        save_catalog_snapshot_if_changed(
+            &state,
+            "https://feed.example/catalog.json",
+            &tracked,
+            &mut hash.clone(),
+        )
+        .await;
+        let stored = state.backend.get_catalog_snapshot().await.unwrap().unwrap();
+        assert_eq!(
+            stored.saved_at, 1_700_100_100,
+            "unchanged payload not re-saved"
+        );
+
+        // Corrupt payload: warn + empty start, no panic.
+        let cfg2 = AppConfig::parse_str("[storage]\nsqlite_path = \"\"\n").expect("fixture");
+        let state2 = AppState::build(&cfg2, None).await.expect("state builds");
+        state2
+            .backend
+            .save_catalog_snapshot(&vibe_router_storage::CatalogSnapshot {
+                url: "https://feed.example/catalog.json".to_string(),
+                generated_at: Some(1_700_000_000),
+                saved_at: 1,
+                payload: "not json".to_string(),
+            })
+            .await
+            .unwrap();
+        let mut tracked2 = vibe_router_providers::CatalogTracked::default();
+        let hash =
+            replay_catalog_snapshot(&state2, "https://feed.example/catalog.json", &mut tracked2)
+                .await;
+        assert_eq!(hash, None);
+        assert!(state2.registry.provider("catpub").is_none());
+        assert_eq!(tracked2.feed_generated_at(), None);
     }
 }

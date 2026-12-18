@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- The remote catalog snapshot persists across restarts: after each
+  changed sync the applied collections are saved (8 MiB cap) and
+  replayed at startup before the first fetch, so a restart serves
+  the catalog it already had while the feed mirror is down. The
+  stale-feed `generated_at` guard is seeded from the snapshot too.
+  A snapshot saved from a different feed URL is ignored.
+- `GET /v1/assignment` roles carry an additive `readiness`
+  evidence object (`basis`: `observed_success` / `never_observed`
+  / `cooling` / `rate_limited` / `unavailable`, last-success and
+  last-error ages, retry-after). `never_observed` means no success
+  observed by this process — ready is not proven. `status` and
+  `offline_fallback_recommended` are unchanged; no active probing.
+- The TUI dashboard reads the database truly read-only (no writer,
+  WAL, or schema setup; a missing/old/newer schema is a named
+  error, never fabricated zeros).
+
 - Usage history is retention-bounded: raw rows older than
   `storage.usage_retention_days` (default 90; `0` keeps forever)
   fold into a per-day rollup, so the database stops growing

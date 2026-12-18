@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::types::{
-    Combo, CostBreakdown, ModelUsageAggregate, Provider, ProxyRecord, Rates, UsageMetricsSummary,
-    UsageRecord,
+    CatalogSnapshot, Combo, CostBreakdown, ModelUsageAggregate, Provider, ProxyRecord, Rates,
+    UsageMetricsSummary, UsageRecord,
 };
 
 /// Storage failures, surfaced to callers with enough context to act on.
@@ -132,6 +132,21 @@ pub trait StorageBackend: Send + Sync {
     /// default is not a stated price for the provider actually serving
     /// a model, so it must not be advertised as one.
     async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>>;
+
+    // -- catalog snapshot --------------------------------------------------
+    /// The persisted remote-catalog snapshot, if one was saved.
+    /// Default: none — a backend without snapshot storage simply
+    /// starts each process with an empty catalog until the first
+    /// feed sync, which is the pre-persistence behaviour.
+    async fn get_catalog_snapshot(&self) -> BackendResult<Option<CatalogSnapshot>> {
+        Ok(None)
+    }
+
+    /// Persist (replace) the remote-catalog snapshot. Default:
+    /// no-op, matching [`Self::get_catalog_snapshot`].
+    async fn save_catalog_snapshot(&self, _snapshot: &CatalogSnapshot) -> BackendResult<()> {
+        Ok(())
+    }
 
     /// Sync in-memory state to disk (for RAM-first zero-wear portable mode).
     async fn sync_to_disk(&self, _path: &str) -> BackendResult<()> {

@@ -31,12 +31,12 @@ pub use memory::MemoryStore;
 /// same single owner ([`SqliteStore`]).
 pub use sqlite::SqliteStore as SqliteAsyncBackend;
 pub use sqlite::{
-    frontier_rate_for_keys, price_keys_for, SqliteStore, UsagePruneReport,
-    DEFAULT_USAGE_RETENTION_DAYS,
+    frontier_rate_for_keys, open_readonly, price_keys_for, ReadOnlyStore, SqliteStore,
+    UsagePruneReport, DEFAULT_USAGE_RETENTION_DAYS,
 };
 pub use types::{
-    Combo, CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros, Provider,
-    ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
+    CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros,
+    Provider, ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
 };
 
 use std::path::Path;

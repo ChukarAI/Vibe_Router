@@ -38,6 +38,12 @@
 //! fills in model metadata and free-tier chains. Reads are snapshot reads, so a
 //! swap is atomic from the request path's point of view.
 //!
+//! The applied collections are retained per collection in
+//! [`CatalogTracked`] so the caller can persist a replayable
+//! snapshot ([`CatalogTracked::snapshot_payload`]) and, after a
+//! restart, replay it through the same apply path
+//! ([`apply_catalog_snapshot`]) before the first fetch completes.
+//!
 //! Depends on: vibe-router-core, vibe-router-config (via the registry).
 
 use std::collections::{HashMap, HashSet};
@@ -57,6 +63,13 @@ use crate::{ConfigProvider, Registry};
 
 /// Hard cap on the catalog response body (2 MB).
 pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+/// Hard cap on the persisted catalog snapshot payload (8 MiB).
+/// The retained per-collection snapshot can exceed one feed body
+/// (collections retained across partial feeds accumulate), so it
+/// gets its own, larger bound: over it, saving is skipped with a
+/// warning and the next restart simply starts from the first
+/// fetch again — never a truncated, half-replayable payload.
+pub const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// Bounded wall-clock budget for fetching the catalog.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Count caps per feed: the 2 MiB body cap bounds bytes, not
@@ -674,12 +687,28 @@ pub struct CatalogTracked {
     daily_free_written: Option<Combo>,
     /// Newest feed `generated_at` (epoch seconds) applied so far:
     /// a mirror serving an older snapshot must not roll the
-    /// registry back. In-memory only — a restart accepts the first
-    /// feed it sees, then guards from there. (Persisting the
-    /// catalog snapshot + this watermark across restarts is a
-    /// known remaining gap: it needs storage schema and tracked-
-    /// state serialization, deliberately not bolted on here.)
+    /// registry back. Persisted alongside the snapshot (see
+    /// [`CatalogTracked::snapshot_payload`]) and re-seeded on
+    /// restart, so the guard survives the process.
     last_feed_generated_at: Option<i64>,
+    /// Retained raw snapshot collections, one per feed collection,
+    /// updated only when that collection is present in an applied
+    /// feed — the same provenance rule as the ownership state
+    /// above. Replaying the assembled snapshot document through
+    /// the ordinary apply path rebuilds exactly the registrations,
+    /// overlays, and daily-free chain the live syncs built,
+    /// including partial-feed retention: an absent collection in
+    /// the last feed still contributes its retained snapshot here.
+    snapshot_providers: Option<serde_json::Value>,
+    snapshot_daily_free_chain: Option<serde_json::Value>,
+    snapshot_provider_models: Option<serde_json::Value>,
+    snapshot_keyless_endpoints: Option<serde_json::Value>,
+    snapshot_providers_catalog: Option<serde_json::Value>,
+    /// Raw `generated_at` / `updated_at` from the newest applied
+    /// feed that stated either, retained so a replay derives the
+    /// same watermark the live sync did.
+    snapshot_generated_at: Option<serde_json::Value>,
+    snapshot_updated_at: Option<serde_json::Value>,
 }
 
 impl CatalogTracked {
@@ -702,6 +731,73 @@ impl CatalogTracked {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Newest feed `generated_at` applied so far (epoch seconds),
+    /// for persisting alongside the snapshot.
+    pub fn feed_generated_at(&self) -> Option<i64> {
+        self.last_feed_generated_at
+    }
+
+    /// Seed the stale-feed watermark from a persisted value (the
+    /// stored snapshot's `generated_at`, after replay): the
+    /// watermark only ever moves forward, so this takes the max
+    /// of the replayed and stored values. A stale feed arriving
+    /// after a restart is then rejected exactly as it would have
+    /// been before the restart.
+    pub fn seed_feed_generated_at(&mut self, stored: Option<i64>) {
+        if let Some(stored) = stored {
+            self.last_feed_generated_at = Some(
+                self.last_feed_generated_at
+                    .map_or(stored, |last| last.max(stored)),
+            );
+        }
+    }
+
+    /// Assemble the retained collections into a replayable
+    /// snapshot payload for `url`, or `None` when nothing has
+    /// been applied yet — or when the payload exceeds
+    /// [`MAX_SNAPSHOT_PAYLOAD_BYTES`], in which case saving is
+    /// skipped (with a warning) rather than persisting a
+    /// truncated document that would replay as a partial feed
+    /// and deregister the rest.
+    pub fn snapshot_payload(&self, url: &str) -> Option<String> {
+        let collections: [(&str, &Option<serde_json::Value>); 5] = [
+            ("providers", &self.snapshot_providers),
+            ("daily_free_chain", &self.snapshot_daily_free_chain),
+            ("provider_models", &self.snapshot_provider_models),
+            ("keyless_endpoints", &self.snapshot_keyless_endpoints),
+            ("providers_catalog", &self.snapshot_providers_catalog),
+        ];
+        if collections.iter().all(|(_, v)| v.is_none()) {
+            return None;
+        }
+        let mut doc = serde_json::Map::new();
+        doc.insert(
+            "url".to_string(),
+            serde_json::Value::String(url.to_string()),
+        );
+        if let Some(generated_at) = &self.snapshot_generated_at {
+            doc.insert("generated_at".to_string(), generated_at.clone());
+        }
+        if let Some(updated_at) = &self.snapshot_updated_at {
+            doc.insert("updated_at".to_string(), updated_at.clone());
+        }
+        for (key, value) in collections {
+            if let Some(value) = value {
+                doc.insert(key.to_string(), value.clone());
+            }
+        }
+        let payload = serde_json::Value::Object(doc).to_string();
+        if payload.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
+            tracing::warn!(
+                bytes = payload.len(),
+                cap = MAX_SNAPSHOT_PAYLOAD_BYTES,
+                "catalog snapshot exceeds payload cap; skipping save"
+            );
+            return None;
+        }
+        Some(payload)
     }
 }
 
@@ -772,6 +868,35 @@ pub async fn sync_remote_catalog(
     // protected from stale cleanup below.
     let doc: serde_json::Value =
         serde_json::from_slice(&buf).map_err(|e| format!("catalog parse failed: {e}"))?;
+    apply_catalog_doc(&doc, registry, tracked).await
+}
+
+/// Replay a persisted catalog snapshot payload (see
+/// [`CatalogTracked::snapshot_payload`]) into `registry` through
+/// the exact apply path a live fetch uses, so operator takeover,
+/// disabled ids, file-provider shadowing, and the daily-free
+/// ownership gate all behave identically after a restart. A
+/// corrupt payload is an `Err` and leaves the registry untouched;
+/// the caller logs it and starts empty, then the first live sync
+/// repopulates (and re-saves) the snapshot.
+pub async fn apply_catalog_snapshot(
+    registry: &Registry,
+    tracked: &mut CatalogTracked,
+    payload: &str,
+) -> Result<usize, String> {
+    let doc: serde_json::Value =
+        serde_json::from_str(payload).map_err(|e| format!("catalog snapshot parse failed: {e}"))?;
+    apply_catalog_doc(&doc, registry, tracked).await
+}
+
+/// Reconcile one parsed catalog document into `registry` — the
+/// shared body of a live sync and a snapshot replay. See
+/// [`sync_remote_catalog`] for the reconciliation contract.
+async fn apply_catalog_doc(
+    doc: &serde_json::Value,
+    registry: &Registry,
+    tracked: &mut CatalogTracked,
+) -> Result<usize, String> {
     // A document with no collections at all (`{}`, or a truncated feed that
     // happens to be valid JSON) carries no information — it must not wipe
     // the previous snapshot. Only an explicitly present (possibly empty)
@@ -813,13 +938,13 @@ pub async fn sync_remote_catalog(
             ));
         }
     }
-    let (mut providers, malformed_legacy) = parse_entries(&doc, "providers", &["id"]);
+    let (mut providers, malformed_legacy) = parse_entries(doc, "providers", &["id"]);
     let (mut provider_models, malformed_provider_models) =
-        parse_entries(&doc, "provider_models", &["id"]);
+        parse_entries(doc, "provider_models", &["id"]);
     let (mut keyless_endpoints, malformed_keyless) =
-        parse_entries(&doc, "keyless_endpoints", &["name"]);
+        parse_entries(doc, "keyless_endpoints", &["name"]);
     let (mut providers_catalog, malformed_catalog) =
-        parse_entries(&doc, "providers_catalog", &["provider_id"]);
+        parse_entries(doc, "providers_catalog", &["provider_id"]);
     truncate_logged(&mut providers, MAX_FEED_PROVIDERS, "providers");
     truncate_logged(
         &mut providers_catalog,
@@ -1912,6 +2037,31 @@ pub async fn sync_remote_catalog(
                 .last_feed_generated_at
                 .map_or(clamped, |last| last.max(clamped)),
         );
+    }
+    // Retain this feed's present collections for the persisted
+    // snapshot, per collection: an absent collection keeps its
+    // previously retained snapshot, mirroring the provenance
+    // rule for ownership state. Only reached on a successful
+    // apply — a rejected (stale / collection-less) feed never
+    // overwrites the snapshot a restart would replay.
+    if providers_present {
+        tracked.snapshot_providers = doc.get("providers").cloned();
+    }
+    if daily_chain_present {
+        tracked.snapshot_daily_free_chain = doc.get("daily_free_chain").cloned();
+    }
+    if provider_models_present {
+        tracked.snapshot_provider_models = doc.get("provider_models").cloned();
+    }
+    if keyless_present {
+        tracked.snapshot_keyless_endpoints = doc.get("keyless_endpoints").cloned();
+    }
+    if providers_catalog_present {
+        tracked.snapshot_providers_catalog = doc.get("providers_catalog").cloned();
+    }
+    if doc.get("generated_at").is_some() || doc.get("updated_at").is_some() {
+        tracked.snapshot_generated_at = doc.get("generated_at").cloned();
+        tracked.snapshot_updated_at = doc.get("updated_at").cloned();
     }
     Ok(registered)
 }
