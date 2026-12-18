@@ -51,7 +51,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::backend::{BackendError, BackendResult, StorageBackend};
 use crate::types::{
     CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelUsageAggregate, Provider, ProxyRecord,
-    Rates, UsageMetricsSummary, UsageRecord,
+    Rates, UsageMetricsSummary, UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
 };
 use crate::{
     ComboStore, ProviderStore, RuntimeCombo, RuntimeProvider, StorageError, StorageResult,
@@ -512,6 +512,26 @@ impl SqliteStore {
     /// declaration simply stops pricing, instead of leaving a stale
     /// seed behind in the rates table.
     pub fn set_declared_rates(&self, rates: HashMap<String, Rates>) {
+        // Declared prices arrive from config/catalog/runtime with
+        // no rejection path back to their source, so an over-ceiling
+        // value clamps to MAX_RATE_MICROS (with a warning) instead
+        // of pricing at a figure that wraps the i64 cost column
+        // negative and disables the daily-budget gate.
+        let rates = rates
+            .into_iter()
+            .map(|(model, rate)| {
+                if rate.validate().is_err() {
+                    tracing::warn!(
+                        model = %model,
+                        prompt_micros = rate.prompt_micros,
+                        completion_micros = rate.completion_micros,
+                        cap = MAX_RATE_MICROS,
+                        "declared rate exceeds ceiling; clamping"
+                    );
+                }
+                (model, rate.clamped())
+            })
+            .collect();
         *self.declared_rates.write() = Arc::new(rates);
     }
 
@@ -842,14 +862,27 @@ pub fn open_readonly(path: impl AsRef<Path>) -> BackendResult<ReadOnlyStore> {
             // main file, so an `immutable=1` open reads exactly
             // the same data without creating sidecar files. A
             // non-empty -wal is never bypassed this way — its rows
-            // would be silently invisible — the original error
+            // would be silently invisible — and neither is a
+            // non-empty rollback -journal: it marks a hot journal
+            // whose transaction must be rolled back before the
+            // main file is consistent, which `immutable=1` would
+            // silently skip. In both cases the original error
             // stands instead.
-            let wal_has_content = std::fs::metadata(format!("{}-wal", path.display()))
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
             let recoverable = matches!(&e, BackendError::Query(msg)
                 if msg.contains("readonly") || msg.contains("unable to open"));
-            if recoverable && !wal_has_content {
+            if recoverable && immutable_fallback_blocker(path).is_none() {
+                // The immutable URI is built from the path as text;
+                // a non-UTF-8 path has no faithful text form, and
+                // a lossy rendering could open a *different* file.
+                // Refuse with a named error instead.
+                if path.to_str().is_none() {
+                    return Err(BackendError::Io(format!(
+                        "cannot open database read-only at {}: plain read-only open \
+                         failed ({e}) and the immutable fallback cannot address a \
+                         non-UTF-8 path without risking a different file",
+                        path.display()
+                    )));
+                }
                 if let Ok(conn) = open_readonly_conn(path, true) {
                     return Ok(ReadOnlyStore {
                         conn: Mutex::new(conn),
@@ -861,6 +894,33 @@ pub fn open_readonly(path: impl AsRef<Path>) -> BackendResult<ReadOnlyStore> {
     }
 }
 
+/// The sidecar file (`-wal` / `-journal` / `-shm`) beside `path`,
+/// built on the raw `OsStr` so a non-UTF-8 database path checks
+/// its own sidecars, not a lossy rendering's.
+fn sidecar_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+/// Why the `immutable=1` fallback must not run for `path`, if it
+/// must not: a non-empty `-wal` (committed rows not yet in the
+/// main file) or a non-empty rollback `-journal` (a hot journal
+/// awaiting rollback) would both be silently ignored by an
+/// immutable open. A sidecar that cannot be stat'ed for a reason
+/// other than absence also blocks — fail closed.
+fn immutable_fallback_blocker(path: &Path) -> Option<&'static str> {
+    for suffix in ["-wal", "-journal"] {
+        match std::fs::metadata(sidecar_path(path, suffix)) {
+            Ok(m) if m.len() > 0 => return Some(suffix),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Some(suffix),
+        }
+    }
+    None
+}
+
 /// One read-only open attempt: flags, busy timeout, `query_only`,
 /// and schema validation. `immutable` selects the URI form used
 /// only as the checkpointed-WAL fallback in [`open_readonly`].
@@ -868,11 +928,20 @@ fn open_readonly_conn(path: &Path, immutable: bool) -> BackendResult<rusqlite::C
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = if immutable {
+        // The URI form needs the path as text. A non-UTF-8 path
+        // rendered lossily could name a different file, so refuse
+        // rather than open whatever the replacement characters
+        // happen to resolve to.
+        let Some(path_str) = path.to_str() else {
+            return Err(BackendError::Io(format!(
+                "cannot open database read-only at {}: non-UTF-8 path cannot be \
+                 addressed by the immutable fallback URI",
+                path.display()
+            )));
+        };
         // Minimal URI escaping for the path characters that would
         // otherwise terminate or fragment the URI.
-        let escaped = path
-            .display()
-            .to_string()
+        let escaped = path_str
             .replace('%', "%25")
             .replace('?', "%3f")
             .replace('#', "%23");
@@ -1458,6 +1527,10 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn set_rate(&self, model: &str, rates: Rates) -> BackendResult<()> {
+        // Storage-layer ceiling, independent of the API/CLI checks:
+        // no caller may persist a rate whose cost can wrap the i64
+        // column negative and silently disable the budget gate.
+        rates.validate().map_err(BackendError::Invalid)?;
         // Write-through: the cache lock is held across the DB write so
         // concurrent `set_rate` calls cannot leave the cache holding
         // the loser's value for a key. `set_rate` is an operator
@@ -1471,8 +1544,8 @@ impl StorageBackend for SqliteStore {
                     prompt_micros = ?2, completion_micros = ?3",
                 rusqlite::params![
                     model,
-                    rates.prompt_micros as i64,
-                    rates.completion_micros as i64
+                    saturating_i64(rates.prompt_micros),
+                    saturating_i64(rates.completion_micros)
                 ],
             )
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1517,26 +1590,59 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.lock();
         // No row = no snapshot saved yet (a fresh database, or
         // one written before snapshot persistence existed).
+        // Load-side payload cap: the byte length is checked in SQL
+        // (CAST AS BLOB — length() on TEXT counts characters) and
+        // an over-cap payload is never materialized into a Rust
+        // String. The cap used to be save-side only, so a row
+        // written by anything else was read and replayed whole.
+        // Over-cap is an Invalid error; the caller warns and
+        // starts empty, exactly like a corrupt payload.
+        let cap = MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES as i64;
         let row = conn.query_row(
-            "SELECT url, generated_at, saved_at, payload FROM catalog_snapshot WHERE id = 1",
-            [],
+            "SELECT url, generated_at, saved_at,
+                    CASE WHEN length(CAST(payload AS BLOB)) <= ?1
+                         THEN payload ELSE '' END,
+                    length(CAST(payload AS BLOB))
+             FROM catalog_snapshot WHERE id = 1",
+            [cap],
             |r| {
-                Ok(CatalogSnapshot {
-                    url: r.get(0)?,
-                    generated_at: r.get(1)?,
-                    saved_at: r.get(2)?,
-                    payload: r.get(3)?,
-                })
+                Ok((
+                    CatalogSnapshot {
+                        url: r.get(0)?,
+                        generated_at: r.get(1)?,
+                        saved_at: r.get(2)?,
+                        payload: r.get(3)?,
+                    },
+                    r.get::<_, i64>(4)?,
+                ))
             },
         );
         match row {
-            Ok(snapshot) => Ok(Some(snapshot)),
+            Ok((snapshot, payload_bytes)) => {
+                if payload_bytes > cap {
+                    return Err(BackendError::Invalid(format!(
+                        "catalog snapshot payload is {payload_bytes} bytes, over the \
+                         {MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES}-byte cap; ignoring it"
+                    )));
+                }
+                Ok(Some(snapshot))
+            }
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(BackendError::Query(e.to_string())),
         }
     }
 
     async fn save_catalog_snapshot(&self, snapshot: &CatalogSnapshot) -> BackendResult<()> {
+        // Save-side cap at the storage layer too (the providers
+        // crate already skips over-cap payloads): nothing this
+        // build writes may exceed what its own load path accepts.
+        if snapshot.payload.len() > MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES {
+            return Err(BackendError::Invalid(format!(
+                "catalog snapshot payload is {} bytes, over the \
+                 {MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES}-byte cap; not saving it",
+                snapshot.payload.len()
+            )));
+        }
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
@@ -1564,6 +1670,17 @@ impl StorageBackend for SqliteStore {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// `u64` micros into an SQLite `i64` column, saturating at
+/// `i64::MAX` instead of wrapping negative. A wrapping cast is
+/// what let an absurd rate price usage at a negative cost, clamp
+/// the daily-spend sum to 0, and stop the budget gate tripping;
+/// saturation keeps the figure astronomically positive, so the
+/// gate trips. (Rates are also ceiling-checked before they can
+/// price anything — this is the second, independent line.)
+fn saturating_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
 
 /// Rate-table keys for a usage record, most specific first:
 /// the exact qualified `provider/model` id, then `provider/<upstream
@@ -1648,21 +1765,44 @@ fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<St
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
             ))
         })
         .map_err(|e| BackendError::Query(e.to_string()))?;
     let mut out = HashMap::new();
     for row in rows {
         let (model, p, c) = row.map_err(|e| BackendError::Query(e.to_string()))?;
-        out.insert(
-            model,
-            Rates {
-                prompt_micros: p,
-                completion_micros: c,
-            },
-        );
+        // A row written before the rate ceiling existed can hold a
+        // negative value (a u64 rate that wrapped through the i64
+        // column) or one above the ceiling. Reading it back with a
+        // wrapping cast resurrected the budget-disabling rate, so
+        // clamp each side into [0, MAX_RATE_MICROS] — negative or
+        // over-ceiling becomes the ceiling itself: it prices
+        // astronomically and trips the budget until the operator
+        // deletes or replaces it, instead of silently disabling
+        // the gate. (A stored 0 stays 0: explicitly free.)
+        let clamp_side = |v: i64| -> u64 {
+            if v < 0 || v as u64 > MAX_RATE_MICROS {
+                MAX_RATE_MICROS
+            } else {
+                v as u64
+            }
+        };
+        let rates = Rates {
+            prompt_micros: clamp_side(p),
+            completion_micros: clamp_side(c),
+        };
+        if rates.prompt_micros as i64 != p || rates.completion_micros as i64 != c {
+            tracing::warn!(
+                model = %model,
+                stored_prompt_micros = p,
+                stored_completion_micros = c,
+                cap = MAX_RATE_MICROS,
+                "persisted rate out of bounds; clamping to ceiling"
+            );
+        }
+        out.insert(model, rates);
     }
     Ok(out)
 }
@@ -2283,7 +2423,7 @@ fn write_usage(conn: &Arc<Mutex<rusqlite::Connection>>, record: &UsageRecord) ->
             record.usage_estimated as i64,
             record.latency.as_millis() as i64,
             record.failovers as i64,
-            record.cost_micros as i64,
+            saturating_i64(record.cost_micros),
             record.role,
             record.cached as i64,
             record.error_code,
@@ -2712,6 +2852,113 @@ mod tests {
         assert_eq!(
             price_keys(&priced_record("", "paid/m")),
             vec!["paid/m", "m"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_ceiling_rejected_at_storage_and_declared_clamps() {
+        // Regression (audit): POST /api/rates accepted u64::MAX;
+        // the cost wrapped negative through the i64 column, the
+        // daily-spend sum clamped to 0, and the budget gate
+        // stopped tripping. Storage itself now refuses.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let err = store
+            .set_rate(
+                "paid/m",
+                Rates {
+                    prompt_micros: u64::MAX,
+                    completion_micros: 0,
+                },
+            )
+            .await
+            .expect_err("u64::MAX rate refused");
+        assert!(matches!(err, BackendError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("prompt_micros"), "{err}");
+        let err = store
+            .set_rate("paid/m", rate(MAX_RATE_MICROS + 1))
+            .await
+            .expect_err("ceiling+1 refused");
+        assert!(matches!(err, BackendError::Invalid(_)), "{err}");
+        assert!(
+            store.get_rates().await.unwrap().is_empty(),
+            "refused rates persist nothing"
+        );
+        // The ceiling itself is accepted.
+        store
+            .set_rate("paid/m", rate(MAX_RATE_MICROS))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_rates().await.unwrap()["paid/m"].prompt_micros,
+            MAX_RATE_MICROS
+        );
+        // Declared prices have no rejection path: over-ceiling
+        // clamps to the ceiling (pricing hugely, tripping the
+        // budget) instead of wrapping or vanishing.
+        store.set_declared_rates(HashMap::from([(
+            "paid/m".to_string(),
+            Rates {
+                prompt_micros: u64::MAX,
+                completion_micros: MAX_RATE_MICROS + 5,
+            },
+        )]));
+        let declared = store.declared_rates_snapshot();
+        assert_eq!(declared["paid/m"].prompt_micros, MAX_RATE_MICROS);
+        assert_eq!(declared["paid/m"].completion_micros, MAX_RATE_MICROS);
+    }
+
+    #[tokio::test]
+    async fn pre_ceiling_wrapped_rate_row_clamps_on_load() {
+        // A row written before the ceiling: u64::MAX wrapped to
+        // -1 in the i64 column. Loading must not resurrect it as
+        // a wrapping-cast u64::MAX; it clamps to the ceiling.
+        let (path, dir) = temp_db("rates-wrapped");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store
+                .conn
+                .lock()
+                .execute(
+                    "INSERT INTO rates (model, prompt_micros, completion_micros) \
+                     VALUES ('paid/m', -1, ?1)",
+                    [MAX_RATE_MICROS as i64 + 1],
+                )
+                .unwrap();
+        }
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        let rates = reopened.get_rates().await.unwrap();
+        assert_eq!(rates["paid/m"].prompt_micros, MAX_RATE_MICROS);
+        assert_eq!(rates["paid/m"].completion_micros, MAX_RATE_MICROS);
+        // And it prices positively (budget-tripping), never negative.
+        let cost = reopened
+            .record_usage(&priced_record("paid", "paid/m"))
+            .await
+            .unwrap();
+        assert_eq!(cost, MAX_RATE_MICROS);
+        assert_eq!(
+            reopened.get_spend_micros_since(0).await.unwrap(),
+            MAX_RATE_MICROS
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stored_cost_saturates_instead_of_wrapping_negative() {
+        assert_eq!(saturating_i64(0), 0);
+        assert_eq!(saturating_i64(i64::MAX as u64), i64::MAX);
+        assert_eq!(saturating_i64(u64::MAX), i64::MAX);
+        // Even a cost figure beyond i64 (hostile token counts at
+        // the ceiling rate, a direct write) stores as i64::MAX:
+        // the spend sum stays astronomically positive.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let mut rec = priced_record("paid", "paid/m");
+        rec.ts = now_secs();
+        rec.cost_micros = u64::MAX;
+        write_usage(&store.conn, &rec).unwrap();
+        assert_eq!(
+            store.get_spend_micros_since(0).await.unwrap(),
+            i64::MAX as u64
         );
     }
 
@@ -3848,6 +4095,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_snapshot_over_cap_refused_on_save_and_load() {
+        // Regression (audit): the 8 MiB cap was save-side only;
+        // a row written by anything else was read whole and
+        // replayed. Both ends now enforce it.
+        let (path, dir) = temp_db("catalog-snapshot-cap");
+        let store = SqliteStore::open(&path).await.unwrap();
+        let oversized = CatalogSnapshot {
+            url: "https://feed.example/catalog.json".to_string(),
+            generated_at: None,
+            saved_at: 1,
+            payload: "x".repeat(MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES + 1),
+        };
+        let err = store
+            .save_catalog_snapshot(&oversized)
+            .await
+            .expect_err("over-cap save refused");
+        assert!(matches!(err, BackendError::Invalid(_)), "{err}");
+        // Bypass the save path (hand-edited / older-build row):
+        // load refuses it without materializing the payload.
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload) \
+                 VALUES (1, ?1, NULL, 1, ?2)",
+                rusqlite::params![oversized.url, oversized.payload],
+            )
+            .unwrap();
+        let err = store
+            .get_catalog_snapshot()
+            .await
+            .expect_err("over-cap row refused on load");
+        assert!(matches!(err, BackendError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("cap"), "{err}");
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn readonly_store_reads_seeded_db_without_mutating_it() {
         let (path, dir) = temp_db("readonly");
         {
@@ -4012,6 +4298,58 @@ mod tests {
         );
         let err = open_readonly(&path).err().expect("newer schema refused");
         assert!(err.to_string().contains("newer"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn immutable_fallback_refused_with_hot_journal_or_wal() {
+        // Regression (audit): the immutable=1 fallback checked
+        // only -wal. A non-empty rollback -journal (hot journal
+        // awaiting rollback) must block it too — immutable would
+        // silently skip the rollback and read an inconsistent
+        // main file.
+        let (path, dir) = temp_db("readonly-journal");
+        let db = std::path::Path::new(&path);
+        assert_eq!(immutable_fallback_blocker(db), None, "no sidecars");
+        std::fs::write(sidecar_path(db, "-journal"), b"").unwrap();
+        assert_eq!(
+            immutable_fallback_blocker(db),
+            None,
+            "empty journal does not block"
+        );
+        std::fs::write(sidecar_path(db, "-journal"), b"hot").unwrap();
+        assert_eq!(immutable_fallback_blocker(db), Some("-journal"));
+        std::fs::remove_file(sidecar_path(db, "-journal")).unwrap();
+        std::fs::write(sidecar_path(db, "-wal"), b"rows").unwrap();
+        assert_eq!(immutable_fallback_blocker(db), Some("-wal"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn immutable_fallback_refuses_non_utf8_path_instead_of_lossy_open() {
+        use std::os::unix::ffi::OsStrExt;
+        // A non-UTF-8 database path: sidecar checks must address
+        // the real sidecars (OsStr-built), and the immutable URI
+        // open must error rather than lossily naming another file.
+        let (path, dir) = temp_db("readonly-nonutf8");
+        let _ = path;
+        let nonutf8_dir = dir.join(std::ffi::OsStr::from_bytes(b"db-\xff"));
+        std::fs::create_dir_all(&nonutf8_dir).unwrap();
+        let db = nonutf8_dir.join("usage.db");
+        assert!(db.to_str().is_none());
+        std::fs::write(sidecar_path(&db, "-journal"), b"hot").unwrap();
+        assert_eq!(
+            immutable_fallback_blocker(&db),
+            Some("-journal"),
+            "sidecar of the real (non-UTF-8) path is seen"
+        );
+        let err = match open_readonly_conn(&db, true) {
+            Ok(_) => panic!("immutable open of non-UTF-8 path refused"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("non-UTF-8"), "{err}");
+        assert!(!db.exists(), "no lossy-named file opened or created");
         std::fs::remove_dir_all(dir).ok();
     }
 }

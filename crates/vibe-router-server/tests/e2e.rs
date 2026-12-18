@@ -5131,6 +5131,119 @@ async fn unknown_api_requires_auth_and_surfaces_keep_their_envelopes() {
 }
 
 #[tokio::test]
+async fn rate_ceiling_and_lookalike_404s_are_json_with_auth_first() {
+    // Regression (audit): POST /api/rates accepted u64::MAX
+    // (cost wrapped negative, budget gate disabled), and
+    // GET //api/rates / GET /API/rates answered the asset
+    // handler's plain-text 404.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-secret".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let auth = ("authorization", concat!("Bearer ", "sk-", "secret"));
+
+    // Over-ceiling rates: 400 admin envelope, nothing persisted.
+    for body in [
+        serde_json::json!({"model": "good/m", "prompt_micros": u64::MAX, "completion_micros": 0}),
+        serde_json::json!({"model": "good/m", "prompt_micros": 0,
+            "completion_micros": vibe_router_storage::MAX_RATE_MICROS + 1}),
+    ] {
+        let resp = c
+            .post(format!("{base}/api/rates"))
+            .header(auth.0, auth.1)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{body}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "invalid_request", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("maximum rate"),
+            "{v}"
+        );
+    }
+    // The ceiling itself is accepted.
+    let resp = c
+        .post(format!("{base}/api/rates"))
+        .header(auth.0, auth.1)
+        .json(&serde_json::json!({"model": "good/m",
+            "prompt_micros": vibe_router_storage::MAX_RATE_MICROS,
+            "completion_micros": vibe_router_storage::MAX_RATE_MICROS}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    // Api-ish lookalikes: auth verdict first (401 unauthenticated,
+    // exactly like a real /api/* path — no bypass, no reveal),
+    // then the admin JSON 404. Never plain text, never the
+    // endpoint itself.
+    for path in ["//api/rates", "/API/rates", "/Api/Nope"] {
+        let resp = c.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), 401, "unauthenticated {path}");
+        let resp = c
+            .get(format!("{base}{path}"))
+            .header(auth.0, auth.1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "authenticated {path}");
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(ct.contains("application/json"), "{path} content-type {ct}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "not_found", "{path}: {v}");
+    }
+    // Non-GET lookalike: same auth-first JSON 404.
+    let resp = c
+        .post(format!("{base}//api/rates"))
+        .json(&serde_json::json!({"model": "good/m", "prompt_micros": 1, "completion_micros": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401, "unauthenticated POST //api/rates");
+    let resp = c
+        .post(format!("{base}/API/rates"))
+        .header(auth.0, auth.1)
+        .json(&serde_json::json!({"model": "good/m", "prompt_micros": 1, "completion_micros": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        404,
+        "authenticated POST /API/rates is not routed"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "not_found", "{v}");
+
+    // V1 lookalike and plain unknown asset: JSON 404 envelope,
+    // never the asset plain text.
+    for (path, openai) in [
+        ("//v1/nope", true),
+        ("/V1/nope", true),
+        ("/no-such-asset.js", false),
+    ] {
+        let resp = c.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "not_found", "{path}: {v}");
+        if openai {
+            assert!(v["error"]["param"].is_null(), "OpenAI envelope {path}: {v}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn inference_auth_runs_before_body_read() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let mut cfg = combo_cfg(&mock.url(), &mock.url());

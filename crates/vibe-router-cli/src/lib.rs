@@ -624,8 +624,12 @@ fn catalog_payload_hash(payload: &str) -> u64 {
 /// repointing the feed must not resurrect the old feed's
 /// providers, and its watermark must not reject the new feed —
 /// on a URL mismatch the snapshot is ignored *and* the watermark
-/// is not seeded. A corrupt payload warns and starts empty; the
-/// first live sync repopulates and re-saves.
+/// is not seeded. The payload's embedded URL must match too, an
+/// over-cap payload is ignored whole (load-side cap, in storage
+/// and again in the replay), and a far-future stored watermark
+/// is clamped on seed so it cannot freeze sync. A corrupt
+/// payload warns and starts empty; the first live sync
+/// repopulates and re-saves.
 async fn replay_catalog_snapshot(
     state: &AppState,
     url: &str,
@@ -638,6 +642,7 @@ async fn replay_catalog_snapshot(
                 &state.registry,
                 tracked,
                 &snapshot.payload,
+                url,
             )
             .await
             {
@@ -659,9 +664,12 @@ async fn replay_catalog_snapshot(
             }
         }
         Ok(Some(snapshot)) => {
+            // Redacted: a feed URL can carry credentials
+            // (userinfo, ?api_key=...), and this log line is not
+            // the place to echo them back.
             tracing::info!(
                 "remote catalog snapshot ignored: saved from a different feed URL ({})",
-                snapshot.url
+                vibe_router_providers::redact_url_for_log(&snapshot.url)
             );
             None
         }
@@ -1855,6 +1863,16 @@ fn cmd_rates_set(
     endpoint: Option<String>,
     args: CommonArgs,
 ) -> Result<()> {
+    // Client-side ceiling, before any network call: the same
+    // bound the API and storage enforce, so an absurd rate fails
+    // here with the reason instead of pricing usage at a cost
+    // that wraps the budget gate off.
+    vibe_router_storage::Rates {
+        prompt_micros,
+        completion_micros,
+    }
+    .validate()
+    .map_err(|e| anyhow::anyhow!(e))?;
     let (_endpoint, _status, body) = rates_admin_call(
         endpoint,
         &args,
@@ -4435,6 +4453,40 @@ models = ["deepseek/deepseek-chat"]
     }
 
     #[test]
+    fn rates_cli_set_rejects_over_ceiling_before_any_network_call() {
+        // Regression (audit): `rates set` forwarded u64::MAX to
+        // the API. The ceiling now fails client-side — the
+        // endpoint here is unreachable, so a network error would
+        // prove validation ran too late.
+        let dir = temp_dir("rates-cli-ceiling");
+        let args = CommonArgs {
+            config: live_fixture_config(&dir),
+            json: false,
+        };
+        let err = cmd_rates_set(
+            "a/m".into(),
+            u64::MAX,
+            0,
+            Some("http://127.0.0.1:1".into()),
+            args,
+        )
+        .expect_err("over-ceiling rate refused");
+        assert!(err.to_string().contains("maximum rate"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn catalog_snapshot_caps_agree_across_crates() {
+        // The providers save/replay cap and the storage load cap
+        // are the same bound stated in two leaf crates; pin them
+        // together so one cannot drift from the other.
+        assert_eq!(
+            vibe_router_providers::MAX_SNAPSHOT_PAYLOAD_BYTES,
+            vibe_router_storage::MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES
+        );
+    }
+
+    #[test]
     fn mcp_validation_types_required_unknown_and_notification_writes() {
         // Wrong type names the argument and both types.
         let err = validate_mcp_arguments(
@@ -4705,5 +4757,98 @@ models = ["deepseek/deepseek-chat"]
         assert_eq!(hash, None);
         assert!(state2.registry.provider("catpub").is_none());
         assert_eq!(tracked2.feed_generated_at(), None);
+    }
+
+    #[tokio::test]
+    async fn catalog_snapshot_replay_bounds_oversized_embedded_mismatch_and_watermark() {
+        // Regression (audit), end to end through the CLI replay:
+        // load-side bounds on the persisted row.
+        let url = "https://feed.example/catalog.json";
+        let payload_for = |embedded: &str| {
+            serde_json::json!({
+                "url": embedded,
+                "generated_at": 1_700_000_000,
+                "providers": [
+                    {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                     "models":[{"id":"m1"}]}
+                ]
+            })
+            .to_string()
+        };
+        let fresh_state = || async {
+            let cfg = AppConfig::parse_str("[storage]\nsqlite_path = \"\"\n").expect("fixture");
+            AppState::build(&cfg, None).await.expect("state builds")
+        };
+
+        // Embedded url disagrees with the row/config url: ignored
+        // whole, watermark not seeded, empty start.
+        let state = fresh_state().await;
+        state
+            .backend
+            .save_catalog_snapshot(&vibe_router_storage::CatalogSnapshot {
+                url: url.to_string(),
+                generated_at: Some(1_700_000_000),
+                saved_at: 1,
+                payload: payload_for("https://evil.example/c.json"),
+            })
+            .await
+            .unwrap();
+        let mut tracked = vibe_router_providers::CatalogTracked::default();
+        assert_eq!(
+            replay_catalog_snapshot(&state, url, &mut tracked).await,
+            None
+        );
+        assert!(state.registry.provider("catpub").is_none());
+        assert_eq!(tracked.feed_generated_at(), None);
+
+        // Far-future stored watermark: replay succeeds but the
+        // seed clamps to now+skew instead of freezing sync.
+        let state = fresh_state().await;
+        state
+            .backend
+            .save_catalog_snapshot(&vibe_router_storage::CatalogSnapshot {
+                url: url.to_string(),
+                generated_at: Some(i64::MAX),
+                saved_at: 1,
+                payload: payload_for(url),
+            })
+            .await
+            .unwrap();
+        let mut tracked = vibe_router_providers::CatalogTracked::default();
+        assert!(replay_catalog_snapshot(&state, url, &mut tracked)
+            .await
+            .is_some());
+        assert!(state.registry.provider("catpub").is_some());
+        let seeded = tracked.feed_generated_at().expect("seeded");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(seeded <= now + 300, "seeded {seeded} clamped (now {now})");
+
+        // Oversized row: storage refuses the load, replay warns
+        // and starts empty. (Save path refuses it too, so write
+        // the row the way a hand-edited database would hold it —
+        // via a second store on the same in-memory backend is not
+        // possible; instead assert the save refusal here and rely
+        // on the storage load test for the row itself.)
+        let state = fresh_state().await;
+        let err = state
+            .backend
+            .save_catalog_snapshot(&vibe_router_storage::CatalogSnapshot {
+                url: url.to_string(),
+                generated_at: None,
+                saved_at: 1,
+                payload: "x".repeat(vibe_router_storage::MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES + 1),
+            })
+            .await
+            .expect_err("over-cap snapshot refused");
+        assert!(err.to_string().contains("cap"), "{err}");
+        let mut tracked = vibe_router_providers::CatalogTracked::default();
+        assert_eq!(
+            replay_catalog_snapshot(&state, url, &mut tracked).await,
+            None
+        );
+        assert!(state.registry.provider("catpub").is_none());
     }
 }

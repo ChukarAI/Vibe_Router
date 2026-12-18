@@ -228,7 +228,7 @@ where
             Ok(Path(value)) => Ok(EnvelopePath(value)),
             Err(_) => {
                 let message = "invalid path parameter (not valid UTF-8)";
-                if parts.uri.path().starts_with("/v1/") {
+                if surface_of(parts.uri.path()) == Surface::OpenAi {
                     Err(openai_error(StatusCode::BAD_REQUEST, message))
                 } else {
                     Err(admin_error(
@@ -3056,7 +3056,10 @@ pub struct RateInput {
 /// must be a concrete registry id or a bare/upstream key that
 /// pricing would match for one (`price_keys`), so a typo cannot
 /// persist a rate that never prices anything. Zero is accepted:
-/// it is the explicit statement that a model is free.
+/// it is the explicit statement that a model is free. Either
+/// side above `MAX_RATE_MICROS` is a 400: an unbounded rate
+/// priced usage at a cost that wrapped negative in storage and
+/// silently disabled the daily-budget gate.
 pub async fn api_rate_create(
     State(state): State<Arc<AppState>>,
     AdminJson(input): AdminJson<RateInput>,
@@ -3081,6 +3084,9 @@ pub async fn api_rate_create(
         prompt_micros: input.prompt_micros,
         completion_micros: input.completion_micros,
     };
+    if let Err(e) = rates.validate() {
+        return bad_request(&e);
+    }
     if let Err(e) = state.backend.set_rate(&model, rates).await {
         return persistence_error(&e.to_string());
     }
@@ -3365,7 +3371,43 @@ pub async fn api_relay_worker_script() -> Response {
 pub async fn dashboard() -> Response {
     match vibe_router_ui::index() {
         Some(asset) => serve_asset(asset.data, asset.mime),
-        None => (StatusCode::NOT_FOUND, "dashboard missing").into_response(),
+        None => admin_error(
+            StatusCode::NOT_FOUND,
+            "dashboard missing",
+            "not_found_error",
+            "not_found",
+        ),
+    }
+}
+
+/// Which surface an unknown path belongs to, for the JSON 404
+/// envelope. The first segment is matched case-insensitively
+/// and leading slashes are collapsed: `//api/rates` and
+/// `/API/rates` are not routes (routing is exact), but they are
+/// plainly admin-surface attempts, and answering them with the
+/// asset handler's plain-text 404 — or, worse, without the auth
+/// verdict a real `/api/*` path gets — leaked the distinction.
+/// Normalization here only chooses the envelope and the auth
+/// check; it never makes the path routable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Admin,
+    OpenAi,
+    Other,
+}
+
+fn surface_of(path: &str) -> Surface {
+    let first = path
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if first.eq_ignore_ascii_case("api") {
+        Surface::Admin
+    } else if first.eq_ignore_ascii_case("v1") {
+        Surface::OpenAi
+    } else {
+        Surface::Other
     }
 }
 
@@ -3373,37 +3415,45 @@ pub async fn dashboard() -> Response {
 /// land here (the wildcard wins over the fallback), so they
 /// answer with the OpenAI JSON 404 envelope instead of the asset
 /// plain-text 404. Unknown `/api/*` GETs are caught earlier by
-/// the nested admin fallback (auth first); the `api` branch here
-/// is defensive, with the same auth verdict, in case routing
-/// precedence ever changes. Bare `/v1` and `/api` (no trailing
-/// slash) are surface roots, not dashboard assets: JSON 404 in
-/// their envelope, never plain text.
+/// the nested admin fallback (auth first); the admin branch here
+/// covers the lookalikes that miss the nested router entirely
+/// (`//api/rates`, `/API/rates`), with the same auth verdict
+/// first, then the admin JSON 404 — never the asset plain text,
+/// and never the endpoint itself. Bare `/v1` and `/api` (no
+/// trailing slash) are surface roots, not dashboard assets.
+/// Any other unknown path is a JSON 404 in the admin envelope,
+/// matching the router-wide fallback: no plain-text 404s.
 pub async fn asset(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
     EnvelopePath(path): EnvelopePath,
 ) -> Response {
-    if path == "api" || path.starts_with("api/") {
-        if let Some(err) = admin_auth_failure(&state, &Method::GET, &headers) {
-            return err;
+    match surface_of(&path) {
+        Surface::Admin => {
+            if let Some(err) = admin_auth_failure(&state, &Method::GET, &headers) {
+                return err;
+            }
+            admin_error(
+                StatusCode::NOT_FOUND,
+                &format!("no such endpoint: /{path}"),
+                "not_found_error",
+                "not_found",
+            )
         }
-        return admin_error(
-            StatusCode::NOT_FOUND,
-            &format!("no such endpoint: /{path}"),
-            "not_found_error",
-            "not_found",
-        );
-    }
-    if path == "v1" || path.starts_with("v1/") {
-        return openai_error_code(
+        Surface::OpenAi => openai_error_code(
             StatusCode::NOT_FOUND,
             &format!("no such endpoint: /{path}"),
             "not_found",
-        );
-    }
-    match vibe_router_ui::get(&path) {
-        Some(asset) => serve_asset(asset.data, asset.mime),
-        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+        ),
+        Surface::Other => match vibe_router_ui::get(&path) {
+            Some(asset) => serve_asset(asset.data, asset.mime),
+            None => admin_error(
+                StatusCode::NOT_FOUND,
+                &format!("no such endpoint: /{path}"),
+                "not_found_error",
+                "not_found",
+            ),
+        },
     }
 }
 
@@ -3501,29 +3551,33 @@ async fn unknown_path(
     uri: Uri,
 ) -> Response {
     let path = uri.path();
-    if path == "/api" || path.starts_with("/api/") {
-        if let Some(err) = admin_auth_failure(&state, &method, &headers) {
-            return err;
+    // Api-ish lookalikes (`//api/...`, `/API/...`, any method)
+    // get the admin auth verdict first, exactly like a real
+    // `/api/*` path — normalization chooses the envelope/auth,
+    // it never routes the request to the endpoint.
+    match surface_of(path) {
+        Surface::Admin => {
+            if let Some(err) = admin_auth_failure(&state, &method, &headers) {
+                return err;
+            }
+            admin_error(
+                StatusCode::NOT_FOUND,
+                &format!("no such endpoint: {path}"),
+                "not_found_error",
+                "not_found",
+            )
         }
-        admin_error(
+        Surface::OpenAi => openai_error_code(
+            StatusCode::NOT_FOUND,
+            &format!("no such endpoint: {path}"),
+            "not_found",
+        ),
+        Surface::Other => admin_error(
             StatusCode::NOT_FOUND,
             &format!("no such endpoint: {path}"),
             "not_found_error",
             "not_found",
-        )
-    } else if path == "/v1" || path.starts_with("/v1/") {
-        openai_error_code(
-            StatusCode::NOT_FOUND,
-            &format!("no such endpoint: {path}"),
-            "not_found",
-        )
-    } else {
-        admin_error(
-            StatusCode::NOT_FOUND,
-            &format!("no such endpoint: {path}"),
-            "not_found_error",
-            "not_found",
-        )
+        ),
     }
 }
 

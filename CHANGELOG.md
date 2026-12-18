@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- **Behavior change (hardening):** pricing rates are capped at
+  1,000,000,000,000 micro-dollars per 1M tokens ($1M per 1M
+  tokens) at the admin API, the CLI, and storage — an unbounded
+  rate previously priced usage at a cost that wrapped negative
+  and silently disabled the daily-budget gate. Stored costs now
+  saturate instead of wrapping; pre-existing out-of-bounds rate
+  rows clamp to the ceiling on load. The persisted catalog
+  snapshot's 8 MiB cap is enforced on load/replay as well as
+  save, its embedded feed URL must match the configured one, and
+  a far-future stored `generated_at` watermark is clamped on
+  seed so it cannot freeze catalog sync. The read-only store's
+  `immutable=1` fallback also refuses a non-empty rollback
+  `-journal` (and non-UTF-8 paths it cannot address faithfully).
+  Unknown paths — including `//api/...` and `/API/...`
+  lookalikes, which get the admin auth verdict first — always
+  answer the JSON 404 envelope, never plain text.
 - **Behavior change:** when every candidate is cooling down /
   rate-limited, a request now waits for the earliest reopen only
   up to `strategy.max_blocked_wait_ms` (default 2000; `0` = never

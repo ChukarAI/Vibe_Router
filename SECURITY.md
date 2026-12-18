@@ -9,7 +9,12 @@ Deployment notes:
 - Bind to loopback or a trusted private network unless you terminate TLS
   in front of it; the router itself serves plain HTTP.
 - Set `server.api_keys` (inference) and distinct `server.admin_keys`
-  (dashboard/`/api/*`) before exposing it beyond loopback.
+  (dashboard/`/api/*`) before exposing it beyond loopback. Without
+  distinct `admin_keys`, the inference keys are also full admin keys:
+  anyone holding one can use the whole `/api/*` surface, including
+  editing providers, pricing rates, and anything else that can
+  tamper with spend accounting and the daily-budget gate. Treat an
+  inference key as an admin credential until `admin_keys` is set.
 - Never commit `vibe-router.toml` with literal keys — it is git-ignored;
   prefer `env:` secret references.
 - The Cloudflare Worker relay requires a `RELAY_SECRET`; never deploy it

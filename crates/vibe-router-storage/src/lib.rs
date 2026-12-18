@@ -37,6 +37,7 @@ pub use sqlite::{
 pub use types::{
     CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros,
     Provider, ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
+    MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
 };
 
 use std::path::Path;

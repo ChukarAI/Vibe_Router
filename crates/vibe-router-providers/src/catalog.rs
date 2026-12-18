@@ -63,12 +63,15 @@ use crate::{ConfigProvider, Registry};
 
 /// Hard cap on the catalog response body (2 MB).
 pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
-/// Hard cap on the persisted catalog snapshot payload (8 MiB).
-/// The retained per-collection snapshot can exceed one feed body
-/// (collections retained across partial feeds accumulate), so it
-/// gets its own, larger bound: over it, saving is skipped with a
-/// warning and the next restart simply starts from the first
-/// fetch again — never a truncated, half-replayable payload.
+/// Hard cap on the persisted catalog snapshot payload (8 MiB),
+/// enforced on save *and* on replay/load. The retained
+/// per-collection snapshot can exceed one feed body (collections
+/// retained across partial feeds accumulate), so it gets its own,
+/// larger bound: over it, saving is skipped with a warning and
+/// the next restart simply starts from the first fetch again —
+/// never a truncated, half-replayable payload. The storage
+/// crate's load-side cap is the same value; a CLI test pins the
+/// two together so they cannot drift.
 pub const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// Bounded wall-clock budget for fetching the catalog.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -745,11 +748,22 @@ impl CatalogTracked {
     /// of the replayed and stored values. A stale feed arriving
     /// after a restart is then rejected exactly as it would have
     /// been before the restart.
+    ///
+    /// The stored value is clamped exactly like a live feed's
+    /// timestamp (now + skew): it comes from a database row, and
+    /// a far-future value — poisoned, hand-edited, or written by
+    /// a clock-skewed process — must not freeze catalog sync
+    /// forever by making every real feed look stale.
     pub fn seed_feed_generated_at(&mut self, stored: Option<i64>) {
         if let Some(stored) = stored {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(stored);
+            let clamped = stored.min(now.saturating_add(GENERATED_AT_SKEW_SECS));
             self.last_feed_generated_at = Some(
                 self.last_feed_generated_at
-                    .map_or(stored, |last| last.max(stored)),
+                    .map_or(clamped, |last| last.max(clamped)),
             );
         }
     }
@@ -879,13 +893,41 @@ pub async fn sync_remote_catalog(
 /// corrupt payload is an `Err` and leaves the registry untouched;
 /// the caller logs it and starts empty, then the first live sync
 /// repopulates (and re-saves) the snapshot.
+///
+/// Load-side bounds, checked before anything applies: the
+/// payload must fit [`MAX_SNAPSHOT_PAYLOAD_BYTES`] (the cap used
+/// to be save-side only, so a row written by anything else was
+/// parsed and replayed whole), and the `url` embedded in the
+/// payload must match `expected_url` — the row's/configured feed
+/// URL the caller already checked. A payload whose embedded URL
+/// disagrees (or is absent) is not the snapshot it claims to be
+/// and is ignored whole. URLs in the error are redacted: feed
+/// URLs can carry credentials.
 pub async fn apply_catalog_snapshot(
     registry: &Registry,
     tracked: &mut CatalogTracked,
     payload: &str,
+    expected_url: &str,
 ) -> Result<usize, String> {
+    if payload.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
+        return Err(format!(
+            "catalog snapshot payload is {} bytes, over the {MAX_SNAPSHOT_PAYLOAD_BYTES}-byte cap; ignoring it",
+            payload.len()
+        ));
+    }
     let doc: serde_json::Value =
         serde_json::from_str(payload).map_err(|e| format!("catalog snapshot parse failed: {e}"))?;
+    let embedded_url = doc.get("url").and_then(|v| v.as_str());
+    if embedded_url != Some(expected_url) {
+        return Err(format!(
+            "catalog snapshot embedded url ({}) does not match the configured feed url ({}); ignoring it",
+            embedded_url.map_or_else(
+                || "<absent>".to_string(),
+                crate::proxy::redact_url_for_log
+            ),
+            crate::proxy::redact_url_for_log(expected_url),
+        ));
+    }
     apply_catalog_doc(&doc, registry, tracked).await
 }
 
@@ -2031,7 +2073,7 @@ async fn apply_catalog_doc(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(feed_ts);
-        let clamped = feed_ts.min(now + GENERATED_AT_SKEW_SECS);
+        let clamped = feed_ts.min(now.saturating_add(GENERATED_AT_SKEW_SECS));
         tracked.last_feed_generated_at = Some(
             tracked
                 .last_feed_generated_at

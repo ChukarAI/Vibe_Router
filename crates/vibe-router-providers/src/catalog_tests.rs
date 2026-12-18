@@ -2771,9 +2771,14 @@ async fn snapshot_replay_rebuilds_providers_overlays_and_daily_free() {
     let fresh = Registry::from_config(&snapshot_cfg());
     assert!(fresh.provider("catpub").is_none());
     let mut fresh_tracked = CatalogTracked::default();
-    let n = crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
-        .await
-        .expect("replay ok");
+    let n = crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut fresh_tracked,
+        &payload,
+        "https://feed.example/catalog.json",
+    )
+    .await
+    .expect("replay ok");
     assert!(n > 0);
     for id in ["catpub", "radar-foo-bar", "freeprov"] {
         assert!(fresh.provider(id).is_some(), "{id} replayed");
@@ -2831,9 +2836,14 @@ async fn snapshot_retains_absent_collections_across_partial_feeds() {
 
     let fresh = empty_registry();
     let mut fresh_tracked = CatalogTracked::default();
-    crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
-        .await
-        .expect("replay ok");
+    crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut fresh_tracked,
+        &payload,
+        "https://feed.example/c.json",
+    )
+    .await
+    .expect("replay ok");
     assert!(
         fresh.provider("catpub").is_some(),
         "absent collection replayed"
@@ -2860,9 +2870,14 @@ async fn stale_feed_after_restart_rejected_by_persisted_watermark() {
     // older feed.
     let fresh = empty_registry();
     let mut fresh_tracked = CatalogTracked::default();
-    crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
-        .await
-        .expect("replay ok");
+    crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut fresh_tracked,
+        &payload,
+        "https://feed.example/c.json",
+    )
+    .await
+    .expect("replay ok");
     fresh_tracked.seed_feed_generated_at(stored_generated_at);
     let stale = serde_json::json!({
         "generated_at": 1_600_000_000,
@@ -2916,9 +2931,14 @@ async fn operator_takeover_and_disabled_id_survive_replay() {
     });
     fresh.set_provider_disabled("catpub", true);
     let mut fresh_tracked = CatalogTracked::default();
-    crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
-        .await
-        .expect("replay ok");
+    crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut fresh_tracked,
+        &payload,
+        "https://feed.example/c.json",
+    )
+    .await
+    .expect("replay ok");
     assert_operator_provider(
         &fresh,
         "freeprov",
@@ -2949,9 +2969,14 @@ async fn file_provider_not_shadowed_by_replay() {
 
     let fresh = Registry::from_config(&cfg);
     let mut fresh_tracked = CatalogTracked::default();
-    crate::catalog::apply_catalog_snapshot(&fresh, &mut fresh_tracked, &payload)
-        .await
-        .expect("replay ok");
+    crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut fresh_tracked,
+        &payload,
+        "https://feed.example/c.json",
+    )
+    .await
+    .expect("replay ok");
     let p = fresh.provider("catpub").expect("file provider");
     assert_eq!(
         p.transport.base_url, "https://operator.example/v1/chat/completions",
@@ -2969,9 +2994,14 @@ async fn corrupt_snapshot_payload_errors_without_panic_or_mutation() {
     let fresh = empty_registry();
     let mut tracked = CatalogTracked::default();
     for payload in ["not json", "{}", "{\"providers\": \"nope\"}", ""] {
-        let err = crate::catalog::apply_catalog_snapshot(&fresh, &mut tracked, payload)
-            .await
-            .expect_err("corrupt payload rejected");
+        let err = crate::catalog::apply_catalog_snapshot(
+            &fresh,
+            &mut tracked,
+            payload,
+            "https://feed.example/c.json",
+        )
+        .await
+        .expect_err("corrupt payload rejected");
         assert!(!err.is_empty());
     }
     assert!(fresh.provider("catpub").is_none(), "registry untouched");
@@ -3038,4 +3068,87 @@ async fn snapshot_payload_over_cap_is_skipped_not_truncated() {
         None,
         "over-cap snapshot skipped whole"
     );
+}
+
+#[tokio::test]
+async fn snapshot_replay_bounds_oversized_and_embedded_url_mismatch() {
+    // Regression (audit): the 8 MiB cap was save-side only, and
+    // replay never compared the payload's embedded url against
+    // the row/config url — an oversized or mismatched row was
+    // parsed and applied whole.
+    let fresh = empty_registry();
+    let mut tracked = CatalogTracked::default();
+
+    // Oversized: refused before parsing, registry untouched.
+    let oversized = "x".repeat(crate::catalog::MAX_SNAPSHOT_PAYLOAD_BYTES + 1);
+    let err = crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut tracked,
+        &oversized,
+        "https://feed.example/c.json",
+    )
+    .await
+    .expect_err("oversized snapshot refused on replay");
+    assert!(err.contains("cap"), "{err}");
+
+    // Embedded url disagrees with the configured feed url:
+    // ignored whole, and the credentialed urls in the error are
+    // redacted (userinfo and query token alike).
+    let payload = serde_json::json!({
+        "url": "https://user:pass@evil.example/c.json?api_key=sekrit",
+        "providers": [
+            {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ]
+    })
+    .to_string();
+    let err = crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut tracked,
+        &payload,
+        "https://feed.example/c.json?api_key=alsosekrit",
+    )
+    .await
+    .expect_err("embedded-url mismatch refused");
+    assert!(err.contains("does not match"), "{err}");
+    assert!(!err.contains("sekrit"), "credentials redacted: {err}");
+    assert!(!err.contains("pass"), "userinfo redacted: {err}");
+    assert!(fresh.provider("catpub").is_none(), "nothing applied");
+    assert!(tracked.is_empty());
+
+    // Absent embedded url is a mismatch too, not a free pass.
+    let payload = serde_json::json!({"providers": []}).to_string();
+    let err = crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut tracked,
+        &payload,
+        "https://feed.example/c.json",
+    )
+    .await
+    .expect_err("absent embedded url refused");
+    assert!(err.contains("<absent>"), "{err}");
+}
+
+#[test]
+fn seed_feed_generated_at_clamps_far_future_stored_value() {
+    // Regression (audit): a far-future stored watermark seeded
+    // unclamped, so every real feed looked stale and catalog
+    // sync froze until wall-clock caught up. The seed clamps
+    // like the live-feed path (now + skew).
+    let mut tracked = CatalogTracked::default();
+    tracked.seed_feed_generated_at(Some(i64::MAX));
+    let seeded = tracked.feed_generated_at().expect("seeded");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(
+        seeded <= now + 300,
+        "seeded {seeded} clamped to now+skew (now {now})"
+    );
+    assert!(seeded >= now, "clamp lands at now+skew, not in the past");
+    // A sane stored value still seeds verbatim (max semantics).
+    let mut tracked = CatalogTracked::default();
+    tracked.seed_feed_generated_at(Some(1_700_000_000));
+    assert_eq!(tracked.feed_generated_at(), Some(1_700_000_000));
 }

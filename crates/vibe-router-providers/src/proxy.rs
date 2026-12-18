@@ -358,6 +358,18 @@ pub fn redact_proxy_url(url: &str) -> String {
     }
 }
 
+/// Redact a URL for a log line: userinfo (via
+/// [`redact_proxy_url`]) plus the whole query string and
+/// fragment, either of which can carry a credential
+/// (`?api_key=...`, signed-URL tokens). Feed/proxy URLs are
+/// operator-configured and routinely credentialed; a mismatch
+/// or failure log must never echo the secret back.
+pub fn redact_url_for_log(url: &str) -> String {
+    let redacted = redact_proxy_url(url);
+    let end = redacted.find(['?', '#']).unwrap_or(redacted.len());
+    redacted[..end].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +488,22 @@ mod tests {
             "ht!tp://***@host"
         );
         assert_eq!(redact_proxy_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn redact_url_for_log_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            redact_url_for_log("https://user:pass@feed.example/c.json?api_key=sekrit#frag"),
+            "https://***@feed.example/c.json"
+        );
+        assert_eq!(
+            redact_url_for_log("https://feed.example/c.json?token=sekrit"),
+            "https://feed.example/c.json"
+        );
+        assert_eq!(
+            redact_url_for_log("https://feed.example/c.json"),
+            "https://feed.example/c.json"
+        );
     }
 
     #[test]

@@ -406,6 +406,14 @@ pub struct CostBreakdown {
 /// timestamp (epoch seconds) when it stated one; it seeds the
 /// monotonic stale-feed guard across restarts. `saved_at` is when
 /// this process wrote the row (epoch seconds).
+/// Hard cap on a persisted catalog snapshot payload (8 MiB),
+/// enforced on save *and* on load: a row written by anything else
+/// (an older build, a hand-edited database) must not be read whole
+/// into memory or replayed. The providers crate's save-side cap
+/// (`MAX_SNAPSHOT_PAYLOAD_BYTES`) is the same value; a CLI test
+/// pins the two together so they cannot drift.
+pub const MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSnapshot {
     pub url: String,
@@ -426,6 +434,12 @@ pub struct CatalogSnapshot {
 /// no tier is *unpriced*, never free; an explicit zero rate is how
 /// free is stated. `GET /api/rates` shows which tier prices each
 /// model.
+///
+/// Each side is bounded by [`MAX_RATE_MICROS`]: an unbounded
+/// `u64` rate (e.g. `u64::MAX` via the admin API) priced usage at
+/// a cost that wrapped negative through the SQLite `i64` column,
+/// the daily-spend sum clamped to 0, and the budget gate stopped
+/// tripping — a rate edit silently disabling the spend cap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rates {
     /// Micro-dollars per 1M prompt tokens.
@@ -434,7 +448,49 @@ pub struct Rates {
     pub completion_micros: u64,
 }
 
+/// Ceiling for one side of a [`Rates`] pair, in micro-dollars per
+/// 1M tokens: 10^12 micros = $1,000,000 per 1M tokens ($1 per
+/// token). That is orders of magnitude above any real price —
+/// frontier completion rates are tens of dollars per 1M tokens —
+/// so no legitimate rate is refused, while cost arithmetic stays
+/// far from the `i64` storage column's wrap point. Enforced at
+/// the admin API, the CLI, and the storage layer; values already
+/// stored above it (or negative, from a pre-ceiling wrap) clamp
+/// to it on load so they price astronomically and trip the
+/// budget instead of disabling it.
+pub const MAX_RATE_MICROS: u64 = 1_000_000_000_000;
+
 impl Rates {
+    /// Reject a rate with either side above [`MAX_RATE_MICROS`].
+    /// The message names the offending field and the ceiling, for
+    /// the API/CLI/storage error surfaces that share it.
+    pub fn validate(&self) -> Result<(), String> {
+        for (field, value) in [
+            ("prompt_micros", self.prompt_micros),
+            ("completion_micros", self.completion_micros),
+        ] {
+            if value > MAX_RATE_MICROS {
+                return Err(format!(
+                    "{field} {value} exceeds the maximum rate of {MAX_RATE_MICROS} \
+                     micro-dollars per 1M tokens ($1,000,000 per 1M tokens)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// This rate with each side clamped to [`MAX_RATE_MICROS`].
+    /// For values that arrive without a rejection path (declared
+    /// `price_micros` pushed into storage, rows already on disk):
+    /// clamping keeps them pricing — hugely, so the budget gate
+    /// trips — instead of wrapping or vanishing into "unpriced".
+    pub fn clamped(&self) -> Rates {
+        Rates {
+            prompt_micros: self.prompt_micros.min(MAX_RATE_MICROS),
+            completion_micros: self.completion_micros.min(MAX_RATE_MICROS),
+        }
+    }
+
     /// Cost in micro-dollars for a request.
     pub fn cost_micros(&self, prompt_tokens: u32, completion_tokens: u32) -> u64 {
         // Work in u128: `tokens * rate` overflows u64 for absurd token counts,

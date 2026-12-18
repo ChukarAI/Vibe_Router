@@ -35,8 +35,8 @@ pub use pool::{InFlightGuard, KeySlot, ProviderKeyPool};
 
 pub mod proxy;
 pub use proxy::{
-    fnv1a_hash, redact_proxy_url, sticky_proxy_index, ProxyEntry, ProxyPool, ProxyTag,
-    CLOUDFLARE_WORKER_SCRIPT,
+    fnv1a_hash, redact_proxy_url, redact_url_for_log, sticky_proxy_index, ProxyEntry, ProxyPool,
+    ProxyTag, CLOUDFLARE_WORKER_SCRIPT,
 };
 
 pub mod discovery;
@@ -46,7 +46,7 @@ pub mod catalog;
 pub use catalog::{
     apply_catalog_snapshot, sync_remote_catalog, CatalogModel, CatalogProvider, CatalogTracked,
     KeylessModel, RadarCatalogModel, RadarCatalogProvider, RadarKeylessEndpoint,
-    RadarProviderModel, RemoteCatalog,
+    RadarProviderModel, RemoteCatalog, MAX_SNAPSHOT_PAYLOAD_BYTES,
 };
 
 #[cfg(any(test, feature = "test-mock"))]
