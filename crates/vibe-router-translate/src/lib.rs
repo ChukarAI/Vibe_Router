@@ -37,7 +37,9 @@
 //! * `_vibe_require_anthropic_format` marks a request carrying
 //!   Anthropic-only features (server tools,
 //!   `mcp_servers`/`container`/`context_management`, assistant
-//!   server-tool history) that would silently degrade toward an
+//!   server-tool history, Files-API `file_id` image/document
+//!   blocks, url-sourced documents, assistant-turn image/document
+//!   blocks) that would silently degrade toward an
 //!   OpenAI-shaped upstream; the driver extracts it into
 //!   `UpstreamRequest::require_anthropic_format` and execution
 //!   refuses non-Anthropic candidates.

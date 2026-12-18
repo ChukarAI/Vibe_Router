@@ -103,6 +103,10 @@ fn verbatim_effort(body: &Value) -> Option<String> {
     let thinking = body.get("_vibe_thinking")?;
     match thinking.get("type").and_then(Value::as_str) {
         Some("disabled") => Some("none".to_string()),
+        // Anthropic's adaptive default effort is high; without
+        // this, a verbatim-only adaptive config bypassed coercion
+        // entirely and kept asking for high.
+        Some("adaptive") => Some("high".to_string()),
         Some("enabled") => thinking
             .get("budget_tokens")
             .and_then(Value::as_u64)
@@ -127,8 +131,18 @@ fn strip_verbatim_thinking(body: &mut Value) {
 }
 
 /// Bring the verbatim config down to `level` (canonical ladder):
-/// thinking budget and output-config effort both move.
+/// thinking budget and output-config effort both move. Adaptive
+/// thinking has no budget to rewrite and defaults to high, so the
+/// clamped level is materialized as `output_config.effort`
+/// (creating `_vibe_output_config` when absent) — otherwise the
+/// verbatim adaptive config would re-ask for the unclamped default
+/// on reconstruction toward an Anthropic upstream.
 fn clamp_verbatim_thinking(body: &mut Value, level: &str) {
+    let adaptive = body
+        .get("_vibe_thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        == Some("adaptive");
     if let Some(thinking) = body
         .get_mut("_vibe_thinking")
         .and_then(Value::as_object_mut)
@@ -139,13 +153,35 @@ fn clamp_verbatim_thinking(body: &mut Value, level: &str) {
             }
         }
     }
-    if let Some(config) = body
+    // Anthropic's effort vocabulary has no `minimal`.
+    let anthropic_level = if level == "minimal" { "low" } else { level };
+    if adaptive {
+        match body
+            .get_mut("_vibe_output_config")
+            .and_then(Value::as_object_mut)
+        {
+            Some(config) => {
+                config.insert(
+                    "effort".to_string(),
+                    Value::String(anthropic_level.to_string()),
+                );
+            }
+            None => {
+                if let Some(obj) = body.as_object_mut() {
+                    let mut config = serde_json::Map::new();
+                    config.insert(
+                        "effort".to_string(),
+                        Value::String(anthropic_level.to_string()),
+                    );
+                    obj.insert("_vibe_output_config".to_string(), Value::Object(config));
+                }
+            }
+        }
+    } else if let Some(config) = body
         .get_mut("_vibe_output_config")
         .and_then(Value::as_object_mut)
     {
         if config.contains_key("effort") {
-            // Anthropic's effort vocabulary has no `minimal`.
-            let anthropic_level = if level == "minimal" { "low" } else { level };
             config.insert(
                 "effort".to_string(),
                 Value::String(anthropic_level.to_string()),
@@ -245,6 +281,53 @@ mod tests {
         let mut body = json!({"model": "m", "reasoning_effort": 3});
         coerce_reasoning_effort(&mut body, &supported);
         assert_eq!(body["reasoning_effort"], json!(3));
+    }
+
+    #[test]
+    fn coerce_adaptive_thinking_uses_high_default() {
+        // Adaptive thinking's Anthropic default effort is high, so
+        // coercion must see it even with no canonical reasoning_effort
+        // beside the verbatim config: a model accepting no effort
+        // levels strips the verbatim thinking instead of receiving
+        // the unclamped default.
+        let mut body = json!({
+            "model": "m",
+            "_vibe_thinking": {"type": "adaptive"}
+        });
+        coerce_reasoning_effort(&mut body, &levels(&[]));
+        assert!(body.get("_vibe_thinking").is_none(), "{body}");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+
+        // Clamping adaptive down materializes the level as
+        // output_config.effort (created when absent): the verbatim
+        // adaptive config alone would otherwise re-ask for high on
+        // reconstruction toward an Anthropic upstream.
+        let mut body = json!({
+            "model": "m", "reasoning_effort": "high",
+            "_vibe_thinking": {"type": "adaptive"}
+        });
+        coerce_reasoning_effort(&mut body, &levels(&["low"]));
+        assert_eq!(body["reasoning_effort"], "low", "{body}");
+        assert_eq!(body["_vibe_output_config"]["effort"], "low", "{body}");
+        assert_eq!(
+            body["_vibe_thinking"],
+            json!({"type": "adaptive"}),
+            "{body}"
+        );
+
+        // An existing output_config keeps its other fields.
+        let mut body = json!({
+            "model": "m",
+            "_vibe_thinking": {"type": "adaptive"},
+            "_vibe_output_config": {"format": {"type": "json_schema", "schema": {}}}
+        });
+        coerce_reasoning_effort(&mut body, &levels(&["low"]));
+        assert_eq!(body["reasoning_effort"], "low", "{body}");
+        assert_eq!(body["_vibe_output_config"]["effort"], "low", "{body}");
+        assert_eq!(
+            body["_vibe_output_config"]["format"]["type"], "json_schema",
+            "{body}"
+        );
     }
 
     #[test]

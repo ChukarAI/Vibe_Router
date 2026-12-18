@@ -9,16 +9,41 @@ such change is called out below.
 - **Anthropic-only features are no longer silently degraded**
   (wire behavior): a `/v1/messages` request carrying server tools
   (e.g. `web_search_20250305`), `mcp_servers`, `container`,
-  `context_management`, or assistant server-tool history now
+  `context_management`, assistant server-tool history, Files-API
+  `file_id` image/document blocks (including nested in a
+  `tool_result` or in system blocks), url-sourced documents, or
+  assistant-turn image/document blocks now
   requires an Anthropic-format candidate — combos fail over past
   OpenAI-format members (which are never contacted), and a direct
   OpenAI-format model (or an all-OpenAI combo) answers `400`
   `invalid_request_error` instead of sending the server tool as a
-  plain function tool / dropping the verbatim fields. Wrong-typed
+  plain function tool, dropping the verbatim fields, handing an
+  Anthropic Files-API id to an OpenAI-shaped upstream (or
+  degrading a file image to placeholder text), putting a document
+  URL in the base64 `file_data` field, or dropping assistant-turn
+  image/document blocks. Base64/text documents and base64/url
+  images still translate and route as before. Wrong-typed
   known Anthropic fields (`system`, `tool_choice`,
   `temperature`/`top_p`/`top_k`, `stop_sequences`) likewise answer
   a local `400` instead of vanishing in translation; unknown
   top-level fields stay allowed.
+- **Adaptive thinking carries its default effort** (wire
+  behavior): `thinking: {type: "adaptive"}` now maps to
+  `reasoning_effort: "high"` (Anthropic's adaptive default)
+  toward OpenAI-shaped upstreams instead of omitting the field
+  and inheriting the upstream's default; an explicit
+  `output_config.effort` still wins. Effort coercion likewise
+  sees the adaptive default: a model accepting no effort levels
+  strips the verbatim adaptive thinking, and clamping it down
+  materializes the level as `output_config.effort` so an
+  Anthropic upstream is not re-asked for high.
+- **Tool errors stay visible toward OpenAI-shaped upstreams**
+  (wire behavior): `tool_result.is_error` was preserved for
+  Anthropic upstreams but stripped with the other canonical
+  markers toward OpenAI-shaped ones, losing the signal. The tool
+  message content now carries a `[tool error] ` text prefix
+  (a prepended text part for array content, never a bare
+  `is_error` field, never double-prefixed).
 - **Cache tokens on the usage endpoints** (additive JSON):
   `GET /api/usage/totals`, the `totals` object of
   `GET /api/status`, and each `GET /api/usage/recent` row now

@@ -30,8 +30,51 @@ pub fn translate_request(
     if streaming && body.get("stream_options").is_none() {
         body["stream_options"] = serde_json::json!({ "include_usage": true });
     }
+    surface_tool_errors(&mut body);
     strip_canonical_extensions(&mut body);
     body
+}
+
+/// `tool_result.is_error` rides the canonical body as
+/// `_vibe_is_error`, which stripping removes; OpenAI shape has no
+/// `is_error` field to carry it instead, so surface the signal as
+/// a `[tool error] ` text prefix before the marker is stripped.
+/// Idempotent: content already carrying the prefix is left alone.
+fn surface_tool_errors(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        if message.get("_vibe_is_error").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        match message.get_mut("content") {
+            Some(Value::String(text)) => {
+                if !text.starts_with("[tool error] ") && text != "[tool error]" {
+                    *text = format!("[tool error] {text}");
+                }
+            }
+            Some(Value::Array(parts)) => {
+                let already = parts.first().is_some_and(|part| {
+                    part.get("type").and_then(Value::as_str) == Some("text")
+                        && part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.starts_with("[tool error]"))
+                });
+                if !already {
+                    parts.insert(
+                        0,
+                        serde_json::json!({"type": "text", "text": "[tool error]"}),
+                    );
+                }
+            }
+            Some(content) if content.is_null() => {
+                *content = Value::String("[tool error]".to_string());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Remove `_vibe_*` canonical-extension fields (see the crate root)
@@ -161,6 +204,35 @@ mod tests {
         assert!(out["tools"][0]["function"]["parameters"]["properties"]
             .get("_vibe_x")
             .is_some());
+    }
+
+    #[test]
+    fn tool_error_marker_survives_stripping_as_text_prefix() {
+        // `tool_result.is_error` rides canonically as `_vibe_is_error`;
+        // stripping it toward an OpenAI-shaped upstream must not drop
+        // the signal, and a bare `is_error` field is not OpenAI shape.
+        let body = serde_json::json!({
+            "model": "gpt",
+            "messages": [
+                {"role": "tool", "tool_call_id": "c1", "content": "boom", "_vibe_is_error": true},
+                {"role": "tool", "tool_call_id": "c2", "content": "fine"},
+                {"role": "tool", "tool_call_id": "c3", "content": "[tool error] already", "_vibe_is_error": true},
+                {"role": "tool", "tool_call_id": "c4", "content": [
+                    {"type": "text", "text": "part boom"}
+                ], "_vibe_is_error": true}
+            ]
+        });
+        let out = translate_request(WireFormat::OpenAi, WireFormat::OpenAi, body, false);
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["content"], "[tool error] boom", "{out}");
+        assert_eq!(msgs[1]["content"], "fine", "{out}");
+        assert_eq!(msgs[2]["content"], "[tool error] already", "{out}");
+        assert_eq!(msgs[3]["content"][0]["text"], "[tool error]", "{out}");
+        assert_eq!(msgs[3]["content"][1]["text"], "part boom", "{out}");
+        for msg in msgs {
+            assert!(msg.get("_vibe_is_error").is_none(), "{out}");
+            assert!(msg.get("is_error").is_none(), "{out}");
+        }
     }
 
     #[test]

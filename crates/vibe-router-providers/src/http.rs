@@ -1001,7 +1001,9 @@ impl UpstreamClient for HttpUpstream {
 
         // Anthropic-only features (server tools,
         // mcp_servers/container/context_management, server-tool
-        // history) have no OpenAI shape: toward a non-Anthropic
+        // history, Files-API file_id blocks, url-sourced
+        // documents, assistant-turn image/document blocks) have
+        // no OpenAI shape: toward a non-Anthropic
         // candidate they would silently degrade, so refuse locally
         // before any contact — the driver fails over to an
         // Anthropic candidate, and a chain with none surfaces a
@@ -1013,7 +1015,9 @@ impl UpstreamClient for HttpUpstream {
                 format!(
                     "execution refused for `{}/{}`: request carries Anthropic-only \
                      features (server tools, mcp_servers, container, \
-                     context_management, or server-tool history) and this \
+                     context_management, server-tool history, Files-API \
+                     file_id blocks, url-sourced documents, or \
+                     assistant-turn image/document blocks) and this \
                      candidate is not Anthropic-format",
                     req.provider_id, req.model
                 ),

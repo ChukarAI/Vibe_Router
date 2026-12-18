@@ -206,8 +206,12 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
 
     let mut openai_messages = Vec::new();
     let mut system_verbatim: Option<Value> = None;
+    let mut require_anthropic_format = false;
 
     if let Some(system) = anthropic.get("system") {
+        if let Some(blocks) = system.as_array() {
+            require_anthropic_format |= blocks_require_anthropic_format(blocks, false);
+        }
         if let Some(msg) = translate_system(system, &mut system_verbatim) {
             openai_messages.push(msg);
         }
@@ -223,27 +227,24 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
 
     // Anthropic-only features with no OpenAI shape (server tools,
     // mcp_servers/container/context_management, assistant
-    // server-tool history) ride the canonical body verbatim for
-    // Anthropic upstreams, but toward an OpenAI-shaped upstream
-    // they would silently degrade: a server tool becomes a plain
-    // function tool with an empty schema, the verbatim fields are
-    // stripped, server-tool history blocks drop. Mark the request
-    // so routing refuses non-Anthropic candidates instead (the
-    // driver extracts the marker into
-    // `UpstreamRequest::require_anthropic_format`).
-    let mut require_anthropic_format = false;
+    // server-tool history, Files-API file_id blocks, url-sourced
+    // documents, assistant-turn image/document blocks) ride the
+    // canonical body verbatim for Anthropic upstreams, but toward
+    // an OpenAI-shaped upstream they would silently degrade: a
+    // server tool becomes a plain function tool with an empty
+    // schema, the verbatim fields are stripped, server-tool
+    // history and assistant image/document blocks drop, a
+    // Files-API id lands in OpenAI's file namespace (or degrades
+    // to placeholder text), a document URL lands in the base64
+    // `file_data` field. Mark the request so routing refuses
+    // non-Anthropic candidates instead (the driver extracts the
+    // marker into `UpstreamRequest::require_anthropic_format`).
     for (turn, msg) in messages.iter().enumerate() {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         let content = msg.get("content").unwrap_or(&Value::Null);
-        if role == "assistant" {
-            if let Some(blocks) = content.as_array() {
-                require_anthropic_format |= blocks.iter().any(|block| {
-                    block
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_server_tool_block)
-                });
-            }
+        if let Some(blocks) = content.as_array() {
+            require_anthropic_format |=
+                blocks_require_anthropic_format(blocks, role == "assistant");
         }
         translate_message(role, content, turn, &mut openai_messages);
     }
@@ -305,6 +306,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     // Thinking config: preserved verbatim for Anthropic upstreams and
     // mapped to `reasoning_effort` for OpenAI-shaped ones. Dropping
     // it (the old behaviour) silently turned extended thinking off.
+    let mut adaptive_thinking = false;
     if let Some(thinking) = anthropic.get("thinking") {
         if thinking.is_object() {
             openai_req["_vibe_thinking"] = thinking.clone();
@@ -320,8 +322,14 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                     openai_req["reasoning_effort"] = json!("none");
                 }
                 Some("adaptive") => {
-                    // No budget to map; `output_config.effort` below
-                    // is the effort signal when present.
+                    // No budget to map. Anthropic's adaptive
+                    // default effort is high; omitting
+                    // `reasoning_effort` would substitute the
+                    // upstream's default instead. An explicit
+                    // `output_config.effort` below wins over this
+                    // default.
+                    adaptive_thinking = true;
+                    openai_req["reasoning_effort"] = json!("high");
                 }
                 _ => {}
             }
@@ -342,7 +350,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                     }
                 }
             }
-            if openai_req.get("reasoning_effort").is_none() {
+            if openai_req.get("reasoning_effort").is_none() || adaptive_thinking {
                 if let Some(effort) = output_config.get("effort").and_then(Value::as_str) {
                     let mapped = match effort {
                         "minimal" | "low" | "medium" | "high" | "xhigh" => Some(effort),
@@ -470,6 +478,41 @@ pub(crate) fn ensure_object_schema(schema: &mut Value) {
             *schema = json!({"type": "object", "properties": {}});
         }
     }
+}
+
+/// Whether any block in `blocks` carries an Anthropic-only feature
+/// that would silently degrade toward an OpenAI-shaped upstream:
+/// assistant server-tool history, Files-API `file_id` image/document
+/// blocks (the id is meaningless in OpenAI's file namespace, and a
+/// file image degrades to placeholder text the vision filter cannot
+/// see), url-sourced documents (the URL would land in `file_data`, a
+/// base64 data-URI field), and — in an assistant turn — any
+/// image/document block (assistant translation drops them; only the
+/// verbatim preservation carries them). Recurses into
+/// `tool_result.content`. Self-contained sources (base64/text
+/// documents, base64/url images) translate faithfully and do not
+/// mark.
+fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> bool {
+    blocks.iter().any(|block| {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "image" | "document" => {
+                if assistant_turn {
+                    return true;
+                }
+                let source_type = block
+                    .get("source")
+                    .and_then(|src| src.get("type"))
+                    .and_then(Value::as_str);
+                source_type == Some("file") || (kind == "document" && source_type == Some("url"))
+            }
+            "tool_result" => block
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| blocks_require_anthropic_format(parts, false)),
+            _ => assistant_turn && is_server_tool_block(kind),
+        }
+    })
 }
 
 /// Anthropic `system` (string or block array) → canonical system
@@ -2768,8 +2811,10 @@ mod tests {
 
     #[test]
     fn anthropic_only_features_mark_require_anthropic_format() {
-        // Server tools, mcp_servers/container/context_management, and
-        // assistant server-tool history have no OpenAI shape: the
+        // Server tools, mcp_servers/container/context_management,
+        // assistant server-tool history, Files-API file_id blocks,
+        // url-sourced documents, and assistant-turn image/document
+        // blocks have no OpenAI shape: the
         // canonical body must carry the require-Anthropic marker so
         // routing refuses OpenAI-shaped candidates instead of
         // silently degrading them. Plain custom tools do not mark.
@@ -2822,6 +2867,97 @@ mod tests {
             json!(true),
             "{history}"
         );
+
+        // Files-API ids live in Anthropic's namespace: a file-sourced
+        // image/document (including nested in a tool_result, or in
+        // system blocks) cannot be handed to an OpenAI-shaped
+        // upstream, a url-sourced document would land in `file_data`
+        // (a base64 data-URI field), and assistant-turn image/document
+        // blocks drop entirely in OpenAI shape. All mark.
+        for req in [
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "file", "file_id": "file_1"}}
+            ]}]}),
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "file", "file_id": "file_1"}}
+            ]}]}),
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "content": [
+                    {"type": "image", "source": {"type": "file", "file_id": "file_1"}}
+                ]}
+            ]}]}),
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "url", "url": "https://example.test/d.pdf"}}
+            ]}]}),
+            json!({"model": "m",
+                   "system": [{"type": "image", "source": {"type": "file", "file_id": "file_1"}}],
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "see this"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                ]},
+                {"role": "user", "content": "hi"}
+            ]}),
+            json!({"model": "m", "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}}
+                ]},
+                {"role": "user", "content": "hi"}
+            ]}),
+        ] {
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert_eq!(
+                out["_vibe_require_anthropic_format"],
+                json!(true),
+                "{req} must mark: {out}"
+            );
+        }
+
+        // Self-contained sources translate faithfully: no marker.
+        for req in [
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}}
+            ]}]}),
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}},
+                {"type": "image", "source": {"type": "url", "url": "https://example.test/i.png"}}
+            ]}]}),
+        ] {
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert!(
+                out.get("_vibe_require_anthropic_format").is_none(),
+                "{req} must not mark: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_thinking_defaults_to_high_effort() {
+        // Anthropic's adaptive default effort is high; omitting
+        // reasoning_effort would substitute the upstream's default.
+        let req = json!({
+            "model": "m", "max_tokens": 100,
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        assert_eq!(canonical["reasoning_effort"], "high", "{canonical}");
+        assert_eq!(
+            canonical["_vibe_thinking"],
+            json!({"type": "adaptive"}),
+            "verbatim thinking unchanged: {canonical}"
+        );
+
+        // An explicit output_config.effort wins over the default.
+        let req = json!({
+            "model": "m", "max_tokens": 100,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let canonical = anthropic_to_openai_request(&req).unwrap();
+        assert_eq!(canonical["reasoning_effort"], "low", "{canonical}");
     }
 
     #[test]

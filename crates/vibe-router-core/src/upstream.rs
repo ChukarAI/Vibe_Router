@@ -141,9 +141,10 @@ pub struct UpstreamRequest {
     pub anthropic_beta: Option<String>,
     /// The request carries Anthropic-only features (server tools,
     /// `mcp_servers`/`container`/`context_management`, assistant
-    /// server-tool history) with no OpenAI shape. Execution refuses
-    /// a candidate whose current provider generation is not
-    /// Anthropic-format — locally, without contact — so a combo
+    /// server-tool history, Files-API `file_id` blocks, url-sourced
+    /// documents, assistant-turn image/document blocks) with no
+    /// OpenAI shape. Execution refuses a candidate whose current
+    /// provider generation is not Anthropic-format — locally, without contact — so a combo
     /// fails over to an Anthropic candidate and a direct
     /// OpenAI-format model errors honestly instead of silently
     /// degrading the features (a server tool sent as a plain
