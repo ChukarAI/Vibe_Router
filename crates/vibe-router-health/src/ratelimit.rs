@@ -88,13 +88,24 @@ pub struct FixedWindowRpm {
     generation: u64,
 }
 
+/// Effective limit for a declared limit at a safety margin.
+/// Computed in u64: u32 `saturating_mul` clamped every declared
+/// limit above ~42.9M at 100% margin down to ~42.9M, and a
+/// declared `u32::MAX` collided with the unbounded sentinel
+/// (`u32::MAX`), so a finite limit reported as "no limit" and
+/// lost its reset phase. The result is capped at
+/// `u32::MAX - 1`, below the sentinel.
+fn effective_limit(declared_limit: u32, safety_margin_pct: u32) -> u32 {
+    let pct = u64::from(safety_margin_pct.clamp(1, 100));
+    let effective = u64::from(declared_limit) * pct / 100;
+    (effective.min(u64::from(u32::MAX - 1)) as u32).max(1)
+}
+
 impl FixedWindowRpm {
     /// Apply the caller's own safety margin (from config) to a declared limit.
     pub fn with_margin(declared_limit: u32, safety_margin_pct: u32) -> Self {
-        let pct = safety_margin_pct.clamp(1, 100);
-        let effective_limit = declared_limit.saturating_mul(pct) / 100;
         Self {
-            effective_limit: effective_limit.max(1),
+            effective_limit: effective_limit(declared_limit, safety_margin_pct),
             count: 0,
             window_start: Instant::now(),
             generation: 0,
@@ -106,8 +117,7 @@ impl FixedWindowRpm {
     /// limit must not refund the minute's budget by resetting the
     /// window (the old `set_rpm` replaced the whole tracker).
     pub fn set_limit(&mut self, declared_limit: u32, safety_margin_pct: u32) {
-        let pct = safety_margin_pct.clamp(1, 100);
-        self.effective_limit = (declared_limit.saturating_mul(pct) / 100).max(1);
+        self.effective_limit = effective_limit(declared_limit, safety_margin_pct);
     }
 
     /// Restart accounting under a new limit (config applied to a
@@ -115,8 +125,7 @@ impl FixedWindowRpm {
     /// a new generation so refunds booked against the old
     /// tracker state cannot decrement the new window.
     pub fn restart_with_limit(&mut self, declared_limit: u32, safety_margin_pct: u32) {
-        let pct = safety_margin_pct.clamp(1, 100);
-        self.effective_limit = (declared_limit.saturating_mul(pct) / 100).max(1);
+        self.effective_limit = effective_limit(declared_limit, safety_margin_pct);
         self.count = 0;
         self.window_start = Instant::now();
         self.generation = self.generation.wrapping_add(1);
@@ -360,5 +369,31 @@ mod tests {
         for _ in 0..1000 {
             assert!(matches!(r.reserve().0, Usability::Ready));
         }
+    }
+
+    #[test]
+    fn margin_math_does_not_clamp_large_declared_limits() {
+        // u32 saturating_mul clamped every declared limit above
+        // ~42.9M at 100% margin (and u32::MAX itself collided
+        // with the unbounded sentinel). u64 math, capped below
+        // the sentinel.
+        assert_eq!(
+            FixedWindowRpm::with_margin(100_000_000, 100).limit(),
+            100_000_000
+        );
+        assert_eq!(
+            FixedWindowRpm::with_margin(50_000_000, 90).limit(),
+            45_000_000
+        );
+        assert_eq!(
+            FixedWindowRpm::with_margin(u32::MAX, 100).limit(),
+            u32::MAX - 1,
+            "finite limit must not collide with the unbounded sentinel"
+        );
+        let mut r = FixedWindowRpm::with_margin(10, 100);
+        r.set_limit(100_000_000, 100);
+        assert_eq!(r.limit(), 100_000_000);
+        r.restart_with_limit(u32::MAX, 100);
+        assert_eq!(r.limit(), u32::MAX - 1);
     }
 }

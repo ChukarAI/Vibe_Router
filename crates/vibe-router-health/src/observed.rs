@@ -36,22 +36,32 @@ pub struct ObservedLimit {
 
 impl ObservedLimit {
     /// The cooldown the upstream is asking for, if it stated one:
-    /// `Retry-After` wins over the window-reset hint.
+    /// a positive `Retry-After` wins over the window-reset hint.
+    /// `Retry-After: 0` ("retry now") must not suppress a valid
+    /// reset hint — with `remaining == 0` the reset is the
+    /// pacing information, and the zero was discarding it.
     pub fn cooldown_hint_ms(&self) -> Option<u64> {
-        self.retry_after_ms.or(self.reset_after_ms)
+        match self.retry_after_ms {
+            Some(retry) if retry > 0 => Some(retry),
+            _ => self.reset_after_ms.or(self.retry_after_ms),
+        }
     }
 
     /// True when this observation's stated window has passed:
-    /// `observed_at_ms + reset_after_ms <= now_ms`. An observation
-    /// with no stated reset has no knowable expiry and never
-    /// expires by this rule — the limit/remaining figures are
-    /// still the latest word until a newer observation replaces
-    /// them. Advertising a reset that already passed (remaining
-    /// stuck at 0 forever) is the dishonesty this prevents.
+    /// `observed_at_ms + max(reset_after_ms, retry_after_ms)
+    /// <= now_ms`. Both hints count — a retry-only observation
+    /// used to never expire, advertising `remaining == 0`
+    /// forever. An observation with neither hint has no
+    /// knowable expiry and never expires by this rule — the
+    /// limit/remaining figures are still the latest word until
+    /// a newer observation replaces them.
     pub fn is_expired(&self, now_ms: u64) -> bool {
-        match self.reset_after_ms {
-            Some(reset) => self.observed_at_ms.saturating_add(reset) <= now_ms,
-            None => false,
+        match (self.reset_after_ms, self.retry_after_ms) {
+            (None, None) => false,
+            (reset, retry) => {
+                let horizon = reset.unwrap_or(0).max(retry.unwrap_or(0));
+                self.observed_at_ms.saturating_add(horizon) <= now_ms
+            }
         }
     }
 
@@ -102,7 +112,7 @@ impl ObservedLimit {
                     reset_generic_ms = reset_generic_ms.or_else(|| parse_reset_ms(value, now_ms));
                 }
                 "retry-after" => {
-                    retry_ms = retry_ms.or_else(|| value.parse::<u64>().ok());
+                    retry_ms = retry_ms.or_else(|| parse_retry_after_ms(value, now_ms));
                 }
                 _ => {}
             }
@@ -110,11 +120,16 @@ impl ObservedLimit {
 
         let limit_requests = limit_requests.or(limit_generic);
         let remaining_requests = remaining_requests.or(remaining_generic);
+        // A specific reset that already passed parses to 0; it
+        // must not shadow a valid generic reset carrying the
+        // real window. A positive specific still wins, and a
+        // lone zero specific is preserved as stated.
         let reset_after_ms = reset_ms
+            .filter(|&ms| ms > 0)
             .or(reset_generic_ms)
+            .or(reset_ms)
             .map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
-        let retry_after_ms =
-            retry_ms.map(|secs| secs.saturating_mul(1000).min(MAX_OBSERVED_COOLDOWN_MS));
+        let retry_after_ms = retry_ms.map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
 
         if limit_requests.is_none()
             && remaining_requests.is_none()
@@ -130,6 +145,98 @@ impl ObservedLimit {
             retry_after_ms,
             observed_at_ms: now_ms,
         })
+    }
+}
+
+/// Parse a `Retry-After` value into milliseconds from `now_ms`:
+/// either delay-seconds (`"45"`) or an HTTP-date in IMF-fixdate
+/// form (`"Fri, 27 Nov 2026 12:01:05 GMT"`, RFC 9110) — the
+/// date form used to be ignored entirely, dropping the
+/// upstream's stated wait. A date in the past is `Some(0)`
+/// ("retry now"), not absent.
+fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
+    let v = raw.trim();
+    if let Ok(secs) = v.parse::<u64>() {
+        return Some(secs.saturating_mul(1000));
+    }
+    parse_imf_fixdate_ms(v).map(|epoch_ms| epoch_ms.saturating_sub(now_ms))
+}
+
+/// Parse an IMF-fixdate (`Fri, 27 Nov 2026 12:01:05 GMT`) into
+/// Unix epoch milliseconds. Strict shape: day-name, comma,
+/// 2-digit day, month name, 4-digit year, `HH:MM:SS`, `GMT`.
+/// The day must exist in the month; the weekday name must be a
+/// real one (its agreement with the date is not checked —
+/// senders get it wrong and the date is the information).
+fn parse_imf_fixdate_ms(v: &str) -> Option<u64> {
+    let b = v.as_bytes();
+    // "Fri, 27 Nov 2026 12:01:05 GMT" is exactly 29 bytes.
+    if b.len() != 29
+        || b.get(3) != Some(&b',')
+        || b.get(4) != Some(&b' ')
+        || b.get(7) != Some(&b' ')
+        || b.get(11) != Some(&b' ')
+        || b.get(16) != Some(&b' ')
+        || b.get(19) != Some(&b':')
+        || b.get(22) != Some(&b':')
+        || b.get(25) != Some(&b' ')
+        || &v[26..29] != "GMT"
+    {
+        return None;
+    }
+    if !matches!(
+        &v[0..3],
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) {
+        return None;
+    }
+    let month = match &v[8..11] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let num = |from: usize, len: usize| -> Option<i64> { v.get(from..from + len)?.parse().ok() };
+    let day = num(5, 2)?;
+    let year = num(12, 4)?;
+    let hour = num(17, 2)?;
+    let minute = num(20, 2)?;
+    let second = num(23, 2)?;
+    if day < 1 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let epoch_ms = (((days * 24 + hour) * 60 + minute) * 60 + second) * 1000;
+    if epoch_ms < 0 {
+        return None;
+    }
+    Some(epoch_ms as u64)
+}
+
+/// Days in `month` of `year` (proleptic Gregorian, leap years
+/// included); 0 for an out-of-range month.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -246,22 +353,9 @@ fn parse_rfc3339_ms(v: &str) -> Option<u64> {
     let second = num(17, 2)?;
     // The day must exist in the month (leap years included): `days_from_civil`
     // would otherwise silently roll e.g. Feb 31 into Mar 3 and accept it.
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    };
     if !(1..=12).contains(&month)
         || day < 1
-        || day > days_in_month
+        || day > days_in_month(year, month)
         || hour > 23
         || minute > 59
         || second > 60
@@ -436,8 +530,10 @@ mod tests {
         let o = parse(vec![("Retry-After", "45")]).unwrap();
         assert_eq!(o.retry_after_ms, Some(45_000));
         assert_eq!(o.cooldown_hint_ms(), Some(45_000));
-        // HTTP-date form is not an integer: ignored cleanly.
-        assert!(parse(vec![("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")]).is_none());
+        // HTTP-date form parses too (see retry_after_http_date_form);
+        // a past date is "retry now".
+        let o = parse(vec![("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(0));
     }
 
     #[test]
@@ -484,13 +580,9 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(o.reset_after_ms, Some(30_000));
-        // Same for Retry-After: an HTTP-date first value is ignored, the
+        // Same for Retry-After: a garbage first value is ignored, the
         // numeric duplicate wins.
-        let o = parse(vec![
-            ("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"),
-            ("retry-after", "45"),
-        ])
-        .unwrap();
+        let o = parse(vec![("retry-after", "soon"), ("retry-after", "45")]).unwrap();
         assert_eq!(o.retry_after_ms, Some(45_000));
     }
 
@@ -540,5 +632,93 @@ mod tests {
         assert!(v.get("limit_requests").is_none());
         assert!(v.get("reset_after_ms").is_none());
         assert_eq!(v["observed_at_ms"], NOW);
+    }
+
+    #[test]
+    fn retry_after_http_date_form() {
+        // IMF-fixdate is the other legal Retry-After form
+        // (RFC 9110): NOW is Fri, 27 Nov 2026 12:00:00 GMT.
+        let o = parse(vec![("Retry-After", "Fri, 27 Nov 2026 12:01:05 GMT")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(65_000));
+        assert_eq!(o.cooldown_hint_ms(), Some(65_000));
+        // A date in the past means "retry now": zero, not absent.
+        let o = parse(vec![("Retry-After", "Fri, 27 Nov 2026 11:59:00 GMT")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(0));
+        // Far-future dates clamp like numeric hints.
+        let o = parse(vec![("Retry-After", "Fri, 27 Nov 2027 12:00:00 GMT")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(MAX_OBSERVED_COOLDOWN_MS));
+        // Malformed dates do not parse.
+        for bad in [
+            "Fri, 27 Foo 2026 12:01:05 GMT",
+            "Fri, 32 Nov 2026 12:01:05 GMT",
+            "Fri, 27 Nov 2026 25:01:05 GMT",
+            "Xxx, 27 Nov 2026 12:01:05 GMT",
+            "Fri, 27 Nov 2026 12:01:05 UTC",
+        ] {
+            assert!(parse(vec![("Retry-After", bad)]).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn retry_only_observation_expires() {
+        // Expiry used to look only at reset_after_ms: a
+        // retry-only observation (remaining stuck at 0, say)
+        // never expired and was advertised forever.
+        let o = parse(vec![
+            ("x-ratelimit-remaining-requests", "0"),
+            ("retry-after", "30"),
+        ])
+        .unwrap();
+        assert!(!o.is_expired(NOW + 29_999));
+        assert!(o.is_expired(NOW + 30_000), "retry hint has passed");
+        // With both hints, the observation lives until the later
+        // of the two has passed.
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "30"),
+            ("retry-after", "60"),
+        ])
+        .unwrap();
+        assert!(!o.is_expired(NOW + 45_000), "retry hint still in future");
+        assert!(o.is_expired(NOW + 60_000));
+    }
+
+    #[test]
+    fn zero_retry_after_does_not_suppress_a_valid_reset_hint() {
+        // remaining=0 + Retry-After: 0 + a real reset hint: the
+        // pacing hint is the reset, not the zero.
+        let o = parse(vec![
+            ("x-ratelimit-remaining-requests", "0"),
+            ("retry-after", "0"),
+            ("x-ratelimit-reset-requests", "30"),
+        ])
+        .unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(30_000));
+        // A positive Retry-After still wins over the reset hint.
+        let o = parse(vec![
+            ("retry-after", "45"),
+            ("x-ratelimit-reset-requests", "30"),
+        ])
+        .unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(45_000));
+    }
+
+    #[test]
+    fn past_epoch_specific_reset_does_not_suppress_generic_reset() {
+        // The specific reset is a past epoch (parses to 0); the
+        // generic reset carries the real window. The zero must
+        // not shadow it.
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "1795780700"),
+            ("x-ratelimit-reset", "30"),
+        ])
+        .unwrap();
+        assert_eq!(o.reset_after_ms, Some(30_000));
+        // A positive specific reset still wins over the generic.
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "10"),
+            ("x-ratelimit-reset", "30"),
+        ])
+        .unwrap();
+        assert_eq!(o.reset_after_ms, Some(10_000));
     }
 }

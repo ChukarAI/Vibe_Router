@@ -411,13 +411,21 @@ impl ProviderKeyPool {
     pub fn add_key_with_weight(&self, secret_ref: SecretRef, weight: u32) {
         let mut slots = self.slots.lock();
         if !slots.iter().any(|s| s.secret_ref == secret_ref) {
+            // Join at parity, not at zero: LeastLoaded breaks
+            // in-flight ties on lifetime `total_calls`, so a key
+            // added at 0 to an established pool won every tie
+            // until it had personally served the incumbents'
+            // whole history — starving them and hammering the
+            // new key. Starting at the pool's current minimum
+            // makes it share load from the next selection.
+            let parity = slots.iter().map(|s| s.total_calls).min().unwrap_or(0);
             slots.push(KeySlot {
                 secret_ref,
                 cooldown_until: None,
                 cooldown_recorded_at: None,
                 pacing_until: None,
                 in_flight: 0,
-                total_calls: 0,
+                total_calls: parity,
                 total_429s: 0,
                 weight: weight.max(1),
                 consecutive_429s: 0,
@@ -760,5 +768,30 @@ mod tests {
         pool.mark_cooldown(0, Some(Duration::from_secs(10)));
         let cd4 = pool.earliest_cooldown().unwrap().as_secs();
         assert!((9..=10).contains(&cd4));
+    }
+
+    #[test]
+    fn least_loaded_new_key_joins_at_parity_not_at_zero() {
+        // The tie-break is lifetime total_calls: a key added to
+        // an established pool at 0 won every tie until it had
+        // personally served as many calls as the incumbents'
+        // whole history, starving them (and hammering the new
+        // key). A new key joins at the pool's current minimum.
+        let pool = ProviderKeyPool::new(
+            vec![SecretRef::Literal("established".into())],
+            KeySelectionStrategy::LeastLoaded,
+        );
+        for _ in 0..10 {
+            let (idx, _) = pool.select_healthy_except(&[]).unwrap();
+            pool.release_in_flight(idx);
+        }
+        pool.add_key(SecretRef::Literal("new".into()));
+        let mut counts = [0usize; 2];
+        for _ in 0..4 {
+            let (idx, _) = pool.select_healthy_except(&[]).unwrap();
+            counts[idx] += 1;
+            pool.release_in_flight(idx);
+        }
+        assert_eq!(counts, [2, 2], "new key shares load from parity");
     }
 }

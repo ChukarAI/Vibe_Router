@@ -31,6 +31,26 @@ mod ratelimit;
 pub use observed::{ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
 pub use ratelimit::{FixedWindowRpm, RateLimiter, Usability};
 
+/// Hard ceiling for any duration health turns into an `Instant`
+/// (cooldown, recovery, pacing): 7 days, matching the config
+/// validation bound. Config is validated, but health does not
+/// trust its callers with `Instant + Duration` arithmetic — an
+/// absurd duration (extra zeros in a config that bypassed
+/// validation, a direct caller) must saturate, never panic on
+/// the request path.
+const MAX_HEALTH_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+fn bounded_duration(d: Duration) -> Duration {
+    d.min(MAX_HEALTH_DURATION)
+}
+
+/// `now + d` with `d` bounded to [`MAX_HEALTH_DURATION`] and
+/// checked arithmetic: the only way health builds future
+/// instants.
+fn instant_plus(now: Instant, d: Duration) -> Instant {
+    now.checked_add(bounded_duration(d)).unwrap_or(now)
+}
+
 /// Tokens issued with a successful reservation, carried by the
 /// caller for the attempt's lifetime.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,16 +111,29 @@ pub struct CircuitBreaker {
     /// `probe_lease` the claim is stealable by the next reserve.
     pub half_open_probe_since: Option<Instant>,
     /// Ownership token of the outstanding probe claim, issued by
-    /// `reserve_claim`. Only a verdict/release carrying this
-    /// token may move the half-open breaker or free the claim:
-    /// a stale pre-trip attempt (or a canary whose lease was
-    /// stolen) recording late must not close/re-open the breaker
-    /// or release the current canary's claim.
+    /// `reserve_claim`. Only this token's owner may free the
+    /// claim (neutral release); verdicts are governed by the
+    /// outage episode the token carries (see `probe_episode`),
+    /// so a stale pre-trip attempt recording late still cannot
+    /// move the breaker, but a stolen canary's verdict counts.
     pub probe_claim: Option<u64>,
+    /// Outage episode counter, bumped when the breaker trips
+    /// from Closed (a new outage) or is tripped manually — not
+    /// when a canary failure re-opens it (same outage). Claim
+    /// tokens carry the episode in their high bits, so a canary
+    /// whose lease was stolen still presents a verdict for
+    /// *this* outage: its success closes the breaker even
+    /// though another probe now holds the claim. Without this,
+    /// a canary stream longer than the 60s lease (the request
+    /// budget is 180s) always had its success discarded, and
+    /// under steady traffic the breaker never closed.
+    pub probe_episode: u64,
     /// How long a probe claim may live before it is stealable:
-    /// `max(recovery_cooldown, 60s)` — long enough that a healthy
-    /// canary (bounded by the request budget) is never pre-empted in
-    /// normal operation, short enough that a stranded claim heals.
+    /// `max(recovery_cooldown, 60s)`. A healthy canary stream
+    /// can outlive it (the request budget is longer), so the
+    /// lease being stolen is normal, not just stranded-claim
+    /// healing — episode-carrying tokens keep the stolen
+    /// canary's verdict valid (see `probe_episode`).
     pub probe_lease: Duration,
     /// Last time the request path used this breaker (an outcome
     /// recorded, or a half-open probe claimed). Read-only peeks do
@@ -118,12 +151,13 @@ impl CircuitBreaker {
             state: CircuitState::Closed,
             tripped_until: None,
             tripped_at: None,
-            recovery_cooldown,
+            recovery_cooldown: bounded_duration(recovery_cooldown),
             last_latency_ms: None,
             half_open_probe: false,
             half_open_probe_since: None,
             probe_claim: None,
-            probe_lease: recovery_cooldown.max(Duration::from_secs(60)),
+            probe_episode: 0,
+            probe_lease: bounded_duration(recovery_cooldown).max(Duration::from_secs(60)),
             last_touched: Instant::now(),
         }
     }
@@ -149,11 +183,22 @@ impl CircuitBreaker {
         claim.is_some() && self.probe_claim == claim
     }
 
+    /// True when `claim` was issued to a canary of the current
+    /// outage episode — the live probe owner, or an earlier
+    /// canary whose lease was stolen. Such a claim's verdict is
+    /// about this outage however late it lands; a claim from a
+    /// previous outage (or no claim) is not.
+    fn claim_is_episode(&self, claim: Option<u64>) -> bool {
+        claim.is_some_and(|c| {
+            self.probe_episode != 0 && (c >> 32) == (self.probe_episode & 0xffff_ffff)
+        })
+    }
+
     /// Instant at which the current claim becomes stealable, if any.
     fn probe_lease_expiry(&self) -> Option<Instant> {
         if self.half_open_probe {
             self.half_open_probe_since
-                .map(|since| since + self.probe_lease)
+                .map(|since| instant_plus(since, self.probe_lease))
         } else {
             None
         }
@@ -185,13 +230,19 @@ impl CircuitBreaker {
         }
     }
 
-    pub fn record_success(&mut self, latency_ms: Option<u64>) {
+    /// Close the breaker outright: zero the failure count, clear
+    /// the trip, free any probe claim.
+    fn close(&mut self) {
         self.last_touched = Instant::now();
         self.consecutive_failures = 0;
         self.state = CircuitState::Closed;
         self.tripped_until = None;
         self.tripped_at = None;
         self.release_probe_claim();
+    }
+
+    pub fn record_success(&mut self, latency_ms: Option<u64>) {
+        self.close();
         if let Some(lat) = latency_ms {
             self.last_latency_ms = Some(lat);
         }
@@ -210,13 +261,22 @@ impl CircuitBreaker {
     /// time until a success or 5xx happens by.
     pub fn record_liveness(&mut self) {
         self.last_touched = Instant::now();
-        self.consecutive_failures = 0;
-        if self.state == CircuitState::HalfOpen {
-            self.state = CircuitState::Closed;
-            self.tripped_until = None;
-            self.tripped_at = None;
+        match self.state {
+            // The canary verdict: provider is up, breaker closes.
+            CircuitState::HalfOpen => self.close(),
+            CircuitState::Closed => {
+                self.consecutive_failures = 0;
+                self.release_probe_claim();
+            }
+            // While Open, liveness neither closes the breaker
+            // (that is the canary's verdict to give, via the
+            // episode-claim path in `record_since_claim`) nor
+            // zeroes the failure count: zeroing it here meant
+            // the next canary's failure counted 1 and did not
+            // re-open, admitting probe after probe against a
+            // provider that had just failed its canary.
+            CircuitState::Open => {}
         }
-        self.release_probe_claim();
     }
 
     pub fn record_failure(&mut self, is_5xx_or_timeout: bool) {
@@ -230,9 +290,16 @@ impl CircuitBreaker {
         if self.consecutive_failures >= self.failure_threshold {
             if self.state != CircuitState::Open {
                 self.tripped_at = Some(Instant::now());
+                if self.state == CircuitState::Closed {
+                    // A new outage: canary claims from any
+                    // previous outage stop being verdicts. A
+                    // HalfOpen re-open is the same outage, so
+                    // its canaries' claims stay valid.
+                    self.probe_episode = self.probe_episode.wrapping_add(1);
+                }
             }
             self.state = CircuitState::Open;
-            self.tripped_until = Some(Instant::now() + self.recovery_cooldown);
+            self.tripped_until = Some(instant_plus(Instant::now(), self.recovery_cooldown));
         }
     }
 }
@@ -283,6 +350,13 @@ struct Entry {
     /// and deletions never took effect until restart.
     rpm_config: Option<(u32, u32)>,
     observed_limit: Option<ObservedLimit>,
+    /// Attempts admitted by `reserve_claim` that have not yet
+    /// recorded an outcome or been refunded. Pruning must not
+    /// evict an entry mid-attempt (a stream can run past the
+    /// prune age); the count is only a prune guard, bounded by
+    /// a cap in the predicate so a leaked count (an abandoned
+    /// stream records nothing) cannot pin the entry forever.
+    in_flight: u32,
     /// Last time this entry was used by the request path
     /// (reserve / record / observed-limit or pacing record).
     /// Read-only peeks do not touch it. Pruning evicts entries
@@ -303,6 +377,7 @@ impl Default for Entry {
             rpm: FixedWindowRpm::default(),
             rpm_config: None,
             observed_limit: None,
+            in_flight: 0,
             last_touched: Instant::now(),
         }
     }
@@ -361,6 +436,15 @@ const PRUNE_SLICE: usize = 256;
 /// Floor for the prune age: an entry untouched for less than
 /// this is never pruned, however small the configured cooldowns.
 const PRUNE_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+/// Cap on in-flight prune protection: an entry with an attempt
+/// in flight, or a circuit with a claimed probe, is protected
+/// past the prune age only until it has been untouched (entry)
+/// or claimed (circuit) for this long. Attempts are bounded by
+/// the request budget in normal operation, so a day is
+/// generous; the cap exists so an abandoned attempt/claim —
+/// which records nothing and would otherwise pin the state
+/// forever — still prunes eventually.
+const PRUNE_IN_FLIGHT_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl Default for HealthState {
     fn default() -> Self {
@@ -396,8 +480,8 @@ impl HealthState {
             circuits: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: 3,
             circuit_cooldown: Duration::from_secs(30),
-            transient,
-            max_cooldown: max_cooldown.max(Duration::from_millis(1)),
+            transient: bounded_duration(transient),
+            max_cooldown: bounded_duration(max_cooldown).max(Duration::from_millis(1)),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             next_probe_claim: Arc::new(AtomicU64::new(1)),
         }
@@ -414,9 +498,9 @@ impl HealthState {
             inner: Arc::new(RwLock::new(BTreeMap::new())),
             circuits: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: failure_threshold.max(1),
-            circuit_cooldown: recovery_cooldown,
-            transient,
-            max_cooldown: max_cooldown.max(Duration::from_millis(1)),
+            circuit_cooldown: bounded_duration(recovery_cooldown),
+            transient: bounded_duration(transient),
+            max_cooldown: bounded_duration(max_cooldown).max(Duration::from_millis(1)),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             next_probe_claim: Arc::new(AtomicU64::new(1)),
         }
@@ -469,9 +553,10 @@ impl HealthState {
     /// [`Self::reserve`], also returning the reservation tokens:
     /// the half-open canary claim when this reservation is the
     /// provider's single probe (the caller must carry it into
-    /// its outcome record or neutral release — only the token's
-    /// owner may move the half-open breaker, so a stale attempt
-    /// recording late cannot steal the verdict), and the RPM
+    /// its outcome record or neutral release — verdicts belong
+    /// to canaries of the current outage episode, so a stale
+    /// pre-trip attempt recording late cannot steal the
+    /// verdict), and the RPM
     /// window generation of the booked slot for refund identity.
     /// Both are `None` for blocked reservations.
     pub fn reserve_claim(&self, model: &str) -> (Usability, Reservation) {
@@ -513,11 +598,16 @@ impl HealthState {
         let mut claim = None;
         if half_open {
             // Fresh claim, or stealing an expired lease whose owner
-            // never recorded (abandoned stream, cancelled route).
+            // never recorded (abandoned stream, cancelled route —
+            // or is simply still generating past the lease).
             // Single-canary semantics hold: the steal happens under
-            // the same lock as the check above, and the new token
-            // invalidates the old owner's verdict.
-            let token = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
+            // the same lock as the check above, and only the new
+            // owner may release the claim. The token carries the
+            // outage episode in its high bits, so the stolen
+            // owner's eventual verdict still counts for this
+            // outage (see `CircuitBreaker::probe_episode`).
+            let seq = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
+            let token = ((cb.probe_episode & 0xffff_ffff) << 32) | (seq & 0xffff_ffff);
             cb.claim_probe(token);
             claim = Some(token);
         }
@@ -535,6 +625,9 @@ impl HealthState {
         e.cooldown_until = e.cooldown_until.filter(|t| *t > now);
         e.observed_cooldown_until = e.observed_cooldown_until.filter(|t| *t > now);
         let (usability, rpm_generation) = e.rpm.reserve();
+        if matches!(usability, Usability::Ready) {
+            e.in_flight = e.in_flight.saturating_add(1);
+        }
         if half_open && !matches!(usability, Usability::Ready) {
             cb.release_probe_claim();
             claim = None;
@@ -625,6 +718,7 @@ impl HealthState {
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
             e.rpm.refund(generation);
+            e.in_flight = e.in_flight.saturating_sub(1);
         }
     }
 
@@ -683,13 +777,23 @@ impl HealthState {
 
     /// [`Self::record_since`] carrying the canary claim token
     /// from `reserve_claim`. While the breaker is HalfOpen, only
-    /// the claim owner's verdict moves it (closes on
-    /// success/liveness, re-opens on 5xx/timeout) or releases
-    /// the claim; any other record — a stale pre-trip attempt, a
-    /// canary whose lease was stolen, a tokenless manual record —
-    /// leaves the breaker and the claim exactly as they are. The
-    /// per-model cooldown/error entry is still updated: that
-    /// verdict is about the model, whoever recorded it.
+    /// a canary of the current outage episode moves it: the live
+    /// claim owner, or an earlier canary whose lease was stolen
+    /// (its stream outlived the lease — a success is a success,
+    /// and discarding it capped throughput at one probe per
+    /// lease for the whole outage). Success/liveness from any
+    /// episode canary closes the breaker, even if a sibling
+    /// canary's failure re-opened it meanwhile: the verdict that
+    /// *completes* last is the fresher evidence. A failure from
+    /// a stolen owner is deferred while a fresher probe is live
+    /// (that probe's verdict decides — no double-count, no
+    /// claim theft), re-opens when no live probe remains, and
+    /// never extends an already re-opened trip. Any other
+    /// record — a stale pre-trip attempt, a tokenless manual
+    /// record — leaves the HalfOpen breaker and the claim
+    /// exactly as they are. The per-model cooldown/error entry
+    /// is still updated: that verdict is about the model,
+    /// whoever recorded it.
     pub fn record_since_claim(
         &self,
         model: &str,
@@ -712,53 +816,61 @@ impl HealthState {
                 _ => false,
             };
             let owns_probe = cb.owns_probe(claim);
-            // HalfOpen verdicts belong to the canary alone. A
-            // record that does not own the claim — stale pre-trip
-            // attempt, stolen-lease canary, tokenless record —
-            // must not close/re-open the breaker or release the
-            // current canary's claim.
-            let breaker_verdict = cb.state != CircuitState::HalfOpen || owns_probe;
-            if breaker_verdict {
-                match &outcome {
-                    Outcome::Success => {
-                        if stale_vs_trip && cb.state == CircuitState::Open {
-                            if owns_probe {
-                                cb.release_probe_claim();
-                            }
-                        } else {
-                            cb.record_success(None);
-                        }
-                    }
-                    Outcome::Fallback(f) if f.status >= 500 => {
-                        if stale_vs_trip && cb.state == CircuitState::Open {
-                            if owns_probe {
-                                cb.release_probe_claim();
-                            }
-                        } else {
+            let episode_claim = cb.claim_is_episode(claim);
+            let failure = matches!(&outcome, Outcome::TimedOut)
+                || matches!(&outcome, Outcome::Fallback(f) if f.status >= 500);
+            if failure {
+                if owns_probe {
+                    // The live canary's verdict: re-open.
+                    cb.record_failure(true);
+                } else if episode_claim {
+                    // A stolen canary's failure. While a fresher
+                    // probe is live its verdict decides, so this
+                    // one defers; once re-opened it must not
+                    // extend the trip or double-count. With no
+                    // live probe (stealer released neutrally, or
+                    // its lease also expired) this failure is
+                    // the only verdict there is: re-open. If a
+                    // sibling success already closed the breaker,
+                    // it counts as an ordinary failure.
+                    match cb.state {
+                        CircuitState::HalfOpen if !cb.probe_active(Instant::now()) => {
                             cb.record_failure(true);
                         }
+                        CircuitState::Closed => cb.record_failure(true),
+                        _ => cb.last_touched = Instant::now(),
                     }
-                    Outcome::TimedOut => {
-                        if stale_vs_trip && cb.state == CircuitState::Open {
-                            if owns_probe {
-                                cb.release_probe_claim();
-                            }
-                        } else {
-                            cb.record_failure(true);
-                        }
-                    }
-                    // 429 / 401 / 403 / client error: the provider
-                    // answered, so it is alive (see record_liveness).
-                    _ => {
-                        if stale_vs_trip && cb.state == CircuitState::Open {
-                            if owns_probe {
-                                cb.release_probe_claim();
-                            }
-                        } else {
-                            cb.record_liveness();
-                        }
-                    }
+                } else if cb.state == CircuitState::HalfOpen {
+                    // Non-canary record: no verdict on the probe.
+                } else if stale_vs_trip && cb.state == CircuitState::Open {
+                    // Stale pre-trip failure: must not extend the trip.
+                } else {
+                    cb.record_failure(true);
                 }
+            } else if episode_claim {
+                // Success, or liveness (429/401/403/client error —
+                // the provider answered), from any canary of this
+                // outage, stolen or not, HalfOpen or re-opened by
+                // a sibling: the provider just served/answered a
+                // request that completed now. Close.
+                if matches!(&outcome, Outcome::Success) {
+                    cb.record_success(None);
+                } else {
+                    cb.close();
+                }
+            } else if cb.state == CircuitState::HalfOpen {
+                // Non-canary record: must not close the breaker
+                // or release the canary's claim.
+            } else if stale_vs_trip && cb.state == CircuitState::Open {
+                // Stale pre-trip success/liveness must not close
+                // a breaker tripped after the attempt started.
+            } else if matches!(&outcome, Outcome::Success) {
+                cb.record_success(None);
+            } else {
+                // Liveness while Open does not zero the count
+                // (see `record_liveness`); while Closed it
+                // breaks a run of consecutive failures.
+                cb.record_liveness();
             }
         }
 
@@ -766,6 +878,18 @@ impl HealthState {
         let e = g.entry(model.to_string()).or_default();
         let now = Instant::now();
         e.last_touched = now;
+        e.in_flight = e.in_flight.saturating_sub(1);
+        // True when a fresher error was recorded after this
+        // attempt started: this record's error/backoff verdict
+        // is stale against it and must neither overwrite the
+        // error nor lower the backoff level below the fresher
+        // one (the success path already guarded its clearing
+        // this way; the fallback path overwrote both
+        // unconditionally).
+        let fresher_error = match (started, e.last_error.as_ref()) {
+            (Some(s), Some(err)) => err.at > s,
+            _ => false,
+        };
         match outcome {
             Outcome::Success => {
                 e.last_success_at = Some(now);
@@ -788,30 +912,50 @@ impl HealthState {
             }
             Outcome::Fallback(f) => {
                 let cooldown = f.cooldown.unwrap_or(self.transient);
-                extend_cooldown(e, now + capped(cooldown, self.max_cooldown), now);
+                extend_cooldown(
+                    e,
+                    instant_plus(now, capped(cooldown, self.max_cooldown)),
+                    now,
+                );
                 if let Some(level) = f.backoff_level {
-                    e.backoff_level = level;
+                    e.backoff_level = if fresher_error {
+                        e.backoff_level.max(level)
+                    } else {
+                        level
+                    };
                 }
-                e.last_error = Some(LastError {
-                    status: f.status,
-                    at: now,
-                });
+                if !fresher_error {
+                    e.last_error = Some(LastError {
+                        status: f.status,
+                        at: now,
+                    });
+                }
             }
             Outcome::ClientError { status } => {
-                e.last_error = Some(LastError { status, at: now });
+                if !fresher_error {
+                    e.last_error = Some(LastError { status, at: now });
+                }
             }
             // Fail over without cooling: record the error for
             // observability, leave cooldown and backoff untouched
             // so the candidate's healthy keys stay in rotation.
             Outcome::FailoverNoCooldown { status } => {
-                e.last_error = Some(LastError { status, at: now });
+                if !fresher_error {
+                    e.last_error = Some(LastError { status, at: now });
+                }
             }
             Outcome::TimedOut => {
-                extend_cooldown(e, now + capped(self.transient, self.max_cooldown), now);
-                e.last_error = Some(LastError {
-                    status: 504,
-                    at: now,
-                });
+                extend_cooldown(
+                    e,
+                    instant_plus(now, capped(self.transient, self.max_cooldown)),
+                    now,
+                );
+                if !fresher_error {
+                    e.last_error = Some(LastError {
+                        status: 504,
+                        at: now,
+                    });
+                }
             }
         }
     }
@@ -880,7 +1024,7 @@ impl HealthState {
             return;
         }
         self.maybe_prune();
-        let until = Instant::now() + duration;
+        let until = instant_plus(Instant::now(), duration);
         let mut g = self.inner.write();
         let e = g.entry(model.to_string()).or_default();
         e.last_touched = Instant::now();
@@ -921,9 +1065,12 @@ impl HealthState {
             .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
         cb.state = CircuitState::Open;
         cb.release_probe_claim();
+        // A manual trip is a new outage verdict: outstanding
+        // canary claims stop being verdicts against it.
+        cb.probe_episode = cb.probe_episode.wrapping_add(1);
         cb.consecutive_failures = cb.failure_threshold;
         cb.tripped_at = Some(Instant::now());
-        cb.tripped_until = Some(Instant::now() + dur);
+        cb.tripped_until = Some(instant_plus(Instant::now(), dur));
         cb.last_touched = Instant::now();
     }
 
@@ -1042,6 +1189,14 @@ impl HealthState {
     /// A stale observed limit goes with its entry: it is that
     /// old, it is not information anymore.
     ///
+    /// An entry with an attempt in flight, and a circuit with a
+    /// claimed half-open probe, are additionally protected past
+    /// the prune age — a stream can outlive it, and eviction
+    /// mid-attempt loses the verdict's context (a canary failure
+    /// recreating a Closed breaker instead of re-opening) —
+    /// bounded by a day so abandoned attempts/claims still
+    /// prune eventually.
+    ///
     /// A circuit is prunable under the same age rule whatever
     /// its state, provided no trip is still in effect
     /// (`tripped_until` in the future) and no half-open probe
@@ -1107,22 +1262,52 @@ impl HealthState {
     }
 }
 
-/// Entry prune predicate (see [`HealthState::prune`]).
+/// Entry prune predicate (see [`HealthState::prune`]). An entry
+/// with an attempt in flight is protected past the prune age
+/// (a stream can run longer than it), bounded by
+/// [`PRUNE_IN_FLIGHT_CAP`] so a leaked in-flight count from an
+/// abandoned stream cannot pin it forever.
 fn entry_prunable(e: &Entry, now: Instant, age: Duration) -> bool {
-    e.rpm_config.is_none()
-        && e.active_cooldown(now).is_none()
-        && now
-            .checked_duration_since(e.last_touched)
-            .is_some_and(|idle| idle >= age)
+    if e.rpm_config.is_some() || e.active_cooldown(now).is_some() {
+        return false;
+    }
+    let Some(idle) = now.checked_duration_since(e.last_touched) else {
+        return false;
+    };
+    if e.in_flight > 0 {
+        idle >= age.max(PRUNE_IN_FLIGHT_CAP)
+    } else {
+        idle >= age
+    }
 }
 
-/// Circuit prune predicate (see [`HealthState::prune`]).
+/// Circuit prune predicate (see [`HealthState::prune`]). A
+/// circuit with a claimed probe is protected past the prune
+/// age even after the probe lease expires: the canary may
+/// still be running (its stream outlived both), and evicting
+/// the circuit would make its failure recreate a Closed
+/// breaker at failures=1 instead of re-opening. Bounded by
+/// [`PRUNE_IN_FLIGHT_CAP`] from the claim instant, so an
+/// abandoned claim still prunes eventually.
 fn circuit_prunable(cb: &CircuitBreaker, now: Instant, age: Duration) -> bool {
-    !cb.probe_active(now)
-        && cb.tripped_until.is_none_or(|t| t <= now)
-        && now
-            .checked_duration_since(cb.last_touched)
-            .is_some_and(|idle| idle >= age)
+    if cb.probe_active(now) || cb.tripped_until.is_some_and(|t| t > now) {
+        return false;
+    }
+    let Some(idle) = now.checked_duration_since(cb.last_touched) else {
+        return false;
+    };
+    if idle < age {
+        return false;
+    }
+    if cb.half_open_probe {
+        let claim_age = cb
+            .half_open_probe_since
+            .and_then(|since| now.checked_duration_since(since));
+        if claim_age.is_none_or(|d| d < age.max(PRUNE_IN_FLIGHT_CAP)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Examine at most [`PRUNE_SLICE`] keys after `cursor`, remove
@@ -2364,6 +2549,265 @@ mod tests {
                 .unwrap()
                 .health_word(),
             "unknown"
+        );
+    }
+
+    #[test]
+    fn stolen_canary_success_still_closes_the_breaker() {
+        // The probe lease (60s in production) is shorter than a
+        // normal canary stream (request budget 180s): the lease
+        // expires mid-generation, a second request steals the
+        // claim, and the original canary's eventual success used
+        // to be discarded for not owning the claim — under steady
+        // traffic with >lease generations the breaker never
+        // closed and throughput stayed capped at one probe per
+        // lease. A success is a success, whoever's claim is live.
+        let h = half_open_health();
+        h.circuits.write().get_mut("p").unwrap().probe_lease = Duration::from_millis(50);
+        let a_started = Instant::now();
+        let (usability, a) = h.reserve_claim("p/m");
+        assert!(usability.is_ready(), "canary A admitted");
+        std::thread::sleep(Duration::from_millis(80));
+        let (usability, b) = h.reserve_claim("p/m");
+        assert!(usability.is_ready(), "lease expired: B steals the claim");
+        assert_ne!(a.claim, b.claim);
+        // A finishes successfully after the steal: breaker closes.
+        h.record_since_claim("p/m", Outcome::Success, Some(a_started), a.claim);
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Closed,
+            "stolen canary's success must close the breaker"
+        );
+
+        // Same, but B's failure re-opens first: A's later success
+        // (attempt started before that re-trip) still closes —
+        // it completed after the failure, so it is the fresher
+        // evidence about the provider.
+        let h = half_open_health();
+        h.circuits.write().get_mut("p").unwrap().probe_lease = Duration::from_millis(50);
+        let a_started = Instant::now();
+        let (_, a) = h.reserve_claim("p/m");
+        std::thread::sleep(Duration::from_millis(80));
+        let (_, b) = h.reserve_claim("p/m");
+        h.record_since_claim("p/m", Outcome::fallback(500), None, b.claim);
+        assert_eq!(h.circuit_state("p"), CircuitState::Open, "B re-opened");
+        h.record_since_claim("p/m", Outcome::Success, Some(a_started), a.claim);
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Closed,
+            "A's success completing after B's failure closes the breaker"
+        );
+    }
+
+    #[test]
+    fn stolen_canary_failure_defers_to_live_probe_but_reopens_without_one() {
+        // Failure verdict from a stolen owner: while a fresher
+        // probe is live, the stale failure defers to it (the
+        // probe's verdict decides; no double-count, no stealing
+        // the claim back). With no live probe — the stealer
+        // released neutrally — the failure is the only verdict
+        // there is and must re-open.
+        let h = half_open_health();
+        h.circuits.write().get_mut("p").unwrap().probe_lease = Duration::from_millis(50);
+        let (_, a) = h.reserve_claim("p/m");
+        std::thread::sleep(Duration::from_millis(80));
+        let (_, b) = h.reserve_claim("p/m");
+        h.record_since_claim("p/m", Outcome::fallback(500), None, a.claim);
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::HalfOpen,
+            "stale failure defers to the live probe"
+        );
+        assert!(
+            !h.reserve("p/other").is_ready(),
+            "B's claim survives A's stale failure"
+        );
+        h.record_since_claim("p/m", Outcome::fallback(500), None, b.claim);
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Open,
+            "B's failure re-opens"
+        );
+
+        let h = half_open_health();
+        h.circuits.write().get_mut("p").unwrap().probe_lease = Duration::from_millis(50);
+        let (_, a) = h.reserve_claim("p/m");
+        std::thread::sleep(Duration::from_millis(80));
+        let (_, b) = h.reserve_claim("p/m");
+        // B abandons neutrally (client disconnect): no live probe.
+        h.release_probe_claim("p/m", b.claim);
+        h.record_since_claim("p/m", Outcome::fallback(500), None, a.claim);
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Open,
+            "with no live probe, the stolen canary's failure re-opens"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_circuit_with_claimed_probe_past_its_lease() {
+        // A canary attempt can run far longer than the prune age
+        // (a >1h stream): its lease expired long ago and
+        // last_touched is the claim instant, so pruning evicted
+        // the circuit mid-flight and the canary's failure then
+        // recreated a Closed breaker at failures=1 instead of
+        // re-opening. A claimed probe protects the circuit for a
+        // bounded window; a truly abandoned claim still prunes.
+        let h = half_open_health();
+        let (_, reservation) = h.reserve_claim("p/m");
+        {
+            let mut cg = h.circuits.write();
+            let cb = cg.get_mut("p").unwrap();
+            cb.last_touched = Instant::now() - Duration::from_secs(2 * 60 * 60);
+            cb.half_open_probe_since = Some(Instant::now() - Duration::from_secs(2 * 60 * 60));
+        }
+        h.prune();
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::HalfOpen,
+            "claimed-probe circuit must survive pruning past the lease"
+        );
+        h.record_since_claim("p/m", Outcome::fallback(500), None, reservation.claim);
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Open,
+            "the long canary's failure re-opens instead of recreating Closed"
+        );
+
+        // Abandoned claim (no verdict for over a day): prunable.
+        let h = half_open_health();
+        let _ = h.reserve_claim("p/m");
+        {
+            let mut cg = h.circuits.write();
+            let cb = cg.get_mut("p").unwrap();
+            cb.last_touched = Instant::now() - Duration::from_secs(25 * 60 * 60);
+            cb.half_open_probe_since = Some(Instant::now() - Duration::from_secs(25 * 60 * 60));
+        }
+        h.prune();
+        assert!(
+            h.circuit_snapshots().iter().all(|c| c.provider != "p"),
+            "abandoned claim eventually prunes"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_entry_with_an_attempt_in_flight() {
+        // Same eviction, entry side: a reserve whose attempt is
+        // still running past the prune age must not lose its
+        // entry (backoff/cooldown bookkeeping) mid-flight.
+        let h = prune_health();
+        assert!(h.reserve("p/m").is_ready());
+        backdate_entry(&h, "p/m", Duration::from_secs(2 * 60 * 60));
+        h.prune();
+        assert!(
+            h.last_touched("p/m").is_some(),
+            "entry with an attempt in flight survives pruning"
+        );
+        // Once the outcome records, the attempt is done and the
+        // entry prunes normally once stale again.
+        h.record("p/m", Outcome::Success);
+        backdate_entry(&h, "p/m", Duration::from_secs(2 * 60 * 60));
+        h.prune();
+        assert!(h.last_touched("p/m").is_none(), "finished entry prunes");
+    }
+
+    #[test]
+    fn stale_fallback_does_not_downgrade_backoff_or_last_error() {
+        // Attempt A starts; attempt B records a fresher 429 at
+        // backoff level 3; A's stale fallback then used to
+        // overwrite both unconditionally (level 1, error 503).
+        let h = HealthState::new(Duration::from_millis(1), Duration::from_secs(60));
+        let a_started = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        h.record("p/m", Outcome::Fallback(Fallback::new(429).with_backoff(3)));
+        h.record_since(
+            "p/m",
+            Outcome::Fallback(Fallback::new(503).with_backoff(1)),
+            Some(a_started),
+        );
+        assert_eq!(h.backoff_level("p/m"), 3, "stale record lowered the level");
+        assert_eq!(
+            h.evidence("p/m").last_error.map(|(status, _)| status),
+            Some(429),
+            "stale record overwrote the fresher last_error"
+        );
+        // A stale client error likewise must not overwrite it.
+        h.record_since("p/m", Outcome::ClientError { status: 400 }, Some(a_started));
+        assert_eq!(
+            h.evidence("p/m").last_error.map(|(status, _)| status),
+            Some(429),
+            "stale client error overwrote the fresher last_error"
+        );
+        // A record from an attempt that started after the error
+        // still applies normally.
+        h.record_since(
+            "p/m",
+            Outcome::Fallback(Fallback::new(503).with_backoff(4)),
+            Some(Instant::now()),
+        );
+        assert_eq!(h.backoff_level("p/m"), 4);
+        assert_eq!(
+            h.evidence("p/m").last_error.map(|(status, _)| status),
+            Some(503)
+        );
+    }
+
+    #[test]
+    fn absurd_cooldown_durations_do_not_panic() {
+        // A hostile/absurd duration reaching health (config typo
+        // past validation, a direct caller) used to panic on
+        // `Instant + Duration` on the request path. Durations are
+        // bounded and the arithmetic saturates instead.
+        let h = HealthState::new(Duration::MAX, Duration::MAX);
+        h.record(
+            "p/m",
+            Outcome::Fallback(Fallback::new(503).with_cooldown(Duration::MAX)),
+        );
+        match h.peek("p/m") {
+            Usability::Cooldown(until) => assert!(
+                until <= Instant::now() + Duration::from_secs(8 * 24 * 60 * 60),
+                "cooldown bounded, got {until:?}"
+            ),
+            other => panic!("expected Cooldown, got {other:?}"),
+        }
+        h.apply_observed_cooldown("q/m", Duration::MAX);
+        assert!(matches!(h.peek("q/m"), Usability::Cooldown(_)));
+
+        let h = HealthState::with_circuit_breaker(Duration::MAX, Duration::MAX, 1, Duration::MAX);
+        h.record("p/m", Outcome::fallback(500));
+        assert_eq!(h.circuit_state("p"), CircuitState::Open);
+        h.trip_circuit("q", Some(Duration::MAX));
+        assert_eq!(h.circuit_state("q"), CircuitState::Open);
+    }
+
+    #[test]
+    fn liveness_while_open_does_not_zero_the_failure_count() {
+        // A liveness record landing while Open used to zero
+        // consecutive_failures without closing: the next canary's
+        // failure then counted 1 (< threshold) and did not
+        // re-open, admitting probe after probe against a provider
+        // that just failed its canary.
+        let h = HealthState::with_circuit_breaker(
+            Duration::from_millis(20),
+            Duration::from_secs(60),
+            2,
+            Duration::from_millis(40),
+        );
+        h.record("p/m", Outcome::fallback(500));
+        h.record("p/m", Outcome::fallback(500));
+        assert_eq!(h.circuit_state("p"), CircuitState::Open);
+        // Tokenless liveness while Open (a manual/late record):
+        // must not reset the count the canary verdict relies on.
+        h.record("p/m", Outcome::ClientError { status: 400 });
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
+        let (usability, reservation) = h.reserve_claim("p/m");
+        assert!(usability.is_ready(), "canary admitted");
+        h.record_since_claim("p/m", Outcome::fallback(500), None, reservation.claim);
+        assert_eq!(
+            h.circuit_state("p"),
+            CircuitState::Open,
+            "canary failure re-opens: the count was not zeroed while Open"
         );
     }
 }

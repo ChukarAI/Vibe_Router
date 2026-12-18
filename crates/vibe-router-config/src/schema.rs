@@ -446,6 +446,33 @@ impl RouterConfig {
                 "limits.backoff.max_levels must be > 0",
             ));
         }
+        // Same magnitude bound for every duration that becomes a
+        // cooldown: an absurd limits.cooldown.max_ms (extra zeros)
+        // used to pass validation and panic `Instant + Duration`
+        // arithmetic on the request path. Health also saturates,
+        // so this is the config-typo guard, not the only defence.
+        for (name, v) in [
+            ("limits.cooldown.transient_ms", l.cooldown.transient_ms),
+            ("limits.cooldown.max_ms", l.cooldown.max_ms),
+            ("limits.backoff.base_ms", l.backoff.base_ms),
+            ("limits.backoff.max_ms", l.backoff.max_ms),
+        ] {
+            if v > MAX_DURATION_MS {
+                return Err(ConfigError::invalid(format!(
+                    "{name} {v} exceeds the maximum {MAX_DURATION_MS} (7 days)"
+                )));
+            }
+        }
+        for p in &self.providers {
+            if let Some(v) = p.auth.auth_cooldown_ms {
+                if v > MAX_DURATION_MS {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` auth.auth_cooldown_ms {v} exceeds the maximum {MAX_DURATION_MS} (7 days)",
+                        p.id
+                    )));
+                }
+            }
+        }
         for (model, rl) in &l.rate_limits {
             if rl.limit == 0 {
                 return Err(ConfigError::invalid(format!(
@@ -503,6 +530,13 @@ impl RouterConfig {
                 return Err(ConfigError::invalid(
                     "error_rules cooldown_ms must be > 0 when set (omit it for the default cooldown)",
                 ));
+            }
+            if let Some(v) = rule.cooldown_ms {
+                if v > MAX_DURATION_MS {
+                    return Err(ConfigError::invalid(format!(
+                        "error_rules cooldown_ms {v} exceeds the maximum {MAX_DURATION_MS} (7 days)"
+                    )));
+                }
             }
         }
         // Cache: explicit 0 capacity/TTL used to build a cache that
@@ -2424,5 +2458,53 @@ id = "gpt-x"
             assert_eq!(cfg.storage.sqlite_path, want, "toml: {toml:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absurd_cooldown_and_backoff_durations_are_rejected() {
+        // An extra-zeros cooldown (limits.cooldown.max_ms huge)
+        // used to pass validation and panic Instant arithmetic
+        // on the request path. Same 7-day bound as the request
+        // budget, for every duration that becomes a cooldown.
+        const HUGE: u64 = 9_999_999_999_999;
+        for (key, toml) in [
+            (
+                "limits.cooldown.transient_ms",
+                format!("[limits.cooldown]\ntransient_ms = {HUGE}\n"),
+            ),
+            (
+                "limits.cooldown.max_ms",
+                format!("[limits.cooldown]\nmax_ms = {HUGE}\n"),
+            ),
+            (
+                "limits.backoff.base_ms",
+                format!("[limits.backoff]\nbase_ms = {HUGE}\n"),
+            ),
+            (
+                "limits.backoff.max_ms",
+                format!("[limits.backoff]\nmax_ms = {HUGE}\n"),
+            ),
+            (
+                "error_rules cooldown_ms",
+                format!(
+                    "[[error_rules]]\nmatch = {{ Status = 503 }}\ncooldown_ms = {HUGE}\n"
+                ),
+            ),
+            (
+                "auth_cooldown_ms",
+                format!(
+                    "[[providers]]\nid = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nauth = {{ auth_cooldown_ms = {HUGE} }}\n[[providers.models]]\nid = \"gpt-x\"\n"
+                ),
+            ),
+        ] {
+            let err = RouterConfig::parse_str(&toml).expect_err("must reject {key}");
+            assert!(
+                err.to_string().contains("maximum"),
+                "{key}: {err}"
+            );
+        }
+        // The bound itself is still accepted.
+        let toml = "[limits.cooldown]\nmax_ms = 604800000\n";
+        RouterConfig::parse_str(toml).expect("7 days is within the bound");
     }
 }
