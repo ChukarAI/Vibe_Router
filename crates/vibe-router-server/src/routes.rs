@@ -2040,6 +2040,8 @@ fn record_cache_hit(
         streamed,
         prompt_tokens: usage.prompt_tokens,
         completion_tokens: usage.completion_tokens,
+        cache_read_input_tokens: usage.cache_read_input_tokens,
+        cache_creation_input_tokens: usage.cache_creation_input_tokens,
         usage_estimated: usage.estimated,
         cached: true,
         role,
@@ -2085,6 +2087,12 @@ fn record_for(
         streamed,
         prompt_tokens: usage.prompt_tokens,
         completion_tokens: usage.completion_tokens,
+        // Cache shares of the prompt total ride along so pricing
+        // can charge them at cache rates instead of the full
+        // prompt rate (zero on the estimated/disconnect paths,
+        // whose usage carries no reported cache tokens).
+        cache_read_input_tokens: usage.cache_read_input_tokens,
+        cache_creation_input_tokens: usage.cache_creation_input_tokens,
         usage_estimated: usage.estimated,
         latency: started.elapsed(),
         failovers,
@@ -3607,10 +3615,23 @@ pub async fn api_costs(State(state): State<Arc<AppState>>) -> Response {
 
 fn rate_json(rate: Option<vibe_router_storage::Rates>) -> Value {
     match rate {
-        Some(r) => json!({
-            "prompt_micros": r.prompt_micros,
-            "completion_micros": r.completion_micros,
-        }),
+        Some(r) => {
+            let mut value = json!({
+                "prompt_micros": r.prompt_micros,
+                "completion_micros": r.completion_micros,
+            });
+            // Stated cache rates only: unstated means pricing
+            // applies the 0.1x / 1.25x prompt-rate multipliers,
+            // and the view must not present a derived figure as a
+            // stated price.
+            if let Some(cache_read) = r.cache_read_micros {
+                value["cache_read_micros"] = json!(cache_read);
+            }
+            if let Some(cache_creation) = r.cache_creation_micros {
+                value["cache_creation_micros"] = json!(cache_creation);
+            }
+            value
+        }
         None => Value::Null,
     }
 }
@@ -3674,6 +3695,14 @@ pub struct RateInput {
     pub model: String,
     pub prompt_micros: u64,
     pub completion_micros: u64,
+    /// Optional stated cache rates (micro-dollars per 1M
+    /// cache-read / cache-creation prompt tokens). Absent prices
+    /// cache tokens at the documented 0.1x / 1.25x prompt-rate
+    /// multipliers; an explicit 0 states free cache tokens.
+    #[serde(default)]
+    pub cache_read_micros: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_micros: Option<u64>,
 }
 
 /// `POST /api/rates` — set a persisted operator rate. The model
@@ -3683,7 +3712,10 @@ pub struct RateInput {
 /// it is the explicit statement that a model is free. Either
 /// side above `MAX_RATE_MICROS` is a 400: an unbounded rate
 /// priced usage at a cost that wrapped negative in storage and
-/// silently disabled the daily-budget gate.
+/// silently disabled the daily-budget gate. Optional
+/// `cache_read_micros` / `cache_creation_micros` state explicit
+/// prompt-cache rates; absent, cache tokens price at 0.1x / 1.25x
+/// the prompt rate.
 pub async fn api_rate_create(
     State(state): State<Arc<AppState>>,
     AdminJson(input): AdminJson<RateInput>,
@@ -3707,6 +3739,8 @@ pub async fn api_rate_create(
     let rates = vibe_router_storage::Rates {
         prompt_micros: input.prompt_micros,
         completion_micros: input.completion_micros,
+        cache_read_micros: input.cache_read_micros,
+        cache_creation_micros: input.cache_creation_micros,
     };
     if let Err(e) = rates.validate() {
         return bad_request(&e);
@@ -3715,16 +3749,19 @@ pub async fn api_rate_create(
         return persistence_error(&e.to_string());
     }
     tracing::info!(model = %model, "persisted rate set");
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "model": model,
-            "prompt_micros": rates.prompt_micros,
-            "completion_micros": rates.completion_micros,
-            "source": "persisted",
-        })),
-    )
-        .into_response()
+    let mut body = json!({
+        "model": model,
+        "prompt_micros": rates.prompt_micros,
+        "completion_micros": rates.completion_micros,
+        "source": "persisted",
+    });
+    if let Some(cache_read) = rates.cache_read_micros {
+        body["cache_read_micros"] = json!(cache_read);
+    }
+    if let Some(cache_creation) = rates.cache_creation_micros {
+        body["cache_creation_micros"] = json!(cache_creation);
+    }
+    (StatusCode::CREATED, Json(body)).into_response()
 }
 
 /// `DELETE /api/rates/:model` — remove a persisted rate by its
@@ -4942,6 +4979,83 @@ mod batch3_tests {
             "models": [{"id": "m", "contex": 10}]
         }))
         .is_err());
+    }
+
+    #[test]
+    fn record_for_threads_cache_tokens_and_disconnect_books_zero() {
+        // Regression (audit): core Usage carried cache tokens but
+        // the booked record dropped them, so pricing charged the
+        // full prompt rate on cache-heavy traffic. Every booking
+        // path goes through record_for (success, stream, error,
+        // disconnect), so threading here threads everywhere; the
+        // zero-usage paths book zero cache tokens.
+        let usage = vibe_router_core::Usage::reported_with_cache(1_000, 50, 100, 800);
+        for (status, streamed) in [(200, false), (200, true), (502, true)] {
+            let rec = record_for(
+                "paid/m",
+                &Candidate::direct("paid/m"),
+                "paid",
+                status,
+                streamed,
+                &usage,
+                Instant::now(),
+                0,
+                None,
+            );
+            assert_eq!(rec.prompt_tokens, 1_000);
+            assert_eq!(rec.cache_read_input_tokens, 800);
+            assert_eq!(rec.cache_creation_input_tokens, 100);
+        }
+        // Disconnect (499) and routed-error rows book the default
+        // zero usage, cache included.
+        let rec = record_for(
+            "paid/m",
+            &Candidate::direct("paid/m"),
+            "",
+            499,
+            true,
+            &vibe_router_core::Usage::default(),
+            Instant::now(),
+            0,
+            None,
+        );
+        assert_eq!(rec.cache_read_input_tokens, 0);
+        assert_eq!(rec.cache_creation_input_tokens, 0);
+    }
+
+    #[test]
+    fn rate_input_cache_rates_optional_and_view_shows_only_stated() {
+        // Absent cache rates stay absent (multiplier pricing);
+        // stated ones parse; the rates view shows stated cache
+        // rates only, never a derived figure as a stated price.
+        let plain: RateInput = serde_json::from_value(
+            json!({"model": "a/b", "prompt_micros": 1, "completion_micros": 2}),
+        )
+        .unwrap();
+        assert_eq!(plain.cache_read_micros, None);
+        assert_eq!(plain.cache_creation_micros, None);
+        let stated: RateInput = serde_json::from_value(json!({
+            "model": "a/b", "prompt_micros": 1, "completion_micros": 2,
+            "cache_read_micros": 0, "cache_creation_micros": 3
+        }))
+        .unwrap();
+        assert_eq!(stated.cache_read_micros, Some(0));
+        assert_eq!(stated.cache_creation_micros, Some(3));
+
+        let view = rate_json(Some(vibe_router_storage::Rates {
+            prompt_micros: 10,
+            completion_micros: 20,
+            ..Default::default()
+        }));
+        assert!(view.get("cache_read_micros").is_none(), "{view}");
+        let view = rate_json(Some(vibe_router_storage::Rates {
+            prompt_micros: 10,
+            completion_micros: 20,
+            cache_read_micros: Some(1),
+            cache_creation_micros: None,
+        }));
+        assert_eq!(view["cache_read_micros"], 1);
+        assert!(view.get("cache_creation_micros").is_none(), "{view}");
     }
 
     #[tokio::test]

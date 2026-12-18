@@ -288,6 +288,14 @@ pub enum RateCommands {
         prompt_micros: u64,
         /// Micro-dollars per 1M completion tokens
         completion_micros: u64,
+        /// Micro-dollars per 1M cache-read prompt tokens
+        /// (default: 0.1x the prompt rate)
+        #[arg(long)]
+        cache_read_micros: Option<u64>,
+        /// Micro-dollars per 1M cache-creation prompt tokens
+        /// (default: 1.25x the prompt rate)
+        #[arg(long)]
+        cache_creation_micros: Option<u64>,
         /// Base URL of the running Vibe Router server
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
@@ -441,9 +449,19 @@ fn dispatch(cli: Cli) -> Result<()> {
                 model,
                 prompt_micros,
                 completion_micros,
+                cache_read_micros,
+                cache_creation_micros,
                 endpoint,
                 args,
-            } => cmd_rates_set(model, prompt_micros, completion_micros, endpoint, args),
+            } => cmd_rates_set(
+                model,
+                prompt_micros,
+                completion_micros,
+                cache_read_micros,
+                cache_creation_micros,
+                endpoint,
+                args,
+            ),
             RateCommands::Unset {
                 model,
                 endpoint,
@@ -2248,7 +2266,23 @@ fn render_rates_table(entries: &[serde_json::Value]) -> String {
             r["effective"]["prompt_micros"].as_u64(),
             r["effective"]["completion_micros"].as_u64(),
         ) {
-            (Some(p), Some(c)) => format!("{p}/{c}"),
+            (Some(p), Some(c)) => {
+                // Stated cache rates only; unstated prices cache
+                // tokens at the 0.1x / 1.25x multipliers and is
+                // not shown as a stated figure.
+                let read = r["effective"]["cache_read_micros"].as_u64();
+                let creation = r["effective"]["cache_creation_micros"].as_u64();
+                match (read, creation) {
+                    (Some(read), Some(creation)) => {
+                        format!("{p}/{c} (cache {read}/{creation})")
+                    }
+                    (Some(read), None) => format!("{p}/{c} (cache read {read})"),
+                    (None, Some(creation)) => {
+                        format!("{p}/{c} (cache creation {creation})")
+                    }
+                    (None, None) => format!("{p}/{c}"),
+                }
+            }
             _ => "— (unpriced)".to_string(),
         };
         out.push_str(&format!(
@@ -2280,6 +2314,8 @@ fn cmd_rates_set(
     model: String,
     prompt_micros: u64,
     completion_micros: u64,
+    cache_read_micros: Option<u64>,
+    cache_creation_micros: Option<u64>,
     endpoint: Option<String>,
     args: CommonArgs,
 ) -> Result<()> {
@@ -2290,27 +2326,48 @@ fn cmd_rates_set(
     vibe_router_storage::Rates {
         prompt_micros,
         completion_micros,
+        cache_read_micros,
+        cache_creation_micros,
     }
     .validate()
     .map_err(|e| anyhow::anyhow!(e))?;
+    // Cache rates ride only when stated, so the request shape for
+    // a plain rate is unchanged (and an older server, which
+    // rejects unknown fields, still accepts it).
+    let mut payload = serde_json::json!({
+        "model": model,
+        "prompt_micros": prompt_micros,
+        "completion_micros": completion_micros,
+    });
+    if let Some(cache_read) = cache_read_micros {
+        payload["cache_read_micros"] = serde_json::json!(cache_read);
+    }
+    if let Some(cache_creation) = cache_creation_micros {
+        payload["cache_creation_micros"] = serde_json::json!(cache_creation);
+    }
     let (_endpoint, _status, mut body) = rates_admin_call(
         endpoint,
         &args,
         reqwest::Method::POST,
         "/api/rates",
-        Some(serde_json::json!({
-            "model": model,
-            "prompt_micros": prompt_micros,
-            "completion_micros": completion_micros,
-        })),
+        Some(payload),
     )?;
     if args.json {
         redact_json_urls(&mut body);
         return emit(&format!("{}\n", serde_json::to_string_pretty(&body)?));
     }
+    let cache_note = match (cache_read_micros, cache_creation_micros) {
+        (Some(read), Some(creation)) => {
+            format!(", cache read/creation {read}/{creation} µ$/1M")
+        }
+        (Some(read), None) => format!(", cache read {read} µ$/1M"),
+        (None, Some(creation)) => format!(", cache creation {creation} µ$/1M"),
+        (None, None) => String::new(),
+    };
     emit(&format!(
-        "✓ Persisted rate for `{}`: {prompt_micros}/{completion_micros} µ$/1M prompt/completion{}\n",
+        "✓ Persisted rate for `{}`: {prompt_micros}/{completion_micros} µ$/1M prompt/completion{}{}\n",
         sanitize_terminal(&model),
+        cache_note,
         if prompt_micros == 0 && completion_micros == 0 {
             " (explicitly free)"
         } else {
@@ -5548,13 +5605,48 @@ models = ["deepseek/deepseek-chat"]
         assert!(table.contains("unpriced"), "{table}");
 
         let (endpoint, rx) = stub_server("201 Created", r#"{"model":"a/m","source":"persisted"}"#);
-        cmd_rates_set("a/m".into(), 0, 0, Some(endpoint), args.clone()).unwrap();
+        cmd_rates_set("a/m".into(), 0, 0, None, None, Some(endpoint), args.clone()).unwrap();
         let req = rx.recv().unwrap();
         assert!(req.starts_with("POST /api/rates"), "{req}");
         assert!(
             req.contains("\"prompt_micros\":0"),
             "zero = free sent: {req}"
         );
+        assert!(
+            !req.contains("cache_read_micros"),
+            "unstated cache rates keep the plain request shape: {req}"
+        );
+
+        // Stated cache rates ride along; the table shows them.
+        let (endpoint, rx) = stub_server("201 Created", r#"{"model":"a/m","source":"persisted"}"#);
+        cmd_rates_set(
+            "a/m".into(),
+            3_000_000,
+            15_000_000,
+            Some(100_000),
+            Some(0),
+            Some(endpoint),
+            args.clone(),
+        )
+        .unwrap();
+        let req = rx.recv().unwrap();
+        assert!(req.contains("\"cache_read_micros\":100000"), "{req}");
+        assert!(req.contains("\"cache_creation_micros\":0"), "{req}");
+        let table = render_rates_table(
+            serde_json::json!([{
+                "id": "a/m",
+                "source": "persisted",
+                "effective": {
+                    "prompt_micros": 3_000_000,
+                    "completion_micros": 15_000_000,
+                    "cache_read_micros": 100_000,
+                    "cache_creation_micros": 0,
+                },
+            }])
+            .as_array()
+            .unwrap(),
+        );
+        assert!(table.contains("(cache 100000/0)"), "{table}");
 
         let (endpoint, rx) = stub_server("204 No Content", "");
         cmd_rates_unset("a/vendor/model".into(), Some(endpoint), args).unwrap();
@@ -5581,6 +5673,8 @@ models = ["deepseek/deepseek-chat"]
             "a/m".into(),
             u64::MAX,
             0,
+            None,
+            None,
             Some("http://127.0.0.1:1".into()),
             args,
         )

@@ -93,6 +93,12 @@ impl UsageStore for MemoryStore {
             t.completion_tokens = t
                 .completion_tokens
                 .saturating_add(r.completion_tokens as u64);
+            t.cache_read_input_tokens = t
+                .cache_read_input_tokens
+                .saturating_add(r.cache_read_input_tokens as u64);
+            t.cache_creation_input_tokens = t
+                .cache_creation_input_tokens
+                .saturating_add(r.cache_creation_input_tokens as u64);
             if r.usage_estimated {
                 t.estimated_usage_rows = t.estimated_usage_rows.saturating_add(1);
             }

@@ -1499,7 +1499,11 @@ pub struct ModelConfig {
     #[serde(default)]
     pub free: Option<bool>,
     /// Stated per-million-token price in micro-dollars:
-    /// `price_micros = { prompt = 0, completion = 0 }`.
+    /// `price_micros = { prompt = 0, completion = 0 }`. The shape
+    /// carries no prompt-cache split: reported cache-read /
+    /// cache-creation tokens price at 0.1x / 1.25x the prompt rate
+    /// (explicit cache rates exist only on persisted operator
+    /// rates).
     #[serde(default)]
     pub price_micros: Option<vibe_router_core::PriceMicros>,
     /// Stated quality tier: `"weak"`, `"standard"`, or `"strong"`.

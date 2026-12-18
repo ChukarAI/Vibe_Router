@@ -256,6 +256,11 @@ pub struct Totals {
     pub failed: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Cache-read / cache-creation subsets of `prompt_tokens`
+    /// (raw rows plus the rollup, so identical before and after a
+    /// retention prune).
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
     pub estimated_usage_rows: u64,
 }
 

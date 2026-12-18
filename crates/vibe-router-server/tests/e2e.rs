@@ -203,6 +203,7 @@ async fn models_advertise_intelligence_fields_known_and_null_e2e() {
             vibe_router_storage::Rates {
                 prompt_micros: 300,
                 completion_micros: 400,
+                ..Default::default()
             },
         )
         .await
@@ -1715,6 +1716,7 @@ async fn daily_budget_cap_fails_over_to_known_free_e2e() {
             vibe_router_storage::Rates {
                 prompt_micros: 1_000_000,
                 completion_micros: 1_000_000,
+                ..Default::default()
             },
         )
         .await

@@ -116,9 +116,11 @@ CREATE TABLE IF NOT EXISTS proxies (
     payload   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS rates (
-    model             TEXT PRIMARY KEY,
-    prompt_micros     INTEGER NOT NULL DEFAULT 0,
-    completion_micros INTEGER NOT NULL DEFAULT 0
+    model                 TEXT PRIMARY KEY,
+    prompt_micros         INTEGER NOT NULL DEFAULT 0,
+    completion_micros     INTEGER NOT NULL DEFAULT 0,
+    cache_read_micros     INTEGER,
+    cache_creation_micros INTEGER
 );
 CREATE TABLE IF NOT EXISTS usage (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -131,6 +133,8 @@ CREATE TABLE IF NOT EXISTS usage (
     streamed           INTEGER NOT NULL,
     prompt_tokens      INTEGER NOT NULL,
     completion_tokens  INTEGER NOT NULL,
+    cache_read_input_tokens     INTEGER NOT NULL DEFAULT 0,
+    cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
     usage_estimated    INTEGER NOT NULL,
     latency_ms         INTEGER NOT NULL,
     failovers          INTEGER NOT NULL,
@@ -151,6 +155,8 @@ CREATE TABLE IF NOT EXISTS usage_rollup (
     failed             INTEGER NOT NULL DEFAULT 0,
     prompt_tokens      INTEGER NOT NULL DEFAULT 0,
     completion_tokens  INTEGER NOT NULL DEFAULT 0,
+    cache_read_input_tokens     INTEGER NOT NULL DEFAULT 0,
+    cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
     cost_micros        INTEGER NOT NULL DEFAULT 0,
     priced_cost_micros INTEGER NOT NULL DEFAULT 0,
     estimated_sum      INTEGER NOT NULL DEFAULT 0,
@@ -218,13 +224,18 @@ CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 /// retry. Version 1 added the columns + backfill; version 2 adds
 /// the `usage_rollup` table and drops the unused per-dimension
 /// usage indexes in favour of the covering `(ts, cost_micros)`
-/// index. Bump when a future migration must run once. (The
+/// index. Version 3 adds the prompt-cache token columns
+/// (`usage`/`usage_rollup` cache-read/creation sums, nullable
+/// explicit cache rates on `rates`) via the additive migration
+/// below — no backfill: pre-existing rows read as zero cache
+/// tokens / unstated cache rates, which is exactly what they
+/// recorded. Bump when a future migration must run once. (The
 /// `catalog_snapshot` table is additive `CREATE TABLE IF NOT
 /// EXISTS` in SCHEMA with no backfill, so it deliberately does
 /// not bump the version: an older build opening a newer file
 /// ignores the extra table, and this build creates it on any
 /// database it opens.)
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Default raw-usage retention: rows older than this are folded
 /// into the rollup by the writer thread.
@@ -1603,7 +1614,12 @@ impl SqliteStore {
             .find_map(|tier| keys.iter().find_map(|key| tier.get(key)));
         match rate {
             Some(r) => (
-                r.cost_micros(record.prompt_tokens, record.completion_tokens),
+                r.cost_micros_with_cache(
+                    record.prompt_tokens,
+                    record.completion_tokens,
+                    record.cache_read_input_tokens,
+                    record.cache_creation_input_tokens,
+                ),
                 false,
             ),
             None => (0, true),
@@ -1634,7 +1650,7 @@ impl SqliteStore {
 /// table is small (see the module docs), and otherwise report
 /// the histogram bucket bound containing the rank.
 fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetricsSummary> {
-    let sql = usage_metrics_sql();
+    let sql = usage_metrics_sql(has_cache_columns(conn));
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1651,6 +1667,11 @@ fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetrics
                     failed: saturating_u64(r.get::<_, f64>(2)?),
                     prompt_tokens: saturating_u64(r.get::<_, f64>(3)?),
                     completion_tokens: saturating_u64(r.get::<_, f64>(4)?),
+                    // Cache sums ride after the histogram buckets
+                    // (indices 36/37) so the established column
+                    // order up to the histogram never shifts.
+                    cache_read_input_tokens: saturating_u64(r.get::<_, f64>(36)?),
+                    cache_creation_input_tokens: saturating_u64(r.get::<_, f64>(37)?),
                     total_cost_micros: saturating_u64(r.get::<_, f64>(5)?),
                     estimated_rows: saturating_u64(r.get::<_, f64>(6)?),
                     streamed_requests: saturating_u64(r.get::<_, f64>(7)?),
@@ -1707,7 +1728,12 @@ fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdo
     // another process (CLI reader vs server writer) can never
     // be half-seen as raw + rollup double-count.
     let groups: Vec<CostGroup> = {
-        let sql = format!("{COST_GROUPS_RAW_SQL} UNION ALL {COST_GROUPS_ROLLUP_SQL}");
+        let cache = has_cache_columns(conn);
+        let sql = format!(
+            "{} UNION ALL {}",
+            cost_groups_raw_sql(cache),
+            cost_groups_rollup_sql(cache)
+        );
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1724,6 +1750,8 @@ fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdo
                     estimated_rows: saturating_u64(r.get::<_, f64>(7)?),
                     unpriced_rows: saturating_u64(r.get::<_, f64>(8)?),
                     priced_cost_micros: saturating_u64(r.get::<_, f64>(9)?),
+                    cache_read_input_tokens: saturating_u64(r.get::<_, f64>(10)?),
+                    cache_creation_input_tokens: saturating_u64(r.get::<_, f64>(11)?),
                 })
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -1767,27 +1795,61 @@ fn aliases_conn(conn: &rusqlite::Connection) -> BackendResult<HashMap<String, St
     Ok(out)
 }
 
+/// Whether both `usage` and `usage_rollup` carry the version-3
+/// prompt-cache columns. The writable store migrates at open, so
+/// this is only false for a pre-version-3 database opened
+/// read-only; the shared aggregate queries then sum literal zeros
+/// for the cache shares (that database recorded none) instead of
+/// failing on a missing column.
+fn has_cache_columns(conn: &rusqlite::Connection) -> bool {
+    ["usage", "usage_rollup"].iter().all(|table| {
+        table_columns(conn, table).is_ok_and(|columns| {
+            ["cache_read_input_tokens", "cache_creation_input_tokens"]
+                .iter()
+                .all(|col| columns.iter().any(|c| c.name == *col))
+        })
+    })
+}
+
 /// Aggregate counters (rollup sums + raw sums, so identical
 /// before and after a retention prune). Status 499 (client
 /// disconnected mid-stream) is excluded from `failed`
 /// everywhere it is summed: the client hanging up is not a
 /// provider failure.
 fn totals_conn(conn: &rusqlite::Connection) -> BackendResult<Totals> {
+    // Cache sums append after the established columns; a
+    // pre-version-3 database opened read-only (never migrated)
+    // sums literal zeros instead of failing on the missing
+    // columns — it recorded no cache tokens.
+    let (usage_read, usage_creation, rollup_read, rollup_creation) = if has_cache_columns(conn) {
+        (
+            "COALESCE(total(cache_read_input_tokens), 0)",
+            "COALESCE(total(cache_creation_input_tokens), 0)",
+            "COALESCE(total(cache_read_input_tokens), 0)",
+            "COALESCE(total(cache_creation_input_tokens), 0)",
+        )
+    } else {
+        ("0", "0", "0", "0")
+    };
     let mut stmt = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT COALESCE(total(requests), 0),
                     COALESCE(total(succeeded), 0),
                     COALESCE(total(failed), 0),
                     COALESCE(total(prompt_tokens), 0),
                     COALESCE(total(completion_tokens), 0),
-                    COALESCE(total(estimated_sum), 0)
+                    COALESCE(total(estimated_sum), 0),
+                    COALESCE(total(cache_read_input_tokens), 0),
+                    COALESCE(total(cache_creation_input_tokens), 0)
              FROM (
                 SELECT COUNT(*) AS requests,
                        COALESCE(total(status BETWEEN 200 AND 299), 0) AS succeeded,
                        COALESCE(total(status >= 400 AND status != 499), 0) AS failed,
                        COALESCE(total(prompt_tokens), 0) AS prompt_tokens,
                        COALESCE(total(completion_tokens), 0) AS completion_tokens,
-                       COALESCE(total(usage_estimated), 0) AS estimated_sum
+                       COALESCE(total(usage_estimated), 0) AS estimated_sum,
+                       {usage_read} AS cache_read_input_tokens,
+                       {usage_creation} AS cache_creation_input_tokens
                 FROM usage
                 UNION ALL
                 SELECT COALESCE(total(requests), 0),
@@ -1795,10 +1857,12 @@ fn totals_conn(conn: &rusqlite::Connection) -> BackendResult<Totals> {
                        COALESCE(total(failed), 0),
                        COALESCE(total(prompt_tokens), 0),
                        COALESCE(total(completion_tokens), 0),
-                       COALESCE(total(estimated_sum), 0)
+                       COALESCE(total(estimated_sum), 0),
+                       {rollup_read},
+                       {rollup_creation}
                 FROM usage_rollup
-             )",
-        )
+             )"
+        ))
         .map_err(|e| BackendError::Query(e.to_string()))?;
     stmt.query_row([], |r| {
         Ok(Totals {
@@ -1808,6 +1872,8 @@ fn totals_conn(conn: &rusqlite::Connection) -> BackendResult<Totals> {
             prompt_tokens: saturating_u64(r.get::<_, f64>(3)?),
             completion_tokens: saturating_u64(r.get::<_, f64>(4)?),
             estimated_usage_rows: saturating_u64(r.get::<_, f64>(5)?),
+            cache_read_input_tokens: saturating_u64(r.get::<_, f64>(6)?),
+            cache_creation_input_tokens: saturating_u64(r.get::<_, f64>(7)?),
         })
     })
     .map_err(|e| BackendError::Query(e.to_string()))
@@ -2226,7 +2292,8 @@ impl UsageStore for SqliteStore {
                 "SELECT id, ts, requested_model, served_model, provider, combo,
                         status, streamed, prompt_tokens, completion_tokens,
                         usage_estimated, latency_ms, failovers, cost_micros, role, cached,
-                        error_code, unpriced
+                        error_code, unpriced, cache_read_input_tokens,
+                        cache_creation_input_tokens
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
@@ -2598,13 +2665,20 @@ impl StorageBackend for SqliteStore {
         {
             let conn = self.conn.lock();
             conn.execute(
-                "INSERT INTO rates (model, prompt_micros, completion_micros) VALUES (?1, ?2, ?3)
+                "INSERT INTO rates (model, prompt_micros, completion_micros,
+                                    cache_read_micros, cache_creation_micros)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(model) DO UPDATE SET
-                    prompt_micros = ?2, completion_micros = ?3",
+                    prompt_micros = ?2, completion_micros = ?3,
+                    cache_read_micros = ?4, cache_creation_micros = ?5",
                 rusqlite::params![
                     model,
                     saturating_i64(rates.prompt_micros),
-                    saturating_i64(rates.completion_micros)
+                    saturating_i64(rates.completion_micros),
+                    // NULL = unstated (multiplier pricing); an
+                    // explicit 0 persists as a stated free cache.
+                    rates.cache_read_micros.map(saturating_i64),
+                    rates.cache_creation_micros.map(saturating_i64)
                 ],
             )
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -2865,7 +2939,10 @@ fn frontier_rates() -> &'static HashMap<String, Rates> {
 /// scans the table.
 fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<String, Rates>> {
     let mut stmt = conn
-        .prepare("SELECT model, prompt_micros, completion_micros FROM rates")
+        .prepare(
+            "SELECT model, prompt_micros, completion_micros,
+                    cache_read_micros, cache_creation_micros FROM rates",
+        )
         .map_err(|e| BackendError::Query(e.to_string()))?;
     let rows = stmt
         .query_map([], |r| {
@@ -2873,12 +2950,15 @@ fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<St
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
             ))
         })
         .map_err(|e| BackendError::Query(e.to_string()))?;
     let mut out = HashMap::new();
     for row in rows {
-        let (model, p, c) = row.map_err(|e| BackendError::Query(e.to_string()))?;
+        let (model, p, c, cache_read, cache_creation) =
+            row.map_err(|e| BackendError::Query(e.to_string()))?;
         // A row written before the rate ceiling existed can hold a
         // negative value (a u64 rate that wrapped through the i64
         // column) or one above the ceiling. Reading it back with a
@@ -2895,11 +2975,21 @@ fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<St
                 v as u64
             }
         };
+        // NULL cache rates (every row written before they
+        // existed, and any rate set without them) stay unstated —
+        // multiplier pricing — while a stated side clamps exactly
+        // like the prompt/completion sides.
         let rates = Rates {
             prompt_micros: clamp_side(p),
             completion_micros: clamp_side(c),
+            cache_read_micros: cache_read.map(clamp_side),
+            cache_creation_micros: cache_creation.map(clamp_side),
         };
-        if rates.prompt_micros as i64 != p || rates.completion_micros as i64 != c {
+        if rates.prompt_micros as i64 != p
+            || rates.completion_micros as i64 != c
+            || rates.cache_read_micros.map(|v| v as i64) != cache_read
+            || rates.cache_creation_micros.map(|v| v as i64) != cache_creation
+        {
             tracing::warn!(
                 model = %model,
                 stored_prompt_micros = p,
@@ -2933,11 +3023,27 @@ struct CostGroup {
     /// every line, so a corrupt negative-cost row can neither
     /// cancel real spend nor make lines disagree with the total.
     priced_cost_micros: u64,
+    /// Cache-read / cache-creation subsets of `prompt_tokens`.
+    cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
 }
 
 /// Raw cost groups. Positional `GROUP BY` so the coalesced
-/// combo/role expressions group NULL and `''` together.
-const COST_GROUPS_RAW_SQL: &str = "SELECT provider, served_model,
+/// combo/role expressions group NULL and `''` together. Cache
+/// sums append after the established columns; `cache` is false
+/// only for a pre-version-3 database opened read-only, which
+/// recorded no cache tokens and sums literal zeros.
+fn cost_groups_raw_sql(cache: bool) -> String {
+    let (read, creation) = if cache {
+        (
+            "COALESCE(total(cache_read_input_tokens), 0)",
+            "COALESCE(total(cache_creation_input_tokens), 0)",
+        )
+    } else {
+        ("0", "0")
+    };
+    format!(
+        "SELECT provider, served_model,
         COALESCE(combo, ''), COALESCE(role, ''),
         COALESCE(total(status BETWEEN 200 AND 299), 0),
         COALESCE(total(prompt_tokens), 0),
@@ -2945,18 +3051,34 @@ const COST_GROUPS_RAW_SQL: &str = "SELECT provider, served_model,
         COALESCE(total(usage_estimated != 0), 0),
         COALESCE(total(unpriced != 0), 0),
         COALESCE(total(CASE WHEN cost_micros > 0
-                          THEN cost_micros ELSE 0 END), 0)
- FROM usage GROUP BY 1, 2, 3, 4";
+                          THEN cost_micros ELSE 0 END), 0),
+        {read}, {creation}
+ FROM usage GROUP BY 1, 2, 3, 4"
+    )
+}
 
 /// The same grouping over the folded rollup days.
-const COST_GROUPS_ROLLUP_SQL: &str = "SELECT provider, served_model, combo, role,
+fn cost_groups_rollup_sql(cache: bool) -> String {
+    let (read, creation) = if cache {
+        (
+            "COALESCE(total(cache_read_input_tokens), 0)",
+            "COALESCE(total(cache_creation_input_tokens), 0)",
+        )
+    } else {
+        ("0", "0")
+    };
+    format!(
+        "SELECT provider, served_model, combo, role,
         COALESCE(total(succeeded), 0),
         COALESCE(total(prompt_tokens), 0),
         COALESCE(total(completion_tokens), 0),
         COALESCE(total(estimated_rows), 0),
         COALESCE(total(unpriced_rows), 0),
-        COALESCE(total(priced_cost_micros), 0)
- FROM usage_rollup GROUP BY 1, 2, 3, 4";
+        COALESCE(total(priced_cost_micros), 0),
+        {read}, {creation}
+ FROM usage_rollup GROUP BY 1, 2, 3, 4"
+    )
+}
 
 fn accumulate_group(map: &mut BTreeMap<String, CostLine>, key: &str, group: &CostGroup) {
     let line = map.entry(key.to_string()).or_insert_with(|| CostLine {
@@ -2966,6 +3088,12 @@ fn accumulate_group(map: &mut BTreeMap<String, CostLine>, key: &str, group: &Cos
     line.requests = saturating_add_capped(line.requests, group.counted_requests);
     line.prompt_tokens = saturating_add_capped(line.prompt_tokens, group.prompt_tokens);
     line.completion_tokens = saturating_add_capped(line.completion_tokens, group.completion_tokens);
+    line.cache_read_input_tokens =
+        saturating_add_capped(line.cache_read_input_tokens, group.cache_read_input_tokens);
+    line.cache_creation_input_tokens = saturating_add_capped(
+        line.cache_creation_input_tokens,
+        group.cache_creation_input_tokens,
+    );
     line.cost_micros = saturating_add_capped(line.cost_micros, group.priced_cost_micros);
     line.estimated_rows = saturating_add_capped(line.estimated_rows, group.estimated_rows);
 }
@@ -3062,8 +3190,21 @@ fn model_aggregates_sql() -> String {
 /// Column order is the contract `usage_metrics` reads:
 /// requests, succeeded, failed, prompt, completion, cost,
 /// estimated_sum, streamed_sum, failovers, latency_sum,
-/// raw_requests, rollup_requests, then the 24 histogram buckets.
-fn usage_metrics_sql() -> String {
+/// raw_requests, rollup_requests, then the 24 histogram buckets,
+/// then the cache-read / cache-creation sums. `cache` is false
+/// only for a pre-version-3 database opened read-only, which
+/// recorded no cache tokens and sums literal zeros.
+fn usage_metrics_sql(cache: bool) -> String {
+    let (raw_read, raw_creation, rollup_read, rollup_creation) = if cache {
+        (
+            "COALESCE(total(cache_read_input_tokens), 0)",
+            "COALESCE(total(cache_creation_input_tokens), 0)",
+            "COALESCE(total(cache_read_input_tokens), 0)",
+            "COALESCE(total(cache_creation_input_tokens), 0)",
+        )
+    } else {
+        ("0", "0", "0", "0")
+    };
     let raw_hist = latency_hist_raw_exprs()
         .iter()
         .enumerate()
@@ -3085,7 +3226,9 @@ fn usage_metrics_sql() -> String {
                 COALESCE(total(estimated_sum), 0), COALESCE(total(streamed_sum), 0),
                 COALESCE(total(failovers), 0), COALESCE(total(latency_sum_ms), 0),
                 COALESCE(total(raw_requests), 0), COALESCE(total(rollup_requests), 0),
-                {outer_hist}
+                {outer_hist},
+                COALESCE(total(cache_read_input_tokens), 0),
+                COALESCE(total(cache_creation_input_tokens), 0)
          FROM (
             SELECT COUNT(*) AS requests,
                    COALESCE(total(status BETWEEN 200 AND 299), 0) AS succeeded,
@@ -3100,7 +3243,9 @@ fn usage_metrics_sql() -> String {
                    COALESCE(total(MAX(latency_ms, 0)), 0) AS latency_sum_ms,
                    COUNT(*) AS raw_requests,
                    0 AS rollup_requests,
-                   {raw_hist}
+                   {raw_hist},
+                   {raw_read} AS cache_read_input_tokens,
+                   {raw_creation} AS cache_creation_input_tokens
             FROM usage
             UNION ALL
             SELECT COALESCE(total(requests), 0), COALESCE(total(succeeded), 0),
@@ -3110,7 +3255,9 @@ fn usage_metrics_sql() -> String {
                    COALESCE(total(estimated_sum), 0), COALESCE(total(streamed_sum), 0),
                    COALESCE(total(failovers), 0), COALESCE(total(latency_sum_ms), 0),
                    0, COALESCE(total(requests), 0),
-                   {rollup_hist}
+                   {rollup_hist},
+                   {rollup_read},
+                   {rollup_creation}
             FROM usage_rollup
          )"
     )
@@ -3206,6 +3353,8 @@ fn prune_fold_sql() -> String {
         "failed",
         "prompt_tokens",
         "completion_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
         "cost_micros",
         "priced_cost_micros",
         "estimated_sum",
@@ -3231,6 +3380,8 @@ fn prune_fold_sql() -> String {
         "failed",
         "prompt_tokens",
         "completion_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
         "cost_micros",
         "priced_cost_micros",
         "estimated_sum",
@@ -3255,6 +3406,8 @@ fn prune_fold_sql() -> String {
                    {failed} AS failed,
                    {prompt_tokens} AS prompt_tokens,
                    {completion_tokens} AS completion_tokens,
+                   {cache_read_input_tokens} AS cache_read_input_tokens,
+                   {cache_creation_input_tokens} AS cache_creation_input_tokens,
                    {cost_micros} AS cost_micros,
                    {priced_cost_micros} AS priced_cost_micros,
                    {estimated_sum} AS estimated_sum,
@@ -3303,7 +3456,8 @@ fn prune_fold_sql() -> String {
          )
          INSERT INTO usage_rollup (
             day, provider, served_model, combo, role, requests, succeeded,
-            failed, prompt_tokens, completion_tokens, cost_micros,
+            failed, prompt_tokens, completion_tokens, cache_read_input_tokens,
+            cache_creation_input_tokens, cost_micros,
             priced_cost_micros, estimated_sum, estimated_rows, unpriced_rows,
             streamed_sum, failovers, latency_sum_ms, {hist_cols})
          SELECT day, provider,
@@ -3327,6 +3481,8 @@ fn prune_fold_sql() -> String {
         failed = sat("status >= 400 AND status != 499"),
         prompt_tokens = sat("prompt_tokens"),
         completion_tokens = sat("completion_tokens"),
+        cache_read_input_tokens = sat("cache_read_input_tokens"),
+        cache_creation_input_tokens = sat("cache_creation_input_tokens"),
         cost_micros = sat("cost_micros"),
         priced_cost_micros = sat("CASE WHEN cost_micros > 0 \
                  THEN cost_micros ELSE 0 END"),
@@ -3519,9 +3675,10 @@ fn column_affinity(declared_type: &str) -> &'static str {
 /// at open for *every* table — including `catalog_snapshot`,
 /// whose absence from this list once let an incompatible table
 /// open fine and fail only on snapshot save. `cached` /
-/// `error_code` / `unpriced` are deliberately absent from the
-/// usage list: they are the additive migration below, so an old
-/// table lacking them is repaired, while a table missing a core
+/// `error_code` / `unpriced` and the cache-token columns are
+/// deliberately absent from the usage/rollup/rates lists: they are
+/// the additive migration below, so an old table lacking them is
+/// repaired, while a table missing a core
 /// column, carrying an unknown NOT NULL column with no default,
 /// lacking the primary key the upserts conflict-target, or
 /// declaring a column with the wrong affinity is incompatible
@@ -3646,12 +3803,64 @@ const REQUIRED_TABLES: &[TableSpec] = &[
 
 /// Additive usage columns for databases created before they existed,
 /// with the exact DDL the current schema declares and the affinity
-/// a pre-existing column must have.
-const ADDITIVE_USAGE_COLUMNS: &[(&str, &str, &str)] = &[
-    ("cached", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
-    ("error_code", "TEXT", "TEXT"),
-    ("unpriced", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
+/// a pre-existing column must have. Cache-token columns default to
+/// 0 (old rows recorded none); explicit cache rates are nullable,
+/// NULL meaning unstated (multiplier pricing), so an old rates row
+/// keeps pricing exactly as it did, plus the cache multipliers.
+/// One additive column: (name, DDL, required affinity).
+type AdditiveColumn = (&'static str, &'static str, &'static str);
+
+const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
+    (
+        "usage",
+        &[
+            ("cached", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
+            ("error_code", "TEXT", "TEXT"),
+            ("unpriced", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
+            (
+                "cache_read_input_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+                "INTEGER",
+            ),
+            (
+                "cache_creation_input_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+                "INTEGER",
+            ),
+        ],
+    ),
+    (
+        "usage_rollup",
+        &[
+            (
+                "cache_read_input_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+                "INTEGER",
+            ),
+            (
+                "cache_creation_input_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+                "INTEGER",
+            ),
+        ],
+    ),
+    (
+        "rates",
+        &[
+            ("cache_read_micros", "INTEGER", "INTEGER"),
+            ("cache_creation_micros", "INTEGER", "INTEGER"),
+        ],
+    ),
 ];
+
+/// The additive columns for one table (empty for tables with none).
+fn additive_columns(table: &str) -> &'static [AdditiveColumn] {
+    ADDITIVE_COLUMNS
+        .iter()
+        .find(|(name, _)| *name == table)
+        .map(|(_, columns)| *columns)
+        .unwrap_or(&[])
+}
 
 /// Validate the existing schema and run the one-time additive
 /// migration, stamping `PRAGMA user_version` when it completes.
@@ -3803,15 +4012,13 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
             )));
         }
         // Affinity of every required column (and of the additive
-        // usage columns when they already exist).
+        // columns when they already exist).
         let mut expected: Vec<(&str, &str)> = spec.columns.to_vec();
-        if table == "usage" {
-            expected.extend(
-                ADDITIVE_USAGE_COLUMNS
-                    .iter()
-                    .map(|(col, _, affinity)| (*col, *affinity)),
-            );
-        }
+        expected.extend(
+            additive_columns(table)
+                .iter()
+                .map(|(col, _, affinity)| (*col, *affinity)),
+        );
         for (col, affinity) in &expected {
             if let Some(found) = columns.iter().find(|c| c.name == *col) {
                 let actual = column_affinity(&found.declared_type);
@@ -3856,10 +4063,9 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
         // just usage.
         let known = |name: &str| {
             spec.columns.iter().any(|(col, _)| *col == name)
-                || (table == "usage"
-                    && ADDITIVE_USAGE_COLUMNS
-                        .iter()
-                        .any(|(col, _, _)| *col == name))
+                || additive_columns(table)
+                    .iter()
+                    .any(|(col, _, _)| *col == name)
         };
         for col in &columns {
             if !known(&col.name) && col.not_null && !col.has_default && !col.primary_key {
@@ -3873,18 +4079,20 @@ fn migrate_schema(conn: &rusqlite::Connection) -> BackendResult<()> {
         }
     }
 
-    let usage_columns = table_columns(conn, "usage")?;
-    for (col, ddl, _) in ADDITIVE_USAGE_COLUMNS {
-        if usage_columns.iter().any(|c| c.name == *col) {
-            continue;
-        }
-        match conn.execute(&format!("ALTER TABLE usage ADD COLUMN {col} {ddl}"), []) {
-            Ok(_) => {}
-            // A concurrent opener added it between the check and the
-            // ALTER: the column exists, which is all we need. Every
-            // other failure is real and propagates.
-            Err(e) if e.to_string().contains("duplicate column") => {}
-            Err(e) => return Err(BackendError::Query(e.to_string())),
+    for (table, columns) in ADDITIVE_COLUMNS {
+        let existing = table_columns(conn, table)?;
+        for (col, ddl, _) in *columns {
+            if existing.iter().any(|c| c.name == *col) {
+                continue;
+            }
+            match conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), []) {
+                Ok(_) => {}
+                // A concurrent opener added it between the check and
+                // the ALTER: the column exists, which is all we
+                // need. Every other failure is real and propagates.
+                Err(e) if e.to_string().contains("duplicate column") => {}
+                Err(e) => return Err(BackendError::Query(e.to_string())),
+            }
         }
     }
 
@@ -3961,8 +4169,9 @@ fn write_usage(
     c.execute(
         "INSERT INTO usage (ts, requested_model, served_model, provider, combo, status,
                             streamed, prompt_tokens, completion_tokens, usage_estimated,
-                            latency_ms, failovers, cost_micros, role, cached, error_code, unpriced)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                            latency_ms, failovers, cost_micros, role, cached, error_code, unpriced,
+                            cache_read_input_tokens, cache_creation_input_tokens)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -3981,6 +4190,8 @@ fn write_usage(
             record.cached as i64,
             record.error_code,
             record.unpriced as i64,
+            record.cache_read_input_tokens as i64,
+            record.cache_creation_input_tokens as i64,
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -4011,6 +4222,9 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
         cached: r.get::<_, i64>(15).unwrap_or(0) != 0,
         error_code: r.get(16).ok().flatten(),
         unpriced: r.get::<_, i64>(17).unwrap_or(0) != 0,
+        cache_read_input_tokens: r.get::<_, i64>(18).unwrap_or(0).clamp(0, u32::MAX as i64) as u32,
+        cache_creation_input_tokens: r.get::<_, i64>(19).unwrap_or(0).clamp(0, u32::MAX as i64)
+            as u32,
     };
     Ok(StoredUsage {
         id: r.get(0)?,
@@ -4379,6 +4593,7 @@ mod tests {
         Rates {
             prompt_micros,
             completion_micros: 0,
+            ..Default::default()
         }
     }
 
@@ -4425,6 +4640,7 @@ mod tests {
                 Rates {
                     prompt_micros: u64::MAX,
                     completion_micros: 0,
+                    ..Default::default()
                 },
             )
             .await
@@ -4457,6 +4673,7 @@ mod tests {
             Rates {
                 prompt_micros: u64::MAX,
                 completion_micros: MAX_RATE_MICROS + 5,
+                ..Default::default()
             },
         )]));
         let declared = store.declared_rates_snapshot();
@@ -4651,6 +4868,259 @@ mod tests {
             0,
             "a stated zero price is known-free, not unknown"
         );
+    }
+
+    #[tokio::test]
+    async fn cache_heavy_record_prices_at_cache_rates_and_feeds_budget() {
+        // Regression (audit): core Usage carried cache tokens but
+        // the record/rates could not, so price() charged the full
+        // prompt rate on every prompt token — a cache-heavy
+        // request overstated input spend up to ~10x and tripped
+        // the daily budget early. A declared `price_micros` (no
+        // cache split on the wire) prices reads at 0.1x and
+        // creations at 1.25x the prompt rate.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.set_declared_rates(HashMap::from([("paid/m".to_string(), rate(3_000_000))]));
+        let mut rec = priced_record("paid", "paid/m");
+        rec.cache_read_input_tokens = 900_000;
+        rec.ts = now_secs();
+        let cost = store.record_usage(&rec).await.unwrap();
+        assert_eq!(cost, 570_000, "100k full-rate + 900k at 0.1x, not $3.00");
+        store.flush().await.unwrap();
+        // The budget gate reads the corrected spend.
+        assert_eq!(store.get_spend_micros_since(0).await.unwrap(), 570_000);
+        // Cache tokens persist on the row and in every aggregate.
+        let row = &store.recent(1).unwrap()[0].record;
+        assert_eq!(row.cache_read_input_tokens, 900_000);
+        assert_eq!(row.cache_creation_input_tokens, 0);
+        let totals = store.totals().unwrap();
+        assert_eq!(totals.cache_read_input_tokens, 900_000);
+        let metrics = store.get_usage_metrics().await.unwrap();
+        assert_eq!(metrics.cache_read_input_tokens, 900_000);
+        assert_eq!(metrics.total_cost_micros, 570_000);
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(
+            breakdown.by_model["paid/m"].cache_read_input_tokens,
+            900_000
+        );
+        assert_eq!(breakdown.total_micros, 570_000);
+    }
+
+    #[tokio::test]
+    async fn explicit_cache_rates_persist_and_price() {
+        // A persisted operator rate may state cache rates; they
+        // survive a reopen (NULL would mean unstated/multiplier)
+        // and an explicit 0 states free creations.
+        let (path, dir) = temp_db("cache-rates");
+        let stated = Rates {
+            prompt_micros: 3_000_000,
+            completion_micros: 0,
+            cache_read_micros: Some(100_000),
+            cache_creation_micros: Some(0),
+        };
+        let mut rec = priced_record("paid", "paid/m");
+        rec.cache_read_input_tokens = 400_000;
+        rec.cache_creation_input_tokens = 100_000;
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.set_rate("paid/m", stated).await.unwrap();
+            assert_eq!(store.record_usage(&rec).await.unwrap(), 1_540_000);
+            store.flush().await.unwrap();
+        }
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(reopened.get_rates().await.unwrap()["paid/m"], stated);
+        assert_eq!(reopened.record_usage(&rec).await.unwrap(), 1_540_000);
+        // Re-setting without cache rates clears them back to
+        // unstated (multiplier pricing), never stale explicit ones.
+        reopened.set_rate("paid/m", rate(3_000_000)).await.unwrap();
+        let cleared = reopened.get_rates().await.unwrap()["paid/m"];
+        assert_eq!(cleared.cache_read_micros, None);
+        assert_eq!(cleared.cache_creation_micros, None);
+        assert_eq!(
+            reopened.record_usage(&rec).await.unwrap(),
+            1_500_000 + 120_000 + 375_000,
+            "multipliers apply again once unstated"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn v2_database_migrates_cache_columns_additively() {
+        // Golden v2 fixture: usage/rollup/rates as version 2 left
+        // them (no cache columns), user_version=2, one usage row,
+        // one rollup row, one persisted rate. Read-only open must
+        // keep working pre-migration (cache sums read as the zero
+        // that database recorded); writable open adds the columns,
+        // old rows read 0 / unstated, and new cache traffic prices
+        // at the multipliers under the old persisted rate.
+        let (path, dir) = temp_db("v2-to-v3");
+        raw_fixture(
+            &path,
+            "CREATE TABLE providers (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE combos (name TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE aliases (alias TEXT PRIMARY KEY, target TEXT NOT NULL);
+             CREATE TABLE proxies (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE rates (
+                model TEXT PRIMARY KEY,
+                prompt_micros INTEGER NOT NULL DEFAULT 0,
+                completion_micros INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL, requested_model TEXT NOT NULL,
+                served_model TEXT NOT NULL, provider TEXT NOT NULL,
+                combo TEXT, status INTEGER NOT NULL, streamed INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                usage_estimated INTEGER NOT NULL, latency_ms INTEGER NOT NULL,
+                failovers INTEGER NOT NULL, cost_micros INTEGER NOT NULL DEFAULT 0,
+                role TEXT, cached INTEGER NOT NULL DEFAULT 0,
+                error_code TEXT, unpriced INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE usage_rollup (
+                day INTEGER NOT NULL, provider TEXT NOT NULL,
+                served_model TEXT NOT NULL,
+                combo TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
+                requests INTEGER NOT NULL DEFAULT 0,
+                succeeded INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_micros INTEGER NOT NULL DEFAULT 0,
+                priced_cost_micros INTEGER NOT NULL DEFAULT 0,
+                estimated_sum INTEGER NOT NULL DEFAULT 0,
+                estimated_rows INTEGER NOT NULL DEFAULT 0,
+                unpriced_rows INTEGER NOT NULL DEFAULT 0,
+                streamed_sum INTEGER NOT NULL DEFAULT 0,
+                failovers INTEGER NOT NULL DEFAULT 0,
+                latency_sum_ms INTEGER NOT NULL DEFAULT 0,
+                h0 INTEGER NOT NULL DEFAULT 0, h1 INTEGER NOT NULL DEFAULT 0,
+                h2 INTEGER NOT NULL DEFAULT 0, h3 INTEGER NOT NULL DEFAULT 0,
+                h4 INTEGER NOT NULL DEFAULT 0, h5 INTEGER NOT NULL DEFAULT 0,
+                h6 INTEGER NOT NULL DEFAULT 0, h7 INTEGER NOT NULL DEFAULT 0,
+                h8 INTEGER NOT NULL DEFAULT 0, h9 INTEGER NOT NULL DEFAULT 0,
+                h10 INTEGER NOT NULL DEFAULT 0, h11 INTEGER NOT NULL DEFAULT 0,
+                h12 INTEGER NOT NULL DEFAULT 0, h13 INTEGER NOT NULL DEFAULT 0,
+                h14 INTEGER NOT NULL DEFAULT 0, h15 INTEGER NOT NULL DEFAULT 0,
+                h16 INTEGER NOT NULL DEFAULT 0, h17 INTEGER NOT NULL DEFAULT 0,
+                h18 INTEGER NOT NULL DEFAULT 0, h19 INTEGER NOT NULL DEFAULT 0,
+                h20 INTEGER NOT NULL DEFAULT 0, h21 INTEGER NOT NULL DEFAULT 0,
+                h22 INTEGER NOT NULL DEFAULT 0, h23 INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day, provider, served_model, combo, role)
+             );
+             INSERT INTO rates VALUES ('paid/m', 3000000, 0);
+             INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                streamed, prompt_tokens, completion_tokens, usage_estimated,
+                latency_ms, failovers, cost_micros)
+             VALUES (1700000001, 'paid/m', 'paid/m', 'paid', 200, 0, 10, 5, 0, 42, 0, 500);
+             INSERT INTO usage_rollup (day, provider, served_model, requests,
+                succeeded, prompt_tokens, completion_tokens, cost_micros,
+                priced_cost_micros)
+             VALUES (1699920000, 'paid', 'paid/m', 2, 2, 20, 10, 1000, 1000);
+             PRAGMA user_version = 2;",
+        );
+        // Read-only first: no migration, no missing-column failure.
+        let readonly = open_readonly(&path).unwrap();
+        let totals = readonly.totals().unwrap();
+        assert_eq!(totals.requests, 3);
+        assert_eq!(totals.cache_read_input_tokens, 0);
+        assert_eq!(readonly.usage_metrics().unwrap().cache_read_input_tokens, 0);
+        assert_eq!(
+            readonly.cost_breakdown().unwrap().by_model["paid/m"].cache_read_input_tokens,
+            0
+        );
+        drop(readonly);
+
+        let store = SqliteStore::open(&path).await.unwrap();
+        let version: i64 = store
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let old = &store.recent(1).unwrap()[0].record;
+        assert_eq!(old.cache_read_input_tokens, 0, "old rows read zero");
+        assert_eq!(old.cache_creation_input_tokens, 0);
+        let totals = store.totals().unwrap();
+        assert_eq!((totals.requests, totals.prompt_tokens), (3, 30));
+        assert_eq!(totals.cache_read_input_tokens, 0);
+        // The pre-existing persisted rate loads unstated and
+        // prices cache tokens at the multipliers.
+        let loaded = store.get_rates().await.unwrap()["paid/m"];
+        assert_eq!(loaded.cache_read_micros, None);
+        assert_eq!(loaded.cache_creation_micros, None);
+        let mut rec = priced_record("paid", "paid/m");
+        rec.cache_read_input_tokens = 900_000;
+        assert_eq!(store.record_usage(&rec).await.unwrap(), 570_000);
+        store.flush().await.unwrap();
+        assert_eq!(store.totals().unwrap().cache_read_input_tokens, 900_000);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn rollup_fold_preserves_cache_token_totals() {
+        // Cache sums fold into the rollup with the other token
+        // sums: totals/metrics/breakdown are identical before and
+        // after the retention prune deletes the raw row.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let day = 86_400i64;
+        {
+            let conn = store.conn.lock();
+            // One expired cache-heavy row, then enough fresh rows
+            // to push it out of the keep-newest window.
+            conn.execute(
+                "INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros,
+                    cache_read_input_tokens, cache_creation_input_tokens)
+                 VALUES (?1, 'paid/m', 'paid/m', 'paid', 200, 0, 1000000, 0, 0, 42, 0,
+                         570000, 900000, 50000)",
+                [now - 100 * day],
+            )
+            .unwrap();
+            conn.execute(
+                "WITH RECURSIVE seq(n) AS (
+                    SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000
+                 )
+                 INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros)
+                 SELECT ?1, 'paid/m', 'paid/m', 'paid', 200, 0, 10, 5, 0, 42, 0, 100
+                 FROM seq",
+                [now],
+            )
+            .unwrap();
+        }
+        let totals_before = store.totals().unwrap();
+        assert_eq!(totals_before.cache_read_input_tokens, 900_000);
+        assert_eq!(totals_before.cache_creation_input_tokens, 50_000);
+        let metrics_before = store.get_usage_metrics().await.unwrap();
+        let breakdown_before = store.get_cost_breakdown().await.unwrap();
+
+        store.set_usage_retention_days(Some(90));
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 1);
+
+        let totals_after = store.totals().unwrap();
+        assert_eq!(totals_after.requests, totals_before.requests);
+        assert_eq!(totals_after.prompt_tokens, totals_before.prompt_tokens);
+        assert_eq!(totals_after.cache_read_input_tokens, 900_000);
+        assert_eq!(totals_after.cache_creation_input_tokens, 50_000);
+        let metrics_after = store.get_usage_metrics().await.unwrap();
+        assert_eq!(metrics_after.cache_read_input_tokens, 900_000);
+        assert_eq!(metrics_after.cache_creation_input_tokens, 50_000);
+        assert_eq!(
+            metrics_after.total_cost_micros,
+            metrics_before.total_cost_micros
+        );
+        let breakdown_after = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(
+            breakdown_after.by_model["paid/m"].cache_read_input_tokens,
+            breakdown_before.by_model["paid/m"].cache_read_input_tokens
+        );
+        assert_eq!(breakdown_after.total_micros, breakdown_before.total_micros);
     }
 
     #[tokio::test]
@@ -5483,6 +5953,7 @@ mod tests {
             Rates {
                 prompt_micros: 0,
                 completion_micros: 0,
+                ..Default::default()
             },
         )]));
         store.record_usage(&record("p/m1")).await.unwrap();
@@ -5582,13 +6053,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_database_migrates_to_v2_additively() {
+    async fn v1_database_migrates_additively() {
         // Golden v1 fixture (batch 4b): schema as batch 4a left it
         // — user_version=1, additive columns present, the four old
         // usage indexes, a priced row and a stated-free row
         // (tokens, zero cost, exact unpriced=0). Opening must add
         // the empty rollup, drop the unused indexes, create the
-        // covering index, stamp version 2, keep every row, and NOT
+        // covering index, stamp the current version, keep every
+        // row, and NOT
         // re-run the v1 unpriced backfill over the stated-free row.
         let (path, dir) = temp_db("v1-to-v2");
         raw_fixture(
@@ -5632,7 +6104,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, SCHEMA_VERSION);
         let mut stmt = conn
             .prepare(
                 "SELECT name FROM sqlite_master
@@ -6571,6 +7043,7 @@ mod tests {
                 Rates {
                     prompt_micros: 1_000_000,
                     completion_micros: 1_000_000,
+                    ..Default::default()
                 },
             )
             .await
@@ -6607,6 +7080,7 @@ mod tests {
                 Rates {
                     prompt_micros: 1_000_000,
                     completion_micros: 1_000_000,
+                    ..Default::default()
                 },
             )
             .await
@@ -6809,6 +7283,7 @@ mod tests {
                 Rates {
                     prompt_micros: 1_000_000,
                     completion_micros: 1_000_000,
+                    ..Default::default()
                 },
             )
             .await

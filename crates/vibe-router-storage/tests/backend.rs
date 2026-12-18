@@ -100,6 +100,7 @@ async fn contract_suite<B: StorageBackend>(b: &B) {
         Rates {
             prompt_micros: 1_000_000,
             completion_micros: 2_000_000,
+            ..Default::default()
         },
     )
     .await
@@ -318,6 +319,7 @@ async fn get_rates_returns_only_persisted_rates() {
         Rates {
             prompt_micros: 0,
             completion_micros: 0,
+            ..Default::default()
         },
     )
     .await

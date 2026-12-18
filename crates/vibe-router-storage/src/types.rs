@@ -203,6 +203,23 @@ pub struct UsageRecord {
     pub streamed: bool,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// Prompt tokens served from a prompt cache, as reported upstream
+    /// (Anthropic `cache_read_input_tokens`, OpenAI
+    /// `prompt_tokens_details.cached_tokens`). A *subset* of
+    /// `prompt_tokens`: the canonical prompt total already includes
+    /// cache reads and creations (Anthropic translation adds them to
+    /// `input_tokens`; OpenAI `prompt_tokens` includes cached tokens),
+    /// so pricing subtracts them from the full-rate share instead of
+    /// adding them on top. Zero when unreported — never estimated.
+    /// `#[serde(default)]` keeps rows/snapshots written before this
+    /// field existed readable as zero.
+    #[serde(default)]
+    pub cache_read_input_tokens: u32,
+    /// Prompt tokens spent writing to a prompt cache, as reported
+    /// upstream (Anthropic `cache_creation_input_tokens`). Also a
+    /// subset of `prompt_tokens`; see `cache_read_input_tokens`.
+    #[serde(default)]
+    pub cache_creation_input_tokens: u32,
     /// True when token counts were estimated rather than reported upstream.
     /// This flag is what keeps an estimate from masquerading as a report.
     #[serde(default)]
@@ -277,6 +294,8 @@ impl Default for UsageRecord {
             streamed: false,
             prompt_tokens: 0,
             completion_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
             usage_estimated: false,
             latency: Duration::ZERO,
             failovers: 0,
@@ -321,6 +340,14 @@ pub struct UsageMetricsSummary {
     pub failed: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Cache-read / cache-creation subsets of `prompt_tokens`,
+    /// summed over raw rows plus the rollup. `#[serde(default)]`
+    /// keeps summaries serialized before these fields existed
+    /// readable as zero.
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
     pub total_cost_micros: u64,
     /// Rows whose tokens were estimated, not reported.
     pub estimated_rows: u64,
@@ -376,6 +403,11 @@ pub struct CostLine {
     pub requests: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Cache-read / cache-creation subsets of `prompt_tokens`.
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
     pub cost_micros: u64,
     /// Rows in this line whose tokens were estimated.
     pub estimated_rows: u64,
@@ -440,12 +472,34 @@ pub struct CatalogSnapshot {
 /// a cost that wrapped negative through the SQLite `i64` column,
 /// the daily-spend sum clamped to 0, and the budget gate stopped
 /// tripping — a rate edit silently disabling the spend cap.
+///
+/// Prompt-cache tokens price separately from the rest of the
+/// prompt: cache reads and cache creations are subsets of the
+/// prompt total (see [`UsageRecord::cache_read_input_tokens`]),
+/// and charging them the full prompt rate overstates cache-heavy
+/// spend by up to ~10x on the input side. The cache rates are
+/// optional: when unstated (`None` — every declared `price_micros`,
+/// whose wire shape stays `{prompt, completion}`, and every
+/// persisted rate written before cache rates existed), pricing
+/// applies the Anthropic convention of 0.1x the prompt rate for a
+/// cache read and 1.25x for a cache creation. An explicitly stated
+/// cache rate (including an explicit 0) is honored as stated.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rates {
-    /// Micro-dollars per 1M prompt tokens.
+    /// Micro-dollars per 1M prompt tokens (the non-cache share).
     pub prompt_micros: u64,
     /// Micro-dollars per 1M completion tokens.
     pub completion_micros: u64,
+    /// Micro-dollars per 1M cache-read prompt tokens, when stated.
+    /// `None` prices reads at 0.1x `prompt_micros`. Skipped in
+    /// serialization when unstated, so the serialized shape of a
+    /// rate without cache pricing is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_micros: Option<u64>,
+    /// Micro-dollars per 1M cache-creation prompt tokens, when
+    /// stated. `None` prices creations at 1.25x `prompt_micros`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_micros: Option<u64>,
 }
 
 /// Ceiling for one side of a [`Rates`] pair, in micro-dollars per
@@ -466,9 +520,12 @@ impl Rates {
     /// the API/CLI/storage error surfaces that share it.
     pub fn validate(&self) -> Result<(), String> {
         for (field, value) in [
-            ("prompt_micros", self.prompt_micros),
-            ("completion_micros", self.completion_micros),
+            ("prompt_micros", Some(self.prompt_micros)),
+            ("completion_micros", Some(self.completion_micros)),
+            ("cache_read_micros", self.cache_read_micros),
+            ("cache_creation_micros", self.cache_creation_micros),
         ] {
+            let Some(value) = value else { continue };
             if value > MAX_RATE_MICROS {
                 return Err(format!(
                     "{field} {value} exceeds the maximum rate of {MAX_RATE_MICROS} \
@@ -488,6 +545,8 @@ impl Rates {
         Rates {
             prompt_micros: self.prompt_micros.min(MAX_RATE_MICROS),
             completion_micros: self.completion_micros.min(MAX_RATE_MICROS),
+            cache_read_micros: self.cache_read_micros.map(|v| v.min(MAX_RATE_MICROS)),
+            cache_creation_micros: self.cache_creation_micros.map(|v| v.min(MAX_RATE_MICROS)),
         }
     }
 
@@ -498,11 +557,57 @@ impl Rates {
     /// cost below half a micro still rounds to 0 — integer micros
     /// cannot represent it, and the row is priced, not unpriced.
     pub fn cost_micros(&self, prompt_tokens: u32, completion_tokens: u32) -> u64 {
-        // Work in u128: `tokens * rate` overflows u64 for absurd token counts,
-        // and a router must not panic on a hostile upstream's usage report.
-        let numerator = prompt_tokens as u128 * self.prompt_micros as u128
-            + completion_tokens as u128 * self.completion_micros as u128;
-        let total = (numerator + 500_000) / 1_000_000;
+        self.cost_micros_with_cache(prompt_tokens, completion_tokens, 0, 0)
+    }
+
+    /// Cost in micro-dollars for a request whose prompt includes
+    /// reported cache-read / cache-creation tokens, rounded to the
+    /// nearest micro (half up) over the combined numerator, exactly
+    /// like [`Rates::cost_micros`].
+    ///
+    /// `cache_read_input_tokens` and `cache_creation_input_tokens`
+    /// are subsets of `prompt_tokens` (the canonical total includes
+    /// them in both wire conventions), so the non-cache share is
+    /// what remains after subtracting both — never double-counted.
+    /// Components are clamped to the prompt total (reads first,
+    /// then creations against what is left): a hostile or partial
+    /// usage report claiming more cache tokens than prompt tokens
+    /// prices at most the whole prompt at cache rates, and the
+    /// subtraction can never underflow.
+    ///
+    /// Unstated cache rates apply the documented multipliers of
+    /// the prompt rate — 0.1x for reads, 1.25x for creations — as
+    /// exact rationals over a common denominator of 20, so a prompt
+    /// rate not divisible by 10 or 4 still prices the cache share
+    /// proportionally instead of rounding the rate first.
+    pub fn cost_micros_with_cache(
+        &self,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        cache_read_input_tokens: u32,
+        cache_creation_input_tokens: u32,
+    ) -> u64 {
+        let read = cache_read_input_tokens.min(prompt_tokens) as u128;
+        let creation = cache_creation_input_tokens.min(prompt_tokens - read as u32) as u128;
+        let non_cache = prompt_tokens as u128 - read - creation;
+        // Work in u128: `tokens * rate` overflows u64 for absurd
+        // token counts, and a router must not panic on a hostile
+        // upstream's usage report. The numerator is scaled by 20
+        // (the multipliers' common denominator: 0.1 = 2/20,
+        // 1.25 = 25/20); even u32::MAX tokens at u64::MAX rates
+        // stay far inside u128.
+        let mut numerator = 20
+            * (non_cache * self.prompt_micros as u128
+                + completion_tokens as u128 * self.completion_micros as u128);
+        numerator += match self.cache_read_micros {
+            Some(rate) => 20 * read * rate as u128,
+            None => 2 * read * self.prompt_micros as u128,
+        };
+        numerator += match self.cache_creation_micros {
+            Some(rate) => 20 * creation * rate as u128,
+            None => 25 * creation * self.prompt_micros as u128,
+        };
+        let total = (numerator + 10_000_000) / 20_000_000;
         total.min(u64::MAX as u128) as u64
     }
 
@@ -515,6 +620,7 @@ impl Rates {
             Rates {
                 prompt_micros: 2_500_000,
                 completion_micros: 10_000_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -522,6 +628,7 @@ impl Rates {
             Rates {
                 prompt_micros: 150_000,
                 completion_micros: 600_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -529,6 +636,7 @@ impl Rates {
             Rates {
                 prompt_micros: 15_000_000,
                 completion_micros: 60_000_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -536,6 +644,7 @@ impl Rates {
             Rates {
                 prompt_micros: 1_100_000,
                 completion_micros: 4_400_000,
+                ..Default::default()
             },
         );
         // Anthropic
@@ -544,6 +653,7 @@ impl Rates {
             Rates {
                 prompt_micros: 3_000_000,
                 completion_micros: 15_000_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -551,6 +661,7 @@ impl Rates {
             Rates {
                 prompt_micros: 3_000_000,
                 completion_micros: 15_000_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -558,6 +669,7 @@ impl Rates {
             Rates {
                 prompt_micros: 800_000,
                 completion_micros: 4_000_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -565,6 +677,7 @@ impl Rates {
             Rates {
                 prompt_micros: 15_000_000,
                 completion_micros: 75_000_000,
+                ..Default::default()
             },
         );
         // DeepSeek
@@ -573,6 +686,7 @@ impl Rates {
             Rates {
                 prompt_micros: 140_000,
                 completion_micros: 280_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -580,6 +694,7 @@ impl Rates {
             Rates {
                 prompt_micros: 140_000,
                 completion_micros: 280_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -587,6 +702,7 @@ impl Rates {
             Rates {
                 prompt_micros: 550_000,
                 completion_micros: 2_190_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -594,6 +710,7 @@ impl Rates {
             Rates {
                 prompt_micros: 550_000,
                 completion_micros: 2_190_000,
+                ..Default::default()
             },
         );
         // Google Gemini
@@ -602,6 +719,7 @@ impl Rates {
             Rates {
                 prompt_micros: 1_250_000,
                 completion_micros: 5_000_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -609,6 +727,7 @@ impl Rates {
             Rates {
                 prompt_micros: 75_000,
                 completion_micros: 300_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -616,6 +735,7 @@ impl Rates {
             Rates {
                 prompt_micros: 75_000,
                 completion_micros: 300_000,
+                ..Default::default()
             },
         );
         // Open-weights / Meta / Qwen
@@ -624,6 +744,7 @@ impl Rates {
             Rates {
                 prompt_micros: 400_000,
                 completion_micros: 400_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -631,6 +752,7 @@ impl Rates {
             Rates {
                 prompt_micros: 400_000,
                 completion_micros: 400_000,
+                ..Default::default()
             },
         );
         m.insert(
@@ -638,6 +760,7 @@ impl Rates {
             Rates {
                 prompt_micros: 400_000,
                 completion_micros: 400_000,
+                ..Default::default()
             },
         );
         m
@@ -694,6 +817,7 @@ mod tests {
         let r = Rates {
             prompt_micros: 1_000_000,     // $1 / 1M prompt tokens
             completion_micros: 2_000_000, // $2 / 1M completion tokens
+            ..Default::default()
         };
         assert_eq!(r.cost_micros(1_000_000, 0), 1_000_000);
         assert_eq!(r.cost_micros(0, 1_000_000), 2_000_000);
@@ -709,6 +833,7 @@ mod tests {
         let r = Rates {
             prompt_micros: u64::MAX,
             completion_micros: u64::MAX,
+            ..Default::default()
         };
         // Would overflow u64 if computed naively; must saturate instead.
         let cost = r.cost_micros(u32::MAX, u32::MAX);
@@ -723,6 +848,7 @@ mod tests {
         let r = Rates {
             prompt_micros: 400_000,
             completion_micros: 400_000,
+            ..Default::default()
         };
         // Each side alone is 0.4 micros (floored to 0 before);
         // combined 0.8 rounds to 1.
@@ -732,18 +858,168 @@ mod tests {
         let half = Rates {
             prompt_micros: 500_000,
             completion_micros: 0,
+            ..Default::default()
         };
         assert_eq!(half.cost_micros(1, 0), 1);
         let under = Rates {
             prompt_micros: 499_999,
             completion_micros: 0,
+            ..Default::default()
         };
         assert_eq!(under.cost_micros(1, 0), 0);
         // Rounding never inflates an exact price.
         let exact = Rates {
             prompt_micros: 1_000_000,
             completion_micros: 2_000_000,
+            ..Default::default()
         };
         assert_eq!(exact.cost_micros(3, 7), 17);
+    }
+
+    #[test]
+    fn cache_tokens_price_at_default_multipliers_not_full_rate() {
+        // Regression (audit): cache tokens were dropped before
+        // pricing, so a cache-heavy prompt paid the full prompt
+        // rate on every token — up to ~10x the input side, tripping
+        // the daily budget early. Unstated cache rates apply the
+        // Anthropic convention: reads 0.1x, creations 1.25x.
+        let r = Rates {
+            prompt_micros: 3_000_000, // $3 / 1M prompt tokens
+            completion_micros: 15_000_000,
+            ..Default::default()
+        };
+        // 1M prompt tokens, 900k of them cache reads: 100k at $3/1M
+        // + 900k at $0.30/1M = $0.30 + $0.27, not $3.00.
+        assert_eq!(r.cost_micros_with_cache(1_000_000, 0, 900_000, 0), 570_000);
+        // All cache-read: exactly a tenth of the full-rate price.
+        assert_eq!(
+            r.cost_micros_with_cache(1_000_000, 0, 1_000_000, 0),
+            300_000
+        );
+        // All cache-creation: 1.25x the full-rate price.
+        assert_eq!(
+            r.cost_micros_with_cache(1_000_000, 0, 0, 1_000_000),
+            3_750_000
+        );
+        // Mixed shares sum exactly, completion unaffected:
+        // 500k full ($1.50) + 400k read ($0.12) + 100k creation
+        // ($0.375) + 100k completion ($1.50).
+        assert_eq!(
+            r.cost_micros_with_cache(1_000_000, 100_000, 400_000, 100_000),
+            3_495_000
+        );
+        // No cache reported: identical to the plain price.
+        assert_eq!(
+            r.cost_micros_with_cache(123_456, 7_890, 0, 0),
+            r.cost_micros(123_456, 7_890)
+        );
+    }
+
+    #[test]
+    fn explicit_cache_rates_are_honored_including_zero() {
+        let r = Rates {
+            prompt_micros: 3_000_000,
+            completion_micros: 0,
+            cache_read_micros: Some(100_000), // stated, below 0.1x
+            cache_creation_micros: Some(0),   // stated free creations
+        };
+        // 500k full ($1.50) + 400k read at $0.10/1M ($0.04) + 100k
+        // creation at the stated zero.
+        assert_eq!(
+            r.cost_micros_with_cache(1_000_000, 0, 400_000, 100_000),
+            1_540_000
+        );
+        // One side stated, the other still defaults: creation
+        // unstated prices at 1.25x.
+        let partial = Rates {
+            cache_creation_micros: None,
+            ..r
+        };
+        assert_eq!(
+            partial.cost_micros_with_cache(1_000_000, 0, 400_000, 100_000),
+            1_540_000 + 375_000
+        );
+    }
+
+    #[test]
+    fn cache_components_clamp_to_the_prompt_total() {
+        // A hostile/partial report claiming more cache tokens than
+        // prompt tokens (or cache tokens with no prompt total) must
+        // neither underflow the non-cache share nor price more
+        // tokens than the prompt total.
+        let r = Rates {
+            prompt_micros: 1_000_000,
+            completion_micros: 0,
+            ..Default::default()
+        };
+        // Reads clamp to the whole prompt: 100 tokens at 0.1x.
+        assert_eq!(r.cost_micros_with_cache(100, 0, u32::MAX, u32::MAX), 10);
+        // Creations clamp to what reads left: 60 read + 40 creation.
+        assert_eq!(r.cost_micros_with_cache(100, 0, 60, u32::MAX), 6 + 50);
+        // Cache tokens with no prompt total price nothing (the
+        // canonical total includes them; there is nothing to take
+        // a share of).
+        assert_eq!(r.cost_micros_with_cache(0, 0, 1_000, 1_000), 0);
+    }
+
+    #[test]
+    fn cache_multiplier_is_exact_for_indivisible_prompt_rates() {
+        // 0.1x of a 5-micro rate is half a micro per 1M tokens;
+        // rounding the rate first (to 0 or 1) would misprice by
+        // 2x. The rational numerator keeps it exact.
+        let r = Rates {
+            prompt_micros: 5,
+            completion_micros: 0,
+            ..Default::default()
+        };
+        assert_eq!(r.cost_micros_with_cache(1_000_000, 0, 1_000_000, 0), 1);
+        assert_eq!(r.cost_micros_with_cache(1_000_000, 0, 0, 1_000_000), 6);
+    }
+
+    #[test]
+    fn cache_rates_validate_clamp_and_serialize_additively() {
+        let over = Rates {
+            prompt_micros: 1,
+            completion_micros: 1,
+            cache_read_micros: Some(MAX_RATE_MICROS + 1),
+            cache_creation_micros: None,
+        };
+        assert!(over.validate().is_err());
+        assert_eq!(over.clamped().cache_read_micros, Some(MAX_RATE_MICROS));
+        assert_eq!(over.clamped().cache_creation_micros, None);
+        // Unstated cache rates keep the serialized shape unchanged;
+        // a rate serialized before cache rates existed reads back
+        // unstated (multiplier pricing), never zero.
+        let plain = Rates {
+            prompt_micros: 10,
+            completion_micros: 20,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"prompt_micros":10,"completion_micros":20}"#
+        );
+        let back: Rates =
+            serde_json::from_str(r#"{"prompt_micros":10,"completion_micros":20}"#).unwrap();
+        assert_eq!(back, plain);
+        let stated: Rates = serde_json::from_str(
+            r#"{"prompt_micros":10,"completion_micros":20,"cache_read_micros":1}"#,
+        )
+        .unwrap();
+        assert_eq!(stated.cache_read_micros, Some(1));
+        assert_eq!(stated.cache_creation_micros, None);
+    }
+
+    #[test]
+    fn usage_record_without_cache_fields_deserializes_zero() {
+        // Snapshots/JSON written before cache tokens were carried
+        // read back as zero, not as a corrupt row.
+        let record: UsageRecord = serde_json::from_str(
+            r#"{"requested_model":"m","served_model":"p/m","provider":"p",
+                "status":200,"prompt_tokens":10,"completion_tokens":5}"#,
+        )
+        .expect("old payload parses");
+        assert_eq!(record.cache_read_input_tokens, 0);
+        assert_eq!(record.cache_creation_input_tokens, 0);
     }
 }

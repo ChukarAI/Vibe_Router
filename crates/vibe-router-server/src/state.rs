@@ -1187,10 +1187,15 @@ impl AppState {
             }
             if let Some(price) = info.price_micros {
                 // First declaration wins on a duplicate id, matching
-                // declared-spec resolution.
+                // declared-spec resolution. `price_micros` carries
+                // no cache split (its wire shape is unchanged), so
+                // cache rates stay unstated and pricing applies
+                // the documented 0.1x / 1.25x prompt-rate
+                // multipliers to cache-read / cache-creation tokens.
                 declared.entry(info.id).or_insert(Rates {
                     prompt_micros: price.prompt,
                     completion_micros: price.completion,
+                    ..Default::default()
                 });
             }
         }
