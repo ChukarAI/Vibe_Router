@@ -294,7 +294,7 @@ pub async fn chat_completions(
             tracing::info!(model = %requested_model, "cache HIT");
             record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
             let mut resp = (StatusCode::OK, Json(hit.body)).into_response();
-            attach_telemetry_headers(&mut resp, 0, 0, true, "cache");
+            attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             return resp;
         }
     }
@@ -315,7 +315,7 @@ pub async fn chat_completions(
             );
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            attach_telemetry_headers(&mut resp, 0, 0, true, "cache");
+            attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             return resp;
         }
     }
@@ -461,7 +461,7 @@ pub async fn chat_completions(
             );
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            attach_telemetry_headers(&mut resp, 0, latency_ms, false, &provider);
+            attach_telemetry_headers(&mut resp, Some(0), latency_ms, false, &provider);
             resp
         }
         Err(err) => {
@@ -567,7 +567,7 @@ pub async fn anthropic_messages(
             let anthropic_resp =
                 vibe_router_translate::openai_to_anthropic_response(&hit.body, &requested_model);
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
-            attach_telemetry_headers(&mut resp, 0, 0, true, "cache");
+            attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             return resp;
         }
     }
@@ -735,7 +735,7 @@ pub async fn anthropic_messages(
                     );
                     resp.headers_mut()
                         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                    attach_telemetry_headers(&mut resp, 0, latency_ms, false, &provider);
+                    attach_telemetry_headers(&mut resp, Some(0), latency_ms, false, &provider);
                     resp
                 }
                 UpstreamResponse::Transport(e) => anthropic_error(
@@ -901,15 +901,19 @@ fn record_for(
 
 fn attach_telemetry_headers(
     resp: &mut Response,
-    cost_micros: u64,
+    // `None` = cost unknown (usage record failed): omit the header
+    // rather than claim $0.
+    cost_micros: Option<u64>,
     latency_ms: u64,
     cache_hit: bool,
     provider: &str,
 ) {
     let h = resp.headers_mut();
-    if let Ok(cv) = HeaderValue::from_str(&cost_micros.to_string()) {
-        h.insert("x-vibe-router-cost-micros", cv.clone());
-        h.insert("x-vr-cost-micros", cv);
+    if let Some(cost_micros) = cost_micros {
+        if let Ok(cv) = HeaderValue::from_str(&cost_micros.to_string()) {
+            h.insert("x-vibe-router-cost-micros", cv.clone());
+            h.insert("x-vr-cost-micros", cv);
+        }
     }
     if let Ok(lv) = HeaderValue::from_str(&latency_ms.to_string()) {
         h.insert("x-vibe-router-latency-ms", lv.clone());
@@ -1004,7 +1008,13 @@ pub async fn models(
     // and win over a catalog/config declaration. Embedded default rates
     // are excluded by `get_rates`: they estimate cost, they do not state
     // what this provider charges.
-    let rates = state.backend.get_rates().await.unwrap_or_default();
+    // A storage failure is a 500, not an empty rate table: serving
+    // the list with persisted prices silently dropped would
+    // misstate what every model costs.
+    let rates = match state.backend.get_rates().await {
+        Ok(rates) => rates,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
     for info in list
         .iter_mut()
         .filter(|m| m.owned_by != "combo" && m.owned_by != "alias")
@@ -1070,11 +1080,16 @@ pub async fn models(
         }
     }
 
-    let aggregates = state
+    let aggregates = match state
         .backend
         .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
         .await
-        .unwrap_or_default();
+    {
+        Ok(aggregates) => aggregates,
+        // Never feed an error-shaped empty map into the registry:
+        // it would wipe the measured stats ordering relies on.
+        Err(e) => return persistence_error(&e.to_string()),
+    };
     // Offer the measured aggregates to the registry for auto-combo
     // member ordering and combo latency ordering (throttled
     // inside; ordering only, never a routing gate).
@@ -1206,7 +1221,10 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let admin_auth_required = admin_keys_configured || inference_auth_required;
     let registry = state.registry.clone();
     state.sqlite.flush().await;
-    let totals = state.store.totals().unwrap_or_default();
+    let totals = match state.store.totals() {
+        Ok(totals) => totals,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
 
     let mut providers = Vec::new();
     for id in registry.provider_ids() {
@@ -1296,7 +1314,10 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
     // disabled ones are not in the registry at all (they must not
     // route or be advertised), so the list merges both sources or
     // a disabled provider would be invisible and un-re-enableable.
-    let stored = state.store.list_providers().unwrap_or_default();
+    let stored = match state.store.list_providers() {
+        Ok(stored) => stored,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
     let stored_enabled: HashMap<&str, Option<bool>> = stored
         .iter()
         .map(|rp| (rp.id.as_str(), rp.enabled))
@@ -1539,13 +1560,14 @@ pub async fn api_provider_create(
     // Effective enabled: explicit input wins, an absent field
     // preserves the stored value (the store's upsert does the
     // same), and a brand-new provider defaults to enabled.
-    let stored_enabled = state
-        .store
-        .list_providers()
-        .unwrap_or_default()
-        .iter()
-        .find(|p| p.id == id)
-        .and_then(|p| p.enabled);
+    // On storage error, refuse rather than guess `enabled`: the
+    // guess could silently re-enable a provider the operator
+    // disabled.
+    let stored = match state.store.list_providers() {
+        Ok(stored) => stored,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
+    let stored_enabled = stored.iter().find(|p| p.id == id).and_then(|p| p.enabled);
     let enabled = input.enabled.or(stored_enabled).unwrap_or(true);
 
     // Persist first; only publish to the live registry once durable, so a
@@ -1839,8 +1861,14 @@ pub async fn api_usage_totals(State(state): State<Arc<AppState>>) -> Response {
 
 /// `GET /api/costs` — cost breakdown and usage metrics (including p50/p95/p99 latency).
 pub async fn api_costs(State(state): State<Arc<AppState>>) -> Response {
-    let breakdown = state.backend.get_cost_breakdown().await.unwrap_or_default();
-    let metrics = state.backend.get_usage_metrics().await.unwrap_or_default();
+    let breakdown = match state.backend.get_cost_breakdown().await {
+        Ok(breakdown) => breakdown,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
+    let metrics = match state.backend.get_usage_metrics().await {
+        Ok(metrics) => metrics,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
     Json(json!({
         "breakdown": breakdown,
         "metrics": metrics,
@@ -2169,5 +2197,168 @@ async fn v1_fallback(uri: Uri) -> Response {
             "not_found_error",
             "not_found",
         )
+    }
+}
+
+#[cfg(test)]
+mod storage_error_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use vibe_router_storage::{
+        BackendError, BackendResult, Combo, ComboStore, CostBreakdown, ModelUsageAggregate,
+        Provider, ProviderStore, ProxyRecord, Rates, RuntimeCombo, RuntimeProvider, StorageError,
+        StorageResult, StoredUsage, Totals, UsageMetricsSummary, UsageRecord, UsageStore,
+    };
+
+    fn backend_err<T>() -> BackendResult<T> {
+        Err(BackendError::Unavailable("stub storage down".into()))
+    }
+    fn store_err<T>() -> StorageResult<T> {
+        Err(StorageError::Backend("stub storage down".into()))
+    }
+
+    struct FailingBackend;
+    #[async_trait]
+    impl vibe_router_storage::StorageBackend for FailingBackend {
+        async fn get_providers(&self) -> BackendResult<Vec<Provider>> {
+            backend_err()
+        }
+        async fn save_provider(&self, _p: &Provider) -> BackendResult<()> {
+            backend_err()
+        }
+        async fn delete_provider(&self, _id: &str) -> BackendResult<()> {
+            backend_err()
+        }
+        async fn get_combos(&self) -> BackendResult<Vec<Combo>> {
+            backend_err()
+        }
+        async fn save_combo(&self, _c: &Combo) -> BackendResult<()> {
+            backend_err()
+        }
+        async fn delete_combo(&self, _id: &str) -> BackendResult<()> {
+            backend_err()
+        }
+        async fn get_aliases(&self) -> BackendResult<HashMap<String, String>> {
+            backend_err()
+        }
+        async fn save_alias(&self, _a: &str, _t: &str) -> BackendResult<()> {
+            backend_err()
+        }
+        async fn delete_alias(&self, _a: &str) -> BackendResult<bool> {
+            backend_err()
+        }
+        async fn get_proxies(&self) -> BackendResult<Vec<ProxyRecord>> {
+            backend_err()
+        }
+        async fn save_proxy(&self, _p: &ProxyRecord) -> BackendResult<()> {
+            backend_err()
+        }
+        async fn delete_proxy(&self, _id: &str) -> BackendResult<bool> {
+            backend_err()
+        }
+        async fn record_usage(&self, _s: &UsageRecord) -> BackendResult<u64> {
+            backend_err()
+        }
+        async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
+            backend_err()
+        }
+        async fn get_model_usage_aggregates(
+            &self,
+            _w: Duration,
+        ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
+            backend_err()
+        }
+        async fn get_spend_micros_since(&self, _s: i64) -> BackendResult<u64> {
+            backend_err()
+        }
+        async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown> {
+            backend_err()
+        }
+        async fn set_rate(&self, _m: &str, _r: Rates) -> BackendResult<()> {
+            backend_err()
+        }
+        async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
+            backend_err()
+        }
+    }
+
+    struct FailingStore;
+    impl UsageStore for FailingStore {
+        fn append(&self, _r: UsageRecord) {}
+        fn recent(&self, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+            store_err()
+        }
+        fn totals(&self) -> StorageResult<Totals> {
+            store_err()
+        }
+    }
+    impl ProviderStore for FailingStore {
+        fn list_providers(&self) -> StorageResult<Vec<RuntimeProvider>> {
+            store_err()
+        }
+        fn upsert_provider(&self, _p: &RuntimeProvider) -> StorageResult<()> {
+            store_err()
+        }
+        fn delete_provider(&self, _id: &str) -> StorageResult<bool> {
+            store_err()
+        }
+    }
+    impl ComboStore for FailingStore {
+        fn list_combos(&self) -> StorageResult<Vec<RuntimeCombo>> {
+            store_err()
+        }
+        fn upsert_combo(&self, _c: &RuntimeCombo) -> StorageResult<()> {
+            store_err()
+        }
+        fn delete_combo(&self, _n: &str) -> StorageResult<bool> {
+            store_err()
+        }
+    }
+
+    async fn failing_state() -> Arc<AppState> {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let mut state = AppState::build(&cfg, None).await.unwrap();
+        state.backend = Arc::new(FailingBackend);
+        state.store = Arc::new(FailingStore);
+        Arc::new(state)
+    }
+
+    /// Storage errors must surface as 500s, never as fabricated zeros.
+    #[tokio::test]
+    async fn storage_errors_are_500_not_fabricated_zeros() {
+        let state = failing_state().await;
+        let resp = api_costs(State(state.clone())).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "/api/costs"
+        );
+        let resp = api_status(State(state.clone())).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "/api/status"
+        );
+        let resp = models(State(state.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "/v1/models"
+        );
+        let resp = api_providers(State(state)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "/api/providers"
+        );
+    }
+
+    /// A failed usage record has no known cost: `None`, never $0.
+    #[tokio::test]
+    async fn record_usage_failure_is_unknown_cost_not_zero() {
+        let state = failing_state().await;
+        assert_eq!(state.record_usage(UsageRecord::default()).await, None);
     }
 }

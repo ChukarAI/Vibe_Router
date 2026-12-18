@@ -475,44 +475,15 @@ impl AppState {
         let store: Arc<dyn Store> = sqlite.clone();
         let backend: Arc<dyn StorageBackend> = sqlite.clone();
 
-        // Restore runtime-authored state so the dashboard survives restarts.
-        // Batched: one registry rebuild for the whole restore instead
-        // of one per combo/provider/alias.
-        let restore_batch = registry.batch();
-        for rc in store.list_combos().unwrap_or_default() {
-            registry.set_runtime_combo(vibe_router_core::Combo {
-                name: rc.name,
-                description: rc.description,
-                models: rc.models,
-                strategy: Default::default(),
-            });
-        }
-        for rp in store.list_providers().unwrap_or_default() {
-            // Disabled providers stay stored but unregistered:
-            // restoring them would resurrect routing the operator
-            // explicitly turned off.
-            if rp.enabled == Some(false) {
-                tracing::info!(provider = %rp.id, "runtime provider disabled; not restored");
-                // Remember the disable, not just the absence: a
-                // later catalog sync / discovery pass must not
-                // re-register this id anonymously.
-                registry.set_provider_disabled(&rp.id, true);
-                continue;
-            }
-            let p_cfg = provider_from_runtime(&rp);
-            registry.set_runtime_provider(vibe_router_providers::build_provider(&p_cfg));
-        }
-        for (alias, target) in backend.get_aliases().await.unwrap_or_default() {
-            registry.set_alias(alias, target);
-        }
-        drop(restore_batch);
-        for pr in backend.get_proxies().await.unwrap_or_default() {
-            registry.proxies().add(proxy_entry_from_record(&pr));
-        }
+        // Restore runtime-authored state so the dashboard survives
+        // restarts. A storage failure here fails startup loudly:
+        // coming up healthy with every runtime provider/combo/alias/
+        // proxy silently vanished is strictly worse than not coming
+        // up — the operator would debug routing, not storage.
+        restore_runtime_state(&registry, &store, &backend).await?;
         if cfg.server.auto_discover_proxies {
             registry.proxies().auto_discover_local_proxies();
         }
-
         let budget = Arc::new(DailyBudget::new(cfg.limits.daily_budget_micros));
         let router = Arc::new(build_router(
             cfg,
@@ -564,7 +535,67 @@ impl AppState {
         state.refresh_declared_rates();
         Ok(state)
     }
+}
 
+/// Restore runtime-authored combos, providers, aliases, and proxies
+/// from storage into the registry. Every read propagates its error:
+/// an empty restore caused by a storage failure must never look like
+/// "nothing was stored". Batched: one registry rebuild for the whole
+/// restore instead of one per combo/provider/alias.
+async fn restore_runtime_state(
+    registry: &Registry,
+    store: &Arc<dyn Store>,
+    backend: &Arc<dyn StorageBackend>,
+) -> Result<(), String> {
+    let restore_batch = registry.batch();
+    for rc in store
+        .list_combos()
+        .map_err(|e| format!("restoring runtime combos: {e}"))?
+    {
+        registry.set_runtime_combo(vibe_router_core::Combo {
+            name: rc.name,
+            description: rc.description,
+            models: rc.models,
+            strategy: Default::default(),
+        });
+    }
+    for rp in store
+        .list_providers()
+        .map_err(|e| format!("restoring runtime providers: {e}"))?
+    {
+        // Disabled providers stay stored but unregistered:
+        // restoring them would resurrect routing the operator
+        // explicitly turned off.
+        if rp.enabled == Some(false) {
+            tracing::info!(provider = %rp.id, "runtime provider disabled; not restored");
+            // Remember the disable, not just the absence: a
+            // later catalog sync / discovery pass must not
+            // re-register this id anonymously.
+            registry.set_provider_disabled(&rp.id, true);
+            continue;
+        }
+        let p_cfg = provider_from_runtime(&rp);
+        registry.set_runtime_provider(vibe_router_providers::build_provider(&p_cfg));
+    }
+    for (alias, target) in backend
+        .get_aliases()
+        .await
+        .map_err(|e| format!("restoring aliases: {e}"))?
+    {
+        registry.set_alias(alias, target);
+    }
+    drop(restore_batch);
+    for pr in backend
+        .get_proxies()
+        .await
+        .map_err(|e| format!("restoring proxies: {e}"))?
+    {
+        registry.proxies().add(proxy_entry_from_record(&pr));
+    }
+    Ok(())
+}
+
+impl AppState {
     pub fn with_config_path(mut self, path: Option<String>) -> Self {
         self.config_path = path;
         self
@@ -637,13 +668,27 @@ impl AppState {
     }
 
     /// Record one request exactly once, priced by the storage owner. Returns
-    /// the stored cost in micro-dollars for telemetry headers. The
-    /// priced cost is folded into the daily-budget cache so the gate
-    /// sees this spend on the next request, not at the next refresh.
-    pub async fn record_usage(&self, rec: UsageRecord) -> u64 {
-        let cost = self.backend.record_usage(&rec).await.unwrap_or(0);
-        self.budget.note_spend(cost);
-        cost
+    /// the stored cost in micro-dollars for telemetry headers, or
+    /// `None` when storage failed and the cost is unknown — never a
+    /// fabricated $0, which would also undercount the daily budget.
+    /// The priced cost is folded into the daily-budget cache so the
+    /// gate sees this spend on the next request, not at the next
+    /// refresh.
+    pub async fn record_usage(&self, rec: UsageRecord) -> Option<u64> {
+        match self.backend.record_usage(&rec).await {
+            Ok(cost) => {
+                self.budget.note_spend(cost);
+                Some(cost)
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    model = %rec.served_model,
+                    "usage record failed; cost unknown, daily-budget cache not credited"
+                );
+                None
+            }
+        }
     }
 
     /// Record a usage row off the response path, bounded.
@@ -989,6 +1034,173 @@ mod tests {
 
     fn cfg() -> AppConfig {
         AppConfig::minimal()
+    }
+
+    /// Startup restore must surface a storage failure, not come up
+    /// healthy with runtime state silently vanished.
+    #[tokio::test]
+    async fn restore_surfaces_storage_error() {
+        use vibe_router_storage::{
+            BackendError, ComboStore, ProviderStore, StorageError, UsageStore,
+        };
+
+        struct FailingStore;
+        impl UsageStore for FailingStore {
+            fn append(&self, _r: UsageRecord) {}
+            fn recent(
+                &self,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Err(StorageError::Backend("down".into()))
+            }
+            fn totals(&self) -> vibe_router_storage::StorageResult<vibe_router_storage::Totals> {
+                Err(StorageError::Backend("down".into()))
+            }
+        }
+        impl ProviderStore for FailingStore {
+            fn list_providers(
+                &self,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::RuntimeProvider>>
+            {
+                Err(StorageError::Backend("down".into()))
+            }
+            fn upsert_provider(
+                &self,
+                _p: &vibe_router_storage::RuntimeProvider,
+            ) -> vibe_router_storage::StorageResult<()> {
+                Err(StorageError::Backend("down".into()))
+            }
+            fn delete_provider(&self, _id: &str) -> vibe_router_storage::StorageResult<bool> {
+                Err(StorageError::Backend("down".into()))
+            }
+        }
+        impl ComboStore for FailingStore {
+            fn list_combos(
+                &self,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::RuntimeCombo>>
+            {
+                Err(StorageError::Backend("down".into()))
+            }
+            fn upsert_combo(
+                &self,
+                _c: &vibe_router_storage::RuntimeCombo,
+            ) -> vibe_router_storage::StorageResult<()> {
+                Err(StorageError::Backend("down".into()))
+            }
+            fn delete_combo(&self, _n: &str) -> vibe_router_storage::StorageResult<bool> {
+                Err(StorageError::Backend("down".into()))
+            }
+        }
+
+        struct FailingBackend;
+        #[async_trait::async_trait]
+        impl StorageBackend for FailingBackend {
+            async fn get_providers(
+                &self,
+            ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::Provider>>
+            {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn save_provider(
+                &self,
+                _p: &vibe_router_storage::Provider,
+            ) -> vibe_router_storage::BackendResult<()> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn delete_provider(&self, _id: &str) -> vibe_router_storage::BackendResult<()> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn get_combos(
+                &self,
+            ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::Combo>> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn save_combo(
+                &self,
+                _c: &vibe_router_storage::Combo,
+            ) -> vibe_router_storage::BackendResult<()> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn delete_combo(&self, _id: &str) -> vibe_router_storage::BackendResult<()> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn get_aliases(
+                &self,
+            ) -> vibe_router_storage::BackendResult<HashMap<String, String>> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn save_alias(
+                &self,
+                _a: &str,
+                _t: &str,
+            ) -> vibe_router_storage::BackendResult<()> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn delete_alias(&self, _a: &str) -> vibe_router_storage::BackendResult<bool> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn get_proxies(&self) -> vibe_router_storage::BackendResult<Vec<ProxyRecord>> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn save_proxy(&self, _p: &ProxyRecord) -> vibe_router_storage::BackendResult<()> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn delete_proxy(&self, _id: &str) -> vibe_router_storage::BackendResult<bool> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn record_usage(
+                &self,
+                _s: &UsageRecord,
+            ) -> vibe_router_storage::BackendResult<u64> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn get_usage_metrics(
+                &self,
+            ) -> vibe_router_storage::BackendResult<vibe_router_storage::UsageMetricsSummary>
+            {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn get_model_usage_aggregates(
+                &self,
+                _w: Duration,
+            ) -> vibe_router_storage::BackendResult<HashMap<String, ModelUsageAggregate>>
+            {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn get_spend_micros_since(
+                &self,
+                _s: i64,
+            ) -> vibe_router_storage::BackendResult<u64> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn get_cost_breakdown(
+                &self,
+            ) -> vibe_router_storage::BackendResult<vibe_router_storage::CostBreakdown>
+            {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn set_rate(
+                &self,
+                _m: &str,
+                _r: Rates,
+            ) -> vibe_router_storage::BackendResult<()> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+            async fn get_rates(
+                &self,
+            ) -> vibe_router_storage::BackendResult<HashMap<String, Rates>> {
+                Err(BackendError::Unavailable("down".into()))
+            }
+        }
+
+        let registry = Registry::from_config(&cfg());
+        let store: Arc<dyn Store> = Arc::new(FailingStore);
+        let backend: Arc<dyn StorageBackend> = Arc::new(FailingBackend);
+        let err = restore_runtime_state(&registry, &store, &backend)
+            .await
+            .unwrap_err();
+        assert!(err.contains("restoring"), "{err}");
     }
 
     #[test]

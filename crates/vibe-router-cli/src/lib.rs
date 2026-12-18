@@ -334,9 +334,21 @@ fn init_tracing() {
         .try_init();
 }
 
+/// The config loader takes `&str`; a non-UTF8 path must error here
+/// rather than fall back to the default file and silently load a
+/// different configuration than the operator named.
+fn config_path_str(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "config path {} is not valid UTF-8; rename it or pass a UTF-8 path",
+            path.display()
+        )
+    })
+}
+
 fn load_config_or_default(path: &Path) -> Result<AppConfig> {
     if path.exists() {
-        AppConfig::load(path.to_str().unwrap_or(DEFAULT_CONFIG))
+        AppConfig::load(config_path_str(path)?)
             .with_context(|| format!("Failed to load config from {}", path.display()))
     } else {
         if path != Path::new(DEFAULT_CONFIG) {
@@ -676,7 +688,7 @@ async fn shutdown_signal() {
 }
 
 fn cmd_config_validate(args: CommonArgs) -> Result<()> {
-    let cfg = AppConfig::load(args.config.to_str().unwrap_or(DEFAULT_CONFIG))
+    let cfg = AppConfig::load(config_path_str(&args.config)?)
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
 
     println!("✓ Configuration is valid ({})", args.config.display());
@@ -877,11 +889,51 @@ fn mask_key(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// The key pool that actually serves for a provider id, under
+/// registry precedence: a file-declared provider wins over a runtime
+/// registration of the same id. Returns the keys, their source, and
+/// whether a shadowed runtime registration also exists.
+fn serving_keys(
+    file: Option<&vibe_router_config::ProviderConfig>,
+    runtime: Option<&vibe_router_storage::RuntimeProvider>,
+) -> Option<(Vec<String>, &'static str, bool)> {
+    if let Some(fp) = file {
+        let mut keys = fp.api_keys.clone();
+        if !fp.auth.secret.trim().is_empty() {
+            keys.push(fp.auth.secret.clone());
+        }
+        keys.extend(fp.auth.secrets.clone());
+        keys.extend(fp.auth.api_keys.clone());
+        return Some((keys, "config file", runtime.is_some()));
+    }
+    let rp = runtime?;
+    let mut keys = rp.api_keys.clone();
+    if let Some(secret) = &rp.auth_secret {
+        if !secret.trim().is_empty() {
+            keys.push(secret.clone());
+        }
+    }
+    Some((keys, "runtime store", false))
+}
+
 fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs) -> Result<()> {
     if api_key.trim().is_empty() {
         anyhow::bail!("api_key cannot be empty");
     }
     let cfg = load_config_or_default(&args.config)?;
+    // A file-declared provider wins over any runtime registration of
+    // the same id (registry precedence, and `POST /api/providers`
+    // rejects the shadow for the same reason). Seeding a runtime
+    // copy here would persist a key that never serves — and copy
+    // the file provider's `env:`/`file:` secret references into the
+    // database — behind a success message. Refuse, like the API.
+    if cfg.providers.iter().any(|p| p.id == provider_id) {
+        anyhow::bail!(
+            "provider `{provider_id}` is declared in the config file and cannot be \
+             overridden at runtime; add the key to its `api_keys` in vibe-router.toml \
+             (a runtime copy would be shadowed by the file provider and never serve)"
+        );
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -890,29 +942,16 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
     rt.block_on(async {
         let store = vibe_router_storage::open(&cfg.storage.sqlite_path)?;
 
-        // Find an existing runtime provider, or seed one from the config file
-        // provider of the same id (so adding a key to a file provider works
-        // and the runtime copy then shadows it).
-        let mut runtime_provider = store
+        let mut rp = store
             .list_providers()?
             .into_iter()
-            .find(|p| p.id == provider_id);
-
-        if runtime_provider.is_none() {
-            let file_provider = cfg
-                .providers
-                .iter()
-                .find(|p| p.id == provider_id)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no provider `{provider_id}` in config or runtime store; \
-                         add it first via `POST /api/providers` or vibe-router.toml"
-                    )
-                })?;
-            runtime_provider = Some(crate::runtime_provider_from_config(file_provider));
-        }
-
-        let mut rp = runtime_provider.expect("set above");
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no provider `{provider_id}` in the runtime store; \
+                     add it first via `POST /api/providers`, or declare it in vibe-router.toml"
+                )
+            })?;
         if !rp.api_keys.contains(&api_key) {
             rp.api_keys.push(api_key.clone());
         }
@@ -932,7 +971,7 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
             rp.api_keys.len()
         );
         println!(
-            "  Persisted to {}. Restart the server (or POST /api/providers) to apply.",
+            "  Persisted to {}. Restart the server to apply.",
             cfg.storage.sqlite_path
         );
         Ok(())
@@ -948,29 +987,14 @@ fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
 
     rt.block_on(async {
         let store = vibe_router_storage::open(&cfg.storage.sqlite_path)?;
-        let mut keys: Vec<String> = Vec::new();
-
-        if let Some(rp) = store
+        let runtime = store
             .list_providers()?
             .into_iter()
-            .find(|p| p.id == provider_id)
-        {
-            keys.extend(rp.api_keys);
-            if let Some(s) = rp.auth_secret {
-                if !s.trim().is_empty() {
-                    keys.push(s);
-                }
-            }
-        } else if let Some(fp) = cfg.providers.iter().find(|p| p.id == provider_id) {
-            keys.extend(fp.api_keys.clone());
-            if !fp.auth.secret.trim().is_empty() {
-                keys.push(fp.auth.secret.clone());
-            }
-            keys.extend(fp.auth.secrets.clone());
-            keys.extend(fp.auth.api_keys.clone());
-        } else {
+            .find(|p| p.id == provider_id);
+        let file = cfg.providers.iter().find(|p| p.id == provider_id);
+        let Some((keys, source, shadowed_runtime)) = serving_keys(file, runtime.as_ref()) else {
             anyhow::bail!("no provider `{provider_id}` found");
-        }
+        };
 
         if args.json {
             let masked: Vec<String> = keys.iter().map(|k| mask_key(k)).collect();
@@ -980,71 +1004,33 @@ fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
                     "provider": provider_id,
                     "count": keys.len(),
                     "keys": masked,
+                    "source": source,
+                    "shadowed_runtime": shadowed_runtime,
                 }))?
             );
             return Ok(());
         }
 
         if keys.is_empty() {
-            println!("Provider `{provider_id}` has no keys configured.");
+            println!("Provider `{provider_id}` has no keys configured ({source}).");
         } else {
-            println!("Provider `{provider_id}` — {} key(s):", keys.len());
+            println!(
+                "Provider `{provider_id}` — {} key(s) serving from {source}:",
+                keys.len()
+            );
             for k in &keys {
                 println!("  - {}", mask_key(k));
             }
         }
+        if shadowed_runtime {
+            println!(
+                "  note: a runtime registration of `{provider_id}` also exists but is \
+                 shadowed by the config file and does not serve; delete it via \
+                 DELETE /api/providers/{provider_id} or remove the file provider."
+            );
+        }
         Ok(())
     })
-}
-
-/// Build a storage-level runtime provider from a config-file provider, so a
-/// CLI key addition can extend a file-declared provider.
-fn runtime_provider_from_config(
-    p: &vibe_router_config::ProviderConfig,
-) -> vibe_router_storage::RuntimeProvider {
-    vibe_router_storage::RuntimeProvider {
-        id: p.id.clone(),
-        display_name: p.display_name.clone(),
-        base_url: p.base_url.clone(),
-        format: Some(p.format.0.clone()),
-        auth_scheme: Some(match &p.auth.scheme {
-            vibe_router_config::AuthScheme::Bearer => "Bearer".to_string(),
-            vibe_router_config::AuthScheme::Custom { header_name } => header_name.clone(),
-        }),
-        auth_secret: Some(p.auth.secret.clone()),
-        api_keys: {
-            let mut keys = p.api_keys.clone();
-            keys.extend(p.auth.api_keys.clone());
-            keys.extend(p.auth.secrets.clone());
-            keys
-        },
-        key_strategy: p.key_strategy.clone(),
-        headers: p.headers.clone(),
-        models: p
-            .models
-            .iter()
-            .map(|m| vibe_router_storage::RuntimeModel {
-                id: m.id.clone(),
-                name: m.name.clone(),
-                context: m.context,
-                max_output: m.max_output,
-                effort_levels: m.effort_levels.clone(),
-                supports_tools: m.supports_tools,
-                supports_vision: m.supports_vision,
-                free: m.free,
-                price_micros: m.price_micros.map(|p| vibe_router_storage::PriceMicros {
-                    prompt: p.prompt,
-                    completion: p.completion,
-                }),
-                tier: m.tier.clone(),
-                quality_score: m.quality_score,
-                quality_source: m.quality_source.clone(),
-            })
-            .collect(),
-        passthrough: p.passthrough,
-        enabled: None,
-        last_health_check: None,
-    }
 }
 
 /// The cache is per-process, so the CLI reaches the *running* server's cache
@@ -1440,9 +1426,54 @@ fn cmd_relay_worker_script() -> Result<()> {
     Ok(())
 }
 
+/// Escape a value for a POSIX-shell double-quoted string: `\`, `"`,
+/// `$`, and backtick would otherwise break out of the quotes or
+/// trigger expansion/command substitution when the operator pastes
+/// the emitted `export` line.
+fn sh_dq_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Escape a value for a PowerShell double-quoted string, where the
+/// escape character is the backtick and `$` starts expansion.
+fn ps_dq_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '`' | '"' | '$') {
+            out.push('`');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A name safe to interpolate as `$NAME` / `$env:NAME`: anything
+/// else could smuggle shell syntax through `server.api_key_env`.
+fn is_valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn cmd_env_claude_code(endpoint: String, args: CommonArgs) -> Result<()> {
     let cfg = load_config_or_default(&args.config)?;
     let clean_endpoint = endpoint.trim_end_matches('/');
+    // The endpoint/model are interpolated into shell lines the
+    // operator pastes: control characters (a newline above all)
+    // cannot be escaped inside double quotes, so refuse them.
+    if clean_endpoint.chars().any(char::is_control) {
+        anyhow::bail!("endpoint contains control characters; refusing to emit shell exports");
+    }
     let auth = vibe_router_server::Auth::from_config(&cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // Emit a key expression that actually authenticates. Never echo a literal
@@ -1454,7 +1485,12 @@ fn cmd_env_claude_code(endpoint: String, args: CommonArgs) -> Result<()> {
             "vibe-router".to_string(),
             "Server is open (no API key required); any value works.",
         )
-    } else if let Some(envname) = cfg.server.api_key_env.first() {
+    } else if let Some(envname) = cfg
+        .server
+        .api_key_env
+        .first()
+        .filter(|name| is_valid_env_name(name))
+    {
         (
             format!("${envname}"),
             format!("$env:{envname}"),
@@ -1477,21 +1513,34 @@ fn cmd_env_claude_code(endpoint: String, args: CommonArgs) -> Result<()> {
             .find_map(|p| p.models.first().map(|m| format!("{}/{}", p.id, m.id)))
     });
 
+    if model
+        .as_deref()
+        .is_some_and(|m| m.chars().any(char::is_control))
+    {
+        anyhow::bail!("model name contains control characters; refusing to emit shell exports");
+    }
+
     println!("# Vibe Router Environment for Claude Code");
     println!("# {note}");
     println!("# Run these commands in your shell before starting `claude`:\n");
     println!("# Bash / Zsh");
-    println!("export ANTHROPIC_BASE_URL=\"{clean_endpoint}\"");
+    println!(
+        "export ANTHROPIC_BASE_URL=\"{}\"",
+        sh_dq_escape(clean_endpoint)
+    );
     println!("export ANTHROPIC_API_KEY=\"{bash_key}\"");
     if let Some(model) = &model {
-        println!("export ANTHROPIC_MODEL=\"{model}\"");
+        println!("export ANTHROPIC_MODEL=\"{}\"", sh_dq_escape(model));
     }
     println!();
     println!("# Windows PowerShell");
-    println!("$env:ANTHROPIC_BASE_URL = \"{clean_endpoint}\"");
+    println!(
+        "$env:ANTHROPIC_BASE_URL = \"{}\"",
+        ps_dq_escape(clean_endpoint)
+    );
     println!("$env:ANTHROPIC_API_KEY = \"{ps_key}\"");
     if let Some(model) = &model {
-        println!("$env:ANTHROPIC_MODEL = \"{model}\"");
+        println!("$env:ANTHROPIC_MODEL = \"{}\"", ps_dq_escape(model));
     }
     Ok(())
 }
@@ -1508,9 +1557,11 @@ fn cmd_tui(args: TuiArgs) -> Result<()> {
         rt.block_on(async {
             let backend =
                 vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
-            let totals = backend.get_usage_metrics().await.unwrap_or_default();
-            let costs = backend.get_cost_breakdown().await.unwrap_or_default();
-            let aliases = backend.get_aliases().await.unwrap_or_default();
+            // A storage failure bails: a dashboard of fabricated
+            // zeros looks exactly like a fresh install.
+            let totals = backend.get_usage_metrics().await?;
+            let costs = backend.get_cost_breakdown().await?;
+            let aliases = backend.get_aliases().await?;
 
             println!("┌────────────────────────────────────────────────────────────────────────┐");
             println!("│                        VIBE ROUTER DASHBOARD                           │");
@@ -1799,7 +1850,10 @@ async fn execute_mcp_tool(
 
     let text = match tool_name {
         "vibe_router_status" | "vr_status" => {
-            let m = backend.get_usage_metrics().await.unwrap_or_default();
+            let m = match backend.get_usage_metrics().await {
+                Ok(m) => m,
+                Err(e) => return (format!("Storage error: {e}"), true),
+            };
             format!(
                 "Requests: {} (succeeded: {}, failed: {}), Tokens: {} (prompt: {}, comp: {})",
                 m.requests,
@@ -1811,8 +1865,14 @@ async fn execute_mcp_tool(
             )
         }
         "vibe_router_costs" | "vr_costs" => {
-            let b = backend.get_cost_breakdown().await.unwrap_or_default();
-            let m = backend.get_usage_metrics().await.unwrap_or_default();
+            let b = match backend.get_cost_breakdown().await {
+                Ok(b) => b,
+                Err(e) => return (format!("Storage error: {e}"), true),
+            };
+            let m = match backend.get_usage_metrics().await {
+                Ok(m) => m,
+                Err(e) => return (format!("Storage error: {e}"), true),
+            };
             format!(
                 "Total cost: ${:.4} ({} µ$), Latencies: avg {}ms, p50: {}ms, p95: {}ms, p99: {}ms",
                 (b.total_micros as f64) / 1_000_000.0,
@@ -2021,6 +2081,121 @@ id = "m"
         // Public IP literal: no DNS needed, passes validation.
         let out = call(serde_json::json!({"url": "https://93.184.216.34", "tag": "direct"})).await;
         assert!(out.starts_with("Success"), "{out}");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vr-cli-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Adding a key to a file-declared provider must refuse: the
+    /// runtime copy it used to seed is shadowed by the file provider
+    /// (file wins), so the key would never serve despite the ✓.
+    #[test]
+    fn keys_add_refuses_file_declared_provider() {
+        let dir = temp_dir("keys-add");
+        let db = dir.join("router.db");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[storage]\nsqlite_path = {:?}\n\n[[providers]]\nid = \"groq\"\nbase_url = \"https://example.test/v1\"\n\n[[providers.models]]\nid = \"m\"\n",
+                db.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let err = cmd_provider_keys_add(
+            "groq".into(),
+            "sk-new-key".into(),
+            CommonArgs {
+                config,
+                json: false,
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("config file"), "{msg}");
+        assert!(msg.contains("vibe-router.toml"), "{msg}");
+        assert!(
+            !db.exists(),
+            "refusal must not seed a shadowed runtime copy"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A non-UTF8 config path must error, not silently load the
+    /// default `vibe-router.toml` instead.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_config_path_errors_instead_of_loading_default() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = temp_dir("nonutf8");
+        let name = std::ffi::OsString::from_vec(b"cfg-\xff.toml".to_vec());
+        let path = dir.join(name);
+        std::fs::write(&path, "[storage]\nsqlite_path = \":memory:\"\n").unwrap();
+        let err = load_config_or_default(&path).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Keys list follows serving precedence: file pool shown, the
+    /// shadowed runtime pool only noted — never presented as serving.
+    #[test]
+    fn serving_keys_prefers_file_and_notes_shadow() {
+        let cfg = AppConfig::parse_str(
+            r#"
+[[providers]]
+id = "groq"
+base_url = "https://example.test/v1"
+api_keys = ["sk-file-key"]
+
+[[providers.models]]
+id = "m"
+"#,
+        )
+        .unwrap();
+        let runtime: vibe_router_storage::RuntimeProvider =
+            serde_json::from_value(serde_json::json!({
+                "id": "groq",
+                "base_url": "https://example.test/v1",
+                "api_keys": ["sk-runtime-key"],
+            }))
+            .unwrap();
+        let (keys, source, shadowed) = serving_keys(cfg.providers.first(), Some(&runtime)).unwrap();
+        assert_eq!(keys, vec!["sk-file-key".to_string()]);
+        assert_eq!(source, "config file");
+        assert!(shadowed);
+
+        let (keys, source, shadowed) = serving_keys(None, Some(&runtime)).unwrap();
+        assert_eq!(keys, vec!["sk-runtime-key".to_string()]);
+        assert_eq!(source, "runtime store");
+        assert!(!shadowed);
+
+        assert!(serving_keys(None, None).is_none());
+    }
+
+    /// Hostile endpoint/model values cannot break out of the emitted
+    /// double-quoted shell exports.
+    #[test]
+    fn env_export_escaping_neutralizes_hostile_values() {
+        let hostile = r#"https://x.test/$(touch pwned)`id`" ; rm -rf ~ #\"#;
+        let sh = sh_dq_escape(hostile);
+        assert!(!sh.contains("/$("), "unescaped expansion: {sh}");
+        assert!(sh.contains("\\$(touch"), "{sh}");
+        assert!(sh.contains("\\`id\\`"), "{sh}");
+        assert!(sh.contains("\\\""), "{sh}");
+        assert!(sh.ends_with("\\\\"), "{sh}");
+
+        let ps = ps_dq_escape(hostile);
+        assert!(ps.contains("`$(touch"), "{ps}");
+        assert!(ps.contains("``id``"), "{ps}");
+        assert!(ps.contains("`\""), "{ps}");
+
+        assert!(is_valid_env_name("GROQ_API_KEY"));
+        assert!(!is_valid_env_name("X; rm -rf ~"));
+        assert!(!is_valid_env_name("1ABC"));
+        assert!(!is_valid_env_name(""));
     }
 
     #[test]

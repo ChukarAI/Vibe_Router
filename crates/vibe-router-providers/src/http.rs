@@ -53,7 +53,7 @@ use vibe_router_translate::SseDecoder;
 
 use crate::pool::InFlightGuard;
 use crate::proxy::{redact_proxy_url, ProxyEntry, ProxyTag};
-use crate::Registry;
+use crate::{ConfigProvider, Registry};
 
 /// How many buffered chunks a slow client may lag behind the upstream before
 /// backpressure pauses the read.
@@ -168,11 +168,15 @@ impl HttpUpstream {
     /// needs relay cooperation, not a local check.
     async fn runtime_target_is_blocked(
         &self,
-        provider_id: &str,
+        is_file_provider: bool,
         base_url: &str,
         budget: Duration,
     ) -> bool {
-        if self.allow_local_upstreams || self.registry.is_file_provider(provider_id) {
+        // `is_file_provider` is captured atomically with the provider
+        // snapshot whose `base_url` this is: re-reading the registry
+        // here could apply a newer generation's trust decision to
+        // this generation's endpoint.
+        if self.allow_local_upstreams || is_file_provider {
             return false;
         }
         let Ok(url) = url::Url::parse(base_url) else {
@@ -266,20 +270,20 @@ impl HttpUpstream {
         }
     }
 
+    /// Build one attempt's request from the caller's provider
+    /// snapshot. Deliberately no registry lookup here: the URL, key
+    /// pool, format, headers, and auth scheme of an attempt must all
+    /// come from the same generation, even when a reload/sync swaps
+    /// the registry between key attempts.
     fn build_request(
         &self,
+        provider: &ConfigProvider,
         client: &reqwest::Client,
         req: &UpstreamRequest,
         key: Option<&SecretRef>,
         url: &str,
         relay_target: Option<&str>,
     ) -> Result<reqwest::RequestBuilder, TransportError> {
-        let provider = self.registry.provider(&req.provider_id).ok_or_else(|| {
-            transport(
-                TransportErrorKind::Connect,
-                format!("provider `{}` vanished from registry", req.provider_id),
-            )
-        })?;
         let t = &provider.transport;
         let mut builder = client.post(url).json(&req.body);
         for (name, value) in &t.headers {
@@ -373,8 +377,10 @@ impl HttpUpstream {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_json(
         &self,
+        provider: &ConfigProvider,
         client: &reqwest::Client,
         req: &UpstreamRequest,
         key: Option<&SecretRef>,
@@ -382,7 +388,7 @@ impl HttpUpstream {
         relay_target: Option<&str>,
         format: WireFormat,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
-        let builder = match self.build_request(client, req, key, url, relay_target) {
+        let builder = match self.build_request(provider, client, req, key, url, relay_target) {
             Ok(b) => b,
             Err(e) => return (UpstreamResponse::Transport(e), None),
         };
@@ -510,6 +516,7 @@ impl HttpUpstream {
     #[allow(clippy::too_many_arguments)]
     async fn execute_stream(
         &self,
+        provider: &ConfigProvider,
         client: &reqwest::Client,
         req: &UpstreamRequest,
         key: Option<&SecretRef>,
@@ -518,7 +525,7 @@ impl HttpUpstream {
         format: WireFormat,
         completion: Option<Arc<StreamCompletion>>,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
-        let builder = match self.build_request(client, req, key, url, relay_target) {
+        let builder = match self.build_request(provider, client, req, key, url, relay_target) {
             Ok(b) => b,
             Err(e) => return (UpstreamResponse::Transport(e), None),
         };
@@ -698,8 +705,13 @@ fn secret_identifier(secret: &SecretRef) -> String {
 #[async_trait]
 impl UpstreamClient for HttpUpstream {
     async fn execute(&self, req: UpstreamRequest) -> UpstreamResponse {
-        let provider = match self.registry.provider(&req.provider_id) {
-            Some(p) => p,
+        // One snapshot for the whole request — format, effort
+        // clamping, base URL, key pool, headers, auth, and the SSRF
+        // trust flag all come from this generation, however the
+        // registry changes while the request (or its key rotation)
+        // is in flight.
+        let (provider, is_file_provider) = match self.registry.provider_snapshot(&req.provider_id) {
+            Some(snapshot) => snapshot,
             None => {
                 return UpstreamResponse::Transport(transport(
                     TransportErrorKind::Connect,
@@ -714,7 +726,7 @@ impl UpstreamClient for HttpUpstream {
         // File providers are operator-trusted and exempt.
         if self
             .runtime_target_is_blocked(
-                &provider.id,
+                is_file_provider,
                 &provider.transport.base_url,
                 remaining_budget(&req).unwrap_or(DNS_CHECK_TIMEOUT),
             )
@@ -781,6 +793,7 @@ impl UpstreamClient for HttpUpstream {
             };
             let (resp, observed) = self
                 .run_once(
+                    &provider,
                     &client,
                     &req,
                     None,
@@ -868,6 +881,7 @@ impl UpstreamClient for HttpUpstream {
             };
             let (resp, observed) = self
                 .run_once(
+                    &provider,
                     &client,
                     &req,
                     Some(&secret_ref),
@@ -976,6 +990,7 @@ impl HttpUpstream {
     #[allow(clippy::too_many_arguments)]
     async fn run_once(
         &self,
+        provider: &ConfigProvider,
         client: &reqwest::Client,
         req: &UpstreamRequest,
         key: Option<&SecretRef>,
@@ -985,10 +1000,19 @@ impl HttpUpstream {
         completion: Option<Arc<StreamCompletion>>,
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         if req.stream {
-            self.execute_stream(client, req, key, url, relay_target, format, completion)
-                .await
+            self.execute_stream(
+                provider,
+                client,
+                req,
+                key,
+                url,
+                relay_target,
+                format,
+                completion,
+            )
+            .await
         } else {
-            self.execute_json(client, req, key, url, relay_target, format)
+            self.execute_json(provider, client, req, key, url, relay_target, format)
                 .await
         }
     }

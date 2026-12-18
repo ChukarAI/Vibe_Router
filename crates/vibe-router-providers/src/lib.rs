@@ -680,6 +680,18 @@ impl Registry {
         self.inner.read().providers.get(id).cloned()
     }
 
+    /// One-generation snapshot for a request: the serving provider
+    /// and whether it is file-declared (operator-trusted, SSRF-exempt),
+    /// read under a single lock. Reading the two separately lets a
+    /// reload/sync land between them, pairing one generation's
+    /// endpoint and credentials with another's trust decision.
+    pub fn provider_snapshot(&self, id: &str) -> Option<(Arc<ConfigProvider>, bool)> {
+        let data = self.inner.read();
+        let provider = data.providers.get(id).cloned()?;
+        let is_file = data.file_providers.contains_key(id);
+        Some((provider, is_file))
+    }
+
     pub fn combo(&self, name: &str) -> Option<Combo> {
         self.inner.read().combos.get(name).cloned()
     }

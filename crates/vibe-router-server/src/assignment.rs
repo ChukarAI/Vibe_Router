@@ -177,12 +177,25 @@ pub async fn get_assignment(
     let any_unconfigured = roles_cfg.as_ref().is_none_or(|r| {
         r.boss.is_none() || r.code.is_none() || r.debug.is_none() || r.chat.is_none()
     });
+    let mut fetched_aggregates = false;
     let aggregates: HashMap<String, ModelUsageAggregate> = if any_unconfigured {
-        state
+        match state
             .backend
             .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
             .await
-            .unwrap_or_default()
+        {
+            Ok(aggregates) => {
+                fetched_aggregates = true;
+                aggregates
+            }
+            // Ranking falls back to the heuristic, but the empty
+            // map must not be fed to the registry below: an
+            // error-shaped empty feed would wipe measured stats.
+            Err(e) => {
+                tracing::warn!("assignment aggregates unavailable, using heuristic picks: {e}");
+                HashMap::new()
+            }
+        }
     } else {
         HashMap::new()
     };
@@ -194,7 +207,7 @@ pub async fn get_assignment(
     // when actually fetched — a fully configured assignment did
     // not query storage and must not clear the stats with an
     // empty map.
-    if any_unconfigured {
+    if fetched_aggregates {
         state.feed_measured_stats(&aggregates);
     }
     let ready = |id: &str| get_model_status(id, &state) == "ready";

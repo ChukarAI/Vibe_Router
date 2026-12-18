@@ -1680,3 +1680,67 @@ async fn stream_remaining_zero_pacing_survives_completion() {
         "next request must rotate to the unpaced key"
     );
 }
+
+/// A reload landing mid-rotation must not produce a Franken-request:
+/// attempt 2 keeps attempt 1's generation (URL, headers, auth) even
+/// though the registry now holds a different provider under the id.
+#[tokio::test]
+async fn reload_mid_rotation_keeps_one_provider_generation() {
+    let mut mock_old = MockUpstream::sequence(vec![
+        crate::mock::Reply::DelayedJson {
+            status: 429,
+            body: r#"{"error":{"message":"rate limit"}}"#.into(),
+            header_delay: Duration::from_millis(800),
+            body_delay: Duration::ZERO,
+        },
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
+    ])
+    .await;
+    let mock_new =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"new"}}]}"#).await;
+
+    let mut old = pooled_provider("mock", &mock_old.url(), vec!["sk-one", "sk-two"]);
+    old.headers = vec![("x-generation".into(), "old".into())];
+    let registry = registry_for(old);
+    let upstream = Arc::new(HttpUpstream::new(registry.clone()));
+
+    let task = {
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            upstream
+                .execute(req("mock", false, Duration::from_secs(5)))
+                .await
+        })
+    };
+    // Attempt 1 is on the wire (its 429 headers are delayed 800ms;
+    // the mock only captures a request once its reply completes, so
+    // this is timed, with a wide margin): swap the registry
+    // generation underneath the in-flight request.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut new = pooled_provider("mock", &mock_new.url(), vec!["sk-three", "sk-four"]);
+    new.headers = vec![("x-generation".into(), "new".into())];
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![new];
+    registry.reload(&cfg);
+
+    let resp = task.await.unwrap();
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "rotation succeeds on the old generation: {resp:?}"
+    );
+    assert_eq!(mock_old.wait_for_requests(2).await, 2);
+    assert_eq!(
+        mock_new.request_count(),
+        0,
+        "attempt 2 must not go to the new generation's URL"
+    );
+    let second = mock_old.request_text(1).await;
+    assert!(
+        second.to_lowercase().contains("x-generation: old"),
+        "attempt 2 headers must be the snapshot generation: {second}"
+    );
+    assert!(
+        !second.to_lowercase().contains("x-generation: new"),
+        "attempt 2 must not carry new-generation headers: {second}"
+    );
+}
