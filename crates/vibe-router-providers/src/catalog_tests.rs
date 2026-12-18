@@ -3152,3 +3152,264 @@ fn seed_feed_generated_at_clamps_far_future_stored_value() {
     tracked.seed_feed_generated_at(Some(1_700_000_000));
     assert_eq!(tracked.feed_generated_at(), Some(1_700_000_000));
 }
+
+// -- partial-feed accumulation regressions -----------------------------------
+
+#[tokio::test]
+async fn malformed_provider_model_retains_only_its_own_overlay_model() {
+    // Regression: one malformed provider_models entry retained
+    // EVERY previous overlay model, so a model delisted in the
+    // same feed kept serving indefinitely. Only the malformed
+    // entry's own model is protected from delisting.
+    let registry = Registry::from_config(&snapshot_cfg());
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "provider_models": [
+                {"id": "keep:free"},
+                {"id": "gone:free"},
+                {"id": "bad:free", "context_length": 64000}
+            ]
+        }),
+    )
+    .await;
+    let ids: Vec<String> = registry
+        .provider("openrouter")
+        .expect("file provider")
+        .models
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    assert!(ids.contains(&"gone:free".to_string()), "setup: {ids:?}");
+
+    // `gone:free` is delisted; `bad:free` is present but malformed
+    // (a parse error is not a delisting for that one model).
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "provider_models": [
+                {"id": "keep:free"},
+                {"id": "bad:free", "context_length": "not-a-number"}
+            ]
+        }),
+    )
+    .await;
+    let ids: Vec<String> = registry
+        .provider("openrouter")
+        .expect("file provider")
+        .models
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    assert!(ids.contains(&"keep:free".to_string()), "{ids:?}");
+    assert!(
+        ids.contains(&"bad:free".to_string()),
+        "malformed entry's model retained: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"gone:free".to_string()),
+        "delisted model must not ride along with the malformed entry: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn catalog_overlay_mention_does_not_block_legacy_cleanup() {
+    // Regression: the shared protected set let a providers_catalog
+    // overlay mention keep a legacy-owned registration alive after
+    // `providers: []` authorized its cleanup.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"sharedprov","base_url":"https://shared.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ]
+        }),
+    )
+    .await;
+    assert!(registry.provider("sharedprov").is_some(), "setup");
+
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [],
+            "providers_catalog": [
+                catalog_entry("sharedprov", "card_or_deposit", true, "openai_compat")
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("sharedprov").is_none(),
+        "overlay mention in another collection must not block present-empty cleanup"
+    );
+    assert!(!tracked.contains("sharedprov"));
+}
+
+#[tokio::test]
+async fn legacy_overlay_mention_does_not_block_catalog_cleanup() {
+    // Mirror regression: a legacy `providers` overlay mention kept
+    // a providers_catalog-owned registration alive after
+    // `providers_catalog: []` authorized its cleanup.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat")
+            ]
+        }),
+    )
+    .await;
+    assert!(registry.provider("freeprov").is_some(), "setup");
+
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [],
+            "providers": [
+                {"id":"freeprov","base_url":"https://api.freeprov.example/v1/chat/completions",
+                 "models":[{"id":"model-a"}]}
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        registry.provider("freeprov").is_none(),
+        "overlay mention in another collection must not block present-empty cleanup"
+    );
+    assert!(!tracked.contains("freeprov"));
+}
+
+#[tokio::test]
+async fn providers_only_shrink_rebuilds_daily_free() {
+    // Regression: the daily-free rebuild condition missed
+    // `providers`, so a providers-only shrink left the removed
+    // provider's model in the combo as a stale member.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"],
+            "keyless_endpoints": [
+                {"name":"Free API","base_url":"https://free.example/v1","models":["free-model"]}
+            ]
+        }),
+    )
+    .await;
+    let chain = registry.combo("daily-free").expect("daily-free built");
+    assert!(chain.models.contains(&"catpub/m1".to_string()), "setup");
+    assert!(
+        chain
+            .models
+            .contains(&"radar-free-api/free-model".to_string()),
+        "setup"
+    );
+
+    // Only `providers` present, now empty: catpub is deregistered
+    // and its combo member must go with it; the retained keyless
+    // candidate stays.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({ "providers": [] }),
+    )
+    .await;
+    assert!(registry.provider("catpub").is_none());
+    assert_eq!(
+        registry
+            .combo("daily-free")
+            .expect("daily-free rebuilt")
+            .models,
+        vec!["radar-free-api/free-model".to_string()],
+        "providers-only shrink must rebuild daily-free without the stale member"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_payload_key_order_and_malformed_round_trip() {
+    // The retained snapshot is stored serialized and assembled by
+    // concatenation; the payload must keep the sorted-key byte
+    // shape the previous Value-map assembly produced (the CLI
+    // hash check relies on it), and malformed entries must
+    // round-trip verbatim through a replay.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "generated_at": 1_700_000_000,
+            "updated_at": "2023-11-14T22:13:20Z",
+            "providers": [
+                {"id":"catpub","base_url":"https://api.catpub.example/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["catpub/m1"],
+            "providers_catalog": [
+                catalog_entry("freeprov", "truly_free", false, "openai_compat"),
+                {"provider_id":"broken","models":"not-a-list"}
+            ]
+        }),
+    )
+    .await;
+    let payload = tracked
+        .snapshot_payload("https://feed.example/c.json")
+        .expect("snapshot");
+    let keys = [
+        "\"daily_free_chain\"",
+        "\"generated_at\"",
+        "\"providers\"",
+        "\"providers_catalog\"",
+        "\"updated_at\"",
+        "\"url\"",
+    ];
+    let positions: Vec<usize> = keys
+        .iter()
+        .map(|k| {
+            payload
+                .find(k)
+                .unwrap_or_else(|| panic!("{k} in {payload}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "sorted key order: {payload}"
+    );
+    assert!(
+        payload.contains("\"broken\""),
+        "malformed retained: {payload}"
+    );
+
+    let fresh = empty_registry();
+    let mut fresh_tracked = CatalogTracked::default();
+    crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut fresh_tracked,
+        &payload,
+        "https://feed.example/c.json",
+    )
+    .await
+    .expect("replay ok");
+    assert_eq!(
+        fresh_tracked.snapshot_payload("https://feed.example/c.json"),
+        Some(payload),
+        "replay re-snapshot is byte-identical, malformed entry included"
+    );
+}

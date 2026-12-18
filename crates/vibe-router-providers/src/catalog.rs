@@ -702,16 +702,21 @@ pub struct CatalogTracked {
     /// overlays, and daily-free chain the live syncs built,
     /// including partial-feed retention: an absent collection in
     /// the last feed still contributes its retained snapshot here.
-    snapshot_providers: Option<serde_json::Value>,
-    snapshot_daily_free_chain: Option<serde_json::Value>,
-    snapshot_provider_models: Option<serde_json::Value>,
-    snapshot_keyless_endpoints: Option<serde_json::Value>,
-    snapshot_providers_catalog: Option<serde_json::Value>,
+    /// Stored serialized (not as `serde_json::Value` trees): the
+    /// retained snapshot lives for the process lifetime and is
+    /// re-assembled on every sync, so it is kept in the compact
+    /// form it is persisted in — no deep clone + re-serialize of
+    /// every collection per sync.
+    snapshot_providers: Option<Box<str>>,
+    snapshot_daily_free_chain: Option<Box<str>>,
+    snapshot_provider_models: Option<Box<str>>,
+    snapshot_keyless_endpoints: Option<Box<str>>,
+    snapshot_providers_catalog: Option<Box<str>>,
     /// Raw `generated_at` / `updated_at` from the newest applied
     /// feed that stated either, retained so a replay derives the
     /// same watermark the live sync did.
-    snapshot_generated_at: Option<serde_json::Value>,
-    snapshot_updated_at: Option<serde_json::Value>,
+    snapshot_generated_at: Option<Box<str>>,
+    snapshot_updated_at: Option<Box<str>>,
 }
 
 impl CatalogTracked {
@@ -776,33 +781,58 @@ impl CatalogTracked {
     /// truncated document that would replay as a partial feed
     /// and deregister the rest.
     pub fn snapshot_payload(&self, url: &str) -> Option<String> {
-        let collections: [(&str, &Option<serde_json::Value>); 5] = [
-            ("providers", &self.snapshot_providers),
-            ("daily_free_chain", &self.snapshot_daily_free_chain),
-            ("provider_models", &self.snapshot_provider_models),
-            ("keyless_endpoints", &self.snapshot_keyless_endpoints),
-            ("providers_catalog", &self.snapshot_providers_catalog),
+        // Assembled by concatenation from the serialized retained
+        // collections, in the sorted key order the previous
+        // `serde_json::Map` assembly produced, so payload bytes
+        // are unchanged (the CLI hash check relies on the
+        // replay/re-snapshot fixed point).
+        let fields: [(&str, Option<&str>); 7] = [
+            (
+                "daily_free_chain",
+                self.snapshot_daily_free_chain.as_deref(),
+            ),
+            ("generated_at", self.snapshot_generated_at.as_deref()),
+            (
+                "keyless_endpoints",
+                self.snapshot_keyless_endpoints.as_deref(),
+            ),
+            ("provider_models", self.snapshot_provider_models.as_deref()),
+            ("providers", self.snapshot_providers.as_deref()),
+            (
+                "providers_catalog",
+                self.snapshot_providers_catalog.as_deref(),
+            ),
+            ("updated_at", self.snapshot_updated_at.as_deref()),
         ];
-        if collections.iter().all(|(_, v)| v.is_none()) {
+        if self.snapshot_providers.is_none()
+            && self.snapshot_daily_free_chain.is_none()
+            && self.snapshot_provider_models.is_none()
+            && self.snapshot_keyless_endpoints.is_none()
+            && self.snapshot_providers_catalog.is_none()
+        {
             return None;
         }
-        let mut doc = serde_json::Map::new();
-        doc.insert(
-            "url".to_string(),
-            serde_json::Value::String(url.to_string()),
-        );
-        if let Some(generated_at) = &self.snapshot_generated_at {
-            doc.insert("generated_at".to_string(), generated_at.clone());
-        }
-        if let Some(updated_at) = &self.snapshot_updated_at {
-            doc.insert("updated_at".to_string(), updated_at.clone());
-        }
-        for (key, value) in collections {
+        let url_json = serde_json::Value::String(url.to_string()).to_string();
+        let mut payload = String::from("{");
+        let mut first = true;
+        for (key, value) in fields {
             if let Some(value) = value {
-                doc.insert(key.to_string(), value.clone());
+                if !first {
+                    payload.push(',');
+                }
+                first = false;
+                payload.push('"');
+                payload.push_str(key);
+                payload.push_str("\":");
+                payload.push_str(value);
             }
         }
-        let payload = serde_json::Value::Object(doc).to_string();
+        if !first {
+            payload.push(',');
+        }
+        payload.push_str("\"url\":");
+        payload.push_str(&url_json);
+        payload.push('}');
         if payload.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
             tracing::warn!(
                 bytes = payload.len(),
@@ -944,6 +974,26 @@ async fn apply_catalog_doc(
     // the previous snapshot. Only an explicitly present (possibly empty)
     // collection authorizes stale cleanup for that collection. A feed that
     // carries at least one collection syncs as before.
+    // A known collection key present but not an array (a publish
+    // shape error) counts as absent — previous state retained —
+    // but never silently: the feed is malformed and the log
+    // should say so instead of looking like a partial publish.
+    for key in [
+        "providers",
+        "daily_free_chain",
+        "provider_models",
+        "keyless_endpoints",
+        "providers_catalog",
+    ] {
+        if let Some(value) = doc.get(key) {
+            if !value.is_array() {
+                tracing::warn!(
+                    collection = key,
+                    "catalog collection present but not an array; treating as absent"
+                );
+            }
+        }
+    }
     let present = |key: &str| doc.get(key).is_some_and(|v| v.is_array());
     let providers_present = present("providers");
     let daily_chain_present = present("daily_free_chain");
@@ -1093,10 +1143,16 @@ async fn apply_catalog_doc(
     let mut current_legacy_runtime = HashSet::new();
     let mut current_catalog_runtime = HashSet::new();
     let mut current_keyless_runtime = HashSet::new();
-    // Previous registrations that must survive this sync's cleanup:
-    // malformed-but-readable entries, SSRF-rejected refreshes, and
-    // registrations an overlay entry still depends on.
-    let mut protected_runtime: HashSet<String> = HashSet::new();
+    // Previous registrations that must survive this sync's cleanup,
+    // per owning collection: malformed-but-readable entries and
+    // SSRF-rejected refreshes protect only their own collection's
+    // registrations. An overlay mention in one collection must
+    // not block another collection's present-empty cleanup —
+    // a shared set let a stale anonymous provider keep serving
+    // because a different collection still mentioned its id.
+    let mut protected_legacy: HashSet<String> = HashSet::new();
+    let mut protected_catalog: HashSet<String> = HashSet::new();
+    let mut protected_keyless: HashSet<String> = HashSet::new();
     // Registrations the operator has taken over with credentials:
     // catalog ownership ends, cleanup must never remove them.
     let mut untracked: HashSet<String> = HashSet::new();
@@ -1178,7 +1234,7 @@ async fn apply_catalog_doc(
                         provider = %cp.id,
                         "catalog refresh rejected: base_url is not a public http(s) host; keeping previous registration"
                     );
-                    protected_runtime.insert(cp.id.clone());
+                    protected_legacy.insert(cp.id.clone());
                     continue;
                 }
                 let mut refreshed = (**previous).clone();
@@ -1215,7 +1271,7 @@ async fn apply_catalog_doc(
                         .entry(cp.id.clone())
                         .or_default()
                         .extend(cp.models.iter().map(CatalogModel::to_spec));
-                    protected_runtime.insert(cp.id.clone());
+                    protected_legacy.insert(cp.id.clone());
                     untracked.insert(cp.id.clone());
                 }
             }
@@ -1227,7 +1283,7 @@ async fn apply_catalog_doc(
                     .entry(cp.id.clone())
                     .or_default()
                     .extend(cp.models.iter().map(CatalogModel::to_spec));
-                protected_runtime.insert(cp.id.clone());
+                protected_legacy.insert(cp.id.clone());
                 if !is_file
                     && runtime_existing
                         .as_deref()
@@ -1287,7 +1343,7 @@ async fn apply_catalog_doc(
                         .entry(cp.id.clone())
                         .or_default()
                         .extend(cp.models.iter().map(CatalogModel::to_spec));
-                    protected_runtime.insert(cp.id.clone());
+                    protected_legacy.insert(cp.id.clone());
                     if registry
                         .runtime_provider(&cp.id)
                         .as_deref()
@@ -1301,7 +1357,7 @@ async fn apply_catalog_doc(
         current.insert(cp.id.clone());
     }
     for id in &malformed_legacy {
-        protected_runtime.insert(id.clone());
+        protected_legacy.insert(id.clone());
         if let Some(specs) = tracked.legacy_overlays.get(id) {
             legacy_overlays
                 .entry(id.clone())
@@ -1318,13 +1374,24 @@ async fn apply_catalog_doc(
     let openrouter_retained = (tracked.legacy_runtime.contains("openrouter") && !providers_present)
         || (tracked.catalog_runtime.contains("openrouter") && !providers_catalog_present)
         || (tracked.keyless_runtime.contains("openrouter") && !keyless_present);
+    // Protection counts only from the collection that owns the
+    // registration: a legacy overlay mention must not make a
+    // catalog-owned openrouter look persistent while
+    // `providers_catalog: []` is about to deregister it (and
+    // vice versa).
+    let openrouter_protected = (tracked.legacy_runtime.contains("openrouter")
+        && protected_legacy.contains("openrouter"))
+        || (tracked.catalog_runtime.contains("openrouter")
+            && protected_catalog.contains("openrouter"))
+        || (tracked.keyless_runtime.contains("openrouter")
+            && protected_keyless.contains("openrouter"));
     let openrouter_is_persistent = registry.provider("openrouter").is_some()
         && (registry.is_file_provider("openrouter")
             || !tracked.contains("openrouter")
             || current_legacy_runtime.contains("openrouter")
             || current_catalog_runtime.contains("openrouter")
             || current_keyless_runtime.contains("openrouter")
-            || protected_runtime.contains("openrouter")
+            || openrouter_protected
             || openrouter_retained);
     if provider_models_present {
         daily_provider_models = catalog
@@ -1351,17 +1418,26 @@ async fn apply_catalog_doc(
             if !malformed_provider_models.is_empty() {
                 if let Some(previous) = tracked.provider_model_overlays.get("openrouter") {
                     let fresh_ids: HashSet<String> = specs.iter().map(|m| m.id.clone()).collect();
+                    // Only the malformed entries' own models are
+                    // protected from delisting; retaining every
+                    // previous model let one bad entry keep
+                    // delisted models serving indefinitely.
                     specs.extend(
                         previous
                             .iter()
-                            .filter(|m| !fresh_ids.contains(&m.id))
+                            .filter(|m| {
+                                !fresh_ids.contains(&m.id)
+                                    && malformed_provider_models.contains(&m.id)
+                            })
                             .cloned(),
                     );
                 }
             }
             provider_model_overlays.insert("openrouter".to_string(), specs);
             current.insert("openrouter".to_string());
-            protected_runtime.insert("openrouter".to_string());
+            // No protected-set insert: provider_models owns no
+            // runtime registration, so its overlay mention must
+            // not block the owning collection's cleanup.
             if !registry.is_file_provider("openrouter")
                 && registry
                     .runtime_provider("openrouter")
@@ -1457,7 +1533,7 @@ async fn apply_catalog_doc(
                 .entry(id.clone())
                 .or_default()
                 .extend(overlay_specs());
-            protected_runtime.insert(id);
+            protected_catalog.insert(id);
             continue;
         }
         match existing {
@@ -1473,7 +1549,7 @@ async fn apply_catalog_doc(
                         provider = %id,
                         "providers_catalog refresh rejected: base_url is not a public http(s) host; keeping previous registration"
                     );
-                    protected_runtime.insert(id.clone());
+                    protected_catalog.insert(id.clone());
                     daily_catalog.extend(
                         tracked
                             .daily_catalog
@@ -1524,7 +1600,7 @@ async fn apply_catalog_doc(
                         .or_default()
                         .extend(overlay_specs());
                     current.insert(id.clone());
-                    protected_runtime.insert(id.clone());
+                    protected_catalog.insert(id.clone());
                     untracked.insert(id.clone());
                     daily_catalog.extend(
                         tracked
@@ -1554,7 +1630,7 @@ async fn apply_catalog_doc(
                     .or_default()
                     .extend(overlay_specs());
                 current.insert(id.clone());
-                protected_runtime.insert(id.clone());
+                protected_catalog.insert(id.clone());
                 if !is_file
                     && runtime_existing
                         .as_deref()
@@ -1610,7 +1686,7 @@ async fn apply_catalog_doc(
                         .or_default()
                         .extend(overlay_specs());
                     current.insert(id.clone());
-                    protected_runtime.insert(id.clone());
+                    protected_catalog.insert(id.clone());
                     if registry
                         .runtime_provider(&id)
                         .as_deref()
@@ -1629,7 +1705,7 @@ async fn apply_catalog_doc(
         }
     }
     for id in &malformed_catalog {
-        protected_runtime.insert(id.clone());
+        protected_catalog.insert(id.clone());
         if let Some(specs) = tracked.catalog_overlays.get(id) {
             catalog_overlays
                 .entry(id.clone())
@@ -1670,7 +1746,7 @@ async fn apply_catalog_doc(
                 provider = %id,
                 "catalog keyless endpoint rejected: provider id is configured in the file"
             );
-            protected_runtime.insert(id.clone());
+            protected_keyless.insert(id.clone());
             daily_keyless.extend(
                 tracked
                     .daily_keyless
@@ -1700,7 +1776,7 @@ async fn apply_catalog_doc(
                     provider = %id,
                     "catalog keyless endpoint skipped: id is owned by an operator runtime provider"
                 );
-                protected_runtime.insert(id.clone());
+                protected_keyless.insert(id.clone());
                 untracked.insert(id.clone());
                 daily_keyless.extend(
                     tracked
@@ -1718,7 +1794,7 @@ async fn apply_catalog_doc(
                 provider = %id,
                 "catalog keyless endpoint rejected: base_url is not a public http(s) host; keeping any previous registration"
             );
-            protected_runtime.insert(id.clone());
+            protected_keyless.insert(id.clone());
             daily_keyless.extend(
                 tracked
                     .daily_keyless
@@ -1771,7 +1847,7 @@ async fn apply_catalog_doc(
                 provider = %id,
                 "catalog keyless endpoint refused: id changed hands during sync"
             );
-            protected_runtime.insert(id.clone());
+            protected_keyless.insert(id.clone());
             untracked.insert(id.clone());
             daily_keyless.extend(
                 tracked
@@ -1785,7 +1861,7 @@ async fn apply_catalog_doc(
     for name in &malformed_keyless {
         if let Some(slug) = radar_provider_slug(name) {
             let id = format!("radar-{slug}");
-            protected_runtime.insert(id.clone());
+            protected_keyless.insert(id.clone());
             daily_keyless.extend(
                 tracked
                     .daily_keyless
@@ -1841,11 +1917,12 @@ async fn apply_catalog_doc(
         .collect();
     let cleanup = |present: bool,
                    previous: &HashSet<String>,
-                   current_set: &HashSet<String>|
+                   current_set: &HashSet<String>,
+                   protected: &HashSet<String>|
      -> HashSet<String> {
         let mut final_set: HashSet<String> = if present {
             current_set
-                .union(&previous.intersection(&protected_runtime).cloned().collect())
+                .union(&previous.intersection(protected).cloned().collect())
                 .cloned()
                 .collect()
         } else {
@@ -1857,7 +1934,7 @@ async fn apply_catalog_doc(
         });
         if present {
             for id in previous.difference(&final_set) {
-                if current_any_runtime.contains(id) || protected_runtime.contains(id) {
+                if current_any_runtime.contains(id) || protected.contains(id) {
                     continue;
                 }
                 // Last ownership guard: a registration that gained
@@ -1889,16 +1966,19 @@ async fn apply_catalog_doc(
         providers_present,
         &tracked.legacy_runtime.clone(),
         &current_legacy_runtime,
+        &protected_legacy,
     );
     tracked.catalog_runtime = cleanup(
         providers_catalog_present,
         &tracked.catalog_runtime.clone(),
         &current_catalog_runtime,
+        &protected_catalog,
     );
     tracked.keyless_runtime = cleanup(
         keyless_present,
         &tracked.keyless_runtime.clone(),
         &current_keyless_runtime,
+        &protected_keyless,
     );
     tracked.daily_chain = daily_chain;
     tracked.daily_provider_models = daily_provider_models;
@@ -1917,13 +1997,17 @@ async fn apply_catalog_doc(
     // tools-first + feed order, deterministically. Tier/score are
     // stated evidence only — never derived from ids or sizes.
     // Rebuilt only when at least one daily-free input collection was
-    // present; absent inputs contribute their retained candidates,
-    // so a partial feed neither empties nor freezes the chain.
+    // present — `providers` included, since chain members resolve
+    // through legacy registrations and a providers-only shrink
+    // must drop the removed provider's members; absent inputs
+    // contribute their retained candidates, so a partial feed
+    // neither empties nor freezes the chain.
     // Candidates: legacy chain, OpenRouter provider_models, keyless
     // endpoints, and auto-registered providers_catalog models (the
     // qualifying condition states them truly free and keyless, the
     // same claim the keyless endpoints make).
-    if daily_chain_present
+    if providers_present
+        || daily_chain_present
         || provider_models_present
         || keyless_present
         || providers_catalog_present
@@ -2087,23 +2171,35 @@ async fn apply_catalog_doc(
     // apply — a rejected (stale / collection-less) feed never
     // overwrites the snapshot a restart would replay.
     if providers_present {
-        tracked.snapshot_providers = doc.get("providers").cloned();
+        tracked.snapshot_providers = doc.get("providers").map(|v| v.to_string().into_boxed_str());
     }
     if daily_chain_present {
-        tracked.snapshot_daily_free_chain = doc.get("daily_free_chain").cloned();
+        tracked.snapshot_daily_free_chain = doc
+            .get("daily_free_chain")
+            .map(|v| v.to_string().into_boxed_str());
     }
     if provider_models_present {
-        tracked.snapshot_provider_models = doc.get("provider_models").cloned();
+        tracked.snapshot_provider_models = doc
+            .get("provider_models")
+            .map(|v| v.to_string().into_boxed_str());
     }
     if keyless_present {
-        tracked.snapshot_keyless_endpoints = doc.get("keyless_endpoints").cloned();
+        tracked.snapshot_keyless_endpoints = doc
+            .get("keyless_endpoints")
+            .map(|v| v.to_string().into_boxed_str());
     }
     if providers_catalog_present {
-        tracked.snapshot_providers_catalog = doc.get("providers_catalog").cloned();
+        tracked.snapshot_providers_catalog = doc
+            .get("providers_catalog")
+            .map(|v| v.to_string().into_boxed_str());
     }
     if doc.get("generated_at").is_some() || doc.get("updated_at").is_some() {
-        tracked.snapshot_generated_at = doc.get("generated_at").cloned();
-        tracked.snapshot_updated_at = doc.get("updated_at").cloned();
+        tracked.snapshot_generated_at = doc
+            .get("generated_at")
+            .map(|v| v.to_string().into_boxed_str());
+        tracked.snapshot_updated_at = doc
+            .get("updated_at")
+            .map(|v| v.to_string().into_boxed_str());
     }
     Ok(registered)
 }
