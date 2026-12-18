@@ -84,6 +84,18 @@ auto_combos = true
 # Default 60000 (a full 32 MiB payload at ~4.5 Mbit/s); raise
 # for slower links. Hot-reloadable. 0 is rejected — no off switch.
 # body_read_timeout_ms = 60000
+# Global cap on concurrently served inference requests
+# (chat/completions + messages). Per-request resources are
+# bounded, but the concurrent count was not: 1,000 concurrent
+# 100 KB requests cost ~700 MB + 2,000 FDs. Omit to defer to
+# the hardware profile (VPS 32, Portable 128, Workstation
+# 256). Excess requests are rejected, never queued: 503
+# (overloaded / Anthropic overloaded_error) + Retry-After: 1,
+# before the body is read; the slot is held until the
+# response stream ends. Dashboard/models/admin are exempt.
+# Hot-reloadable (shrinking never revokes held slots).
+# 0 is rejected — no off switch.
+# max_concurrent_requests = 128
 
 [storage]
 # SQLite database for usage metrics and runtime-authored state

@@ -506,6 +506,13 @@ impl RouterConfig {
                 )));
             }
         }
+        if self.server.max_concurrent_requests == Some(0) {
+            return Err(ConfigError::invalid(
+                "server.max_concurrent_requests must be > 0 when set (omit it to defer \
+                 to the hardware profile; there is no off switch: an unbounded \
+                 concurrent-request count is the resource hole it closes)",
+            ));
+        }
         if self.server.body_read_timeout_ms == 0 {
             return Err(ConfigError::invalid(
                 "server.body_read_timeout_ms must be > 0 (there is no off switch: \
@@ -891,6 +898,27 @@ pub struct ServerConfig {
     /// closes, so there is no off switch.
     #[serde(default = "default_body_read_timeout_ms")]
     pub body_read_timeout_ms: u64,
+    /// Global cap on concurrently served inference requests
+    /// (`POST /v1/chat/completions` + `POST /v1/messages`).
+    /// Per-request resources are bounded (32 MiB body, body-read
+    /// deadline) but the concurrent count was not: measured
+    /// ~84 KB RSS + 2 FDs per sleeping request and ~5.9 MB per
+    /// 1 MiB-body request, retained after disconnect, so 1,000
+    /// concurrent 100 KB requests cost ~700 MB + 2,000 FDs —
+    /// reachable by legitimate parallel-agent load, not only
+    /// abuse. Absent defers to the hardware profile (VPS 32,
+    /// Portable 128, Workstation 256), like
+    /// `cache.max_memory_mb`. An explicit value is honored.
+    /// Excess requests are rejected, never queued: `503`
+    /// (`overloaded` / Anthropic `overloaded_error`) +
+    /// `Retry-After: 1`, before the body is read. The permit is
+    /// held until the response stream ends; dashboard, models,
+    /// and admin routes are exempt. Applies on config reload
+    /// without a restart (shrinking never revokes held permits).
+    /// Zero is a config error, not "no cap" — there is no off
+    /// switch.
+    #[serde(default)]
+    pub max_concurrent_requests: Option<usize>,
 }
 
 fn default_host() -> String {
@@ -927,6 +955,7 @@ impl Default for ServerConfig {
             auto_combos: true,
             combo_latency_ordering: false,
             body_read_timeout_ms: default_body_read_timeout_ms(),
+            max_concurrent_requests: None,
         }
     }
 }
@@ -1751,6 +1780,29 @@ id = "gpt-plain:free"
         assert!(
             err.to_string()
                 .contains("server.body_read_timeout_ms must be > 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn max_concurrent_requests_absent_defers_and_explicit_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(
+            cfg.server.max_concurrent_requests, None,
+            "absent = defer to the hardware profile"
+        );
+        let toml = format!("[server]\nmax_concurrent_requests = 7\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(cfg.server.max_concurrent_requests, Some(7));
+    }
+
+    #[test]
+    fn zero_max_concurrent_requests_is_rejected() {
+        let toml = format!("[server]\nmax_concurrent_requests = 0\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("zero cap is not a policy");
+        assert!(
+            err.to_string()
+                .contains("server.max_concurrent_requests must be > 0"),
             "{err}"
         );
     }

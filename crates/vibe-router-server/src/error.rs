@@ -84,6 +84,7 @@ mod tests {
                 },
                 504,
             ),
+            (RouterError::Overloaded { limit: 32 }, 503),
             (RouterError::Internal("x".into()), 500),
         ];
         for (err, want) in cases {
@@ -140,6 +141,24 @@ mod tests {
             .parse()
             .unwrap();
         assert!((1..=86_400).contains(&secs), "retry-after {secs}");
+    }
+
+    #[test]
+    fn overloaded_is_503_with_retry_after_1() {
+        // Saturation is not a rate limit (429) and not a down
+        // candidate: 503, code `overloaded`, fixed 1s hint.
+        let err = RouterError::Overloaded { limit: 1 };
+        let resp = into_response(&err);
+        assert_eq!(resp.status().as_u16(), 503);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            Some("1")
+        );
+        let v = err.to_json();
+        assert_eq!(v["error"]["code"], "overloaded");
+        assert_eq!(v["error"]["type"], "server_error");
     }
 
     #[test]

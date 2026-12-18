@@ -62,6 +62,14 @@ pub struct HardwareProfile {
     pub portable_root: Option<String>,
     /// Effective cache capacity in MB for `vibe-router-cache`.
     pub cache_capacity_mb: usize,
+    /// Default global cap on concurrently served inference
+    /// requests when `server.max_concurrent_requests` is absent.
+    /// Per-request resources are already bounded (32 MiB body,
+    /// body-read deadline); without a count bound, N sleeping
+    /// requests hold N handler tasks, upstream connections, and
+    /// bodies — measured ~84 KB RSS + 2 FDs per idle request and
+    /// ~5.9 MB per 1 MiB-body request, retained after disconnect.
+    pub max_concurrent_requests: usize,
     /// If true, use in-memory SQLite with periodic flush (zero flash wear on USB).
     pub memory_first_storage: bool,
 }
@@ -122,11 +130,16 @@ impl HardwareProfile {
             }
         };
 
-        let (cache_capacity_mb, memory_first_storage) = match effective_profile {
-            RuntimeProfile::Vps => (4, false),       // 4MB cache, low RSS
-            RuntimeProfile::Portable => (256, true), // 256MB cache, RAM-first zero wear
-            RuntimeProfile::Workstation | RuntimeProfile::Auto => (256, false),
-        };
+        let (cache_capacity_mb, memory_first_storage, max_concurrent_requests) =
+            match effective_profile {
+                // 4MB cache, low RSS; 32 in flight bounds idle-request
+                // RSS/FDs on a small VPS while leaving headroom for
+                // parallel agents.
+                RuntimeProfile::Vps => (4, false, 32),
+                // 256MB cache, RAM-first zero wear.
+                RuntimeProfile::Portable => (256, true, 128),
+                RuntimeProfile::Workstation | RuntimeProfile::Auto => (256, false, 256),
+            };
 
         Self {
             profile: effective_profile,
@@ -136,6 +149,7 @@ impl HardwareProfile {
             portable_root,
             cache_capacity_mb,
             memory_first_storage,
+            max_concurrent_requests,
         }
     }
 
@@ -267,6 +281,7 @@ mod tests {
         assert!(hp.cpu_cores > 0);
         assert_eq!(hp.cache_capacity_mb, 256);
         assert!(!hp.memory_first_storage);
+        assert_eq!(hp.max_concurrent_requests, 256);
     }
 
     #[test]
@@ -275,6 +290,7 @@ mod tests {
         assert_eq!(hp.profile, RuntimeProfile::Vps);
         assert_eq!(hp.cache_capacity_mb, 4);
         assert!(!hp.memory_first_storage);
+        assert_eq!(hp.max_concurrent_requests, 32);
     }
 
     #[test]
@@ -283,6 +299,7 @@ mod tests {
         assert_eq!(hp.profile, RuntimeProfile::Portable);
         assert_eq!(hp.cache_capacity_mb, 256);
         assert!(hp.memory_first_storage);
+        assert_eq!(hp.max_concurrent_requests, 128);
     }
 
     #[test]

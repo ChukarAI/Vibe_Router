@@ -182,6 +182,28 @@ server-side only) instead of a dropped connection; a panic inside an
 already-committed streaming body still aborts that stream, since no
 envelope is possible after the `200` head.
 
+The concurrent inference count is bounded the same way, by
+`server.max_concurrent_requests` (absent = hardware-profile default:
+VPS 32, Portable 128, Workstation 256, the `cache.max_memory_mb`
+pattern; explicit values honored, `0` rejected, no off switch).
+Per-request resources were already capped, but the count was not:
+measured ~84 KB RSS + 2 FDs per sleeping request and ~5.9 MB per
+1 MiB-body request, retained after disconnect — 1,000 concurrent
+100 KB requests ≈ 700 MB + 2,000 FDs, reachable by legitimate
+parallel-agent load. A permit is taken after auth and before the
+body extractor (rejected bodies are never read; saturation never
+masks a 401), held until the response stream ends (moved into the
+relay/outcome task, including the early-commit path; cache hits
+release at return), and excess requests are rejected — never
+queued — with `503` (`overloaded` / Anthropic `overloaded_error`,
+distinct from a 429 quota window) + `Retry-After: 1`. Dashboard,
+models, and admin routes are exempt. The gate resizes on config
+reload: shrinking forgets idle permits and records the rest as
+debt paid by releasing permits, so held permits are never revoked
+and the limit converges as in-flight requests drain; growing
+cancels debt before adding permits. `GET /api/status` reports
+`concurrency.{limit,in_flight,rejected_total}`.
+
 ### Failover, retry, and rate limits — separated
 
 Three distinct layers, because conflating them is what makes 9Router's cooldown

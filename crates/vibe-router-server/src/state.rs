@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use vibe_router_config::{AppConfig, ConfigClassifier};
-use vibe_router_core::{HardwareProfile, ModelRegistry, RuntimeProfile};
+use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
 use vibe_router_health::HealthState;
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyTag, Registry};
 use vibe_router_routing::{BudgetGate, Policy, Router};
@@ -79,6 +79,14 @@ pub struct AppState {
     /// validation rejects an explicit 0 and the default is 60s,
     /// so there is no disabled state to encode.
     body_read_timeout_ms: AtomicU64,
+    /// Global concurrent-inference-request gate
+    /// (`server.max_concurrent_requests`, absent = hardware
+    /// profile default). Inference handlers acquire a permit
+    /// after auth, before the body is read, and hold it until
+    /// the response stream ends; excess requests are rejected
+    /// `503` + `Retry-After: 1`, never queued. Resized in place
+    /// on config reload; dashboard/models/admin never touch it.
+    pub concurrency: Arc<ConcurrencyGate>,
     /// Cache TTL / capacity the live cache was built with. Both are
     /// baked into the LRU at construction, so a reload changing
     /// them is restart-only — `swap_config` warns instead of
@@ -152,6 +160,175 @@ pub struct AppState {
     /// Bumped by [`AppState::record_usage`] on every successful
     /// record; see `totals_cache`.
     totals_generation: AtomicU64,
+}
+
+/// Global cap on concurrently served inference requests: a
+/// resizable semaphore plus the bookkeeping a plain semaphore
+/// cannot express.
+///
+/// Reject, don't queue: [`Self::try_acquire`] never waits, so a
+/// saturated router answers `503` + `Retry-After: 1` immediately
+/// instead of stacking handler tasks, bodies, and upstream
+/// connections behind a queue — the unbounded count is exactly
+/// the resource hole being closed (measured ~84 KB RSS + 2 FDs
+/// per sleeping request, ~5.9 MB per 1 MiB-body request).
+///
+/// Resize (config reload) never revokes a held permit. Growing
+/// adds permits; shrinking forgets idle permits first and
+/// records the rest as `shrink_debt`: permits released while
+/// debt is outstanding are forgotten instead of returned, so
+/// the effective limit converges to the shrunken value as
+/// in-flight requests finish rather than bouncing back to the
+/// old total. Growing again cancels outstanding debt before
+/// adding permits, so it cannot admit new requests while
+/// in-flight still exceeds the new limit.
+///
+/// Every semaphore mutation (acquire, release, resize) runs
+/// under `inner`, which keeps `available + in_flight -
+/// shrink_debt == limit` exact at all times; the critical
+/// sections are non-blocking (`try_acquire`, permit return), so
+/// the mutex is never held across an await.
+pub struct ConcurrencyGate {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    inner: Mutex<ConcurrencyInner>,
+    /// Requests rejected because the gate was saturated, since
+    /// process start (surfaced on `GET /api/status`).
+    rejected: AtomicU64,
+}
+
+struct ConcurrencyInner {
+    /// Effective cap (explicit config, else profile default).
+    limit: usize,
+    /// Permits currently held by inference requests.
+    in_flight: usize,
+    /// Released permits still to forget after a shrink below
+    /// the then-held count. Invariant: `shrink_debt <=
+    /// in_flight` (debt is only created against held permits
+    /// and is paid down by their release).
+    shrink_debt: usize,
+}
+
+/// One held inference slot. Dropping it releases the slot (or
+/// pays down shrink debt — see [`ConcurrencyGate`]). Moved into
+/// the stream relay/outcome task so the slot is held until the
+/// response stream ends, not merely until headers are sent.
+pub struct ConcurrencyPermit {
+    gate: Arc<ConcurrencyGate>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl std::fmt::Debug for ConcurrencyPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConcurrencyPermit").finish_non_exhaustive()
+    }
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        let mut inner = self.gate.inner.lock();
+        inner.in_flight -= 1;
+        if inner.shrink_debt > 0 {
+            inner.shrink_debt -= 1;
+            permit.forget();
+        } else {
+            drop(permit);
+        }
+    }
+}
+
+impl ConcurrencyGate {
+    pub fn new(limit: usize) -> Arc<Self> {
+        // Config validation rejects 0 and profile defaults are
+        // positive; clamp anyway so no caller can build a
+        // reject-everything gate or exceed the semaphore's
+        // permit ceiling (which would panic).
+        let limit = limit.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        Arc::new(Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
+            inner: Mutex::new(ConcurrencyInner {
+                limit,
+                in_flight: 0,
+                shrink_debt: 0,
+            }),
+            rejected: AtomicU64::new(0),
+        })
+    }
+
+    /// Take a slot without waiting. Saturation is
+    /// [`RouterError::Overloaded`] (503 + `Retry-After: 1`),
+    /// counted for `GET /api/status`.
+    pub fn try_acquire(self: &Arc<Self>) -> Result<ConcurrencyPermit, RouterError> {
+        let mut inner = self.inner.lock();
+        match self.semaphore.clone().try_acquire_owned() {
+            Ok(permit) => {
+                inner.in_flight += 1;
+                Ok(ConcurrencyPermit {
+                    gate: self.clone(),
+                    permit: Some(permit),
+                })
+            }
+            Err(_) => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                Err(RouterError::Overloaded { limit: inner.limit })
+            }
+        }
+    }
+
+    /// Apply a reloaded cap in place. Held permits are never
+    /// revoked; see the type docs for shrink-debt convergence.
+    pub fn resize(&self, limit: usize) {
+        let limit = limit.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let mut inner = self.inner.lock();
+        let total = self.semaphore.available_permits() + inner.in_flight - inner.shrink_debt;
+        if limit > total {
+            let grow = limit - total;
+            // Cancel shrink debt first: adding fresh permits
+            // while in-flight still exceeds the new limit would
+            // admit requests the cap says must wait for drain.
+            let cancel = inner.shrink_debt.min(grow);
+            inner.shrink_debt -= cancel;
+            let add = grow - cancel;
+            if add > 0 {
+                self.semaphore.add_permits(add);
+            }
+        } else if limit < total {
+            let shrink = total - limit;
+            let forget = shrink.min(self.semaphore.available_permits());
+            let forgotten = if forget > 0 {
+                self.semaphore.forget_permits(forget)
+            } else {
+                0
+            };
+            // Whatever could not be forgotten from the idle
+            // pool is owed by held permits as they release.
+            inner.shrink_debt += shrink - forgotten;
+        }
+        inner.limit = limit;
+    }
+
+    /// `(limit, in_flight, rejected_total)` for
+    /// `GET /api/status`.
+    pub fn snapshot(&self) -> (usize, usize, u64) {
+        let inner = self.inner.lock();
+        (
+            inner.limit,
+            inner.in_flight,
+            self.rejected.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Effective concurrent-request cap: an explicit
+/// `server.max_concurrent_requests` always wins; absent defers
+/// to the hardware profile (VPS 32, Portable 128, Workstation
+/// 256), the same pattern as `cache.max_memory_mb`.
+fn effective_max_concurrent_requests(cfg: &AppConfig, profile: &HardwareProfile) -> usize {
+    cfg.server
+        .max_concurrent_requests
+        .unwrap_or(profile.max_concurrent_requests)
 }
 
 /// The shared 24h aggregates snapshot (single-flight cell).
@@ -708,6 +885,8 @@ impl AppState {
             .cache
             .max_memory_mb
             .unwrap_or(hardware_profile.cache_capacity_mb);
+        let concurrency =
+            ConcurrencyGate::new(effective_max_concurrent_requests(cfg, &hardware_profile));
         let cache = Arc::new(vibe_router_cache::PromptCache::new(
             cache_mb * 1024 * 1024,
             Duration::from_secs(cfg.cache.ttl_seconds),
@@ -732,6 +911,7 @@ impl AppState {
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
             body_read_timeout_ms: AtomicU64::new(cfg.server.body_read_timeout_ms),
+            concurrency,
             cache_built_ttl_seconds: cfg.cache.ttl_seconds,
             cache_built_capacity_mb: cache_mb,
             restart_only: RestartOnlyConfig::from_config(cfg),
@@ -1226,6 +1406,13 @@ impl AppState {
         );
         self.body_read_timeout_ms
             .store(cfg.server.body_read_timeout_ms, Ordering::Relaxed);
+        // The concurrency cap applies live, like the body-read
+        // deadline: resizing never revokes held permits (a
+        // shrink converges as in-flight requests finish).
+        self.concurrency.resize(effective_max_concurrent_requests(
+            cfg,
+            &self.hardware_profile,
+        ));
         let capacity_mb = cfg
             .cache
             .max_memory_mb
@@ -1745,6 +1932,98 @@ mod tests {
             state.sqlite.usage_retention_days(),
             Some(vibe_router_storage::DEFAULT_USAGE_RETENTION_DAYS)
         );
+    }
+
+    #[test]
+    fn concurrency_gate_rejects_when_saturated_and_releases_on_drop() {
+        let gate = ConcurrencyGate::new(2);
+        let _a = gate.try_acquire().expect("first slot");
+        let b = gate.try_acquire().expect("second slot");
+        let err = gate.try_acquire().expect_err("saturated gate rejects");
+        assert_eq!(err, RouterError::Overloaded { limit: 2 });
+        assert_eq!(err.status(), 503);
+        assert_eq!(err.retry_after_secs(), Some(1));
+        assert_eq!(gate.snapshot(), (2, 2, 1));
+        drop(b);
+        let _c = gate.try_acquire().expect("released slot is reusable");
+        assert_eq!(gate.snapshot(), (2, 2, 1));
+    }
+
+    #[test]
+    fn concurrency_gate_shrink_never_revokes_and_converges() {
+        let gate = ConcurrencyGate::new(3);
+        let a = gate.try_acquire().unwrap();
+        let b = gate.try_acquire().unwrap();
+        let c = gate.try_acquire().unwrap();
+        // Shrink below the held count: held permits keep
+        // serving; no new request is admitted until in-flight
+        // drains below the new limit.
+        gate.resize(1);
+        assert_eq!(gate.snapshot(), (1, 3, 0));
+        assert!(gate.try_acquire().is_err());
+        drop(a); // pays shrink debt, does not free a slot
+        assert!(gate.try_acquire().is_err(), "2 held > limit 1");
+        drop(b); // pays the last debt
+        assert!(gate.try_acquire().is_err(), "1 held == limit 1");
+        drop(c); // returns the one surviving permit
+        let _d = gate.try_acquire().expect("converged to limit 1");
+        assert!(gate.try_acquire().is_err());
+        assert_eq!(gate.snapshot().0, 1);
+    }
+
+    #[test]
+    fn concurrency_gate_grow_cancels_shrink_debt_before_adding() {
+        let gate = ConcurrencyGate::new(3);
+        let a = gate.try_acquire().unwrap();
+        let b = gate.try_acquire().unwrap();
+        let c = gate.try_acquire().unwrap();
+        gate.resize(1); // debt 2 against the 3 held
+                        // Growing back to 2 must not admit a 4th request while
+                        // 3 are in flight: it cancels debt, adds nothing.
+        gate.resize(2);
+        assert!(gate.try_acquire().is_err(), "3 held > limit 2");
+        drop(a); // forgotten (remaining debt)
+        assert!(gate.try_acquire().is_err(), "2 held == limit 2");
+        drop(b); // returned: one slot free
+        let _d = gate.try_acquire().expect("drained below limit 2");
+        assert!(gate.try_acquire().is_err());
+        drop(c);
+        // Growing past the held count adds real permits.
+        gate.resize(4);
+        let _e = gate.try_acquire().unwrap();
+        let _f = gate.try_acquire().unwrap();
+        let _g = gate.try_acquire().unwrap();
+        assert!(gate.try_acquire().is_err(), "limit 4 saturated");
+        assert_eq!(gate.snapshot().0, 4);
+    }
+
+    #[tokio::test]
+    async fn max_concurrent_requests_explicit_wins_absent_defers_and_reloads() {
+        // Absent on the VPS profile defers to its default (32).
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert_eq!(state.concurrency.snapshot().0, 32);
+
+        // Reload with an explicit cap resizes in place; reload
+        // back to absent restores the profile default.
+        let mut c2 = c.clone();
+        c2.server.max_concurrent_requests = Some(1);
+        c2.router.server.max_concurrent_requests = Some(1);
+        state.swap_config(&c2).unwrap();
+        assert_eq!(state.concurrency.snapshot().0, 1);
+        state.swap_config(&c).unwrap();
+        assert_eq!(state.concurrency.snapshot().0, 32);
+
+        // Explicit at build wins over the profile default.
+        let state = AppState::build(&c2, Some(RuntimeProfile::Workstation))
+            .await
+            .unwrap();
+        assert_eq!(state.concurrency.snapshot().0, 1);
     }
 
     #[test]

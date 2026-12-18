@@ -47,6 +47,14 @@ pub enum RouterError {
     },
     /// 504 — every candidate exceeded its timeout budget.
     Timeout { requested: String, detail: String },
+    /// 503 — the global concurrent-request cap
+    /// (`server.max_concurrent_requests`) is saturated. Distinct
+    /// from [`Self::RateLimited`] (429: a model's quota window)
+    /// and [`Self::AllUnavailable`] (503: candidates down): the
+    /// router itself is full, the request was rejected before its
+    /// body was read, and retrying shortly is the whole remedy —
+    /// hence the fixed 1s `Retry-After`.
+    Overloaded { limit: usize },
     /// 500 — an internal invariant was violated.
     Internal(String),
     /// An upstream 4xx that is the *client's* problem: passed through with
@@ -68,6 +76,7 @@ impl RouterError {
             RouterError::BadGateway { .. } => 502,
             RouterError::AllUnavailable { .. } => 503,
             RouterError::Timeout { .. } => 504,
+            RouterError::Overloaded { .. } => 503,
             RouterError::Internal(_) => 500,
             RouterError::Upstream { status, .. } => *status,
         }
@@ -84,6 +93,7 @@ impl RouterError {
             RouterError::BudgetExceeded { .. } => "rate_limit_error",
             RouterError::BadGateway { .. } => "server_error",
             RouterError::AllUnavailable { .. } => "server_error",
+            RouterError::Overloaded { .. } => "server_error",
             RouterError::Timeout { .. } => "server_error",
             RouterError::Internal(_) => "server_error",
             RouterError::Upstream { status, .. } => {
@@ -107,6 +117,7 @@ impl RouterError {
             RouterError::BudgetExceeded { .. } => "daily_budget_exceeded",
             RouterError::BadGateway { .. } => "bad_gateway",
             RouterError::AllUnavailable { .. } => "service_unavailable",
+            RouterError::Overloaded { .. } => "overloaded",
             RouterError::Timeout { .. } => "gateway_timeout",
             RouterError::Internal(_) => "internal_server_error",
             RouterError::Upstream { .. } => "upstream_error",
@@ -139,6 +150,10 @@ impl RouterError {
             RouterError::Timeout { requested, detail } => {
                 format!("Request for `{requested}` timed out: {detail}")
             }
+            RouterError::Overloaded { limit } => format!(
+                "Server is at its concurrent-request limit ({limit} in flight); \
+                 retry shortly"
+            ),
             RouterError::Internal(m) => m.clone(),
             RouterError::Upstream { message, .. } => message.clone(),
         }
@@ -157,6 +172,9 @@ impl RouterError {
             // the honest hint is the time until the next UTC
             // midnight — a client retrying sooner can only fail
             // the same way (unless the cap is raised).
+            // Saturation drains as in-flight requests finish; 1s
+            // is the honest fixed hint (no queue to estimate).
+            RouterError::Overloaded { .. } => Some(1),
             RouterError::BudgetExceeded { .. } => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

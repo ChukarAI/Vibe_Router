@@ -32,7 +32,7 @@ use crate::guard::{
     self, admin_auth_failure, bearer_token, is_forbidden_runtime_secret, validate_upstream_url, CSP,
 };
 use crate::sse;
-use crate::state::AppState;
+use crate::state::{AppState, ConcurrencyPermit};
 
 /// Extract the bearer token from an Authorization header value (case-insensitive).
 fn bearer(auth: &str) -> Option<&str> {
@@ -107,7 +107,14 @@ fn anthropic_error_type(status: u16) -> &'static str {
 }
 
 fn anthropic_error_for(err: &RouterError) -> Response {
-    let err_type = anthropic_error_type(err.status());
+    // Local saturation is Anthropic's `overloaded_error` (the
+    // type clients branch on for backoff), at our 503 — not the
+    // generic `api_error` other 503s carry.
+    let err_type = if matches!(err, RouterError::Overloaded { .. }) {
+        "overloaded_error"
+    } else {
+        anthropic_error_type(err.status())
+    };
     let mut resp = anthropic_error(
         StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         err_type,
@@ -381,6 +388,55 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
     }
 }
 
+/// Global concurrent-request permit as a parts extractor: runs
+/// after [`InferenceAuth`] (an unauthenticated request must not
+/// consume a slot, and saturation must not mask a 401) and
+/// before the JSON body extractor (a rejected request's body —
+/// up to 32 MiB — is never read). Saturation answers `503`
+/// (`overloaded`) + `Retry-After: 1` immediately; requests are
+/// never queued. The handler holds the permit until the
+/// response finishes — moved into the stream relay/outcome
+/// task for streaming, dropped at return otherwise (cache hits
+/// included). Only the two inference routes take a permit;
+/// dashboard, models, and admin routes are exempt.
+pub struct InferencePermit(pub ConcurrencyPermit);
+
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for InferencePermit {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        _parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        state
+            .concurrency
+            .try_acquire()
+            .map(InferencePermit)
+            .map_err(|err| error_response(&err))
+    }
+}
+
+/// [`InferencePermit`] with the Anthropic envelope
+/// (`overloaded_error`), for `/v1/messages`.
+pub struct AnthropicPermit(pub ConcurrencyPermit);
+
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for AnthropicPermit {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        _parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        state
+            .concurrency
+            .try_acquire()
+            .map(AnthropicPermit)
+            .map_err(|err| anthropic_error_for(&err))
+    }
+}
+
 /// Unix seconds, for synthesizing the `created` field OpenAI clients expect
 /// on chat completions, chunks, and model-list entries when the upstream
 /// omitted it. Never overwrites an upstream-provided value.
@@ -468,6 +524,7 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -632,6 +689,7 @@ pub async fn chat_completions(
                         started,
                         stream_cache_key,
                         cache_generation,
+                        permit,
                     )
                 }
             },
@@ -737,6 +795,10 @@ pub async fn chat_completions(
             };
             let role_clone = role.clone();
             tokio::spawn(async move {
+                // Hold the concurrency slot until the stream
+                // outcome lands (stream end), not just until
+                // headers were sent.
+                let _permit = permit;
                 let outcome = outcome_rx.await.unwrap_or(sse::StreamOutcome {
                     usage: vibe_router_core::Usage::default(),
                     completed: false,
@@ -818,6 +880,7 @@ pub async fn chat_completions(
 pub async fn anthropic_messages(
     State(state): State<Arc<AppState>>,
     _auth: AnthropicAuth,
+    AnthropicPermit(permit): AnthropicPermit,
     headers: axum::http::HeaderMap,
     AnthropicJson(body): AnthropicJson,
 ) -> Response {
@@ -962,7 +1025,14 @@ pub async fn anthropic_messages(
             {
                 Ok(routed) => routed,
                 Err(task) => {
-                    return anthropic_committed_stream(state, task, requested_model, role, started)
+                    return anthropic_committed_stream(
+                        state,
+                        task,
+                        requested_model,
+                        role,
+                        started,
+                        permit,
+                    )
                 }
             },
             None => router.route(routed_body).await,
@@ -1037,6 +1107,9 @@ pub async fn anthropic_messages(
 
                     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
                     tokio::spawn(async move {
+                        // Hold the concurrency slot until the
+                        // stream task finishes (stream end).
+                        let _permit = permit;
                         let (completed, client_disconnected, final_usage) = anthropic_stream_task(
                             events,
                             &request_model,
@@ -1302,9 +1375,13 @@ fn openai_committed_stream(
     started: Instant,
     stream_cache_key: Option<String>,
     cache_generation: u64,
+    permit: ConcurrencyPermit,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
+        // The slot is held across committed silence and the
+        // relay, until the stream ends (or the client leaves).
+        let _permit = permit;
         let routed = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
                 record_committed_disconnect(&state, &requested_model, role, started).await;
@@ -1433,9 +1510,13 @@ fn anthropic_committed_stream(
     requested_model: String,
     role: Option<String>,
     started: Instant,
+    permit: ConcurrencyPermit,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
+        // The slot is held across committed silence and the
+        // relay, until the stream ends (or the client leaves).
+        let _permit = permit;
         let routed = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
                 record_committed_disconnect(&state, &requested_model, role, started).await;
@@ -2184,6 +2265,8 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let admin_keys_configured = state.admin_auth.lock().is_some();
     let admin_auth_required = admin_keys_configured || inference_auth_required;
     let registry = state.registry.clone();
+    let (concurrency_limit, concurrency_in_flight, concurrency_rejected) =
+        state.concurrency.snapshot();
     // Totals are TTL-cached but invalidated by every recorded
     // usage row (cache hits included), so this payload's live
     // cache counters and its totals cannot disagree about
@@ -2266,6 +2349,14 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "estimated_usage_rows": totals.estimated_usage_rows,
         },
         "cache": state.cache.stats(),
+        // Global concurrent-inference gate: effective cap,
+        // permits currently held, and saturation rejections
+        // since process start.
+        "concurrency": {
+            "limit": concurrency_limit,
+            "in_flight": concurrency_in_flight,
+            "rejected_total": concurrency_rejected,
+        },
     }))
     .into_response()
 }

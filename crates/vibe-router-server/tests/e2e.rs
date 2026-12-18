@@ -5933,3 +5933,212 @@ async fn oversized_model_and_role_rejected_at_ingress() {
         .unwrap();
     assert_ne!(resp.status(), 400, "512-byte model passes the cap");
 }
+
+// ------------------------------------------------- concurrency gate
+
+fn concurrency_cfg(good_url: &str, bad_url: &str, limit: usize) -> AppConfig {
+    let mut cfg = combo_cfg(good_url, bad_url);
+    cfg.server.max_concurrent_requests = Some(limit);
+    cfg.router.server.max_concurrent_requests = Some(limit);
+    cfg
+}
+
+/// Poll `/api/status` until the concurrency gate reports
+/// `want` in flight (the synchronization point for "the slow
+/// first request holds the only slot").
+async fn wait_in_flight(base: &str, want: u64) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let v: serde_json::Value = client()
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["concurrency"]["in_flight"] == want {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "in_flight never became {want}: {}",
+            v["concurrency"]
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn saturated_gate_rejects_503_both_surfaces_admin_exempt() {
+    // First upstream answer is slow (800ms headers); later
+    // answers are instant, so a post-release request is fast.
+    let mock = MockUpstream::sequence(vec![
+        Reply::DelayedJson {
+            status: 200,
+            body: OK_BODY.into(),
+            header_delay: Duration::from_millis(800),
+            body_delay: Duration::ZERO,
+        },
+        Reply::Json(200, OK_BODY.into()),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&concurrency_cfg(&mock.url(), &mock.url(), 1)).await;
+
+    let first = {
+        let base = base.clone();
+        tokio::spawn(async move {
+            client()
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&serde_json::json!({
+                    "model": "good/m",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .unwrap()
+        })
+    };
+    let status = wait_in_flight(&base, 1).await;
+    assert_eq!(status["concurrency"]["limit"], 1, "{status}");
+    assert_eq!(status["concurrency"]["rejected_total"], 0, "{status}");
+
+    // OpenAI surface: rejected, not queued — 503 + Retry-After: 1
+    // in the OpenAI envelope, while the first request still runs.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503, "saturated gate rejects");
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "overloaded", "{v}");
+    assert_eq!(v["error"]["type"], "server_error", "{v}");
+    assert!(v["error"]["param"].is_null(), "OpenAI envelope: {v}");
+
+    // Anthropic surface: same verdict, Anthropic envelope with
+    // the overloaded_error type clients branch on.
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503, "saturated gate rejects (Anthropic)");
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "overloaded_error", "{v}");
+
+    // Dashboard/models/admin are exempt while saturated.
+    let resp = client()
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "models exempt from the gate");
+    let status = wait_in_flight(&base, 1).await;
+    assert_eq!(
+        status["concurrency"]["rejected_total"], 2,
+        "both rejections counted: {status}"
+    );
+
+    // The first request completes normally; the rejected ones
+    // never reached the upstream.
+    let resp = first.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(mock.request_count(), 1, "rejections never routed");
+
+    // Permit released at return: the next request serves.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "slot released after completion");
+    let status = wait_in_flight(&base, 0).await;
+    assert_eq!(status["concurrency"]["rejected_total"], 2, "{status}");
+}
+
+#[tokio::test]
+async fn stream_permit_held_until_stream_ends() {
+    // Headers immediately, body after 700ms: the handler has
+    // returned and sent 200 long before the stream ends, so
+    // only a permit moved into the outcome task keeps the slot.
+    let mock = MockUpstream::sequence(vec![
+        Reply::DelayedSse {
+            chunks: sse_chunks(),
+            header_delay: Duration::ZERO,
+            body_delay: Duration::from_millis(700),
+        },
+        Reply::Json(200, OK_BODY.into()),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&concurrency_cfg(&mock.url(), &mock.url(), 1)).await;
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "stream committed");
+
+    // While the stream body is still pending upstream, the only
+    // slot is held: a second inference request is rejected.
+    let probe = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), 503, "slot held for the whole stream");
+    assert_eq!(probe.headers().get("retry-after").unwrap(), "1");
+
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("[DONE]"), "full stream delivered: {text}");
+
+    // After stream end the slot frees (the outcome task may
+    // still be booking usage for a moment, so poll briefly).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == 200 {
+            break;
+        }
+        assert_eq!(resp.status(), 503, "only saturation may refuse");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "permit never released after stream end"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

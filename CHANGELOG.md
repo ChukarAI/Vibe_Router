@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- **Global concurrency cap** (`server.max_concurrent_requests`,
+  absent = hardware-profile default VPS 32 / Portable 128 /
+  Workstation 256, hot-reloadable, `0` rejected, no off
+  switch): per-request resources were bounded but the
+  concurrent inference count was not (measured ~84 KB RSS +
+  2 FDs per sleeping request, ~5.9 MB per 1 MiB-body request;
+  1,000 concurrent 100 KB requests ≈ 700 MB + 2,000 FDs).
+  Excess `POST /v1/chat/completions` / `POST /v1/messages`
+  requests are now rejected before their body is read —
+  never queued — with `503` (`overloaded` / Anthropic
+  `overloaded_error`) + `Retry-After: 1`; the slot is held
+  until the response stream ends, dashboard/models/admin are
+  exempt, shrinking on reload never revokes held slots, and
+  `GET /api/status` gains additive
+  `concurrency.{limit,in_flight,rejected_total}`.
+
 - **Dashboard honesty:** model health on `GET /api/providers`
   (additive `health` on `GET /api/status` / `GET /api/health`
   model entries, and the dashboard badges) is now reported as
