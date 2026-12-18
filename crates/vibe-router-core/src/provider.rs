@@ -18,7 +18,10 @@ pub enum ProviderKind {
 /// How a request is authenticated against an upstream.
 ///
 /// Supports multi-key pools for rotation, failover, and rate-limit cooldown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is manual and redacts secret material (see [`SecretRef`]):
+/// derived Debug printed literal keys into logs.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Auth {
     /// `Authorization: Bearer <key>` — the OpenAI-compatible default.
     Bearer { key_pool: KeyPool },
@@ -102,7 +105,8 @@ impl KeySelectionStrategy {
 }
 
 /// A pool of secret references configured for a provider.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// `Debug` redacts literal keys (see [`SecretRef`]).
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct KeyPool {
     pub keys: Vec<SecretRef>,
     pub strategy: KeySelectionStrategy,
@@ -151,7 +155,10 @@ pub enum HeaderScheme {
 
 /// A resolvable reference to a secret. The value is looked up at request time
 /// so secrets never live in config objects or in the database.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// `Debug` is manual: a literal secret never prints. Env var names
+/// and file paths are not secret and still show, so logs stay useful.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum SecretRef {
     /// Read from the process environment.
     Env(String),
@@ -164,22 +171,83 @@ pub enum SecretRef {
 }
 
 impl SecretRef {
+    /// Parse `env:NAME`, `file:/path`, a literal key, or empty.
+    /// The scheme is case-insensitive (`ENV:KEY` is an env
+    /// reference, not a literal key spelled that way); a scheme
+    /// with nothing after it (`env:`, `file:`) is [`SecretRef::Empty`],
+    /// never a reference to an unnamed variable/file.
     pub fn parse(s: &str) -> Self {
         let s = s.trim();
         if s.is_empty() {
-            SecretRef::Empty
-        } else if let Some(rest) = s.strip_prefix("env:") {
-            SecretRef::Env(rest.to_string())
-        } else if let Some(rest) = s.strip_prefix("file:") {
-            SecretRef::File(rest.to_string())
-        } else {
-            SecretRef::Literal(s.to_string())
+            return SecretRef::Empty;
+        }
+        for (scheme, make) in [
+            ("env:", SecretRef::Env as fn(String) -> SecretRef),
+            ("file:", SecretRef::File as fn(String) -> SecretRef),
+        ] {
+            if s.get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+            {
+                let rest = s[scheme.len()..].trim();
+                return if rest.is_empty() {
+                    SecretRef::Empty
+                } else {
+                    make(rest.to_string())
+                };
+            }
+        }
+        SecretRef::Literal(s.to_string())
+    }
+}
+
+impl std::fmt::Debug for SecretRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SecretRef::Env(name) => f.debug_tuple("Env").field(name).finish(),
+            SecretRef::File(path) => f.debug_tuple("File").field(path).finish(),
+            SecretRef::Literal(_) => f.write_str("Literal(<redacted>)"),
+            SecretRef::Empty => f.write_str("Empty"),
+        }
+    }
+}
+
+impl std::fmt::Debug for KeyPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPool")
+            .field("keys", &self.keys)
+            .field("strategy", &self.strategy)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Auth::Bearer { key_pool } => f
+                .debug_struct("Bearer")
+                .field("key_pool", key_pool)
+                .finish(),
+            Auth::Header {
+                name,
+                scheme,
+                key_pool,
+            } => f
+                .debug_struct("Header")
+                .field("name", name)
+                .field("scheme", scheme)
+                .field("key_pool", key_pool)
+                .finish(),
+            Auth::None => f.write_str("None"),
         }
     }
 }
 
 /// How requests reach an upstream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is manual: static header values (a pinned
+/// `Authorization` header is a secret) and any userinfo password in
+/// `base_url` are redacted; header names and the host still show.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Transport {
     /// Fully-qualified endpoint, e.g.
     /// `https://api.openrouter.ai/api/v1/chat/completions`.
@@ -188,6 +256,40 @@ pub struct Transport {
     pub format: crate::WireFormat,
     /// Additional static headers (fingerprinting, beta flags, …).
     pub headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
+        f.debug_struct("Transport")
+            .field("base_url", &redact_url_userinfo(&self.base_url))
+            .field("format", &self.format)
+            .field("headers", &header_names)
+            .finish()
+    }
+}
+
+/// `https://user:pass@host/v1` → `https://<redacted>@host/v1` for
+/// Debug output; URLs without userinfo pass through unchanged.
+fn redact_url_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map(|i| authority_start + i)
+        .unwrap_or(url.len());
+    let authority = &url[authority_start..authority_end];
+    match authority.rfind('@') {
+        Some(at) => format!(
+            "{}<redacted>@{}{}",
+            &url[..authority_start],
+            &authority[at + 1..],
+            &url[authority_end..]
+        ),
+        None => url.to_string(),
+    }
 }
 
 /// The core abstraction. Implementations must be cheap to clone: they are held
@@ -225,3 +327,70 @@ impl PartialEq for dyn Provider {
     }
 }
 impl Eq for dyn Provider {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_prints_literal_secrets() {
+        let auth = Auth::bearer_single(SecretRef::Literal("sk-live-secret".into()));
+        let dbg = format!("{auth:?}");
+        assert!(!dbg.contains("sk-live-secret"), "{dbg}");
+        let pool = KeyPool::new(
+            vec![
+                SecretRef::Literal("sk-pool-secret".into()),
+                SecretRef::Env("MY_KEY".into()),
+            ],
+            KeySelectionStrategy::RoundRobin,
+        );
+        let dbg = format!("{pool:?}");
+        assert!(!dbg.contains("sk-pool-secret"), "{dbg}");
+        let header_auth = Auth::header_single(
+            "x-api-key",
+            HeaderScheme::Raw,
+            SecretRef::Literal("sk-header-secret".into()),
+        );
+        assert!(!format!("{header_auth:?}").contains("sk-header-secret"));
+        assert!(!format!("{:?}", SecretRef::Literal("sk-x".into())).contains("sk-x"));
+    }
+
+    #[test]
+    fn debug_redacts_transport_headers_and_userinfo() {
+        let transport = Transport {
+            base_url: "https://user:hunter2@api.example/v1".into(),
+            format: crate::WireFormat::OpenAi,
+            headers: vec![
+                ("Authorization".into(), "Bearer sk-static".into()),
+                ("x-beta".into(), "on".into()),
+            ],
+        };
+        let dbg = format!("{transport:?}");
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+        assert!(!dbg.contains("sk-static"), "{dbg}");
+        assert!(dbg.contains("api.example"), "{dbg}");
+    }
+
+    #[test]
+    fn secret_ref_parse_schemes() {
+        assert_eq!(SecretRef::parse("env:"), SecretRef::Empty);
+        assert_eq!(SecretRef::parse("file:"), SecretRef::Empty);
+        assert_eq!(SecretRef::parse("env:  "), SecretRef::Empty);
+        assert_eq!(
+            SecretRef::parse("ENV:MY_KEY"),
+            SecretRef::Env("MY_KEY".into())
+        );
+        assert_eq!(
+            SecretRef::parse("File:/tmp/k"),
+            SecretRef::File("/tmp/k".into())
+        );
+        assert_eq!(
+            SecretRef::parse("env: MY_KEY "),
+            SecretRef::Env("MY_KEY".into())
+        );
+        assert_eq!(
+            SecretRef::parse("sk-literal"),
+            SecretRef::Literal("sk-literal".into())
+        );
+    }
+}

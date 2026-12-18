@@ -429,10 +429,13 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
     if id.is_empty() || id.contains(char::is_whitespace) {
         return None;
     }
+    // A stated 0 is a placeholder for "unknown", never a real
+    // context/output window (same guard as the catalog feed).
     let u32_field = |name: &str| {
         entry
             .get(name)
             .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
             .and_then(|v| u32::try_from(v).ok())
     };
     let bool_field = |name: &str| entry.get(name).and_then(|v| v.as_bool());
@@ -459,7 +462,7 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
                 .iter()
                 .map(|l| l.as_str().map(str::to_string))
                 .collect();
-            levels.map(|l| vibe_router_core::sanitize_effort_levels(&l))
+            levels.and_then(|l| vibe_router_core::sanitize_effort_levels(&l))
         }),
         supports_tools,
         supports_vision,
@@ -717,9 +720,26 @@ fn provider_id_for(base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        claimed_base_is_local, claimed_base_is_local_peer, fnv1a_16, parse_claimed_base,
-        provider_id_for, select_bases,
+        claimed_base_is_local, claimed_base_is_local_peer, fnv1a_16, model_spec_from_entry,
+        parse_claimed_base, provider_id_for, select_bases,
     };
+
+    #[test]
+    fn zero_context_and_max_output_ingest_as_unknown() {
+        // M9: same placeholder guard as the catalog feed.
+        let spec = model_spec_from_entry(&serde_json::json!({
+            "id": "m", "context_length": 0, "max_output": 0
+        }))
+        .unwrap();
+        assert_eq!(spec.context, None);
+        assert_eq!(spec.max_output, None);
+        let spec = model_spec_from_entry(&serde_json::json!({
+            "id": "m", "context_length": 64000, "max_output": 2048
+        }))
+        .unwrap();
+        assert_eq!(spec.context, Some(64000));
+        assert_eq!(spec.max_output, Some(2048));
+    }
 
     #[test]
     fn canonical_loopback_node_is_vibe_local() {

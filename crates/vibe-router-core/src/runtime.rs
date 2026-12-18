@@ -192,12 +192,16 @@ impl HardwareProfile {
     }
 }
 
-/// Detect total physical system RAM in Megabytes without unsafe code.
+/// Detect effective system RAM in Megabytes without unsafe code.
 ///
-/// Uses `sysinfo`, which calls the native API on each platform
-/// (`GlobalMemoryStatusEx` on Windows, `sysctl hw.memsize` on macOS,
-/// `/proc/meminfo` on Linux), so Windows reports actual RAM rather than a
-/// hardcoded guess. `VIBE_ROUTER_RAM_MB` overrides detection for testing.
+/// Host RAM comes from `sysinfo`, which calls the native API on each
+/// platform (`GlobalMemoryStatusEx` on Windows, `sysctl hw.memsize`
+/// on macOS, `/proc/meminfo` on Linux), so Windows reports actual
+/// RAM rather than a hardcoded guess. On Linux the cgroup memory
+/// limit caps it: a container limited to 512 MiB on a 64 GiB host
+/// must profile as 512 MiB, not as a workstation — effective RAM is
+/// `min(host, limit)`. `VIBE_ROUTER_RAM_MB` overrides detection
+/// entirely for testing.
 pub fn detect_ram_mb() -> u64 {
     if let Ok(v) = std::env::var("VIBE_ROUTER_RAM_MB") {
         if let Ok(mb) = v.parse::<u64>() {
@@ -205,6 +209,13 @@ pub fn detect_ram_mb() -> u64 {
         }
     }
 
+    let host_mb = detect_host_ram_mb();
+    #[cfg(target_os = "linux")]
+    let host_mb = effective_ram_mb(host_mb, cgroup_memory_limit_bytes());
+    host_mb
+}
+
+fn detect_host_ram_mb() -> u64 {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let bytes = sys.total_memory();
@@ -233,6 +244,68 @@ pub fn detect_ram_mb() -> u64 {
     8192
 }
 
+/// Parse a cgroup memory-limit file body (`memory.max` v2 or
+/// `memory.limit_in_bytes` v1) into a byte limit. `max`, empty,
+/// unparseable, and zero mean "no usable limit stated" (`None`);
+/// the v1 unlimited sentinel parses as a huge number and is
+/// neutralized by the `min` in [`effective_ram_mb`].
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_memory_limit(content: &str) -> Option<u64> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&bytes| bytes > 0)
+}
+
+/// Effective RAM: the host figure capped by a cgroup limit when one
+/// is stated, never below 1 MiB (a sub-MiB limit is a broken
+/// declaration, and 0 would poison every profile threshold).
+#[cfg(any(target_os = "linux", test))]
+fn effective_ram_mb(host_mb: u64, limit_bytes: Option<u64>) -> u64 {
+    match limit_bytes {
+        Some(bytes) => host_mb.min(bytes / 1024 / 1024).max(1),
+        None => host_mb,
+    }
+}
+
+/// The tightest cgroup memory limit applying to this process, in
+/// bytes: the v2 `memory.max` and v1 `memory.limit_in_bytes` at the
+/// cgroup root and at this process's own cgroup path (a systemd
+/// slice limit lives on the subpath, not the root).
+#[cfg(target_os = "linux")]
+fn cgroup_memory_limit_bytes() -> Option<u64> {
+    let mut candidates: Vec<String> = vec![
+        "/sys/fs/cgroup/memory.max".to_string(),
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes".to_string(),
+    ];
+    if let Ok(proc_cgroup) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in proc_cgroup.lines() {
+            // v2: "0::/user.slice/..."; v1: "12:memory:/docker/...".
+            let mut parts = line.splitn(3, ':');
+            let (Some(_id), Some(controllers), Some(path)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let path = path.trim();
+            if !path.starts_with('/') || path.split('/').any(|c| c == "..") || path == "/" {
+                continue;
+            }
+            if controllers.is_empty() {
+                candidates.push(format!("/sys/fs/cgroup{path}/memory.max"));
+            } else if controllers.split(',').any(|c| c == "memory") {
+                candidates.push(format!("/sys/fs/cgroup/memory{path}/memory.limit_in_bytes"));
+            }
+        }
+    }
+    candidates
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|content| parse_cgroup_memory_limit(&content))
+        .min()
+}
+
 /// Detect if the binary is running in a portable installation.
 pub fn detect_portable_environment() -> (bool, Option<String>) {
     // Check current working directory first
@@ -259,28 +332,69 @@ fn clean_path_str(path: &Path) -> String {
 }
 
 /// Replace `{{PORTABLE_ROOT}}` in `path` with the actual portable root.
+///
+/// With no root detected the placeholder is left unexpanded (and a
+/// warning printed): silently rebasing to `.` used to point the
+/// database at whatever directory the process happened to start in,
+/// while an unexpanded placeholder fails visibly at open time.
 pub fn expand_portable_path(path: &str, portable_root: Option<&str>) -> String {
     if !path.contains("{{PORTABLE_ROOT}}") {
         return path.to_string();
     }
-    let root = portable_root.unwrap_or(".");
-    path.replace("{{PORTABLE_ROOT}}", root)
+    match portable_root {
+        Some(root) => path.replace("{{PORTABLE_ROOT}}", root),
+        None => {
+            eprintln!(
+                "warning: path `{path}` uses {{{{PORTABLE_ROOT}}}} but no portable                  root was detected; leaving it unexpanded"
+            );
+            path.to_string()
+        }
+    }
 }
 
 /// Replace the concrete portable root prefix with `{{PORTABLE_ROOT}}`.
+///
+/// The root must match at a path boundary: `E:/VibeRouterEvil` is
+/// not inside root `E:/VibeRouter`. Windows-style paths (drive
+/// letter or backslashes) compare case-insensitively, as the
+/// filesystem they name does; POSIX paths stay case-sensitive.
 pub fn normalize_to_portable(path: &str, portable_root: Option<&str>) -> String {
     let Some(root) = portable_root else {
         return path.to_string();
     };
     let normalized_path = path.replace('\\', "/");
     let normalized_root = root.replace('\\', "/");
-
-    if normalized_path.starts_with(&normalized_root) {
-        let suffix = &normalized_path[normalized_root.len()..];
-        let suffix = suffix.strip_prefix('/').unwrap_or(suffix);
-        format!("{{{{PORTABLE_ROOT}}}}/{suffix}")
-    } else {
-        path.to_string()
+    let root = normalized_root.trim_end_matches('/');
+    if root.is_empty() {
+        return path.to_string();
+    }
+    let windows_style = |p: &str| {
+        p.as_bytes().get(1) == Some(&b':')
+            && p.as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+    };
+    let case_insensitive =
+        windows_style(&normalized_path) || windows_style(root) || path.contains('\\');
+    let prefix_matches = normalized_path.get(..root.len()).is_some_and(|prefix| {
+        if case_insensitive {
+            prefix.eq_ignore_ascii_case(root)
+        } else {
+            prefix == root
+        }
+    });
+    if !prefix_matches {
+        return path.to_string();
+    }
+    let suffix = &normalized_path[root.len()..];
+    if suffix.is_empty() {
+        return "{{PORTABLE_ROOT}}".to_string();
+    }
+    match suffix.strip_prefix('/') {
+        Some(rest) if !rest.is_empty() => format!("{{{{PORTABLE_ROOT}}}}/{rest}"),
+        // No separator after the root: a sibling sharing a string
+        // prefix, not a path inside the root.
+        _ => path.to_string(),
     }
 }
 
@@ -355,6 +469,63 @@ mod tests {
         let win_abs = "E:\\VibeRouter\\config\\vibe.toml";
         let norm2 = normalize_to_portable(win_abs, Some("E:/VibeRouter"));
         assert_eq!(norm2, "{{PORTABLE_ROOT}}/config/vibe.toml");
+    }
+
+    #[test]
+    fn expand_without_root_leaves_placeholder_unexpanded() {
+        // M7: silently rebasing to "." hid a missing portable root;
+        // the placeholder must survive so the failure is visible.
+        let raw = "{{PORTABLE_ROOT}}/data/vibe-router.db";
+        assert_eq!(expand_portable_path(raw, None), raw);
+    }
+
+    #[test]
+    fn normalize_requires_path_boundary() {
+        // M7: a sibling directory sharing the root as a string
+        // prefix is not inside the portable root.
+        assert_eq!(
+            normalize_to_portable("E:/VibeRouterEvil/data.db", Some("E:/VibeRouter")),
+            "E:/VibeRouterEvil/data.db"
+        );
+        assert_eq!(
+            normalize_to_portable("E:/VibeRouter", Some("E:/VibeRouter")),
+            "{{PORTABLE_ROOT}}"
+        );
+        assert_eq!(
+            normalize_to_portable("E:/VibeRouter/data.db", Some("E:/VibeRouter/")),
+            "{{PORTABLE_ROOT}}/data.db"
+        );
+    }
+
+    #[test]
+    fn normalize_windows_paths_case_insensitively() {
+        assert_eq!(
+            normalize_to_portable("e:\\viberouter\\data\\db", Some("E:/VibeRouter")),
+            "{{PORTABLE_ROOT}}/data/db"
+        );
+        // POSIX paths stay case-sensitive.
+        assert_eq!(
+            normalize_to_portable("/srv/VibeRouter/data.db", Some("/srv/viberouter")),
+            "/srv/VibeRouter/data.db"
+        );
+    }
+
+    #[test]
+    fn cgroup_memory_limit_parsing() {
+        // M6: v2 "max" and v1 sentinel mean unlimited; a real limit
+        // caps effective RAM at min(host, limit).
+        assert_eq!(parse_cgroup_memory_limit("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit(""), None);
+        assert_eq!(parse_cgroup_memory_limit("0"), None);
+        assert_eq!(parse_cgroup_memory_limit("536870912\n"), Some(536_870_912));
+        assert_eq!(effective_ram_mb(8192, Some(512 * 1024 * 1024)), 512);
+        assert_eq!(effective_ram_mb(8192, None), 8192);
+        assert_eq!(effective_ram_mb(512, Some(8 * 1024 * 1024 * 1024)), 512);
+        // v1 unlimited sentinel is far above any host: min() keeps host.
+        assert_eq!(
+            effective_ram_mb(8192, parse_cgroup_memory_limit("9223372036854771712")),
+            8192
+        );
     }
 
     #[test]

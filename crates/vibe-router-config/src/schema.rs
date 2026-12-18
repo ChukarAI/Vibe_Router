@@ -1496,7 +1496,8 @@ pub struct ModelConfig {
     /// Omitted or unrecognized = unknown; never derived from the id.
     #[serde(default)]
     pub tier: Option<String>,
-    /// Stated quality score, 0.0..=1.0 (clamped). Omitted = unknown.
+    /// Stated quality score, 0.0..=1.0. Omitted = unknown; an
+    /// out-of-range value is a config error (see validation).
     #[serde(default)]
     pub quality_score: Option<f64>,
     /// Source of the tier/score statement, advertised verbatim.
@@ -1625,8 +1626,12 @@ impl ProviderConfig {
             .map(|m| vibe_router_core::ModelSpec {
                 id: m.id.clone(),
                 name: m.name.clone(),
-                context: m.context,
-                max_output: m.max_output,
+                // Validation rejects 0 in the config file; a
+                // persisted runtime record carrying 0 (older
+                // catalog ingestion) reads as unknown, not as a
+                // known-empty window.
+                context: m.context.filter(|&v| v > 0),
+                max_output: m.max_output.filter(|&v| v > 0),
                 capabilities: {
                     let mut caps = Vec::new();
                     if m.supports_tools == Some(true) {
@@ -1640,7 +1645,7 @@ impl ProviderConfig {
                 effort_levels: m
                     .effort_levels
                     .as_ref()
-                    .map(|l| vibe_router_core::sanitize_effort_levels(l)),
+                    .and_then(|l| vibe_router_core::sanitize_effort_levels(l)),
                 supports_tools: m.supports_tools,
                 supports_vision: m.supports_vision,
                 free: m.free,

@@ -119,7 +119,7 @@ impl RouterError {
         match self {
             RouterError::BadRequest(_) => "bad_request",
             RouterError::Unauthorized(_) => "invalid_api_key",
-            RouterError::Forbidden(_) => "insufficient_quota",
+            RouterError::Forbidden(_) => "permission_denied",
             RouterError::ModelNotFound { .. } => "model_not_found",
             RouterError::RateLimited { .. } => "rate_limit_exceeded",
             RouterError::BudgetExceeded { .. } => "daily_budget_exceeded",
@@ -170,6 +170,11 @@ impl RouterError {
     }
 
     /// `Retry-After` seconds this error advertises, if any.
+    ///
+    /// Always clamped to `1..=86400`: a stored 0 would tell clients
+    /// to retry instantly into the same wall, and an unbounded
+    /// upstream-derived figure (near `u32::MAX`) is not a hint any
+    /// client can act on. One day matches the budget reset horizon.
     pub fn retry_after_secs(&self) -> Option<u32> {
         match self {
             RouterError::RateLimited {
@@ -177,7 +182,7 @@ impl RouterError {
             }
             | RouterError::AllUnavailable {
                 retry_after_secs, ..
-            } => *retry_after_secs,
+            } => retry_after_secs.map(|s| s.clamp(1, 86_400)),
             // The daily budget resets at the UTC day boundary, so
             // the honest hint is the time until the next UTC
             // midnight — a client retrying sooner can only fail
@@ -302,5 +307,46 @@ impl Outcome {
             Outcome::FailoverNoCooldown { status } => *status,
             Outcome::TimedOut => 504,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_is_clamped_to_sane_range() {
+        let zero = RouterError::RateLimited {
+            requested: "m".into(),
+            retry_after_secs: Some(0),
+            detail: "d".into(),
+        };
+        assert_eq!(zero.retry_after_secs(), Some(1));
+        let huge = RouterError::AllUnavailable {
+            requested: "m".into(),
+            detail: "d".into(),
+            retry_after_secs: Some(u32::MAX),
+        };
+        assert_eq!(huge.retry_after_secs(), Some(86_400));
+        let normal = RouterError::RateLimited {
+            requested: "m".into(),
+            retry_after_secs: Some(30),
+            detail: "d".into(),
+        };
+        assert_eq!(normal.retry_after_secs(), Some(30));
+        let none = RouterError::RateLimited {
+            requested: "m".into(),
+            retry_after_secs: None,
+            detail: "d".into(),
+        };
+        assert_eq!(none.retry_after_secs(), None);
+    }
+
+    #[test]
+    fn forbidden_is_a_permission_error_not_quota() {
+        let err = RouterError::Forbidden("nope".into());
+        assert_eq!(err.status(), 403);
+        assert_eq!(err.error_type(), "permission_error");
+        assert_eq!(err.code(), "permission_denied");
     }
 }

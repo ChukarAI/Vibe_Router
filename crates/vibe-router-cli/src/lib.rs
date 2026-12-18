@@ -471,11 +471,32 @@ struct CliConfig {
     hardware: vibe_router_core::HardwareProfile,
 }
 
+/// Expand `{{PORTABLE_ROOT}}` in a config-declared path. The detected
+/// portable root wins; with none detected, the config file's own
+/// directory is the root — a portable config travels beside its
+/// data, and that is deterministic where the old silent `.` rebase
+/// depended on the process working directory.
+fn expand_config_path(
+    hardware: &vibe_router_core::HardwareProfile,
+    config_path: &Path,
+    raw: &str,
+) -> String {
+    if hardware.portable_root.is_some() || !raw.contains("{{PORTABLE_ROOT}}") {
+        return hardware.expand_path(raw);
+    }
+    let config_dir = config_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| ".".to_string());
+    vibe_router_core::expand_portable_path(raw, Some(&config_dir))
+}
+
 fn load_cli_config(path: &Path) -> Result<CliConfig> {
     let config_existed = path.exists();
     let mut cfg = load_config_or_default(path)?;
     let hardware = vibe_router_core::HardwareProfile::detect(None);
-    cfg.storage.sqlite_path = hardware.expand_path(&cfg.storage.sqlite_path);
+    cfg.storage.sqlite_path = expand_config_path(&hardware, path, &cfg.storage.sqlite_path);
     Ok(CliConfig {
         cfg,
         config_existed,
@@ -845,7 +866,8 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     }
 
     // Expand {{PORTABLE_ROOT}} in database and config paths
-    cfg.storage.sqlite_path = hardware_profile.expand_path(&cfg.storage.sqlite_path);
+    cfg.storage.sqlite_path =
+        expand_config_path(&hardware_profile, &args.config, &cfg.storage.sqlite_path);
 
     if let Some(h) = args.host {
         cfg.server.host = h;
@@ -976,9 +998,11 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                             // startup load got, so the reload compares
                             // (and swaps) the path the store was
                             // actually built with.
-                            fresh.storage.sqlite_path = reload_state
-                                .hardware_profile
-                                .expand_path(&fresh.storage.sqlite_path);
+                            fresh.storage.sqlite_path = expand_config_path(
+                                &reload_state.hardware_profile,
+                                Path::new(&path),
+                                &fresh.storage.sqlite_path,
+                            );
                             match reload_state.swap_config(&fresh) {
                                 Ok(_) => {
                                     watcher.record_success(stamp);
@@ -1294,7 +1318,7 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     // Same {{PORTABLE_ROOT}} expansion serve applies, so the
     // reported storage path is the one that will be opened.
     let hardware = vibe_router_core::HardwareProfile::detect(None);
-    cfg.storage.sqlite_path = hardware.expand_path(&cfg.storage.sqlite_path);
+    cfg.storage.sqlite_path = expand_config_path(&hardware, &args.config, &cfg.storage.sqlite_path);
     let resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
 
@@ -4199,6 +4223,15 @@ id = "m"
             !cli.cfg.storage.sqlite_path.contains("{{PORTABLE_ROOT}}"),
             "expanded like serve: {}",
             cli.cfg.storage.sqlite_path
+        );
+        // No portable marker in the test env: the root falls back
+        // to the config file's directory, never the process cwd.
+        assert_eq!(
+            cli.cfg.storage.sqlite_path,
+            format!(
+                "{}/data/router.db",
+                dir.to_string_lossy().replace('\\', "/")
+            )
         );
         assert!(cli.config_existed);
         std::fs::remove_dir_all(&dir).ok();

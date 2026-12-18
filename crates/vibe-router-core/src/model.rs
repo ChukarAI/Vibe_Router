@@ -87,7 +87,10 @@ pub struct QualitySignal {
 }
 
 impl QualitySignal {
-    /// Build from stated parts, clamping the score into range.
+    /// Build from stated parts, fail-closed like
+    /// [`StatedLatency::stated`]: an out-of-range or non-finite
+    /// score is dropped, never clamped — clamping turned a bogus
+    /// `1.5` into a perfect 1000 and a negative into 0.
     /// Returns `None` when nothing was actually stated.
     pub fn stated(
         tier: Option<QualityTier>,
@@ -95,8 +98,8 @@ impl QualitySignal {
         source: Option<String>,
     ) -> Option<Self> {
         let score_milli = score
-            .filter(|s| s.is_finite())
-            .map(|s| (s.clamp(0.0, 1.0) * 1000.0).round() as u32);
+            .filter(|s| s.is_finite() && (0.0..=1.0).contains(s))
+            .map(|s| (s * 1000.0).round() as u32);
         if tier.is_none() && score_milli.is_none() {
             return None;
         }
@@ -139,8 +142,10 @@ pub struct StatedLatency {
 impl StatedLatency {
     /// Build from stated parts, fail-closed: an out-of-range or
     /// non-finite success rate is dropped (never clamped into a
-    /// perfection claim), and a stated sample count of zero means
-    /// the figures rest on no evidence, so nothing is stated.
+    /// perfection claim), a stated sample count of zero means the
+    /// figures rest on no evidence so nothing is stated, and a
+    /// `p50_ms` of zero is a placeholder, not a measurement, so
+    /// that figure drops. Samples alone state no figure.
     /// Returns `None` when nothing usable was stated.
     pub fn stated(
         p50_ms: Option<u64>,
@@ -150,10 +155,11 @@ impl StatedLatency {
         if samples == Some(0) {
             return None;
         }
+        let p50_ms = p50_ms.filter(|&ms| ms > 0);
         let success_rate_milli = success_rate
             .filter(|r| r.is_finite() && (0.0..=1.0).contains(r))
             .map(|r| (r * 1000.0).round() as u32);
-        if p50_ms.is_none() && success_rate_milli.is_none() && samples.is_none() {
+        if p50_ms.is_none() && success_rate_milli.is_none() {
             return None;
         }
         Some(Self {
@@ -253,26 +259,54 @@ impl ModelSpec {
 pub const EFFORT_LADDER: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
 /// Position of `level` on [`EFFORT_LADDER`], or `None` when it is not a
-/// known level.
+/// known level. Spelling is normalized (trim + ASCII-lowercase) and
+/// the Anthropic alias `max` ranks as `xhigh`, mirroring the
+/// translate crate's effort vocabulary. `none` / `disabled` are not
+/// ladder levels: in translate they are an explicit disable,
+/// distinct from `minimal`, so they rank nowhere.
 pub fn effort_rank(level: &str) -> Option<usize> {
-    EFFORT_LADDER.iter().position(|&l| l == level)
+    let normalized = level.trim().to_ascii_lowercase();
+    let canonical = if normalized == "max" {
+        "xhigh"
+    } else {
+        normalized.as_str()
+    };
+    EFFORT_LADDER.iter().position(|&l| l == canonical)
 }
 
-/// Normalize a declared effort-level list: drop unknown values
-/// (fail-closed — never claim a level the router cannot order), dedupe,
-/// and sort into ladder order.
-pub fn sanitize_effort_levels(levels: &[String]) -> Vec<String> {
+/// Normalize a declared effort-level list into ladder order:
+/// case/whitespace variants and the `max` alias canonicalize,
+/// unknown values drop fail-closed (never claim a level the router
+/// cannot order), duplicates collapse.
+///
+/// Returns `None` when the declaration is non-empty but contains no
+/// recognized level and no explicit `none`/`disabled`: unknown
+/// vocabulary is not evidence the model accepts no effort, and
+/// collapsing it to `Some(vec![])` ("known to accept none") used to
+/// strip `reasoning_effort` from every request. An explicitly empty
+/// list, or one stating only `none`/`disabled`, is `Some(vec![])`.
+pub fn sanitize_effort_levels(levels: &[String]) -> Option<Vec<String>> {
     let mut ranks: Vec<usize> = levels
         .iter()
         .filter_map(|l| effort_rank(l))
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
+    if ranks.is_empty()
+        && !levels.is_empty()
+        && !levels
+            .iter()
+            .any(|l| matches!(l.trim().to_ascii_lowercase().as_str(), "none" | "disabled"))
+    {
+        return None;
+    }
     ranks.sort_unstable();
-    ranks
-        .iter()
-        .map(|&r| EFFORT_LADDER[r].to_string())
-        .collect()
+    Some(
+        ranks
+            .iter()
+            .map(|&r| EFFORT_LADDER[r].to_string())
+            .collect(),
+    )
 }
 
 /// A capability a model may advertise.
@@ -342,18 +376,39 @@ mod tests {
     fn sanitize_sorts_into_ladder_order_and_dedupes() {
         assert_eq!(
             sanitize_effort_levels(&levels(&["high", "low", "high", "minimal"])),
-            levels(&["minimal", "low", "high"])
+            Some(levels(&["minimal", "low", "high"]))
         );
     }
 
     #[test]
-    fn sanitize_drops_unknown_levels_fail_closed() {
+    fn sanitize_normalizes_case_and_max_alias() {
+        // M4: ["High"] used to sanitize to [] — "known to accept
+        // none" — and strip effort from every request.
+        assert_eq!(
+            sanitize_effort_levels(&levels(&["High", " LOW ", "max"])),
+            Some(levels(&["low", "high", "xhigh"]))
+        );
+        assert_eq!(effort_rank("Max"), effort_rank("xhigh"));
+        assert_eq!(effort_rank(" high "), effort_rank("high"));
+    }
+
+    #[test]
+    fn sanitize_unknown_only_is_unknown_not_known_none() {
         assert_eq!(
             sanitize_effort_levels(&levels(&["turbo", "medium", "ultra"])),
-            levels(&["medium"])
+            Some(levels(&["medium"]))
         );
-        assert!(sanitize_effort_levels(&levels(&["turbo"])).is_empty());
-        assert!(sanitize_effort_levels(&[]).is_empty());
+        // Unknown vocabulary alone: unknown capability, not none.
+        assert_eq!(sanitize_effort_levels(&levels(&["turbo"])), None);
+        // Explicitly empty, or stating only the disable spelling
+        // (translate treats `none` as explicit disable, not as
+        // `minimal`), is known-none.
+        assert_eq!(sanitize_effort_levels(&[]), Some(Vec::new()));
+        assert_eq!(sanitize_effort_levels(&levels(&["none"])), Some(Vec::new()));
+        assert_eq!(
+            sanitize_effort_levels(&levels(&["none", "low"])),
+            Some(levels(&["low"]))
+        );
     }
 
     #[test]
@@ -418,6 +473,39 @@ mod tests {
         assert_eq!(s.samples, Some(40));
         let s = StatedLatency::stated(None, Some(0.975), None).unwrap();
         assert_eq!(s.success_rate(), Some(0.975));
+    }
+
+    #[test]
+    fn quality_score_out_of_range_drops_not_clamps() {
+        // M5: >1.0 must not become a perfect 1000, negative not 0.
+        assert_eq!(QualitySignal::stated(None, Some(1.5), None), None);
+        assert_eq!(QualitySignal::stated(None, Some(-0.2), None), None);
+        assert_eq!(QualitySignal::stated(None, Some(f64::NAN), None), None);
+        let s = QualitySignal::stated(Some(QualityTier::Strong), Some(1.5), None).unwrap();
+        assert_eq!(s.score(), None, "tier survives, bogus score drops");
+        assert_eq!(
+            QualitySignal::stated(None, Some(1.0), None)
+                .unwrap()
+                .score(),
+            Some(1.0)
+        );
+        assert_eq!(
+            QualitySignal::stated(None, Some(0.0), None)
+                .unwrap()
+                .score(),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn stated_latency_zero_p50_and_samples_only_drop() {
+        // M5: p50_ms=0 is a placeholder, not a measurement.
+        assert_eq!(StatedLatency::stated(Some(0), None, Some(40)), None);
+        let s = StatedLatency::stated(Some(0), Some(0.9), Some(40)).unwrap();
+        assert_eq!(s.p50_ms, None);
+        assert_eq!(s.success_rate(), Some(0.9));
+        // Samples alone state no figure.
+        assert_eq!(StatedLatency::stated(None, None, Some(40)), None);
     }
 
     #[test]

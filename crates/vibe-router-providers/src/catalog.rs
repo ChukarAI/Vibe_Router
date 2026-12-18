@@ -223,8 +223,8 @@ impl RadarCatalogModel {
         ModelSpec {
             id: self.id.clone(),
             name: None,
-            context: self.context_length.and_then(|c| u32::try_from(c).ok()),
-            max_output: self.max_output,
+            context: nonzero_context_length(self.context_length),
+            max_output: nonzero_limit(self.max_output),
             capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
             effort_levels: None,
             supports_tools: self.supports_tools,
@@ -298,7 +298,7 @@ pub struct CatalogModel {
     /// router never derives a tier from the id or parameter count.
     #[serde(default)]
     pub tier: Option<String>,
-    /// Stated quality score, 0.0..=1.0 (clamped on ingest).
+    /// Stated quality score, 0.0..=1.0 (out-of-range drops on ingest).
     #[serde(default)]
     pub quality_score: Option<f64>,
     /// Source of the tier/score statement, advertised verbatim.
@@ -323,15 +323,15 @@ impl CatalogModel {
         ModelSpec {
             id: self.id.clone(),
             name: self.name.clone(),
-            context: self.context,
-            max_output: self.max_output,
+            context: nonzero_limit(self.context),
+            max_output: nonzero_limit(self.max_output),
             capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
             // Unknown level strings are dropped fail-closed: the router
             // never advertises a level it cannot order on the ladder.
             effort_levels: self
                 .effort_levels
                 .as_ref()
-                .map(|l| vibe_router_core::sanitize_effort_levels(l)),
+                .and_then(|l| vibe_router_core::sanitize_effort_levels(l)),
             supports_tools: self.supports_tools,
             supports_vision: self.supports_vision,
             free: self.free,
@@ -347,9 +347,23 @@ impl CatalogModel {
     }
 }
 
+/// A stated token limit, or `None` when the feed states 0: zero is
+/// a placeholder for "unknown", never a real context/output window,
+/// and `Some(0)` downstream reads as a known-empty window.
+fn nonzero_limit(value: Option<u32>) -> Option<u32> {
+    value.filter(|&v| v > 0)
+}
+
+/// [`nonzero_limit`] for the feed's `context_length` (u64 on the
+/// wire, u32 in the spec; overflow also stays unknown).
+fn nonzero_context_length(value: Option<u64>) -> Option<u32> {
+    value.filter(|&v| v > 0).and_then(|v| u32::try_from(v).ok())
+}
+
 /// Build a quality signal from stated feed fields. Tolerant: an
-/// unrecognized tier string is unknown, an out-of-range score clamps,
-/// and nothing stated means `None` — never a guess.
+/// unrecognized tier string is unknown, an out-of-range score drops
+/// (never clamps into a perfection claim), and nothing stated means
+/// `None` — never a guess.
 fn stated_quality(
     tier: &Option<String>,
     score: Option<f64>,
@@ -495,7 +509,7 @@ pub struct RadarProviderModel {
     /// [`CatalogModel::tier`].
     #[serde(default)]
     pub tier: Option<String>,
-    /// Stated quality score, 0.0..=1.0 (clamped on ingest).
+    /// Stated quality score, 0.0..=1.0 (out-of-range drops on ingest).
     #[serde(default)]
     pub quality_score: Option<f64>,
     /// Source of the tier/score statement, advertised verbatim.
@@ -520,13 +534,13 @@ impl RadarProviderModel {
         ModelSpec {
             id: self.id.clone(),
             name: None,
-            context: self.context_length.and_then(|c| u32::try_from(c).ok()),
-            max_output: self.max_output,
+            context: nonzero_context_length(self.context_length),
+            max_output: nonzero_limit(self.max_output),
             capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
             effort_levels: self
                 .effort_levels
                 .as_ref()
-                .map(|l| vibe_router_core::sanitize_effort_levels(l)),
+                .and_then(|l| vibe_router_core::sanitize_effort_levels(l)),
             supports_tools: self.supports_tools,
             supports_vision: self.supports_vision,
             free: self.free.or_else(|| {
@@ -644,8 +658,8 @@ impl KeylessModel {
             } => ModelSpec {
                 id: id.clone(),
                 name: name.clone(),
-                context: *context,
-                max_output: *max_output,
+                context: nonzero_limit(*context),
+                max_output: nonzero_limit(*max_output),
                 capabilities: stated_capabilities(*supports_tools, *supports_vision),
                 effort_levels: None,
                 supports_tools: *supports_tools,
@@ -2788,4 +2802,55 @@ fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
         || v4.is_unspecified()
         || v4.is_broadcast()
         || v4.octets()[0] == 0 // 0.0.0.0/8 "this network": not routable
+}
+
+#[cfg(test)]
+mod zero_limit_tests {
+    use super::*;
+
+    #[test]
+    fn zero_context_and_max_output_ingest_as_unknown() {
+        // M9: a feed stating 0 states a placeholder, not a window;
+        // it must not reach ModelSpec as Some(0) on any shape.
+        let radar: RadarCatalogModel = serde_json::from_value(serde_json::json!({
+            "id": "m", "context_length": 0, "max_output": 0
+        }))
+        .unwrap();
+        let spec = radar.to_spec(None);
+        assert_eq!(spec.context, None);
+        assert_eq!(spec.max_output, None);
+
+        let catalog: CatalogModel = serde_json::from_value(serde_json::json!({
+            "id": "m", "context": 0, "max_output": 0
+        }))
+        .unwrap();
+        let spec = catalog.to_spec();
+        assert_eq!(spec.context, None);
+        assert_eq!(spec.max_output, None);
+
+        let provider_model: RadarProviderModel = serde_json::from_value(serde_json::json!({
+            "id": "m", "context_length": 0, "max_output": 0
+        }))
+        .unwrap();
+        let spec = provider_model.to_spec();
+        assert_eq!(spec.context, None);
+        assert_eq!(spec.max_output, None);
+
+        let keyless: KeylessModel = serde_json::from_value(serde_json::json!({
+            "id": "m", "context": 0, "max_output": 0
+        }))
+        .unwrap();
+        let spec = keyless.to_spec();
+        assert_eq!(spec.context, None);
+        assert_eq!(spec.max_output, None);
+
+        // Real figures pass through untouched.
+        let real: CatalogModel = serde_json::from_value(serde_json::json!({
+            "id": "m", "context": 128000, "max_output": 4096
+        }))
+        .unwrap();
+        let spec = real.to_spec();
+        assert_eq!(spec.context, Some(128000));
+        assert_eq!(spec.max_output, Some(4096));
+    }
 }

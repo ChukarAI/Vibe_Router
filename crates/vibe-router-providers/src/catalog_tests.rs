@@ -878,7 +878,9 @@ async fn catalog_effort_levels_are_ingested_and_sanitized() {
              "models":[
                 {"id":"reasoner","effort_levels":["high","low","turbo","low"]},
                 {"id":"plain"},
-                {"id":"no-effort","effort_levels":[]}
+                {"id":"no-effort","effort_levels":[]},
+                {"id":"casey","effort_levels":["High","max"]},
+                {"id":"unknown-vocab","effort_levels":["turbo"]}
              ]}
         ],
         "daily_free_chain": []
@@ -910,6 +912,13 @@ async fn catalog_effort_levels_are_ingested_and_sanitized() {
     );
     assert_eq!(levels("plain"), None);
     assert_eq!(levels("no-effort"), Some(Vec::<String>::new()));
+    // Case/alias spellings canonicalize instead of collapsing to
+    // known-none; unknown-only vocabulary stays unknown.
+    assert_eq!(
+        levels("casey"),
+        Some(vec!["high".to_string(), "xhigh".to_string()])
+    );
+    assert_eq!(levels("unknown-vocab"), None);
 }
 
 #[tokio::test]
@@ -1157,9 +1166,8 @@ async fn catalog_tier_ingestion_and_daily_free_tier_ranking() {
         .find(|m| m.id == "openrouter/vendor/standard-one:free")
         .unwrap();
     assert_eq!(
-        standard.quality_score_milli,
-        Some(1000),
-        "out-of-range score clamps to 1.0"
+        standard.quality_score_milli, None,
+        "out-of-range score drops, never clamps to a perfect 1.0"
     );
     let mystery = list
         .iter()
