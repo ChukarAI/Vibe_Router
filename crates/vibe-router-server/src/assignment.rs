@@ -28,7 +28,7 @@ use vibe_router_core::{ModelInfo, ModelRegistry, QualityTier};
 use vibe_router_health::{ReadinessEvidence, Usability};
 use vibe_router_storage::ModelUsageAggregate;
 
-use crate::routes::check_auth_readonly;
+use crate::routes::check_auth_readonly_surface;
 use crate::state::AppState;
 
 /// Format a [`SystemTime`] as an ISO-8601 UTC string (e.g. `2026-10-05T12:00:00Z`)
@@ -266,11 +266,16 @@ fn resolve_model_context(model_str: &str, state: &AppState) -> Option<u32> {
 /// `GET /v1/assignment` handler
 pub async fn get_assignment(
     State(state): State<Arc<AppState>>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: axum::http::HeaderMap,
 ) -> Response {
     // Read-only: an admin key may read assignments (dashboard), an
-    // inference key may too (orchestrators). See check_auth_readonly.
-    if let Some(err) = check_auth_readonly(&state, &headers) {
+    // inference key may too (orchestrators). See
+    // check_auth_readonly_surface. The failure envelope follows
+    // the surface: /api/assignment is admin, /v1/assignment is
+    // OpenAI — the OpenAI envelope used to leak onto /api.
+    let admin_surface = uri.path().starts_with("/api/");
+    if let Some(err) = check_auth_readonly_surface(&state, &headers, admin_surface) {
         return err;
     }
 
@@ -1087,7 +1092,12 @@ mod tests {
     }
 
     async fn assignment_json(state: &Arc<AppState>) -> serde_json::Value {
-        let resp = get_assignment(State(state.clone()), axum::http::HeaderMap::new()).await;
+        let resp = get_assignment(
+            State(state.clone()),
+            axum::extract::OriginalUri("/v1/assignment".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .expect("body");

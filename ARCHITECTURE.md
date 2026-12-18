@@ -151,6 +151,18 @@ POST /v1/chat/completions  { model: "fast-cheap", stream: true }
 The candidate list is materialised **before** execution. Failover is then a loop
 over an already-decided list, which keeps the hot path free of policy lookups.
 
+Streaming response headers normally wait for step 5 to resolve, so a terminal
+failure is a real HTTP status with an error envelope. The opt-in
+`strategy.stream_early_commit_ms` grace changes only that timing: routing that
+outlives the grace commits the response to `200` SSE with an immediate
+keep-alive and 15s heartbeats while failover continues; a terminal failure
+after commit can then only be an in-stream error frame (OpenAI
+`data: {"error": {...}}` with no `[DONE]`; Anthropic `error` event +
+`message_stop`), telemetry headers are omitted (unknown at commit), the usage
+row keeps the real terminal status and error code, and a client disconnect
+during committed silence cancels routing and books `499`. Absent the setting,
+behaviour is byte-identical to the uncommitted path.
+
 ### Failover, retry, and rate limits — separated
 
 Three distinct layers, because conflating them is what makes 9Router's cooldown

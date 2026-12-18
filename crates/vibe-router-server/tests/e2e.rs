@@ -4960,3 +4960,538 @@ async fn concurrent_alias_creates_cannot_form_a_cycle() {
     assert_eq!(state.registry.resolve_alias("aa"), "good/m");
     assert_eq!(state.registry.resolve_alias("bb"), "good/m");
 }
+
+// ------------------------------------------------- envelope completeness
+
+#[tokio::test]
+async fn method_not_allowed_and_unknown_paths_are_json_envelopes() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+
+    // GET on the POST-only chat endpoint: JSON 405 + Allow, param:null.
+    let resp = c
+        .get(format!("{base}/v1/chat/completions"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert!(resp.headers()["allow"].to_str().unwrap().contains("POST"));
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "method_not_allowed");
+    assert!(
+        v["error"]["param"].is_null(),
+        "param present on OpenAI surface: {v}"
+    );
+
+    // GET on /v1/messages: Anthropic envelope, not OpenAI.
+    let resp = c.get(format!("{base}/v1/messages")).send().await.unwrap();
+    assert_eq!(resp.status(), 405);
+    assert!(resp.headers()["allow"].to_str().unwrap().contains("POST"));
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("method not allowed"));
+
+    // Wrong method on a GET route.
+    let resp = c.delete(format!("{base}/v1/models")).send().await.unwrap();
+    assert_eq!(resp.status(), 405);
+    assert!(resp.headers()["allow"].to_str().unwrap().contains("GET"));
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "method_not_allowed");
+
+    // Unknown paths, any method: JSON 404, never axum's empty 405.
+    for (method, path) in [
+        (reqwest::Method::POST, "/v1/nope"),
+        (reqwest::Method::PUT, "/v1/nope"),
+        (reqwest::Method::POST, "/totally/unknown"),
+        (reqwest::Method::GET, "/v1"),
+        (reqwest::Method::GET, "/api"),
+        (reqwest::Method::GET, "/api/nope"),
+    ] {
+        let resp = c
+            .request(method.clone(), format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{method} {path}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "not_found", "{method} {path}: {v}");
+        if path.starts_with("/v1") {
+            assert!(v["error"]["param"].is_null(), "{method} {path}: {v}");
+        }
+    }
+
+    // Dashboard root wrong method: JSON 405 + Allow.
+    let resp = c.post(format!("{base}/")).send().await.unwrap();
+    assert_eq!(resp.status(), 405);
+    assert!(resp.headers()["allow"].to_str().unwrap().contains("GET"));
+
+    // Admin wrong method (CSRF satisfied via header): admin 405 + Allow.
+    let resp = c
+        .delete(format!("{base}/api/status"))
+        .header("x-vibe-admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert!(resp.headers()["allow"].to_str().unwrap().contains("GET"));
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "method_not_allowed");
+
+    let resp = c
+        .put(format!("{base}/api/providers"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    let allow = resp.headers()["allow"].to_str().unwrap().to_string();
+    assert!(
+        allow.contains("GET") && allow.contains("POST"),
+        "Allow: {allow}"
+    );
+}
+
+#[tokio::test]
+async fn unknown_api_requires_auth_and_surfaces_keep_their_envelopes() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-secret".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Unknown /api/* without a key: 401 like a known route, not 404.
+    let resp = c.get(format!("{base}/api/nope")).send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+    let resp = c.post(format!("{base}/api/nope")).send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+    // With the key: 404 admin envelope.
+    let resp = c
+        .get(format!("{base}/api/nope"))
+        .header("authorization", "Bearer sk-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "not_found");
+
+    // /api/assignment auth failure is the admin envelope (no param);
+    // /v1/assignment keeps the OpenAI envelope (param:null).
+    let resp = c
+        .get(format!("{base}/api/assignment"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "invalid_api_key");
+    assert!(v["error"].get("param").is_none(), "admin envelope: {v}");
+    let resp = c.get(format!("{base}/v1/assignment")).send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v["error"]["param"].is_null(), "OpenAI envelope: {v}");
+
+    // Invalid usage/recent limit: 400 admin envelope, not a silent 50.
+    let resp = c
+        .get(format!("{base}/api/usage/recent?limit=abc"))
+        .header("authorization", "Bearer sk-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "invalid_request");
+    let resp = c
+        .get(format!("{base}/api/usage/recent?limit=5"))
+        .header("authorization", "Bearer sk-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Invalid UTF-8 path parameter: JSON envelope, not axum plain text.
+    let resp = c
+        .delete(format!("{base}/api/providers/%FF"))
+        .header("authorization", "Bearer sk-secret")
+        .header("x-vibe-admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "invalid_request");
+    let resp = c.get(format!("{base}/v1/%FF")).send().await.unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v["error"]["param"].is_null(), "OpenAI envelope: {v}");
+}
+
+#[tokio::test]
+async fn inference_auth_runs_before_body_read() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-secret".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let huge = vec![b'x'; 33 * 1024 * 1024];
+
+    // Unauthenticated + oversized: 401, not 413 (body never read).
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(huge.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "invalid_api_key");
+
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("content-type", "application/json")
+        .body(huge.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "Anthropic envelope: {v}");
+
+    // Authenticated + oversized: still 413 in the OpenAI envelope.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer sk-secret")
+        .header("content-type", "application/json")
+        .body(huge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v["error"]["param"].is_null(), "OpenAI envelope: {v}");
+}
+
+// ------------------------------------------------- early commit (opt-in)
+
+fn early_cfg(good_url: &str, bad_url: &str, grace_ms: u64) -> AppConfig {
+    let mut cfg = combo_cfg(good_url, bad_url);
+    cfg.strategy.stream_early_commit_ms = Some(grace_ms);
+    cfg.router.strategy.stream_early_commit_ms = Some(grace_ms);
+    cfg
+}
+
+async fn wait_rows(state: &Arc<AppState>, n: usize) -> Vec<vibe_router_storage::StoredUsage> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = state.store.recent(10).unwrap();
+        if rows.len() >= n {
+            return rows;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "usage rows never landed: {}",
+            rows.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn early_commit_keepalive_before_first_chunk() {
+    let good = MockUpstream::sse_delayed(sse_chunks(), Duration::from_millis(600)).await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let started = std::time::Instant::now();
+    let mut resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("x-vibe-router-provider").is_none(),
+        "no placeholder telemetry at commit"
+    );
+    let first = resp.chunk().await.unwrap().expect("first chunk");
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "keep-alive must precede upstream headers"
+    );
+    assert!(
+        String::from_utf8_lossy(&first).contains("keep-alive"),
+        "{first:?}"
+    );
+    let rest = resp.text().await.unwrap();
+    assert!(rest.contains("Hel") && rest.contains("[DONE]"), "{rest}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 200);
+    assert!(rows[0].record.streamed);
+}
+
+#[tokio::test]
+async fn early_commit_fast_error_keeps_real_status() {
+    let bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"overloaded"}}"#,
+    )
+    .await;
+    let (base, state) = spawn_server(&early_cfg(&bad.url(), &bad.url(), 5_000)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503, "error inside grace = real status");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v["error"]["param"].is_null(), "OpenAI envelope: {v}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 503);
+}
+
+#[tokio::test]
+async fn early_commit_slow_terminal_error_is_in_stream_frame() {
+    let bad = MockUpstream::sequence(vec![Reply::DelayedJson {
+        status: 503,
+        body: r#"{"error":{"message":"overloaded"}}"#.into(),
+        header_delay: Duration::from_millis(400),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let mut cfg = early_cfg(&bad.url(), &bad.url(), 50);
+    cfg.cache.enabled = true;
+    cfg.router.cache.enabled = true;
+    cfg.cache.stream_cache = true;
+    cfg.router.cache.stream_cache = true;
+    let (base, state) = spawn_server(&cfg).await;
+    for attempt in 0..2 {
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "committed before terminal failure");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("keep-alive"), "{body}");
+        assert!(
+            body.contains(r#"data: {"error""#),
+            "in-stream error frame: {body}"
+        );
+        assert!(!body.contains("[DONE]"), "no [DONE] after error: {body}");
+        assert_eq!(
+            bad.request_count(),
+            attempt + 1,
+            "terminal failure never cached"
+        );
+    }
+    let rows = wait_rows(&state, 2).await;
+    assert_eq!(
+        rows[0].record.status, 503,
+        "usage keeps the real terminal status"
+    );
+    assert_eq!(
+        rows[0].record.error_code.as_deref(),
+        Some("service_unavailable")
+    );
+    assert!(rows[0].record.streamed);
+}
+
+#[tokio::test]
+async fn early_commit_slow_success_after_failover() {
+    let bad = MockUpstream::sequence(vec![Reply::DelayedJson {
+        status: 503,
+        body: r#"{"error":{"message":"overloaded"}}"#.into(),
+        header_delay: Duration::from_millis(300),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &bad.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.starts_with(": keep-alive"),
+        "commit precedes failover: {body}"
+    );
+    assert!(body.contains("Hel") && body.contains("[DONE]"), "{body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 200);
+    assert_eq!(rows[0].record.failovers, 1);
+    assert_eq!(rows[0].record.served_model, "good/m");
+}
+
+#[tokio::test]
+async fn early_commit_disconnect_during_silence_books_499() {
+    let good = MockUpstream::blackhole().await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let mut resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let first = resp.chunk().await.unwrap().expect("keep-alive chunk");
+    assert!(String::from_utf8_lossy(&first).contains("keep-alive"));
+    drop(resp);
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 499);
+    assert_eq!(
+        rows[0].record.error_code.as_deref(),
+        Some("client_disconnected")
+    );
+    assert!(rows[0].record.streamed);
+}
+
+#[tokio::test]
+async fn early_commit_json_success_for_stream_request() {
+    let good = MockUpstream::sequence(vec![Reply::DelayedJson {
+        status: 200,
+        body: OK_BODY.into(),
+        header_delay: Duration::from_millis(300),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("hello"),
+        "JSON completion replayed as data frame: {body}"
+    );
+    assert!(body.contains("[DONE]"), "{body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 200);
+    assert!(rows[0].record.streamed);
+}
+
+#[tokio::test]
+async fn early_commit_anthropic_slow_error_and_success() {
+    // Slow terminal error: 200 + error event + message_stop, real status row.
+    let bad = MockUpstream::sequence(vec![Reply::DelayedJson {
+        status: 503,
+        body: r#"{"error":{"message":"overloaded"}}"#.into(),
+        header_delay: Duration::from_millis(400),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let (base, state) = spawn_server(&early_cfg(&bad.url(), &bad.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "bad/m", "max_tokens": 16, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-provider").is_none());
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("keep-alive"), "{body}");
+    assert!(
+        body.contains("event: error"),
+        "Anthropic error event: {body}"
+    );
+    assert!(body.contains("event: message_stop"), "{body}");
+    assert!(!body.contains("[DONE]"), "{body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 503);
+    assert!(rows[0].record.streamed);
+
+    // Delayed-headers success: keep-alive first, then the event stream.
+    let good = MockUpstream::sse_delayed(sse_chunks(), Duration::from_millis(400)).await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let mut resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 16, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let first = resp.chunk().await.unwrap().expect("first chunk");
+    assert!(
+        String::from_utf8_lossy(&first).contains("keep-alive"),
+        "{first:?}"
+    );
+    let rest = resp.text().await.unwrap();
+    assert!(
+        rest.contains("message_start") && rest.contains("message_stop"),
+        "{rest}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 200);
+
+    // Defensive JSON-after-commit: synthesized Anthropic events.
+    let good = MockUpstream::sequence(vec![Reply::DelayedJson {
+        status: 200,
+        body: OK_BODY.into(),
+        header_delay: Duration::from_millis(300),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 16, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("message_start") && body.contains("hello"),
+        "{body}"
+    );
+    assert!(body.contains("message_stop"), "{body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 200);
+}
+
+#[tokio::test]
+async fn early_commit_off_keeps_waiting_for_headers() {
+    // Default (absent): a slow terminal failure is a real 503 with
+    // an envelope — headers wait for routing, exactly as before.
+    let bad = MockUpstream::sequence(vec![Reply::DelayedJson {
+        status: 503,
+        body: r#"{"error":{"message":"overloaded"}}"#.into(),
+        header_delay: Duration::from_millis(300),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let (base, _state) = spawn_server(&combo_cfg(&bad.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v["error"]["message"].is_string(), "{v}");
+}

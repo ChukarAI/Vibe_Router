@@ -601,6 +601,102 @@ impl HttpUpstream {
             );
         }
 
+        // A 2xx `application/json` answer to a stream request: the
+        // upstream ignored `stream: true` and sent a complete
+        // completion. Feeding it to the SSE decoder used to yield
+        // an empty stream and a spurious "ended without any
+        // content" failure; read it as the JSON it is (same shape
+        // gate as the non-streaming path) and let the server
+        // replay it to the streaming client.
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.contains("application/json") || content_type.contains("+json") {
+            let body_budget = capped(
+                req,
+                req.first_chunk_timeout.saturating_sub(started.elapsed()),
+            );
+            let text = match tokio::time::timeout(
+                body_budget,
+                read_capped_text(response, MAX_UPSTREAM_JSON_BYTES),
+            )
+            .await
+            {
+                Err(_) => {
+                    return (
+                        UpstreamResponse::Transport(transport(
+                            TransportErrorKind::Timeout,
+                            "upstream stalled while sending the response body",
+                        )),
+                        observed,
+                    )
+                }
+                Ok(Err(ReadBodyError::OverCap)) => {
+                    return (
+                        UpstreamResponse::Transport(transport(
+                            TransportErrorKind::Connect,
+                            "upstream response body exceeded the size cap",
+                        )),
+                        observed,
+                    )
+                }
+                Ok(Err(ReadBodyError::Io(e))) => {
+                    return (UpstreamResponse::Transport(map_reqwest_error(&e)), observed)
+                }
+                Ok(Ok(t)) => t,
+            };
+            let body: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(_) => serde_json::Value::String(truncate_text(&text)),
+            };
+            let shape_ok = if format == WireFormat::Anthropic {
+                body.get("type").and_then(|t| t.as_str()) == Some("message")
+                    || body.get("content").is_some_and(|c| c.is_array())
+            } else {
+                body.get("choices")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|a| !a.is_empty())
+            };
+            if !shape_ok {
+                return (
+                    UpstreamResponse::Json {
+                        status: 502,
+                        body: serde_json::json!({"error": {
+                            "message": "upstream returned a 2xx response without a usable chat completion",
+                            "type": "upstream_error",
+                        }}),
+                        usage: None,
+                    },
+                    observed,
+                );
+            }
+            if format == WireFormat::Anthropic {
+                let converted =
+                    vibe_router_translate::anthropic_to_openai_response(&body, &req.model);
+                let usage = extract_usage(&converted);
+                return (
+                    UpstreamResponse::Json {
+                        status,
+                        body: converted,
+                        usage,
+                    },
+                    observed,
+                );
+            }
+            let usage = extract_usage(&body);
+            return (
+                UpstreamResponse::Json {
+                    status,
+                    body,
+                    usage,
+                },
+                observed,
+            );
+        }
+
         // What is left of the first-chunk budget after the header
         // wait, also capped at the request deadline. Zero means the
         // budget was spent getting headers: surface a timeout the

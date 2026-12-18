@@ -1391,9 +1391,8 @@ async fn headers_and_body_share_connect_budget() {
 /// H3: the header wait is charged against the first-chunk budget.
 #[tokio::test]
 async fn header_wait_charged_against_first_chunk_budget() {
-    let mock = MockUpstream::sequence(vec![crate::mock::Reply::DelayedJson {
-        status: 200,
-        body: "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+    let mock = MockUpstream::sequence(vec![crate::mock::Reply::DelayedSse {
+        chunks: vec!["data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into()],
         header_delay: Duration::from_millis(300),
         body_delay: Duration::from_secs(5),
     }])

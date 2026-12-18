@@ -506,6 +506,11 @@ impl RouterConfig {
                 )));
             }
         }
+        if s.stream_early_commit_ms == Some(0) {
+            return Err(ConfigError::invalid(
+                "strategy.stream_early_commit_ms must be > 0 when set (omit it to disable early commit)",
+            ));
+        }
         if s.stream_total_timeout_ms == Some(0) {
             return Err(ConfigError::invalid(
                 "strategy.stream_total_timeout_ms must be > 0 when set (omit it to disable the cap)",
@@ -1134,6 +1139,22 @@ pub struct StrategyConfig {
     /// opened stream. `0` is a config error (omit to disable).
     #[serde(default)]
     pub stream_total_timeout_ms: Option<u64>,
+    /// Opt-in pre-header stream early-commit grace period (ms).
+    /// Absent (the default) = the streaming handlers wait for
+    /// `route()` to resolve before sending response headers, so a
+    /// terminal failure is a real HTTP status with an error
+    /// envelope. When set, a streaming request whose routing has
+    /// not resolved within this grace commits to `200` SSE with an
+    /// immediate keep-alive and heartbeats while routing (incl.
+    /// failover) continues; a terminal failure after commit can
+    /// then only be an in-stream error frame (no `[DONE]`), the
+    /// usage row keeps the real terminal status, and telemetry
+    /// headers are omitted (unknown at commit). Trades exact
+    /// status codes for bounded time-to-first-byte behind
+    /// proxies/clients with header timeouts. `0` is a config
+    /// error (omit to disable).
+    #[serde(default)]
+    pub stream_early_commit_ms: Option<u64>,
 }
 
 fn default_request_budget_ms() -> u64 {
@@ -1158,6 +1179,7 @@ impl Default for StrategyConfig {
             first_chunk_timeout_ms: default_first_chunk_timeout_ms(),
             stall_timeout_ms: default_stall_timeout_ms(),
             stream_total_timeout_ms: None,
+            stream_early_commit_ms: None,
         }
     }
 }
@@ -1681,6 +1703,29 @@ id = "gpt-plain:free"
     }
 
     #[test]
+    fn stream_early_commit_defaults_disabled_and_opt_in_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(
+            cfg.strategy.stream_early_commit_ms, None,
+            "absent = headers wait for routing (exact status codes)"
+        );
+        let toml = format!("[strategy]\nstream_early_commit_ms = 5000\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(cfg.strategy.stream_early_commit_ms, Some(5_000));
+    }
+
+    #[test]
+    fn zero_stream_early_commit_is_rejected() {
+        let toml = format!("[strategy]\nstream_early_commit_ms = 0\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("zero grace is a typo, not a policy");
+        assert!(
+            err.to_string()
+                .contains("stream_early_commit_ms must be > 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn zero_stream_total_timeout_is_rejected() {
         let toml = format!("[strategy]\nstream_total_timeout_ms = 0\n{MINIMAL_PROVIDER}");
         let err = RouterConfig::parse_str(&toml).expect_err("zero cap is a typo, not a policy");
@@ -2032,6 +2077,18 @@ id = "gpt-x"
                 assert!(!rule.fallback, "401/403 must not fall back: {rule:?}");
             }
         }
+    }
+
+    #[test]
+    fn demo_example_config_parses_and_validates() {
+        // The zero-key demo config is user-facing documentation
+        // too: schema drift must fail here, not in a first run of
+        // examples/demo/demo.sh.
+        let raw = include_str!("../../../examples/demo/vibe-router.toml");
+        let cfg = RouterConfig::parse_str(raw).expect("demo config must parse");
+        assert_eq!(cfg.providers.len(), 2);
+        assert_eq!(cfg.combos.len(), 1);
+        assert!(cfg.server.api_keys.is_empty(), "demo is zero-key");
     }
 
     #[test]

@@ -69,6 +69,11 @@ pub struct AppState {
     cache_enabled: AtomicBool,
     /// Whether streaming responses may be cached (`[cache] stream_cache = true`).
     stream_cache_enabled: AtomicBool,
+    /// Opt-in pre-header stream early-commit grace
+    /// (`strategy.stream_early_commit_ms`), reload-updated.
+    /// `0` = disabled (config validation rejects an explicit 0,
+    /// so 0 unambiguously means absent).
+    stream_early_commit_ms: AtomicU64,
     /// Cache TTL / capacity the live cache was built with. Both are
     /// baked into the LRU at construction, so a reload changing
     /// them is restart-only — `swap_config` warns instead of
@@ -707,6 +712,9 @@ impl AppState {
             cache,
             cache_enabled: AtomicBool::new(cfg.cache.enabled),
             stream_cache_enabled: AtomicBool::new(cfg.cache.stream_cache),
+            stream_early_commit_ms: AtomicU64::new(
+                cfg.strategy.stream_early_commit_ms.unwrap_or(0),
+            ),
             cache_built_ttl_seconds: cfg.cache.ttl_seconds,
             cache_built_capacity_mb: cache_mb,
             restart_only: RestartOnlyConfig::from_config(cfg),
@@ -814,6 +822,16 @@ impl AppState {
     /// (`[cache] stream_cache`, reload-updated).
     pub fn stream_cache_enabled(&self) -> bool {
         self.stream_cache_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Pre-header stream early-commit grace, when opted in
+    /// (`strategy.stream_early_commit_ms`); `None` = headers wait
+    /// for routing to resolve (exact status codes).
+    pub fn stream_early_commit(&self) -> Option<Duration> {
+        match self.stream_early_commit_ms.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
     }
 
     /// Purge the prompt cache iff the registry's routing identity
@@ -1157,6 +1175,10 @@ impl AppState {
             .store(cfg.cache.enabled, Ordering::Relaxed);
         self.stream_cache_enabled
             .store(cfg.cache.stream_cache, Ordering::Relaxed);
+        self.stream_early_commit_ms.store(
+            cfg.strategy.stream_early_commit_ms.unwrap_or(0),
+            Ordering::Relaxed,
+        );
         let capacity_mb = cfg
             .cache
             .max_memory_mb

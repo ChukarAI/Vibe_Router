@@ -6,6 +6,7 @@
 /// config/catalog/storage declaration or an explicitly persisted rate says
 /// so. `None` at the use site means "price unknown", never "free".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PriceMicros {
     /// Micro-dollars per 1M prompt tokens.
     pub prompt: u64,
@@ -321,6 +322,20 @@ mod tests {
 
     fn levels(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn price_micros_denies_unknown_fields() {
+        // A typo'd key used to be silently dropped, pricing the
+        // model from the remaining field alone.
+        assert!(serde_json::from_value::<PriceMicros>(serde_json::json!({
+            "prompt": 1, "completion": 2, "promt": 3
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<PriceMicros>(serde_json::json!({
+            "prompt": 1, "completion": 2
+        }))
+        .is_ok());
     }
 
     #[test]

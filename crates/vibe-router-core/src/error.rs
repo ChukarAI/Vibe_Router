@@ -153,6 +153,17 @@ impl RouterError {
             | RouterError::AllUnavailable {
                 retry_after_secs, ..
             } => *retry_after_secs,
+            // The daily budget resets at the UTC day boundary, so
+            // the honest hint is the time until the next UTC
+            // midnight — a client retrying sooner can only fail
+            // the same way (unless the cap is raised).
+            RouterError::BudgetExceeded { .. } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Some(secs_until_utc_midnight(now))
+            }
             _ => None,
         }
     }
@@ -168,6 +179,13 @@ impl RouterError {
             }
         })
     }
+}
+
+/// Seconds from `now_unix` until the next UTC midnight, in
+/// `1..=86400` (exactly midnight advertises a full day: the
+/// budget that just reset cannot be the one that failed).
+fn secs_until_utc_midnight(now_unix: u64) -> u32 {
+    (86_400 - (now_unix % 86_400)) as u32
 }
 
 impl std::fmt::Display for RouterError {

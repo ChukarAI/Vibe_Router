@@ -999,6 +999,111 @@ pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
     })
 }
 
+/// Synthesize a well-formed Anthropic SSE event sequence from a
+/// complete (non-streaming) Anthropic message — the defensive
+/// path for a stream request whose upstream answered plain JSON
+/// after the server already committed to SSE headers (early
+/// commit). Text/thinking/tool_use blocks replay as
+/// start/delta/stop with their full payload in one delta; any
+/// other block type replays as start/stop with the block as-is.
+pub fn anthropic_response_to_stream_events(message: &Value) -> Vec<String> {
+    let usage = message.get("usage").cloned().unwrap_or_else(|| json!({}));
+    let input_tokens = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut out = vec![frame(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": message.get("id").cloned().unwrap_or_else(|| json!("msg_unknown")),
+                "type": "message",
+                "role": "assistant",
+                "model": message.get("model").cloned().unwrap_or_else(|| json!("")),
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+            }
+        }),
+    )];
+    let blocks = message
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (index, block) in blocks.iter().enumerate() {
+        let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+        let (start_block, delta) = match block_type {
+            "text" => (
+                json!({"type": "text", "text": ""}),
+                Some(json!({
+                    "type": "text_delta",
+                    "text": block.get("text").and_then(Value::as_str).unwrap_or(""),
+                })),
+            ),
+            "thinking" => (
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+                Some(json!({
+                    "type": "thinking_delta",
+                    "thinking": block.get("thinking").and_then(Value::as_str).unwrap_or(""),
+                })),
+            ),
+            "tool_use" => (
+                json!({
+                    "type": "tool_use",
+                    "id": block.get("id").cloned().unwrap_or_else(|| json!("")),
+                    "name": block.get("name").cloned().unwrap_or_else(|| json!("")),
+                    "input": {},
+                }),
+                Some(json!({
+                    "type": "input_json_delta",
+                    "partial_json": block
+                        .get("input")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".to_string()),
+                })),
+            ),
+            _ => (block.clone(), None),
+        };
+        out.push(frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index, "content_block": start_block}),
+        ));
+        if let Some(delta) = delta {
+            out.push(frame(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": index, "delta": delta}),
+            ));
+        }
+        out.push(frame(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": index}),
+        ));
+    }
+    out.push(frame(
+        "message_delta",
+        json!({
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": message
+                    .get("stop_reason")
+                    .cloned()
+                    .unwrap_or_else(|| json!("end_turn")),
+                "stop_sequence": message.get("stop_sequence").cloned().unwrap_or(Value::Null),
+            },
+            "usage": {"output_tokens": output_tokens},
+        }),
+    ));
+    out.push(frame("message_stop", json!({"type": "message_stop"})));
+    out
+}
+
 /// Reasoning text from a canonical message/delta, preferring
 /// `reasoning_content` over `reasoning` when both are present: some
 /// providers send the same text under both names, and concatenating

@@ -51,6 +51,13 @@ pub enum Reply {
         header_delay: Duration,
         body_delay: Duration,
     },
+    /// SSE stream whose headers are delayed (slow failover /
+    /// pre-header early-commit territory), then `chunks`.
+    DelayedSse {
+        chunks: Vec<String>,
+        header_delay: Duration,
+        body_delay: Duration,
+    },
     /// Read the request, then hang without answering.
     Hang,
 }
@@ -142,6 +149,16 @@ impl MockUpstream {
     /// An SSE stream trickling `chunks` one per `gap`, then hanging.
     pub async fn sse_trickle(chunks: Vec<String>, gap: Duration) -> Self {
         Self::once(Reply::SseTrickle { chunks, gap }).await
+    }
+
+    /// An SSE stream whose response headers arrive after `delay`.
+    pub async fn sse_delayed(chunks: Vec<String>, delay: Duration) -> Self {
+        Self::once(Reply::DelayedSse {
+            chunks,
+            header_delay: delay,
+            body_delay: Duration::ZERO,
+        })
+        .await
     }
 
     /// Accept, read, then hang without ever responding.
@@ -288,6 +305,26 @@ async fn run_one(mut sock: tokio::net::TcpStream, reply: Reply) -> Vec<u8> {
                 let _ = sock.flush().await;
                 tokio::time::sleep(body_delay).await;
                 let _ = sock.write_all(body.as_bytes()).await;
+            }
+        }
+        Reply::DelayedSse {
+            chunks,
+            header_delay,
+            body_delay,
+        } => {
+            tokio::time::sleep(header_delay).await;
+            let header = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n";
+            if sock.write_all(header).await.is_ok() {
+                let _ = sock.flush().await;
+                tokio::time::sleep(body_delay).await;
+                for c in &chunks {
+                    let frame = format!("{:x}\r\n{}\r\n", c.len(), c);
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
             }
         }
         Reply::Hang => {

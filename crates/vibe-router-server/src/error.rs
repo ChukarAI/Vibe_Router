@@ -124,6 +124,25 @@ mod tests {
     }
 
     #[test]
+    fn budget_exceeded_sets_retry_after_to_utc_midnight() {
+        let err = RouterError::BudgetExceeded {
+            requested: "m".into(),
+            detail: "cap reached".into(),
+        };
+        let resp = into_response(&err);
+        assert_eq!(resp.status().as_u16(), 429);
+        let secs: u32 = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("budget 429 advertises the UTC reset")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=86_400).contains(&secs), "retry-after {secs}");
+    }
+
+    #[test]
     fn no_retry_after_when_unknown() {
         let err = RouterError::RateLimited {
             requested: "m".into(),

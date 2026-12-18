@@ -13,6 +13,12 @@
 # providers you do not use (and their keys stop being required), or
 # start from the zero-key demo in examples/demo/ instead.
 
+# Top-level only (it must stay above every [table] header, or TOML
+# reads it as a key of that table): when true, the [[error_rules]]
+# at the bottom of this file REPLACE the built-in classification
+# defaults instead of merging ahead of them.
+# replace_default_error_rules = false
+
 [server]
 host = "127.0.0.1"
 port = 20128
@@ -129,14 +135,24 @@ request_budget_ms = 180000
 # Connection / time-to-first-byte timeout per upstream attempt.
 connect_timeout_ms = 60000
 # First streamed chunk timeout (prompt prefill).
-first_chunk_timeout_ms = 180000
+first_chunk_timeout_ms = 200000
 # Allowed idle time between subsequent streaming chunks before aborting.
-stall_timeout_ms = 300000
+stall_timeout_ms = 360000
 # Opt-in cap on one stream's total lifetime from open (ms). Omit = no
 # cap: a trickling stream inside the stall timeout may run
 # indefinitely. When set, a stream still open at the deadline is cut
 # with an error event (no [DONE]).
 # stream_total_timeout_ms = 600000
+# Opt-in pre-header early commit for streaming requests (ms). Omit
+# (default) = response headers wait until routing resolves, so a
+# terminal failure is a real HTTP status + error envelope. When
+# set, routing that has not resolved within this grace commits to
+# 200 SSE with an immediate keep-alive + heartbeats while failover
+# continues; a terminal failure after commit arrives as an
+# in-stream error frame (no [DONE]) and telemetry headers are
+# omitted. Enable only behind proxies/clients whose header
+# timeout is shorter than worst-case failover.
+# stream_early_commit_ms = 10000
 
 # Same-candidate automatic retries before falling over to the next provider.
 [strategy.retry.by_status.502]
@@ -309,9 +325,9 @@ class = "fast"
 # already encode that; do not add fallback = true rules for them.
 # Rule keys: match ({ Text = "..." } or { Status = 503 }), fallback,
 # backoff, cooldown_ms.
+# (The replace_default_error_rules switch itself lives at the very
+# top of this file: it is a top-level key and cannot sit here.)
 # ============================================================================
-
-# replace_default_error_rules = false
 
 [[error_rules]]
 match = { Text = "rate limit" }

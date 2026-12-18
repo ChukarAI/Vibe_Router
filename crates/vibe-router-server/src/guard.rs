@@ -43,7 +43,22 @@ pub fn bearer_token(auth: &str) -> Option<&str> {
 
 /// Authentication + CSRF middleware for `/api/*`.
 pub async fn admin_auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    let headers = req.headers();
+    if let Some(err) = admin_auth_failure(&state, req.method(), req.headers()) {
+        return err;
+    }
+    next.run(req).await
+}
+
+/// The admin auth + CSRF verdict as a value: `Some(response)` is
+/// the rejection to send, `None` means authorized. Shared by the
+/// middleware (known routes) and the unknown-`/api/*` fallback,
+/// so an unknown admin path is indistinguishable from a known
+/// one to an unauthenticated caller (401, not a revealing 404).
+pub(crate) fn admin_auth_failure(
+    state: &Arc<AppState>,
+    method: &Method,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -62,23 +77,24 @@ pub async fn admin_auth(State(state): State<Arc<AppState>>, req: Request, next: 
         None => state.auth.lock().verify(presented),
     };
     if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "error": {
-                    "message": "Missing or invalid API key",
-                    "type": "authentication_error",
-                    "code": "invalid_api_key",
-                }
-            })),
-        )
-            .into_response();
+        return Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": {
+                        "message": "Missing or invalid API key",
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                    }
+                })),
+            )
+                .into_response(),
+        );
     }
 
     // CSRF: a state-mutating request must be a deliberate JSON call (or carry
     // the custom admin header). A cross-site form/simple request cannot set
     // either, so it is rejected before any mutation runs.
-    let method = req.method();
     if matches!(
         method,
         &Method::POST | &Method::PUT | &Method::PATCH | &Method::DELETE
@@ -94,21 +110,23 @@ pub async fn admin_auth(State(state): State<Arc<AppState>>, req: Request, next: 
             .map(|v| v.trim() == "1")
             .unwrap_or(false);
         if !json_ct && !admin_header {
-            return (
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                Json(json!({
-                    "error": {
-                        "message": "state-mutating /api requests require Content-Type: application/json or X-Vibe-Admin: 1",
-                        "type": "invalid_request_error",
-                        "code": "csrf_guard",
-                    }
-                })),
-            )
-                .into_response();
+            return Some(
+                (
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    Json(json!({
+                        "error": {
+                            "message": "state-mutating /api requests require Content-Type: application/json or X-Vibe-Admin: 1",
+                            "type": "invalid_request_error",
+                            "code": "csrf_guard",
+                        }
+                    })),
+                )
+                    .into_response(),
+            );
         }
     }
 
-    next.run(req).await
+    None
 }
 
 /// True when a runtime secret reference would resolve host environment/files.

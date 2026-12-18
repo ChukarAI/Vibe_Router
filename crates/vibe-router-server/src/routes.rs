@@ -12,8 +12,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, Path, Query, Request, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Query, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{middleware, Json, Router};
@@ -23,7 +24,9 @@ use vibe_router_core::{
 };
 
 use crate::assignment::get_assignment;
-use crate::guard::{self, bearer_token, is_forbidden_runtime_secret, validate_upstream_url, CSP};
+use crate::guard::{
+    self, admin_auth_failure, bearer_token, is_forbidden_runtime_secret, validate_upstream_url, CSP,
+};
 use crate::sse;
 use crate::state::AppState;
 
@@ -38,9 +41,19 @@ fn openai_error(status: StatusCode, message: &str) -> Response {
 }
 
 fn openai_error_code(status: StatusCode, message: &str, code: &str) -> Response {
+    // Same envelope as the RouterError path (`error.rs`), `param`
+    // included: clients keying on the full OpenAI shape must not
+    // see it appear and disappear by which layer failed. The
+    // `type` follows the status — a 500 is a `server_error`, not
+    // an `invalid_request_error` the client could fix.
+    let err_type = if status.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
     (
         status,
-        Json(json!({"error": {"message": message, "type": "invalid_request_error", "code": code}})),
+        Json(json!({"error": {"message": message, "type": err_type, "code": code, "param": null}})),
     )
         .into_response()
 }
@@ -196,6 +209,81 @@ where
     }
 }
 
+/// Path-parameter extractor whose rejection stays inside the
+/// surface envelope. Axum's `Path<String>` answers invalid UTF-8
+/// in a percent-encoded parameter with a plain-text 400 that no
+/// API client can parse; this maps it to the envelope of the
+/// surface the path belongs to (`/v1/*` OpenAI, else admin).
+pub struct EnvelopePath(pub String);
+
+#[async_trait]
+impl<S> FromRequestParts<S> for EnvelopePath
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<String>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(EnvelopePath(value)),
+            Err(_) => {
+                let message = "invalid path parameter (not valid UTF-8)";
+                if parts.uri.path().starts_with("/v1/") {
+                    Err(openai_error(StatusCode::BAD_REQUEST, message))
+                } else {
+                    Err(admin_error(
+                        StatusCode::BAD_REQUEST,
+                        message,
+                        "invalid_request_error",
+                        "invalid_request",
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Inference auth as a parts extractor: it runs before the JSON
+/// body extractor, so an unauthenticated request is rejected 401
+/// without the server first reading/parsing up to 32 MiB of body
+/// (which used to answer 413/400 to a caller with no key at all).
+/// Open-auth (no keys configured) passes exactly as before.
+pub struct InferenceAuth;
+
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for InferenceAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        match check_auth(state, &parts.headers) {
+            Some(err) => Err(err),
+            None => Ok(InferenceAuth),
+        }
+    }
+}
+
+/// [`InferenceAuth`] with the Anthropic envelope, for
+/// `/v1/messages`.
+pub struct AnthropicAuth;
+
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        match check_auth_anthropic(state, &parts.headers) {
+            Some(err) => Err(err),
+            None => Ok(AnthropicAuth),
+        }
+    }
+}
+
 fn now_unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -215,6 +303,7 @@ fn ensure_created(body: &mut Value) {
 /// `POST /v1/chat/completions` — the entire product, one endpoint.
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -225,10 +314,8 @@ pub async fn chat_completions(
         .unwrap_or_default()
         .to_string();
 
-    // Auth first: fail before doing any work. Supports Bearer and X-API-Key.
-    if let Some(err) = check_auth(&state, &headers) {
-        return err;
-    }
+    // Auth already ran in the InferenceAuth extractor, before the
+    // body was read. Supports Bearer and X-API-Key.
     if requested_model.is_empty() {
         return error_response(&RouterError::BadRequest(
             "`model` is required and must be a string".into(),
@@ -334,7 +421,31 @@ pub async fn chat_completions(
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
     state.refresh_budget().await;
-    let routed = router.route(routed_body).await;
+    // Opt-in early commit: a streaming request whose routing
+    // outlives the grace period commits to 200 SSE + keep-alive
+    // while failover continues (see openai_committed_stream).
+    // Absent the config, this is exactly the old await.
+    let routed = if streaming {
+        match state.stream_early_commit() {
+            Some(grace) => match race_route(router, routed_body, grace).await {
+                Ok(routed) => routed,
+                Err(task) => {
+                    return openai_committed_stream(
+                        state,
+                        task,
+                        requested_model,
+                        role,
+                        started,
+                        stream_cache_key,
+                        cache_generation,
+                    )
+                }
+            },
+            None => router.route(routed_body).await,
+        }
+    } else {
+        router.route(routed_body).await
+    };
 
     match routed {
         Ok(routed) => {
@@ -512,16 +623,14 @@ pub async fn chat_completions(
 /// `POST /v1/messages` — Anthropic Claude Code compatible messages endpoint.
 pub async fn anthropic_messages(
     State(state): State<Arc<AppState>>,
+    _auth: AnthropicAuth,
     headers: axum::http::HeaderMap,
     AnthropicJson(body): AnthropicJson,
 ) -> Response {
     let started = Instant::now();
 
-    // Anthropic envelope on auth failure: the OpenAI envelope used to leak
-    // here, and Claude Code could not parse it.
-    if let Some(err) = check_auth_anthropic(&state, &headers) {
-        return err;
-    }
+    // Auth already ran in the AnthropicAuth extractor (Anthropic
+    // envelope on failure), before the body was read.
 
     let requested_model = body
         .get("model")
@@ -624,7 +733,19 @@ pub async fn anthropic_messages(
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
     state.refresh_budget().await;
-    let routed = router.route(routed_body).await;
+    let routed = if streaming {
+        match state.stream_early_commit() {
+            Some(grace) => match race_route(router, routed_body, grace).await {
+                Ok(routed) => routed,
+                Err(task) => {
+                    return anthropic_committed_stream(state, task, requested_model, role, started)
+                }
+            },
+            None => router.route(routed_body).await,
+        }
+    } else {
+        router.route(routed_body).await
+    };
 
     match routed {
         Ok(routed) => {
@@ -759,6 +880,400 @@ pub async fn anthropic_messages(
     }
 }
 
+// ------------------------------------------------- early commit (opt-in)
+
+type RouteTask =
+    tokio::task::JoinHandle<vibe_router_core::RouterResult<vibe_router_routing::Routed>>;
+
+/// Race `route()` against the early-commit grace period. Routing
+/// runs in a spawned task either way (only when the operator
+/// opted in): completing inside the grace returns the result for
+/// the ordinary path — real status, real envelope, telemetry
+/// headers — while the timer firing hands the still-running task
+/// to the committed-stream path.
+async fn race_route(
+    router: Arc<crate::state::AppRouter>,
+    body: Value,
+    grace: std::time::Duration,
+) -> Result<vibe_router_core::RouterResult<vibe_router_routing::Routed>, RouteTask> {
+    let mut task = tokio::spawn(async move { router.route(body).await });
+    tokio::select! {
+        biased;
+        joined = &mut task => Ok(joined.unwrap_or_else(|_| {
+            Err(RouterError::Internal("routing task failed".into()))
+        })),
+        _ = tokio::time::sleep(grace) => Err(task),
+    }
+}
+
+enum CommittedWait {
+    Routed(vibe_router_core::RouterResult<vibe_router_routing::Routed>),
+    /// The client went away during committed silence: the route
+    /// task has been cancelled.
+    Disconnected,
+}
+
+/// Wait for routing inside a committed stream: immediate
+/// keep-alive, then heartbeat keep-alives on the shared interval
+/// while failover continues. A dropped receiver — detected via
+/// `tx.closed()`, not just the next heartbeat — cancels the
+/// route task at once instead of spending upstream quota for a
+/// client that is gone.
+async fn wait_committed(
+    task: &mut RouteTask,
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> CommittedWait {
+    if tx.send(sse::KEEPALIVE_FRAME.to_vec()).await.is_err() {
+        task.abort();
+        return CommittedWait::Disconnected;
+    }
+    let mut ticker = tokio::time::interval(sse::HEARTBEAT_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // interval's first tick is immediate; consume it
+    loop {
+        tokio::select! {
+            joined = &mut *task => {
+                return CommittedWait::Routed(joined.unwrap_or_else(|_| {
+                    Err(RouterError::Internal("routing task failed".into()))
+                }));
+            }
+            _ = tx.closed() => {
+                task.abort();
+                return CommittedWait::Disconnected;
+            }
+            _ = ticker.tick() => {
+                if tx.send(sse::KEEPALIVE_FRAME.to_vec()).await.is_err() {
+                    task.abort();
+                    return CommittedWait::Disconnected;
+                }
+                ticker.reset();
+            }
+        }
+    }
+}
+
+/// Book the 499 row for a client that disconnected during
+/// committed silence (either surface).
+async fn record_committed_disconnect(
+    state: &Arc<AppState>,
+    requested_model: &str,
+    role: Option<String>,
+    started: Instant,
+) {
+    let mut rec = record_for(
+        requested_model,
+        &Candidate::direct(requested_model),
+        "",
+        499,
+        true,
+        &vibe_router_core::Usage::default(),
+        started,
+        0,
+        role,
+    );
+    rec.error_code = Some("client_disconnected".to_string());
+    let _ = state.record_usage(rec).await;
+}
+
+/// Book the real terminal status for a route that failed after
+/// commit: the client saw 200 + an in-stream error frame, but
+/// the usage row (and every aggregate over it) keeps the true
+/// status and error code.
+async fn record_committed_error(
+    state: &Arc<AppState>,
+    requested_model: &str,
+    role: Option<String>,
+    started: Instant,
+    err: &RouterError,
+) {
+    let mut rec = record_for(
+        requested_model,
+        &Candidate::direct(requested_model),
+        "",
+        err.status(),
+        true,
+        &vibe_router_core::Usage::default(),
+        started,
+        0,
+        role,
+    );
+    rec.error_code = Some(err.code().to_string());
+    let _ = state.record_usage(rec).await;
+}
+
+/// `200` SSE response for an early-committed OpenAI stream.
+/// Telemetry headers are omitted — provider/cost/latency are
+/// unknown at commit and a placeholder would be a fabricated
+/// fact. A terminal failure after commit is an in-stream
+/// `data: {"error": {...}}` frame with no `[DONE]`, is never
+/// cached, and books its real status.
+#[allow(clippy::too_many_arguments)]
+fn openai_committed_stream(
+    state: Arc<AppState>,
+    mut task: RouteTask,
+    requested_model: String,
+    role: Option<String>,
+    started: Instant,
+    stream_cache_key: Option<String>,
+    cache_generation: u64,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    tokio::spawn(async move {
+        let routed = match wait_committed(&mut task, &tx).await {
+            CommittedWait::Disconnected => {
+                record_committed_disconnect(&state, &requested_model, role, started).await;
+                return;
+            }
+            CommittedWait::Routed(routed) => routed,
+        };
+        match routed {
+            Err(err) => {
+                let frame = format!("data: {}\n\n", err.to_json());
+                let _ = tx.send(frame.into_bytes()).await;
+                record_committed_error(&state, &requested_model, role, started, &err).await;
+            }
+            Ok(routed) => {
+                let candidate = routed.candidate;
+                let provider = routed.provider;
+                let failovers = routed.fell_back_past as u32;
+                match routed.response {
+                    UpstreamResponse::Stream { .. } => {
+                        let combo = candidate.combo.clone();
+                        let served_model = candidate.model.clone();
+                        // Same recording/cache rules as the
+                        // uncommitted stream: fallback-served and
+                        // truncated recordings never cache; the
+                        // keep-alives sent while waiting are not
+                        // part of the recording.
+                        let record = stream_cache_key.is_some();
+                        let outcome =
+                            sse::relay(&candidate, routed.response, &requested_model, tx, record)
+                                .await;
+                        if failovers == 0 {
+                            if let Some(key) = &stream_cache_key {
+                                if outcome.completed
+                                    && !outcome.recording_truncated
+                                    && !outcome.recorded_frames.is_empty()
+                                {
+                                    state.cache.put_stream_if_generation(
+                                        cache_generation,
+                                        key.clone(),
+                                        outcome.recorded_frames,
+                                        Some(outcome.usage),
+                                    );
+                                }
+                            }
+                        }
+                        let mut candidate_rec = Candidate::direct(&served_model);
+                        candidate_rec.combo = combo;
+                        let mut rec = record_for(
+                            &requested_model,
+                            &candidate_rec,
+                            &provider,
+                            stream_status(outcome.completed, outcome.client_disconnected),
+                            true,
+                            &outcome.usage,
+                            started,
+                            failovers,
+                            role,
+                        );
+                        if outcome.client_disconnected && !outcome.completed {
+                            rec.error_code = Some("client_disconnected".to_string());
+                        }
+                        let _ = state.record_usage(rec).await;
+                        state.health.record_provider_latency(
+                            &provider,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                    UpstreamResponse::Json { body, .. } => {
+                        // Defensive: a stream request whose upstream
+                        // answered plain JSON after we committed to
+                        // SSE. Replay the completion as one data
+                        // frame + [DONE] instead of dropping it.
+                        let mut body = body;
+                        if body.is_object() {
+                            body["model"] = Value::String(requested_model.clone());
+                        }
+                        ensure_created(&mut body);
+                        let usage = routed
+                            .usage
+                            .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
+                        let _ = tx.send(format!("data: {body}\n\n").into_bytes()).await;
+                        let _ = tx.send(b"data: [DONE]\n\n".to_vec()).await;
+                        let rec = record_for(
+                            &requested_model,
+                            &candidate,
+                            &provider,
+                            StatusCode::OK.as_u16(),
+                            true,
+                            &usage,
+                            started,
+                            failovers,
+                            role,
+                        );
+                        let _ = state.record_usage(rec).await;
+                        state.health.record_provider_latency(
+                            &provider,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                    UpstreamResponse::Transport(e) => {
+                        tracing::error!("router returned Ok(Transport): {e:?}");
+                        let err = RouterError::Internal(
+                            "upstream transport failure escaped the router".into(),
+                        );
+                        let frame = format!("data: {}\n\n", err.to_json());
+                        let _ = tx.send(frame.into_bytes()).await;
+                        record_committed_error(&state, &requested_model, role, started, &err).await;
+                    }
+                }
+            }
+        }
+    });
+    let stream = tokio_stream_from_receiver(rx);
+    let mut resp = Response::new(Body::from_stream(stream));
+    attach_sse_headers(&mut resp, "text/event-stream");
+    resp
+}
+
+/// `200` SSE response for an early-committed Anthropic stream:
+/// same contract as [`openai_committed_stream`], with the
+/// terminal failure as an Anthropic `error` event followed by
+/// `message_stop`.
+fn anthropic_committed_stream(
+    state: Arc<AppState>,
+    mut task: RouteTask,
+    requested_model: String,
+    role: Option<String>,
+    started: Instant,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    tokio::spawn(async move {
+        let routed = match wait_committed(&mut task, &tx).await {
+            CommittedWait::Disconnected => {
+                record_committed_disconnect(&state, &requested_model, role, started).await;
+                return;
+            }
+            CommittedWait::Routed(routed) => routed,
+        };
+        match routed {
+            Err(err) => {
+                let mut stream_state =
+                    vibe_router_translate::AnthropicStreamState::new(&requested_model);
+                for ev in vibe_router_translate::anthropic_stream_error_events(
+                    &mut stream_state,
+                    &err.message(),
+                ) {
+                    if tx.send(ev.into_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                record_committed_error(&state, &requested_model, role, started, &err).await;
+            }
+            Ok(routed) => {
+                let candidate = routed.candidate;
+                let provider = routed.provider;
+                let failovers = routed.fell_back_past as u32;
+                match routed.response {
+                    UpstreamResponse::Stream { events, .. } => {
+                        let combo = candidate.combo.clone();
+                        let served_model = candidate.model.clone();
+                        let (completed, client_disconnected, final_usage) = anthropic_stream_task(
+                            events,
+                            &requested_model,
+                            tx,
+                            sse::HEARTBEAT_INTERVAL,
+                        )
+                        .await;
+                        let mut cand_rec = Candidate::direct(&served_model);
+                        cand_rec.combo = combo;
+                        let mut rec = record_for(
+                            &requested_model,
+                            &cand_rec,
+                            &provider,
+                            stream_status(completed, client_disconnected),
+                            true,
+                            &final_usage,
+                            started,
+                            failovers,
+                            role,
+                        );
+                        if client_disconnected && !completed {
+                            rec.error_code = Some("client_disconnected".to_string());
+                        }
+                        let _ = state.record_usage(rec).await;
+                        state.health.record_provider_latency(
+                            &provider,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                    UpstreamResponse::Json { body, .. } => {
+                        // Defensive JSON-after-commit, Anthropic
+                        // shape: synthesize the event sequence
+                        // from the complete message.
+                        let mut final_openai = body;
+                        if final_openai.is_object() {
+                            final_openai["model"] = Value::String(requested_model.clone());
+                        }
+                        let usage = routed
+                            .usage
+                            .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
+                        let anthropic_resp = vibe_router_translate::openai_to_anthropic_response(
+                            &final_openai,
+                            &requested_model,
+                        );
+                        for ev in vibe_router_translate::anthropic_response_to_stream_events(
+                            &anthropic_resp,
+                        ) {
+                            if tx.send(ev.into_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        let rec = record_for(
+                            &requested_model,
+                            &candidate,
+                            &provider,
+                            StatusCode::OK.as_u16(),
+                            true,
+                            &usage,
+                            started,
+                            failovers,
+                            role,
+                        );
+                        let _ = state.record_usage(rec).await;
+                        state.health.record_provider_latency(
+                            &provider,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                    UpstreamResponse::Transport(e) => {
+                        let err = RouterError::Internal(format!(
+                            "upstream transport error: {}",
+                            e.message
+                        ));
+                        let mut stream_state =
+                            vibe_router_translate::AnthropicStreamState::new(&requested_model);
+                        for ev in vibe_router_translate::anthropic_stream_error_events(
+                            &mut stream_state,
+                            &err.message(),
+                        ) {
+                            if tx.send(ev.into_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        record_committed_error(&state, &requested_model, role, started, &err).await;
+                    }
+                }
+            }
+        }
+    });
+    let stream = tokio_stream_from_receiver(rx);
+    let mut resp = Response::new(Body::from_stream(stream));
+    attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
+    resp
+}
+
 /// The presented API key, from `Authorization: Bearer …` or `X-API-Key`.
 fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
@@ -797,6 +1312,18 @@ pub(crate) fn check_auth_readonly(
     state: &Arc<AppState>,
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
+    check_auth_readonly_surface(state, headers, false)
+}
+
+/// [`check_auth_readonly`] with the failure envelope chosen by
+/// surface: the same assignment handler serves `/v1/assignment`
+/// (OpenAI envelope) and `/api/assignment` (admin envelope), and
+/// each surface's clients parse only their own shape.
+pub(crate) fn check_auth_readonly_surface(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+    admin_surface: bool,
+) -> Option<Response> {
     let presented = presented_key(headers);
     if state.auth.lock().verify(presented) {
         return None;
@@ -806,9 +1333,18 @@ pub(crate) fn check_auth_readonly(
             return None;
         }
     }
-    Some(error_response(&RouterError::Unauthorized(
-        "Missing or invalid API key".into(),
-    )))
+    if admin_surface {
+        Some(admin_error(
+            StatusCode::UNAUTHORIZED,
+            "Missing or invalid API key",
+            "authentication_error",
+            "invalid_api_key",
+        ))
+    } else {
+        Some(error_response(&RouterError::Unauthorized(
+            "Missing or invalid API key".into(),
+        )))
+    }
 }
 
 /// Same check as [`check_auth`], but the failure is an Anthropic envelope
@@ -1137,7 +1673,7 @@ pub async fn models(
     // misstate what every model costs.
     let rates = match state.backend.get_rates().await {
         Ok(rates) => rates,
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return openai_persistence_error(&e.to_string()),
     };
     for info in list
         .iter_mut()
@@ -1213,7 +1749,7 @@ pub async fn models(
         Ok(aggregates) => aggregates,
         // Never feed an error-shaped empty map into the registry:
         // it would wipe the measured stats ordering relies on.
-        Err(e) => return persistence_error(&e),
+        Err(e) => return openai_persistence_error(&e),
     };
     // Offer the measured aggregates to the registry for auto-combo
     // member ordering and combo latency ordering (throttled
@@ -1975,6 +2511,17 @@ pub async fn api_provider_create(
         .into_response()
 }
 
+/// Storage failure on the OpenAI surface (`GET /v1/models`): the
+/// admin envelope used to leak here, and OpenAI clients could not
+/// parse it.
+fn openai_persistence_error(msg: &str) -> Response {
+    openai_error_code(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &format!("persistence failed: {msg}"),
+        "persistence_failed",
+    )
+}
+
 fn persistence_error(msg: &str) -> Response {
     admin_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1994,7 +2541,7 @@ fn persistence_error(msg: &str) -> Response {
 /// unknown id is 404.
 pub async fn api_provider_delete(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    EnvelopePath(id): EnvelopePath,
 ) -> Response {
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
@@ -2179,7 +2726,7 @@ pub async fn api_combo_create(
 /// name is 404. (All three used to answer 204.)
 pub async fn api_combo_delete(
     State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
+    EnvelopePath(name): EnvelopePath,
 ) -> Response {
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
@@ -2272,11 +2819,19 @@ pub async fn api_usage_recent(
     State(state): State<Arc<AppState>>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let limit = params
-        .get("limit")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(50)
-        .min(500);
+    // An unparsable limit is a client error, not a silent
+    // default: `limit=abc` used to return 50 rows as if asked.
+    let limit = match params.get("limit") {
+        None => 50,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(n) => n.min(500),
+            Err(_) => {
+                return bad_request(&format!(
+                    "invalid `limit` query parameter: `{raw}` (expected a non-negative integer)"
+                ))
+            }
+        },
+    };
     state.sqlite.flush().await;
     match state.store.recent(limit) {
         Ok(rows) => {
@@ -2463,7 +3018,7 @@ pub async fn api_rate_create(
 /// when no persisted rate exists under that key.
 pub async fn api_rate_delete(
     State(state): State<Arc<AppState>>,
-    Path(model): Path<String>,
+    EnvelopePath(model): EnvelopePath,
 ) -> Response {
     let _mutation = state.admin_mutations.lock().await;
     match state.backend.delete_rate(&model).await {
@@ -2575,7 +3130,7 @@ pub async fn api_alias_create(
 /// `DELETE /api/aliases/:alias` — remove a virtual model alias.
 pub async fn api_alias_delete(
     State(state): State<Arc<AppState>>,
-    Path(alias): Path<String>,
+    EnvelopePath(alias): EnvelopePath,
 ) -> Response {
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
@@ -2684,7 +3239,7 @@ pub async fn api_proxy_create(
 /// `DELETE /api/proxies/:id` — remove a tagged proxy.
 pub async fn api_proxy_delete(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    EnvelopePath(id): EnvelopePath,
 ) -> Response {
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
@@ -2728,23 +3283,35 @@ pub async fn dashboard() -> Response {
     }
 }
 
-/// `GET /*path` — embedded static assets. Unknown `/api/*` and
-/// `/v1/*` GETs land here (the wildcard wins over the fallback), so
-/// they answer with the JSON 404 envelope of their surface instead of
-/// the asset plain-text 404.
-pub async fn asset(Path(path): Path<String>) -> Response {
-    if let Some(rest) = path.strip_prefix("api/") {
+/// `GET /*path` — embedded static assets. Unknown `/v1/*` GETs
+/// land here (the wildcard wins over the fallback), so they
+/// answer with the OpenAI JSON 404 envelope instead of the asset
+/// plain-text 404. Unknown `/api/*` GETs are caught earlier by
+/// the nested admin fallback (auth first); the `api` branch here
+/// is defensive, with the same auth verdict, in case routing
+/// precedence ever changes. Bare `/v1` and `/api` (no trailing
+/// slash) are surface roots, not dashboard assets: JSON 404 in
+/// their envelope, never plain text.
+pub async fn asset(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    EnvelopePath(path): EnvelopePath,
+) -> Response {
+    if path == "api" || path.starts_with("api/") {
+        if let Some(err) = admin_auth_failure(&state, &Method::GET, &headers) {
+            return err;
+        }
         return admin_error(
             StatusCode::NOT_FOUND,
-            &format!("no such endpoint: /api/{rest}"),
+            &format!("no such endpoint: /{path}"),
             "not_found_error",
             "not_found",
         );
     }
-    if let Some(rest) = path.strip_prefix("v1/") {
+    if path == "v1" || path.starts_with("v1/") {
         return openai_error_code(
             StatusCode::NOT_FOUND,
-            &format!("no such endpoint: /v1/{rest}"),
+            &format!("no such endpoint: /{path}"),
             "not_found",
         );
     }
@@ -2772,9 +3339,115 @@ fn serve_asset(data: impl AsRef<[u8]>, mime: &'static str) -> Response {
 
 // ---------------------------------------------------------------- router
 
+/// 405 for a known `/v1/*` (or dashboard) path hit with the wrong
+/// method, in the surface's envelope. Axum adds the `Allow`
+/// header itself for method-router fallbacks. `/v1/messages`
+/// speaks Anthropic; everything else under `/v1` speaks OpenAI.
+async fn method_not_allowed(uri: Uri, method: Method) -> Response {
+    let path = uri.path();
+    let message = format!("method not allowed: {method} {path}");
+    if path == "/v1/messages" {
+        anthropic_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "invalid_request_error",
+            &message,
+        )
+    } else if path.starts_with("/v1/") || path == "/v1" {
+        openai_error_code(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &message,
+            "method_not_allowed",
+        )
+    } else {
+        admin_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &message,
+            "invalid_request_error",
+            "method_not_allowed",
+        )
+    }
+}
+
+/// 405 for a known `/api/*` path hit with the wrong method, in
+/// the admin envelope (auth + CSRF middleware already ran, so an
+/// unauthenticated wrong-method call still answers 401 first).
+async fn admin_method_not_allowed(OriginalUri(uri): OriginalUri, method: Method) -> Response {
+    admin_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        &format!("method not allowed: {method} {}", uri.path()),
+        "invalid_request_error",
+        "method_not_allowed",
+    )
+}
+
+/// Unknown `/api/*` path, any method: the same auth + CSRF
+/// verdict as a known admin route first (401/415), then the
+/// admin JSON 404. An unauthenticated caller cannot distinguish
+/// "no such endpoint" from "endpoint exists" — previously the
+/// unknown path answered 404 with no auth at all while known
+/// routes answered 401.
+async fn admin_not_found(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    headers: axum::http::HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = admin_auth_failure(&state, &method, &headers) {
+        return err;
+    }
+    admin_error(
+        StatusCode::NOT_FOUND,
+        &format!("no such endpoint: {}", uri.path()),
+        "not_found_error",
+        "not_found",
+    )
+}
+
+/// Unknown path, any method, outside the known routes: a JSON
+/// 404 in the surface's envelope. This is the non-GET counterpart
+/// of the asset handler (the wildcard route is GET-only, so a
+/// `POST /v1/nope` used to answer axum's empty 405 instead of a
+/// parseable 404) and the router-wide fallback.
+async fn unknown_path(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    headers: axum::http::HeaderMap,
+    uri: Uri,
+) -> Response {
+    let path = uri.path();
+    if path == "/api" || path.starts_with("/api/") {
+        if let Some(err) = admin_auth_failure(&state, &method, &headers) {
+            return err;
+        }
+        admin_error(
+            StatusCode::NOT_FOUND,
+            &format!("no such endpoint: {path}"),
+            "not_found_error",
+            "not_found",
+        )
+    } else if path == "/v1" || path.starts_with("/v1/") {
+        openai_error_code(
+            StatusCode::NOT_FOUND,
+            &format!("no such endpoint: {path}"),
+            "not_found",
+        )
+    } else {
+        admin_error(
+            StatusCode::NOT_FOUND,
+            &format!("no such endpoint: {path}"),
+            "not_found_error",
+            "not_found",
+        )
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     // Every /api/* route sits behind authentication + CSRF middleware. The
-    // dashboard supplies the session key as a Bearer token.
+    // dashboard supplies the session key as a Bearer token. The
+    // method-not-allowed fallback is registered before the
+    // route_layer so wrong-method calls still pass auth/CSRF
+    // first; the unknown-path fallback authenticates itself
+    // (route_layer does not cover fallbacks).
     let api = Router::new()
         .route("/assignment", get(get_assignment))
         .route("/status", get(api_status))
@@ -2795,6 +3468,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/usage/totals", get(api_usage_totals))
         .route("/cache/stats", get(api_cache_stats))
         .route("/cache/purge", post(api_cache_purge))
+        .method_not_allowed_fallback(admin_method_not_allowed)
+        .fallback(admin_not_found)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             guard::admin_auth,
@@ -2805,56 +3480,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/models", get(models))
         .route("/v1/assignment", get(get_assignment))
-        // A GET on a POST-only inference endpoint used to answer with
-        // axum's empty 405; clients that probe the endpoint get a JSON
-        // error in their own envelope instead.
-        .route(
-            "/v1/chat/completions",
-            get(|| async {
-                openai_error(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "method not allowed: use POST /v1/chat/completions",
-                )
-            }),
-        )
-        .route(
-            "/v1/messages",
-            get(|| async {
-                anthropic_error(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "invalid_request_error",
-                    "method not allowed: use POST /v1/messages",
-                )
-            }),
-        )
         .nest("/api", api)
         .route("/", get(dashboard))
-        .route("/*path", get(asset))
-        .fallback(v1_fallback)
+        // Wrong method on any known /v1 or dashboard path: JSON
+        // 405 in the surface envelope + axum's Allow header,
+        // instead of axum's empty 405. (The nested /api routes
+        // keep their own admin 405 fallback; nest endpoints are
+        // not method routers, so this does not overwrite them.
+        // The wildcard asset route is registered after this on
+        // purpose: unknown paths are 404s, not 405s.)
+        .method_not_allowed_fallback(method_not_allowed)
+        .route("/*path", get(asset).fallback(unknown_path))
+        .fallback(unknown_path)
         // Vision payloads (base64 images) need headroom above axum's 2MB default.
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state)
-}
-
-/// Unknown paths: an OpenAI 404 envelope under `/v1/*` (the old code
-/// answered axum's empty 404/405, which API clients cannot parse), a plain
-/// JSON 404 everywhere else.
-async fn v1_fallback(uri: Uri) -> Response {
-    let path = uri.path();
-    if path.starts_with("/v1/") {
-        openai_error_code(
-            StatusCode::NOT_FOUND,
-            &format!("no such endpoint: {path}"),
-            "not_found",
-        )
-    } else {
-        admin_error(
-            StatusCode::NOT_FOUND,
-            &format!("no such endpoint: {path}"),
-            "not_found_error",
-            "not_found",
-        )
-    }
 }
 
 #[cfg(test)]
@@ -3007,6 +3647,15 @@ mod storage_error_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "/v1/models"
         );
+        // OpenAI envelope on the OpenAI surface, param included —
+        // the admin envelope used to leak here.
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["code"], "persistence_failed");
+        assert_eq!(v["error"]["type"], "server_error");
+        assert!(v["error"]["param"].is_null(), "{v}");
         let resp = api_rates(State(state.clone())).await;
         assert_eq!(
             resp.status(),
@@ -3178,25 +3827,25 @@ mod batch3_tests {
         let state = state_from(EMPTY).await;
         // Nonexistent: 404 across the admin surface.
         assert_eq!(
-            api_provider_delete(State(state.clone()), Path("nope".into()))
+            api_provider_delete(State(state.clone()), EnvelopePath("nope".into()))
                 .await
                 .status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            api_combo_delete(State(state.clone()), Path("nope".into()))
+            api_combo_delete(State(state.clone()), EnvelopePath("nope".into()))
                 .await
                 .status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            api_alias_delete(State(state.clone()), Path("nope".into()))
+            api_alias_delete(State(state.clone()), EnvelopePath("nope".into()))
                 .await
                 .status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            api_proxy_delete(State(state.clone()), Path("nope".into()))
+            api_proxy_delete(State(state.clone()), EnvelopePath("nope".into()))
                 .await
                 .status(),
             StatusCode::NOT_FOUND
@@ -3212,7 +3861,7 @@ mod batch3_tests {
             .registry
             .set_runtime_provider(vibe_router_providers::build_provider(&cfg.providers[0]));
         state.registry.set_provider_disabled("cat", true);
-        let resp = api_provider_delete(State(state.clone()), Path("cat".into())).await;
+        let resp = api_provider_delete(State(state.clone()), EnvelopePath("cat".into())).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert!(
             state.registry.is_provider_disabled("cat"),
@@ -3234,7 +3883,7 @@ mod batch3_tests {
                 vec!["cat/m".into()],
             ));
         assert_eq!(
-            api_combo_delete(State(state.clone()), Path("daily-free".into()))
+            api_combo_delete(State(state.clone()), EnvelopePath("daily-free".into()))
                 .await
                 .status(),
             StatusCode::CONFLICT
@@ -3243,7 +3892,7 @@ mod batch3_tests {
         // Catalog alias: registry-only.
         state.registry.set_alias("free", "daily-free");
         assert_eq!(
-            api_alias_delete(State(state.clone()), Path("free".into()))
+            api_alias_delete(State(state.clone()), EnvelopePath("free".into()))
                 .await
                 .status(),
             StatusCode::CONFLICT
@@ -3322,9 +3971,12 @@ mod batch3_tests {
     #[tokio::test]
     async fn assignment_empty_registry_invents_no_default_model() {
         let state = state_from(EMPTY).await;
-        let resp =
-            crate::assignment::get_assignment(State(state.clone()), axum::http::HeaderMap::new())
-                .await;
+        let resp = crate::assignment::get_assignment(
+            State(state.clone()),
+            axum::extract::OriginalUri("/v1/assignment".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
         let body = body_json(resp).await;
         for role in ["boss", "code", "debug", "chat"] {
             assert!(body["roles"][role]["model"].is_null(), "{role}: {body}");
@@ -3342,9 +3994,12 @@ mod batch3_tests {
              [[providers.models]]\nid = \"m\"\nname = \"Em\"\n",
         )
         .await;
-        let resp =
-            crate::assignment::get_assignment(State(state.clone()), axum::http::HeaderMap::new())
-                .await;
+        let resp = crate::assignment::get_assignment(
+            State(state.clone()),
+            axum::extract::OriginalUri("/v1/assignment".parse().unwrap()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
         let body = body_json(resp).await;
         assert_eq!(body["roles"]["boss"]["model"], "p/m");
         assert_eq!(body["roles"]["boss"]["name"], "Em");
