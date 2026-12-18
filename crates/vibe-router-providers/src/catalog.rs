@@ -1244,6 +1244,10 @@ where
 /// The reconcile body runs as one registry batch: readers keep the
 /// pre-sync snapshot until the whole sync publishes atomically (one
 /// rebuild), instead of observing each provider as it is processed.
+/// The batch is synchronous only — every SSRF/DNS check runs before
+/// it opens (`prevalidate_catalog_urls`), so operator mutations
+/// publish immediately throughout the DNS window instead of being
+/// deferred behind a batch held across sequential DNS awaits.
 ///
 /// Non-fatal by contract: any fetch/parse failure returns `Err` and leaves the
 /// registry untouched, so the serve loop keeps the previous snapshot.
@@ -1381,6 +1385,217 @@ async fn apply_catalog_snapshot_inner(
         ));
     }
     apply_catalog_doc(&doc, registry, tracked).await
+}
+
+/// Per-entry SSRF verdicts from [`prevalidate_catalog_urls`],
+/// parallel to each collection in the parsed feed. `None` means
+/// no check was needed when the pre-pass looked (unchanged owned
+/// URL, overlay-only entry, disabled/file/reserved id, cut or
+/// model-less entry); `Some(safe)` is the check's verdict.
+struct CatalogUrlSafety {
+    legacy: Vec<Option<bool>>,
+    catalog: Vec<Option<bool>>,
+    keyless: Vec<Option<bool>>,
+}
+
+/// Assign keyless endpoint ids in (slug, base_url, name) order —
+/// never feed order. Two endpoint names can slug to the same id
+/// ("Foo Bar" and "Foo-Bar" both become `radar-foo-bar`);
+/// suffixing in feed order renumbered the pair whenever the feed
+/// reordered, or an endpoint was skipped one sync and valid the
+/// next, silently retargeting combos/aliases naming
+/// radar-{slug} vs radar-{slug}-2. Every seen endpoint reserves
+/// its assigned id here, skipped or not (file-provider, disabled,
+/// operator-owned, model-less, unsafe URL), so a skip cannot
+/// renumber its colliding siblings either. `avoid` carries ids
+/// this sync already registered from another collection, which a
+/// keyless endpoint must not reuse. Registration still runs in
+/// feed order, so daily-free candidate order is unchanged.
+fn assign_keyless_ids(
+    endpoints: &[RadarKeylessEndpoint],
+    avoid: &HashSet<String>,
+) -> Vec<Option<String>> {
+    let mut assigned: Vec<Option<String>> = vec![None; endpoints.len()];
+    let slugs: Vec<Option<String>> = endpoints
+        .iter()
+        .map(|endpoint| radar_provider_slug(&endpoint.name))
+        .collect();
+    let mut order: Vec<usize> = (0..endpoints.len())
+        .filter(|&i| slugs[i].is_some())
+        .collect();
+    order.sort_by(|&a, &b| {
+        let (ea, eb) = (&endpoints[a], &endpoints[b]);
+        slugs[a]
+            .cmp(&slugs[b])
+            .then_with(|| ea.base_url.cmp(&eb.base_url))
+            .then_with(|| ea.name.cmp(&eb.name))
+    });
+    let mut used_radar_ids: HashSet<String> = HashSet::new();
+    for index in order {
+        let base_id = format!("radar-{}", slugs[index].as_deref().unwrap_or_default());
+        let mut id = base_id.clone();
+        let mut n = 2;
+        while used_radar_ids.contains(&id) || avoid.contains(&id) {
+            id = format!("{base_id}-{n}");
+            n += 1;
+        }
+        used_radar_ids.insert(id.clone());
+        assigned[index] = Some(id);
+    }
+    assigned
+}
+
+/// Run every SSRF/DNS check the reconcile batch will need
+/// *before* the batch opens, so the batch itself is synchronous
+/// CPU work only. The batch defers every other registry
+/// mutation's publish (batch depth is global) while config
+/// reload ignores it, so holding it across sequential DNS
+/// awaits (3s timeout each) left admin deletes/disables
+/// returning success while the merged view kept routing to the
+/// deleted provider, and let a reload publish a
+/// half-reconciled catalog. Pre-validating first (as discovery
+/// already does) keeps operator mutations visible throughout
+/// the DNS window; the conditional installs inside the batch
+/// still guard against a registration changing hands meanwhile.
+///
+/// The need decision mirrors each reconcile loop's own gates —
+/// usable/first id, reserved, file, disabled, model-budget cut,
+/// usable models, qualifying terms, overlay-only existing
+/// registrations, and the steady-state unchanged-URL skip for
+/// catalog-owned registrations — so the same entries are
+/// checked (and accepted/rejected) as when the checks ran
+/// inline. Two bounded divergences, both fail-closed and
+/// self-healing next sync: an entry whose need appears only
+/// because the registry changed during pre-validation (e.g. an
+/// operator provider deleted mid-check, turning an overlay into
+/// a fresh registration) has no verdict and the batch defers
+/// it, protecting any previous registration; and a duplicate id
+/// handled by an earlier collection may pay a check the batch
+/// ends up not needing. Keyless ids here are assigned without
+/// the batch's cross-collection collision set, which only
+/// matters when a legacy/catalog registration this sync creates
+/// takes a `radar-…` id — the same deferral covers it.
+async fn prevalidate_catalog_urls<F, Fut>(
+    catalog: &RemoteCatalog,
+    registry: &Registry,
+    tracked: &CatalogTracked,
+    providers_models_cut: &[bool],
+    catalog_models_cut: &[bool],
+    keyless_models_cut: &[bool],
+    check: F,
+) -> CatalogUrlSafety
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut safety = CatalogUrlSafety {
+        legacy: vec![None; catalog.providers.len()],
+        catalog: vec![None; catalog.providers_catalog.len()],
+        keyless: vec![None; catalog.keyless_endpoints.len()],
+    };
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (index, cp) in catalog.providers.iter().enumerate() {
+        if cp.id.trim().is_empty() || cp.id != cp.id.trim() || cp.id.contains('/') {
+            continue;
+        }
+        if !seen.insert(cp.id.as_str()) {
+            continue;
+        }
+        // Reserved ids never register from the feed; file and
+        // disabled ids never reach a check (overlay / skip).
+        if cp.id == DAILY_FREE_COMBO || cp.id == FREE_ALIAS {
+            continue;
+        }
+        if registry.is_file_provider(&cp.id) || registry.is_provider_disabled(&cp.id) {
+            continue;
+        }
+        if providers_models_cut[index] && registry.provider(&cp.id).is_some() {
+            continue;
+        }
+        if !cp.models.iter().any(|m| usable_model_id(&m.id)) {
+            continue;
+        }
+        let runtime_existing = registry.runtime_provider(&cp.id);
+        if let Some(previous) = &runtime_existing {
+            let owned_anonymous =
+                tracked.legacy_runtime.contains(&cp.id) && is_anonymous_catalog_shape(previous);
+            // Overlay-only (operator's registration) and the
+            // unchanged-URL steady-state skip both need no check.
+            if !owned_anonymous || cp.base_url == previous.transport.base_url {
+                continue;
+            }
+        }
+        safety.legacy[index] = Some(check(cp.base_url.clone()).await);
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (index, entry) in catalog.providers_catalog.iter().enumerate() {
+        let id = entry.provider_id.as_str();
+        if id.trim().is_empty() || id != id.trim() || id.contains('/') {
+            continue;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        let reserved = id == DAILY_FREE_COMBO || id == FREE_ALIAS;
+        let qualifies = entry.qualifies_anonymous()
+            && !reserved
+            && entry.models.iter().any(|m| usable_model_id(&m.id));
+        if !qualifies {
+            continue;
+        }
+        if registry.is_file_provider(id) || registry.is_provider_disabled(id) {
+            continue;
+        }
+        if catalog_models_cut[index] && registry.provider(id).is_some() {
+            continue;
+        }
+        let base_url = normalize_radar_base_url(entry.base_url.as_deref().unwrap_or(""));
+        if let Some(previous) = registry.runtime_provider(id) {
+            let owned_anonymous =
+                tracked.catalog_runtime.contains(id) && is_anonymous_catalog_shape(&previous);
+            if !owned_anonymous
+                || normalize_radar_base_url(&previous.transport.base_url) == base_url
+            {
+                continue;
+            }
+        }
+        safety.catalog[index] = Some(check(base_url).await);
+    }
+
+    let assigned = assign_keyless_ids(&catalog.keyless_endpoints, &HashSet::new());
+    for (index, endpoint) in catalog.keyless_endpoints.iter().enumerate() {
+        let Some(id) = &assigned[index] else {
+            continue;
+        };
+        if registry.is_file_provider(id) || registry.is_provider_disabled(id) {
+            continue;
+        }
+        let runtime_existing = registry.runtime_provider(id);
+        if let Some(previous) = &runtime_existing {
+            let owned_anonymous =
+                tracked.keyless_runtime.contains(id) && is_anonymous_catalog_shape(previous);
+            if !owned_anonymous {
+                continue;
+            }
+        }
+        if keyless_models_cut[index] && runtime_existing.is_some() {
+            continue;
+        }
+        if !endpoint.models.iter().any(|m| usable_model_id(m.id())) {
+            continue;
+        }
+        let base_url = normalize_radar_base_url(&endpoint.base_url);
+        if runtime_existing.as_deref().is_some_and(|previous| {
+            normalize_radar_base_url(&previous.transport.base_url) == base_url
+        }) {
+            continue;
+        }
+        safety.keyless[index] = Some(check(base_url).await);
+    }
+
+    safety
 }
 
 /// Reconcile one parsed catalog document into `registry` — the
@@ -1614,6 +1829,21 @@ async fn apply_catalog_doc(
         tracked.daily_catalog.clone()
     };
 
+    // Every SSRF/DNS check the reconcile needs, run before the
+    // batch opens so the batch is synchronous only and operator
+    // mutations stay visible throughout the DNS window (see
+    // `prevalidate_catalog_urls`).
+    let url_safety = prevalidate_catalog_urls(
+        &catalog,
+        registry,
+        tracked,
+        &providers_models_cut,
+        &catalog_models_cut,
+        &keyless_models_cut,
+        |url: String| async move { catalog_url_is_safe(&url).await },
+    )
+    .await;
+
     let previous_registry_overlays: HashSet<String> =
         registry.catalog_overlay_ids().into_iter().collect();
     let previous_state_overlays: HashSet<String> = tracked
@@ -1643,7 +1873,8 @@ async fn apply_catalog_doc(
 
     // One atomic publish for the whole reconcile (see fn docs). The
     // guard is dropped before the daily-free section, which must
-    // read the final merged state.
+    // read the final merged state. No `.await` runs under this
+    // guard: the DNS checks already happened above.
     let batch = registry.batch();
 
     let mut seen_providers: HashSet<String> = HashSet::new();
@@ -1760,8 +1991,12 @@ async fn apply_catalog_doc(
                 // transport re-checks per request, so only a move
                 // pays the DNS check.
                 let previous = runtime_existing.as_ref().expect("owned implies present");
+                // `!= Some(true)` also covers no verdict: the
+                // registration changed during pre-validation, so
+                // defer the move to the next sync and keep the
+                // previous registration whole (protected below).
                 if cp.base_url != previous.transport.base_url
-                    && !catalog_url_is_safe(&cp.base_url).await
+                    && url_safety.legacy[cp_index] != Some(true)
                 {
                     tracing::warn!(
                         provider = %cp.id,
@@ -1829,14 +2064,14 @@ async fn apply_catalog_doc(
                 }
             }
             None => {
-                if !catalog_url_is_safe(&cp.base_url).await {
+                if url_safety.legacy[cp_index] != Some(true) {
                     tracing::warn!(
                         provider = %cp.id,
                         "catalog provider rejected: base_url is not a public http(s) host"
                     );
                     continue;
                 }
-                // Recheck after the DNS await, atomically with
+                // Recheck after pre-validation, atomically with
                 // the install: an operator provider created (or
                 // the id disabled / file-declared) while DNS
                 // resolved must not be clobbered by this
@@ -2214,7 +2449,7 @@ async fn apply_catalog_doc(
                 let unchanged_url = runtime_existing.as_deref().is_some_and(|previous| {
                     normalize_radar_base_url(&previous.transport.base_url) == base_url
                 });
-                if !unchanged_url && !catalog_url_is_safe(&base_url).await {
+                if !unchanged_url && url_safety.catalog[entry_index] != Some(true) {
                     tracing::warn!(
                         provider = %id,
                         "providers_catalog refresh rejected: base_url is not a public http(s) host; keeping previous registration"
@@ -2244,7 +2479,7 @@ async fn apply_catalog_doc(
                     .collect();
                 // Conditional install (see legacy refresh): the
                 // owned registration must still be live after
-                // the DNS await.
+                // pre-validation.
                 let expected = runtime_existing.clone();
                 let installed = registry.set_runtime_provider_if(
                     refreshed,
@@ -2312,7 +2547,7 @@ async fn apply_catalog_doc(
             }
             None if qualifies => {
                 let base_url = normalize_radar_base_url(entry.base_url.as_deref().unwrap_or(""));
-                if !catalog_url_is_safe(&base_url).await {
+                if url_safety.catalog[entry_index] != Some(true) {
                     tracing::warn!(
                         provider = %id,
                         "providers_catalog provider rejected: base_url is not a public http(s) host"
@@ -2322,7 +2557,7 @@ async fn apply_catalog_doc(
                 let models = auto_specs();
                 let model_ids: Vec<String> =
                     models.iter().map(|m| format!("{id}/{}", m.id)).collect();
-                // Recheck after the DNS await (see legacy None).
+                // Recheck after pre-validation (see legacy None).
                 let installed = registry.set_runtime_provider_if(
                     ConfigProvider {
                         id: id.clone(),
@@ -2414,51 +2649,16 @@ async fn apply_catalog_doc(
         daily_catalog.extend(retained);
     }
 
-    // Assign keyless ids up front, in (slug, base_url, name)
-    // order — never feed order. Two endpoint names can slug to
-    // the same id ("Foo Bar" and "Foo-Bar" both become
-    // `radar-foo-bar`); suffixing in feed order renumbered the
-    // pair whenever the feed reordered, or an endpoint was
-    // skipped one sync and valid the next, silently retargeting
-    // combos/aliases naming radar-{slug} vs radar-{slug}-2.
-    // Every seen endpoint reserves its assigned id here, skipped
-    // or not (file-provider, disabled, operator-owned,
-    // model-less, unsafe URL), so a skip cannot renumber its
-    // colliding siblings either. Registration below still runs
-    // in feed order, so daily-free candidate order is unchanged.
-    let mut assigned_keyless_ids: Vec<Option<String>> = vec![None; catalog.keyless_endpoints.len()];
-    {
-        let slugs: Vec<Option<String>> = catalog
-            .keyless_endpoints
-            .iter()
-            .map(|endpoint| radar_provider_slug(&endpoint.name))
-            .collect();
-        let mut order: Vec<usize> = (0..catalog.keyless_endpoints.len())
-            .filter(|&i| slugs[i].is_some())
-            .collect();
-        order.sort_by(|&a, &b| {
-            let (ea, eb) = (&catalog.keyless_endpoints[a], &catalog.keyless_endpoints[b]);
-            slugs[a]
-                .cmp(&slugs[b])
-                .then_with(|| ea.base_url.cmp(&eb.base_url))
-                .then_with(|| ea.name.cmp(&eb.name))
-        });
-        let mut used_radar_ids: HashSet<String> = HashSet::new();
-        for index in order {
-            let base_id = format!("radar-{}", slugs[index].as_deref().unwrap_or_default());
-            let mut id = base_id.clone();
-            let mut n = 2;
-            while used_radar_ids.contains(&id)
-                || current_legacy_runtime.contains(&id)
-                || current_catalog_runtime.contains(&id)
-            {
-                id = format!("{base_id}-{n}");
-                n += 1;
-            }
-            used_radar_ids.insert(id.clone());
-            assigned_keyless_ids[index] = Some(id);
-        }
-    }
+    // Assign keyless ids up front (see `assign_keyless_ids`),
+    // avoiding ids this sync already registered from the legacy
+    // or providers_catalog collections.
+    let assigned_keyless_ids = assign_keyless_ids(
+        &catalog.keyless_endpoints,
+        &current_legacy_runtime
+            .union(&current_catalog_runtime)
+            .cloned()
+            .collect(),
+    );
     let mut seen_keyless_ids: HashSet<String> = HashSet::new();
     for (endpoint_index, endpoint) in catalog.keyless_endpoints.iter().enumerate() {
         let Some(id) = assigned_keyless_ids[endpoint_index].clone() else {
@@ -2560,7 +2760,7 @@ async fn apply_catalog_doc(
         let unchanged_url = owned_base_url
             .as_deref()
             .is_some_and(|stored| normalize_radar_base_url(stored) == base_url);
-        if !unchanged_url && !catalog_url_is_safe(&base_url).await {
+        if !unchanged_url && url_safety.keyless[endpoint_index] != Some(true) {
             tracing::warn!(
                 provider = %id,
                 "catalog keyless endpoint rejected: base_url is not a public http(s) host; keeping any previous registration"
@@ -2585,7 +2785,7 @@ async fn apply_catalog_doc(
         // Daily-free candidates come from the filtered specs, not
         // the raw list: empty/duplicate ids never become members.
         let model_ids: Vec<String> = models.iter().map(|m| format!("{id}/{}", m.id)).collect();
-        // Recheck after the DNS await (see legacy None): install
+        // Recheck after pre-validation (see legacy None): install
         // only while the id is still absent or still this
         // collection's anonymous registration.
         let installed = registry.set_runtime_provider_if(
@@ -3687,5 +3887,171 @@ mod retention_tests {
         assert!(!tracked.legacy_seen.contains_key("ghost"));
         assert!(!tracked.legacy_seen.contains_key("old"));
         assert!(!tracked.provider_model_seen.contains_key("m-old"));
+    }
+}
+
+#[cfg(test)]
+mod prevalidation_tests {
+    use super::*;
+    use vibe_router_config::AppConfig;
+
+    fn anon_provider(id: &str, base_url: &str) -> ConfigProvider {
+        ConfigProvider {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            transport: Transport {
+                base_url: base_url.to_string(),
+                format: WireFormat::OpenAi,
+                headers: Vec::new(),
+            },
+            auth: Auth::None,
+            models: Vec::new(),
+            passthrough: true,
+            key_pool: Arc::new(ProviderKeyPool::empty()),
+            discovery_claim_base: None,
+        }
+    }
+
+    fn feed(value: serde_json::Value) -> RemoteCatalog {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_mutation_publishes_while_url_checks_are_pending() {
+        // Regression: the reconcile batch used to be held across
+        // sequential DNS awaits, so an admin delete returned
+        // success while the merged view kept routing to the
+        // deleted provider until the sync ended. Checks now run
+        // before the batch opens: while a check is still pending,
+        // a delete must already be visible in the merged view.
+        let registry = Registry::from_config(&AppConfig::minimal());
+        registry.set_runtime_provider(anon_provider(
+            "victim",
+            "https://93.184.216.34/v1/chat/completions",
+        ));
+        assert!(registry.provider("victim").is_some());
+
+        let catalog = feed(serde_json::json!({
+            "providers": [
+                {"id": "newcomer", "base_url": "https://93.184.216.35/v1/chat/completions",
+                 "models": [{"id": "m1"}]}
+            ]
+        }));
+        let tracked = CatalogTracked::default();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let check_gate = gate.clone();
+        let task_registry = registry.clone();
+        let task = tokio::spawn(async move {
+            prevalidate_catalog_urls(
+                &catalog,
+                &task_registry,
+                &tracked,
+                &[false],
+                &[],
+                &[],
+                move |_url: String| {
+                    let gate = check_gate.clone();
+                    async move {
+                        gate.notified().await;
+                        true
+                    }
+                },
+            )
+            .await
+        });
+        // Let the pre-pass reach the pending check.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!task.is_finished(), "check still pending");
+
+        registry.remove_runtime_provider("victim");
+        assert!(
+            registry.provider("victim").is_none(),
+            "admin delete publishes immediately, not at sync end"
+        );
+
+        gate.notify_waiters();
+        let safety = task.await.unwrap();
+        assert_eq!(safety.legacy, vec![Some(true)]);
+    }
+
+    #[tokio::test]
+    async fn prevalidation_mirrors_batch_need_and_steady_state_skip() {
+        // Same entries checked as the inline checks did: fresh
+        // and moved URLs are checked; unchanged catalog-owned
+        // URLs (steady state), overlay-only operator
+        // registrations, disabled ids, and non-qualifying
+        // providers_catalog entries are not.
+        let registry = Registry::from_config(&AppConfig::minimal());
+        registry.set_runtime_provider(anon_provider(
+            "steady",
+            "https://93.184.216.34/v1/chat/completions",
+        ));
+        registry.set_runtime_provider(anon_provider(
+            "moved",
+            "https://93.184.216.34/v1/chat/completions",
+        ));
+        registry.set_runtime_provider(anon_provider(
+            "operator",
+            "https://93.184.216.34/v1/chat/completions",
+        ));
+        registry.set_provider_disabled("disabled", true);
+        let mut tracked = CatalogTracked::default();
+        tracked.legacy_runtime.insert("steady".to_string());
+        tracked.legacy_runtime.insert("moved".to_string());
+
+        let catalog = feed(serde_json::json!({
+            "providers": [
+                {"id": "fresh", "base_url": "https://93.184.216.35/v1/chat/completions",
+                 "models": [{"id": "m1"}]},
+                {"id": "steady", "base_url": "https://93.184.216.34/v1/chat/completions",
+                 "models": [{"id": "m1"}]},
+                {"id": "moved", "base_url": "https://93.184.216.36/v1/chat/completions",
+                 "models": [{"id": "m1"}]},
+                {"id": "operator", "base_url": "https://93.184.216.37/v1/chat/completions",
+                 "models": [{"id": "m1"}]},
+                {"id": "disabled", "base_url": "https://93.184.216.38/v1/chat/completions",
+                 "models": [{"id": "m1"}]}
+            ],
+            "providers_catalog": [
+                {"provider_id": "qualifying", "base_url": "https://93.184.216.39/v1",
+                 "requires_key": false, "access_section": "truly_free",
+                 "wire_format": "openai_compat", "models": [{"id": "m1"}]},
+                {"provider_id": "keyed", "base_url": "https://93.184.216.40/v1",
+                 "requires_key": true, "access_section": "truly_free",
+                 "wire_format": "openai_compat", "models": [{"id": "m1"}]}
+            ],
+            "keyless_endpoints": [
+                {"name": "Fresh End", "base_url": "https://93.184.216.41/v1",
+                 "models": ["m1"]}
+            ]
+        }));
+        let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let checked_in = checked.clone();
+        let safety = prevalidate_catalog_urls(
+            &catalog,
+            &registry,
+            &tracked,
+            &[false; 5],
+            &[false; 2],
+            &[false],
+            move |url: String| {
+                checked_in.lock().unwrap().push(url.clone());
+                let safe = !url.contains("93.184.216.36");
+                async move { safe }
+            },
+        )
+        .await;
+        assert_eq!(
+            safety.legacy,
+            vec![Some(true), None, Some(false), None, None]
+        );
+        assert_eq!(safety.catalog, vec![Some(true), None]);
+        assert_eq!(safety.keyless, vec![Some(true)]);
+        assert_eq!(
+            checked.lock().unwrap().len(),
+            4,
+            "only fresh/moved/qualifying/keyless URLs pay a check"
+        );
     }
 }
