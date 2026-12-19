@@ -6,6 +6,15 @@ such change is called out below.
 
 ## Unreleased
 
+- **Docs/intro accuracy pass** (wave 42 batch C). README,
+  ARCHITECTURE, introduction brief and demo script synced:
+  binary 12,714,744 bytes (12.71 MB / 12.13 MiB, wave 42
+  batch B), sampler 1362 live one-minute samples
+  (2026-12-18T15:05Z-2026-12-19T15:37Z, mean 13.87 MiB,
+  median 13.52 MiB, assignment 200 on 1362/1362 live rows),
+  1693 tests, 42 launch waves, live catalog 56 entries /
+  tier 18 / latency 39 (feed-dependent). No code change.
+
 - **Audit fixes** (wave 42 batch B). A nonzero persisted
   operator rate now meter-bills everywhere, not only under
   the price ceiling: stated-free/subscription candidates

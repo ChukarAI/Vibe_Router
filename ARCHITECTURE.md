@@ -805,7 +805,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - `GET /v1/models` query filters (AND-combined over stated fields: `capability`, `min_context`, `max_price_micros` + per-side variants, `free`/`tools`/`vision`; unknown never satisfies a stated-value filter in either direction; unknown/duplicate/malformed parameter is a loud 400) and streaming `usage.cost` on OpenAI chat (held terminal usage chunk; Anthropic/Responses streams excepted)
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.70 MB / 12.12 MiB (12,704,280 bytes) stripped x86_64 as measured 2026-12-19 (wave 41 batch B), ~14 MiB typical live RSS — mean 13.84 MiB, median 13.49 MiB, range 7.6–20.6 MiB over 1328 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T15:03Z, assignment 200 on 1328/1328 live rows (11 further pid-0 rows))
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.71 MB / 12.13 MiB (12,714,744 bytes) stripped x86_64 as measured 2026-12-19 (wave 42 batch B), ~14 MiB typical live RSS — mean 13.87 MiB, median 13.52 MiB, range 7.6–20.6 MiB over 1362 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T15:37Z, assignment 200 on 1362/1362 live rows (11 further pid-0 rows))
 
 ### Explicitly postponed (and why)
 
