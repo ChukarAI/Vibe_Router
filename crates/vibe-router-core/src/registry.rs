@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use crate::{Candidate, Capability, DataPolicy, PriceMicros, QualityTier, Resolution, RouterError};
+use crate::{
+    Candidate, Capability, DataPolicy, PriceMicros, QualityTier, Resolution, RouterError,
+    WireFormat,
+};
 
 /// Measured serving quality for one `provider/model`, aggregated from
 /// recorded usage over a trailing window. Fed to the registry by the
@@ -165,6 +168,14 @@ pub trait ModelRegistry: Send + Sync {
     }
 
     /// The provider id serving a candidate, parsed from `provider/model`.
+    /// The wire format of the provider serving `candidate`,
+    /// when the registry knows it. `None` = unknown (the
+    /// count_tokens path then estimates locally rather than
+    /// guessing a dialect to forward to).
+    fn candidate_format(&self, _candidate: &Candidate) -> Option<WireFormat> {
+        None
+    }
+
     fn provider_of(&self, candidate: &Candidate) -> Option<String> {
         let (provider, _) = candidate.model.split_once('/')?;
         Some(provider.to_string())

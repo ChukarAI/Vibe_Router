@@ -2814,6 +2814,159 @@ pub async fn anthropic_messages(
     }
 }
 
+/// `POST /v1/messages/count_tokens` — Anthropic token counting
+/// (wave 44). Same auth and Anthropic error envelope as
+/// `/v1/messages`. The head of the model's existing candidate
+/// chain is selected without recording usage/cost, cooldowns,
+/// or budgets: an Anthropic-dialect candidate counts natively
+/// (body forwarded verbatim, model id rewritten), any other
+/// dialect answers a local estimate over
+/// `system` + `messages` + `tools` (the context estimator,
+/// media allowance included). The response shape is
+/// Anthropic's `{"input_tokens": N}` either way;
+/// `x-vibe-count-tokens: native|estimate` says which, and
+/// `x-vibe-router-served-model` names the selected candidate.
+/// Guardrails applying forces the local estimate — a native
+/// forward must never send an unscanned prompt upstream.
+pub async fn anthropic_count_tokens(
+    State(state): State<Arc<AppState>>,
+    _auth: AnthropicAuth,
+    AnthropicPermit(_permit): AnthropicPermit,
+    headers: axum::http::HeaderMap,
+    AnthropicJson(mut body): AnthropicJson,
+) -> Response {
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if requested_model.trim().is_empty() {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing `model` field",
+        );
+    }
+    if requested_model.len() > MAX_MODEL_NAME_BYTES {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("`model` exceeds {MAX_MODEL_NAME_BYTES} bytes"),
+        );
+    }
+    if !body.is_object()
+        || body
+            .get("messages")
+            .is_none_or(|messages| !messages.is_array())
+    {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing or invalid `messages` in Anthropic request",
+        );
+    }
+    if body
+        .get("system")
+        .is_some_and(|system| !system.is_string() && !system.is_array())
+    {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`system` must be a string or an array of content blocks",
+        );
+    }
+    if body.get("tools").is_some_and(|tools| !tools.is_array()) {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`tools` must be an array",
+        );
+    }
+    // Router-internal markers and the client price-ceiling
+    // carrier are not Anthropic fields: never forward them
+    // verbatim, never count them.
+    if let Some(obj) = body.as_object_mut() {
+        obj.retain(|key, _| !key.starts_with("_vibe_") && key != "provider");
+    }
+    let guardrails = match resolve_guardrails(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "`x-vibe-guardrails` header must be one of off|on",
+            );
+        }
+    };
+    let router = state.router();
+    let data_policy_marker =
+        match resolve_data_policy_marker(&router.policy().data_policy_requirement, &headers) {
+            Ok(marker) => marker,
+            Err(message) => {
+                return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+            }
+        };
+    let data_policy_requirement = data_policy_marker
+        .as_deref()
+        .and_then(vibe_router_core::DataPolicyRequirement::parse_canonical)
+        .unwrap_or_default();
+    let anthropic_beta = headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| valid_anthropic_beta(v))
+        .map(str::to_string);
+    match router
+        .count_tokens(
+            body,
+            anthropic_beta,
+            data_policy_requirement,
+            guardrails.is_none(),
+        )
+        .await
+    {
+        Ok(vibe_router_routing::CountTokensOutcome::Counted {
+            input_tokens,
+            native,
+            candidate,
+        }) => {
+            let mut resp =
+                (StatusCode::OK, Json(json!({"input_tokens": input_tokens}))).into_response();
+            resp.headers_mut().insert(
+                "x-vibe-count-tokens",
+                HeaderValue::from_static(if native { "native" } else { "estimate" }),
+            );
+            attach_route_headers(&mut resp, 0, Some(&candidate));
+            resp
+        }
+        Ok(vibe_router_routing::CountTokensOutcome::UpstreamError { status, body }) => {
+            // The upstream's own Anthropic error, verbatim when
+            // it carries that shape; otherwise the envelope
+            // around its message.
+            if body.get("type").and_then(Value::as_str) == Some("error")
+                && body.get("error").is_some_and(Value::is_object)
+            {
+                (
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                    Json(body),
+                )
+                    .into_response()
+            } else {
+                let message = body
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream count_tokens request failed");
+                anthropic_error(
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                    anthropic_error_type(status),
+                    message,
+                )
+            }
+        }
+        Err(err) => anthropic_error_for(&err),
+    }
+}
+
 /// `POST /v1/responses` — the OpenAI Responses surface (Codex).
 /// Mirrors [`anthropic_messages`]: translate to the canonical
 /// chat shape at ingress, route, translate back. The echo context
@@ -3462,7 +3615,9 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             }
             None
         }
-        UpstreamOperation::Chat | UpstreamOperation::AudioTranscriptions => None,
+        UpstreamOperation::Chat
+        | UpstreamOperation::AudioTranscriptions
+        | UpstreamOperation::CountTokens => None,
     }
 }
 
@@ -9745,7 +9900,7 @@ fn serve_asset(data: impl AsRef<[u8]>, mime: &'static str) -> Response {
 async fn method_not_allowed(uri: Uri, method: Method) -> Response {
     let path = uri.path();
     let message = format!("method not allowed: {method} {path}");
-    if path == "/v1/messages" {
+    if path == "/v1/messages" || path == "/v1/messages/count_tokens" {
         anthropic_error(
             StatusCode::METHOD_NOT_ALLOWED,
             "invalid_request_error",
@@ -9902,7 +10057,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 /// precisely when something already went wrong.
 fn internal_error_response(path: &str) -> Response {
     let message = "internal error";
-    if path == "/v1/messages" {
+    if path == "/v1/messages" || path == "/v1/messages/count_tokens" {
         anthropic_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             anthropic_error_type(500),
@@ -9989,6 +10144,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let app = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/responses", post(responses))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))

@@ -1926,6 +1926,12 @@ impl ModelRegistry for Registry {
         }
         self.measured.read().get(model).copied()
     }
+
+    fn candidate_format(&self, candidate: &Candidate) -> Option<vibe_router_core::WireFormat> {
+        let (provider_id, _) = candidate.model.split_once('/')?;
+        self.provider(provider_id)
+            .map(|provider| provider.transport.format)
+    }
 }
 
 #[cfg(test)]

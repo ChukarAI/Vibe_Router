@@ -260,11 +260,16 @@ impl HttpUpstream {
             pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
             now_ms(),
         )?;
-        if let Some(health) = &self.health {
-            health.record_observed_limit(
-                &format!("{}/{}", req.provider_id, req.model),
-                observed.clone(),
-            );
+        // count_tokens records nothing (no cooldown, no
+        // observed-limit state): the parsed observation still
+        // returns for the caller's in-request decisions.
+        if req.operation != UpstreamOperation::CountTokens {
+            if let Some(health) = &self.health {
+                health.record_observed_limit(
+                    &format!("{}/{}", req.provider_id, req.model),
+                    observed.clone(),
+                );
+            }
         }
         Some(observed)
     }
@@ -1342,6 +1347,23 @@ impl UpstreamClient for HttpUpstream {
             ));
         }
 
+        // count_tokens forwards verbatim to an Anthropic-format
+        // upstream only; any other dialect refuses locally,
+        // pre-contact (the routing layer estimates instead of
+        // selecting such a candidate, so this is the second
+        // lock against a generation swap).
+        if req.operation == UpstreamOperation::CountTokens && format != WireFormat::Anthropic {
+            return UpstreamResponse::Transport(transport(
+                TransportErrorKind::FormatMismatch,
+                format!(
+                    "execution refused for `{}/{}`: POST /v1/messages/count_tokens \
+                     is served only by Anthropic-format providers and this \
+                     candidate is {format}-format",
+                    req.provider_id, req.model
+                ),
+            ));
+        }
+
         // Side endpoints: OpenAI-format providers only, and the
         // executing generation's declaration must still state
         // the capability (the candidate was resolved against an
@@ -1514,7 +1536,12 @@ impl UpstreamClient for HttpUpstream {
         // already checked, key pool rotation, RPM accounting,
         // health verdicts) is the shared attempt machinery.
         let (body, base_url) = if req.operation != UpstreamOperation::Chat {
-            let url = match side_endpoint_url(&provider.transport.base_url, req.operation) {
+            let derived = if req.operation == UpstreamOperation::CountTokens {
+                count_tokens_url(&provider.transport.base_url)
+            } else {
+                side_endpoint_url(&provider.transport.base_url, req.operation)
+            };
+            let url = match derived {
                 Some(url) => url,
                 None => {
                     return UpstreamResponse::Transport(transport(
@@ -1749,7 +1776,9 @@ impl UpstreamClient for HttpUpstream {
             // never dispatches (unusable secret, cancellation
             // before dispatch); a dispatched send keeps it.
             let mut extra_generation = None;
-            if attempted.len() > 1 {
+            // count_tokens books no RPM/health slot, rotation
+            // included: it records nothing.
+            if attempted.len() > 1 && req.operation != UpstreamOperation::CountTokens {
                 if let Some(health) = &self.health {
                     // Re-admit every rotation send through the
                     // health gate, not just the RPM window:
@@ -1868,6 +1897,10 @@ impl UpstreamClient for HttpUpstream {
                 contacted = true;
             }
 
+            // count_tokens records no key cooldown/success
+            // either; rotation within the request still happens
+            // via `attempted`, nothing persists past it.
+            let record_key_state = req.operation != UpstreamOperation::CountTokens;
             if is_rate_limited(&resp) {
                 // Server-guided cooldown: when the 429 carries a valid
                 // Retry-After / reset hint, wait at least that long
@@ -1876,7 +1909,9 @@ impl UpstreamClient for HttpUpstream {
                     .as_ref()
                     .and_then(|o| o.cooldown_hint_ms())
                     .map(Duration::from_millis);
-                provider.key_pool.mark_cooldown_hinted(idx, hint);
+                if record_key_state {
+                    provider.key_pool.mark_cooldown_hinted(idx, hint);
+                }
                 tracing::warn!(
                     provider = %provider.id,
                     key_index = idx,
@@ -1890,7 +1925,9 @@ impl UpstreamClient for HttpUpstream {
             if is_key_fault(&resp) {
                 // Key fault: retire this key (long cooldown) and rotate. Log
                 // only the key index — never the key material.
-                provider.key_pool.mark_auth_fault(idx);
+                if record_key_state {
+                    provider.key_pool.mark_auth_fault(idx);
+                }
                 tracing::warn!(
                     provider = %provider.id,
                     key_index = idx,
@@ -1926,7 +1963,7 @@ impl UpstreamClient for HttpUpstream {
             // at open — booking it here would clear the cooldown before
             // a single byte arrived.
             if is_success(&resp) {
-                if !req.stream {
+                if !req.stream && record_key_state {
                     provider.key_pool.mark_success_since(idx, Some(started));
                 }
                 // Proactive exhaustion rotation: the response succeeded
@@ -1937,7 +1974,9 @@ impl UpstreamClient for HttpUpstream {
                 // health instead of stranding the only key.
                 if let Some(cooldown) = proactive_cooldown(observed.as_ref()) {
                     if provider.key_pool.has_healthy_except(&[idx]) {
-                        provider.key_pool.mark_proactive_cooldown(idx, cooldown);
+                        if record_key_state {
+                            provider.key_pool.mark_proactive_cooldown(idx, cooldown);
+                        }
                         tracing::info!(
                             provider = %provider.id,
                             key_index = idx,
@@ -1958,6 +1997,10 @@ impl HttpUpstream {
     /// Pace a `provider/model` through the health tracker (single-key
     /// providers have no pool to rotate within).
     fn pace_model(&self, req: &UpstreamRequest, cooldown: Duration) {
+        // count_tokens records no cooldown (see core docs).
+        if req.operation == UpstreamOperation::CountTokens {
+            return;
+        }
         if let Some(health) = &self.health {
             health.apply_observed_cooldown(&format!("{}/{}", req.provider_id, req.model), cooldown);
         }
@@ -2921,6 +2964,11 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
 }
 
 fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> Option<Usage> {
+    // count_tokens is not usage: its `input_tokens` is a count
+    // of a request that never generated, never a billable row.
+    if operation == UpstreamOperation::CountTokens {
+        return None;
+    }
     let u = body.get("usage")?;
     // Partial usage is real usage: the old code required *both* token
     // fields and dropped the whole object when one was missing, and it
@@ -3134,6 +3182,30 @@ pub(crate) fn side_endpoint_url(base_url: &str, operation: UpstreamOperation) ->
     Some(url.to_string())
 }
 
+/// Derive the Anthropic count_tokens URL from the configured
+/// messages endpoint: `…/v1/messages` gains `/count_tokens`,
+/// a bare `…/v1` base gains `/messages/count_tokens`, and a
+/// chat-completions-shaped base (the mock/relay spelling an
+/// Anthropic provider may still carry) swaps its suffix for
+/// `/messages/count_tokens`. Anything else is `None`: refuse
+/// locally rather than guessing a URL never stated. A query
+/// string on the configured endpoint is preserved.
+pub(crate) fn count_tokens_url(base_url: &str) -> Option<String> {
+    let mut url = url::Url::parse(base_url.trim()).ok()?;
+    let path = url.path().trim_end_matches('/').to_string();
+    let prefix = if let Some(prefix) = path.strip_suffix("/messages") {
+        prefix.to_string()
+    } else if let Some(prefix) = path.strip_suffix("/chat/completions") {
+        prefix.to_string()
+    } else if path.ends_with("/v1") {
+        path
+    } else {
+        return None;
+    };
+    url.set_path(&format!("{prefix}/messages/count_tokens"));
+    Some(url.to_string())
+}
+
 /// A 2xx side-endpoint answer carries usable payload for its
 /// operation: embeddings/images a non-empty `data` array,
 /// rerank/moderations a non-empty `results` array (rerank also
@@ -3162,6 +3234,10 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
         }
         // Speech success is bytes; JSON here is unusable.
         UpstreamOperation::AudioSpeech => false,
+        // The native count: a stated `input_tokens` number.
+        UpstreamOperation::CountTokens => body
+            .get("input_tokens")
+            .is_some_and(serde_json::Value::is_number),
     }
 }
 

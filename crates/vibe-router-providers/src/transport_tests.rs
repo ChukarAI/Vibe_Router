@@ -3388,3 +3388,26 @@ fn side_endpoint_url_derivation_is_stated_shape_only() {
         None
     );
 }
+
+#[test]
+fn count_tokens_url_derivation_is_stated_shape_only() {
+    use crate::http::count_tokens_url;
+    assert_eq!(
+        count_tokens_url("https://api.anthropic.com/v1/messages").as_deref(),
+        Some("https://api.anthropic.com/v1/messages/count_tokens")
+    );
+    assert_eq!(
+        count_tokens_url("https://api.anthropic.com/v1/messages/").as_deref(),
+        Some("https://api.anthropic.com/v1/messages/count_tokens")
+    );
+    assert_eq!(
+        count_tokens_url("https://x.test/v1").as_deref(),
+        Some("https://x.test/v1/messages/count_tokens")
+    );
+    assert_eq!(
+        count_tokens_url("https://x.test/v1/chat/completions").as_deref(),
+        Some("https://x.test/v1/messages/count_tokens")
+    );
+    assert_eq!(count_tokens_url("https://x.test/custom/generate"), None);
+    assert_eq!(count_tokens_url("not a url"), None);
+}

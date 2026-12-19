@@ -14249,3 +14249,158 @@ async fn models_query_filters_e2e() {
         assert_eq!(v["error"]["code"], "invalid_request", "{query}: {v}");
     }
 }
+
+// ---------------------------------------------------------------- count_tokens
+
+#[tokio::test]
+async fn count_tokens_native_forward_for_anthropic_candidate_e2e() {
+    // Wave 44: an Anthropic-dialect selected candidate counts
+    // natively — body forwarded verbatim (model id rewritten)
+    // to /v1/messages/count_tokens — and nothing is recorded:
+    // no usage/cost row for a count.
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut anthropic = MockUpstream::json(200, "OK", r#"{"input_tokens":42}"#).await;
+    let mut cfg = combo_cfg(&anthropic.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    state.registry.set_alias("claude", "good/m");
+
+    let resp = client()
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("anthropic-beta", "token-counting-2024-11-01")
+        .json(&serde_json::json!({
+            "model": "claude",
+            "system": "You are helpful.",
+            "messages": [{"role": "user", "content": "hello there"}],
+            "tools": [{"name": "lookup", "description": "look up",
+                       "input_schema": {"type": "object", "properties": {}}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vibe-count-tokens").unwrap(), "native");
+    assert_eq!(
+        resp.headers().get("x-vibe-router-served-model").unwrap(),
+        "good/m"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v, serde_json::json!({"input_tokens": 42}));
+    assert_eq!(
+        openai.request_count(),
+        0,
+        "only the selected candidate counts"
+    );
+    assert_eq!(anthropic.request_count(), 1);
+    let sent = anthropic.request_text(0).await;
+    assert!(sent.contains("/v1/messages/count_tokens"), "{sent}");
+    assert!(sent.contains("\"model\":\"m\""), "model rewritten: {sent}");
+    assert!(sent.contains("You are helpful."), "system verbatim: {sent}");
+    assert!(sent.contains("\"lookup\""), "tools verbatim: {sent}");
+    assert!(
+        sent.to_ascii_lowercase()
+            .contains("anthropic-beta: token-counting-2024-11-01"),
+        "beta forwarded: {sent}"
+    );
+    state.sqlite.flush().await.unwrap();
+    assert!(
+        state.store.recent(10).unwrap().is_empty(),
+        "a count records no usage/cost row"
+    );
+}
+
+#[tokio::test]
+async fn count_tokens_estimates_for_non_anthropic_candidate_e2e() {
+    // A non-Anthropic selected candidate is never contacted:
+    // the local estimate over system+messages+tools answers in
+    // Anthropic shape, marked as an estimate.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let count = |body: serde_json::Value| {
+        let c = c.clone();
+        let base = base.clone();
+        async move {
+            let resp = c
+                .post(format!("{base}/v1/messages/count_tokens"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(
+                resp.headers().get("x-vibe-count-tokens").unwrap(),
+                "estimate"
+            );
+            let v: serde_json::Value = resp.json().await.unwrap();
+            v["input_tokens"].as_u64().unwrap()
+        }
+    };
+    let small = count(serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .await;
+    let big = count(serde_json::json!({
+        "model": "good/m",
+        "system": "word ".repeat(200),
+        "messages": [{"role": "user", "content": "hello ".repeat(200)}],
+        "tools": [{"name": "lookup", "description": "look ".repeat(100),
+                   "input_schema": {"type": "object", "properties": {}}}]
+    }))
+    .await;
+    assert!(small > 0, "estimate is a positive figure");
+    assert!(
+        big > small + 100,
+        "system+messages+tools counted: {small} -> {big}"
+    );
+    assert_eq!(mock.request_count(), 0, "estimate contacts nobody");
+    state.sqlite.flush().await.unwrap();
+    assert!(
+        state.store.recent(10).unwrap().is_empty(),
+        "an estimate records no usage/cost row"
+    );
+}
+
+#[tokio::test]
+async fn count_tokens_auth_and_unknown_model_envelope_e2e() {
+    // Same auth as /v1/messages, Anthropic envelope on every
+    // failure — including an unknown model.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-secret".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = |model: &str| {
+        serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+    };
+
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&payload("good/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "authentication_error", "{v}");
+
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-api-key", "sk-secret")
+        .json(&payload("ghost/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "not_found_error", "{v}");
+    assert_eq!(mock.request_count(), 0);
+}

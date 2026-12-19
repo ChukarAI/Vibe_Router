@@ -28,7 +28,7 @@ pub use affinity::{
 };
 pub use budget::{BudgetGate, NoBudget};
 pub use driver::{
-    AttemptExplanation, AttemptOutcomeCode, RouteExplanation, Routed, Router, VerdictCode,
-    MAX_EXPLAINED_ATTEMPTS,
+    AttemptExplanation, AttemptOutcomeCode, CountTokensOutcome, RouteExplanation, Routed, Router,
+    VerdictCode, MAX_EXPLAINED_ATTEMPTS,
 };
 pub use policy::Policy;

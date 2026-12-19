@@ -45,6 +45,27 @@ pub struct Routed {
     pub fell_back_past: usize,
 }
 
+/// The answer to a `POST /v1/messages/count_tokens` count:
+/// either a counted/estimated input-token figure, or the
+/// Anthropic upstream's own client-error verdict passed
+/// through verbatim (status + Anthropic error body).
+#[derive(Debug)]
+pub enum CountTokensOutcome {
+    Counted {
+        input_tokens: u64,
+        /// True when an Anthropic-dialect upstream counted
+        /// natively; false for the local estimate.
+        native: bool,
+        /// The selected candidate (`provider/model`) the
+        /// count describes.
+        candidate: String,
+    },
+    UpstreamError {
+        status: u16,
+        body: serde_json::Value,
+    },
+}
+
 /// Cap on explained attempt entries per route. Longer trails
 /// (64-member chains, repeated blocked wait passes) evict the
 /// least informative entries first
@@ -778,6 +799,157 @@ where
     /// can never disagree across a config reload.
     pub fn combo_latency_ordering(&self) -> bool {
         self.policy.combo_latency_ordering
+    }
+
+    /// Count input tokens for an Anthropic-shaped body
+    /// (`POST /v1/messages/count_tokens`, wave 44).
+    ///
+    /// Selection is the head of the existing candidate chain
+    /// for the requested model/alias/combo — the candidate a
+    /// generating request would try first — after the
+    /// data-policy eligibility gate (a native forward sends
+    /// the prompt upstream, so an ineligible candidate must
+    /// never receive it; the operator floor in the policy is
+    /// tightened by `data_policy_requirement`, the per-request
+    /// header the server resolved). Nothing else about
+    /// routing engages: no health reserve, no cooldown or
+    /// RPM booking, no daily-budget or price-ceiling gate, no
+    /// affinity, no usage/cost record — a count is advisory
+    /// and must not move any state a generating request
+    /// would. (The transport likewise suppresses key cooling
+    /// and observed-limit recording for this operation.)
+    ///
+    /// An Anthropic-dialect selected candidate counts
+    /// natively: the body forwards verbatim (model id
+    /// rewritten to the upstream id, `anthropic-beta`
+    /// carried) and its `input_tokens` returns as-is. Any
+    /// other dialect — or a native count that fails for a
+    /// non-client reason (endpoint unsupported, rate limit,
+    /// upstream/transport failure) — answers the local
+    /// estimate instead: the wave-42/43 context estimator
+    /// over `system` + `messages` + `tools`, media payloads
+    /// at their flat allowance, no output reserve. It is an
+    /// estimate, never a count, and the response shape stays
+    /// Anthropic's `{"input_tokens": N}` either way (the
+    /// server marks native vs estimate in a header). A
+    /// `allow_native` is false when guardrails apply: a
+    /// native forward would send the prompt upstream
+    /// unscanned/unredacted, so the count estimates locally
+    /// instead (the generating path still scans). A
+    /// native client error (400/413: the request itself is
+    /// invalid or too large) passes through verbatim —
+    /// estimating over it would hide a request the
+    /// generating call would refuse.
+    pub async fn count_tokens(
+        &self,
+        body: serde_json::Value,
+        anthropic_beta: Option<String>,
+        data_policy_requirement: vibe_router_core::DataPolicyRequirement,
+        allow_native: bool,
+    ) -> RouterResult<CountTokensOutcome> {
+        let requested = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if requested.is_empty() {
+            return Err(RouterError::BadRequest("missing `model` field".to_string()));
+        }
+        let candidates = self.registry.resolve(&requested)?.into_candidates();
+        let requirement = self
+            .policy
+            .data_policy_requirement
+            .tightened(&data_policy_requirement);
+        // Head of chain after data-policy eligibility; a
+        // malformed member (no `provider/model` slash) can
+        // never be contacted and is passed over like the
+        // driver's walk passes it.
+        let selected = candidates.iter().find(|cand| {
+            split_model(&cand.model).is_some()
+                && requirement.check(cand.data_policy.as_deref()).is_ok()
+        });
+        let Some(selected) = selected else {
+            // No eligible candidate: estimate locally without
+            // sending the prompt anywhere. The count still
+            // describes the requested model; privacy and
+            // availability both beat a native count here.
+            return Ok(CountTokensOutcome::Counted {
+                input_tokens: estimate_count_tokens(&body),
+                native: false,
+                candidate: requested,
+            });
+        };
+        let estimate = |native_candidate: &Candidate| CountTokensOutcome::Counted {
+            input_tokens: estimate_count_tokens(&body),
+            native: false,
+            candidate: native_candidate.model.clone(),
+        };
+        if !allow_native
+            || self.registry.candidate_format(selected)
+                != Some(vibe_router_core::WireFormat::Anthropic)
+        {
+            return Ok(estimate(selected));
+        }
+        let (provider_id, upstream_model) =
+            split_model(&selected.model).expect("selected candidate is concrete");
+        let mut forward = body.clone();
+        forward["model"] = serde_json::Value::String(upstream_model.to_string());
+        let deadline = instant_plus(Instant::now(), self.policy.request_budget);
+        let response = self
+            .upstream
+            .execute(UpstreamRequest {
+                provider_id: provider_id.to_string(),
+                model: upstream_model.to_string(),
+                body: forward,
+                stream: false,
+                operation: UpstreamOperation::CountTokens,
+                multipart: None,
+                connect_timeout: self.policy.connect_timeout,
+                first_chunk_timeout: self.policy.first_chunk_timeout,
+                chunk_stall_timeout: self.policy.chunk_stall_timeout,
+                deadline: Some(deadline),
+                stream_total_timeout: None,
+                probe_claim: None,
+                require_free: false,
+                require_tools: false,
+                require_vision: false,
+                // Re-validated at execution like a generating
+                // request: a generation swap must not send the
+                // prompt to a now-ineligible provider.
+                data_policy_requirement: requirement,
+                price_ceiling: vibe_router_core::PriceCeiling::default(),
+                anthropic_beta,
+                require_anthropic_format: true,
+                prewarm: false,
+                contact: ContactSignal::new(),
+            })
+            .await;
+        match response {
+            UpstreamResponse::Json {
+                status, body: resp, ..
+            } if (200..300).contains(&status) => {
+                match resp.get("input_tokens").and_then(serde_json::Value::as_u64) {
+                    Some(input_tokens) => Ok(CountTokensOutcome::Counted {
+                        input_tokens,
+                        native: true,
+                        candidate: selected.model.clone(),
+                    }),
+                    // A 2xx without a count is not a count:
+                    // estimate rather than fabricate a zero.
+                    None => Ok(estimate(selected)),
+                }
+            }
+            UpstreamResponse::Json {
+                status, body: resp, ..
+            } if status == 400 || status == 413 => {
+                Ok(CountTokensOutcome::UpstreamError { status, body: resp })
+            }
+            // Unsupported endpoint, rate limit, upstream or
+            // transport failure: the advisory count falls
+            // back to the local estimate (documented), and
+            // nothing was recorded against the candidate.
+            _ => Ok(estimate(selected)),
+        }
     }
 
     /// Route `body` (a client request already validated) to a provider.
@@ -3073,7 +3245,7 @@ where
 /// `data` key whose sibling `type` states `base64` /
 /// `input_audio`) counts a flat media allowance instead.
 /// Plain-text data URIs count in full: they are text.
-fn estimated_request_tokens(body: &serde_json::Value) -> u64 {
+fn estimated_tokens(body: &serde_json::Value, include_output_reserve: bool) -> u64 {
     /// Flat per-payload media allowance in tokens: generous
     /// for an image's tile billing, still far below the
     /// byte count of any real payload. Under-counting only
@@ -3132,12 +3304,44 @@ fn estimated_request_tokens(body: &serde_json::Value) -> u64 {
             serde_json::Value::Null => 4,
         }
     }
-    let reserve = ["max_completion_tokens", "max_tokens"]
-        .iter()
-        .filter_map(|key| body.get(key).and_then(serde_json::Value::as_u64))
-        .max()
-        .unwrap_or(0);
+    let reserve = if include_output_reserve {
+        ["max_completion_tokens", "max_tokens"]
+            .iter()
+            .filter_map(|key| body.get(key).and_then(serde_json::Value::as_u64))
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
     estimated_bytes(body) / 3 + reserve
+}
+
+/// Context-eligibility estimate: input estimate plus the
+/// client's stated output reserve.
+fn estimated_request_tokens(body: &serde_json::Value) -> u64 {
+    estimated_tokens(body, true)
+}
+
+/// Input-only estimate for count_tokens: the same estimator
+/// with no output reserve (a count describes the prompt,
+/// never the answer that has not been generated).
+fn estimated_input_tokens(body: &serde_json::Value) -> u64 {
+    estimated_tokens(body, false)
+}
+
+/// Local count_tokens estimate over the Anthropic body's
+/// `system` + `messages` + `tools` (the fields Anthropic
+/// counts; `model`, sampling fields, and any output reserve
+/// are not input). Reuses the context estimator, media
+/// allowance included.
+fn estimate_count_tokens(body: &serde_json::Value) -> u64 {
+    let mut subset = serde_json::Map::new();
+    for key in ["system", "messages", "tools"] {
+        if let Some(value) = body.get(key) {
+            subset.insert(key.to_string(), value.clone());
+        }
+    }
+    estimated_input_tokens(&serde_json::Value::Object(subset))
 }
 
 fn request_needs_tools(body: &serde_json::Value) -> bool {

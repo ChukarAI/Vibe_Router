@@ -89,6 +89,16 @@ pub enum UpstreamOperation {
     AudioSpeech,
     AudioTranscriptions,
     ImagesGenerations,
+    /// Anthropic `POST /v1/messages/count_tokens`: forwarded
+    /// verbatim (model id rewritten) to an Anthropic-format
+    /// upstream only. Not a side endpoint in the capability
+    /// sense — no stated capability gates it; the routing
+    /// layer selects it only for an Anthropic-dialect
+    /// candidate and estimates locally otherwise. It records
+    /// nothing: no usage/cost row, no cooldown, no budget or
+    /// RPM booking (the transport likewise suppresses key
+    /// cooling / observed-limit recording for it).
+    CountTokens,
 }
 
 impl UpstreamOperation {
@@ -99,7 +109,7 @@ impl UpstreamOperation {
     /// requires positive stated evidence.
     pub fn required_capability(self) -> Option<Capability> {
         Some(match self {
-            UpstreamOperation::Chat => return None,
+            UpstreamOperation::Chat | UpstreamOperation::CountTokens => return None,
             UpstreamOperation::Embeddings => Capability::Embeddings,
             UpstreamOperation::Rerank => Capability::Rerank,
             UpstreamOperation::Moderations => Capability::Moderations,
@@ -124,6 +134,7 @@ impl UpstreamOperation {
             UpstreamOperation::AudioSpeech => "audio/speech",
             UpstreamOperation::AudioTranscriptions => "audio/transcriptions",
             UpstreamOperation::ImagesGenerations => "images/generations",
+            UpstreamOperation::CountTokens => "messages/count_tokens",
         })
     }
 
@@ -137,6 +148,7 @@ impl UpstreamOperation {
             UpstreamOperation::AudioSpeech => "audio/speech",
             UpstreamOperation::AudioTranscriptions => "audio/transcriptions",
             UpstreamOperation::ImagesGenerations => "images/generations",
+            UpstreamOperation::CountTokens => "messages/count_tokens",
         }
     }
 
