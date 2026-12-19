@@ -176,6 +176,7 @@ impl std::fmt::Debug for ServerConfig {
                 &self.remote_catalog_interval_secs,
             )
             .field("auto_combos", &self.auto_combos)
+            .field("auto_free_only", &self.auto_free_only)
             .field("combo_latency_ordering", &self.combo_latency_ordering)
             .field("body_read_timeout_ms", &self.body_read_timeout_ms)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
@@ -1561,6 +1562,30 @@ pub struct ServerConfig {
     /// config provider or combo with that name is a config error.
     #[serde(default = "default_true")]
     pub auto_combos: bool,
+    /// Restrict every *generated* chain (same-model combos,
+    /// `others`, and the five auto models) to members that
+    /// cannot meter-bill: known-free models (stated free, or an
+    /// explicitly zero stated price) plus providers the
+    /// operator declared `billing = "subscription"` (flat,
+    /// already paid, zero marginal cost). Known-paid *and*
+    /// unknown-price members are excluded — unknown is not
+    /// free, the same fail-closed rule the daily-budget gate
+    /// applies once its cap is reached — so failover inside a
+    /// generated chain can never silently spend metered money
+    /// (the OmniRoute `hidePaidModels` demand, tightened:
+    /// hiding only known-paid would still let an unpriced
+    /// member bill). Default OFF: generated chains keep every
+    /// declared model, demoting paid/unknown last. Direct
+    /// `provider/model` requests, config/runtime combos, and
+    /// the `/v1/models` listing are unaffected — the models
+    /// still exist and stay addressable; only generated
+    /// routing stops choosing them. A same-model group left
+    /// with fewer than two providers, and the five auto models
+    /// when nothing eligible is declared, are omitted rather
+    /// than advertised empty. No effect while
+    /// `auto_combos = false`. Applies on config reload.
+    #[serde(default)]
+    pub auto_free_only: bool,
     /// Order combo candidates by measured latency (`latency_p50_ms`
     /// over the trailing 24h window, candidates with ≥5 *success*
     /// samples only; unmeasured candidates keep their relative
@@ -1706,6 +1731,7 @@ impl Default for ServerConfig {
             remote_catalog_url: None,
             remote_catalog_interval_secs: default_remote_catalog_interval(),
             auto_combos: true,
+            auto_free_only: false,
             combo_latency_ordering: false,
             body_read_timeout_ms: default_body_read_timeout_ms(),
             max_concurrent_requests: None,
@@ -3099,6 +3125,17 @@ id = "gpt-plain:free"
         let toml = format!("[server]\nauto_combos = false\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(!cfg.server.auto_combos);
+    }
+
+    #[test]
+    fn auto_free_only_defaults_off_and_parses() {
+        // Wave 35: generated chains include paid/unknown members
+        // unless the operator opts into the fail-closed filter.
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(!cfg.server.auto_free_only, "absent = off, today's chains");
+        let toml = format!("[server]\nauto_free_only = true\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert!(cfg.server.auto_free_only);
     }
 
     #[test]

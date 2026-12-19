@@ -168,6 +168,11 @@ pub struct Registry {
     /// on): same-model groups plus the five `auto` models. Read on
     /// every rebuild; set from config on load.
     auto_combos_enabled: Arc<AtomicBool>,
+    /// Free-only filter for generated chains
+    /// (`server.auto_free_only`, default off): known-free +
+    /// operator-declared subscription members only. Read on
+    /// every rebuild; set from config on load.
+    auto_free_only: Arc<AtomicBool>,
     /// Latest measured serving stats per `provider/model`, fed by the
     /// server for auto-combo member ordering and combo latency
     /// ordering. Empty = no samples.
@@ -264,6 +269,7 @@ impl Registry {
             disabled_providers: Arc::new(RwLock::new(HashSet::new())),
             proxies: Arc::new(proxy::ProxyPool::new()),
             auto_combos_enabled: Arc::new(AtomicBool::new(true)),
+            auto_free_only: Arc::new(AtomicBool::new(false)),
             measured: Arc::new(RwLock::new(HashMap::new())),
             measured_refreshed: Arc::new(RwLock::new(None)),
             logged_collisions: Arc::new(RwLock::new(HashSet::new())),
@@ -313,6 +319,8 @@ impl Registry {
             .collect();
         self.auto_combos_enabled
             .store(cfg.server.auto_combos, Ordering::Relaxed);
+        self.auto_free_only
+            .store(cfg.server.auto_free_only, Ordering::Relaxed);
         self.rebuild(file_providers, file_combos);
     }
 
@@ -420,8 +428,13 @@ impl Registry {
             // suppresses all five auto models, while a combo/alias
             // named `auto` owns only the bare name (see auto.rs).
             let provider_ids: HashSet<String> = providers.keys().cloned().collect();
-            let (combos, skipped) =
-                generate_auto_combos(&members, &reserved, &provider_ids, &measured);
+            let (combos, skipped) = generate_auto_combos(
+                &members,
+                &reserved,
+                &provider_ids,
+                &measured,
+                self.auto_free_only.load(Ordering::Relaxed),
+            );
             (
                 combos.into_iter().map(|c| (c.name.clone(), c)).collect(),
                 skipped,
@@ -2389,6 +2402,35 @@ mod tests {
         assert!(
             r.resolve("deepseek/deepseek-chat").is_ok(),
             "concrete models unaffected"
+        );
+    }
+
+    #[test]
+    fn auto_free_only_filters_generated_chains_not_direct_models() {
+        // Wave 35: `server.auto_free_only` reaches generation
+        // through the registry; direct addressing is untouched.
+        let mut free_side = provider("freeco", vec!["deepseek-chat"], false);
+        free_side.models[0].free = Some(true);
+        let mut paid_side = provider("paidco", vec!["deepseek-chat"], false);
+        paid_side.models[0].free = Some(false);
+        let mut c = cfg(vec![free_side, paid_side], vec![]);
+        c.server.auto_free_only = true;
+        let r = Registry::from_config(&c);
+        for name in vibe_router_core::AUTO_MODELS {
+            let combo = r.combo(name).unwrap_or_else(|| panic!("{name} generated"));
+            assert_eq!(
+                combo.models,
+                vec!["freeco/deepseek-chat"],
+                "{name} carries only the known-free member"
+            );
+        }
+        assert!(
+            r.combo("deepseek-chat").is_none(),
+            "same-model group left with one eligible provider is omitted"
+        );
+        assert!(
+            r.resolve("paidco/deepseek-chat").is_ok(),
+            "the paid model stays directly addressable"
         );
     }
 

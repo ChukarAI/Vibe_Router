@@ -74,6 +74,17 @@
 //!     reserved for the best known-free members so a long
 //!     priced/unknown list cannot cap the free fallback out
 //!     of the chain entirely.
+//!   * `server.auto_free_only` (default off) is the one
+//!     deliberate exception to demote-never-drop: every
+//!     generated chain (same-model, `others`, the five) keeps
+//!     only members that cannot meter-bill — known-free plus
+//!     operator-declared subscription providers. Known-paid
+//!     and unknown-price members are dropped (unknown is not
+//!     free), groups left under two providers and an
+//!     all-ineligible auto set are omitted, and each generated
+//!     description states the filter and the excluded count.
+//!     Direct `provider/model` requests and config/runtime
+//!     combos are untouched.
 //!   * Every ordering **demotes, never drops** (the cap aside):
 //!     unknown metadata ranks after known metadata, evidence floors
 //!     are ≥5 samples (measured success/total, measured p50/success,
@@ -188,23 +199,47 @@ impl AutoMember {
     }
 }
 
+/// Can this member meter-bill the operator? Known-free members
+/// and operator-declared subscription providers (flat, already
+/// paid) cannot; known-paid and unknown-price members can —
+/// unknown is not free. The `server.auto_free_only` filter
+/// keeps only the first kind in generated chains.
+fn unmetered(member: &AutoMember) -> bool {
+    member.free == Some(true) || member.subscription
+}
+
+/// Description suffix stating the free-only filter, so a chain
+/// that silently shrank says why on `/v1/models`.
+const FREE_ONLY_NOTE: &str =
+    "; free-only filter on (known-free + operator-declared subscription members only)";
+
 /// Generate auto-combos from served entries: the same-model groups,
 /// the `others` bucket, and the five auto models. `reserved` holds
 /// every name generation must not take (config/runtime combos,
 /// aliases, provider ids, reserved names); `provider_ids` is passed
 /// separately because a provider id of `auto` suppresses all five
 /// auto models, while a combo/alias named `auto` owns only the bare
-/// name. Returns the combos (sorted by name) and the names skipped
-/// on collision (sorted).
+/// name. `free_only` (`server.auto_free_only`, default off)
+/// restricts every generated chain to [`unmetered`] members:
+/// known-paid and unknown-price members are dropped, a same-model
+/// group left under two providers is omitted, and the five auto
+/// models are omitted when nothing eligible is declared. Returns
+/// the combos (sorted by name) and the names skipped on collision
+/// (sorted).
 pub fn generate_auto_combos(
     members: &[AutoMember],
     reserved: &HashSet<String>,
     provider_ids: &HashSet<String>,
     measured: &HashMap<String, MeasuredStats>,
+    free_only: bool,
 ) -> (Vec<Combo>, Vec<String>) {
     let mut groups: BTreeMap<&str, Vec<&AutoMember>> = BTreeMap::new();
     let mut others: Vec<&AutoMember> = Vec::new();
-    for member in members.iter().filter(|m| m.chat_capable()) {
+    for member in members
+        .iter()
+        .filter(|m| m.chat_capable())
+        .filter(|m| !free_only || unmetered(m))
+    {
         match &member.identity {
             Some(identity) => groups.entry(identity.as_str()).or_default().push(member),
             None if member.free == Some(true) => others.push(member),
@@ -230,8 +265,9 @@ pub fn generate_auto_combos(
         combos.push(Combo {
             name: identity.to_string(),
             description: Some(format!(
-                "Auto-generated same-model combo: {identity} across {} providers",
-                providers.len()
+                "Auto-generated same-model combo: {identity} across {} providers{}",
+                providers.len(),
+                if free_only { FREE_ONLY_NOTE } else { "" }
             )),
             models: ordered_ids(group, measured),
             strategy: Default::default(),
@@ -243,10 +279,10 @@ pub fn generate_auto_combos(
         } else {
             combos.push(Combo {
                 name: OTHERS_COMBO.to_string(),
-                description: Some(
-                    "Auto-generated combo: free entries whose model identity is unclear"
-                        .to_string(),
-                ),
+                description: Some(format!(
+                    "Auto-generated combo: free entries whose model identity is unclear{}",
+                    if free_only { FREE_ONLY_NOTE } else { "" }
+                )),
                 models: ordered_ids(others, measured),
                 strategy: Default::default(),
             });
@@ -257,6 +293,7 @@ pub fn generate_auto_combos(
         reserved,
         provider_ids,
         measured,
+        free_only,
         &mut combos,
         &mut skipped,
     );
@@ -273,6 +310,7 @@ fn generate_auto_models(
     reserved: &HashSet<String>,
     provider_ids: &HashSet<String>,
     measured: &HashMap<String, MeasuredStats>,
+    free_only: bool,
     combos: &mut Vec<Combo>,
     skipped: &mut Vec<String>,
 ) {
@@ -281,16 +319,32 @@ fn generate_auto_models(
     // merge) must not charge/contact the same candidate twice in
     // one failover pass. First occurrence wins.
     let mut seen: HashSet<&str> = HashSet::new();
-    let declared: Vec<&AutoMember> = members
+    let all_declared: Vec<&AutoMember> = members
         .iter()
         .filter(|m| m.chat_capable())
         .filter(|m| seen.insert(m.qualified.as_str()))
         .collect();
+    let declared: Vec<&AutoMember> = all_declared
+        .iter()
+        .copied()
+        .filter(|m| !free_only || unmetered(m))
+        .collect();
     if declared.is_empty() {
-        // Nothing declared to route to: omit the five rather than
-        // advertise empty chains that resolve to a 404.
+        // Nothing (eligible) declared to route to: omit the five
+        // rather than advertise empty chains that resolve to a
+        // 404. Under free-only this is the fail-closed outcome —
+        // never fall back to the paid/unknown pool.
         return;
     }
+    let free_only_note = if free_only {
+        format!(
+            "{FREE_ONLY_NOTE}; {} of {} declared models excluded as paid/unknown",
+            all_declared.len() - declared.len(),
+            all_declared.len()
+        )
+    } else {
+        String::new()
+    };
     // A provider named `auto` owns the `auto/…` namespace: the
     // slash variants would shadow its own models in resolution
     // (combo names win over `provider/model`), and bare `auto` is
@@ -354,7 +408,7 @@ fn generate_auto_models(
         combos.push(Combo {
             name: name.to_string(),
             description: Some(format!(
-                "Auto-generated model `{name}`: {what}{class_counts}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models)",
+                "Auto-generated model `{name}`: {what}{class_counts}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models){free_only_note}",
                 group.len(),
                 declared.len()
             )),
@@ -711,7 +765,17 @@ mod tests {
         reserved: &HashSet<String>,
         measured: &HashMap<String, MeasuredStats>,
     ) -> (Vec<Combo>, Vec<String>) {
-        generate_auto_combos(members, reserved, &HashSet::new(), measured)
+        generate_auto_combos(members, reserved, &HashSet::new(), measured, false)
+    }
+
+    fn gen_free_only(members: &[AutoMember]) -> (Vec<Combo>, Vec<String>) {
+        generate_auto_combos(
+            members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            true,
+        )
     }
 
     fn combo<'a>(combos: &'a [Combo], name: &str) -> &'a Combo {
@@ -1247,7 +1311,7 @@ mod tests {
         let reserved: HashSet<String> = ["auto".into(), "b".into()].into();
         let provider_ids: HashSet<String> = ["auto".into(), "b".into()].into();
         let (combos, skipped) =
-            generate_auto_combos(&members, &reserved, &provider_ids, &HashMap::new());
+            generate_auto_combos(&members, &reserved, &provider_ids, &HashMap::new(), false);
         assert!(
             combos
                 .iter()
@@ -1420,5 +1484,97 @@ mod tests {
             );
         }
         assert_eq!(skipped, vec!["auto/tiered"]);
+    }
+
+    #[test]
+    fn free_only_keeps_known_free_and_subscription_drops_paid_and_unknown() {
+        // Wave 35 (`server.auto_free_only`): generated failover
+        // must never reach a member that can meter-bill. Known-
+        // paid AND unknown-price members drop (unknown is not
+        // free); known-free and operator-declared subscription
+        // members stay, in every generated chain.
+        let mut paid = member("paidco", "deepseek-chat");
+        paid.free = Some(false);
+        let unknown = member("mystery", "deepseek-chat");
+        let mut subscription = member("flatco", "deepseek-chat");
+        subscription.free = Some(false);
+        subscription.subscription = true;
+        let members = vec![
+            free_member("freeco", "deepseek-chat"),
+            paid,
+            unknown,
+            subscription,
+            free_member("freeco", "qwen3-32b"),
+        ];
+        let (combos, _) = gen_free_only(&members);
+        for name in AUTO_MODELS {
+            let models = &combo(&combos, name).models;
+            assert_eq!(models.len(), 3, "{name}: {models:?}");
+            assert!(
+                !models
+                    .iter()
+                    .any(|m| m.starts_with("paidco/") || m.starts_with("mystery/")),
+                "{name} must not carry paid/unknown members: {models:?}"
+            );
+            let description = combo(&combos, name).description.as_deref().unwrap();
+            assert!(
+                description.contains("free-only filter on")
+                    && description.contains("2 of 5 declared models excluded"),
+                "{name} description states the filter: {description}"
+            );
+        }
+        // The same-model group shrinks to the eligible providers
+        // and still generates (≥2 remain).
+        let group = combo(&combos, "deepseek-chat");
+        assert_eq!(
+            group.models,
+            vec!["freeco/deepseek-chat", "flatco/deepseek-chat"],
+            "eligible members only, known-free first"
+        );
+        assert!(
+            group
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("free-only filter on"),
+            "same-model description states the filter"
+        );
+        // Default (off) keeps every declared member: the filter
+        // is opt-in, existing chains are unchanged.
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        assert_eq!(combo(&combos, "auto").models.len(), 5);
+        assert_eq!(combo(&combos, "deepseek-chat").models.len(), 4);
+    }
+
+    #[test]
+    fn free_only_omits_chains_with_nothing_eligible() {
+        // Fail-closed: an all-paid/unknown registry generates no
+        // auto models at all (never a fallback to the paid
+        // pool), and a same-model group left with one eligible
+        // provider is omitted, not advertised as a 1-member
+        // "combo".
+        let mut paid = member("paidco", "deepseek-chat");
+        paid.free = Some(false);
+        let members = vec![paid, member("mystery", "deepseek-chat")];
+        let (combos, skipped) = gen_free_only(&members);
+        assert!(
+            combos.is_empty(),
+            "nothing eligible, nothing generated: {combos:?}"
+        );
+        assert!(skipped.is_empty());
+
+        let mut paid = member("paidco", "deepseek-chat");
+        paid.free = Some(false);
+        let members = vec![free_member("freeco", "deepseek-chat"), paid];
+        let (combos, _) = gen_free_only(&members);
+        assert!(
+            combos.iter().all(|c| c.name != "deepseek-chat"),
+            "one eligible provider is not a combo: {combos:?}"
+        );
+        assert_eq!(
+            combo(&combos, "auto").models,
+            vec!["freeco/deepseek-chat"],
+            "the auto models still generate over the eligible member"
+        );
     }
 }

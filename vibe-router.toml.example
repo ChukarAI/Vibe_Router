@@ -90,6 +90,17 @@ auto_discover_local = false
 # rejected). Set false to keep only declared combos (+ daily-free),
 # with no auto models either.
 auto_combos = true
+# Restrict every generated chain (same-model combos, "others", the
+# five auto models) to members that cannot meter-bill: known-free
+# models plus providers declared billing = "subscription".
+# Known-paid AND unknown-price members are excluded (unknown is
+# not free), so generated failover can never silently spend;
+# groups left under 2 providers and an all-ineligible auto set are
+# omitted, and each description states the excluded count. Direct
+# provider/model requests, declared combos, and the /v1/models
+# listing are unaffected. Default false (paid/unknown demoted
+# last, never dropped). No effect while auto_combos = false.
+# auto_free_only = false
 # Order combo candidates by measured latency (p50 over trailing 24h,
 # >=5 success samples; unmeasured candidates keep their relative order).
 # auto/cheap and auto/tiered are exempt: their price/billing ladder

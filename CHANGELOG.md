@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- **`server.auto_free_only`** (wave 35 batch B; OmniRoute
+  `hidePaidModels` demand, tightened fail-closed). Opt-in,
+  default off: every generated chain — same-model combos,
+  `others`, and the five auto models — keeps only members
+  that cannot meter-bill, known-free models plus providers
+  the operator declared `billing = "subscription"`.
+  Known-paid *and* unknown-price members are excluded
+  (unknown is not free; hiding only known-paid would still
+  let an unpriced member bill during failover), a same-model
+  group left under two providers is omitted, the five auto
+  models are omitted when nothing eligible is declared
+  (never a fallback to the paid pool), and each generated
+  description states the filter and the excluded count.
+  Direct `provider/model` requests, config/runtime combos,
+  and the `/v1/models` listing are unaffected. Applies on
+  config reload; no effect while `auto_combos = false`.
 - **Release readiness: workflow hardening, docs accuracy,
   local dry-run rehearsal** (wave 34 batch C). Release workflow:
   `macos-13` (retired) → `macos-15-intel`, Linux pinned to
