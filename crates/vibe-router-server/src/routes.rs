@@ -1084,10 +1084,21 @@ fn attach_guardrails_headers(
 /// only when affinity would engage: with the feature off
 /// and not overridable (the default), or on an exempt
 /// request, a stray header value from an existing client
-/// must not start failing. A judge retry and the cost
-/// ladders `auto/cheap` / `auto/tiered` never engage
-/// (affinity must not spend past a cheaper tier, and a
-/// judge retry asked for a different candidate). The
+/// must not start failing. A judge retry, the cost
+/// ladders `auto/cheap` / `auto/tiered`, and a directly
+/// requested round-robin combo (the caller folds both
+/// into `exempt`; wave 53 audit — the driver already
+/// exempted rotation
+/// from pins, but the server still derived the marker,
+/// skipping the prompt cache and 400ing on stray headers
+/// for a request affinity could never engage on) never
+/// engage (affinity must not spend past a cheaper tier, a
+/// judge retry asked for a different candidate, and a pin
+/// would hold a session on one rotation member past its
+/// sticky batch). The caller states the round-robin
+/// exemption only with no client `models[]` list:
+/// affinity promotion inside a list entry is real, so a
+/// list request keeps the marker and the loud 400. The
 /// `x-vibe-session` header is length-capped only when
 /// affinity would engage, for the same reason. Identity
 /// derivation itself (header > `prompt_cache_key` > prompt
@@ -1100,9 +1111,9 @@ fn resolve_affinity_marker(
     body: &Value,
     effective_model: &str,
     client_salt: Option<&[u8; 16]>,
-    judge_retry: bool,
+    exempt: bool,
 ) -> Result<Option<String>, String> {
-    let exempt = judge_retry || matches!(effective_model, "auto/cheap" | "auto/tiered");
+    let exempt = exempt || matches!(effective_model, "auto/cheap" | "auto/tiered");
     // Affinity could engage on this request at all: the
     // operator enabled it, or permits the header to.
     let could_engage = (config_enabled || allow_header_override) && !exempt;
@@ -1150,7 +1161,9 @@ fn resolve_affinity_marker(
 }
 
 /// Whether this request must skip the combo prompt cache for
-/// affinity: affinity active on a multi-member combo. The
+/// affinity: affinity active on a multi-member combo (a
+/// directly requested round-robin combo never carries a
+/// marker, so it caches as usual). The
 /// serving member is part of the answer's identity and
 /// affinity reorders members per session, beyond any cache
 /// key's reach — the same reason latency-ordered combos skip
@@ -1166,6 +1179,23 @@ fn affinity_skips_combo_cache(
             .registry
             .combo(effective_model)
             .is_some_and(|combo| combo.models.len() > 1)
+}
+
+/// Whether this request directly names a round-robin
+/// combo (alias-resolved) with no client `models[]` list —
+/// the server-side affinity exemption (wave 53 audit).
+/// With a list, rotation never applies and affinity
+/// promotion inside an entry is real, so no exemption.
+fn affinity_exempt_round_robin(
+    state: &AppState,
+    effective_model: &str,
+    has_model_list: bool,
+) -> bool {
+    !has_model_list
+        && state
+            .registry
+            .combo(effective_model)
+            .is_some_and(|combo| combo.strategy.sticky_limit().is_some())
 }
 
 /// Whether a `models[]` list must skip the prompt cache
@@ -1914,7 +1944,8 @@ pub async fn chat_completions(
         &body,
         &effective_model,
         auth.0.affinity_salt.as_ref(),
-        retry_ordinal.is_some(),
+        retry_ordinal.is_some()
+            || affinity_exempt_round_robin(&state, &effective_model, model_list.is_some()),
     ) {
         Ok(marker) => marker,
         Err(message) => return error_response(&RouterError::BadRequest(message)),
@@ -2685,7 +2716,8 @@ pub async fn anthropic_messages(
         &routed_body,
         &effective_model,
         auth.0.affinity_salt.as_ref(),
-        retry_ordinal.is_some(),
+        retry_ordinal.is_some()
+            || affinity_exempt_round_robin(&state, &effective_model, model_list.is_some()),
     ) {
         Ok(marker) => marker,
         Err(message) => {
@@ -3250,6 +3282,15 @@ pub async fn anthropic_count_tokens(
         .map(str::trim)
         .filter(|v| valid_anthropic_beta(v))
         .map(str::to_string);
+    // Combo strategy header (wave 53 audit): a direct
+    // round-robin combo count follows the rotation cursor,
+    // so it states the strategy like a routed serve / cache
+    // hit; a client list never rotates, so it states none.
+    let count_combo_strategy = if model_list.is_none() {
+        cache_hit_combo_strategy(&state, &state.registry.resolve_alias(&requested_model))
+    } else {
+        None
+    };
     match router
         .count_tokens(
             body,
@@ -3272,7 +3313,7 @@ pub async fn anthropic_count_tokens(
                 "x-vibe-count-tokens",
                 HeaderValue::from_static(if native { "native" } else { "estimate" }),
             );
-            attach_route_headers(&mut resp, 0, Some(&candidate), None);
+            attach_route_headers(&mut resp, 0, Some(&candidate), count_combo_strategy);
             resp
         }
         Ok(vibe_router_routing::CountTokensOutcome::UpstreamError { status, body }) => {
@@ -3458,7 +3499,8 @@ pub async fn responses(
         &routed_body,
         &effective_model,
         auth.0.affinity_salt.as_ref(),
-        retry_ordinal.is_some(),
+        retry_ordinal.is_some()
+            || affinity_exempt_round_robin(&state, &effective_model, model_list.is_some()),
     ) {
         Ok(marker) => marker,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
@@ -6007,6 +6049,22 @@ mod explanation_truncation_tests {
     }
 
     #[test]
+    fn route_explanation_value_keeps_member_budget_exhausted() {
+        // Wave 53 audit: the stored flag must survive the
+        // /api/usage/recent pick-list (it was stripped, so
+        // the dashboard trail could never show which attempt
+        // a per-member budget bound); foreign fields still
+        // cannot ride along.
+        let stored = r#"{"v":1,"combo":"chain","attempts":[
+            {"candidate":"a/x","outcome":"failed","member_budget_exhausted":true,"foreign":"drop"},
+            {"candidate":"b/y","outcome":"served"}]}"#;
+        let value = route_explanation_value(Some(stored));
+        let attempts = value["attempts"].as_array().unwrap();
+        assert_eq!(attempts[0]["member_budget_exhausted"], true);
+        assert!(attempts[0].get("foreign").is_none(), "{attempts:?}");
+    }
+
+    #[test]
     fn truncation_drops_not_tried_before_blocked_explanation() {
         // Wave 35 (explanation truncation quality): the old
         // earliest-non-contacted rule dropped the blocked entry
@@ -6072,7 +6130,8 @@ fn explanation_failovers(explain: &Option<vibe_router_routing::RouteExplanation>
 /// client can tell a rotated serve from a ladder serve
 /// without reading the usage trail. Cache hits pass the
 /// effective combo's strategy (no walk happened, but the
-/// combo identity is the same); counts pass none.
+/// combo identity is the same); counts pass the directly
+/// requested combo's strategy the same way.
 /// Combo strategy header value for a cache hit on
 /// `effective_model`: the effective combo's stated strategy
 /// when it is not the default fallback (wave 52 audit — a
@@ -9136,6 +9195,11 @@ fn route_explanation_value(stored: Option<&str>) -> Value {
                             "cooldown_ms",
                             "blocked_for_ms",
                             "sends",
+                            // Additive in v1 (wave 50): present
+                            // only when a per-member budget
+                            // bound the attempt (wave 53 audit:
+                            // the pick-list stripped it).
+                            "member_budget_exhausted",
                         ],
                     )
                 })

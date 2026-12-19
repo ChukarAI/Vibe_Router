@@ -13624,6 +13624,11 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         "x-vr-guardrails-action",
         "x-vr-guardrails-matches",
         "x-vr-guardrails-kinds",
+        // Wave 53 audit: combo-strategy + count-tokens
+        // transparency headers are readable cross-origin.
+        "x-vibe-router-combo-strategy",
+        "x-vr-combo-strategy",
+        "x-vibe-count-tokens",
     ] {
         assert!(expose.contains(name), "expose missing {name}: {expose}");
     }
@@ -14013,7 +14018,7 @@ async fn usage_cost_rerank_cohere_meta_prices_and_records_operation_e2e() {
     let mock = MockUpstream::json(
         200,
         "OK",
-        r#"{"id":"r1","results":[{"index":0,"relevance_score":0.9}],"meta":{"billed_units":{"search_units":1,"input_tokens":40,"output_tokens":2},"tokens":{"input_tokens":40,"output_tokens":2}}}"#,
+        r#"{"id":"r1","results":[{"index":0,"relevance_score":0.9}],"meta":{"billed_units":{"input_tokens":40,"output_tokens":2},"tokens":{"input_tokens":40,"output_tokens":2}}}"#,
     )
     .await;
     let mut rr = capable_provider("rr", &mock.url(), &["rerank"]);
@@ -14058,14 +14063,17 @@ async fn usage_cost_rerank_cohere_meta_prices_and_records_operation_e2e() {
 
 #[tokio::test]
 async fn usage_cost_rerank_search_units_only_stays_unpriced_e2e() {
-    // A search-units-only bill states no token count the
-    // per-token rate table can price: even with a declared
-    // price the cost is unknown — no header, unpriced row,
-    // never a fabricated token figure or a $0.
+    // Wave 53 audit (mixed-bill honesty): search units
+    // beside nonzero billed tokens cannot price through
+    // the per-token table without silently dropping the
+    // search charge — even with a declared price the cost
+    // is unknown: no header, unpriced row, never a
+    // tokens-only figure or a $0. (Search-only is the
+    // same bill with zero tokens; unit-pinned.)
     let mock = MockUpstream::json(
         200,
         "OK",
-        r#"{"id":"r1","results":[{"index":0,"relevance_score":0.9}],"meta":{"billed_units":{"search_units":1}}}"#,
+        r#"{"id":"r1","results":[{"index":0,"relevance_score":0.9}],"meta":{"billed_units":{"search_units":1,"input_tokens":40,"output_tokens":2}}}"#,
     )
     .await;
     let mut rr = capable_provider("rr", &mock.url(), &["rerank"]);
@@ -14086,13 +14094,13 @@ async fn usage_cost_rerank_search_units_only_stays_unpriced_e2e() {
     assert_eq!(resp.status(), 200);
     assert!(
         resp.headers().get("x-vibe-router-cost-micros").is_none(),
-        "search-units-only cost is unknown, no header"
+        "mixed-bill cost is unknown, no header"
     );
     state.sqlite.flush().await.unwrap();
     let rows = state.store.recent(10).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].record.operation, "rerank");
-    assert!(rows[0].record.unpriced, "search-units-only row is unpriced");
+    assert!(rows[0].record.unpriced, "mixed-bill row is unpriced");
 }
 
 #[tokio::test]
@@ -15719,6 +15727,149 @@ async fn cache_hit_on_round_robin_combo_carries_strategy_header() {
         );
     }
     assert_eq!(cache_headers, ["MISS", "HIT"]);
+}
+
+#[tokio::test]
+async fn affinity_exempt_on_direct_round_robin_combo() {
+    // Wave 53 audit: the driver already exempted a
+    // round-robin combo from session affinity (a pin would
+    // defeat the stated rotation), but the server still
+    // derived the marker — skipping the prompt cache and
+    // 400ing on invalid affinity headers for a request
+    // affinity could never engage on. Directly requesting
+    // the combo (no client `models[]` list) is exempt
+    // server-side too: no affinity header, cache get+put
+    // as usual, stray affinity headers inert. With a
+    // client list the exemption does not apply (affinity
+    // promotion inside a list entry is real), so an
+    // invalid value is a 400 again.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    set_affinity(&mut cfg, true);
+    cfg.strategy.allow_client_model_lists = true;
+    cfg.router.strategy.allow_client_model_lists = true;
+    cfg.combos = vec![ComboConfig {
+        name: "spread".into(),
+        description: None,
+        models: vec!["good/m".into(), "bad/m".into()],
+        strategy: Some("round_robin".into()),
+        sticky_limit: Some(1),
+    }];
+    cfg.router.combos = cfg.combos.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "spread",
+        "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 0
+    });
+    // Invalid affinity value + oversize session id: inert
+    // on the exempt direct combo, and the identical repeat
+    // is a cache HIT (no affinity cache skip).
+    let long_session = "s".repeat(129);
+    let mut cache_headers = Vec::new();
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-affinity", "banana")
+            .header("x-vibe-session", &long_session)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+        assert_eq!(
+            resp.headers().get("x-vibe-router-combo-strategy").unwrap(),
+            "round_robin"
+        );
+        cache_headers.push(
+            resp.headers()
+                .get("x-vibe-router-cache")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(cache_headers, ["MISS", "HIT"]);
+    assert_eq!(mock.request_count(), 1, "second answer replayed");
+    // The same invalid header with a client `models[]`
+    // list naming the combo: affinity can engage inside
+    // the list entry, so the value is a loud 400.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-affinity", "banana")
+        .json(&serde_json::json!({
+            "models": ["spread"],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 1, "400 never contacts upstream");
+}
+
+#[tokio::test]
+async fn count_tokens_on_round_robin_combo_carries_strategy_header() {
+    // Wave 53 audit: a count on a round-robin combo states
+    // the combo strategy like a routed serve / cache hit
+    // does (the count head follows the rotation cursor);
+    // a fallback combo count carries none.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.combos = vec![
+        ComboConfig {
+            name: "spread".into(),
+            description: None,
+            models: vec!["good/m".into(), "bad/m".into()],
+            strategy: Some("round_robin".into()),
+            sticky_limit: Some(2),
+        },
+        ComboConfig {
+            name: "ladder".into(),
+            description: None,
+            models: vec!["good/m".into(), "bad/m".into()],
+            ..Default::default()
+        },
+    ];
+    cfg.router.combos = cfg.combos.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    for (model, strategy) in [("spread", Some("round_robin")), ("ladder", None)] {
+        let resp = c
+            .post(format!("{base}/v1/messages/count_tokens"))
+            .json(&serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("x-vibe-count-tokens").unwrap(),
+            "estimate"
+        );
+        match strategy {
+            Some(want) => {
+                assert_eq!(
+                    resp.headers().get("x-vibe-router-combo-strategy").unwrap(),
+                    want
+                );
+                assert_eq!(resp.headers().get("x-vr-combo-strategy").unwrap(), want);
+            }
+            None => {
+                assert!(resp.headers().get("x-vibe-router-combo-strategy").is_none());
+                assert!(resp.headers().get("x-vr-combo-strategy").is_none());
+            }
+        }
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 0, "estimates contact nobody");
 }
 
 #[tokio::test]

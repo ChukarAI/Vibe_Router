@@ -3047,12 +3047,14 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
 /// (`input_tokens` / `output_tokens`, the billed spelling)
 /// or `meta.tokens` (same field names). `billed_units`
 /// present is authoritative (wave 52 audit): it states what
-/// was charged, so a `search_units` bill — search-only, or
-/// zero tokens beside a search unit — stays unpriced
-/// (`None`) even when `meta.tokens` states raw counts,
-/// rather than inventing a token price for a search-unit
-/// charge. `meta.tokens` prices only when `billed_units`
-/// is absent entirely.
+/// was charged, so any bill carrying `search_units` —
+/// search-only, zero tokens beside a search unit, or a
+/// mixed search+token bill (wave 53 audit: pricing the
+/// tokens alone would silently drop the search charge) —
+/// stays unpriced (`None`) even when `meta.tokens` states
+/// raw counts, rather than inventing a token price for a
+/// search-unit charge. `meta.tokens` prices only when
+/// `billed_units` is absent entirely.
 fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
     let meta = body.get("meta")?;
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
@@ -3066,10 +3068,10 @@ fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
         let search = units
             .get("search_units")
             .and_then(serde_json::Value::as_u64);
-        if p.is_none() && c.is_none() {
+        if search.is_some_and(|n| n > 0) {
             return None;
         }
-        if search.is_some_and(|n| n > 0) && p.unwrap_or(0) == 0 && c.unwrap_or(0) == 0 {
+        if p.is_none() && c.is_none() {
             return None;
         }
         return Some(Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0))));
@@ -3095,8 +3097,11 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
     }
     // Rerank upstreams in the Cohere shape state usage only
     // under `meta` (see `extract_rerank_meta_usage`); a stated
-    // `usage` object (the Jina/OpenAI-compatible spelling)
-    // still wins when present and usable below.
+    // nonzero `usage` object (the Jina/OpenAI-compatible
+    // spelling) still wins when present and usable below —
+    // an explicit-zero one is a placeholder and must not
+    // override the authoritative `meta.billed_units`
+    // (wave 53 audit).
     let Some(u) = body.get("usage") else {
         return (operation == UpstreamOperation::Rerank)
             .then(|| extract_rerank_meta_usage(body))
@@ -3180,6 +3185,21 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
         return (operation == UpstreamOperation::Rerank)
             .then(|| extract_rerank_meta_usage(body))
             .flatten();
+    }
+    // Explicit-zero rerank usage beside a stated meta bill:
+    // the bill is authoritative (see above). Without a meta
+    // bill the stated zero stands as reported.
+    if operation == UpstreamOperation::Rerank
+        && p.unwrap_or(0) == 0
+        && c.unwrap_or(0) == 0
+        && creation == 0
+        && read_anthropic == 0
+        && read_openai == 0
+        && body
+            .get("meta")
+            .is_some_and(|meta| meta.get("billed_units").is_some())
+    {
+        return extract_rerank_meta_usage(body);
     }
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
     Some(Usage::reported_with_cache(
@@ -3690,18 +3710,30 @@ mod tests {
 
     #[test]
     fn rerank_cohere_meta_usage_extraction() {
-        // Billed units are the priced spelling and win over
-        // the raw token counts when both are stated.
+        // Billed token units are the priced spelling and win
+        // over the raw token counts when both are stated.
         let billed = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
             "meta": {
-                "billed_units": {"search_units": 1, "input_tokens": 40, "output_tokens": 2},
+                "billed_units": {"input_tokens": 40, "output_tokens": 2},
                 "tokens": {"input_tokens": 99, "output_tokens": 99}
             }
         });
         let usage = extract_usage_for(UpstreamOperation::Rerank, &billed).unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
         assert!(!usage.estimated);
+        // Wave 53 audit (mixed-bill honesty): search units
+        // beside nonzero billed tokens cannot price through
+        // the per-token table without silently dropping the
+        // search charge — unpriced, never tokens-only.
+        let mixed = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "meta": {
+                "billed_units": {"search_units": 1, "input_tokens": 40, "output_tokens": 2},
+                "tokens": {"input_tokens": 40, "output_tokens": 2}
+            }
+        });
+        assert!(extract_usage_for(UpstreamOperation::Rerank, &mixed).is_none());
         // `meta.tokens` alone prices too.
         let tokens = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
@@ -3744,7 +3776,8 @@ mod tests {
         // The meta shape is rerank-only: a chat body carrying
         // it gains no usage from it.
         assert!(extract_usage_for(UpstreamOperation::Chat, &billed).is_none());
-        // A stated `usage` object still wins over `meta`.
+        // A stated nonzero `usage` object still wins over
+        // `meta`.
         let both = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
             "usage": {"prompt_tokens": 5, "total_tokens": 5},
@@ -3752,6 +3785,25 @@ mod tests {
         });
         let usage = extract_usage_for(UpstreamOperation::Rerank, &both).unwrap();
         assert_eq!(usage.prompt_tokens, 5);
+        // Wave 53 audit: an explicit-zero `usage` object is
+        // a placeholder spelling, not a bill — it must not
+        // override the authoritative `meta.billed_units`.
+        let zero_usage = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "meta": {"billed_units": {"input_tokens": 40, "output_tokens": 2}}
+        });
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &zero_usage).unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
+        // Explicit zero beside a search-only bill stays
+        // unpriced (the bill is authoritative, and it states
+        // no token price).
+        let zero_search = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "usage": {"prompt_tokens": 0, "total_tokens": 0},
+            "meta": {"billed_units": {"search_units": 1}}
+        });
+        assert!(extract_usage_for(UpstreamOperation::Rerank, &zero_search).is_none());
     }
 
     #[test]

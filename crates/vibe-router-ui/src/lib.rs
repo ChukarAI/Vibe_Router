@@ -291,9 +291,10 @@ mod tests {
             "finish_reason === \"error\"",
             "Truncated in ",
             "Failed in ",
-            // #6: combo save omits an empty description so a
-            // blank box cannot erase the stored one.
-            "description ? { description } : {}",
+            // #6 (wave 53 audit): combo save sends a cleared
+            // description as explicit null so the editor can
+            // erase the stored one (omit preserves it).
+            "description: description || null",
             // #7: zero requests render latencies as n/a, not 0 ms.
             "m.requests > 0",
             "\"n/a\"",
@@ -435,6 +436,10 @@ mod tests {
             "combo_shadow_warning",
             "syncComboStrategyControls",
             "sticky_limit: stickyLimit",
+            // Wave 53 audit: a cleared description sends
+            // explicit null (omit would preserve the stored
+            // one, so the editor could never erase it).
+            "description: description || null",
             "r.operation",
             "route.combo_strategy",
             "route_combo_strategy",

@@ -2527,8 +2527,10 @@ $("combo-save")?.addEventListener("click", async () => {
       return;
     }
   }
-  // Omit an empty description: the API preserves the stored
-  // one on omit, so a blank box cannot erase it on save.
+  // A cleared description sends explicit null (wave 53
+  // audit): the API preserves the stored one on omit, so
+  // omitting a blank box could never erase it — the editor
+  // states the operator's intent, like strategy/sticky.
   const description = $("combo-desc").value;
   try {
     await api("/api/combos", {
@@ -2536,7 +2538,7 @@ $("combo-save")?.addEventListener("click", async () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         name,
-        ...(description ? { description } : {}),
+        description: description || null,
         models,
         strategy: strategy === "round_robin" ? "round_robin" : null,
         sticky_limit: stickyLimit,
