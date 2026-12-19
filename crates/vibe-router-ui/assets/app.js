@@ -205,6 +205,18 @@ const I18N_EN = {
   combo_desc_placeholder: "Primary model then cheap fallback",
   combo_chain_label: "Fallback Chain (comma-separated",
   close_paren: ")",
+  combo_strategy_label: "Selection Strategy",
+  combo_strategy_fallback: "Fallback (declared order)",
+  combo_strategy_round_robin: "Round-robin (rotate members)",
+  combo_sticky_label: "Sticky batch (successes per member)",
+  combo_strategy_badge_rr: "round-robin ×{n}",
+  combo_strategy_badge_fallback: "fallback",
+  combo_strategy_title_rr: "Round-robin: the starting member rotates after {n} consecutive successes",
+  combo_strategy_title_fallback: "Fallback: declared order, first member preferred",
+  edit_combo: "Edit",
+  combo_shadow_warning: "This combo is declared in the config file: saving creates a runtime combo that shadows the file combo (deleting the runtime combo restores the file one).",
+  combo_sticky_invalid: "Sticky batch must be a whole number of at least 1.",
+  route_combo_strategy: "strategy {strategy} (sticky {n})",
   save_combo: "Save Combo",
   tester_title: "Interactive Model / Combo Tester",
   tester_target_label: "Target Model, Combo, or Alias",
@@ -660,6 +672,18 @@ const I18N_FA = {
   combo_desc_placeholder: "مدل اصلی، بعد جایگزین ارزان",
   combo_chain_label: "زنجیره جایگزین (با ویرگول جدا شود؛ قالب",
   close_paren: ")",
+  combo_strategy_label: "راهبرد انتخاب",
+  combo_strategy_fallback: "جایگزین (ترتیب اعلام‌شده)",
+  combo_strategy_round_robin: "چرخشی (گردش بین اعضا)",
+  combo_sticky_label: "دسته چسبان (موفقیت برای هر عضو)",
+  combo_strategy_badge_rr: "چرخشی ×{n}",
+  combo_strategy_badge_fallback: "جایگزین",
+  combo_strategy_title_rr: "چرخشی: عضو شروع‌کننده پس از {n} موفقیت پیاپی عوض می‌شود",
+  combo_strategy_title_fallback: "جایگزین: ترتیب اعلام‌شده، عضو اول در اولویت است",
+  edit_combo: "ویرایش",
+  combo_shadow_warning: "این ترکیب در فایل تنظیمات اعلام شده است: ذخیره‌کردن یک ترکیب زمان اجرا می‌سازد که روی ترکیب فایل سایه می‌اندازد (حذف ترکیب زمان اجرا، ترکیب فایل را برمی‌گرداند).",
+  combo_sticky_invalid: "دسته چسبان باید عدد صحیح دست‌کم ۱ باشد.",
+  route_combo_strategy: "راهبرد {strategy} (چسبان {n})",
   save_combo: "ذخیره ترکیب",
   tester_title: "تست تعاملی مدل / ترکیب",
   tester_target_label: "مدل، ترکیب یا نام مستعار مقصد",
@@ -2382,9 +2406,53 @@ async function loadCombos() {
           badge(t("shadows_file"), "warn", t("shadows_file_title"))
         );
       }
+      // Strategy/sticky badge (wave 52): round-robin combos
+      // state their batch; fallback is the plain ladder.
+      // Generated auto-combos keep their generated ordering
+      // and carry no strategy badge.
+      if (!isAuto) {
+        if (c.strategy === "round_robin") {
+          div.appendChild(
+            badge(
+              t("combo_strategy_badge_rr", { n: c.sticky_limit ?? 3 }),
+              "ok",
+              t("combo_strategy_title_rr", { n: c.sticky_limit ?? 3 })
+            )
+          );
+        } else {
+          div.appendChild(
+            badge(t("combo_strategy_badge_fallback"), "", t("combo_strategy_title_fallback"))
+          );
+        }
+      }
       div.appendChild(el("span", "chain", c.models.join(" → ")));
 
       const actions = el("span", "actions");
+      // Edit populates the editor from the listed combo —
+      // file combos too (saving then shadows the file combo,
+      // warned in the editor). Generated auto-combos are
+      // not editable: they regenerate from declared models.
+      if (!isAuto) {
+        const editBtn = el("button", "btn-edit-combo", t("edit_combo"));
+        editBtn.dataset.name = c.name;
+        editBtn.addEventListener("click", () => {
+          $("combo-name").value = c.name;
+          $("combo-desc").value = c.description || "";
+          $("combo-models").value = (c.models || []).join(", ");
+          $("combo-strategy").value =
+            c.strategy === "round_robin" ? "round_robin" : "fallback";
+          $("combo-sticky").value = c.sticky_limit ?? 3;
+          syncComboStrategyControls();
+          const warn = $("combo-shadow-warning");
+          const shadowsFile =
+            c.origin === "file" || (c.from_file && !c.shadowed_file);
+          warn.hidden = !shadowsFile;
+          if (shadowsFile) warn.textContent = t("combo_shadow_warning");
+          $("combo-editor").open = true;
+          $("combo-name").focus();
+        });
+        actions.appendChild(editBtn);
+      }
       const testBtn = el("button", "btn-test-combo", t("select_test"));
       testBtn.dataset.name = c.name;
       testBtn.addEventListener("click", () => {
@@ -2426,6 +2494,16 @@ async function loadCombos() {
   }
 }
 
+// The sticky batch only means something under round-robin:
+// disabled (and sent as explicit null) under fallback.
+function syncComboStrategyControls() {
+  const rr = $("combo-strategy")?.value === "round_robin";
+  const sticky = $("combo-sticky");
+  if (sticky) sticky.disabled = !rr;
+}
+$("combo-strategy")?.addEventListener("change", syncComboStrategyControls);
+syncComboStrategyControls();
+
 $("combo-save")?.addEventListener("click", async () => {
   const msg = $("combo-message");
   msg.textContent = "";
@@ -2436,6 +2514,19 @@ $("combo-save")?.addEventListener("click", async () => {
     msg.textContent = t("combo_required");
     return;
   }
+  // Explicit strategy/sticky payload (wave 52): the picker
+  // states the operator's intent, so fallback sends nulls
+  // (clears any stored round-robin) and round-robin sends
+  // its batch — never an omit the API would preserve over.
+  const strategy = $("combo-strategy").value;
+  let stickyLimit = null;
+  if (strategy === "round_robin") {
+    stickyLimit = Number($("combo-sticky").value);
+    if (!Number.isInteger(stickyLimit) || stickyLimit < 1) {
+      msg.textContent = t("combo_sticky_invalid");
+      return;
+    }
+  }
   // Omit an empty description: the API preserves the stored
   // one on omit, so a blank box cannot erase it on save.
   const description = $("combo-desc").value;
@@ -2443,11 +2534,21 @@ $("combo-save")?.addEventListener("click", async () => {
     await api("/api/combos", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name, ...(description ? { description } : {}), models }),
+      body: JSON.stringify({
+        name,
+        ...(description ? { description } : {}),
+        models,
+        strategy: strategy === "round_robin" ? "round_robin" : null,
+        sticky_limit: stickyLimit,
+      }),
     });
     $("combo-name").value = "";
     $("combo-desc").value = "";
     $("combo-models").value = "";
+    $("combo-strategy").value = "fallback";
+    $("combo-sticky").value = 3;
+    syncComboStrategyControls();
+    $("combo-shadow-warning").hidden = true;
     msg.textContent = t("saved");
     setTimeout(() => { msg.textContent = ""; }, 2000);
     loadCombos();
@@ -3138,8 +3239,23 @@ async function loadUsage() {
       // combo names are operator/upstream strings, never HTML.
       const route = r.route && Array.isArray(r.route.attempts) ? r.route : null;
       let trailRow = null;
-      if (r.failovers > 0 || route || r.cached) {
+      // Operation + combo strategy (wave 52): a side-operation
+      // row names its operation, and a round-robin serve names
+      // its strategy, beside the failover/cache badges.
+      if (r.failovers > 0 || route || r.cached || r.operation) {
         const meta = el("div", "route-meta");
+        if (r.operation) meta.appendChild(badge(r.operation, ""));
+        if (route && route.combo_strategy) {
+          meta.appendChild(
+            badge(
+              t("route_combo_strategy", {
+                strategy: route.combo_strategy,
+                n: route.sticky_limit ?? "—",
+              }),
+              "ok"
+            )
+          );
+        }
         if (r.failovers > 0) {
           meta.appendChild(badge(t("failovers_badge", { n: r.failovers }), "warn"));
         }
@@ -3175,6 +3291,14 @@ async function loadUsage() {
         cell.colSpan = 6;
         const head = [];
         if (route.combo) head.push(t("route_combo", { name: route.combo }));
+        if (route.combo_strategy) {
+          head.push(
+            t("route_combo_strategy", {
+              strategy: route.combo_strategy,
+              n: route.sticky_limit ?? "—",
+            })
+          );
+        }
         if (route.chain_len != null) {
           head.push(t("route_chain_len", { n: route.chain_len }));
         }

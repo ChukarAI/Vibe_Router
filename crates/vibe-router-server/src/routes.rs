@@ -9152,6 +9152,12 @@ fn route_explanation_value(stored: Option<&str>) -> Value {
             "fell_back_past",
             "failovers",
             "truncated",
+            // Additive in v1 (wave 51/52): the combo
+            // strategy a round-robin serve rotated under,
+            // so the usage log can name it. Null on
+            // fallback/direct rows.
+            "combo_strategy",
+            "sticky_limit",
         ],
     );
     if let Value::Object(map) = &mut out {

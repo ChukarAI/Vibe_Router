@@ -425,6 +425,25 @@ mod tests {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
         assert!(html.contains("id=\"per-api-key-strip\""));
+        // Wave 52 dashboard strategy picker: badge, edit
+        // population, explicit strategy/sticky save payload,
+        // shadows-file warning, usage operation + strategy.
+        for needle in [
+            "combo_strategy_badge_rr",
+            "combo_strategy_badge_fallback",
+            "btn-edit-combo",
+            "combo_shadow_warning",
+            "syncComboStrategyControls",
+            "sticky_limit: stickyLimit",
+            "r.operation",
+            "route.combo_strategy",
+            "route_combo_strategy",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(html.contains("id=\"combo-strategy\""));
+        assert!(html.contains("id=\"combo-sticky\""));
+        assert!(html.contains("id=\"combo-shadow-warning\""));
         // Wave 40 batch C data-policy dashboard: summary card
         // + per-provider declaration cards from /api/status.
         // Unrestricted is neutral (never green-by-absence),

@@ -304,6 +304,16 @@
             <input id="combo-models" type="text" dir="ltr" list="model-list" placeholder="groq/llama-3.3-70b-versatile, ollama/llama3.2">
           </label>
           <datalist id="model-list"></datalist>
+          <label><span data-i18n="combo_strategy_label">Selection Strategy</span>
+            <select id="combo-strategy">
+              <option value="fallback" data-i18n="combo_strategy_fallback">Fallback (declared order)</option>
+              <option value="round_robin" data-i18n="combo_strategy_round_robin">Round-robin (rotate members)</option>
+            </select>
+          </label>
+          <label><span data-i18n="combo_sticky_label">Sticky batch (successes per member)</span>
+            <input id="combo-sticky" type="number" min="1" step="1" value="3" disabled>
+          </label>
+          <p id="combo-shadow-warning" class="muted" hidden></p>
           <button id="combo-save" class="btn-primary" data-i18n="save_combo">Save Combo</button>
           <span id="combo-message" class="msg-inline"></span>
         </div>

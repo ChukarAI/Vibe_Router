@@ -2603,8 +2603,8 @@ fn render_models_table(entries: &[serde_json::Value]) -> String {
 fn render_combos_table(entries: &[serde_json::Value]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<24} {:<9} {:<6} {:<10} {}\n",
-        "COMBO", "ORIGIN", "AUTO", "SHADOWED", "CHAIN"
+        "{:<24} {:<9} {:<6} {:<10} {:<16} {}\n",
+        "COMBO", "ORIGIN", "AUTO", "SHADOWED", "STRATEGY", "CHAIN"
     ));
     out.push_str(&format!("{}\n", "-".repeat(104)));
     if entries.is_empty() {
@@ -2634,16 +2634,28 @@ fn render_combos_table(entries: &[serde_json::Value]) -> String {
                     .join(" -> ")
             })
             .unwrap_or_default();
+        // Strategy column (wave 52): round-robin states its
+        // sticky batch; absent strategy is the fallback
+        // ladder (generated auto chains included).
+        let strategy = match c["strategy"].as_str() {
+            Some("round_robin") => match c["sticky_limit"].as_u64() {
+                Some(limit) => format!("round_robin x{limit}"),
+                None => "round_robin".to_string(),
+            },
+            Some(other) => sanitize_terminal(other),
+            None => "fallback".to_string(),
+        };
         let desc = c["description"]
             .as_str()
             .map(|d| format!(" ({})", sanitize_terminal(d)))
             .unwrap_or_default();
         out.push_str(&format!(
-            "{:<24} {:<9} {:<6} {:<10} {}{}\n",
+            "{:<24} {:<9} {:<6} {:<10} {:<16} {}{}\n",
             truncate_chars(&name, 24),
             origin,
             auto,
             shadowed,
+            truncate_chars(&strategy, 16),
             chain,
             desc
         ));
@@ -6579,6 +6591,26 @@ models = ["deepseek/deepseek-chat"]
         assert_eq!(v["combos"][0]["origin"], "auto");
         assert_eq!(v["combos"][1]["shadowed_file"], true);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn combos_table_shows_strategy_column() {
+        // Wave 52: round-robin states its sticky batch in
+        // the STRATEGY column; absent strategy is fallback.
+        let out = render_combos_table(&[
+            serde_json::json!({
+                "name": "spread", "origin": "file", "auto": false,
+                "shadowed_file": false, "models": ["a/x", "b/y"],
+                "strategy": "round_robin", "sticky_limit": 2
+            }),
+            serde_json::json!({
+                "name": "ladder", "origin": "runtime", "auto": false,
+                "shadowed_file": false, "models": ["a/x"]
+            }),
+        ]);
+        assert!(out.contains("STRATEGY"), "{out}");
+        assert!(out.contains("round_robin x2"), "{out}");
+        assert!(out.contains("fallback"), "{out}");
     }
 
     #[test]
