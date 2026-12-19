@@ -14480,6 +14480,138 @@ async fn provider_preference_only_order_ignore_and_loud_errors_e2e() {
     assert!(v.to_string().contains("from-good"), "{v}");
 }
 
+#[tokio::test]
+async fn provider_data_collection_zdr_quantizations_e2e() {
+    // Wave 49 batch B: body-field spellings of the data-policy
+    // tokens. `bad` undeclared (unknown), `good` declares
+    // no-train + zero retention. Cache enabled: deny/zdr must
+    // not replay the unconstrained cached answer.
+    let bad_body = OK_BODY.replace("hello", "from-bad");
+    let good_body = OK_BODY.replace("hello", "from-good");
+    let bad = MockUpstream::json(200, "OK", &bad_body).await;
+    let good = MockUpstream::json(200, "OK", &good_body).await;
+    let mut cfg = cached_cfg(&good.url(), &bad.url());
+    cfg.providers[1].data_policy = Some(vibe_router_core::DataPolicy {
+        training: Some(false),
+        retention: Some(vibe_router_core::Retention::Zero),
+        ..Default::default()
+    });
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let ask = |provider: serde_json::Value| {
+        let c = c.clone();
+        let url = format!("{base}/v1/chat/completions");
+        async move {
+            let resp = c
+                .post(url)
+                .json(&serde_json::json!({
+                    "model": "resilient",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "provider": provider
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let v: serde_json::Value = resp.json().await.unwrap();
+            (status, v)
+        }
+    };
+
+    // Unconstrained (empty provider object): unknown primary
+    // serves and caches.
+    let (status, v) = ask(serde_json::json!({})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+    assert_eq!(bad.request_count(), 1);
+
+    // deny+zdr, same messages: cache-isolated by the canonical
+    // preference marker, routes to the declared provider;
+    // bad is never contacted again.
+    let (status, v) = ask(serde_json::json!({"data_collection": "deny", "zdr": true})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(bad.request_count(), 1, "deny/zdr missed the cached entry");
+    assert_eq!(good.request_count(), 1);
+
+    // allow/zdr:false state no restriction: bad serves again
+    // (a distinct cache identity from unconstrained), and the
+    // repeat replays its own entry.
+    for expected_bad in [2, 2] {
+        let (status, v) = ask(serde_json::json!({"data_collection": "allow", "zdr": false})).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+        assert_eq!(bad.request_count(), expected_bad);
+    }
+
+    // Nulls and empty quantizations spell unset.
+    let (status, v) = ask(serde_json::json!({
+        "data_collection": null, "zdr": null, "quantizations": []
+    }))
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+
+    // Direct request to the unknown provider under deny:
+    // loud 403 data_policy, no contact.
+    let bad_before = bad.request_count();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "bad/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "provider": {"data_collection": "deny"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "data_policy", "{v}");
+    assert_eq!(bad.request_count(), bad_before);
+
+    // Malformed values and a non-empty quantizations list are
+    // loud 400s naming the field; quantizations names the
+    // missing stated data (never a silent any-quant serve).
+    for (provider, needle) in [
+        (
+            serde_json::json!({"data_collection": "never"}),
+            "provider.data_collection",
+        ),
+        (serde_json::json!({"zdr": "yes"}), "provider.zdr"),
+        (
+            serde_json::json!({"quantizations": ["fp8"]}),
+            "no stated quantization data",
+        ),
+        (
+            serde_json::json!({"quantizations": "fp8"}),
+            "provider.quantizations",
+        ),
+    ] {
+        let (status, v) = ask(provider).await;
+        assert_eq!(status, 400, "{v}");
+        assert!(v.to_string().contains(needle), "{needle} in {v}");
+    }
+
+    // Anthropic surface honours deny too (and the keys are
+    // stripped, not bagged as Anthropic-only fields).
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "provider": {"data_collection": "deny", "zdr": true}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v.to_string().contains("from-good"), "{v}");
+}
+
 // ------------------------------------------------- /v1/models filters (wave 41 batch B)
 
 #[tokio::test]

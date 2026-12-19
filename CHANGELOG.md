@@ -6,6 +6,34 @@ such change is called out below.
 
 ## Unreleased
 
+- **`provider.data_collection` / `zdr` / `quantizations`**
+  (wave 49 batch B). The OpenRouter compat fields join the
+  provider-preference subset on chat, Anthropic, Responses,
+  side endpoints, and `count_tokens`, parsed loudly (null
+  spells unset), stripped before any upstream send, and
+  carried in the canonical preference marker in the
+  prompt-cache key. `data_collection: "deny"` requires a
+  declared `training = false` and `zdr: true` declared zero
+  retention — the body-field spellings of the
+  `x-vibe-data-policy: no-train,zdr` header tokens, merging
+  with the header and the operator floor by tightening only
+  (`"allow"` / `zdr: false` state no client restriction and
+  never loosen either; `deny` alone caps no retention,
+  `zdr: true` alone states no training rule). Unknown
+  declarations are ineligible and an empty remainder is the
+  loud `403 data_policy` with exclusion counts (on
+  `count_tokens` it estimates locally instead of forwarding
+  the prompt). A non-empty `quantizations` list is a loud
+  `400`: no stated quantization data exists in the
+  registry/catalog to filter by, and the router neither
+  guesses one from a model id nor silently serves any
+  quantization under a filter it cannot judge (`null`/`[]`
+  spell unset) — the `sort: "throughput"` precedent.
+  `provider_preference.apply` on an already-empty candidate
+  list (an earlier gate emptied it) now returns empty
+  instead of erroring, so a `count_tokens` estimate is not
+  turned into a `400` by a sort/deny preference.
+
 - **Wave 49 audit fixes** (batch A). `count_tokens` now keeps
   the `models[]` entry-rank segment boundary under
   `provider.sort` (it discarded the ranks, so sort pulled a

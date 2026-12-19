@@ -1007,10 +1007,21 @@ where
                 std::collections::HashMap::new(),
             ),
         };
+        // `provider.data_collection: "deny"` / `zdr: true`
+        // (wave 49 batch B) tighten selection exactly as on a
+        // generating request: a native count sends the prompt
+        // upstream, so it must never land on a candidate the
+        // client ruled out — an empty remainder estimates
+        // locally below instead of forwarding.
+        let pref_requirement = provider_pref
+            .as_ref()
+            .map(|pref| pref.data_policy_requirement())
+            .unwrap_or_default();
         let requirement = self
             .policy
             .data_policy_requirement
-            .tightened(&data_policy_requirement);
+            .tightened(&data_policy_requirement)
+            .tightened(&pref_requirement);
         // Head of chain after data-policy eligibility; a
         // malformed member (no `provider/model` slash) can
         // never be contacted and is passed over like the
@@ -1455,6 +1466,16 @@ where
                 }
             };
         }
+        // The client's provider preference, parsed once here:
+        // its `data_collection: "deny"` / `zdr: true` fields
+        // (wave 49 batch B) tighten the data-policy hard gate
+        // below, so the marker must be read before that gate;
+        // the narrowing/reordering gate further down reuses
+        // this parse.
+        let provider_pref = body
+            .get("_vibe_provider_pref")
+            .and_then(|v| v.as_str())
+            .and_then(vibe_router_core::ProviderPreference::parse_canonical);
         // Data-policy hard gate FIRST (wave 39 batch B): before
         // the side-endpoint capability gate, capability
         // demotion, the daily-budget gate, latency ordering,
@@ -1464,8 +1485,13 @@ where
         // `x-vibe-data-policy` header, which the server carries
         // in the internal `_vibe_data_policy` marker (canonical
         // form; stripped before any upstream send, and part of
-        // the cache key). Tightening only: the marker can never
-        // loosen the operator floor. Unknown declarations are
+        // the cache key), and by the body-field spellings of
+        // the same tokens (`provider.data_collection: "deny"`
+        // = no-train, `provider.zdr: true` = zdr, carried in
+        // the `_vibe_provider_pref` marker; `"allow"` /
+        // `zdr: false` tighten nothing). Tightening only:
+        // neither marker can loosen the operator floor or each
+        // other. Unknown declarations are
         // ineligible and there is no safety valve — a request
         // that asked for no-training / zero-retention must
         // never silently land on an undeclared provider. An
@@ -1480,9 +1506,14 @@ where
                 .and_then(|v| v.as_str())
                 .and_then(vibe_router_core::DataPolicyRequirement::parse_canonical)
                 .unwrap_or_default();
+            let pref_requirement = provider_pref
+                .as_ref()
+                .map(|pref| pref.data_policy_requirement())
+                .unwrap_or_default();
             self.policy
                 .data_policy_requirement
                 .tightened(&header_requirement)
+                .tightened(&pref_requirement)
         };
         // Original indices of candidates removed or demoted
         // ahead of where they stood (data policy / capability /
@@ -1676,11 +1707,7 @@ where
         let mut pref_order: Vec<String> = Vec::new();
         let mut pref_sort: Option<vibe_router_core::ProviderSort> = None;
         let mut require_parameters = false;
-        if let Some(pref) = body
-            .get("_vibe_provider_pref")
-            .and_then(|v| v.as_str())
-            .and_then(vibe_router_core::ProviderPreference::parse_canonical)
-        {
+        if let Some(pref) = &provider_pref {
             match pref.apply(candidates, |cand| {
                 cand.model.split('/').next().unwrap_or(&cand.model)
             }) {

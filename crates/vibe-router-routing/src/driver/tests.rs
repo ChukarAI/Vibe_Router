@@ -5080,6 +5080,257 @@ async fn data_policy_header_marker_tightens_but_never_loosens() {
 }
 
 #[tokio::test]
+async fn data_collection_deny_and_zdr_tighten_data_policy_gate() {
+    use vibe_router_core::Retention;
+    // Wave 49 batch B: `provider.data_collection: "deny"` is
+    // the body spelling of `no-train`, `provider.zdr: true`
+    // of `zdr` — same operator-declared gate, unknown
+    // ineligible. a/x trains but retains zero; b/y no-train
+    // but retained; c/z no-train + zero. No operator floor.
+    let mut policies = HashMap::new();
+    policies.insert(
+        "a/x".to_string(),
+        declared_policy(Some(true), Some(Retention::Zero)),
+    );
+    policies.insert(
+        "b/y".to_string(),
+        declared_policy(Some(false), Some(Retention::Retained)),
+    );
+    policies.insert(
+        "c/z".to_string(),
+        declared_policy(Some(false), Some(Retention::Zero)),
+    );
+    let (r, upstream) = policy_router(
+        &["a/x", "b/y", "c/z"],
+        policies,
+        vibe_router_core::DataPolicyRequirement::default(),
+    );
+    let route_pref = |provider: serde_json::Value| {
+        let r = &r;
+        async move {
+            let mut body = serde_json::json!({"model": "chain", "messages": []});
+            body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(provider));
+            r.route(body).await
+        }
+    };
+    // deny alone: no-training required, retention uncapped.
+    let routed = route_pref(serde_json::json!({"data_collection": "deny"}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b", "deny excludes training a/x");
+    // zdr alone: zero retention required, training unstated
+    // as a rule — a/x serves despite training.
+    let routed = route_pref(serde_json::json!({"zdr": true})).await.unwrap();
+    assert_eq!(routed.provider, "a", "zdr alone states no training rule");
+    // Both: only c/z satisfies both dimensions.
+    let routed = route_pref(serde_json::json!({"data_collection": "deny", "zdr": true}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "c");
+    // allow / zdr:false tighten nothing.
+    let routed = route_pref(serde_json::json!({"data_collection": "allow", "zdr": false}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "allow/false state no restriction");
+    // allow cannot loosen the header marker's no-train.
+    let mut body = serde_json::json!({
+        "model": "chain", "messages": [],
+        "_vibe_data_policy": "no-train",
+    });
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"data_collection": "allow", "zdr": false}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b", "allow never loosens the header");
+    // The preference marker never reaches the upstream body.
+    {
+        let bodies = upstream.seen_bodies.lock();
+        assert!(
+            bodies
+                .iter()
+                .all(|b| b.get("_vibe_provider_pref").is_none() && b.get("provider").is_none()),
+            "{bodies:?}"
+        );
+    }
+
+    // Empty remainder under deny (only a training candidate,
+    // plus an undeclared one): loud 403 data_policy, nobody
+    // contacted — unknown is ineligible, never guessed.
+    let mut policies = HashMap::new();
+    policies.insert(
+        "a/x".to_string(),
+        declared_policy(Some(true), Some(Retention::Zero)),
+    );
+    let (r, upstream) = policy_router(
+        &["a/x", "b/y"],
+        policies,
+        vibe_router_core::DataPolicyRequirement::default(),
+    );
+    let mut body = serde_json::json!({"model": "chain", "messages": []});
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"data_collection": "deny"})));
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 403);
+    assert_eq!(err.code(), "data_policy");
+    assert!(
+        err.message().contains("unknown 1, trains 1"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+
+    // allow cannot loosen the operator floor either.
+    let mut policies = HashMap::new();
+    policies.insert(
+        "a/x".to_string(),
+        declared_policy(Some(true), Some(Retention::Zero)),
+    );
+    policies.insert(
+        "b/y".to_string(),
+        declared_policy(Some(false), Some(Retention::Retained)),
+    );
+    let floor = vibe_router_core::DataPolicyRequirement {
+        require_no_training: true,
+        ..Default::default()
+    };
+    let (r, _upstream) = policy_router(&["a/x", "b/y"], policies, floor);
+    let mut body = serde_json::json!({"model": "chain", "messages": []});
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"data_collection": "allow", "zdr": false}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b", "allow never loosens the floor");
+}
+
+#[tokio::test]
+async fn count_tokens_data_collection_deny_never_forwards_to_training() {
+    use super::CountTokensOutcome;
+    use vibe_router_core::Retention;
+    // Wave 49 batch B: count_tokens selection tightens like
+    // the generating walk — a native count sends the prompt
+    // upstream, so deny must skip the training head, and an
+    // empty remainder estimates locally with no contact.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut policies = HashMap::new();
+    policies.insert(
+        "a/x".to_string(),
+        declared_policy(Some(true), Some(Retention::Zero)),
+    );
+    policies.insert(
+        "b/y".to_string(),
+        declared_policy(Some(false), Some(Retention::Zero)),
+    );
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    formats.insert("b/y".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_policies(policies)
+            .with_formats(formats),
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 11}))],
+    );
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 42}))],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hello"}],
+    });
+    let pref = vibe_router_core::ProviderPreference::parse_body_field(
+        &serde_json::json!({"provider": {"data_collection": "deny"}}),
+    )
+    .unwrap();
+    let outcome = r
+        .count_tokens(
+            body.clone(),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            pref,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted {
+            input_tokens,
+            native,
+            candidate,
+        } => {
+            assert_eq!(candidate, "b/y", "deny skips the training head");
+            assert!(native);
+            assert_eq!(input_tokens, 42);
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    // Deny + zdr against a chain whose only candidate trains:
+    // local estimate, no native forward.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut policies = HashMap::new();
+    policies.insert(
+        "a/x".to_string(),
+        declared_policy(Some(true), Some(Retention::Zero)),
+    );
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_policies(policies)
+            .with_formats(formats),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(ok_scripts(&["x"])));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let pref = vibe_router_core::ProviderPreference::parse_body_field(
+        &serde_json::json!({"provider": {"data_collection": "deny", "zdr": true}}),
+    )
+    .unwrap();
+    let outcome = r
+        .count_tokens(
+            body,
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            pref,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted { native, .. } => {
+            assert!(!native, "empty remainder estimates, never forwards");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn data_policy_gate_applies_to_direct_and_side_requests() {
     use vibe_router_core::{Capability, Retention, UpstreamOperation};
     // Direct provider/model: undeclared provider under a

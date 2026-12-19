@@ -1,8 +1,10 @@
 //! Per-request provider preference (wave 45 batch B; `sort` and
-//! `require_parameters` wave 47 batch B).
+//! `require_parameters` wave 47 batch B; `data_collection`,
+//! `zdr`, and `quantizations` wave 49 batch B).
 //!
 //! OpenRouter-compatible `provider: {order, only, ignore,
-//! allow_fallbacks, sort, require_parameters}`: clients already
+//! allow_fallbacks, sort, require_parameters, data_collection,
+//! zdr, quantizations}`: clients already
 //! send this object, and a gateway that silently ignores it
 //! routes where the client explicitly said not to. The
 //! preference can only narrow or reorder the candidate chain
@@ -33,6 +35,26 @@
 //!   Unknown metadata is not stated incapability and is kept:
 //!   there is no supported-parameters list to consult, so the
 //!   router does not invent one.
+//! - `data_collection: "deny"` / `zdr: true`: tighten the
+//!   operator-declared data-policy gate (wave 39) for this
+//!   request — `deny` requires a declared `training = false`,
+//!   `zdr: true` requires declared zero retention; unknown
+//!   declarations are ineligible, never guessed. They are
+//!   the body-field spellings of the `x-vibe-data-policy:
+//!   no-train,zdr` header tokens and merge with it and the
+//!   operator floor by tightening only: `"allow"` /
+//!   `zdr: false` state no client restriction and can never
+//!   loosen the floor or the header. `deny` alone imposes
+//!   no retention cap (that is what `zdr` states), and
+//!   `zdr: true` alone imposes no training rule.
+//! - `quantizations`: a non-empty list is a loud error, like
+//!   `sort: "throughput"` — no stated quantization data
+//!   exists in the registry/catalog/config vocabulary to
+//!   filter by, and guessing one from a model id (or keeping
+//!   unknown candidates, the `require_parameters` rule, which
+//!   here would silently serve any quantization) would
+//!   fabricate the guarantee the client asked for. `null`
+//!   and `[]` spell unset, like the other list fields.
 //!
 //! Fail-loud discipline: malformed shapes, contradictory
 //! lists, unsupported `provider.*` keys, and `only`/`order`
@@ -44,7 +66,7 @@
 
 use serde_json::Value;
 
-use crate::{judged_price, Candidate};
+use crate::{judged_price, Candidate, DataPolicyRequirement, Retention};
 
 /// Bounds on client-supplied preference lists.
 pub const MAX_PREFERENCE_SLUGS: usize = 64;
@@ -98,6 +120,25 @@ pub struct ProviderSort {
     pub partition: ProviderSortPartition,
 }
 
+/// What `provider.data_collection` states. `Deny` tightens
+/// the data-policy gate to declared no-training providers;
+/// `Allow` states no client restriction (and never loosens
+/// the operator floor or the header).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderDataCollection {
+    Allow,
+    Deny,
+}
+
+impl ProviderDataCollection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderPreference {
     pub order: Vec<String>,
@@ -106,6 +147,8 @@ pub struct ProviderPreference {
     pub allow_fallbacks: Option<bool>,
     pub sort: Option<ProviderSort>,
     pub require_parameters: Option<bool>,
+    pub data_collection: Option<ProviderDataCollection>,
+    pub zdr: Option<bool>,
 }
 
 impl ProviderPreference {
@@ -116,6 +159,25 @@ impl ProviderPreference {
             && self.allow_fallbacks.is_none()
             && self.sort.is_none()
             && self.require_parameters.is_none()
+            && self.data_collection.is_none()
+            && self.zdr.is_none()
+    }
+
+    /// The data-policy tightening this preference states
+    /// (wave 49 batch B): `data_collection: "deny"` requires
+    /// declared no-training, `zdr: true` requires declared
+    /// zero retention — the body-field spellings of the
+    /// `x-vibe-data-policy: no-train,zdr` header tokens.
+    /// `"allow"` / `zdr: false` tighten nothing. The driver
+    /// merges this with the operator floor and the header
+    /// requirement by tightening only, so a client can never
+    /// loosen either.
+    pub fn data_policy_requirement(&self) -> DataPolicyRequirement {
+        DataPolicyRequirement {
+            require_no_training: self.data_collection == Some(ProviderDataCollection::Deny),
+            max_retention: (self.zdr == Some(true)).then_some(Retention::Zero),
+            regions: None,
+        }
     }
 
     /// Parse the `provider` object of a request body. `Ok(None)`
@@ -157,10 +219,38 @@ impl ProviderPreference {
                         })?);
                     }
                 }
+                "data_collection" => {
+                    if !value.is_null() {
+                        let raw = value.as_str().ok_or_else(|| {
+                            "`provider.data_collection` must be \"allow\" or \"deny\"".to_string()
+                        })?;
+                        pref.data_collection =
+                            Some(match raw.trim().to_ascii_lowercase().as_str() {
+                                "allow" => ProviderDataCollection::Allow,
+                                "deny" => ProviderDataCollection::Deny,
+                                _ => {
+                                    return Err("`provider.data_collection` must be \"allow\" or \
+                                         \"deny\""
+                                        .to_string())
+                                }
+                            });
+                    }
+                }
+                "zdr" => {
+                    if !value.is_null() {
+                        pref.zdr = Some(
+                            value
+                                .as_bool()
+                                .ok_or_else(|| "`provider.zdr` must be a boolean".to_string())?,
+                        );
+                    }
+                }
+                "quantizations" => parse_quantizations(value)?,
                 other => {
                     return Err(format!(
                         "`provider.{other}` is not supported (supported: order, only, \
-                         ignore, allow_fallbacks, sort, require_parameters, max_price)"
+                         ignore, allow_fallbacks, sort, require_parameters, \
+                         data_collection, zdr, quantizations, max_price)"
                     ));
                 }
             }
@@ -205,6 +295,8 @@ impl ProviderPreference {
                 "partition": sort.partition.as_str(),
             })),
             "require_parameters": self.require_parameters,
+            "data_collection": self.data_collection.map(ProviderDataCollection::as_str),
+            "zdr": self.zdr,
         })
         .to_string()
     }
@@ -222,7 +314,11 @@ impl ProviderPreference {
     /// `sort`/`require_parameters` are not applied here: sort
     /// needs candidate metadata and segment boundaries, and
     /// require-parameters needs the request body — the driver
-    /// applies both after this gate.
+    /// applies both after this gate. `data_collection`/`zdr`
+    /// are not applied here either: they tighten the
+    /// data-policy hard gate itself (see
+    /// [`Self::data_policy_requirement`]), which runs before
+    /// this preference gate.
     pub fn apply<T>(
         &self,
         items: Vec<T>,
@@ -255,7 +351,13 @@ impl ProviderPreference {
                 skipped.push(item);
             }
         }
-        if kept.is_empty() {
+        if kept.is_empty() && !skipped.is_empty() {
+            // An already-empty input is not this preference's
+            // doing (wave 49 batch B): `count_tokens` with a
+            // data-policy requirement that emptied the chain
+            // estimates locally, and a deny/zdr/sort preference
+            // must not turn that into a 400. An `only`/`order`
+            // slug still errors above, matching no candidate.
             return Err("provider preference excludes every eligible candidate".to_string());
         }
         if !self.order.is_empty() {
@@ -410,6 +512,46 @@ fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
     Ok(ProviderSort { by, partition })
 }
 
+/// `provider.quantizations` (wave 49 batch B): `null` / `[]`
+/// spell unset; malformed shapes are loud; a non-empty list
+/// is a loud refusal — no stated quantization data exists in
+/// the registry/catalog/config vocabulary to filter by (the
+/// `sort: "throughput"` precedent), and the router neither
+/// guesses a quantization from a model id nor silently
+/// serves any quantization under a filter it cannot judge.
+fn parse_quantizations(value: &Value) -> Result<(), String> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(array) = value.as_array() else {
+        return Err("`provider.quantizations` must be an array of strings".to_string());
+    };
+    if array.len() > MAX_PREFERENCE_SLUGS {
+        return Err(format!(
+            "`provider.quantizations` lists more than {MAX_PREFERENCE_SLUGS} entries"
+        ));
+    }
+    for entry in array {
+        let Some(raw) = entry.as_str() else {
+            return Err("`provider.quantizations` entries must be strings".to_string());
+        };
+        if raw.trim().is_empty() || raw.len() > MAX_PREFERENCE_SLUG_BYTES {
+            return Err(format!(
+                "`provider.quantizations` entry `{raw}` is not a quantization name"
+            ));
+        }
+    }
+    if array.is_empty() {
+        return Ok(());
+    }
+    Err(
+        "`provider.quantizations` is not supported: no stated quantization data \
+         exists in the registry/catalog to filter by, and the router does not \
+         guess one from a model id; drop `quantizations` (null/[] spell unset)"
+            .to_string(),
+    )
+}
+
 fn parse_slugs(field: &str, value: &Value) -> Result<Vec<String>, String> {
     if value.is_null() {
         // Null spells "unset", like the boolean/sort fields
@@ -525,6 +667,80 @@ mod tests {
         let p = pref(json!({"provider": {"require_parameters": true}}));
         assert_eq!(p.require_parameters, Some(true));
         assert!(!p.is_empty());
+    }
+
+    #[test]
+    fn parse_data_collection_zdr_quantizations() {
+        // Wave 49 batch B: deny/zdr:true state the data-policy
+        // tightening; allow/zdr:false state none (and never
+        // loosen); null spells unset for all three fields.
+        let p = pref(json!({"provider": {"data_collection": "deny", "zdr": true}}));
+        assert_eq!(p.data_collection, Some(ProviderDataCollection::Deny));
+        assert_eq!(p.zdr, Some(true));
+        let req = p.data_policy_requirement();
+        assert!(req.require_no_training);
+        assert_eq!(req.max_retention, Some(Retention::Zero));
+
+        let p = pref(json!({"provider": {"data_collection": " Allow ", "zdr": false}}));
+        assert_eq!(p.data_collection, Some(ProviderDataCollection::Allow));
+        assert!(p.data_policy_requirement().is_empty());
+        assert!(!p.is_empty(), "stated allow/false still ride the marker");
+
+        // deny alone caps no retention; zdr alone states no
+        // training rule.
+        let deny = pref(json!({"provider": {"data_collection": "deny"}}));
+        assert_eq!(deny.data_policy_requirement().max_retention, None);
+        let zdr = pref(json!({"provider": {"zdr": true}}));
+        assert!(!zdr.data_policy_requirement().require_no_training);
+
+        for body in [
+            json!({"provider": {"data_collection": null, "zdr": null,
+                                "quantizations": null}}),
+            json!({"provider": {"quantizations": []}}),
+        ] {
+            assert!(
+                ProviderPreference::parse_body_field(&body)
+                    .unwrap()
+                    .is_none(),
+                "{body} spells unset"
+            );
+        }
+        for bad in [
+            json!({"provider": {"data_collection": "never"}}),
+            json!({"provider": {"data_collection": true}}),
+            json!({"provider": {"data_collection": ""}}),
+            json!({"provider": {"zdr": "yes"}}),
+            json!({"provider": {"zdr": 1}}),
+            json!({"provider": {"quantizations": "fp8"}}),
+            json!({"provider": {"quantizations": [8]}}),
+            json!({"provider": {"quantizations": [""]}}),
+            json!({"provider": {"quantizations": ["fp8"]}}),
+        ] {
+            assert!(ProviderPreference::parse_body_field(&bad).is_err(), "{bad}");
+        }
+        // Non-empty quantizations: loud refusal naming the
+        // missing stated data (the throughput precedent), not
+        // a silent any-quantization serve.
+        let err = ProviderPreference::parse_body_field(
+            &json!({"provider": {"quantizations": ["fp8", "int4"]}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("provider.quantizations"), "{err}");
+        assert!(err.contains("no stated quantization data"), "{err}");
+
+        // Canonical marker: deny/zdr ride it, spellings share
+        // one identity, different values never do, round-trip.
+        let deny = pref(json!({"provider": {"data_collection": "DENY", "zdr": true}}));
+        let same = pref(json!({"provider": {"data_collection": "deny", "zdr": true}}));
+        assert_eq!(deny.canonical(), same.canonical());
+        assert_eq!(
+            ProviderPreference::parse_canonical(&deny.canonical()),
+            Some(deny.clone())
+        );
+        let allow = pref(json!({"provider": {"data_collection": "allow", "zdr": true}}));
+        assert_ne!(deny.canonical(), allow.canonical());
+        let no_zdr = pref(json!({"provider": {"data_collection": "deny", "zdr": false}}));
+        assert_ne!(deny.canonical(), no_zdr.canonical());
     }
 
     #[test]
@@ -673,5 +889,15 @@ mod tests {
         assert!(p.apply(items.clone(), slug).unwrap_err().contains("nope"));
         let p = pref(json!({"provider": {"ignore": ["a", "b", "c"]}}));
         assert!(p.apply(items, slug).is_err());
+
+        // Already-empty input (an earlier gate emptied the
+        // chain) is not the preference excluding everyone:
+        // Ok(empty) so count_tokens can estimate locally.
+        // An only/order slug still matches nothing and errors.
+        let p = pref(json!({"provider": {"data_collection": "deny"}}));
+        let (kept, skipped) = p.apply(Vec::<String>::new(), slug).unwrap();
+        assert!(kept.is_empty() && skipped.is_empty());
+        let p = pref(json!({"provider": {"only": ["a"]}}));
+        assert!(p.apply(Vec::<String>::new(), slug).is_err());
     }
 }

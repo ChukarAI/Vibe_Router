@@ -1345,6 +1345,13 @@ fn strip_provider_max_price(body: &mut Value) {
             // list predated them.
             "sort",
             "require_parameters",
+            // Wave 49 batch B compat fields, same discipline
+            // (`quantizations` only reaches here as null/[],
+            // the unset spellings; a non-empty list 400s at
+            // parse).
+            "data_collection",
+            "zdr",
+            "quantizations",
         ] {
             provider.remove(key);
         }

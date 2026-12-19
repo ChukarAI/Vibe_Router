@@ -61,7 +61,8 @@ pub use provider::{
     Provider, ProviderKind, SecretRef, Transport,
 };
 pub use provider_preference::{
-    sort_candidates, ProviderPreference, ProviderSort, ProviderSortBy, ProviderSortPartition,
+    sort_candidates, ProviderDataCollection, ProviderPreference, ProviderSort, ProviderSortBy,
+    ProviderSortPartition,
 };
 pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
 pub use runtime::{
