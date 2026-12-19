@@ -46,6 +46,10 @@
 
 * { box-sizing: border-box; }
 
+/* Component display rules (.badge, .budget-strip) must not
+   resurrect a hidden element as an empty pill/strip. */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -129,7 +133,7 @@ nav::-webkit-scrollbar { display: none; }
 }
 
 .header-right {
-  margin-left: auto;
+  margin-inline-start: auto;
   display: flex;
   align-items: center;
   gap: 14px;
@@ -265,14 +269,14 @@ h3 {
 .token-counter-card {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-left: 4px solid var(--accent);
+  border-inline-start: 4px solid var(--accent);
   border-radius: 10px;
   padding: 18px 22px;
   margin-top: 18px;
 }
 
 .cache-card {
-  border-left-color: var(--ok);
+  border-inline-start-color: var(--ok);
 }
 
 .cache-card .cards {
@@ -422,7 +426,7 @@ h3 {
 .budget-strip {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-left: 4px solid var(--warn);
+  border-inline-start: 4px solid var(--warn);
   border-radius: 10px;
   padding: 12px 18px;
   margin-bottom: 14px;
@@ -555,7 +559,7 @@ table {
 }
 
 th, td {
-  text-align: left;
+  text-align: start;
   padding: 10px 14px;
   border-bottom: 1px solid var(--border);
 }
@@ -573,10 +577,11 @@ tr:last-child td { border-bottom: none; }
 tr:hover td { background: var(--panel-hover); }
 
 td.mono { font-family: var(--mono); font-size: 12px; }
-td.right { text-align: right; }
+td.right, th.right { text-align: end; }
 
 /* Combos */
 .combo {
+  flex-wrap: wrap;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -591,7 +596,7 @@ td.right { text-align: right; }
 .combo:hover { border-color: var(--border-focus); }
 
 .combo.is-vibe-router-combo, .combo.is-vr-combo {
-  border-left: 4px solid var(--accent);
+  border-inline-start: 4px solid var(--accent);
 }
 
 .combo .name {
@@ -705,7 +710,7 @@ input:focus {
 }
 
 .msg-inline {
-  margin-left: 12px;
+  margin-inline-start: 12px;
   font-size: 12px;
   color: var(--text-muted);
 }
@@ -820,3 +825,66 @@ select:focus {
   .section-head { flex-wrap: wrap; gap: 8px; }
   table { display: block; overflow-x: auto; }
 }
+
+/* Language toggle + RTL (Persian). Layout mirrors via logical
+   properties above; identifiers, code, URLs and snippets stay
+   LTR and bidi-isolated so they cannot reorder Persian text.
+   Letter-spacing/uppercase would break Persian letter joining,
+   so both are off in fa. */
+.btn-lang {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.btn-lang:hover { border-color: var(--accent); color: var(--accent); }
+
+[lang="fa"] body {
+  font-family: Tahoma, "Noto Naskh Arabic", "Segoe UI", sans-serif;
+  line-height: 1.7;
+}
+[lang="fa"] h2,
+[lang="fa"] .label-accent,
+[lang="fa"] .role-title,
+[lang="fa"] th {
+  letter-spacing: normal;
+  text-transform: none;
+}
+[dir="rtl"] code,
+[dir="rtl"] .connect-snippet,
+[dir="rtl"] .header-endpoint,
+[dir="rtl"] #version,
+[dir="rtl"] .quota-provider,
+[dir="rtl"] .role-model,
+[dir="rtl"] .combo .name,
+[dir="rtl"] .combo .chain,
+[dir="rtl"] td.mono,
+[dir="rtl"] .test-output {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+[dir="rtl"] td.mono { text-align: left; }
+[dir="rtl"] td.right.mono { text-align: right; }
+input, select { unicode-bidi: plaintext; }
+.quota-line, .quota-unknown { unicode-bidi: plaintext; }
+
+@media (max-width: 640px) {
+  /* Mirror the tab-scroll fade to the left edge in RTL. */
+  [dir="rtl"] nav {
+    mask-image: linear-gradient(to left, black calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(to left, black calc(100% - 28px), transparent);
+  }
+}
+
+/* Stat values are often "850 ms" / "2.0 MB" / "28.5%": let the
+   first strong character set their direction so the unit does
+   not jump to the wrong side in RTL, while Persian word values
+   ("باز", "در دسترس نیست") stay RTL. */
+.card .value { unicode-bidi: plaintext; }

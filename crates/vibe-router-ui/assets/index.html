@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" dir="ltr" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -12,30 +12,31 @@
   <div class="brand">
     <img src="logo.png" alt="Vibe Router Logo" class="logo">
     <h1>Vibe Router</h1>
-    <span id="version" class="mono muted font-xs"></span>
+    <span id="version" class="mono muted font-xs" dir="ltr"></span>
     <a class="repo-link font-xs" href="https://github.com/ChukarAI/Vibe_Router" target="_blank" rel="noopener noreferrer">GitHub</a>
   </div>
   <nav>
-    <button class="tab active" data-page="status">Status</button>
-    <button class="tab" data-page="connect">Connect</button>
-    <button class="tab" data-page="assignment">Roles</button>
-    <button class="tab" data-page="providers">Providers</button>
-    <button class="tab" data-page="free-tiers">Free Tiers</button>
-    <button class="tab" data-page="combos">Combos</button>
-    <button class="tab" data-page="aliases">Aliases</button>
-    <button class="tab" data-page="proxies">Proxies & Relay</button>
-    <button class="tab" data-page="costs">Costs & Latency</button>
-    <button class="tab" data-page="usage">Usage</button>
+    <button class="tab active" data-page="status" data-i18n="nav_status">Status</button>
+    <button class="tab" data-page="connect" data-i18n="nav_connect">Connect</button>
+    <button class="tab" data-page="assignment" data-i18n="nav_roles">Roles</button>
+    <button class="tab" data-page="providers" data-i18n="nav_providers">Providers</button>
+    <button class="tab" data-page="free-tiers" data-i18n="nav_free_tiers">Free Tiers</button>
+    <button class="tab" data-page="combos" data-i18n="nav_combos">Combos</button>
+    <button class="tab" data-page="aliases" data-i18n="nav_aliases">Aliases</button>
+    <button class="tab" data-page="proxies" data-i18n="nav_proxies">Proxies &amp; Relay</button>
+    <button class="tab" data-page="costs" data-i18n="nav_costs">Costs &amp; Latency</button>
+    <button class="tab" data-page="usage" data-i18n="nav_usage">Usage</button>
   </nav>
   <div class="header-right">
-    <span id="endpoint" class="mono header-endpoint"></span>
-    <span id="open-auth-badge" class="badge warn" hidden title="No client or admin key is required. Keep this on loopback or a trusted network, or set server.api_keys / server.admin_keys.">Open — admin too</span>
+    <span id="endpoint" class="mono header-endpoint" dir="ltr"></span>
+    <span id="open-auth-badge" class="badge warn" hidden data-i18n="open_auth_badge" data-i18n-title="open_auth_title" title="No client or admin key is required. Keep this on loopback or a trusted network, or set server.api_keys / server.admin_keys.">Open — admin too</span>
     <span id="api-key-bar" class="api-key-bar" hidden>
-      <input id="api-key-input" type="password" placeholder="Admin API key" autocomplete="off" aria-label="Admin API key">
-      <button id="api-key-save" class="btn-primary font-xs">Unlock</button>
+      <input id="api-key-input" type="password" dir="ltr" data-i18n-placeholder="admin_key_placeholder" data-i18n-aria-label="admin_key_placeholder" placeholder="Admin API key" autocomplete="off" aria-label="Admin API key">
+      <button id="api-key-save" class="btn-primary font-xs" data-i18n="unlock">Unlock</button>
     </span>
     <span id="api-key-status" class="badge" hidden></span>
-    <button id="theme-toggle" class="btn-theme" title="Toggle Light / Dark mode" aria-label="Toggle theme">
+    <button id="lang-toggle" class="btn-lang" data-i18n-aria-label="lang_toggle_label" aria-label="Switch language">فارسی</button>
+    <button id="theme-toggle" class="btn-theme" data-i18n-title="theme_toggle_title" data-i18n-aria-label="theme_toggle_label" title="Toggle Light / Dark mode" aria-label="Toggle theme">
       <span class="theme-icon">☼</span>
     </button>
   </div>
@@ -45,245 +46,228 @@
   <!-- STATUS PAGE -->
   <section id="page-status" class="page">
     <div class="section-head">
-      <h2>System Status</h2>
-      <button class="btn-refresh" id="btn-refresh-status" title="Refresh metrics">⟳ Refresh</button>
+      <h2 data-i18n="status_title">System Status</h2>
+      <button class="btn-refresh" id="btn-refresh-status" data-i18n="refresh" data-i18n-title="refresh_metrics_title" title="Refresh metrics">⟳ Refresh</button>
     </div>
     <div class="cards">
       <div class="card">
-        <span class="label">Total Requests</span>
+        <span class="label" data-i18n="stat_total_requests">Total Requests</span>
         <span id="stat-requests" class="value">—</span>
       </div>
       <div class="card">
-        <span class="label">Succeeded</span>
+        <span class="label" data-i18n="stat_succeeded">Succeeded</span>
         <span id="stat-ok" class="value ok">—</span>
       </div>
       <div class="card">
-        <span class="label">Failed</span>
+        <span class="label" data-i18n="stat_failed">Failed</span>
         <span id="stat-fail" class="value err">—</span>
       </div>
       <div class="card">
-        <span class="label">Client Auth</span>
+        <span class="label" data-i18n="stat_client_auth">Client Auth</span>
         <span id="stat-auth" class="value">—</span>
       </div>
     </div>
 
-    <!-- USD Cost & Latency Card (p50/p95/p99) + Circuit Breakers -->
     <div class="token-counter-card cost-card">
       <div class="token-counter-header">
-        <span class="label-accent">USD Cost & Latency (p50/p95/p99)</span>
-        <span class="badge" id="circuit-summary-badge">Circuits: loading…</span>
+        <span class="label-accent" data-i18n="cost_latency_card">USD Cost &amp; Latency (p50/p95/p99)</span>
+        <span class="badge" id="circuit-summary-badge" data-i18n="circuits_loading">Circuits: loading…</span>
         <span class="badge warn" id="unpriced-badge" hidden></span>
       </div>
       <div class="cards">
         <div class="card">
-          <span class="label">Total Spend</span>
+          <span class="label" data-i18n="stat_total_spend">Total Spend</span>
           <span id="stat-total-spend" class="value ok">—</span>
         </div>
         <div class="card">
-          <span class="label">Average Latency</span>
+          <span class="label" data-i18n="stat_avg_latency">Average Latency</span>
           <span id="stat-avg-latency" class="value">—</span>
         </div>
         <div class="card">
-          <span class="label">p50 / p95 / p99 Latency</span>
+          <span class="label" data-i18n="stat_percentiles">p50 / p95 / p99 Latency</span>
           <span id="stat-percentiles" class="value font-sm">—</span>
         </div>
       </div>
     </div>
 
-    <!-- Live Token Counter Card separating reported vs estimated -->
     <div class="token-counter-card">
       <div class="token-counter-header">
-        <span class="label-accent">Live Token Accounting</span>
-        <span class="badge" id="token-ratio-badge">loading…</span>
+        <span class="label-accent" data-i18n="token_accounting">Live Token Accounting</span>
+        <span class="badge" id="token-ratio-badge" data-i18n="loading">loading…</span>
       </div>
       <div class="token-grid">
         <div class="token-col">
-          <span class="token-label">Recorded Tokens (incl. estimates &amp; cache hits)</span>
+          <span class="token-label" data-i18n="recorded_tokens">Recorded Tokens (incl. estimates &amp; cache hits)</span>
           <div class="token-stat">
-            <span class="token-sub">Prompt: <b id="stat-tokens-prompt">—</b></span>
-            <span class="token-sub">Completion: <b id="stat-tokens-completion">—</b></span>
+            <span class="token-sub"><span data-i18n="prompt_label">Prompt:</span> <b id="stat-tokens-prompt">—</b></span>
+            <span class="token-sub"><span data-i18n="completion_label">Completion:</span> <b id="stat-tokens-completion">—</b></span>
           </div>
           <div class="token-stat">
-            <span class="token-sub">Prompt cache (of prompt): read <b id="stat-tokens-cache-read">—</b> · created <b id="stat-tokens-cache-creation">—</b></span>
+            <span class="token-sub"><span data-i18n="prompt_cache_label">Prompt cache (of prompt): read</span> <b id="stat-tokens-cache-read">—</b> · <span data-i18n="cache_created_label">created</span> <b id="stat-tokens-cache-creation">—</b></span>
           </div>
-          <span class="token-total" id="stat-tokens-reported-total">loading…</span>
+          <span class="token-total" id="stat-tokens-reported-total" data-i18n="loading">loading…</span>
         </div>
         <div class="token-divider"></div>
         <div class="token-col estimated-col">
-          <span class="token-label">Router-Estimated Tokens</span>
+          <span class="token-label" data-i18n="estimated_tokens">Router-Estimated Tokens</span>
           <div class="token-stat">
-            <span class="token-sub">Requests with ~estimate: <b id="stat-estimated-rows">—</b></span>
+            <span class="token-sub"><span data-i18n="estimated_rows_label">Requests with ~estimate:</span> <b id="stat-estimated-rows">—</b></span>
           </div>
-          <span class="token-hint" id="stat-estimated-hint">Estimated rows are included in the recorded totals at left; they are not provider-reported.</span>
+          <span class="token-hint" id="stat-estimated-hint" data-i18n="estimated_hint">Estimated rows are included in the recorded totals at left; they are not provider-reported.</span>
         </div>
       </div>
     </div>
 
-    <!-- LRU Prompt Cache metrics -->
     <div class="token-counter-card cache-card">
       <div class="token-counter-header">
-        <span class="label-accent">LRU Prompt & Stream Cache</span>
-        <span class="badge" id="cache-badge">loading…</span>
+        <span class="label-accent" data-i18n="cache_card">LRU Prompt &amp; Stream Cache</span>
+        <span class="badge" id="cache-badge" data-i18n="loading">loading…</span>
       </div>
       <div class="cards">
         <div class="card">
-          <span class="label">Cache Hit Rate</span>
+          <span class="label" data-i18n="cache_hit_rate">Cache Hit Rate</span>
           <span id="stat-cache-rate" class="value ok">—</span>
         </div>
         <div class="card">
-          <span class="label">Cached Prompts & Streams</span>
+          <span class="label" data-i18n="cached_count">Cached Prompts &amp; Streams</span>
           <span id="stat-cache-count" class="value">—</span>
         </div>
         <div class="card">
-          <span class="label">Memory Used</span>
+          <span class="label" data-i18n="memory_used">Memory Used</span>
           <span id="stat-cache-mem" class="value">—</span>
         </div>
       </div>
     </div>
 
-    <!-- Provider quota & health cards (wave 28): quota is the
-         lowest provider-reported remaining among reporting
-         models (never summed across models/keys); measured is
-         trailing-24h recorded outcomes. Unknown is stated as
-         unknown, never as zero. -->
     <div class="section-head" style="margin-top: 28px;">
-      <h2>Provider Quota &amp; Health</h2>
-      <span class="badge" id="quota-note">loading…</span>
+      <h2 data-i18n="quota_health_title">Provider Quota &amp; Health</h2>
+      <span class="badge" id="quota-note" data-i18n="loading">loading…</span>
     </div>
-    <p class="section-desc" id="quota-basis">
+    <p class="section-desc" id="quota-basis" data-i18n="quota_basis">
       Quota shows the lowest remaining reported by any model of the provider — reported figures are never summed across models or keys, and no headers seen means unknown, not zero. Measured success is trailing-24h recorded outcomes; the configured RPM is the router&rsquo;s own cap, separate from provider quota.
     </p>
     <div id="daily-budget-strip" class="budget-strip" hidden></div>
     <div id="quota-grid" class="quota-grid"></div>
 
-    <!-- Live Roles Assignment Banner Preview -->
     <div class="section-head" style="margin-top: 28px;">
-      <h2>Active Orchestration Roles</h2>
-      <a href="#assignment" class="tab-link" data-page="assignment">Full View →</a>
+      <h2 data-i18n="roles_preview_title">Active Orchestration Roles</h2>
+      <a href="#assignment" class="tab-link" data-page="assignment" data-i18n="full_view">Full View →</a>
     </div>
     <div id="roles-preview-grid" class="roles-grid mini-roles"></div>
   </section>
 
-  <!-- ROLES / ASSIGNMENT PAGE -->
   <!-- CONNECT PAGE -->
   <section id="page-connect" class="page" hidden>
     <div class="section-head">
-      <h2>Connect a Tool</h2>
-      <button class="btn-refresh" id="btn-refresh-connect" title="Refresh snippets">⟳ Refresh</button>
+      <h2 data-i18n="connect_title">Connect a Tool</h2>
+      <button class="btn-refresh" id="btn-refresh-connect" data-i18n="refresh" data-i18n-title="refresh_snippets_title" title="Refresh snippets">⟳ Refresh</button>
     </div>
     <p class="section-desc">
-      Ready-to-paste connection snippets for this Router, rendered by the server
-      (same text as <code>vibe-router env &lt;tool&gt;</code>). Keys are referenced
-      by environment-variable name or placeholder — a literal key is never shown.
+      <span data-i18n="connect_desc_before">Ready-to-paste connection snippets for this Router, rendered by the server (same text as</span>
+      <code dir="ltr">vibe-router env &lt;tool&gt;</code><span data-i18n="connect_desc_after">). Keys are referenced by environment-variable name or placeholder — a literal key is never shown.</span>
     </p>
     <p class="muted" id="connect-note" hidden></p>
     <div id="connect-list" class="connect-list"></div>
   </section>
 
+  <!-- ROLES / ASSIGNMENT PAGE -->
   <section id="page-assignment" class="page" hidden>
     <div class="section-head">
-      <h2>Vibe Assembly Role Assignments</h2>
+      <h2 data-i18n="assignment_title">Vibe Assembly Role Assignments</h2>
       <div class="head-actions">
         <span id="assignment-refreshed" class="mono muted font-xs"></span>
-        <span id="assignment-offline-badge" class="badge">Loading…</span>
+        <span id="assignment-offline-badge" class="badge" data-i18n="loading_cap">Loading…</span>
       </div>
     </div>
     <p class="section-desc">
-      Live allocation served on <code>GET /v1/assignment</code>. Matches orchestration tickets to assigned models; a role reads “ready (untested)” until a successful request has actually been observed on its route.
+      <span data-i18n="assignment_desc_before">Live allocation served on</span>
+      <code dir="ltr">GET /v1/assignment</code><span data-i18n="assignment_desc_after">. Matches orchestration tickets to assigned models; a role reads “ready (untested)” until a successful request has actually been observed on its route.</span>
     </p>
-
     <div class="roles-grid" id="roles-full-grid"></div>
   </section>
 
   <!-- PROVIDERS PAGE -->
   <section id="page-providers" class="page" hidden>
     <div class="section-head">
-      <h2>Providers</h2>
-      <span class="badge" id="providers-count">loading…</span>
+      <h2 data-i18n="providers_title">Providers</h2>
+      <span class="badge" id="providers-count" data-i18n="loading">loading…</span>
     </div>
     <table>
       <thead>
         <tr>
-          <th>Provider ID</th>
-          <th>Base URL</th>
-          <th>Models</th>
-          <th>Origin</th>
-          <th class="health">Health & Circuit</th>
+          <th data-i18n="th_provider_id">Provider ID</th>
+          <th data-i18n="th_base_url">Base URL</th>
+          <th data-i18n="th_models">Models</th>
+          <th data-i18n="th_origin">Origin</th>
+          <th class="health" data-i18n="th_health_circuit">Health &amp; Circuit</th>
         </tr>
       </thead>
       <tbody id="provider-rows"></tbody>
     </table>
     <p id="provider-note" class="muted" hidden>
-      No providers configured. Define providers in <code>vibe-router.toml</code> or add them via <code>POST /api/providers</code>.
+      <span data-i18n="no_providers_before">No providers configured. Define providers in</span>
+      <code dir="ltr">vibe-router.toml</code>
+      <span data-i18n="no_providers_mid">or add them via</span>
+      <code dir="ltr">POST /api/providers</code><span data-i18n="period">.</span>
     </p>
   </section>
 
-  <!-- FREE TIERS PAGE: catalog-stated free quota only.
-       Unknown is stated as unknown; identical stated limit
-       sets are shown once, never multiplied by model count;
-       totals sum stated-only estimates with the unknown
-       provider count beside them. -->
+  <!-- FREE TIERS PAGE -->
   <section id="page-free-tiers" class="page" hidden>
     <div class="section-head">
-      <h2>Free Tiers — Stated Quota</h2>
-      <button class="btn-refresh" id="btn-refresh-free-tiers" title="Refresh stated limits">⟳ Refresh</button>
+      <h2 data-i18n="free_tiers_title">Free Tiers — Stated Quota</h2>
+      <button class="btn-refresh" id="btn-refresh-free-tiers" data-i18n="refresh" data-i18n-title="refresh_limits_title" title="Refresh stated limits">⟳ Refresh</button>
     </div>
     <p class="section-desc">
-      Documented free quota from catalog-stated limits only. A dimension no source stated is
-      <b>unknown / not stated</b> — never unlimited and never zero. Identical stated limits across a
-      provider&rsquo;s models are shown once and never multiplied by model count (the catalog does not
-      say whether quota is shared per account or per model). Monthly estimates come only from stated
-      daily limits (×30 days) and/or stated monthly limits; totals sum stated-only estimates and name
-      how many providers have no stated estimate.
+      <span data-i18n="free_tiers_desc_before">Documented free quota from catalog-stated limits only. A dimension no source stated is</span>
+      <b data-i18n="unknown_not_stated">unknown / not stated</b><span data-i18n="free_tiers_desc_after"> — never unlimited and never zero. Identical stated limits across a provider&rsquo;s models are shown once and never multiplied by model count (the catalog does not say whether quota is shared per account or per model). Monthly estimates come only from stated daily limits (×30 days) and/or stated monthly limits; totals sum stated-only estimates and name how many providers have no stated estimate.</span>
     </p>
     <div id="free-tiers-totals" class="budget-strip" hidden></div>
-    <p id="free-tiers-note" class="muted">loading…</p>
+    <p id="free-tiers-note" class="muted" data-i18n="loading">loading…</p>
     <div id="free-tiers-grid" class="quota-grid"></div>
   </section>
 
   <!-- COMBOS PAGE -->
   <section id="page-combos" class="page" hidden>
     <div class="section-head">
-      <h2>Fallback Combos</h2>
-      <span class="badge" id="combos-count">loading…</span>
+      <h2 data-i18n="combos_title">Fallback Combos</h2>
+      <span class="badge" id="combos-count" data-i18n="loading">loading…</span>
     </div>
     <div id="combo-list"></div>
     <p id="combo-note" class="muted" hidden></p>
 
-    <!-- Quick Combo Editor & Tester -->
     <div class="editor-grid">
       <details id="combo-editor" class="editor-box" open>
-        <summary><b>+ Create / Update Combo</b></summary>
+        <summary><b data-i18n="combo_editor_title">+ Create / Update Combo</b></summary>
         <div class="form-body">
-          <label>Combo Name
-            <input id="combo-name" placeholder="e.g. fast-coder or VIBE_ROUTER_Sonnet">
+          <label><span data-i18n="combo_name_label">Combo Name</span>
+            <input id="combo-name" dir="auto" data-i18n-placeholder="combo_name_placeholder" placeholder="e.g. fast-coder or VIBE_ROUTER_Sonnet">
           </label>
-          <label>Description (optional)
-            <input id="combo-desc" placeholder="Primary model then cheap fallback">
+          <label><span data-i18n="combo_desc_label">Description (optional)</span>
+            <input id="combo-desc" dir="auto" data-i18n-placeholder="combo_desc_placeholder" placeholder="Primary model then cheap fallback">
           </label>
-          <label>Fallback Chain (comma-separated <code>provider/model</code>)
-            <input id="combo-models" type="text" list="model-list" placeholder="groq/llama-3.3-70b-versatile, ollama/llama3.2">
+          <label><span data-i18n="combo_chain_label">Fallback Chain (comma-separated</span> <code dir="ltr">provider/model</code><span data-i18n="close_paren">)</span>
+            <input id="combo-models" type="text" dir="ltr" list="model-list" placeholder="groq/llama-3.3-70b-versatile, ollama/llama3.2">
           </label>
           <datalist id="model-list"></datalist>
-          <button id="combo-save" class="btn-primary">Save Combo</button>
+          <button id="combo-save" class="btn-primary" data-i18n="save_combo">Save Combo</button>
           <span id="combo-message" class="msg-inline"></span>
         </div>
       </details>
 
-      <!-- Interactive Playground Tester -->
       <div class="tester-box">
-        <h3>Interactive Model / Combo Tester</h3>
-        <label>Target Model, Combo, or Alias
-          <input id="test-model" placeholder="gpt-4o, fast-cheap, or groq/llama-3.3-70b-versatile">
+        <h3 data-i18n="tester_title">Interactive Model / Combo Tester</h3>
+        <label><span data-i18n="tester_target_label">Target Model, Combo, or Alias</span>
+          <input id="test-model" dir="ltr" placeholder="gpt-4o, fast-cheap, or groq/llama-3.3-70b-versatile">
         </label>
-        <label>Prompt
-          <input id="test-prompt" value="Say 'Vibe Router active' in 5 words.">
+        <label><span data-i18n="tester_prompt_label">Prompt</span>
+          <input id="test-prompt" dir="auto" value="Say 'Vibe Router active' in 5 words.">
         </label>
         <div class="tester-actions">
-          <button id="btn-run-test" class="btn-primary">Test Request</button>
+          <button id="btn-run-test" class="btn-primary" data-i18n="test_request">Test Request</button>
           <span id="test-status" class="mono muted font-xs"></span>
         </div>
-        <div id="test-output-box" class="test-output mono" hidden></div>
+        <div id="test-output-box" class="test-output mono" dir="auto" hidden></div>
       </div>
     </div>
   </section>
@@ -291,34 +275,35 @@
   <!-- VIRTUAL ALIASES PAGE -->
   <section id="page-aliases" class="page" hidden>
     <div class="section-head">
-      <h2>Virtual Model Aliases</h2>
-      <span class="badge" id="aliases-count">loading…</span>
+      <h2 data-i18n="aliases_title">Virtual Model Aliases</h2>
+      <span class="badge" id="aliases-count" data-i18n="loading">loading…</span>
     </div>
     <p class="section-desc">
-      Transparently map any client model name (e.g. <code>gpt-4o</code>, <code>claude-3-7-sonnet</code>) to underlying combos, fallback chains, or specific models before dispatch.
+      <span data-i18n="aliases_desc_before">Transparently map any client model name (e.g.</span>
+      <code dir="ltr">gpt-4o</code><span data-i18n="comma_space">, </span><code dir="ltr">claude-3-7-sonnet</code><span data-i18n="aliases_desc_after">) to underlying combos, fallback chains, or specific models before dispatch.</span>
     </p>
     <table>
       <thead>
         <tr>
-          <th>Virtual Alias</th>
-          <th>Target Destination</th>
-          <th class="right">Action</th>
+          <th data-i18n="th_virtual_alias">Virtual Alias</th>
+          <th data-i18n="th_target">Target Destination</th>
+          <th class="right" data-i18n="th_action">Action</th>
         </tr>
       </thead>
       <tbody id="alias-rows"></tbody>
     </table>
-    <p id="alias-note" class="muted" hidden>No virtual aliases configured yet.</p>
+    <p id="alias-note" class="muted" hidden data-i18n="no_aliases">No virtual aliases configured yet.</p>
 
     <div class="editor-box" style="margin-top: 24px;">
-      <h3>+ Register / Update Virtual Alias</h3>
+      <h3 data-i18n="alias_editor_title">+ Register / Update Virtual Alias</h3>
       <div class="form-body">
-        <label>Alias Name
-          <input id="alias-name" placeholder="e.g. gpt-4o or claude-3-7-sonnet">
+        <label><span data-i18n="alias_name_label">Alias Name</span>
+          <input id="alias-name" dir="ltr" data-i18n-placeholder="alias_name_placeholder" placeholder="e.g. gpt-4o or claude-3-7-sonnet">
         </label>
-        <label>Target Destination (Combo or Provider/Model)
-          <input id="alias-target" placeholder="e.g. fast-chain or groq/llama-3.3-70b-versatile">
+        <label><span data-i18n="alias_target_label">Target Destination (Combo or Provider/Model)</span>
+          <input id="alias-target" dir="ltr" data-i18n-placeholder="alias_target_placeholder" placeholder="e.g. fast-chain or groq/llama-3.3-70b-versatile">
         </label>
-        <button id="alias-save" class="btn-primary">Save Alias</button>
+        <button id="alias-save" class="btn-primary" data-i18n="save_alias">Save Alias</button>
         <span id="alias-message" class="msg-inline"></span>
       </div>
     </div>
@@ -327,20 +312,20 @@
   <!-- PROXIES & CF WORKER RELAY PAGE -->
   <section id="page-proxies" class="page" hidden>
     <div class="section-head">
-      <h2>Smart Proxies & Cloudflare Worker Relay</h2>
-      <span class="badge" id="proxies-count">loading…</span>
+      <h2 data-i18n="proxies_title">Smart Proxies &amp; Cloudflare Worker Relay</h2>
+      <span class="badge" id="proxies-count" data-i18n="loading">loading…</span>
     </div>
     <p class="section-desc">
-      Reduces account/IP churn via deterministic sticky IP affinity (no guarantee against upstream bans): <code>proxy_index = fnv1a(api_key) % matching_pool.len()</code>. Each key consistently routes through the same proxy instance.
+      <span data-i18n="proxies_desc_before">Reduces account/IP churn via deterministic sticky IP affinity (no guarantee against upstream bans):</span>
+      <code dir="ltr">proxy_index = fnv1a(api_key) % matching_pool.len()</code><span data-i18n="proxies_desc_after">. Each key consistently routes through the same proxy instance.</span>
     </p>
 
-    <!-- Cloudflare Worker Relay Script Quick Deployment -->
     <div class="token-counter-card" style="margin-bottom: 24px;">
       <div class="token-counter-header">
-        <span class="label-accent">Cloudflare Worker Reverse-Proxy Relay</span>
-        <button id="btn-copy-worker-script" class="btn-primary font-xs">📋 Copy Cloudflare Worker Script</button>
+        <span class="label-accent" data-i18n="relay_title">Cloudflare Worker Reverse-Proxy Relay</span>
+        <button id="btn-copy-worker-script" class="btn-primary font-xs" data-i18n="copy_worker_script">📋 Copy Cloudflare Worker Script</button>
       </div>
-      <p class="font-xs muted" style="margin-top: 8px;">
+      <p class="font-xs muted" style="margin-top: 8px;" data-i18n="relay_desc">
         Zero-dependency, edge-deployed relay that forwards streaming SSE and custom upstream targets cleanly without leaking server IPs.
       </p>
     </div>
@@ -348,35 +333,35 @@
     <table>
       <thead>
         <tr>
-          <th>Proxy ID</th>
-          <th>Tier Tag</th>
-          <th>URL</th>
-          <th>Status</th>
-          <th class="right">Action</th>
+          <th data-i18n="th_proxy_id">Proxy ID</th>
+          <th data-i18n="th_tier_tag">Tier Tag</th>
+          <th data-i18n="th_url">URL</th>
+          <th data-i18n="th_status">Status</th>
+          <th class="right" data-i18n="th_action">Action</th>
         </tr>
       </thead>
       <tbody id="proxy-rows"></tbody>
     </table>
-    <p id="proxy-note" class="muted" hidden>No tagged proxies registered yet.</p>
+    <p id="proxy-note" class="muted" hidden data-i18n="no_proxies">No tagged proxies registered yet.</p>
 
     <div class="editor-box" style="margin-top: 24px;">
-      <h3>+ Register Tagged Proxy</h3>
+      <h3 data-i18n="proxy_editor_title">+ Register Tagged Proxy</h3>
       <div class="form-body">
-        <label>Proxy URL
-          <input id="proxy-url" placeholder="https://your-worker.subdomain.workers.dev">
+        <label><span data-i18n="proxy_url_label">Proxy URL</span>
+          <input id="proxy-url" dir="ltr" placeholder="https://your-worker.subdomain.workers.dev">
         </label>
-        <label>Tier Tag
+        <label><span data-i18n="proxy_tag_label">Tier Tag</span>
           <select id="proxy-tag">
-            <option value="cf-worker">cf-worker (Cloudflare Worker Edge)</option>
-            <option value="datacenter">datacenter (Dedicated DC Proxy)</option>
-            <option value="residential">residential (High-trust Residential IP)</option>
-            <option value="direct">direct (Direct Egress)</option>
+            <option value="cf-worker" data-i18n="proxy_tag_cf">cf-worker (Cloudflare Worker Edge)</option>
+            <option value="datacenter" data-i18n="proxy_tag_dc">datacenter (Dedicated DC Proxy)</option>
+            <option value="residential" data-i18n="proxy_tag_res">residential (High-trust Residential IP)</option>
+            <option value="direct" data-i18n="proxy_tag_direct">direct (Direct Egress)</option>
           </select>
         </label>
-        <label>Custom ID (optional)
-          <input id="proxy-id" placeholder="e.g. cf-edge-01">
+        <label><span data-i18n="proxy_id_label">Custom ID (optional)</span>
+          <input id="proxy-id" dir="ltr" data-i18n-placeholder="proxy_id_placeholder" placeholder="e.g. cf-edge-01">
         </label>
-        <button id="proxy-save" class="btn-primary">Add Proxy</button>
+        <button id="proxy-save" class="btn-primary" data-i18n="add_proxy">Add Proxy</button>
         <span id="proxy-message" class="msg-inline"></span>
       </div>
     </div>
@@ -385,57 +370,57 @@
   <!-- COSTS & LATENCY PAGE -->
   <section id="page-costs" class="page" hidden>
     <div class="section-head">
-      <h2>USD Cost & Latency Metrics</h2>
-      <button class="btn-refresh" id="btn-refresh-costs" title="Refresh metrics">⟳ Refresh</button>
+      <h2 data-i18n="costs_title">USD Cost &amp; Latency Metrics</h2>
+      <button class="btn-refresh" id="btn-refresh-costs" data-i18n="refresh" data-i18n-title="refresh_metrics_title" title="Refresh metrics">⟳ Refresh</button>
     </div>
     <div class="cards" style="margin-bottom: 24px;">
       <div class="card">
-        <span class="label">Total Spend (USD)</span>
+        <span class="label" data-i18n="costs_total_spend">Total Spend (USD)</span>
         <span id="costs-total-spend" class="value ok">—</span>
       </div>
       <div class="card">
-        <span class="label">Average Latency</span>
+        <span class="label" data-i18n="stat_avg_latency">Average Latency</span>
         <span id="costs-avg-lat" class="value">—</span>
       </div>
       <div class="card">
-        <span class="label">p50 Latency</span>
+        <span class="label" data-i18n="costs_p50">p50 Latency</span>
         <span id="costs-p50" class="value">—</span>
       </div>
       <div class="card">
-        <span class="label">p95 / p99 Latency</span>
+        <span class="label" data-i18n="costs_p95_p99">p95 / p99 Latency</span>
         <span id="costs-p95-p99" class="value font-sm">—</span>
       </div>
     </div>
 
     <p class="muted" id="costs-unpriced-note" hidden></p>
-    <p class="muted">Cache read/creation tokens are subsets of prompt tokens, priced at cache rates — not additional tokens.</p>
-    <h3>Spend by Provider</h3>
+    <p class="muted" data-i18n="costs_cache_note">Cache read/creation tokens are subsets of prompt tokens, priced at cache rates — not additional tokens.</p>
+    <h3 data-i18n="spend_by_provider">Spend by Provider</h3>
     <table style="margin-bottom: 28px;">
       <thead>
         <tr>
-          <th>Provider</th>
-          <th>Successful requests</th>
-          <th>Prompt Tokens</th>
-          <th>Cache Read Tokens</th>
-          <th>Cache Creation Tokens</th>
-          <th>Completion Tokens</th>
-          <th class="right">Cost (USD)</th>
+          <th data-i18n="th_provider">Provider</th>
+          <th data-i18n="th_successful_requests">Successful requests</th>
+          <th data-i18n="th_prompt_tokens">Prompt Tokens</th>
+          <th data-i18n="th_cache_read_tokens">Cache Read Tokens</th>
+          <th data-i18n="th_cache_creation_tokens">Cache Creation Tokens</th>
+          <th data-i18n="th_completion_tokens">Completion Tokens</th>
+          <th class="right" data-i18n="th_cost_usd">Cost (USD)</th>
         </tr>
       </thead>
       <tbody id="costs-provider-rows"></tbody>
     </table>
 
-    <h3>Spend by Model</h3>
+    <h3 data-i18n="spend_by_model">Spend by Model</h3>
     <table>
       <thead>
         <tr>
-          <th>Model</th>
-          <th>Successful requests</th>
-          <th>Prompt Tokens</th>
-          <th>Cache Read Tokens</th>
-          <th>Cache Creation Tokens</th>
-          <th>Completion Tokens</th>
-          <th class="right">Cost (USD)</th>
+          <th data-i18n="th_model">Model</th>
+          <th data-i18n="th_successful_requests">Successful requests</th>
+          <th data-i18n="th_prompt_tokens">Prompt Tokens</th>
+          <th data-i18n="th_cache_read_tokens">Cache Read Tokens</th>
+          <th data-i18n="th_cache_creation_tokens">Cache Creation Tokens</th>
+          <th data-i18n="th_completion_tokens">Completion Tokens</th>
+          <th class="right" data-i18n="th_cost_usd">Cost (USD)</th>
         </tr>
       </thead>
       <tbody id="costs-model-rows"></tbody>
@@ -445,23 +430,23 @@
   <!-- USAGE PAGE -->
   <section id="page-usage" class="page" hidden>
     <div class="section-head">
-      <h2>Recent Request Log</h2>
-      <span class="badge font-xs">Newest 50 requests</span>
+      <h2 data-i18n="usage_title">Recent Request Log</h2>
+      <span class="badge font-xs" data-i18n="usage_newest">Newest 50 requests</span>
     </div>
     <table>
       <thead>
         <tr>
-          <th>Time</th>
-          <th>Requested Model</th>
-          <th>Served By</th>
-          <th>Status</th>
-          <th class="right">Tokens (Prompt / Comp)</th>
-          <th class="right">Latency</th>
+          <th data-i18n="th_time">Time</th>
+          <th data-i18n="th_requested_model">Requested Model</th>
+          <th data-i18n="th_served_by">Served By</th>
+          <th data-i18n="th_status">Status</th>
+          <th class="right" data-i18n="th_tokens_pc">Tokens (Prompt / Comp)</th>
+          <th class="right" data-i18n="th_latency">Latency</th>
         </tr>
       </thead>
       <tbody id="usage-rows"></tbody>
     </table>
-    <p id="usage-note" class="muted" hidden>No requests recorded yet.</p>
+    <p id="usage-note" class="muted" hidden data-i18n="no_requests">No requests recorded yet.</p>
   </section>
 </main>
 

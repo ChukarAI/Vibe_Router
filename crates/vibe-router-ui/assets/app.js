@@ -65,6 +65,869 @@ function safeStorageRemove(area, key) {
   }
 }
 
+// ---------------------------------------------------------------- I18N
+//
+// Persian/English for the whole dashboard. Every user-visible
+// string goes through t() (dynamic) or a data-i18n attribute
+// (static markup); the English text in index.html is only the
+// pre-script fallback. A missing key falls back to English and
+// logs — it never renders the key name. The Rust tests assert
+// both dictionaries carry identical key sets and that every
+// data-i18n / t("…") key exists in both. Server-provided text
+// (tool snippets, warnings, ids, URLs) is shown as served and
+// bidi-isolated where it sits inside a translated sentence.
+
+const LANG_KEY = "vibe_router_lang";
+let lang = "en";
+
+const I18N_EN = {
+  nav_status: "Status",
+  nav_connect: "Connect",
+  nav_roles: "Roles",
+  nav_providers: "Providers",
+  nav_free_tiers: "Free Tiers",
+  nav_combos: "Combos",
+  nav_aliases: "Aliases",
+  nav_proxies: "Proxies & Relay",
+  nav_costs: "Costs & Latency",
+  nav_usage: "Usage",
+  open_auth_badge: "Open — admin too",
+  open_auth_title: "No client or admin key is required. Keep this on loopback or a trusted network, or set server.api_keys / server.admin_keys.",
+  admin_key_placeholder: "Admin API key",
+  unlock: "Unlock",
+  lang_toggle_label: "Switch language",
+  theme_toggle_title: "Toggle Light / Dark mode",
+  theme_toggle_label: "Toggle theme",
+  refresh: "⟳ Refresh",
+  refresh_metrics_title: "Refresh metrics",
+  refresh_snippets_title: "Refresh snippets",
+  refresh_limits_title: "Refresh stated limits",
+  loading: "loading…",
+  loading_cap: "Loading…",
+  status_title: "System Status",
+  stat_total_requests: "Total Requests",
+  stat_succeeded: "Succeeded",
+  stat_failed: "Failed",
+  stat_client_auth: "Client Auth",
+  cost_latency_card: "USD Cost & Latency (p50/p95/p99)",
+  circuits_loading: "Circuits: loading…",
+  stat_total_spend: "Total Spend",
+  stat_avg_latency: "Average Latency",
+  stat_percentiles: "p50 / p95 / p99 Latency",
+  token_accounting: "Live Token Accounting",
+  recorded_tokens: "Recorded Tokens (incl. estimates & cache hits)",
+  prompt_label: "Prompt:",
+  completion_label: "Completion:",
+  prompt_cache_label: "Prompt cache (of prompt): read",
+  cache_created_label: "created",
+  estimated_tokens: "Router-Estimated Tokens",
+  estimated_rows_label: "Requests with ~estimate:",
+  estimated_hint: "Estimated rows are included in the recorded totals at left; they are not provider-reported.",
+  cache_card: "LRU Prompt & Stream Cache",
+  cache_hit_rate: "Cache Hit Rate",
+  cached_count: "Cached Prompts & Streams",
+  memory_used: "Memory Used",
+  quota_health_title: "Provider Quota & Health",
+  quota_basis: "Quota shows the lowest remaining reported by any model of the provider — reported figures are never summed across models or keys, and no headers seen means unknown, not zero. Measured success is trailing-24h recorded outcomes; the configured RPM is the router’s own cap, separate from provider quota.",
+  roles_preview_title: "Active Orchestration Roles",
+  full_view: "Full View →",
+  connect_title: "Connect a Tool",
+  connect_desc_before: "Ready-to-paste connection snippets for this Router, rendered by the server (same text as",
+  connect_desc_after: "). Keys are referenced by environment-variable name or placeholder — a literal key is never shown.",
+  assignment_title: "Vibe Assembly Role Assignments",
+  assignment_desc_before: "Live allocation served on",
+  assignment_desc_after: ". Matches orchestration tickets to assigned models; a role reads “ready (untested)” until a successful request has actually been observed on its route.",
+  providers_title: "Providers",
+  th_provider_id: "Provider ID",
+  th_base_url: "Base URL",
+  th_models: "Models",
+  th_origin: "Origin",
+  th_health_circuit: "Health & Circuit",
+  no_providers_before: "No providers configured. Define providers in",
+  no_providers_mid: "or add them via",
+  period: ".",
+  no_providers_full: "No providers configured. Define providers in vibe-router.toml or add them via POST /api/providers.",
+  free_tiers_title: "Free Tiers — Stated Quota",
+  free_tiers_desc_before: "Documented free quota from catalog-stated limits only. A dimension no source stated is",
+  unknown_not_stated: "unknown / not stated",
+  free_tiers_desc_after: " — never unlimited and never zero. Identical stated limits across a provider’s models are shown once and never multiplied by model count (the catalog does not say whether quota is shared per account or per model). Monthly estimates come only from stated daily limits (×30 days) and/or stated monthly limits; totals sum stated-only estimates and name how many providers have no stated estimate.",
+  combos_title: "Fallback Combos",
+  combo_editor_title: "+ Create / Update Combo",
+  combo_name_label: "Combo Name",
+  combo_name_placeholder: "e.g. fast-coder or VIBE_ROUTER_Sonnet",
+  combo_desc_label: "Description (optional)",
+  combo_desc_placeholder: "Primary model then cheap fallback",
+  combo_chain_label: "Fallback Chain (comma-separated",
+  close_paren: ")",
+  save_combo: "Save Combo",
+  tester_title: "Interactive Model / Combo Tester",
+  tester_target_label: "Target Model, Combo, or Alias",
+  tester_prompt_label: "Prompt",
+  test_request: "Test Request",
+  aliases_title: "Virtual Model Aliases",
+  aliases_desc_before: "Transparently map any client model name (e.g.",
+  comma_space: ", ",
+  aliases_desc_after: ") to underlying combos, fallback chains, or specific models before dispatch.",
+  th_virtual_alias: "Virtual Alias",
+  th_target: "Target Destination",
+  th_action: "Action",
+  no_aliases: "No virtual aliases configured yet.",
+  alias_editor_title: "+ Register / Update Virtual Alias",
+  alias_name_label: "Alias Name",
+  alias_name_placeholder: "e.g. gpt-4o or claude-3-7-sonnet",
+  alias_target_label: "Target Destination (Combo or Provider/Model)",
+  alias_target_placeholder: "e.g. fast-chain or groq/llama-3.3-70b-versatile",
+  save_alias: "Save Alias",
+  proxies_title: "Smart Proxies & Cloudflare Worker Relay",
+  proxies_desc_before: "Reduces account/IP churn via deterministic sticky IP affinity (no guarantee against upstream bans):",
+  proxies_desc_after: ". Each key consistently routes through the same proxy instance.",
+  relay_title: "Cloudflare Worker Reverse-Proxy Relay",
+  copy_worker_script: "📋 Copy Cloudflare Worker Script",
+  relay_desc: "Zero-dependency, edge-deployed relay that forwards streaming SSE and custom upstream targets cleanly without leaking server IPs.",
+  th_proxy_id: "Proxy ID",
+  th_tier_tag: "Tier Tag",
+  th_url: "URL",
+  th_status: "Status",
+  no_proxies: "No tagged proxies registered yet.",
+  proxy_editor_title: "+ Register Tagged Proxy",
+  proxy_url_label: "Proxy URL",
+  proxy_tag_label: "Tier Tag",
+  proxy_tag_cf: "cf-worker (Cloudflare Worker Edge)",
+  proxy_tag_dc: "datacenter (Dedicated DC Proxy)",
+  proxy_tag_res: "residential (High-trust Residential IP)",
+  proxy_tag_direct: "direct (Direct Egress)",
+  proxy_id_label: "Custom ID (optional)",
+  proxy_id_placeholder: "e.g. cf-edge-01",
+  add_proxy: "Add Proxy",
+  costs_title: "USD Cost & Latency Metrics",
+  costs_total_spend: "Total Spend (USD)",
+  costs_p50: "p50 Latency",
+  costs_p95_p99: "p95 / p99 Latency",
+  costs_cache_note: "Cache read/creation tokens are subsets of prompt tokens, priced at cache rates — not additional tokens.",
+  spend_by_provider: "Spend by Provider",
+  spend_by_model: "Spend by Model",
+  th_provider: "Provider",
+  th_model: "Model",
+  th_successful_requests: "Successful requests",
+  th_prompt_tokens: "Prompt Tokens",
+  th_cache_read_tokens: "Cache Read Tokens",
+  th_cache_creation_tokens: "Cache Creation Tokens",
+  th_completion_tokens: "Completion Tokens",
+  th_cost_usd: "Cost (USD)",
+  usage_title: "Recent Request Log",
+  usage_newest: "Newest 50 requests",
+  th_time: "Time",
+  th_requested_model: "Requested Model",
+  th_served_by: "Served By",
+  th_tokens_pc: "Tokens (Prompt / Comp)",
+  th_latency: "Latency",
+  no_requests: "No requests recorded yet.",
+  locked: "Locked",
+  unlocked: "Unlocked",
+  auth_required_error: "Authentication required — enter the admin API key.",
+  api_key_required: "API Key Required",
+  open: "Open",
+  total_recorded: "{n} total recorded",
+  n_requests: "{n} requests",
+  pct_estimated: "{n}% estimated",
+  unpriced_requests: "{n} unpriced requests — spend understated",
+  unavailable: "unavailable",
+  costs_unavailable: "costs unavailable",
+  circuits_unavailable: "Circuits unavailable",
+  circuits_no_data: "Circuits: no data yet",
+  circuits_open: "{n} Circuit(s) OPEN",
+  circuits_half_open: "{n} Circuit(s) HALF-OPEN (probing)",
+  circuits_degraded: "{n} Circuit(s) degraded (recent failures)",
+  circuits_unknown: "Circuits: state unknown",
+  circuits_healthy: "Circuits Healthy",
+  no_cache_traffic: "no cache traffic yet",
+  cache_hits_misses: "{hits} hits / {misses} misses",
+  status_unavailable_stale: "Status unavailable (stale)",
+  unavailable_stale: "unavailable (stale)",
+  dur_s: "{n}s",
+  dur_m: "{n}m",
+  dur_ms: "{m}m {s}s",
+  dur_h: "{n}h",
+  dur_hm: "{h}h {m}m",
+  due: "due",
+  daily_budget: "Daily budget",
+  budget_unknown: " · cap {cap} · spend unknown — no cached total yet (not $0)",
+  budget_spent: " · {spent} spent of {cap} cap · {remaining} remaining",
+  budget_remaining_title: "Daily budget remaining",
+  budget_resets: "resets in {when} (UTC midnight)",
+  budget_as_of: "spend as of {age} ago",
+  disabled: "disabled",
+  disabled_title: "Stored but not serving",
+  circuit_open: "circuit open",
+  no_healthy_keys: "no healthy keys",
+  circuit_half_open: "circuit half-open",
+  cooling_n: "cooling ({n})",
+  degraded: "degraded",
+  keys_cooling: "keys cooling",
+  unknown: "unknown",
+  unknown_some_title: "No health evidence for some models",
+  unknown_yet_title: "No health evidence yet",
+  healthy: "healthy",
+  health_healthy: "healthy",
+  health_cooling: "cooling",
+  health_degraded: "degraded",
+  health_unknown: "unknown",
+  health_rate_limited: "rate limited",
+  disabled_not_serving: "disabled — not serving · {n} keys configured",
+  no_keys: "no keys",
+  keys_healthy: "keys {healthy}/{total} healthy",
+  next_key_back: "next key back in {when}",
+  circuit_unknown: "circuit unknown",
+  circuit_open_probes: "circuit open · probes in {when}",
+  circuit_closed_failures: "circuit closed · {n} recent failures",
+  circuit_state: "circuit {state}",
+  state_open: "open",
+  state_closed: "closed",
+  state_half_open: "half-open",
+  in_flight: "{n} in flight",
+  models_line: "models: {parts}",
+  models_none: "models: none declared or tracked",
+  reporting_of: "{reporting} of {declared} models reporting quota",
+  reporting_passthrough: "{reporting} passthrough models reporting quota · 0 declared",
+  reporting_none: "0 models declared",
+  quota_unknown_headers: "Quota unknown — no rate-limit headers seen · {reporting}",
+  quota_bar_title: "{remaining} of {limit} requests remaining (lowest reported)",
+  reset_capped: "reset ≥10m after report (≥10m hint capped)",
+  reset_unknown: "reset unknown",
+  resets_in: "resets in {when}",
+  lowest_reported: "Lowest reported: {model} · {remaining}{of_limit} requests left · {reset} · reported {age} ago · {reporting}",
+  of_limit: " of {limit}",
+  router_cap: "Router cap (configured RPM): {parts}",
+  rpm_used_left: "{model} {used}/{limit} used · {left} left{reset}",
+  rpm_reset: " · resets in {when}",
+  more_n: "+{n} more",
+  measured_unavailable: "Measured unavailable — storage error (not zero traffic)",
+  measured_none: "No measured traffic in 24h — unknown",
+  measured_line: "Measured 24h: {rate}% success · {samples} samples{extra}",
+  p50_unknown: " · p50 unknown (no successes)",
+  n_providers: "{n} providers",
+  no_providers_quota: "No providers configured — quota unknown.",
+  ready_untested: "ready (untested)",
+  ready_unverified: "ready (unverified)",
+  rate_limited: "rate limited",
+  status_ready: "ready",
+  status_cooling: "cooling",
+  status_unavailable: "unavailable",
+  untested_title: "No successful request has been observed on this route yet",
+  no_model_assigned: "(no model assigned)",
+  ctx_default: "{n} ctx (default)",
+  ctx_plain: "{n} ctx",
+  ctx_default_title: "Default figure — the model's actual context window is unknown",
+  ticket_n: "Ticket {n}",
+  assignment_refreshed: "Assignment refreshed: {when}",
+  offline_fallback: "Offline Fallback Recommended",
+  online_ready: "Online Ready",
+  ready_untested_cap: "Ready (untested)",
+  ready_untested_title: "Every role has an assigned model, but no successful request has been observed on any role route yet",
+  roles_not_ready: "Roles not all ready",
+  unavailable_stale_cap: "Unavailable (stale)",
+  assignment_refresh_failed: "Assignment refresh failed — assignments unavailable",
+  could_not_assignments: "Could not load assignments: {msg}",
+  roles_unavailable_stale: "Roles unavailable (stale): {msg}",
+  status_title_word: "status: {word}",
+  passthrough_all: "(passthrough all)",
+  no_models_declared: "(no models declared)",
+  origin_file: "file",
+  origin_runtime: "runtime",
+  no_key: "no key",
+  keys_fraction: "{healthy}/{total} keys",
+  keys_fraction_title: "healthy / total keys",
+  not_serving: "not serving",
+  provider_disabled_title: "Provider disabled",
+  circuit_open_title: "Circuit OPEN (5xx tripped)",
+  circuit_half_open_title: "Circuit HALF-OPEN (probing)",
+  circuit_closed_failures_title: "Circuit CLOSED but the freshest verdicts are failures (below the trip threshold) — degraded, not healthy",
+  circuit_closed: "circuit closed",
+  circuit_closed_title: "Circuit CLOSED (no recent failures)",
+  no_health_data_title: "No health data",
+  could_not_providers: "Could not load providers (unavailable): {msg}",
+  n_combos: "{n} combos",
+  auto_badge: "AUTO",
+  auto_title: "Generated auto-combo",
+  origin_file_title: "Declared in vibe-router.toml",
+  origin_generated: "generated",
+  origin_generated_title: "Generated from same-model providers",
+  origin_runtime_title: "Authored in runtime",
+  shadows_file: "shadows file",
+  shadows_file_title: "Runtime combo shadows the file combo of the same name; deleting it restores the file combo",
+  select_test: "Select Test",
+  delete: "Delete",
+  confirm_delete_combo: "Delete runtime combo \"{name}\"?",
+  delete_failed: "Delete failed: {msg}",
+  could_not_combos: "Could not load combos (unavailable): {msg}",
+  combo_required: "Name and at least one model required.",
+  saved: "Saved!",
+  save_failed: "Save failed: {msg}",
+  n_aliases: "{n} aliases",
+  confirm_delete_alias: "Delete alias \"{name}\"?",
+  could_not_aliases: "Could not load aliases (unavailable): {msg}",
+  alias_required: "Alias and target required.",
+  alias_saved: "Alias saved!",
+  n_proxies: "{n} proxies",
+  active: "active",
+  confirm_remove_proxy: "Remove proxy \"{name}\"?",
+  could_not_proxies: "Could not load proxies (unavailable): {msg}",
+  proxy_url_required: "Proxy URL required.",
+  proxy_updated: "Proxy updated!",
+  proxy_unchanged: "Proxy already exists (unchanged).",
+  proxy_added: "Proxy added!",
+  add_failed: "Add failed: {msg}",
+  server_returned: "server returned {status}",
+  copied_clipboard: "✓ Copied to Clipboard!",
+  copy_script_failed: "Could not copy script: {msg}. Open /api/relay/worker.js in your browser.",
+  unpriced_warning: "Warning: {n} requests were served without a declared pricing rate — total spend is understated.",
+  could_not_costs: "Could not load costs (unavailable): {msg}",
+  tester_specify: "Specify a target model, combo, or alias",
+  connecting: "Connecting...",
+  tester_key_note: " — the playground requires an inference API key (server.api_keys); an admin-only key cannot spend inference quota.",
+  failed_in: "Failed in {ms}ms",
+  streaming: "Streaming response...",
+  upstream_finish_error: "upstream reported finish_reason: error",
+  failed_in_msg: "Failed in {ms}ms: {msg}",
+  truncated_in: "Truncated in {ms}ms (stream ended without [DONE])",
+  completed_in: "Completed in {ms}ms",
+  error_msg: "Error: {msg}",
+  execution_failed: "Execution failed",
+  dim_rpm: "requests/min",
+  dim_rpd: "requests/day",
+  dim_rpw: "requests/week",
+  dim_rpmo: "requests/month",
+  dim_tpm: "tokens/min",
+  dim_tpd: "tokens/day",
+  dim_tpw: "tokens/week",
+  dim_tpmo: "tokens/month",
+  dim_concurrency: "concurrent",
+  unit_requests: "requests",
+  unit_tokens: "tokens",
+  basis_monthly: "stated monthly limit",
+  basis_daily_x30: "stated daily limit × 30 days",
+  basis_smaller: "smaller of stated daily × 30 and stated monthly limit",
+  estimate_line: "≈ {value} {unit}/month ({basis})",
+  stated_limits: "stated limits",
+  quota_unknown_badge: "quota unknown",
+  quota_unknown_badge_title: "No catalog source stated a free-tier limit",
+  endpoint_unknown: "endpoint unknown",
+  known_free: "{n} known-free",
+  known_paid: "{n} known-paid",
+  free_paid_unknown: "{n} free/paid unknown",
+  free_models_line: "models: {total} · {stated} with stated quota · {unknown} quota unknown / not stated",
+  billing_line: "billing: {value} (operator-declared)",
+  duplicate_of: "Duplicate registration of {name} (identical endpoint + stated limits) — counted once in totals.",
+  free_quota_unknown: "Free quota unknown — no stated limits in the catalog.",
+  stated_line: "Stated: {parts}",
+  stated_no_numeric: "Stated: no numeric quota (note only) — quota unknown",
+  meta_basis: "basis {value}",
+  meta_resets: "resets {value}",
+  meta_source: "source {value}",
+  stated_identically: "stated identically for {n} model(s){names} — shown once, never multiplied (sharing per account vs per model is not stated)",
+  monthly_estimate: "Monthly estimate: {parts}",
+  monthly_estimate_unknown: "Monthly estimate unknown — no stated daily or monthly limit.",
+  multiple_sets: "Multiple distinct stated limit sets — no provider monthly estimate (sets are not summed; sharing is unknown).",
+  no_registered_providers: "No registered providers — free quota unknown.",
+  total_requests_known: "Sum of stated-only monthly requests estimate: ≈ {value} requests/month from {counted} provider(s); {without} of {total} providers have no stated monthly requests estimate (unknown, not zero).",
+  total_requests_unknown: "Monthly requests total unknown — no provider has a stated daily/monthly requests limit on known-free models ({without} of {total} providers without a stated estimate).",
+  total_tokens_known: "Sum of stated-only monthly tokens estimate: ≈ {value} tokens/month from {counted} provider(s); {without} of {total} providers have no stated monthly tokens estimate (unknown, not zero).",
+  total_tokens_unknown: "Monthly tokens total unknown — no provider has a stated daily/monthly tokens limit on known-free models ({without} of {total} providers without a stated estimate).",
+  providers_stated_line: "Providers with stated quota: {stated} · quota unknown / not stated: {unknown}",
+  duplicates_counted_once: " · duplicate registrations counted once: {names}",
+  could_not_free_tiers: "Could not load free tiers (unavailable): {msg}",
+  copy: "Copy",
+  copied: "✓ Copied",
+  copy_failed_manual: "Copy failed — select manually",
+  no_snippets: "No snippets returned by the server.",
+  could_not_connect: "Could not load connection snippets: {msg}",
+  cache_read_n: "cache read {n}",
+  cache_creation_n: "cache creation {n}",
+  cache_subset_title: "Prompt-cache tokens, already included in the prompt total",
+  est_badge: "~est",
+  est_badge_title: "Estimated, not reported by provider",
+  could_not_usage: "Could not load usage (unavailable): {msg}",
+};
+
+const I18N_FA = {
+  nav_status: "وضعیت",
+  nav_connect: "اتصال",
+  nav_roles: "نقش‌ها",
+  nav_providers: "ارائه‌دهنده‌ها",
+  nav_free_tiers: "سهمیه رایگان",
+  nav_combos: "ترکیب‌ها",
+  nav_aliases: "نام‌های مستعار",
+  nav_proxies: "پروکسی و رله",
+  nav_costs: "هزینه و تأخیر",
+  nav_usage: "مصرف",
+  open_auth_badge: "باز است — بخش مدیریت هم",
+  open_auth_title: "هیچ کلیدی برای کاربر یا مدیر لازم نیست. این را فقط روی لوکال‌هاست یا یک شبکه مطمئن نگه دارید، یا server.api_keys / server.admin_keys را تنظیم کنید.",
+  admin_key_placeholder: "کلید API مدیر",
+  unlock: "باز کن",
+  lang_toggle_label: "تغییر زبان",
+  theme_toggle_title: "تغییر حالت روشن / تیره",
+  theme_toggle_label: "تغییر پوسته",
+  refresh: "⟳ تازه‌سازی",
+  refresh_metrics_title: "تازه‌سازی آمار",
+  refresh_snippets_title: "تازه‌سازی قطعه‌کدها",
+  refresh_limits_title: "تازه‌سازی محدودیت‌های اعلام‌شده",
+  loading: "در حال بارگذاری…",
+  loading_cap: "در حال بارگذاری…",
+  status_title: "وضعیت سیستم",
+  stat_total_requests: "کل درخواست‌ها",
+  stat_succeeded: "موفق",
+  stat_failed: "ناموفق",
+  stat_client_auth: "احراز هویت کاربر",
+  cost_latency_card: "هزینه دلاری و تأخیر (p50/p95/p99)",
+  circuits_loading: "مدارها: در حال بارگذاری…",
+  stat_total_spend: "کل هزینه",
+  stat_avg_latency: "میانگین تأخیر",
+  stat_percentiles: "تأخیر p50 / p95 / p99",
+  token_accounting: "حساب توکن‌ها (زنده)",
+  recorded_tokens: "توکن‌های ثبت‌شده (شامل برآوردها و کش)",
+  prompt_label: "پرامپت:",
+  completion_label: "پاسخ:",
+  prompt_cache_label: "کش پرامپت (از پرامپت): خوانده‌شده",
+  cache_created_label: "ساخته‌شده",
+  estimated_tokens: "توکن‌های برآوردی روتر",
+  estimated_rows_label: "درخواست‌های دارای ~برآورد:",
+  estimated_hint: "ردیف‌های برآوردی در مجموع ثبت‌شده آمده‌اند؛ ارائه‌دهنده آن‌ها را گزارش نکرده است.",
+  cache_card: "کش پرامپت و استریم (LRU)",
+  cache_hit_rate: "نرخ برخورد کش",
+  cached_count: "پرامپت و استریم کش‌شده",
+  memory_used: "حافظه مصرفی",
+  quota_health_title: "سهمیه و سلامت ارائه‌دهنده‌ها",
+  quota_basis: "سهمیه، کمترین مقدار باقی‌مانده‌ای است که هر یک از مدل‌های ارائه‌دهنده گزارش کرده — ارقام گزارش‌شده هرگز بین مدل‌ها یا کلیدها با هم جمع نمی‌شوند و نبودن هدر یعنی نامعلوم، نه صفر. موفقیت اندازه‌گیری‌شده بر اساس نتایج ثبت‌شده ۲۴ ساعت گذشته است؛ RPM تنظیم‌شده سقف خود روتر است و از سهمیه ارائه‌دهنده جداست.",
+  roles_preview_title: "نقش‌های فعال ارکستراسیون",
+  full_view: "مشاهده کامل ←",
+  connect_title: "اتصال یک ابزار",
+  connect_desc_before: "قطعه‌کدهای آماده اتصال به این روتر، ساخته‌شده توسط سرور (همان متنی که دستور",
+  connect_desc_after: " می‌دهد). کلیدها فقط با نام متغیر محیطی یا جای‌نگهدار آمده‌اند — خود کلید هرگز نشان داده نمی‌شود.",
+  assignment_title: "تخصیص نقش‌های Vibe Assembly",
+  assignment_desc_before: "تخصیص زنده‌ای که روی",
+  assignment_desc_after: " ارائه می‌شود. تیکت‌های ارکستراسیون را به مدل‌های تخصیص‌یافته وصل می‌کند؛ هر نقش تا وقتی درخواست موفقی واقعاً روی مسیرش دیده نشده باشد «آماده (تست‌نشده)» خوانده می‌شود.",
+  providers_title: "ارائه‌دهنده‌ها",
+  th_provider_id: "شناسه ارائه‌دهنده",
+  th_base_url: "آدرس پایه",
+  th_models: "مدل‌ها",
+  th_origin: "منشأ",
+  th_health_circuit: "سلامت و مدار",
+  no_providers_before: "هیچ ارائه‌دهنده‌ای تنظیم نشده است. ارائه‌دهنده‌ها را در",
+  no_providers_mid: "تعریف کنید یا از راه",
+  period: " اضافه کنید.",
+  no_providers_full: "هیچ ارائه‌دهنده‌ای تنظیم نشده است. ارائه‌دهنده‌ها را در vibe-router.toml تعریف کنید یا با POST /api/providers اضافه کنید.",
+  free_tiers_title: "سهمیه رایگان — مقادیر اعلام‌شده",
+  free_tiers_desc_before: "سهمیه رایگان مستند، فقط بر اساس محدودیت‌هایی که کاتالوگ اعلام کرده است. بُعدی که هیچ منبعی اعلام نکرده باشد",
+  unknown_not_stated: "نامعلوم / اعلام‌نشده",
+  free_tiers_desc_after: " است — هرگز نامحدود و هرگز صفر نیست. محدودیت‌های یکسانِ اعلام‌شده برای مدل‌های یک ارائه‌دهنده فقط یک بار نشان داده می‌شوند و هرگز در تعداد مدل‌ها ضرب نمی‌شوند (کاتالوگ نمی‌گوید سهمیه بین حساب مشترک است یا برای هر مدل جداست). برآورد ماهانه فقط از محدودیت روزانه اعلام‌شده (×۳۰ روز) و/یا محدودیت ماهانه اعلام‌شده می‌آید؛ مجموع‌ها فقط برآوردهای مبتنی بر مقادیر اعلام‌شده را جمع می‌زنند و می‌گویند چند ارائه‌دهنده برآورد اعلام‌شده‌ای ندارند.",
+  combos_title: "ترکیب‌های جایگزین",
+  combo_editor_title: "+ ساخت / به‌روزرسانی ترکیب",
+  combo_name_label: "نام ترکیب",
+  combo_name_placeholder: "مثلاً fast-coder یا VIBE_ROUTER_Sonnet",
+  combo_desc_label: "توضیح (اختیاری)",
+  combo_desc_placeholder: "مدل اصلی، بعد جایگزین ارزان",
+  combo_chain_label: "زنجیره جایگزین (با ویرگول جدا شود؛ قالب",
+  close_paren: ")",
+  save_combo: "ذخیره ترکیب",
+  tester_title: "تست تعاملی مدل / ترکیب",
+  tester_target_label: "مدل، ترکیب یا نام مستعار مقصد",
+  tester_prompt_label: "پرامپت",
+  test_request: "ارسال تست",
+  aliases_title: "نام‌های مستعار مجازی مدل",
+  aliases_desc_before: "هر نام مدلی که کاربر می‌فرستد (مثلاً",
+  comma_space: "، ",
+  aliases_desc_after: ") را پیش از ارسال، بی‌سروصدا به ترکیب‌ها، زنجیره‌های جایگزین یا مدل‌های مشخص وصل می‌کند.",
+  th_virtual_alias: "نام مستعار مجازی",
+  th_target: "مقصد",
+  th_action: "عملیات",
+  no_aliases: "هنوز هیچ نام مستعاری تنظیم نشده است.",
+  alias_editor_title: "+ ثبت / به‌روزرسانی نام مستعار مجازی",
+  alias_name_label: "نام مستعار",
+  alias_name_placeholder: "مثلاً gpt-4o یا claude-3-7-sonnet",
+  alias_target_label: "مقصد (ترکیب یا ارائه‌دهنده/مدل)",
+  alias_target_placeholder: "مثلاً fast-chain یا groq/llama-3.3-70b-versatile",
+  save_alias: "ذخیره نام مستعار",
+  proxies_title: "پروکسی‌های هوشمند و رله Cloudflare Worker",
+  proxies_desc_before: "با چسبندگی قطعی IP، جابه‌جایی حساب/IP را کمتر می‌کند (تضمینی در برابر مسدودشدن از طرف بالادست نیست):",
+  proxies_desc_after: ". هر کلید همیشه از همان نمونه پروکسی رد می‌شود.",
+  relay_title: "رله پروکسی معکوس Cloudflare Worker",
+  copy_worker_script: "📋 کپی اسکریپت Cloudflare Worker",
+  relay_desc: "رله‌ای بدون وابستگی روی لبه شبکه که استریم SSE و مقصدهای سفارشی بالادست را تمیز رد می‌کند، بدون اینکه IP سرور لو برود.",
+  th_proxy_id: "شناسه پروکسی",
+  th_tier_tag: "برچسب سطح",
+  th_url: "آدرس",
+  th_status: "وضعیت",
+  no_proxies: "هنوز هیچ پروکسی برچسب‌داری ثبت نشده است.",
+  proxy_editor_title: "+ ثبت پروکسی برچسب‌دار",
+  proxy_url_label: "آدرس پروکسی",
+  proxy_tag_label: "برچسب سطح",
+  proxy_tag_cf: "cf-worker (لبه Cloudflare Worker)",
+  proxy_tag_dc: "datacenter (پروکسی اختصاصی دیتاسنتر)",
+  proxy_tag_res: "residential (IP مسکونی با اعتماد بالا)",
+  proxy_tag_direct: "direct (خروج مستقیم)",
+  proxy_id_label: "شناسه سفارشی (اختیاری)",
+  proxy_id_placeholder: "مثلاً cf-edge-01",
+  add_proxy: "افزودن پروکسی",
+  costs_title: "هزینه دلاری و تأخیر",
+  costs_total_spend: "کل هزینه (دلار)",
+  costs_p50: "تأخیر p50",
+  costs_p95_p99: "تأخیر p95 / p99",
+  costs_cache_note: "توکن‌های خواندن/ساختن کش زیرمجموعه توکن‌های پرامپت‌اند و با نرخ کش حساب می‌شوند — توکن اضافه نیستند.",
+  spend_by_provider: "هزینه به تفکیک ارائه‌دهنده",
+  spend_by_model: "هزینه به تفکیک مدل",
+  th_provider: "ارائه‌دهنده",
+  th_model: "مدل",
+  th_successful_requests: "درخواست‌های موفق",
+  th_prompt_tokens: "توکن پرامپت",
+  th_cache_read_tokens: "توکن خواندن کش",
+  th_cache_creation_tokens: "توکن ساختن کش",
+  th_completion_tokens: "توکن پاسخ",
+  th_cost_usd: "هزینه (دلار)",
+  usage_title: "گزارش درخواست‌های اخیر",
+  usage_newest: "۵۰ درخواست آخر",
+  th_time: "زمان",
+  th_requested_model: "مدل درخواستی",
+  th_served_by: "ارائه‌شده توسط",
+  th_tokens_pc: "توکن (پرامپت / پاسخ)",
+  th_latency: "تأخیر",
+  no_requests: "هنوز درخواستی ثبت نشده است.",
+  locked: "قفل است",
+  unlocked: "باز شد",
+  auth_required_error: "احراز هویت لازم است — کلید API مدیر را وارد کنید.",
+  api_key_required: "کلید API لازم است",
+  open: "باز",
+  total_recorded: "{n} توکن ثبت‌شده در مجموع",
+  n_requests: "{n} درخواست",
+  pct_estimated: "{n}٪ برآوردی",
+  unpriced_requests: "{n} درخواست بدون قیمت — هزینه کمتر از واقع نشان داده شده",
+  unavailable: "در دسترس نیست",
+  costs_unavailable: "هزینه در دسترس نیست",
+  circuits_unavailable: "مدارها در دسترس نیستند",
+  circuits_no_data: "مدارها: هنوز داده‌ای نیست",
+  circuits_open: "{n} مدار باز (OPEN)",
+  circuits_half_open: "{n} مدار نیمه‌باز (در حال آزمودن)",
+  circuits_degraded: "{n} مدار افت‌کرده (خطاهای اخیر)",
+  circuits_unknown: "مدارها: وضعیت نامعلوم",
+  circuits_healthy: "مدارها سالم‌اند",
+  no_cache_traffic: "هنوز ترافیک کشی نیست",
+  cache_hits_misses: "{hits} برخورد / {misses} عدم برخورد",
+  status_unavailable_stale: "وضعیت در دسترس نیست (قدیمی)",
+  unavailable_stale: "در دسترس نیست (قدیمی)",
+  dur_s: "{n} ثانیه",
+  dur_m: "{n} دقیقه",
+  dur_ms: "{m} دقیقه و {s} ثانیه",
+  dur_h: "{n} ساعت",
+  dur_hm: "{h} ساعت و {m} دقیقه",
+  due: "رسیده",
+  daily_budget: "بودجه روزانه",
+  budget_unknown: " · سقف {cap} · هزینه نامعلوم — هنوز مجموع کش‌شده‌ای نیست (نه ۰ دلار)",
+  budget_spent: " · {spent} از سقف {cap} خرج شده · {remaining} مانده",
+  budget_remaining_title: "باقی‌مانده بودجه روزانه",
+  budget_resets: "بازنشانی تا {when} دیگر (نیمه‌شب UTC)",
+  budget_as_of: "هزینه تا {age} پیش",
+  disabled: "غیرفعال",
+  disabled_title: "ذخیره شده ولی سرویس نمی‌دهد",
+  circuit_open: "مدار باز",
+  no_healthy_keys: "کلید سالمی نیست",
+  circuit_half_open: "مدار نیمه‌باز",
+  cooling_n: "در حال خنک‌شدن ({n})",
+  degraded: "افت‌کرده",
+  keys_cooling: "کلیدها در حال خنک‌شدن",
+  unknown: "نامعلوم",
+  unknown_some_title: "برای بعضی مدل‌ها شاهدی از سلامت نیست",
+  unknown_yet_title: "هنوز شاهدی از سلامت نیست",
+  healthy: "سالم",
+  health_healthy: "سالم",
+  health_cooling: "در حال خنک‌شدن",
+  health_degraded: "افت‌کرده",
+  health_unknown: "نامعلوم",
+  health_rate_limited: "محدودشده با نرخ",
+  disabled_not_serving: "غیرفعال — سرویس نمی‌دهد · {n} کلید تنظیم شده",
+  no_keys: "کلیدی نیست",
+  keys_healthy: "کلیدها: {healthy} از {total} سالم",
+  next_key_back: "کلید بعدی تا {when} دیگر برمی‌گردد",
+  circuit_unknown: "مدار نامعلوم",
+  circuit_open_probes: "مدار باز · آزمودن تا {when} دیگر",
+  circuit_closed_failures: "مدار بسته · {n} خطای اخیر",
+  circuit_state: "مدار: {state}",
+  state_open: "باز",
+  state_closed: "بسته",
+  state_half_open: "نیمه‌باز",
+  in_flight: "{n} در جریان",
+  models_line: "مدل‌ها: {parts}",
+  models_none: "مدل‌ها: هیچ‌کدام اعلام یا ردیابی نشده‌اند",
+  reporting_of: "{reporting} از {declared} مدل سهمیه گزارش می‌کنند",
+  reporting_passthrough: "{reporting} مدل عبوری سهمیه گزارش می‌کنند · ۰ مدل اعلام‌شده",
+  reporting_none: "۰ مدل اعلام‌شده",
+  quota_unknown_headers: "سهمیه نامعلوم — هدر محدودیت نرخی دیده نشده · {reporting}",
+  quota_bar_title: "{remaining} از {limit} درخواست مانده (کمترین گزارش‌شده)",
+  reset_capped: "بازنشانی دست‌کم ۱۰ دقیقه بعد از گزارش (راهنمای ≥۱۰ دقیقه‌ای سقف خورده)",
+  reset_unknown: "بازنشانی نامعلوم",
+  resets_in: "بازنشانی تا {when} دیگر",
+  lowest_reported: "کمترین گزارش‌شده: {model} · {remaining}{of_limit} درخواست مانده · {reset} · گزارش‌شده در {age} پیش · {reporting}",
+  of_limit: " از {limit}",
+  router_cap: "سقف روتر (RPM تنظیم‌شده): {parts}",
+  rpm_used_left: "{model} ‏{used}/{limit} مصرف‌شده · {left} مانده{reset}",
+  rpm_reset: " · بازنشانی تا {when} دیگر",
+  more_n: "+{n} مورد دیگر",
+  measured_unavailable: "اندازه‌گیری در دسترس نیست — خطای ذخیره‌سازی (نه ترافیک صفر)",
+  measured_none: "در ۲۴ ساعت گذشته ترافیک اندازه‌گیری‌شده‌ای نیست — نامعلوم",
+  measured_line: "اندازه‌گیری ۲۴ ساعته: {rate}٪ موفقیت · {samples} نمونه{extra}",
+  p50_unknown: " · p50 نامعلوم (موفقیتی نیست)",
+  n_providers: "{n} ارائه‌دهنده",
+  no_providers_quota: "هیچ ارائه‌دهنده‌ای تنظیم نشده — سهمیه نامعلوم است.",
+  ready_untested: "آماده (تست‌نشده)",
+  ready_unverified: "آماده (تأییدنشده)",
+  rate_limited: "محدودشده با نرخ",
+  status_ready: "آماده",
+  status_cooling: "در حال خنک‌شدن",
+  status_unavailable: "در دسترس نیست",
+  untested_title: "هنوز درخواست موفقی روی این مسیر دیده نشده است",
+  no_model_assigned: "(مدلی تخصیص نیافته)",
+  ctx_default: "{n} زمینه (پیش‌فرض)",
+  ctx_plain: "{n} زمینه",
+  ctx_default_title: "عدد پیش‌فرض است — پنجره زمینه واقعی مدل نامعلوم است",
+  ticket_n: "تیکت {n}",
+  assignment_refreshed: "تخصیص تازه شد: {when}",
+  offline_fallback: "جایگزین آفلاین پیشنهاد می‌شود",
+  online_ready: "آنلاین و آماده",
+  ready_untested_cap: "آماده (تست‌نشده)",
+  ready_untested_title: "هر نقش مدل تخصیص‌یافته دارد، اما هنوز درخواست موفقی روی مسیر هیچ نقشی دیده نشده است",
+  roles_not_ready: "همه نقش‌ها آماده نیستند",
+  unavailable_stale_cap: "در دسترس نیست (قدیمی)",
+  assignment_refresh_failed: "تازه‌سازی تخصیص ناموفق بود — تخصیص‌ها در دسترس نیستند",
+  could_not_assignments: "تخصیص‌ها بارگذاری نشدند: {msg}",
+  roles_unavailable_stale: "نقش‌ها در دسترس نیستند (قدیمی): {msg}",
+  status_title_word: "وضعیت: {word}",
+  passthrough_all: "(عبور همه)",
+  no_models_declared: "(مدلی اعلام نشده)",
+  origin_file: "فایل",
+  origin_runtime: "زمان اجرا",
+  no_key: "بدون کلید",
+  keys_fraction: "{healthy} از {total} کلید",
+  keys_fraction_title: "کلیدهای سالم / کل کلیدها",
+  not_serving: "سرویس نمی‌دهد",
+  provider_disabled_title: "ارائه‌دهنده غیرفعال است",
+  circuit_open_title: "مدار باز است (خطای 5xx آن را قطع کرده)",
+  circuit_half_open_title: "مدار نیمه‌باز است (در حال آزمودن)",
+  circuit_closed_failures_title: "مدار بسته است اما تازه‌ترین نتایج خطا هستند (زیر آستانه قطع) — افت‌کرده است، نه سالم",
+  circuit_closed: "مدار بسته",
+  circuit_closed_title: "مدار بسته است (خطای اخیری نیست)",
+  no_health_data_title: "داده سلامتی نیست",
+  could_not_providers: "ارائه‌دهنده‌ها بارگذاری نشدند (در دسترس نیست): {msg}",
+  n_combos: "{n} ترکیب",
+  auto_badge: "خودکار",
+  auto_title: "ترکیب خودکار ساخته‌شده",
+  origin_file_title: "در vibe-router.toml اعلام شده",
+  origin_generated: "ساخته‌شده",
+  origin_generated_title: "از ارائه‌دهنده‌های هم‌مدل ساخته شده",
+  origin_runtime_title: "در زمان اجرا ساخته شده",
+  shadows_file: "روی فایل سایه انداخته",
+  shadows_file_title: "ترکیب زمان اجرا روی ترکیب هم‌نامِ فایل سایه انداخته؛ حذفش ترکیب فایل را برمی‌گرداند",
+  select_test: "انتخاب برای تست",
+  delete: "حذف",
+  confirm_delete_combo: "ترکیب زمان اجرای «{name}» حذف شود؟",
+  delete_failed: "حذف ناموفق بود: {msg}",
+  could_not_combos: "ترکیب‌ها بارگذاری نشدند (در دسترس نیست): {msg}",
+  combo_required: "نام و دست‌کم یک مدل لازم است.",
+  saved: "ذخیره شد!",
+  save_failed: "ذخیره ناموفق بود: {msg}",
+  n_aliases: "{n} نام مستعار",
+  confirm_delete_alias: "نام مستعار «{name}» حذف شود؟",
+  could_not_aliases: "نام‌های مستعار بارگذاری نشدند (در دسترس نیست): {msg}",
+  alias_required: "نام مستعار و مقصد لازم است.",
+  alias_saved: "نام مستعار ذخیره شد!",
+  n_proxies: "{n} پروکسی",
+  active: "فعال",
+  confirm_remove_proxy: "پروکسی «{name}» حذف شود؟",
+  could_not_proxies: "پروکسی‌ها بارگذاری نشدند (در دسترس نیست): {msg}",
+  proxy_url_required: "آدرس پروکسی لازم است.",
+  proxy_updated: "پروکسی به‌روز شد!",
+  proxy_unchanged: "پروکسی از قبل هست (بدون تغییر).",
+  proxy_added: "پروکسی اضافه شد!",
+  add_failed: "افزودن ناموفق بود: {msg}",
+  server_returned: "سرور {status} برگرداند",
+  copied_clipboard: "✓ در کلیپ‌بورد کپی شد!",
+  copy_script_failed: "اسکریپت کپی نشد: {msg}. ‏/api/relay/worker.js را در مرورگر باز کنید.",
+  unpriced_warning: "هشدار: {n} درخواست بدون نرخ قیمت اعلام‌شده سرویس گرفته‌اند — کل هزینه کمتر از واقع نشان داده شده است.",
+  could_not_costs: "هزینه‌ها بارگذاری نشدند (در دسترس نیست): {msg}",
+  tester_specify: "یک مدل، ترکیب یا نام مستعار مقصد مشخص کنید",
+  connecting: "در حال اتصال...",
+  tester_key_note: " — تست به کلید API استنتاج نیاز دارد (server.api_keys)؛ کلید فقط‌مدیر نمی‌تواند سهمیه استنتاج مصرف کند.",
+  failed_in: "در {ms} میلی‌ثانیه ناموفق بود",
+  streaming: "در حال دریافت پاسخ...",
+  upstream_finish_error: "بالادست finish_reason: error گزارش کرد",
+  failed_in_msg: "در {ms} میلی‌ثانیه ناموفق بود: {msg}",
+  truncated_in: "در {ms} میلی‌ثانیه بریده شد (استریم بدون [DONE] تمام شد)",
+  completed_in: "در {ms} میلی‌ثانیه کامل شد",
+  error_msg: "خطا: {msg}",
+  execution_failed: "اجرا ناموفق بود",
+  dim_rpm: "درخواست/دقیقه",
+  dim_rpd: "درخواست/روز",
+  dim_rpw: "درخواست/هفته",
+  dim_rpmo: "درخواست/ماه",
+  dim_tpm: "توکن/دقیقه",
+  dim_tpd: "توکن/روز",
+  dim_tpw: "توکن/هفته",
+  dim_tpmo: "توکن/ماه",
+  dim_concurrency: "هم‌زمان",
+  unit_requests: "درخواست",
+  unit_tokens: "توکن",
+  basis_monthly: "محدودیت ماهانه اعلام‌شده",
+  basis_daily_x30: "محدودیت روزانه اعلام‌شده × ۳۰ روز",
+  basis_smaller: "کمترِ محدودیت روزانه اعلام‌شده × ۳۰ و محدودیت ماهانه اعلام‌شده",
+  estimate_line: "≈ {value} {unit} در ماه ({basis})",
+  stated_limits: "محدودیت اعلام‌شده دارد",
+  quota_unknown_badge: "سهمیه نامعلوم",
+  quota_unknown_badge_title: "هیچ منبع کاتالوگی محدودیت سهمیه رایگانی اعلام نکرده است",
+  endpoint_unknown: "نقطه پایانی نامعلوم",
+  known_free: "{n} رایگانِ معلوم",
+  known_paid: "{n} پولیِ معلوم",
+  free_paid_unknown: "{n} رایگان/پولی نامعلوم",
+  free_models_line: "مدل‌ها: {total} · {stated} با سهمیه اعلام‌شده · {unknown} سهمیه نامعلوم / اعلام‌نشده",
+  billing_line: "صورتحساب: {value} (اعلام‌شده توسط اپراتور)",
+  duplicate_of: "ثبت تکراریِ {name} است (نقطه پایانی و محدودیت‌های اعلام‌شده یکسان) — در مجموع‌ها یک بار حساب می‌شود.",
+  free_quota_unknown: "سهمیه رایگان نامعلوم است — محدودیت اعلام‌شده‌ای در کاتالوگ نیست.",
+  stated_line: "اعلام‌شده: {parts}",
+  stated_no_numeric: "اعلام‌شده: سهمیه عددی نیست (فقط یادداشت) — سهمیه نامعلوم",
+  meta_basis: "مبنا {value}",
+  meta_resets: "بازنشانی {value}",
+  meta_source: "منبع {value}",
+  stated_identically: "برای {n} مدل یکسان اعلام شده{names} — فقط یک بار نشان داده می‌شود و هرگز ضرب نمی‌شود (مشترک‌بودن بین حساب یا جدا بودن برای هر مدل اعلام نشده است)",
+  monthly_estimate: "برآورد ماهانه: {parts}",
+  monthly_estimate_unknown: "برآورد ماهانه نامعلوم است — محدودیت روزانه یا ماهانه اعلام‌شده‌ای نیست.",
+  multiple_sets: "چند مجموعه محدودیت اعلام‌شده متفاوت هست — برآورد ماهانه‌ای برای ارائه‌دهنده نیست (مجموعه‌ها با هم جمع نمی‌شوند؛ مشترک‌بودن نامعلوم است).",
+  no_registered_providers: "ارائه‌دهنده ثبت‌شده‌ای نیست — سهمیه رایگان نامعلوم است.",
+  total_requests_known: "مجموع برآورد ماهانه درخواست‌ها فقط از مقادیر اعلام‌شده: ≈ {value} درخواست در ماه از {counted} ارائه‌دهنده؛ {without} از {total} ارائه‌دهنده برآورد ماهانه درخواستِ اعلام‌شده ندارند (نامعلوم، نه صفر).",
+  total_requests_unknown: "مجموع ماهانه درخواست‌ها نامعلوم است — هیچ ارائه‌دهنده‌ای روی مدل‌های رایگانِ معلوم محدودیت روزانه/ماهانه درخواستِ اعلام‌شده ندارد ({without} از {total} ارائه‌دهنده بدون برآورد اعلام‌شده).",
+  total_tokens_known: "مجموع برآورد ماهانه توکن‌ها فقط از مقادیر اعلام‌شده: ≈ {value} توکن در ماه از {counted} ارائه‌دهنده؛ {without} از {total} ارائه‌دهنده برآورد ماهانه توکنِ اعلام‌شده ندارند (نامعلوم، نه صفر).",
+  total_tokens_unknown: "مجموع ماهانه توکن‌ها نامعلوم است — هیچ ارائه‌دهنده‌ای روی مدل‌های رایگانِ معلوم محدودیت روزانه/ماهانه توکنِ اعلام‌شده ندارد ({without} از {total} ارائه‌دهنده بدون برآورد اعلام‌شده).",
+  providers_stated_line: "ارائه‌دهنده‌های دارای سهمیه اعلام‌شده: {stated} · سهمیه نامعلوم / اعلام‌نشده: {unknown}",
+  duplicates_counted_once: " · ثبت‌های تکراری یک بار حساب شده‌اند: {names}",
+  could_not_free_tiers: "سهمیه‌های رایگان بارگذاری نشدند (در دسترس نیست): {msg}",
+  copy: "کپی",
+  copied: "✓ کپی شد",
+  copy_failed_manual: "کپی نشد — دستی انتخاب کنید",
+  no_snippets: "سرور قطعه‌کدی برنگرداند.",
+  could_not_connect: "قطعه‌کدهای اتصال بارگذاری نشدند: {msg}",
+  cache_read_n: "خواندن کش {n}",
+  cache_creation_n: "ساختن کش {n}",
+  cache_subset_title: "توکن‌های کش پرامپت، از قبل در مجموع پرامپت آمده‌اند",
+  est_badge: "~برآورد",
+  est_badge_title: "برآوردی است، ارائه‌دهنده گزارش نکرده",
+  could_not_usage: "مصرف بارگذاری نشد (در دسترس نیست): {msg}",
+};
+
+function t(key, vars) {
+  const dict = lang === "fa" ? I18N_FA : I18N_EN;
+  let s = dict[key] ?? I18N_EN[key];
+  if (s == null) {
+    // Never render the key name as if it were UI text.
+    console.error("missing i18n key:", key);
+    return "";
+  }
+  if (vars) {
+    for (const [name, value] of Object.entries(vars)) {
+      let text = String(value);
+      // Pure numbers render in Persian digits in fa; values
+      // carrying ids/URLs/units stay exactly as served.
+      if (lang === "fa" && /^[0-9][0-9.,]*$/.test(text)) {
+        text = text
+          .replace(/[0-9]/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[Number(d)])
+          .replace(".", "٫");
+      }
+      s = s.split("{" + name + "}").join(text);
+    }
+  }
+  return s;
+}
+
+// Bidi-isolate a server-provided id/URL inside a translated
+// sentence so it cannot reorder the surrounding text in RTL.
+function ltr(value) {
+  return "\u2066" + String(value) + "\u2069";
+}
+
+function healthWord(word) {
+  switch (word) {
+    case "healthy": return t("health_healthy");
+    case "cooling": return t("health_cooling");
+    case "degraded": return t("health_degraded");
+    case "rate_limited": return t("health_rate_limited");
+    default: return t("health_unknown");
+  }
+}
+
+function circuitStateWord(state) {
+  switch (state) {
+    case "open": return t("state_open");
+    case "closed": return t("state_closed");
+    case "half-open": return t("state_half_open");
+    default: return ltr(state);
+  }
+}
+
+function applyStaticI18n() {
+  document.querySelectorAll("[data-i18n]").forEach((node) => {
+    node.textContent = t(node.dataset.i18n);
+  });
+  document.querySelectorAll("[data-i18n-title]").forEach((node) => {
+    node.title = t(node.dataset.i18nTitle);
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
+    node.placeholder = t(node.dataset.i18nPlaceholder);
+  });
+  document.querySelectorAll("[data-i18n-aria-label]").forEach((node) => {
+    node.setAttribute("aria-label", t(node.dataset.i18nAriaLabel));
+  });
+  const toggle = $("lang-toggle");
+  if (toggle) toggle.textContent = lang === "fa" ? "English" : "فارسی";
+}
+
+// Re-render every dynamic surface in the new language: the
+// status poll owns the status page, the current page's loader
+// owns the rest; other pages reload when navigated to.
+function rerenderForLang() {
+  loadStatus();
+  const loaders = {
+    connect: loadConnect,
+    assignment: loadAssignment,
+    providers: loadProviders,
+    "free-tiers": loadFreeTiers,
+    combos: loadCombos,
+    aliases: loadAliases,
+    proxies: loadProxies,
+    costs: loadCosts,
+    usage: loadUsage,
+  };
+  if (loaders[currentPage]) loaders[currentPage]();
+  // The key badge is state, not static text: re-apply its label.
+  const keyStatus = $("api-key-status");
+  if (keyStatus && !keyStatus.hidden) {
+    keyStatus.textContent = adminKey ? t("unlocked") : t("locked");
+  }
+}
+
+function setLang(next, persist) {
+  lang = next === "fa" ? "fa" : "en";
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
+  if (persist) safeStorageSet("local", LANG_KEY, lang);
+  applyStaticI18n();
+}
+
+function initLang() {
+  const saved = safeStorageGet("local", LANG_KEY);
+  const detected = (navigator.language || "").toLowerCase().startsWith("fa")
+    ? "fa"
+    : "en";
+  setLang(saved === "fa" || saved === "en" ? saved : detected, false);
+  $("lang-toggle")?.addEventListener("click", () => {
+    setLang(lang === "fa" ? "en" : "fa", true);
+    rerenderForLang();
+  });
+}
+
 // ---------------------------------------------------------------- ADMIN KEY
 
 const KEY_STORAGE = "vibe_router_admin_key";
@@ -89,12 +952,12 @@ function showKeyBar(locked) {
   if (locked) {
     bar.hidden = false;
     status.hidden = false;
-    status.textContent = "Locked";
+    status.textContent = t("locked");
     status.className = "badge err";
   } else if (adminKey) {
     bar.hidden = true;
     status.hidden = false;
-    status.textContent = "Unlocked";
+    status.textContent = t("unlocked");
     status.className = "badge ok";
   } else {
     bar.hidden = true;
@@ -153,7 +1016,10 @@ document.querySelectorAll(".tab-link").forEach((link) => {
   });
 });
 
+let currentPage = "status";
+
 function showPage(name) {
+  currentPage = name;
   document.querySelectorAll(".tab").forEach((b) =>
     b.classList.toggle("active", b.dataset.page === name)
   );
@@ -182,7 +1048,7 @@ async function api(path, opts = {}) {
     // on every poll and leaving the dashboard looking unlocked.
     clearAdminKey();
     showKeyBar(true);
-    throw new Error("Authentication required — enter the admin API key.");
+    throw new Error(t("auth_required_error"));
   }
   if (!resp.ok) {
     let detail = "";
@@ -221,7 +1087,7 @@ function fmtUsd(micros) {
 
 function fmtTime(tsMs) {
   const d = new Date(tsMs);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return d.toLocaleTimeString(lang === "fa" ? "fa-IR" : [], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 // ---------------------------------------------------------------- STATUS & TOKENS
@@ -254,7 +1120,7 @@ async function loadStatus() {
     // surface's semantics and would claim a client key is needed
     // when only the dashboard is locked (or vice versa).
     const clientAuthRequired = statusData.inference_auth_required ?? statusData.auth_required;
-    $("stat-auth").textContent = clientAuthRequired ? "API Key Required" : "Open";
+    $("stat-auth").textContent = clientAuthRequired ? t("api_key_required") : t("open");
     // Open client auth AND open admin is the dangerous combination:
     // anyone who can reach the port owns the dashboard too. The
     // status payload carries no bind address, so the badge claims
@@ -270,8 +1136,8 @@ async function loadStatus() {
 
     $("stat-tokens-prompt").textContent = fmtTokens(prompt);
     $("stat-tokens-completion").textContent = fmtTokens(comp);
-    $("stat-tokens-reported-total").textContent = `${fmtTokens(totalReported)} total recorded`;
-    $("stat-estimated-rows").textContent = `${estRows} requests`;
+    $("stat-tokens-reported-total").textContent = t("total_recorded", { n: fmtTokens(totalReported) });
+    $("stat-estimated-rows").textContent = t("n_requests", { n: estRows });
     // Prompt-cache subsets of the prompt total, from
     // /api/usage/totals (same field names as /api/costs metrics):
     // they stay readable even when the costs fetch fails.
@@ -280,7 +1146,7 @@ async function loadStatus() {
 
     const ratio = totals.requests > 0 ? Math.round((estRows / totals.requests) * 100) : 0;
     const ratioBadge = $("token-ratio-badge");
-    ratioBadge.textContent = `${ratio}% estimated`;
+    ratioBadge.textContent = t("pct_estimated", { n: ratio });
     ratioBadge.className = `badge ${ratio > 25 ? "warn" : ratio === 0 ? "ok" : ""}`;
 
     if (costsData && costsData.metrics) {
@@ -297,28 +1163,28 @@ async function loadStatus() {
       const unpricedBadge = $("unpriced-badge");
       unpricedBadge.hidden = unpriced === 0;
       if (unpriced > 0) {
-        unpricedBadge.textContent = `${unpriced} unpriced requests — spend understated`;
+        unpricedBadge.textContent = t("unpriced_requests", { n: unpriced });
       }
     } else {
       // Fetch failure is "unavailable", never $0 / 0ms: the old
       // code left the initial zeros standing, indistinguishable
       // from a fresh install with no spend.
-      $("stat-total-spend").textContent = "unavailable";
-      $("stat-avg-latency").textContent = "unavailable";
-      $("stat-percentiles").textContent = "unavailable";
+      $("stat-total-spend").textContent = t("unavailable");
+      $("stat-avg-latency").textContent = t("unavailable");
+      $("stat-percentiles").textContent = t("unavailable");
       const unpricedBadge = $("unpriced-badge");
       unpricedBadge.hidden = false;
-      unpricedBadge.textContent = "costs unavailable";
+      unpricedBadge.textContent = t("costs_unavailable");
     }
 
     const circuitBadge = $("circuit-summary-badge");
     if (!healthData || !Array.isArray(healthData.circuits)) {
-      circuitBadge.textContent = "Circuits unavailable";
+      circuitBadge.textContent = t("circuits_unavailable");
       circuitBadge.className = "badge err";
     } else if (healthData.circuits.length === 0) {
       // No circuit has ever been observed: that is absence of
       // evidence, not evidence of health — never green.
-      circuitBadge.textContent = "Circuits: no data yet";
+      circuitBadge.textContent = t("circuits_no_data");
       circuitBadge.className = "badge";
     } else {
       const openCount = healthData.circuits.filter((c) => c.state === "open").length;
@@ -330,19 +1196,19 @@ async function loadStatus() {
         (c) => c.state !== "open" && c.state !== "half-open" && c.state !== "closed"
       ).length;
       if (openCount > 0) {
-        circuitBadge.textContent = `${openCount} Circuit(s) OPEN`;
+        circuitBadge.textContent = t("circuits_open", { n: openCount });
         circuitBadge.className = "badge err";
       } else if (halfOpenCount > 0) {
-        circuitBadge.textContent = `${halfOpenCount} Circuit(s) HALF-OPEN (probing)`;
+        circuitBadge.textContent = t("circuits_half_open", { n: halfOpenCount });
         circuitBadge.className = "badge warn";
       } else if (degradedCount > 0) {
-        circuitBadge.textContent = `${degradedCount} Circuit(s) degraded (recent failures)`;
+        circuitBadge.textContent = t("circuits_degraded", { n: degradedCount });
         circuitBadge.className = "badge degraded";
       } else if (unknownCount > 0) {
-        circuitBadge.textContent = "Circuits: state unknown";
+        circuitBadge.textContent = t("circuits_unknown");
         circuitBadge.className = "badge warn";
       } else {
-        circuitBadge.textContent = "Circuits Healthy";
+        circuitBadge.textContent = t("circuits_healthy");
         circuitBadge.className = "badge ok";
       }
     }
@@ -359,12 +1225,12 @@ async function loadStatus() {
       // so the rate and badge stay neutral instead of reading
       // as a measured (bad or good) rate.
       $("stat-cache-rate").textContent = "—";
-      cacheBadge.textContent = "no cache traffic yet";
+      cacheBadge.textContent = t("no_cache_traffic");
       cacheBadge.className = "badge";
     } else {
       const cacheRate = ((cache.hit_rate || 0) * 100).toFixed(1);
       $("stat-cache-rate").textContent = `${cacheRate}%`;
-      cacheBadge.textContent = `${cacheHits} hits / ${cacheMisses} misses`;
+      cacheBadge.textContent = t("cache_hits_misses", { hits: cacheHits, misses: cacheMisses });
       cacheBadge.className = `badge ${cacheHits > cacheMisses ? "ok" : ""}`;
     }
 
@@ -380,7 +1246,7 @@ async function loadStatus() {
     renderQuotaUnavailable();
     const circuitBadge = $("circuit-summary-badge");
     if (circuitBadge) {
-      circuitBadge.textContent = "Status unavailable (stale)";
+      circuitBadge.textContent = t("status_unavailable_stale");
       circuitBadge.className = "badge err";
     }
     // Every card fed by this fetch reads "unavailable", not the
@@ -397,21 +1263,21 @@ async function loadStatus() {
       "stat-cache-rate", "stat-cache-count", "stat-cache-mem",
     ]) {
       const node = $(id);
-      if (node) node.textContent = "unavailable";
+      if (node) node.textContent = t("unavailable");
     }
     // The badges fed by this fetch must not keep their last
     // (possibly green) verdict standing as if it were current.
     for (const id of ["token-ratio-badge", "cache-badge"]) {
       const node = $(id);
       if (node) {
-        node.textContent = "unavailable (stale)";
+        node.textContent = t("unavailable_stale");
         node.className = "badge err";
       }
     }
     const unpricedBadge = $("unpriced-badge");
     if (unpricedBadge) {
       unpricedBadge.hidden = false;
-      unpricedBadge.textContent = "costs unavailable";
+      unpricedBadge.textContent = t("costs_unavailable");
     }
     // The roles preview is fed by its own fetch: retry it so it
     // either refreshes or marks itself unavailable, never stale.
@@ -428,16 +1294,16 @@ async function loadStatus() {
 // with the server's, only measure elapsed time since the poll.
 function fmtDurationMs(ms) {
   const secs = Math.max(0, Math.round(ms / 1000));
-  if (secs < 60) return `${secs}s`;
+  if (secs < 60) return t("dur_s", { n: secs });
   const mins = Math.floor(secs / 60);
-  if (mins < 60) return secs % 60 ? `${mins}m ${secs % 60}s` : `${mins}m`;
+  if (mins < 60) return secs % 60 ? t("dur_ms", { m: mins, s: secs % 60 }) : t("dur_m", { n: mins });
   const hours = Math.floor(mins / 60);
-  return mins % 60 ? `${hours}h ${mins % 60}m` : `${hours}h`;
+  return mins % 60 ? t("dur_hm", { h: hours, m: mins % 60 }) : t("dur_h", { n: hours });
 }
 
 function fmtCountdown(resetInMs, fetchedAt) {
   const remaining = resetInMs - (Date.now() - fetchedAt);
-  return remaining <= 0 ? "due" : fmtDurationMs(remaining);
+  return remaining <= 0 ? t("due") : fmtDurationMs(remaining);
 }
 
 function fmtAge(ageMs, fetchedAt) {
@@ -470,18 +1336,18 @@ function renderDailyBudget(budget, fetchedAt) {
   strip.hidden = false;
   strip.replaceChildren();
   const line = el("div", "quota-line");
-  line.appendChild(el("b", "", "Daily budget"));
+  line.appendChild(el("b", "", t("daily_budget")));
   if (budget.spent_today_micros == null || budget.remaining_micros == null) {
     // Cap set but no cached same-day total: unknown, not $0.
     line.appendChild(
       document.createTextNode(
-        ` · cap ${fmtUsd(budget.cap_micros)} · spend unknown — no cached total yet (not $0)`
+        t("budget_unknown", { cap: fmtUsd(budget.cap_micros) })
       )
     );
   } else {
     line.appendChild(
       document.createTextNode(
-        ` · ${fmtUsd(budget.spent_today_micros)} spent of ${fmtUsd(budget.cap_micros)} cap · ${fmtUsd(budget.remaining_micros)} remaining`
+        t("budget_spent", { spent: fmtUsd(budget.spent_today_micros), cap: fmtUsd(budget.cap_micros), remaining: fmtUsd(budget.remaining_micros) })
       )
     );
   }
@@ -491,7 +1357,7 @@ function renderDailyBudget(budget, fetchedAt) {
     // the quota bars (low remaining = red).
     const left = budget.remaining_micros / budget.cap_micros;
     const bar = el("div", "quota-bar");
-    bar.title = "Daily budget remaining";
+    bar.title = t("budget_remaining_title");
     const fill = el(
       "div",
       "quota-fill" + (left < 0.1 ? " low" : left < 0.25 ? " mid" : "")
@@ -500,9 +1366,9 @@ function renderDailyBudget(budget, fetchedAt) {
     bar.appendChild(fill);
     strip.appendChild(bar);
   }
-  const meta = [`resets in ${fmtCountdown(budget.reset_in_ms, fetchedAt)} (UTC midnight)`];
+  const meta = [t("budget_resets", { when: fmtCountdown(budget.reset_in_ms, fetchedAt) })];
   if (budget.spend_as_of_age_ms != null) {
-    meta.push(`spend as of ${fmtAge(budget.spend_as_of_age_ms, fetchedAt)} ago`);
+    meta.push(t("budget_as_of", { age: fmtAge(budget.spend_as_of_age_ms, fetchedAt) }));
   }
   strip.appendChild(el("div", "quota-line", meta.join(" · ")));
 }
@@ -514,21 +1380,21 @@ function quotaWorstBadge(p) {
   const counts = p.health_counts || {};
   const keys = p.keys || {};
   const circuit = p.circuit || null;
-  if (p.enabled === false) return badge("disabled", "err", "Stored but not serving");
-  if (circuit && circuit.state === "open") return badge("circuit open", "err");
-  if (keys.total > 0 && keys.healthy === 0) return badge("no healthy keys", "err");
-  if (circuit && circuit.state === "half-open") return badge("circuit half-open", "warn");
-  if (counts.cooling > 0) return badge(`cooling (${counts.cooling})`, "cooling");
+  if (p.enabled === false) return badge(t("disabled"), "err", t("disabled_title"));
+  if (circuit && circuit.state === "open") return badge(t("circuit_open"), "err");
+  if (keys.total > 0 && keys.healthy === 0) return badge(t("no_healthy_keys"), "err");
+  if (circuit && circuit.state === "half-open") return badge(t("circuit_half_open"), "warn");
+  if (counts.cooling > 0) return badge(t("cooling_n", { n: counts.cooling }), "cooling");
   if (
     counts.degraded > 0 ||
     (circuit && circuit.state === "closed" && circuit.consecutive_failures > 0)
   ) {
-    return badge("degraded", "degraded");
+    return badge(t("degraded"), "degraded");
   }
-  if (keys.total > 0 && keys.healthy < keys.total) return badge("keys cooling", "warn");
-  if (counts.unknown > 0) return badge("unknown", "", "No health evidence for some models");
-  if (counts.healthy > 0) return badge("healthy", "ok");
-  return badge("unknown", "", "No health evidence yet");
+  if (keys.total > 0 && keys.healthy < keys.total) return badge(t("keys_cooling"), "warn");
+  if (counts.unknown > 0) return badge(t("unknown"), "", t("unknown_some_title"));
+  if (counts.healthy > 0) return badge(t("healthy"), "ok");
+  return badge(t("unknown"), "", t("unknown_yet_title"));
 }
 
 function renderQuotaCard(p, models, healthData, fetchedAt) {
@@ -548,36 +1414,36 @@ function renderQuotaCard(p, models, healthData, fetchedAt) {
   const keys = p.keys || { healthy: 0, total: 0, earliest_cooldown_ms: null };
   const parts = [];
   if (p.enabled === false) {
-    parts.push(`disabled — not serving · ${keys.total} keys configured`);
+    parts.push(t("disabled_not_serving", { n: keys.total }));
   } else {
-    parts.push(keys.total === 0 ? "no keys" : `keys ${keys.healthy}/${keys.total} healthy`);
+    parts.push(keys.total === 0 ? t("no_keys") : t("keys_healthy", { healthy: keys.healthy, total: keys.total }));
     if (keys.earliest_cooldown_ms != null && keys.healthy < keys.total) {
-      parts.push(`next key back in ${fmtCountdown(keys.earliest_cooldown_ms, fetchedAt)}`);
+      parts.push(t("next_key_back", { when: fmtCountdown(keys.earliest_cooldown_ms, fetchedAt) }));
     }
     if (!p.circuit) {
-      parts.push("circuit unknown");
+      parts.push(t("circuit_unknown"));
     } else if (p.circuit.state === "open" && p.circuit.tripped_until_ms != null) {
-      parts.push(`circuit open · probes in ${fmtCountdown(p.circuit.tripped_until_ms, fetchedAt)}`);
+      parts.push(t("circuit_open_probes", { when: fmtCountdown(p.circuit.tripped_until_ms, fetchedAt) }));
     } else if (p.circuit.state === "closed" && p.circuit.consecutive_failures > 0) {
-      parts.push(`circuit closed · ${p.circuit.consecutive_failures} recent failures`);
+      parts.push(t("circuit_closed_failures", { n: p.circuit.consecutive_failures }));
     } else {
-      parts.push(`circuit ${p.circuit.state}`);
+      parts.push(t("circuit_state", { state: circuitStateWord(p.circuit.state) }));
     }
   }
   const inFlight = models.reduce((sum, m) => sum + (m.in_flight || 0), 0);
-  if (inFlight > 0) parts.push(`${inFlight} in flight`);
+  if (inFlight > 0) parts.push(t("in_flight", { n: inFlight }));
   card.appendChild(el("div", "quota-line", parts.join(" · ")));
 
   // Model health counts (declared + tracked union, server-side).
   const counts = p.health_counts || {};
   const countParts = ["healthy", "cooling", "degraded", "unknown"]
     .filter((word) => counts[word] > 0)
-    .map((word) => `${counts[word]} ${word}`);
+    .map((word) => `${counts[word]} ${healthWord(word)}`);
   card.appendChild(
     el(
       "div",
       "quota-line",
-      countParts.length ? `models: ${countParts.join(" · ")}` : "models: none declared or tracked"
+      countParts.length ? t("models_line", { parts: countParts.join(" · ") }) : t("models_none")
     )
   );
 
@@ -586,36 +1452,41 @@ function renderQuotaCard(p, models, healthData, fetchedAt) {
   const quota = p.quota || {};
   const reporting =
     quota.models_declared > 0
-      ? `${quota.models_reporting || 0} of ${quota.models_declared} models reporting quota`
+      ? t("reporting_of", { reporting: quota.models_reporting || 0, declared: quota.models_declared })
       : quota.models_reporting > 0
-        ? `${quota.models_reporting} passthrough models reporting quota · 0 declared`
-        : "0 models declared";
+        ? t("reporting_passthrough", { reporting: quota.models_reporting })
+        : t("reporting_none");
   const lowest = quota.lowest_remaining || null;
   if (!lowest) {
     card.appendChild(
-      el("div", "quota-unknown", `Quota unknown — no rate-limit headers seen · ${reporting}`)
+      el("div", "quota-unknown", t("quota_unknown_headers", { reporting }))
     );
   } else {
     if (lowest.limit_requests != null && lowest.limit_requests > 0) {
       card.appendChild(
         quotaBar(
           lowest.remaining_requests / lowest.limit_requests,
-          `${lowest.remaining_requests} of ${lowest.limit_requests} requests remaining (lowest reported)`
+          t("quota_bar_title", { remaining: lowest.remaining_requests, limit: lowest.limit_requests })
         )
       );
     }
     const resetPart = lowest.reset_clamped
-      ? "reset ≥10m after report (≥10m hint capped)"
+      ? t("reset_capped")
       : lowest.reset_in_ms == null
-        ? "reset unknown"
-        : `resets in ${fmtCountdown(lowest.reset_in_ms, fetchedAt)}`;
+        ? t("reset_unknown")
+        : t("resets_in", { when: fmtCountdown(lowest.reset_in_ms, fetchedAt) });
     card.appendChild(
       el(
         "div",
         "quota-line",
-        `Lowest reported: ${bareModel(p.id, lowest.model)} · ${lowest.remaining_requests}` +
-          `${lowest.limit_requests != null ? ` of ${lowest.limit_requests}` : ""} requests left · ` +
-          `${resetPart} · reported ${fmtAge(lowest.age_ms, fetchedAt)} ago · ${reporting}`
+        t("lowest_reported", {
+          model: ltr(bareModel(p.id, lowest.model)),
+          remaining: lowest.remaining_requests,
+          of_limit: lowest.limit_requests != null ? t("of_limit", { limit: lowest.limit_requests }) : "",
+          reset: resetPart,
+          age: fmtAge(lowest.age_ms, fetchedAt),
+          reporting,
+        })
       )
     );
   }
@@ -630,39 +1501,39 @@ function renderQuotaCard(p, models, healthData, fetchedAt) {
       const left = m.rpm_remaining != null ? m.rpm_remaining : m.rpm_limit - (m.rpm_used || 0);
       const reset =
         m.rpm_reset_after_ms != null
-          ? ` · resets in ${fmtCountdown(m.rpm_reset_after_ms, fetchedAt)}`
+          ? t("rpm_reset", { when: fmtCountdown(m.rpm_reset_after_ms, fetchedAt) })
           : "";
-      return `${bareModel(p.id, m.model)} ${m.rpm_used || 0}/${m.rpm_limit} used · ${left} left${reset}`;
+      return t("rpm_used_left", { model: ltr(bareModel(p.id, m.model)), used: m.rpm_used || 0, limit: m.rpm_limit, left, reset });
     });
-    if (capped.length > shown.length) shown.push(`+${capped.length - shown.length} more`);
+    if (capped.length > shown.length) shown.push(t("more_n", { n: capped.length - shown.length }));
     card.appendChild(
-      el("div", "quota-line", `Router cap (configured RPM): ${shown.join("; ")}`)
+      el("div", "quota-line", t("router_cap", { parts: shown.join("; ") }))
     );
   }
 
   // Measured trailing-24h outcomes, pooled over served models.
   if (healthData.measured_available === false) {
     card.appendChild(
-      el("div", "quota-unknown", "Measured unavailable — storage error (not zero traffic)")
+      el("div", "quota-unknown", t("measured_unavailable"))
     );
   } else if (!p.measured) {
-    card.appendChild(el("div", "quota-unknown", "No measured traffic in 24h — unknown"));
+    card.appendChild(el("div", "quota-unknown", t("measured_none")));
   } else {
     const p50s = models
       .filter((m) => m.measured && m.measured.latency_p50_ms != null)
       .sort((a, b) => (b.measured.samples || 0) - (a.measured.samples || 0))
       .slice(0, 3)
-      .map((m) => `${bareModel(p.id, m.model)} p50 ${m.measured.latency_p50_ms}ms`);
+      .map((m) => `${ltr(bareModel(p.id, m.model))} p50 ${m.measured.latency_p50_ms}ms`);
     const p50Part = p50s.length
       ? ` · ${p50s.join(" · ")}`
       : p.measured.success_samples === 0
-        ? " · p50 unknown (no successes)"
+        ? t("p50_unknown")
         : "";
     card.appendChild(
       el(
         "div",
         "quota-line",
-        `Measured 24h: ${(p.measured.success_rate * 100).toFixed(1)}% success · ${p.measured.samples} samples${p50Part}`
+        t("measured_line", { rate: (p.measured.success_rate * 100).toFixed(1), samples: p.measured.samples, extra: p50Part })
       )
     );
   }
@@ -680,12 +1551,12 @@ function renderQuota(healthData, statusData, fetchedAt) {
   if (!healthData || !Array.isArray(healthData.providers)) {
     // Failed health fetch: clear the grid rather than leaving
     // stale cards standing as current.
-    note.textContent = "unavailable (stale)";
+    note.textContent = t("unavailable_stale");
     note.className = "badge err";
     grid.replaceChildren();
     return;
   }
-  note.textContent = `${healthData.providers.length} providers`;
+  note.textContent = t("n_providers", { n: healthData.providers.length });
   note.className = "badge";
   const modelsByProvider = {};
   for (const m of healthData.models || []) {
@@ -698,7 +1569,7 @@ function renderQuota(healthData, statusData, fetchedAt) {
     )
   );
   if (healthData.providers.length === 0) {
-    grid.appendChild(el("p", "muted", "No providers configured — quota unknown."));
+    grid.appendChild(el("p", "muted", t("no_providers_quota")));
   }
 }
 
@@ -712,7 +1583,7 @@ function renderQuotaUnavailable() {
   const note = $("quota-note");
   if (grid) grid.replaceChildren();
   if (note) {
-    note.textContent = "unavailable (stale)";
+    note.textContent = t("unavailable_stale");
     note.className = "badge err";
   }
 }
@@ -741,18 +1612,24 @@ function renderRoleCard(roleKey, roleData) {
         : "";
   const statusText =
     status === "rate_limited"
-      ? "rate limited"
+      ? t("rate_limited")
       : untestedReady
         ? basis === "never_observed"
-          ? "ready (untested)"
-          : "ready (unverified)"
-        : status;
+          ? t("ready_untested")
+          : t("ready_unverified")
+        : status === "ready"
+          ? t("status_ready")
+          : status === "cooling"
+            ? t("status_cooling")
+            : status === "unavailable"
+              ? t("status_unavailable")
+              : ltr(status);
   header.appendChild(
     badge(
       statusText,
       statusCls,
       untestedReady
-        ? "No successful request has been observed on this route yet"
+        ? t("untested_title")
         : undefined
     )
   );
@@ -761,7 +1638,7 @@ function renderRoleCard(roleKey, roleData) {
   const modelWrap = el("div");
   const model = roleData.model ? String(roleData.model) : "";
   if (!model) {
-    modelWrap.appendChild(el("span", "muted", "(no model assigned)"));
+    modelWrap.appendChild(el("span", "muted", t("no_model_assigned")));
   } else {
     const isVr = model.startsWith("VIBE_ROUTER_") || model.startsWith("VR_");
     modelWrap.appendChild(el("span", isVr ? "badge badge-vibe-router-combo" : "role-model", model));
@@ -777,16 +1654,16 @@ function renderRoleCard(roleKey, roleData) {
   if (roleData.context_window) {
     meta.appendChild(
       badge(
-        `${fmtTokens(roleData.context_window)} ctx${roleData.context_window_defaulted ? " (default)" : ""}`,
+        t(roleData.context_window_defaulted ? "ctx_default" : "ctx_plain", { n: fmtTokens(roleData.context_window) }),
         "role-class-badge",
         roleData.context_window_defaulted
-          ? "Default figure — the model's actual context window is unknown"
+          ? t("ctx_default_title")
           : undefined
       )
     );
   }
   if (roleData.recommended_ticket_size) {
-    meta.appendChild(badge(`Ticket ${roleData.recommended_ticket_size}`, "role-class-badge"));
+    meta.appendChild(badge(t("ticket_n", { n: roleData.recommended_ticket_size }), "role-class-badge"));
   }
   card.appendChild(meta);
 
@@ -797,7 +1674,7 @@ async function loadAssignment() {
   const grid = $("roles-full-grid");
   try {
     const data = await api("/api/assignment");
-    $("assignment-refreshed").textContent = `Assignment refreshed: ${data.refreshed_at}`;
+    $("assignment-refreshed").textContent = t("assignment_refreshed", { when: ltr(data.refreshed_at) });
     const offlineBadge = $("assignment-offline-badge");
     const roles = Object.values(data.roles || {});
     // Green only with evidence: at least one role whose readiness
@@ -809,17 +1686,17 @@ async function loadAssignment() {
     );
     const allReady = roles.length > 0 && roles.every((r) => r.status === "ready");
     if (data.offline_fallback_recommended) {
-      offlineBadge.textContent = "Offline Fallback Recommended";
+      offlineBadge.textContent = t("offline_fallback");
       offlineBadge.className = "badge err";
     } else if (allReady && anyProven) {
-      offlineBadge.textContent = "Online Ready";
+      offlineBadge.textContent = t("online_ready");
       offlineBadge.className = "badge ok";
     } else if (allReady) {
-      offlineBadge.textContent = "Ready (untested)";
+      offlineBadge.textContent = t("ready_untested_cap");
       offlineBadge.className = "badge warn";
-      offlineBadge.title = "Every role has an assigned model, but no successful request has been observed on any role route yet";
+      offlineBadge.title = t("ready_untested_title");
     } else {
-      offlineBadge.textContent = "Roles not all ready";
+      offlineBadge.textContent = t("roles_not_ready");
       offlineBadge.className = "badge warn";
       offlineBadge.title = "";
     }
@@ -831,11 +1708,11 @@ async function loadAssignment() {
     // The badge and refresh line must not keep claiming readiness
     // or a fresh refresh time when the load just failed.
     const offlineBadge = $("assignment-offline-badge");
-    offlineBadge.textContent = "Unavailable (stale)";
+    offlineBadge.textContent = t("unavailable_stale_cap");
     offlineBadge.className = "badge err";
     offlineBadge.title = "";
-    $("assignment-refreshed").textContent = "Assignment refresh failed — assignments unavailable";
-    grid.replaceChildren(el("p", "muted", `Could not load assignments: ${e.message}`));
+    $("assignment-refreshed").textContent = t("assignment_refresh_failed");
+    grid.replaceChildren(el("p", "muted", t("could_not_assignments", { msg: ltr(e.message) })));
   }
 }
 
@@ -852,7 +1729,7 @@ async function loadAssignmentPreview() {
     const previewGrid = $("roles-preview-grid");
     if (previewGrid) {
       previewGrid.replaceChildren(
-        el("p", "muted", `Roles unavailable (stale): ${e.message}`)
+        el("p", "muted", t("roles_unavailable_stale", { msg: ltr(e.message) }))
       );
     }
   }
@@ -867,14 +1744,13 @@ async function loadProviders() {
       api("/api/health").catch(() => null),
     ]);
 
-    $("providers-count").textContent = `${providers.length} providers`;
+    $("providers-count").textContent = t("n_providers", { n: providers.length });
     const rows = $("provider-rows");
     rows.replaceChildren();
     const providerNote = $("provider-note");
     providerNote.hidden = providers.length > 0;
     if (providers.length === 0) {
-      providerNote.textContent =
-        "No providers configured. Define providers in vibe-router.toml or add them via POST /api/providers.";
+      providerNote.textContent = t("no_providers_full");
     }
 
     // healthData is null when /api/health failed: rows must
@@ -888,14 +1764,14 @@ async function loadProviders() {
 
       const modelsCell = td("");
       if (p.enabled === false) {
-        modelsCell.appendChild(badge("disabled", "err", "Stored but not serving"));
+        modelsCell.appendChild(badge(t("disabled"), "err", t("disabled_title")));
         modelsCell.appendChild(document.createTextNode(" "));
       }
       if (p.models.length > 0) {
         for (const m of p.models) {
           const h = m.health || "unknown";
           const badgeCls = h === "healthy" ? "ok" : h === "cooling" ? "cooling" : h === "degraded" ? "degraded" : h === "rate_limited" ? "rate_limited" : "";
-          modelsCell.appendChild(badge(m.id, badgeCls, `status: ${h}`));
+          modelsCell.appendChild(badge(m.id, badgeCls, t("status_title_word", { word: healthWord(h) })));
           modelsCell.appendChild(document.createTextNode(" "));
         }
       } else {
@@ -903,25 +1779,25 @@ async function loadProviders() {
           el(
             "span",
             "muted font-xs",
-            p.passthrough ? "(passthrough all)" : "(no models declared)"
+            p.passthrough ? t("passthrough_all") : t("no_models_declared")
           )
         );
       }
 
       const originCell = td("");
-      originCell.appendChild(p.from_file ? badge("file", "") : badge("runtime", ""));
+      originCell.appendChild(p.from_file ? badge(t("origin_file"), "") : badge(t("origin_runtime"), ""));
       originCell.appendChild(document.createTextNode(" "));
       const keyCount = p.key_count || 0;
       const healthyKeys = p.healthy_keys ?? keyCount;
       originCell.appendChild(
         keyCount === 0
-          ? badge("no key", "")
+          ? badge(t("no_key"), "")
           : badge(
-              `${healthyKeys}/${keyCount} keys`,
+              t("keys_fraction", { healthy: healthyKeys, total: keyCount }),
               // Green only when every key is healthy; a partial
               // pool is degraded, not ok.
               healthyKeys === keyCount ? "ok" : healthyKeys === 0 ? "cooling" : "warn",
-              "healthy / total keys"
+              t("keys_fraction_title")
             )
       );
 
@@ -931,20 +1807,20 @@ async function loadProviders() {
       const circuitState = !healthData ? "unknown" : circuit ? circuit.state : "unknown";
       const circuitBadge =
         p.enabled === false
-          ? badge("not serving", "", "Provider disabled")
+          ? badge(t("not_serving"), "", t("provider_disabled_title"))
           : circuitState === "open"
-            ? badge("circuit open", "err", "Circuit OPEN (5xx tripped)")
+            ? badge(t("circuit_open"), "err", t("circuit_open_title"))
             : circuitState === "half-open"
-              ? badge("circuit half-open", "warn", "Circuit HALF-OPEN (probing)")
+              ? badge(t("circuit_half_open"), "warn", t("circuit_half_open_title"))
               : circuitState === "closed" && circuit && circuit.consecutive_failures > 0
                 ? badge(
-                    `circuit closed · ${circuit.consecutive_failures} recent failure${circuit.consecutive_failures === 1 ? "" : "s"}`,
+                    t("circuit_closed_failures", { n: circuit.consecutive_failures }),
                     "degraded",
-                    "Circuit CLOSED but the freshest verdicts are failures (below the trip threshold) — degraded, not healthy"
+                    t("circuit_closed_failures_title")
                   )
                 : circuitState === "closed"
-                  ? badge("circuit closed", "ok", "Circuit CLOSED (no recent failures)")
-                : badge("circuit unknown", "", "No health data");
+                  ? badge(t("circuit_closed"), "ok", t("circuit_closed_title"))
+                : badge(t("circuit_unknown"), "", t("no_health_data_title"));
 
       tr.appendChild(td("mono font-bold", p.id));
       tr.appendChild(td("mono muted font-xs", p.base_url));
@@ -955,12 +1831,12 @@ async function loadProviders() {
     }
   } catch (e) {
     console.error("Failed to load providers:", e);
-    $("providers-count").textContent = "unavailable (stale)";
+    $("providers-count").textContent = t("unavailable_stale");
     // Old rows must not stand as the current provider list.
     $("provider-rows").replaceChildren();
     const note = $("provider-note");
     note.hidden = false;
-    note.textContent = `Could not load providers (unavailable): ${e.message}`;
+    note.textContent = t("could_not_providers", { msg: ltr(e.message) });
   }
 }
 
@@ -970,7 +1846,7 @@ async function loadCombos() {
   try {
     const [combos, models] = await Promise.all([api("/api/combos"), api("/v1/models")]);
 
-    $("combos-count").textContent = `${combos.length} combos`;
+    $("combos-count").textContent = t("n_combos", { n: combos.length });
     $("combo-note").hidden = true;
     const list = $("combo-list");
     list.replaceChildren();
@@ -990,23 +1866,23 @@ async function loadCombos() {
       const div = el("div", `combo ${isAuto ? "is-vibe-router-combo is-vr-combo" : ""}`);
 
       div.appendChild(el("span", "name", c.name));
-      if (isAuto) div.appendChild(badge("AUTO", "badge-vibe-router-combo", "Generated auto-combo"));
+      if (isAuto) div.appendChild(badge(t("auto_badge"), "badge-vibe-router-combo", t("auto_title")));
       div.appendChild(
         c.origin === "file" || (c.from_file && !c.shadowed_file)
-          ? badge("file", "", "Declared in vibe-router.toml")
+          ? badge(t("origin_file"), "", t("origin_file_title"))
           : isAuto
-            ? badge("generated", "", "Generated from same-model providers")
-            : badge("runtime", "", "Authored in runtime")
+            ? badge(t("origin_generated"), "", t("origin_generated_title"))
+            : badge(t("origin_runtime"), "", t("origin_runtime_title"))
       );
       if (c.shadowed_file) {
         div.appendChild(
-          badge("shadows file", "warn", "Runtime combo shadows the file combo of the same name; deleting it restores the file combo")
+          badge(t("shadows_file"), "warn", t("shadows_file_title"))
         );
       }
       div.appendChild(el("span", "chain", c.models.join(" → ")));
 
       const actions = el("span", "actions");
-      const testBtn = el("button", "btn-test-combo", "Select Test");
+      const testBtn = el("button", "btn-test-combo", t("select_test"));
       testBtn.dataset.name = c.name;
       testBtn.addEventListener("click", () => {
         $("test-model").value = c.name;
@@ -1020,15 +1896,15 @@ async function loadCombos() {
       // File combos are config-managed; auto/catalog combos
       // would simply regenerate.
       if (c.origin === "runtime" && !isAuto) {
-        const delBtn = el("button", "btn-del danger", "Delete");
+        const delBtn = el("button", "btn-del danger", t("delete"));
         delBtn.dataset.name = c.name;
         delBtn.addEventListener("click", async () => {
-          if (!confirm(`Delete runtime combo "${c.name}"?`)) return;
+          if (!confirm(t("confirm_delete_combo", { name: c.name }))) return;
           try {
             await api(`/api/combos/${encodeURIComponent(c.name)}`, { method: "DELETE" });
             loadCombos();
           } catch (e) {
-            alert(`Delete failed: ${e.message}`);
+            alert(t("delete_failed", { msg: e.message }));
           }
         });
         actions.appendChild(delBtn);
@@ -1039,11 +1915,11 @@ async function loadCombos() {
     }
   } catch (e) {
     console.error("Failed to load combos:", e);
-    $("combos-count").textContent = "unavailable (stale)";
+    $("combos-count").textContent = t("unavailable_stale");
     $("combo-list").replaceChildren();
     const note = $("combo-note");
     note.hidden = false;
-    note.textContent = `Could not load combos (unavailable): ${e.message}`;
+    note.textContent = t("could_not_combos", { msg: ltr(e.message) });
   }
 }
 
@@ -1054,7 +1930,7 @@ $("combo-save")?.addEventListener("click", async () => {
   const models = $("combo-models").value.split(",").map((s) => s.trim()).filter(Boolean);
 
   if (!name || models.length === 0) {
-    msg.textContent = "Name and at least one model required.";
+    msg.textContent = t("combo_required");
     return;
   }
   // Omit an empty description: the API preserves the stored
@@ -1069,11 +1945,11 @@ $("combo-save")?.addEventListener("click", async () => {
     $("combo-name").value = "";
     $("combo-desc").value = "";
     $("combo-models").value = "";
-    msg.textContent = "Saved!";
+    msg.textContent = t("saved");
     setTimeout(() => { msg.textContent = ""; }, 2000);
     loadCombos();
   } catch (e) {
-    msg.textContent = "Save failed: " + e.message;
+    msg.textContent = t("save_failed", { msg: e.message });
   }
 });
 
@@ -1084,12 +1960,12 @@ async function loadAliases() {
     const data = await api("/api/aliases");
     const aliases = data.aliases || {};
     const keys = Object.keys(aliases);
-    $("aliases-count").textContent = `${keys.length} aliases`;
+    $("aliases-count").textContent = t("n_aliases", { n: keys.length });
     const tbody = $("alias-rows");
     tbody.replaceChildren();
     const aliasNote = $("alias-note");
     aliasNote.hidden = keys.length > 0;
-    if (keys.length === 0) aliasNote.textContent = "No virtual aliases configured yet.";
+    if (keys.length === 0) aliasNote.textContent = t("no_aliases");
 
     for (const key of keys) {
       const tr = el("tr");
@@ -1097,15 +1973,15 @@ async function loadAliases() {
       tr.appendChild(td("mono muted font-xs", aliases[key]));
 
       const actionCell = td("right");
-      const delBtn = el("button", "btn-del danger font-xs", "Delete");
+      const delBtn = el("button", "btn-del danger font-xs", t("delete"));
       delBtn.dataset.alias = key;
       delBtn.addEventListener("click", async () => {
-        if (!confirm(`Delete alias "${key}"?`)) return;
+        if (!confirm(t("confirm_delete_alias", { name: key }))) return;
         try {
           await api(`/api/aliases/${encodeURIComponent(key)}`, { method: "DELETE" });
           loadAliases();
         } catch (e) {
-          alert(`Delete failed: ${e.message}`);
+          alert(t("delete_failed", { msg: e.message }));
         }
       });
       actionCell.appendChild(delBtn);
@@ -1114,11 +1990,11 @@ async function loadAliases() {
     }
   } catch (e) {
     console.error("Failed to load aliases:", e);
-    $("aliases-count").textContent = "unavailable (stale)";
+    $("aliases-count").textContent = t("unavailable_stale");
     $("alias-rows").replaceChildren();
     const note = $("alias-note");
     note.hidden = false;
-    note.textContent = `Could not load aliases (unavailable): ${e.message}`;
+    note.textContent = t("could_not_aliases", { msg: ltr(e.message) });
   }
 }
 
@@ -1129,7 +2005,7 @@ $("alias-save")?.addEventListener("click", async () => {
   const target = $("alias-target").value.trim();
 
   if (!alias || !target) {
-    msg.textContent = "Alias and target required.";
+    msg.textContent = t("alias_required");
     return;
   }
   try {
@@ -1140,11 +2016,11 @@ $("alias-save")?.addEventListener("click", async () => {
     });
     $("alias-name").value = "";
     $("alias-target").value = "";
-    msg.textContent = "Alias saved!";
+    msg.textContent = t("alias_saved");
     setTimeout(() => { msg.textContent = ""; }, 2000);
     loadAliases();
   } catch (e) {
-    msg.textContent = "Save failed: " + e.message;
+    msg.textContent = t("save_failed", { msg: e.message });
   }
 });
 
@@ -1154,30 +2030,30 @@ async function loadProxies() {
   try {
     const data = await api("/api/proxies");
     const proxies = data.proxies || [];
-    $("proxies-count").textContent = `${proxies.length} proxies`;
+    $("proxies-count").textContent = t("n_proxies", { n: proxies.length });
     const tbody = $("proxy-rows");
     tbody.replaceChildren();
     const proxyNote = $("proxy-note");
     proxyNote.hidden = proxies.length > 0;
-    if (proxies.length === 0) proxyNote.textContent = "No tagged proxies registered yet.";
+    if (proxies.length === 0) proxyNote.textContent = t("no_proxies");
 
     for (const p of proxies) {
       const tr = el("tr");
       tr.appendChild(td("mono font-bold", p.id));
       tr.appendChild(td("", badge(p.tag, p.tag === "cf-worker" ? "badge-vibe-router-combo" : "ok")));
       tr.appendChild(td("mono muted font-xs", p.url));
-      tr.appendChild(td("", p.enabled ? badge("active", "ok") : badge("disabled", "cooling")));
+      tr.appendChild(td("", p.enabled ? badge(t("active"), "ok") : badge(t("disabled"), "cooling")));
 
       const actionCell = td("right");
-      const delBtn = el("button", "btn-del danger font-xs", "Delete");
+      const delBtn = el("button", "btn-del danger font-xs", t("delete"));
       delBtn.dataset.id = p.id;
       delBtn.addEventListener("click", async () => {
-        if (!confirm(`Remove proxy "${p.id}"?`)) return;
+        if (!confirm(t("confirm_remove_proxy", { name: p.id }))) return;
         try {
           await api(`/api/proxies/${encodeURIComponent(p.id)}`, { method: "DELETE" });
           loadProxies();
         } catch (e) {
-          alert(`Delete failed: ${e.message}`);
+          alert(t("delete_failed", { msg: e.message }));
         }
       });
       actionCell.appendChild(delBtn);
@@ -1186,11 +2062,11 @@ async function loadProxies() {
     }
   } catch (e) {
     console.error("Failed to load proxies:", e);
-    $("proxies-count").textContent = "unavailable (stale)";
+    $("proxies-count").textContent = t("unavailable_stale");
     $("proxy-rows").replaceChildren();
     const note = $("proxy-note");
     note.hidden = false;
-    note.textContent = `Could not load proxies (unavailable): ${e.message}`;
+    note.textContent = t("could_not_proxies", { msg: ltr(e.message) });
   }
 }
 
@@ -1224,7 +2100,7 @@ $("proxy-save")?.addEventListener("click", async () => {
   const customId = $("proxy-id").value.trim();
 
   if (!url) {
-    msg.textContent = "Proxy URL required.";
+    msg.textContent = t("proxy_url_required");
     return;
   }
   const id = customId || deriveProxyId(url);
@@ -1242,14 +2118,14 @@ $("proxy-save")?.addEventListener("click", async () => {
     $("proxy-id").value = "";
     msg.textContent =
       result?.outcome === "updated"
-        ? "Proxy updated!"
+        ? t("proxy_updated")
         : result?.outcome === "unchanged"
-          ? "Proxy already exists (unchanged)."
-          : "Proxy added!";
+          ? t("proxy_unchanged")
+          : t("proxy_added");
     setTimeout(() => { msg.textContent = ""; }, 2000);
     loadProxies();
   } catch (e) {
-    msg.textContent = "Add failed: " + e.message;
+    msg.textContent = t("add_failed", { msg: e.message });
   }
 });
 
@@ -1260,15 +2136,15 @@ $("btn-copy-worker-script")?.addEventListener("click", async () => {
     if (!resp.ok) {
       // Never copy an error envelope to the clipboard as if it
       // were the worker script.
-      throw new Error(`server returned ${resp.status}`);
+      throw new Error(t("server_returned", { status: resp.status }));
     }
     const script = await resp.text();
     await navigator.clipboard.writeText(script);
     const orig = btn.textContent;
-    btn.textContent = "✓ Copied to Clipboard!";
+    btn.textContent = t("copied_clipboard");
     setTimeout(() => { btn.textContent = orig; }, 2500);
   } catch (e) {
-    alert(`Could not copy script: ${e.message}. Open /api/relay/worker.js in your browser.`);
+    alert(t("copy_script_failed", { msg: e.message }));
   }
 });
 
@@ -1308,21 +2184,21 @@ async function loadCosts() {
     const note = $("costs-unpriced-note");
     note.hidden = unpriced === 0;
     if (unpriced > 0) {
-      note.textContent = `Warning: ${unpriced} requests were served without a declared pricing rate — total spend is understated.`;
+      note.textContent = t("unpriced_warning", { n: unpriced });
     }
   } catch (e) {
     console.error("Failed to load costs:", e);
-    $("costs-total-spend").textContent = "unavailable";
-    $("costs-avg-lat").textContent = "unavailable";
-    $("costs-p50").textContent = "unavailable";
-    $("costs-p95-p99").textContent = "unavailable";
+    $("costs-total-spend").textContent = t("unavailable");
+    $("costs-avg-lat").textContent = t("unavailable");
+    $("costs-p50").textContent = t("unavailable");
+    $("costs-p95-p99").textContent = t("unavailable");
     // The spend tables must not keep the previous load's rows
     // standing as current figures.
     $("costs-provider-rows").replaceChildren();
     $("costs-model-rows").replaceChildren();
     const note = $("costs-unpriced-note");
     note.hidden = false;
-    note.textContent = `Could not load costs (unavailable): ${e.message}`;
+    note.textContent = t("could_not_costs", { msg: ltr(e.message) });
   }
 }
 
@@ -1337,11 +2213,11 @@ $("btn-run-test")?.addEventListener("click", async () => {
   const statusEl = $("test-status");
 
   if (!model) {
-    statusEl.textContent = "Specify a target model, combo, or alias";
+    statusEl.textContent = t("tester_specify");
     return;
   }
 
-  statusEl.textContent = "Connecting...";
+  statusEl.textContent = t("connecting");
   outBox.hidden = false;
   outBox.textContent = "";
 
@@ -1367,15 +2243,14 @@ $("btn-run-test")?.addEventListener("click", async () => {
         // The playground spends inference quota, so it needs an
         // inference key (server.api_keys); a distinct admin key
         // (server.admin_keys) alone cannot run it.
-        errText +=
-          " — the playground requires an inference API key (server.api_keys); an admin-only key cannot spend inference quota.";
+        errText += t("tester_key_note");
       }
       outBox.textContent = `[HTTP ${resp.status}] ${errText}`;
-      statusEl.textContent = `Failed in ${(performance.now() - t0).toFixed(0)}ms`;
+      statusEl.textContent = t("failed_in", { ms: (performance.now() - t0).toFixed(0) });
       return;
     }
 
-    statusEl.textContent = "Streaming response...";
+    statusEl.textContent = t("streaming");
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let text = "";
@@ -1408,7 +2283,7 @@ $("btn-run-test")?.addEventListener("click", async () => {
           return;
         }
         if (parsed.choices?.[0]?.finish_reason === "error") {
-          streamError = streamError || "upstream reported finish_reason: error";
+          streamError = streamError || t("upstream_finish_error");
         }
         const delta = parsed.choices?.[0]?.delta?.content || "";
         text += delta;
@@ -1443,16 +2318,16 @@ $("btn-run-test")?.addEventListener("click", async () => {
     const elapsed = (performance.now() - t0).toFixed(0);
     if (streamError) {
       outBox.textContent = text ? `${text}\n[error] ${streamError}` : `[error] ${streamError}`;
-      statusEl.textContent = `Failed in ${elapsed}ms: ${streamError}`;
+      statusEl.textContent = t("failed_in_msg", { ms: elapsed, msg: streamError });
     } else if (!sawDone) {
-      statusEl.textContent = `Truncated in ${elapsed}ms (stream ended without [DONE])`;
+      statusEl.textContent = t("truncated_in", { ms: elapsed });
     } else {
-      statusEl.textContent = `Completed in ${elapsed}ms`;
+      statusEl.textContent = t("completed_in", { ms: elapsed });
     }
     loadStatus();
   } catch (e) {
-    outBox.textContent = `Error: ${e.message}`;
-    statusEl.textContent = "Execution failed";
+    outBox.textContent = t("error_msg", { msg: e.message });
+    statusEl.textContent = t("execution_failed");
   }
 });
 
@@ -1466,30 +2341,30 @@ $("btn-run-test")?.addEventListener("click", async () => {
 // providers that have no stated estimate beside them.
 
 const LIMIT_DIMENSIONS = [
-  ["rpm", "requests/min"],
-  ["rpd", "requests/day"],
-  ["rpw", "requests/week"],
-  ["rpmo", "requests/month"],
-  ["tpm", "tokens/min"],
-  ["tpd", "tokens/day"],
-  ["tpw", "tokens/week"],
-  ["tpmo", "tokens/month"],
-  ["concurrency", "concurrent"],
+  ["rpm", "dim_rpm"],
+  ["rpd", "dim_rpd"],
+  ["rpw", "dim_rpw"],
+  ["rpmo", "dim_rpmo"],
+  ["tpm", "dim_tpm"],
+  ["tpd", "dim_tpd"],
+  ["tpw", "dim_tpw"],
+  ["tpmo", "dim_tpmo"],
+  ["concurrency", "dim_concurrency"],
 ];
 
 function fmtCount(n) {
-  return Number(n).toLocaleString("en-US");
+  return Number(n).toLocaleString(lang === "fa" ? "fa-IR" : "en-US");
 }
 
 function estimateText(estimate, unit) {
   if (!estimate) return null;
   const basis =
     estimate.basis === "stated_monthly"
-      ? "stated monthly limit"
+      ? t("basis_monthly")
       : estimate.basis === "stated_daily_x30"
-        ? "stated daily limit × 30 days"
-        : "smaller of stated daily × 30 and stated monthly limit";
-  return `≈ ${fmtCount(estimate.value)} ${unit}/month (${basis})`;
+        ? t("basis_daily_x30")
+        : t("basis_smaller");
+  return t("estimate_line", { value: fmtCount(estimate.value), unit: t(unit), basis });
 }
 
 function renderFreeTierCard(p) {
@@ -1503,34 +2378,33 @@ function renderFreeTierCard(p) {
   head.appendChild(title);
   head.appendChild(
     p.models_with_stated_quota > 0
-      ? badge("stated limits", "ok")
-      : badge("quota unknown", "warn", "No catalog source stated a free-tier limit")
+      ? badge(t("stated_limits"), "ok")
+      : badge(t("quota_unknown_badge"), "warn", t("quota_unknown_badge_title"))
   );
   card.appendChild(head);
 
-  card.appendChild(el("div", "quota-line", p.base_url || "endpoint unknown"));
+  card.appendChild(el("div", "quota-line", p.base_url ? ltr(p.base_url) : t("endpoint_unknown")));
   const freeParts = [];
-  if (p.free_models > 0) freeParts.push(`${p.free_models} known-free`);
-  if (p.paid_models > 0) freeParts.push(`${p.paid_models} known-paid`);
-  if (p.unknown_free_models > 0) freeParts.push(`${p.unknown_free_models} free/paid unknown`);
+  if (p.free_models > 0) freeParts.push(t("known_free", { n: p.free_models }));
+  if (p.paid_models > 0) freeParts.push(t("known_paid", { n: p.paid_models }));
+  if (p.unknown_free_models > 0) freeParts.push(t("free_paid_unknown", { n: p.unknown_free_models }));
   card.appendChild(
     el(
       "div",
       "quota-line",
-      `models: ${p.models_total} · ${p.models_with_stated_quota} with stated quota · ` +
-        `${p.models_unknown_quota} quota unknown / not stated` +
+      t("free_models_line", { total: p.models_total, stated: p.models_with_stated_quota, unknown: p.models_unknown_quota }) +
         (freeParts.length ? ` · ${freeParts.join(" · ")}` : "")
     )
   );
   if (p.billing) {
-    card.appendChild(el("div", "quota-line", `billing: ${p.billing} (operator-declared)`));
+    card.appendChild(el("div", "quota-line", t("billing_line", { value: ltr(p.billing) })));
   }
   if (p.duplicate_of) {
     card.appendChild(
       el(
         "div",
         "quota-unknown",
-        `Duplicate registration of ${p.duplicate_of} (identical endpoint + stated limits) — counted once in totals.`
+        t("duplicate_of", { name: ltr(p.duplicate_of) })
       )
     );
   }
@@ -1538,27 +2412,27 @@ function renderFreeTierCard(p) {
   const sets = Array.isArray(p.limit_sets) ? p.limit_sets : [];
   if (sets.length === 0) {
     card.appendChild(
-      el("div", "quota-unknown", "Free quota unknown — no stated limits in the catalog.")
+      el("div", "quota-unknown", t("free_quota_unknown"))
     );
   }
   for (const set of sets) {
     const limits = set.limits || {};
     const stated = LIMIT_DIMENSIONS.filter(([key]) => limits[key] != null).map(
-      ([key, label]) => `${fmtCount(limits[key])} ${label}`
+      ([key, label]) => `${fmtCount(limits[key])} ${t(label)}`
     );
     card.appendChild(
       el(
         "div",
         "quota-line",
         stated.length
-          ? `Stated: ${stated.join(" · ")}`
-          : "Stated: no numeric quota (note only) — quota unknown"
+          ? t("stated_line", { parts: stated.join(" · ") })
+          : t("stated_no_numeric")
       )
     );
     const meta = [];
-    if (limits.basis) meta.push(`basis ${limits.basis}`);
-    if (limits.reset_window) meta.push(`resets ${limits.reset_window}`);
-    if (limits.source) meta.push(`source ${limits.source}`);
+    if (limits.basis) meta.push(t("meta_basis", { value: ltr(limits.basis) }));
+    if (limits.reset_window) meta.push(t("meta_resets", { value: ltr(limits.reset_window) }));
+    if (limits.source) meta.push(t("meta_source", { value: ltr(limits.source) }));
     if (meta.length) card.appendChild(el("div", "quota-line", meta.join(" · ")));
     const modelNames = Array.isArray(set.models) ? set.models : [];
     const shown = modelNames.slice(0, 4).join(", ");
@@ -1566,23 +2440,25 @@ function renderFreeTierCard(p) {
       el(
         "div",
         "quota-line",
-        `stated identically for ${set.model_count} model${set.model_count === 1 ? "" : "s"}` +
-          (shown ? `: ${shown}` : "") +
-          (modelNames.length > 4 ? ` +${modelNames.length - 4} more` : "") +
-          " — shown once, never multiplied (sharing per account vs per model is not stated)"
+        t("stated_identically", {
+          n: set.model_count,
+          names:
+            (shown ? `: ${ltr(shown)}` : "") +
+            (modelNames.length > 4 ? ` ${t("more_n", { n: modelNames.length - 4 })}` : ""),
+        })
       )
     );
     const estimates = [
-      estimateText(set.monthly_requests_estimate, "requests"),
-      estimateText(set.monthly_tokens_estimate, "tokens"),
+      estimateText(set.monthly_requests_estimate, "unit_requests"),
+      estimateText(set.monthly_tokens_estimate, "unit_tokens"),
     ].filter(Boolean);
     card.appendChild(
       el(
         "div",
         estimates.length ? "quota-line" : "quota-unknown",
         estimates.length
-          ? `Monthly estimate: ${estimates.join(" · ")}`
-          : "Monthly estimate unknown — no stated daily or monthly limit."
+          ? t("monthly_estimate", { parts: estimates.join(" · ") })
+          : t("monthly_estimate_unknown")
       )
     );
   }
@@ -1591,7 +2467,7 @@ function renderFreeTierCard(p) {
       el(
         "div",
         "quota-unknown",
-        "Multiple distinct stated limit sets — no provider monthly estimate (sets are not summed; sharing is unknown)."
+        t("multiple_sets")
       )
     );
   }
@@ -1609,7 +2485,7 @@ async function loadFreeTiers() {
     grid.replaceChildren(...providers.map(renderFreeTierCard));
     note.hidden = providers.length > 0;
     if (providers.length === 0) {
-      note.textContent = "No registered providers — free quota unknown.";
+      note.textContent = t("no_registered_providers");
     }
     totalsBox.replaceChildren();
     const reqTotal = totals.monthly_requests_estimate_stated_only;
@@ -1619,13 +2495,8 @@ async function loadFreeTiers() {
         "div",
         "quota-line",
         reqTotal != null
-          ? `Sum of stated-only monthly requests estimate: ≈ ${fmtCount(reqTotal)} requests/month ` +
-              `from ${totals.providers_counted_in_requests_total} provider(s); ` +
-              `${totals.providers_without_monthly_requests_estimate} of ${totals.providers_total} ` +
-              `providers have no stated monthly requests estimate (unknown, not zero).`
-          : `Monthly requests total unknown — no provider has a stated daily/monthly requests ` +
-              `limit on known-free models (${totals.providers_without_monthly_requests_estimate} of ` +
-              `${totals.providers_total} providers without a stated estimate).`
+          ? t("total_requests_known", { value: fmtCount(reqTotal), counted: totals.providers_counted_in_requests_total, without: totals.providers_without_monthly_requests_estimate, total: totals.providers_total })
+          : t("total_requests_unknown", { without: totals.providers_without_monthly_requests_estimate, total: totals.providers_total })
       )
     );
     totalsBox.appendChild(
@@ -1633,24 +2504,18 @@ async function loadFreeTiers() {
         "div",
         "quota-line",
         tokTotal != null
-          ? `Sum of stated-only monthly tokens estimate: ≈ ${fmtCount(tokTotal)} tokens/month ` +
-              `from ${totals.providers_counted_in_tokens_total} provider(s); ` +
-              `${totals.providers_without_monthly_tokens_estimate} of ${totals.providers_total} ` +
-              `providers have no stated monthly tokens estimate (unknown, not zero).`
-          : `Monthly tokens total unknown — no provider has a stated daily/monthly tokens ` +
-              `limit on known-free models (${totals.providers_without_monthly_tokens_estimate} of ` +
-              `${totals.providers_total} providers without a stated estimate).`
+          ? t("total_tokens_known", { value: fmtCount(tokTotal), counted: totals.providers_counted_in_tokens_total, without: totals.providers_without_monthly_tokens_estimate, total: totals.providers_total })
+          : t("total_tokens_unknown", { without: totals.providers_without_monthly_tokens_estimate, total: totals.providers_total })
       )
     );
     totalsBox.appendChild(
       el(
         "div",
         "quota-line",
-        `Providers with stated quota: ${totals.providers_with_stated_quota} · ` +
-          `quota unknown / not stated: ${totals.providers_unknown_quota}` +
+        t("providers_stated_line", { stated: totals.providers_with_stated_quota, unknown: totals.providers_unknown_quota }) +
           (Array.isArray(totals.duplicate_registrations_excluded) &&
           totals.duplicate_registrations_excluded.length
-            ? ` · duplicate registrations counted once: ${totals.duplicate_registrations_excluded.join(", ")}`
+            ? t("duplicates_counted_once", { names: ltr(totals.duplicate_registrations_excluded.join(", ")) })
             : "")
       )
     );
@@ -1660,7 +2525,7 @@ async function loadFreeTiers() {
     totalsBox.hidden = true;
     totalsBox.replaceChildren();
     note.hidden = false;
-    note.textContent = `Could not load free tiers (unavailable): ${e.message}`;
+    note.textContent = t("could_not_free_tiers", { msg: ltr(e.message) });
   }
 }
 
@@ -1682,34 +2547,38 @@ async function loadConnect() {
       const card = el("div", "connect-card");
       const head = el("div", "connect-head");
       head.appendChild(el("h3", null, tool.title || id));
-      const copyBtn = el("button", "btn-primary font-xs", "Copy");
+      const copyBtn = el("button", "btn-primary font-xs", t("copy"));
       copyBtn.addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(tool.snippet);
-          copyBtn.textContent = "✓ Copied";
+          copyBtn.textContent = t("copied");
         } catch {
-          copyBtn.textContent = "Copy failed — select manually";
+          copyBtn.textContent = t("copy_failed_manual");
         }
-        setTimeout(() => { copyBtn.textContent = "Copy"; }, 2500);
+        setTimeout(() => { copyBtn.textContent = t("copy"); }, 2500);
       });
       head.appendChild(copyBtn);
       card.appendChild(head);
       for (const warning of tool.warnings || []) {
-        card.appendChild(el("p", "connect-warning", "⚠ " + warning));
+        const warn = el("p", "connect-warning", "⚠ " + warning);
+        warn.dir = "auto";
+        card.appendChild(warn);
       }
       // Snippet text is server-rendered but still inserted with
       // textContent only, like every dynamic value here.
-      card.appendChild(el("pre", "connect-snippet mono", tool.snippet));
+      const snippet = el("pre", "connect-snippet mono", tool.snippet);
+      snippet.dir = "ltr";
+      card.appendChild(snippet);
       list.appendChild(card);
     }
     if (list.childElementCount === 0) {
       note.hidden = false;
-      note.textContent = "No snippets returned by the server.";
+      note.textContent = t("no_snippets");
     }
   } catch (e) {
     list.replaceChildren();
     note.hidden = false;
-    note.textContent = `Could not load connection snippets: ${e.message}`;
+    note.textContent = t("could_not_connect", { msg: ltr(e.message) });
   }
 }
 
@@ -1722,7 +2591,7 @@ async function loadUsage() {
     tbody.replaceChildren();
     const usageNote = $("usage-note");
     usageNote.hidden = rows.length > 0;
-    if (rows.length === 0) usageNote.textContent = "No requests recorded yet.";
+    if (rows.length === 0) usageNote.textContent = t("no_requests");
 
     for (const r of rows) {
       const isEst = r.usage_estimated;
@@ -1735,20 +2604,20 @@ async function loadUsage() {
       // shown only when nonzero so cache-free rows stay clean.
       const cacheParts = [];
       if (r.cache_read_input_tokens) {
-        cacheParts.push(`cache read ${fmtTokens(r.cache_read_input_tokens)}`);
+        cacheParts.push(t("cache_read_n", { n: fmtTokens(r.cache_read_input_tokens) }));
       }
       if (r.cache_creation_input_tokens) {
-        cacheParts.push(`cache creation ${fmtTokens(r.cache_creation_input_tokens)}`);
+        cacheParts.push(t("cache_creation_n", { n: fmtTokens(r.cache_creation_input_tokens) }));
       }
       if (cacheParts.length > 0) {
         const cacheLine = el("div", "muted font-xs", cacheParts.join(" · "));
-        cacheLine.title = "Prompt-cache tokens, already included in the prompt total";
+        cacheLine.title = t("cache_subset_title");
         tokenCell.appendChild(cacheLine);
       }
       if (isEst) {
         tokenCell.appendChild(document.createTextNode(" "));
-        const est = el("span", "estimated", "~est");
-        est.title = "Estimated, not reported by provider";
+        const est = el("span", "estimated", t("est_badge"));
+        est.title = t("est_badge_title");
         tokenCell.appendChild(est);
       }
 
@@ -1766,12 +2635,13 @@ async function loadUsage() {
     $("usage-rows").replaceChildren();
     const note = $("usage-note");
     note.hidden = false;
-    note.textContent = `Could not load usage (unavailable): ${e.message}`;
+    note.textContent = t("could_not_usage", { msg: ltr(e.message) });
   }
 }
 
 // ---------------------------------------------------------------- INIT
 
+initLang();
 initTheme();
 initKeyUI();
 loadStatus();

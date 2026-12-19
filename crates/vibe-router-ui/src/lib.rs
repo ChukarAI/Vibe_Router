@@ -219,7 +219,9 @@ mod tests {
         // M2: initial placeholders must not claim online/empty
         // before the first successful load.
         assert!(!html.contains("Online Active"));
-        assert!(html.contains("id=\"assignment-offline-badge\" class=\"badge\">Loading…"));
+        assert!(html.contains(
+            "id=\"assignment-offline-badge\" class=\"badge\" data-i18n=\"loading_cap\">Loading…"
+        ));
         for placeholder in ["0 providers", "0 combos", "0 aliases", "0 proxies"] {
             assert!(
                 !html.contains(placeholder),
@@ -232,18 +234,30 @@ mod tests {
         );
         // L2: the costs breakdown counts only 2xx rows as
         // requests, so the column says so.
-        assert!(html.contains("<th>Successful requests</th>"));
+        assert_eq!(
+            html.matches("data-i18n=\"th_successful_requests\">Successful requests</th>")
+                .count(),
+            2
+        );
         // Wave 19: both spend tables carry the cache columns,
         // labelled as prompt subsets so they are not read as
         // additional tokens.
-        assert_eq!(html.matches("<th>Cache Read Tokens</th>").count(), 2);
-        assert_eq!(html.matches("<th>Cache Creation Tokens</th>").count(), 2);
+        assert_eq!(
+            html.matches("data-i18n=\"th_cache_read_tokens\">Cache Read Tokens</th>")
+                .count(),
+            2
+        );
+        assert_eq!(
+            html.matches("data-i18n=\"th_cache_creation_tokens\">Cache Creation Tokens</th>")
+                .count(),
+            2
+        );
         assert!(html.contains("subsets of prompt tokens"));
         // Wave 26 batch C labels: plain "Providers" heading (the
         // list includes catalog/discovered/runtime entries, not
         // only configured ones), honest proxies copy, open-admin
         // badge, version slot, and repo link in the header.
-        assert!(html.contains("<h2>Providers</h2>"));
+        assert!(html.contains("data-i18n=\"providers_title\">Providers</h2>"));
         assert!(!html.contains("Configured Providers"));
         assert!(!html.contains("mass-banning"));
         assert!(html.contains("Reduces account/IP churn"));
@@ -298,7 +312,7 @@ mod tests {
             "Lowest reported:",
             "reset unknown",
             "≥10m hint capped",
-            "reported ${fmtAge(lowest.age_ms, fetchedAt)} ago",
+            "reported {age} ago",
             "Router cap (configured RPM):",
             "No measured traffic in 24h — unknown",
             "Measured unavailable — storage error (not zero traffic)",
@@ -361,18 +375,18 @@ mod tests {
         assert!(html.contains("id=\"page-free-tiers\""));
         assert!(html.contains("id=\"free-tiers-grid\""));
         assert!(html.contains("id=\"free-tiers-totals\""));
-        assert!(html.contains("Free Tiers — Stated Quota"));
+        assert!(html.contains("data-i18n=\"free_tiers_title\">Free Tiers — Stated Quota"));
         assert!(html.contains("unknown / not stated"));
         assert!(html.contains("never multiplied by model count"));
         assert!(html.contains("data-page=\"connect\""));
         assert!(html.contains("id=\"page-connect\""));
         assert!(html.contains("id=\"connect-list\""));
-        assert!(html.contains("Connect a Tool"));
-        assert!(html.contains("Provider Quota &amp; Health"));
+        assert!(html.contains("data-i18n=\"connect_title\">Connect a Tool"));
+        assert!(html.contains("data-i18n=\"quota_health_title\">Provider Quota &amp; Health"));
         assert!(html.contains("never summed across models or keys"));
         assert!(html.contains("id=\"quota-grid\""));
         assert!(html.contains("id=\"daily-budget-strip\""));
-        assert!(html.contains("id=\"quota-note\">loading…"));
+        assert!(html.contains("id=\"quota-note\" data-i18n=\"loading\">loading…"));
         let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
         assert!(
             css.contains("overflow-x: auto"),
@@ -383,6 +397,199 @@ mod tests {
         assert!(
             css.contains("repeat(auto-fit, minmax(min(260px, 100%), 1fr))"),
             "quota grid must fit a 390px phone without overflow"
+        );
+    }
+
+    /// Parse one `const I18N_XX = { … };` dictionary out of
+    /// app.js: one `key: "value",` per line by construction.
+    fn dictionary(js: &str, name: &str) -> std::collections::BTreeMap<String, String> {
+        let start = js
+            .find(&format!("const {name} = {{"))
+            .unwrap_or_else(|| panic!("{name} dictionary present"));
+        let body = &js[start..];
+        let end = body.find("\n};").expect("dictionary closes");
+        let mut out = std::collections::BTreeMap::new();
+        for line in body[..end].lines().skip(1) {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (key, value) = line
+                .split_once(':')
+                .unwrap_or_else(|| panic!("dictionary line parses: {line}"));
+            let key = key.trim();
+            assert!(
+                !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "dictionary key shape: {key}"
+            );
+            let value = value.trim().trim_end_matches(',');
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("dictionary value is a string: {line}"));
+            assert!(
+                out.insert(key.to_string(), value.to_string()).is_none(),
+                "duplicate dictionary key: {key}"
+            );
+        }
+        out
+    }
+
+    fn placeholders(value: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut rest = value;
+        while let Some(open) = rest.find('{') {
+            rest = &rest[open + 1..];
+            let Some(close) = rest.find('}') else { break };
+            out.insert(rest[..close].to_string());
+            rest = &rest[close + 1..];
+        }
+        out
+    }
+
+    #[test]
+    fn dashboard_i18n_dictionaries_complete() {
+        // Wave 30 batch 2 fa/en: identical key sets, identical
+        // {placeholder} sets per key, every data-i18n* attribute
+        // and every t("…") call resolves in both languages, and
+        // Persian values are actually Persian (not copied
+        // English) apart from a small allowlist of technical
+        // labels. A missing key must fall back to English and
+        // log, never render the key name.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let html = String::from_utf8_lossy(&index().unwrap().data).into_owned();
+        let en = dictionary(&js, "I18N_EN");
+        let fa = dictionary(&js, "I18N_FA");
+        assert!(
+            en.len() > 300,
+            "dictionary covers the dashboard: {}",
+            en.len()
+        );
+        assert_eq!(
+            en.keys().collect::<Vec<_>>(),
+            fa.keys().collect::<Vec<_>>(),
+            "en/fa key sets identical"
+        );
+        for (key, en_value) in &en {
+            let fa_value = &fa[key];
+            assert!(
+                !en_value.is_empty() && !fa_value.is_empty(),
+                "empty value: {key}"
+            );
+            assert_eq!(
+                placeholders(en_value),
+                placeholders(fa_value),
+                "placeholder parity: {key}"
+            );
+        }
+        // Honesty labels stay exact in meaning in Persian:
+        // unknown/not stated, ready (untested), estimates.
+        assert!(fa["unknown_not_stated"].contains("نامعلوم"));
+        assert!(fa["ready_untested"].contains("تست‌نشده"));
+        assert!(fa["monthly_estimate_unknown"].contains("نامعلوم"));
+        assert!(fa["quota_unknown_headers"].contains("نامعلوم"));
+        assert!(fa["est_badge_title"].contains("برآوردی"));
+        // Persian values carry Persian script, except technical
+        // labels that stay Latin by design.
+        let latin_ok = ["comma_space", "close_paren", "period"];
+        let persian = fa
+            .iter()
+            .filter(|(key, value)| {
+                latin_ok.contains(&key.as_str())
+                    || value
+                        .chars()
+                        .any(|c| ('\u{0600}'..='\u{06ff}').contains(&c))
+            })
+            .count();
+        assert_eq!(persian, fa.len(), "every fa value is Persian script");
+
+        // Every static hook resolves.
+        let mut rest = html.as_str();
+        let mut static_keys = 0;
+        while let Some(at) = rest.find("data-i18n") {
+            rest = &rest[at + "data-i18n".len()..];
+            let Some(eq) = rest.find("=\"") else { break };
+            rest = &rest[eq + 2..];
+            let Some(close) = rest.find('"') else { break };
+            let key = &rest[..close];
+            assert!(en.contains_key(key), "data-i18n key in en: {key}");
+            assert!(fa.contains_key(key), "data-i18n key in fa: {key}");
+            static_keys += 1;
+            rest = &rest[close..];
+        }
+        assert!(static_keys > 100, "static hooks present: {static_keys}");
+
+        // Every t("…") call resolves; dynamic keys (dimension
+        // and unit labels, ctx variants) are named literals in
+        // the source and checked the same way.
+        let mut rest = js.as_str();
+        let mut calls = 0;
+        while let Some(at) = rest.find("t(\"") {
+            // Word boundary: safeStorageGet("local", …) is not t(…).
+            let boundary = at == 0
+                || !rest[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            rest = &rest[at + 3..];
+            if !boundary {
+                continue;
+            }
+            let Some(close) = rest.find('"') else { break };
+            let key = &rest[..close];
+            if key
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && !key.is_empty()
+            {
+                assert!(en.contains_key(key), "t() key in en: {key}");
+                assert!(fa.contains_key(key), "t() key in fa: {key}");
+                calls += 1;
+            }
+            rest = &rest[close..];
+        }
+        assert!(calls > 150, "t() calls present: {calls}");
+        for key in en.keys() {
+            let named = js.contains(&format!("\"{key}\"")) || html.contains(&format!("\"{key}\""));
+            assert!(named, "dictionary key is used somewhere: {key}");
+        }
+
+        // Language plumbing: persisted choice, browser-language
+        // detection, dir/lang mirroring, missing-key behaviour.
+        for needle in [
+            "vibe_router_lang",
+            "navigator.language",
+            "document.documentElement.dir",
+            "document.documentElement.lang",
+            "missing i18n key",
+            "applyStaticI18n",
+            "rerenderForLang",
+            "lang-toggle",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(
+            !js.contains("return key;"),
+            "missing key must never render the key name"
+        );
+        assert!(html.contains("id=\"lang-toggle\""));
+        let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
+        for needle in [
+            "[dir=\"rtl\"]",
+            "unicode-bidi: isolate",
+            "border-inline-start",
+            "margin-inline-start",
+            "text-align: start",
+            "letter-spacing: normal",
+        ] {
+            assert!(css.contains(needle), "app.css must contain `{needle}`");
+        }
+        assert!(
+            !css.contains("border-left") && !css.contains("margin-left"),
+            "physical left properties break RTL mirroring"
         );
     }
 }
