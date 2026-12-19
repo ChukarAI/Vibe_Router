@@ -1295,8 +1295,14 @@ where
                     // Preserve account-scoped terminal statuses
                     // instead of masking them behind a later 503.
                     // 402 included: payment-required is the
-                    // operator's to fix, not a generic 503.
-                    401..=403 => RouterError::Upstream {
+                    // operator's to fix, not a generic 503. 400
+                    // reaches here only as a fallback verdict
+                    // (invalid/unknown model-or-alias, or an
+                    // operator fallback rule) — a generic client
+                    // 400 returned early above — so a single
+                    // gone model surfaces as its honest 400 with
+                    // the upstream wording, not a masked 503.
+                    400..=403 => RouterError::Upstream {
                         status: best.status,
                         message: best.detail,
                     },
@@ -2259,7 +2265,27 @@ fn extract_error_message(body: &serde_json::Value, status: u16) -> String {
         }
     };
     if let Some(m) = body.pointer("/error/message").and_then(|m| m.as_str()) {
-        return clean(m);
+        let message = clean(m);
+        // Carry a short machine code alongside the message: some
+        // providers state the fault only in `error.code`
+        // (`model_not_found` on a generic 400 message), and the
+        // classifier's narrow invalid-model wording needs it to
+        // tell a gone candidate from a bad request. Code-shaped
+        // values only (bounded, no spaces/markup), never echoed
+        // when the message already contains it.
+        if let Some(code) = body.pointer("/error/code").and_then(|c| c.as_str()) {
+            let code = code.trim();
+            if !code.is_empty()
+                && code.chars().count() <= 64
+                && code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+                && !message.contains(code)
+            {
+                return format!("{message} (code: {code})");
+            }
+        }
+        return message;
     }
     if let Some(s) = body.as_str() {
         return clean(s);

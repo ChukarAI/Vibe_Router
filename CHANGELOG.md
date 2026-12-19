@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Invalid-model 400 fails over + honesty fixes** (wave 32
+  batch E): an upstream 400 whose wording/code clearly names an
+  invalid/unknown model or alias (stale catalog alias, e.g.
+  `Invalid model or alias: openai/gpt-6-luna:classic`, or
+  `error.code: model_not_found` on a generic message — the code
+  now rides alongside the message to the classifier) is a
+  candidate fault like the wave-31 404: fail over to the next
+  combo member and cool briefly, instead of terminating the
+  chain. Generic client 400s stay terminal; a single gone model
+  surfaces as its honest 400 with the upstream wording (not a
+  masked 503); an explicit operator `[[error_rules]]` 400 entry
+  still wins. Health: the verdict kind (provider/candidate fault
+  vs client error) now drives the health word, so model-gone
+  (404/invalid-model 400) and auth-dead (401/403) stay visibly
+  `degraded`/`cooling` with `last_error_status` as the reason
+  (`/api/providers` per-model, dashboard badge title,
+  `/api/health` `last_error.provider_fault`) even after cooldown
+  lapses — a generic client 400 still does not degrade a proven
+  model. Unknown price never renders as $0: cost lines carry
+  per-line `unpriced_rows` (`/api/costs`, CLI JSON), and the
+  dashboard/CLI/MCP render zero-priced-plus-unpriced as
+  "unknown (unpriced)" and partly-unpriced spend as a `≥` floor.
+
 - **Translation fidelity fixes** (wave 32 batch D): unenumerated
   Anthropic top-level fields (`cache_control`, `inference_geo`,
   `speed`, `diagnostics`, `fallbacks`, …) are preserved in a

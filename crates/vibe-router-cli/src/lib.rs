@@ -3356,6 +3356,19 @@ fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Res
     })
 }
 
+/// Spend display with unpriced rows: a floor, never a total.
+/// Zero priced micros + unpriced rows is "unknown (unpriced)",
+/// not $0.0000 (which reads as free).
+fn fmt_cost_floor(micros: u64, unpriced_rows: u64) -> String {
+    if unpriced_rows > 0 && micros == 0 {
+        "unknown (unpriced)".to_string()
+    } else if unpriced_rows > 0 {
+        format!("\u{2265} ${:.4}", micros as f64 / 1_000_000.0)
+    } else {
+        format!("${:.4}", micros as f64 / 1_000_000.0)
+    }
+}
+
 fn cmd_costs(args: CommonArgs) -> Result<()> {
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "read costs")?;
@@ -3397,8 +3410,8 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
         sanitize_terminal(&cfg.storage.sqlite_path)
     ));
     out.push_str(&format!(
-        "Total Cost: ${:.4} ({} µ$)\n",
-        (breakdown.total_micros as f64) / 1_000_000.0,
+        "Total Cost: {} ({} µ$ priced)\n",
+        fmt_cost_floor(breakdown.total_micros, breakdown.unpriced_rows),
         breakdown.total_micros
     ));
     out.push_str(&format!(
@@ -3433,11 +3446,11 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
         out.push_str(&format!("{}\n", "-".repeat(60)));
         for (provider, line) in &breakdown.by_provider {
             out.push_str(&format!(
-                "{} {:<10} {:<14} ${:.4}\n",
+                "{} {:<10} {:<14} {}\n",
                 pad_display(&truncate_chars(&sanitize_terminal(provider), 20), 20),
                 line.requests,
                 line.prompt_tokens + line.completion_tokens,
-                (line.cost_micros as f64) / 1_000_000.0
+                fmt_cost_floor(line.cost_micros, line.unpriced_rows)
             ));
         }
     }
@@ -5082,8 +5095,8 @@ async fn execute_mcp_tool(
                     )
                 };
                 format!(
-                    "Total cost: ${:.4} ({} µ$), Latencies: {}{}",
-                    (b.total_micros as f64) / 1_000_000.0,
+                    "Total cost: {} ({} µ$ priced), Latencies: {}{}",
+                    fmt_cost_floor(b.total_micros, b.unpriced_rows),
                     b.total_micros,
                     latencies,
                     if b.unpriced_rows > 0 {

@@ -5442,7 +5442,14 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
                     Some(x) => x.health_word(),
                     None => "unknown",
                 };
-                json!({"id": m.id, "health": health_word})
+                // Reason beside the word: the freshest upstream
+                // error status (auth-dead 401, model-gone
+                // 404/invalid-model 400, …), null when none.
+                json!({
+                    "id": m.id,
+                    "health": health_word,
+                    "last_error_status": h.and_then(|x| x.last_error.as_ref().map(|e| e.status)),
+                })
             })
             .collect();
         out.push(json!({
@@ -7012,7 +7019,10 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
                 "rpm_remaining": (m.rpm_limit > 0)
                     .then(|| m.rpm_limit.saturating_sub(m.rpm_used)),
                 "rpm_reset_after_ms": m.rpm_reset_after_ms,
-                "last_error": m.last_error.as_ref().map(|e| json!({"status": e.status})),
+                "last_error": m.last_error.as_ref().map(|e| json!({
+                    "status": e.status,
+                    "provider_fault": e.provider_fault,
+                })),
                 "measured": measured_model_json(
                     aggregates.as_deref().and_then(|a| a.get(&m.model)),
                 ),

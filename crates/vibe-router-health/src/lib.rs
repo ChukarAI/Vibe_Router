@@ -1140,12 +1140,17 @@ impl HealthState {
                     e.last_error = Some(LastError {
                         status: f.status,
                         at: now,
+                        provider_fault: true,
                     });
                 }
             }
             Outcome::ClientError { status } => {
                 if !fresher_error {
-                    e.last_error = Some(LastError { status, at: now });
+                    e.last_error = Some(LastError {
+                        status,
+                        at: now,
+                        provider_fault: false,
+                    });
                 }
             }
             // Fail over without cooling: record the error for
@@ -1153,7 +1158,11 @@ impl HealthState {
             // so the candidate's healthy keys stay in rotation.
             Outcome::FailoverNoCooldown { status } => {
                 if !fresher_error {
-                    e.last_error = Some(LastError { status, at: now });
+                    e.last_error = Some(LastError {
+                        status,
+                        at: now,
+                        provider_fault: true,
+                    });
                 }
             }
             Outcome::TimedOut => {
@@ -1163,6 +1172,7 @@ impl HealthState {
                     e.last_error = Some(LastError {
                         status: 504,
                         at: now,
+                        provider_fault: true,
                     });
                 }
             }
@@ -1620,6 +1630,12 @@ pub struct ReadinessEvidence {
 pub struct LastError {
     pub status: u16,
     pub at: Instant,
+    /// The classifier verdict was a provider/account/candidate
+    /// fault (fallback, failover-no-cooldown, timeout), not a
+    /// client error. Status alone cannot say this: a 400 can be
+    /// either a bad request or a gone model/alias, and only the
+    /// verdict knows which.
+    pub provider_fault: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1655,10 +1671,13 @@ impl ModelHealth {
     ///
     /// * `cooling` — a cooldown/pacing window is active now;
     /// * `degraded` — not cooling, but the freshest verdict on
-    ///   record is a provider/account fault (5xx/timeout, 429, or
-    ///   401/402/403) with no success after it. A provider that
-    ///   just 503'd must not read `healthy` merely because its
-    ///   cooldown lapsed and its circuit never tripped;
+    ///   record is a provider/account/candidate fault (the
+    ///   classifier's fallback/failover verdict: 5xx/timeout,
+    ///   429, auth-dead 401/403, model-gone 404 or invalid-model
+    ///   400) with no success after it. A provider that just
+    ///   503'd — or whose model vanished — must not read
+    ///   `healthy` merely because its cooldown lapsed and its
+    ///   circuit never tripped;
     /// * `healthy` — a success has been observed and no fresher
     ///   provider fault stands (a later client error — the
     ///   provider answered, the request was bad — does not erase
@@ -1670,7 +1689,7 @@ impl ModelHealth {
             return "cooling";
         }
         if let Some(err) = &self.last_error {
-            let provider_fault = err.status >= 500 || matches!(err.status, 401 | 402 | 403 | 429);
+            let provider_fault = err.provider_fault;
             let fresher_than_success = match self.last_success_at {
                 Some(at) => err.at > at,
                 None => true,
@@ -2890,6 +2909,43 @@ mod tests {
                 .health_word(),
             "unknown"
         );
+    }
+
+    #[test]
+    fn health_word_model_gone_and_auth_dead_stay_degraded() {
+        // Wave-32 honesty: terminal candidate faults (model-gone
+        // 404, invalid-model 400 fallback, auth-dead 401
+        // failover-no-cooldown) must read not-healthy with the
+        // status as reason, even after cooldown lapses and even
+        // with an older success on record. A generic client 400
+        // must not degrade a proven-healthy model.
+        let h = HealthState::new(Duration::from_millis(1), Duration::from_secs(60));
+        for (model, outcome) in [
+            ("gone/m", Outcome::fallback(404)),
+            ("alias/m", Outcome::fallback(400)),
+            ("dead/m", Outcome::FailoverNoCooldown { status: 401 }),
+        ] {
+            h.record(model, Outcome::Success);
+            h.record(model, outcome);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        let snap = h.snapshot();
+        for model in ["gone/m", "alias/m", "dead/m"] {
+            let entry = snap.iter().find(|s| s.model == model).unwrap();
+            assert!(!entry.is_cooling(), "{model} cooldown lapsed");
+            assert_eq!(entry.health_word(), "degraded", "{model}");
+            assert!(
+                entry.last_error.as_ref().is_some_and(|e| e.provider_fault),
+                "{model} reason is a provider fault"
+            );
+        }
+        // Generic client 400 after a success: still healthy.
+        h.record("ok/m", Outcome::Success);
+        h.record("ok/m", Outcome::ClientError { status: 400 });
+        let snap = h.snapshot();
+        let ok = snap.iter().find(|s| s.model == "ok/m").unwrap();
+        assert_eq!(ok.health_word(), "healthy");
+        assert_eq!(ok.last_error.as_ref().map(|e| e.status), Some(400));
     }
 
     #[test]

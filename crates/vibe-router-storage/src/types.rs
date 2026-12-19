@@ -495,6 +495,11 @@ pub struct CostLine {
     pub cost_micros: u64,
     /// Rows in this line whose tokens were estimated.
     pub estimated_rows: u64,
+    /// Rows in this line with no matching rate: their cost is
+    /// unknown, so `cost_micros` is a floor for the line — a
+    /// zero here with unpriced rows must never render as $0.
+    #[serde(default)]
+    pub unpriced_rows: u64,
 }
 
 /// A cost breakdown sliced by provider, model, combo, and Vibe role.

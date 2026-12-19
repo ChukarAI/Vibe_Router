@@ -1277,6 +1277,35 @@ fn plain_text_and_json_error_messages_pass_through() {
     );
 }
 
+#[test]
+fn error_code_rides_alongside_message_for_classifier() {
+    // Providers that state the fault only in error.code: the
+    // classifier must see it (invalid-model 400 failover), and
+    // code-shaped bounds keep garbage/markup out of the detail.
+    let body = serde_json::json!({"error": {
+        "message": "request failed", "code": "model_not_found"}});
+    assert_eq!(
+        super::extract_error_message(&body, 400),
+        "request failed (code: model_not_found)"
+    );
+    // Already in the message: not duplicated.
+    let body = serde_json::json!({"error": {
+        "message": "model_not_found: gone", "code": "model_not_found"}});
+    assert_eq!(
+        super::extract_error_message(&body, 400),
+        "model_not_found: gone"
+    );
+    // Non-code-shaped values are dropped, message untouched.
+    for code in ["<script>alert(1)</script>", "has spaces", ""] {
+        let body = serde_json::json!({"error": {
+            "message": "bad params", "code": code}});
+        assert_eq!(super::extract_error_message(&body, 400), "bad params");
+    }
+    // Numeric codes are not stringified into the detail.
+    let body = serde_json::json!({"error": {"message": "bad", "code": 400}});
+    assert_eq!(super::extract_error_message(&body, 400), "bad");
+}
+
 #[tokio::test]
 async fn local_no_contact_failure_books_no_health_verdict() {
     // All keys cooling / missing secret / SSRF-blocked / vanished

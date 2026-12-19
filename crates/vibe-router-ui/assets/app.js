@@ -271,6 +271,7 @@ const I18N_EN = {
   n_requests: "{n} requests",
   pct_estimated: "{n}% estimated",
   unpriced_requests: "{n} unpriced requests — spend understated",
+  cost_unknown_unpriced: "unknown (unpriced)",
   unavailable: "unavailable",
   costs_unavailable: "costs unavailable",
   circuits_unavailable: "Circuits unavailable",
@@ -369,6 +370,7 @@ const I18N_EN = {
   could_not_assignments: "Could not load assignments: {msg}",
   roles_unavailable_stale: "Roles unavailable (stale): {msg}",
   status_title_word: "status: {word}",
+  status_title_reason: "status: {word} — last upstream error HTTP {status}",
   passthrough_all: "(passthrough all)",
   no_models_declared: "(no models declared)",
   origin_file: "file",
@@ -679,6 +681,7 @@ const I18N_FA = {
   n_requests: "{n} درخواست",
   pct_estimated: "{n}٪ برآوردی",
   unpriced_requests: "{n} درخواست بدون قیمت — هزینه کمتر از واقع نشان داده شده",
+  cost_unknown_unpriced: "نامعلوم (بدون قیمت)",
   unavailable: "در دسترس نیست",
   costs_unavailable: "هزینه در دسترس نیست",
   circuits_unavailable: "مدارها در دسترس نیستند",
@@ -777,6 +780,7 @@ const I18N_FA = {
   could_not_assignments: "تخصیص‌ها بارگذاری نشدند: {msg}",
   roles_unavailable_stale: "نقش‌ها در دسترس نیستند (قدیمی): {msg}",
   status_title_word: "وضعیت: {word}",
+  status_title_reason: "وضعیت: {word} — آخرین خطای بالادستی HTTP {status}",
   passthrough_all: "(عبور همه)",
   no_models_declared: "(مدلی اعلام نشده)",
   origin_file: "فایل",
@@ -1163,6 +1167,15 @@ function fmtUsd(micros) {
   return "$" + (micros / 1_000_000).toFixed(4);
 }
 
+// Spend with unpriced rows is a floor, never a total: zero priced
+// micros + unpriced rows is "unknown", not $0.0000 (which reads
+// as free); a positive priced sum renders as a ≥ floor.
+function fmtUsdFloor(micros, unpriced) {
+  if (unpriced > 0 && !micros) return t("cost_unknown_unpriced");
+  if (unpriced > 0) return "≥ " + fmtUsd(micros);
+  return fmtUsd(micros);
+}
+
 function fmtTime(tsMs) {
   const d = new Date(tsMs);
   return d.toLocaleTimeString(lang === "fa" ? "fa-IR" : [], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -1230,7 +1243,10 @@ async function loadStatus() {
     if (costsData && costsData.metrics) {
       const m = costsData.metrics;
       const totalMicros = costsData.breakdown?.total_micros || 0;
-      $("stat-total-spend").textContent = fmtUsd(totalMicros);
+      $("stat-total-spend").textContent = fmtUsdFloor(
+        totalMicros,
+        costsData.breakdown?.unpriced_rows || 0
+      );
       // Zero requests: latency is n/a, never a measured-looking 0 ms.
       $("stat-avg-latency").textContent = m.requests > 0 ? `${m.avg_latency_ms || 0} ms` : "n/a";
       $("stat-percentiles").textContent =
@@ -1930,7 +1946,15 @@ async function loadProviders() {
         for (const m of p.models) {
           const h = m.health || "unknown";
           const badgeCls = h === "healthy" ? "ok" : h === "cooling" ? "cooling" : h === "degraded" ? "degraded" : h === "rate_limited" ? "rate_limited" : "";
-          modelsCell.appendChild(badge(m.id, badgeCls, t("status_title_word", { word: healthWord(h) })));
+          modelsCell.appendChild(
+            badge(
+              m.id,
+              badgeCls,
+              m.last_error_status != null && h !== "healthy"
+                ? t("status_title_reason", { word: healthWord(h), status: m.last_error_status })
+                : t("status_title_word", { word: healthWord(h) })
+            )
+          );
           modelsCell.appendChild(document.createTextNode(" "));
         }
       } else {
@@ -2315,7 +2339,7 @@ async function loadCosts() {
     const m = data.metrics || {};
     const b = data.breakdown || {};
 
-    $("costs-total-spend").textContent = fmtUsd(b.total_micros || 0);
+    $("costs-total-spend").textContent = fmtUsdFloor(b.total_micros || 0, b.unpriced_rows || 0);
     // Zero requests: latency is n/a, never a measured-looking 0 ms.
     $("costs-avg-lat").textContent = m.requests > 0 ? `${m.avg_latency_ms || 0} ms` : "n/a";
     $("costs-p50").textContent = m.requests > 0 ? `${m.p50_latency_ms || 0} ms` : "n/a";
@@ -2333,7 +2357,9 @@ async function loadCosts() {
         tr.appendChild(td("", fmtTokens(line.cache_read_input_tokens)));
         tr.appendChild(td("", fmtTokens(line.cache_creation_input_tokens)));
         tr.appendChild(td("", fmtTokens(line.completion_tokens)));
-        tr.appendChild(td("right mono font-bold ok", fmtUsd(line.cost_micros)));
+        tr.appendChild(
+          td("right mono font-bold ok", fmtUsdFloor(line.cost_micros, line.unpriced_rows || 0))
+        );
         tbody.appendChild(tr);
       }
     };

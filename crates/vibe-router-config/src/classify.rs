@@ -19,7 +19,11 @@
 //!      model-not-found or a non-JSON error page alike) means that
 //!      candidate's model/endpoint is gone — fall over and cool it, or a
 //!      dead catalog entry stops the whole free/auto chain. Anything else
-//!      is transient. An explicit operator rule for 404 still wins.
+//!      is transient. Same for a 400 whose wording/code clearly
+//!      names an invalid/unknown model or alias (a stale catalog
+//!      alias, e.g. "Invalid model or alias: …"): candidate fault,
+//!      fall over + cool. Any other 400 is the client's and stops
+//!      the chain. An explicit operator rule still wins.
 //!
 //! The classifier returns an [`Outcome`] carrying the cooldown and backoff
 //! level it decided, so the routing loop passes one value to health accounting
@@ -86,7 +90,7 @@ impl ConfigClassifier {
         Outcome::Fallback(Fallback::new(status).with_cooldown(self.capped(cooldown)))
     }
 
-    fn builtin(&self, status: u16) -> Outcome {
+    fn builtin(&self, status: u16, lower: &str) -> Outcome {
         // Account-scoped 4xx keep their configured rules (401/402/403/429);
         // a bare 4xx that matched nothing is the caller's problem.
         // Unmatched 401/403 (defaults replaced) still fail over
@@ -109,6 +113,21 @@ impl ConfigClassifier {
                     .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
             );
         }
+        // Upstream 400 naming an invalid/unknown model or alias
+        // is the same candidate fault in 400 clothing (wave-32
+        // watch: daily-free died on a stale catalog alias,
+        // "Invalid model or alias: openai/gpt-6-luna:classic").
+        // The router chose this candidate, so the next member
+        // may serve; cool briefly like 404 so a gone model is
+        // not hammered every request. Narrow wording only —
+        // a generic 400 (bad params, context length, …) stays
+        // a client error below.
+        if status == 400 && is_invalid_model_wording(lower) {
+            return Outcome::Fallback(
+                Fallback::new(status)
+                    .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
+            );
+        }
         if (400..500).contains(&status) && !matches!(status, 402 | 429) {
             return Outcome::ClientError { status };
         }
@@ -123,6 +142,37 @@ impl ConfigClassifier {
         let ms = d.as_millis() as u64;
         Duration::from_millis(ms.min(self.max_ms.max(1)))
     }
+}
+
+/// Narrow invalid/unknown-model-or-alias wording for an upstream
+/// 400 (already lowercased, message plus `(code: …)` when the
+/// transport extracted one). Deliberately phrase-shaped, not
+/// keyword-shaped: "invalid model parameter" or "model field is
+/// required" are client errors and must not match.
+fn is_invalid_model_wording(lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "invalid model or alias",
+        "invalid model:",
+        "invalid model '",
+        "invalid model \"",
+        "invalid model id",
+        "invalid model name",
+        "unknown model",
+        "model not found",
+        "no such model",
+        "model does not exist",
+        "model doesn't exist",
+        "invalid alias",
+        "unknown alias",
+        "alias not found",
+        // Machine codes (error.code, appended by the driver).
+        "invalid_model",
+        "unknown_model",
+        "model_not_found",
+        "invalid_alias",
+        "unknown_alias",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
 impl ErrorClassifier for ConfigClassifier {
@@ -153,7 +203,7 @@ impl ErrorClassifier for ConfigClassifier {
                 }
             }
         }
-        self.builtin(status)
+        self.builtin(status, &lower)
     }
 
     fn retry_for(&self, status: u16) -> Option<RetryHint> {
@@ -389,6 +439,74 @@ mod tests {
         // Defaults replaced: the builtin agrees on 404.
         let c = classifier(vec![]);
         assert_eq!(fb(&c.classify(404, "gone", 0)).status, 404);
+    }
+
+    #[test]
+    fn upstream_400_invalid_model_fails_over_generic_400_stops() {
+        // Wave-32 watch: daily-free returned HTTP 400 "Invalid
+        // model or alias: openai/gpt-6-luna:classic" for a stale
+        // catalog candidate and the chain terminated. That is a
+        // candidate fault like the wave-31 404: fall over and
+        // cool (model-gone must not be hammered). Generic client
+        // 400s stay terminal.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for body in [
+            "Invalid model or alias: openai/gpt-6-luna:classic",
+            "invalid model: foo/bar",
+            "Unknown model 'foo/bar'",
+            "The model does not exist",
+            "no such model: foo",
+            "request failed (code: model_not_found)",
+            "request failed (code: invalid_model)",
+            "unknown alias: daily-free",
+        ] {
+            let o = c.classify(400, body, 0);
+            assert_eq!(o.status(), 400, "{body}");
+            assert!(
+                fb(&o).cooldown.is_some(),
+                "invalid-model 400 cools like 404: {body}"
+            );
+        }
+        for body in [
+            "invalid parameter: temperature",
+            "invalid model parameter: max_tokens must be positive",
+            "model field is required",
+            "context length exceeded",
+            "bad params",
+            "invalid request: messages must not be empty",
+        ] {
+            assert_eq!(
+                c.classify(400, body, 0),
+                Outcome::ClientError { status: 400 },
+                "generic 400 stays terminal: {body}"
+            );
+        }
+        // Defaults replaced: the builtin agrees.
+        let c = classifier(vec![]);
+        assert_eq!(
+            fb(&c.classify(400, "Invalid model or alias: x/y", 0)).status,
+            400
+        );
+        // An explicit operator 400 rule still wins.
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(400),
+            fallback: false,
+            backoff: false,
+            cooldown_ms: None,
+            failover_without_cooldown: false,
+        }]);
+        assert_eq!(
+            c.classify(400, "Invalid model or alias: x/y", 0),
+            Outcome::ClientError { status: 400 }
+        );
+        // Wording on other statuses does not widen: 422 stays
+        // client, 404 already falls over by status alone.
+        let c = classifier(vec![]);
+        assert_eq!(
+            c.classify(422, "unknown model", 0),
+            Outcome::ClientError { status: 422 }
+        );
     }
 
     #[test]

@@ -3542,6 +3542,7 @@ fn accumulate_group(map: &mut BTreeMap<String, CostLine>, key: &str, group: &Cos
     );
     line.cost_micros = saturating_add_capped(line.cost_micros, group.priced_cost_micros);
     line.estimated_rows = saturating_add_capped(line.estimated_rows, group.estimated_rows);
+    line.unpriced_rows = saturating_add_capped(line.unpriced_rows, group.unpriced_rows);
 }
 
 /// SQL condition for histogram bucket `i` over a raw `latency_ms`.
@@ -5948,6 +5949,13 @@ mod tests {
         assert_eq!(b.by_model["p1/m1"].cost_micros, p1.cost_micros);
         assert_eq!(b.by_model["p1/m1"].requests, p1.requests);
         assert_eq!(b.by_model["p2/m2"].prompt_tokens, p2.prompt_tokens);
+        // Per-line unpriced: p2's $0 line is unknown-priced, not
+        // free — the count rides the line so displays never
+        // render it as $0 (wave-32 honesty).
+        assert_eq!(p2.cost_micros, 0);
+        assert_eq!(p2.unpriced_rows, 1);
+        assert_eq!(b.by_model["p2/m2"].unpriced_rows, 1);
+        assert_eq!(p1.unpriced_rows, 0);
         assert_eq!(b.by_combo.len(), 1, "empty combo produces no line");
         assert_eq!(b.by_combo["chain"].requests, 1);
         assert_eq!(b.by_combo["chain"].cost_micros, 800);

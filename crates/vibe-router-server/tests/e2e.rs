@@ -636,6 +636,134 @@ async fn combo_fails_over_on_non_json_404() {
 }
 
 #[tokio::test]
+async fn combo_fails_over_on_invalid_model_400() {
+    // Wave-32 watch: daily-free died on HTTP 400 "Invalid model
+    // or alias: openai/gpt-6-luna:classic" — a stale catalog
+    // candidate, not a client fault. It must fail over like the
+    // wave-31 404, and the served row must book the real
+    // failover + route trail (not failovers=0/route=null).
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad = MockUpstream::json(
+        400,
+        "Bad Request",
+        r#"{"error":{"message":"Invalid model or alias: openai/gpt-6-luna:classic","type":"invalid_request_error"}}"#,
+    )
+    .await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "backup serves past invalid-model 400");
+    assert_eq!(resp.headers()["x-vibe-router-provider"], "good");
+    assert_eq!(resp.headers()["x-vibe-router-failovers"], "1");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.failovers, 1, "real failover booked");
+    let route = rows[0]
+        .record
+        .route_explanation
+        .as_deref()
+        .expect("route trail persisted");
+    assert!(route.contains("\"bad/m\""), "{route}");
+    assert!(route.contains("400"), "{route}");
+
+    // Code-only variant: generic message, model_not_found code.
+    let good2 = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad2 = MockUpstream::json(
+        400,
+        "Bad Request",
+        r#"{"error":{"message":"request failed","code":"model_not_found"}}"#,
+    )
+    .await;
+    let (base2, _state2) = spawn_server(&combo_cfg(&good2.url(), &bad2.url())).await;
+    let resp = client()
+        .post(format!("{base2}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "code-only invalid-model fails over");
+
+    // Generic client 400 still stops the chain (backup unburned),
+    // and its failed row still carries the route trail.
+    let good3 = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad3 = MockUpstream::json(
+        400,
+        "Bad Request",
+        r#"{"error":{"message":"invalid parameter: temperature"}}"#,
+    )
+    .await;
+    let (base3, state3) = spawn_server(&combo_cfg(&good3.url(), &bad3.url())).await;
+    let resp = client()
+        .post(format!("{base3}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(good3.request_count(), 0, "generic 400 stops the chain");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state3, 1).await;
+    assert_eq!(rows[0].record.failovers, 0, "no failover happened");
+    assert!(
+        rows[0].record.route_explanation.is_some(),
+        "terminal 400 row keeps its route trail"
+    );
+}
+
+#[tokio::test]
+async fn single_invalid_model_400_surfaces_honestly() {
+    // No backup: the gone model surfaces as its honest 400 with
+    // the upstream wording, not a masked 503 — and health reads
+    // not-healthy with the reason.
+    let bad = MockUpstream::json(
+        400,
+        "Bad Request",
+        r#"{"error":{"message":"Invalid model or alias: stale/model"}}"#,
+    )
+    .await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Invalid model or alias"),
+        "{v}"
+    );
+    let providers: serde_json::Value = client()
+        .get(format!("{base}/api/providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bad_provider = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "bad")
+        .expect("bad provider listed");
+    assert_ne!(
+        bad_provider["models"][0]["health"], "healthy",
+        "model-gone is visibly not-healthy: {bad_provider}"
+    );
+    assert_eq!(bad_provider["models"][0]["last_error_status"], 400);
+}
+
+#[tokio::test]
 async fn same_candidate_retry_then_failover() {
     // Retry row for 503 is absent by default, so this exercises the plain
     // failover path twice; a retry-config test below covers attempts.
