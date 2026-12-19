@@ -98,7 +98,8 @@ config somewhere else. Relative paths inside the config (such as
 not your working directory. The fully commented reference is
 `vibe-router.toml.example`.
 
-This minimal config routes Groq first with a local Ollama backup:
+Start with **one provider** — Groq here; swap in any
+OpenAI-compatible endpoint the same way. This is the whole config:
 
 ```toml
 [server]
@@ -106,10 +107,10 @@ host = "127.0.0.1"
 port = 20128
 api_keys = [] # Optional local auth keys
 # Both auto-discovery features default to true; they are off here so
-# this quickstart serves exactly the two providers below (banner:
-# "Providers: 2"). Delete a line to enable it: proxy discovery
-# registers env/VPN proxies at startup, local discovery registers
-# Vibe Local nodes found on this PC / the LAN as providers.
+# this quickstart serves exactly the provider(s) below. Delete a
+# line to enable it: proxy discovery registers env/VPN proxies at
+# startup, local discovery registers Vibe Local nodes found on
+# this PC / the LAN as providers.
 auto_discover_proxies = false
 auto_discover_local = false
 
@@ -118,24 +119,12 @@ id = "groq"
 display_name = "Groq Cloud"
 base_url = "https://api.groq.com/openai/v1/chat/completions"
 auth = { scheme = "Bearer", secret = "env:GROQ_API_KEY" }
-models = [
-    { id = "llama-3.3-70b-versatile" }
-]
-
-[[providers]]
-id = "ollama"
-display_name = "Local Ollama"
-base_url = "http://localhost:11434/v1/chat/completions"
-auth = { secret = "" }
-passthrough = true
+models = [{ id = "llama-3.3-70b-versatile" }]
 
 [[combos]]
 name = "smart-fallback"
-description = "Cloud Groq first, local Ollama backup"
-models = [
-    "groq/llama-3.3-70b-versatile",
-    "ollama/llama3.2"
-]
+description = "Groq, with room for a backup below"
+models = ["groq/llama-3.3-70b-versatile"]
 ```
 
 > **Open-auth warning:** as written, this config has **no auth at
@@ -146,14 +135,26 @@ models = [
 > and set `server.api_keys` (plus `server.admin_keys` for a distinct
 > dashboard key) before binding to any other interface.
 
-**Keeping only one provider?** Delete the other provider's whole
-`[[providers]]` block **and** its line in the combo's `models` list
-(a combo entry pointing at a deleted provider will not validate),
-and skip exporting its key — e.g. Ollama-only means removing the
-Groq block, removing `"groq/llama-3.3-70b-versatile",` from the
-combo, and not exporting `GROQ_API_KEY` at all.
+**Add a local backup (optional).** Insert this second provider block
+before the `[[combos]]` section and add `"ollama/llama3.2"` as the
+second entry in the combo's `models` list, so a Groq failure falls
+over to local Ollama:
 
-**Ollama prerequisites** (if you keep it): Ollama must be installed,
+```toml
+[[providers]]
+id = "ollama"
+display_name = "Local Ollama"
+base_url = "http://localhost:11434/v1/chat/completions"
+auth = { secret = "" }
+passthrough = true
+```
+
+**Ollama-only instead?** Use just the Ollama block above as your one
+provider, set the combo's `models = ["ollama/llama3.2"]`, and skip
+the Groq key export below entirely. (A combo entry pointing at a
+provider that is not in the file will not validate.)
+
+**Ollama prerequisites** (if you use it): Ollama must be installed,
 running, and have the model pulled before the router can use it —
 the router does not install or start it:
 
@@ -166,10 +167,10 @@ If you pulled a different model, change `ollama/llama3.2` in the
 combo to match.
 
 Export the key the config references, then validate (skip the export
-if you deleted the Groq provider):
+if your config has no Groq provider):
 
 ```bash
-export GROQ_API_KEY="gsk_..."   # the env: reference in the config above
+export GROQ_API_KEY=<redacted>
 ./target/release/vibe-router config validate
 ```
 
@@ -189,6 +190,10 @@ From the directory containing `vibe-router.toml` (or pass
 ```bash
 ./target/release/vibe-router serve
 ```
+
+Example startup banner (your profile, provider count, and storage
+path will differ — `Providers: 2` below is the Groq + Ollama
+variant; the one-provider config prints `Providers: 1`):
 
 ```
 ┌──────────────────────────────────────────────────────────┐
@@ -315,18 +320,15 @@ vibe-router/
 
 ### Claude Code
 
-Run Vibe Router and print the shell environment:
+Run Vibe Router, then let the `env` tool print the exact shell
+variables for your config (endpoint, key, and model) and paste its
+output into your shell — do not hand-write the exports, the tool
+already knows your port, auth, and combo name:
 
 ```bash
 ./target/release/vibe-router env claude-code
-```
-
-Then export the variables in your shell before launching `claude`:
-
-```bash
-export ANTHROPIC_BASE_URL="http://127.0.0.1:20128"
-export ANTHROPIC_API_KEY="vibe-router"
-export ANTHROPIC_MODEL="smart-fallback"  # env claude-code emits this for you
+# paste the printed export lines (POSIX shell) or $env: lines
+# (PowerShell) into the shell you will launch claude from, then:
 claude
 ```
 

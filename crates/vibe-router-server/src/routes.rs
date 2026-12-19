@@ -2799,6 +2799,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         .collect();
 
     Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "endpoint": state.endpoint_url,
         "auth_required": admin_auth_required,
         "admin_auth_required": admin_auth_required,

@@ -128,7 +128,7 @@ mod tests {
             "Could not load costs (unavailable)",
             "Roles unavailable (stale)",
             "Unavailable (stale)",
-            "Sync failed — assignments unavailable",
+            "Assignment refresh failed — assignments unavailable",
             "unavailable (stale)",
             // M3: no-evidence / degraded health is never green,
             // and an untested role is distinct from proven ready.
@@ -174,6 +174,17 @@ mod tests {
             "r.cache_creation_input_tokens",
             "cache read ",
             "cache creation ",
+            // Wave 26 batch C: the Roles header badge is green
+            // only with an observed success, the refresh line is
+            // not a "sync", open-admin exposure is named, and the
+            // version comes from the status payload.
+            "Assignment refreshed:",
+            "Ready (untested)",
+            "Roles not all ready",
+            "anyProven",
+            "open-auth-badge",
+            "admin_auth_required === false",
+            "statusData.version",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
@@ -228,6 +239,17 @@ mod tests {
         assert_eq!(html.matches("<th>Cache Read Tokens</th>").count(), 2);
         assert_eq!(html.matches("<th>Cache Creation Tokens</th>").count(), 2);
         assert!(html.contains("subsets of prompt tokens"));
+        // Wave 26 batch C labels: plain "Providers" heading (the
+        // list includes catalog/discovered/runtime entries, not
+        // only configured ones), honest proxies copy, open-admin
+        // badge, version slot, and repo link in the header.
+        assert!(html.contains("<h2>Providers</h2>"));
+        assert!(!html.contains("Configured Providers"));
+        assert!(!html.contains("mass-banning"));
+        assert!(html.contains("Reduces account/IP churn"));
+        assert!(html.contains("Open — admin too"));
+        assert!(html.contains("id=\"version\""));
+        assert!(html.contains("https://github.com/ChukarAI/Vibe_Router"));
         assert!(html.contains("id=\"stat-tokens-cache-read\""));
         assert!(html.contains("id=\"stat-tokens-cache-creation\""));
         // Wave 24 dashboard contracts.

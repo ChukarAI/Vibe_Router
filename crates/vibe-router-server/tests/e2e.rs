@@ -1284,6 +1284,12 @@ async fn api_status_returns_full_json_payload() {
         .unwrap();
 
     assert!(status_val["endpoint"].as_str().unwrap().contains("/v1"));
+    // The dashboard header shows this verbatim; it must be the
+    // crate version, never a hardcoded dashboard string.
+    assert_eq!(
+        status_val["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     assert!(status_val["providers"].is_array());
     assert!(status_val["combos"].is_array());
     assert!(status_val["health"].is_array());

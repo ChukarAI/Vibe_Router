@@ -60,6 +60,62 @@ trap cleanup EXIT INT TERM
 beat() { printf '\n== %s ==\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+# Preflight: every demo port must be free BEFORE anything starts.
+# Without this, a stranger process already listening on a demo port
+# could answer the readiness curls below and the demo would happily
+# talk to (and report success against) the wrong server.
+port_free() { # $1 = port; succeeds only if we can bind it ourselves
+    python3 - "$1" <<'PYEOF'
+import socket, sys
+sock = socket.socket()
+try:
+    sock.bind(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    sock.close()
+PYEOF
+}
+check_port_free() { # $1 = port, $2 = override env var, $3 = what it is for
+    if ! port_free "$1"; then
+        echo "error: port $1 ($3) is already in use by another process." >&2
+        echo "Free it, or pick a spare port: $2=<port> $0" >&2
+        exit 1
+    fi
+}
+if [ "$PORT" = "$PRIMARY_PORT" ] || [ "$PORT" = "$BACKUP_PORT" ] || \
+   [ "$PRIMARY_PORT" = "$BACKUP_PORT" ]; then
+    echo "error: demo ports must be distinct (router $PORT, primary $PRIMARY_PORT, backup $BACKUP_PORT)." >&2
+    echo "Override with VIBE_DEMO_PORT / VIBE_DEMO_PRIMARY_PORT / VIBE_DEMO_BACKUP_PORT." >&2
+    exit 1
+fi
+check_port_free "$PORT" VIBE_DEMO_PORT "demo router"
+check_port_free "$PRIMARY_PORT" VIBE_DEMO_PRIMARY_PORT "mock primary upstream"
+check_port_free "$BACKUP_PORT" VIBE_DEMO_BACKUP_PORT "mock backup upstream"
+
+# Identity checks: a readiness answer only counts if it is OUR
+# process answering with OUR payload — the child must still be
+# alive and the models list must carry the demo's own ids.
+mock_ready() { # $1 = port, $2 = expected owned_by
+    kill -0 "$MOCK_PID" 2>/dev/null || return 1
+    curl -fsS "http://127.0.0.1:$1/v1/models" 2>/dev/null | python3 -c '
+import json, sys
+data = json.load(sys.stdin)["data"]
+assert any(m["id"] == "demo-model" and m.get("owned_by") == sys.argv[1]
+           for m in data), data
+' "$2" >/dev/null 2>&1
+}
+router_ready() {
+    kill -0 "$ROUTER_PID" 2>/dev/null || return 1
+    curl -fsS "$BASE/v1/models" 2>/dev/null | python3 -c '
+import json, sys
+ids = [m["id"] for m in json.load(sys.stdin)["data"]]
+assert "demo" in ids, ids
+assert "mock-primary/demo-model" in ids, ids
+assert "mock-backup/demo-model" in ids, ids
+' >/dev/null 2>&1
+}
+
 # Fresh database every run so dashboard counters tell this run's story.
 rm -f "$DB" "$DB-wal" "$DB-shm"
 
@@ -70,21 +126,22 @@ beat "2. Start mock upstreams (primary :$PRIMARY_PORT always 503, backup :$BACKU
 python3 "$SCRIPT_DIR/mock_upstream.py" "$PRIMARY_PORT" "$BACKUP_PORT" &
 MOCK_PID=$!
 for _ in $(seq 1 50); do
-    if curl -fsS "http://127.0.0.1:$BACKUP_PORT/v1/models" >/dev/null 2>&1; then break; fi
+    if mock_ready "$BACKUP_PORT" mock-backup && mock_ready "$PRIMARY_PORT" mock-primary; then break; fi
     kill -0 "$MOCK_PID" 2>/dev/null || fail "mock upstream exited during startup (ports $PRIMARY_PORT/$BACKUP_PORT busy?)"
     sleep 0.2
 done
-curl -fsS "http://127.0.0.1:$BACKUP_PORT/v1/models" >/dev/null || fail "mock upstream did not come up"
+mock_ready "$BACKUP_PORT" mock-backup || fail "mock backup upstream did not come up as itself on port $BACKUP_PORT"
+mock_ready "$PRIMARY_PORT" mock-primary || fail "mock primary upstream did not come up as itself on port $PRIMARY_PORT"
 
 beat "3. Start Vibe Router on $BASE"
 "$BIN" serve -c "$CONFIG" --port "$PORT" &
 ROUTER_PID=$!
 for _ in $(seq 1 50); do
-    if curl -fsS "$BASE/v1/models" >/dev/null 2>&1; then break; fi
+    if router_ready; then break; fi
     kill -0 "$ROUTER_PID" 2>/dev/null || fail "router exited during startup (port $PORT busy?)"
     sleep 0.2
 done
-curl -fsS "$BASE/v1/models" >/dev/null || fail "router did not come up on $BASE"
+router_ready || fail "router did not come up as the demo instance on $BASE (demo combo missing from /v1/models)"
 
 beat "4. Models: the demo combo is addressable next to both providers"
 curl -fsS "$BASE/v1/models" | python3 -c '

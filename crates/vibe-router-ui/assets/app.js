@@ -241,6 +241,9 @@ async function loadStatus() {
     ]);
 
     $("endpoint").textContent = statusData.endpoint;
+    // Version comes from the status payload; absent = show nothing
+    // rather than a hardcoded guess.
+    $("version").textContent = statusData.version ? `v${statusData.version}` : "";
     $("stat-requests").textContent = fmtTokens(totals.requests);
     $("stat-ok").textContent = fmtTokens(totals.succeeded);
     $("stat-fail").textContent = fmtTokens(totals.failed);
@@ -250,6 +253,13 @@ async function loadStatus() {
     // when only the dashboard is locked (or vice versa).
     const clientAuthRequired = statusData.inference_auth_required ?? statusData.auth_required;
     $("stat-auth").textContent = clientAuthRequired ? "API Key Required" : "Open";
+    // Open client auth AND open admin is the dangerous combination:
+    // anyone who can reach the port owns the dashboard too. The
+    // status payload carries no bind address, so the badge claims
+    // nothing about loopback — it just names the exposure.
+    $("open-auth-badge").hidden = !(
+      !clientAuthRequired && statusData.admin_auth_required === false
+    );
 
     const prompt = totals.prompt_tokens || 0;
     const comp = totals.completion_tokens || 0;
@@ -367,6 +377,8 @@ async function loadStatus() {
     // Every card fed by this fetch reads "unavailable", not the
     // initial 0 / $0.0000 placeholders (which look like a fresh
     // install). A later successful poll overwrites them.
+    $("open-auth-badge").hidden = true;
+    $("version").textContent = "";
     for (const id of [
       "endpoint",
       "stat-requests", "stat-ok", "stat-fail", "stat-auth",
@@ -480,26 +492,44 @@ async function loadAssignment() {
   const grid = $("roles-full-grid");
   try {
     const data = await api("/api/assignment");
-    $("assignment-refreshed").textContent = `Synced: ${data.refreshed_at}`;
+    $("assignment-refreshed").textContent = `Assignment refreshed: ${data.refreshed_at}`;
     const offlineBadge = $("assignment-offline-badge");
+    const roles = Object.values(data.roles || {});
+    // Green only with evidence: at least one role whose readiness
+    // basis is an actually observed success. All-ready-but-never-
+    // observed is "Ready (untested)" in amber, matching the cards —
+    // never a green "Online Ready" over untested routes.
+    const anyProven = roles.some(
+      (r) => r.status === "ready" && r.readiness?.basis === "observed_success"
+    );
+    const allReady = roles.length > 0 && roles.every((r) => r.status === "ready");
     if (data.offline_fallback_recommended) {
       offlineBadge.textContent = "Offline Fallback Recommended";
       offlineBadge.className = "badge err";
-    } else {
+    } else if (allReady && anyProven) {
       offlineBadge.textContent = "Online Ready";
       offlineBadge.className = "badge ok";
+    } else if (allReady) {
+      offlineBadge.textContent = "Ready (untested)";
+      offlineBadge.className = "badge warn";
+      offlineBadge.title = "Every role has an assigned model, but no successful request has been observed on any role route yet";
+    } else {
+      offlineBadge.textContent = "Roles not all ready";
+      offlineBadge.className = "badge warn";
+      offlineBadge.title = "";
     }
     grid.replaceChildren();
     for (const [key, role] of Object.entries(data.roles)) {
       grid.appendChild(renderRoleCard(key, role));
     }
   } catch (e) {
-    // The badge and sync line must not keep claiming "Online
-    // Ready" / a fresh sync time when the load just failed.
+    // The badge and refresh line must not keep claiming readiness
+    // or a fresh refresh time when the load just failed.
     const offlineBadge = $("assignment-offline-badge");
     offlineBadge.textContent = "Unavailable (stale)";
     offlineBadge.className = "badge err";
-    $("assignment-refreshed").textContent = "Sync failed — assignments unavailable";
+    offlineBadge.title = "";
+    $("assignment-refreshed").textContent = "Assignment refresh failed — assignments unavailable";
     grid.replaceChildren(el("p", "muted", `Could not load assignments: ${e.message}`));
   }
 }
@@ -574,7 +604,7 @@ async function loadProviders() {
       }
 
       const originCell = td("");
-      originCell.appendChild(p.from_file ? badge("file", "") : badge("runtime", "ok"));
+      originCell.appendChild(p.from_file ? badge("file", "") : badge("runtime", ""));
       originCell.appendChild(document.createTextNode(" "));
       const keyCount = p.key_count || 0;
       const healthyKeys = p.healthy_keys ?? keyCount;
@@ -661,7 +691,7 @@ async function loadCombos() {
           ? badge("file", "", "Declared in vibe-router.toml")
           : isAuto
             ? badge("generated", "", "Generated from same-model providers")
-            : badge("runtime", "ok", "Authored in runtime")
+            : badge("runtime", "", "Authored in runtime")
       );
       if (c.shadowed_file) {
         div.appendChild(

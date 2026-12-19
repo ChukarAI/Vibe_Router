@@ -1,6 +1,7 @@
 //! Smart proxy diversification, tagged proxy pools, and Cloudflare Worker Relay.
 //!
-//! Solves upstream mass-banning and proxy-bleed:
+//! Reduces account/IP churn and proxy-bleed (no guarantee against
+//! upstream bans):
 //!   * Tagged proxy pools (`cf-worker`, `datacenter`, `residential`, `direct`).
 //!   * Sticky IP affinity hashing: `proxy_index = fnv1a(key_identifier) % matching_pool.len()`.
 //!     Each API key consistently routes through the same proxy instance to avoid IP-hopping fraud flags.

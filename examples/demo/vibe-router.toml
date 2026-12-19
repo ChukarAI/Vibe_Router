@@ -6,7 +6,9 @@
 # No API keys, no discovery, no catalog sync, nothing leaves 127.0.0.1.
 # Models state an explicit zero price, so the dashboard shows $0 spend
 # as priced-free rather than "unpriced".
-# Run it with ./demo.sh from this directory.
+# Run it via examples/demo/demo.sh from the repository root: the
+# script copies this file into a temp directory (rewriting the mock
+# ports if overridden) and runs the router against that copy.
 
 [server]
 host = "127.0.0.1"
@@ -19,8 +21,10 @@ auto_discover_local = false
 auto_combos = false
 
 [storage]
-# Relative paths resolve against this config file's directory, so the
-# demo database lands next to this file (git-ignored), fresh each run.
+# Relative paths resolve against the config file's directory. The
+# demo script runs a copy of this config from a temp directory, so
+# the demo database lands there (fresh each run, removed on exit) —
+# never next to this checked-in file.
 sqlite_path = "vibe-router-demo.db"
 
 [cache]

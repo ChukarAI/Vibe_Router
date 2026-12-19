@@ -12,6 +12,8 @@
   <div class="brand">
     <img src="logo.png" alt="Vibe Router Logo" class="logo">
     <h1>Vibe Router</h1>
+    <span id="version" class="mono muted font-xs"></span>
+    <a class="repo-link font-xs" href="https://github.com/ChukarAI/Vibe_Router" target="_blank" rel="noopener noreferrer">GitHub</a>
   </div>
   <nav>
     <button class="tab active" data-page="status">Status</button>
@@ -25,6 +27,7 @@
   </nav>
   <div class="header-right">
     <span id="endpoint" class="mono header-endpoint"></span>
+    <span id="open-auth-badge" class="badge warn" hidden title="No client or admin key is required. Keep this on loopback or a trusted network, or set server.api_keys / server.admin_keys.">Open — admin too</span>
     <span id="api-key-bar" class="api-key-bar" hidden>
       <input id="api-key-input" type="password" placeholder="Admin API key" autocomplete="off" aria-label="Admin API key">
       <button id="api-key-save" class="btn-primary font-xs">Unlock</button>
@@ -154,7 +157,7 @@
       </div>
     </div>
     <p class="section-desc">
-      Live allocation served on <code>GET /v1/assignment</code>. Matches orchestration tickets to ready models with health-aware failover.
+      Live allocation served on <code>GET /v1/assignment</code>. Matches orchestration tickets to assigned models; a role reads “ready (untested)” until a successful request has actually been observed on its route.
     </p>
 
     <div class="roles-grid" id="roles-full-grid"></div>
@@ -163,7 +166,7 @@
   <!-- PROVIDERS PAGE -->
   <section id="page-providers" class="page" hidden>
     <div class="section-head">
-      <h2>Configured Providers</h2>
+      <h2>Providers</h2>
       <span class="badge" id="providers-count">loading…</span>
     </div>
     <table>
@@ -273,7 +276,7 @@
       <span class="badge" id="proxies-count">loading…</span>
     </div>
     <p class="section-desc">
-      Solves upstream mass-banning via deterministic sticky IP affinity: <code>proxy_index = fnv1a(api_key) % matching_pool.len()</code>. Each key consistently routes through the same proxy instance.
+      Reduces account/IP churn via deterministic sticky IP affinity (no guarantee against upstream bans): <code>proxy_index = fnv1a(api_key) % matching_pool.len()</code>. Each key consistently routes through the same proxy instance.
     </p>
 
     <!-- Cloudflare Worker Relay Script Quick Deployment -->

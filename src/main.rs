@@ -1,4 +1,5 @@
-// Vibe Router — single-binary LLM router.
+//! Vibe Router — single-binary LLM router.
+#![forbid(unsafe_code)]
 //
 // Deliberately thin: argument parsing, tracing setup and dispatch live in
 // `vibe-router-cli` so the binary is a library with a CLI skin and the whole stack can
