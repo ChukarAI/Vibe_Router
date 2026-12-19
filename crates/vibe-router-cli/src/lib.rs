@@ -5472,8 +5472,9 @@ mod tests {
         // there is dead, the combo wins) and `free` is the
         // catalog alias (persisting it overwrites the catalog's).
         // The config-only registry has neither, so this used to
-        // persist happily.
-        for reserved in ["daily-free", "free"] {
+        // persist happily. Wave 28: `auto` is reserved for the
+        // generated auto model the same way.
+        for reserved in ["daily-free", "free", "auto"] {
             let out = call(serde_json::json!({"alias": reserved, "target": "good/m"})).await;
             assert!(out.contains("reserved"), "{reserved}: {out}");
             assert!(!out.starts_with("Success"), "{reserved}: {out}");

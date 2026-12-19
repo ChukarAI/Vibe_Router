@@ -3059,10 +3059,25 @@ fn normalize_auth_scheme(scheme: &str) -> String {
 /// (so the echo overstated the pool), a reserved or colliding
 /// header duplicates a transport/auth header on the wire, and
 /// an over-cap price was advertised raw on `/v1/models` while
-/// pricing clamped it, so `/api/rates` disagreed.
-fn validate_runtime_provider(rp: &vibe_router_storage::RuntimeProvider) -> Result<(), String> {
+/// pricing clamped it, so `/api/rates` disagreed. A *new*
+/// provider named `auto` is rejected (reserved for the generated
+/// auto models, at config parity); a pre-existing stored `auto`
+/// provider stays editable and disable-able — it owns the name
+/// and generation yields to it, and trapping the operator out of
+/// disabling it would be worse than the collision.
+fn validate_runtime_provider(
+    rp: &vibe_router_storage::RuntimeProvider,
+    is_new: bool,
+) -> Result<(), String> {
     if rp.id.is_empty() || rp.id.contains('/') || rp.id.chars().any(char::is_whitespace) {
         return Err("provider id must be non-empty without `/` or whitespace".into());
+    }
+    if is_new && rp.id == vibe_router_core::AUTO_MODEL {
+        return Err(
+            "provider id `auto` is reserved for the generated auto model \
+             (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`); rename the provider"
+                .into(),
+        );
     }
     let url = rp.base_url.trim();
     let rest = url
@@ -3423,7 +3438,7 @@ pub async fn api_provider_create(
     // must store and serve as Bearer, not as a custom header.
     rp.auth_scheme = rp.auth_scheme.as_deref().map(normalize_auth_scheme);
     // Validate the effective merged provider at config parity.
-    if let Err(e) = validate_runtime_provider(&rp) {
+    if let Err(e) = validate_runtime_provider(&rp, existing.is_none()) {
         return bad_request(&e);
     }
     // SSRF guard on the upstream target (only when the URL is
@@ -3590,8 +3605,9 @@ pub async fn api_provider_delete(
 }
 
 /// One combo in an admin payload. `auto` / `origin` distinguish
-/// generated same-model auto-combos from file/runtime combos so the
-/// UI does not offer delete on a combo that would regenerate.
+/// generated auto-combos (same-model groups and the four `auto`
+/// models) from file/runtime combos so the UI does not offer
+/// delete on a combo that would regenerate.
 fn combo_json(
     registry: &vibe_router_providers::Registry,
     combo: &vibe_router_core::Combo,
@@ -3761,8 +3777,8 @@ pub async fn api_combo_delete(
     if !stored.iter().any(|c| c.name == name) {
         if state.registry.auto_combo_names().contains(&name) {
             return managed_conflict_error(format!(
-                "`{name}` is a generated auto-combo; it regenerates from same-model \
-                 providers — disable server.auto_combos or shadow it with a runtime combo"
+                "`{name}` is a generated auto-combo; it regenerates from the declared \
+                 models — disable server.auto_combos to remove it"
             ));
         }
         if state.registry.runtime_combo_names().contains(&name) {
@@ -5695,9 +5711,10 @@ mod batch3_tests {
             );
             assert!(body.to_string().contains("***@"), "{body}");
         }
-        // models_tracked counts registry models.
+        // models_tracked counts registry models: the one declared
+        // model plus the four generated auto models.
         let body = body_json(api_status(State(state.clone())).await).await;
-        assert_eq!(body["models_tracked"], 1);
+        assert_eq!(body["models_tracked"], 5);
     }
 
     #[tokio::test]
@@ -5712,12 +5729,23 @@ mod batch3_tests {
             body_json(models(State(state.clone()), axum::http::HeaderMap::new()).await).await;
         let second =
             body_json(models(State(state.clone()), axum::http::HeaderMap::new()).await).await;
-        assert_eq!(first["data"][0]["created"], second["data"][0]["created"]);
+        // The declared model (the generated auto models sort
+        // ahead of it in the list).
+        let entry = |v: &Value| {
+            v["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == "p/m")
+                .expect("p/m listed")
+                .clone()
+        };
+        assert_eq!(entry(&first)["created"], entry(&second)["created"]);
         assert_eq!(
-            first["data"][0]["created"].as_u64().unwrap(),
+            entry(&first)["created"].as_u64().unwrap(),
             state.started_at_unix
         );
-        assert_eq!(first["data"][0]["name"], "Em Model");
+        assert_eq!(entry(&first)["name"], "Em Model");
     }
 
     #[tokio::test]
@@ -6600,6 +6628,94 @@ mod wave24_admin_tests {
             let resp = api_combo_create(State(state.clone()), AdminJson(input)).await;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {case}");
         }
+    }
+
+    /// Wave 28: `auto` is reserved for the generated auto models
+    /// at every admin write boundary — new provider/combo/alias
+    /// named `auto` and combo members naming any of the four are
+    /// 400s; deleting the generated `auto` combo is a 409; a
+    /// pre-existing stored provider named `auto` can still be
+    /// disabled (it owns the name, generation yields).
+    #[tokio::test]
+    async fn auto_name_reserved_at_admin_boundaries() {
+        let state = state_from(WITH_MODEL).await;
+        // New provider named `auto`.
+        let input: ProviderInput = serde_json::from_value(json!({
+            "id": "auto",
+            "base_url": "https://93.184.216.34/v1",
+            "models": [{"id": "coding"}]
+        }))
+        .unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("reserved"),
+            "{body}"
+        );
+        // New combo named `auto`, and members naming the four.
+        for case in [
+            json!({"name": "auto", "models": ["p/m"]}),
+            json!({"name": "mine", "models": ["auto"]}),
+            json!({"name": "mine", "models": ["auto/coding"]}),
+            json!({"name": "mine", "models": ["auto/fast"]}),
+            json!({"name": "mine", "models": ["auto/cheap"]}),
+        ] {
+            let input: ComboInput = serde_json::from_value(case.clone()).unwrap();
+            let resp = api_combo_create(State(state.clone()), AdminJson(input)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {case}");
+        }
+        // New alias named `auto`.
+        let input: AliasInput =
+            serde_json::from_value(json!({"alias": "auto", "target": "p/m"})).unwrap();
+        let resp = api_alias_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // The generated `auto` combo is listed as auto-origin and
+        // deleting it is a 409 (it would regenerate).
+        let combos = body_json(api_combos(State(state.clone())).await).await;
+        let auto = combos
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "auto")
+            .expect("generated auto listed");
+        assert_eq!(auto["auto"], true, "{auto}");
+        assert_eq!(auto["origin"], "auto", "{auto}");
+        assert_eq!(auto["models"], json!(["p/m"]), "{auto}");
+        let resp = api_combo_delete(State(state.clone()), EnvelopePath("auto".into())).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Pre-existing stored provider `auto` (seeded directly,
+        // as legacy data): disable-only update still works.
+        state
+            .store
+            .upsert_provider(&vibe_router_storage::RuntimeProvider {
+                id: "auto".into(),
+                display_name: None,
+                base_url: "https://93.184.216.34/v1".into(),
+                format: None,
+                auth_scheme: None,
+                auth_secret: None,
+                api_keys: vec![],
+                key_strategy: None,
+                headers: vec![],
+                models: vec![],
+                passthrough: true,
+                enabled: Some(true),
+                last_health_check: None,
+            })
+            .unwrap();
+        let input: ProviderInput =
+            serde_json::from_value(json!({"id": "auto", "enabled": false})).unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "legacy `auto` provider stays disable-able"
+        );
     }
 
     /// Wave 24 #1 (server half): proxy create reports whether

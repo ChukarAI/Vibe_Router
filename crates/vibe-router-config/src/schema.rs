@@ -415,6 +415,15 @@ impl RouterConfig {
                     p.id
                 )));
             }
+            // `auto` is reserved for the generated auto model
+            // (`auto` / `auto/coding` / `auto/fast` / `auto/cheap`):
+            // a provider with that id would own the `auto/…`
+            // namespace and shadow/confuse every generated chain.
+            if p.id == vibe_router_core::AUTO_MODEL {
+                return Err(ConfigError::invalid(
+                    "provider id `auto` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`); rename the provider",
+                ));
+            }
             // base_url must be an absolute http(s) URL with a host: a
             // typo here otherwise surfaces as a connect failure on every
             // request instead of a config error at startup.
@@ -1004,6 +1013,14 @@ impl RouterConfig {
                     c.name
                 )));
             }
+            // Reserved for the generated auto model (see the
+            // provider-id check): a file combo named `auto` would
+            // silently replace the generated chain.
+            if c.name == vibe_router_core::AUTO_MODEL {
+                return Err(ConfigError::invalid(
+                    "combo name `auto` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`); rename the combo",
+                ));
+            }
             if c.models.is_empty() {
                 return Err(ConfigError::invalid(format!(
                     "combo `{}` has no models",
@@ -1015,6 +1032,16 @@ impl RouterConfig {
                 if !seen_members.insert(m.clone()) {
                     return Err(ConfigError::invalid(format!(
                         "combo `{}` lists model `{m}` twice",
+                        c.name
+                    )));
+                }
+                // A member naming a generated auto model is a
+                // chain, not a concrete provider/model — rejected
+                // by name, since `auto/coding` would otherwise
+                // parse as provider `auto`, model `coding`.
+                if vibe_router_core::is_auto_model(m) {
+                    return Err(ConfigError::invalid(format!(
+                        "combo `{}` member `{m}` is a generated auto model; members must be concrete `provider/model` ids",
                         c.name
                     )));
                 }
@@ -1047,7 +1074,15 @@ impl RouterConfig {
                         )));
                     }
                     let is_combo = self.combos.iter().any(|c| c.name == rc.model);
-                    if !is_combo && self.model_known(&rc.model, &known).is_none() {
+                    // The generated auto models are valid role
+                    // targets even though no provider/combo declares
+                    // them (`auto/coding` for the code role is the
+                    // point). With `server.auto_combos = false` the
+                    // role simply reports unavailable until the
+                    // operator re-enables generation or repoints it.
+                    let is_auto_model = vibe_router_core::is_auto_model(&rc.model);
+                    if !is_combo && !is_auto_model && self.model_known(&rc.model, &known).is_none()
+                    {
                         return Err(ConfigError::invalid(format!(
                             "role `{name}` refers to unknown model or combo `{}`",
                             rc.model
@@ -1291,13 +1326,21 @@ pub struct ServerConfig {
     /// floor by the serve loop. Default 900 (15 minutes).
     #[serde(default = "default_remote_catalog_interval")]
     pub remote_catalog_interval_secs: u64,
-    /// Generate same-model auto-combos: one combo per canonical model
-    /// identity served by ≥2 providers (e.g. `deepseek-chat` grouping
-    /// every provider's DeepSeek Chat), plus an `others` combo for
-    /// identity-unclear free entries. Default ON — automatic grouping
-    /// is the point; set `false` to keep only config/runtime combos
-    /// (and `daily-free`). A generated name never shadows a config or
-    /// runtime combo: on collision the auto-combo is skipped.
+    /// Generate auto-combos: one same-model combo per canonical
+    /// model identity served by ≥2 providers (e.g. `deepseek-chat`
+    /// grouping every provider's DeepSeek Chat), an `others` combo
+    /// for identity-unclear free entries, and the four auto models
+    /// over every declared model — `auto` (known-free first),
+    /// `auto/coding` (known tool-capable/strong first), `auto/fast`
+    /// (lowest measured/stated latency first, known-unreliable
+    /// last), `auto/cheap` (known-free/lowest stated price first) —
+    /// each a failover chain capped at 64 members. Default ON —
+    /// automatic grouping is the point; set `false` to keep only
+    /// config/runtime combos (and `daily-free`), with no `auto`
+    /// models either. A generated name never shadows a config or
+    /// runtime combo, an alias, or a provider: on collision that
+    /// auto-combo is skipped. The name `auto` is reserved: a
+    /// config provider or combo with that name is a config error.
     #[serde(default = "default_true")]
     pub auto_combos: bool,
     /// Order combo candidates by measured latency (`latency_p50_ms`
@@ -2310,6 +2353,48 @@ id = "gpt-plain:free"
         let toml = format!("[server]\nauto_combos = false\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(!cfg.server.auto_combos);
+    }
+
+    #[test]
+    fn auto_name_reserved_for_provider_and_combo() {
+        // Provider id `auto`: reserved for the generated model.
+        let toml = "[[providers]]\nid = \"auto\"\nbase_url = \"https://api.example.test/v1/chat/completions\"\n[[providers.models]]\nid = \"coding\"\n";
+        let err = RouterConfig::parse_str(toml).expect_err("provider `auto` must reject");
+        assert!(err.to_string().contains("reserved"), "{err}");
+        // Combo name `auto`: same reservation.
+        let toml =
+            format!("{MINIMAL_PROVIDER}[[combos]]\nname = \"auto\"\nmodels = [\"openai/gpt-x\"]\n");
+        let err = RouterConfig::parse_str(&toml).expect_err("combo `auto` must reject");
+        assert!(err.to_string().contains("reserved"), "{err}");
+        // Combo members naming any of the four auto models reject
+        // by name (not as an unknown provider).
+        for member in vibe_router_core::AUTO_MODELS {
+            let toml =
+                format!("{MINIMAL_PROVIDER}[[combos]]\nname = \"mine\"\nmodels = [\"{member}\"]\n");
+            let err = RouterConfig::parse_str(&toml).expect_err("auto member must reject");
+            assert!(
+                err.to_string().contains("generated auto model"),
+                "{member}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_models_allowed_as_role_models() {
+        for model in vibe_router_core::AUTO_MODELS {
+            let toml = format!("{MINIMAL_PROVIDER}[roles.code]\nmodel = \"{model}\"\n");
+            RouterConfig::parse_str(&toml)
+                .unwrap_or_else(|e| panic!("role model {model} must parse: {e}"));
+        }
+        // Even with generation off: the role reports unavailable at
+        // runtime rather than failing config load.
+        let toml = format!(
+            "[server]\nauto_combos = false\n{MINIMAL_PROVIDER}[roles.chat]\nmodel = \"auto/fast\"\n"
+        );
+        RouterConfig::parse_str(&toml).expect("role auto/fast parses with auto_combos off");
+        // A genuinely unknown role model still rejects.
+        let toml = format!("{MINIMAL_PROVIDER}[roles.code]\nmodel = \"auto/nope\"\n");
+        assert!(RouterConfig::parse_str(&toml).is_err());
     }
 
     #[test]

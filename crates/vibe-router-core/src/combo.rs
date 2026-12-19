@@ -2,6 +2,25 @@
 
 use crate::Candidate;
 
+/// The generated `auto` model: every declared concrete model,
+/// ordered free-first (see `vibe-router-providers::auto`). The name
+/// is reserved — no new provider, combo, or alias may take it, and
+/// generation yields to a pre-existing owner of the name.
+pub const AUTO_MODEL: &str = "auto";
+
+/// The four generated auto models, in documentation order:
+/// `auto` (free-first), `auto/coding` (tool-capable, strong
+/// first), `auto/fast` (lowest latency first), and `auto/cheap`
+/// (known-free / lowest stated price first). All four are reserved
+/// combo-member names: a combo member must be a concrete
+/// `provider/model`, never one of these generated chains.
+pub const AUTO_MODELS: [&str; 4] = ["auto", "auto/coding", "auto/fast", "auto/cheap"];
+
+/// True when `name` is one of the four generated auto models.
+pub fn is_auto_model(name: &str) -> bool {
+    AUTO_MODELS.contains(&name)
+}
+
 /// A user-defined ordered list of models.
 ///
 /// Requesting the combo name walks the list: try each candidate, move to the

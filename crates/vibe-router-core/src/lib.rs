@@ -28,7 +28,7 @@ pub mod upstream;
 
 pub use candidate::{Candidate, Resolution};
 pub use classify::{ErrorClassifier, RetryHint};
-pub use combo::{Combo, ComboStrategy};
+pub use combo::{is_auto_model, Combo, ComboStrategy, AUTO_MODEL, AUTO_MODELS};
 pub use error::{Fallback, Outcome, RouterError, RouterResult};
 pub use format::WireFormat;
 pub use identity::canonical_model_identity;

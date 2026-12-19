@@ -1,10 +1,11 @@
-//! Same-model auto-combos: grouping one model served by many providers.
+//! Generated combos: same-model grouping plus the four `auto`
+//! models.
 //!
 //! Generation is a pure function over the registry's served entries so
 //! it can be tested without a registry and re-run on every registry
 //! change (config reload, catalog sync, discovery, runtime edit).
 //!
-//! Rules:
+//! Same-model rules:
 //!   * One combo per canonical identity (see
 //!     [`vibe_router_core::canonical_model_identity`]) served by **≥2
 //!     distinct providers**. Singletons and same-provider duplicates
@@ -18,8 +19,9 @@
 //!   * The combo name is the canonical identity itself
 //!     (`deepseek-chat`, `qwen-3-32b`). A name that collides with a
 //!     config/runtime combo, an alias, a provider id, or a reserved
-//!     name (`daily-free`, `free`) is **skipped, never shadowed** —
-//!     config wins, and the skip is returned for logging.
+//!     name (`daily-free`, `free`, the four auto models) is
+//!     **skipped, never shadowed** — config wins, and the skip is
+//!     returned for logging.
 //!   * Member ordering, best first: known-free, then unknown-free,
 //!     then known-paid; stated tier (strong → weak, unknown last);
 //!     stated quality score (higher first, unknown last); measured
@@ -28,10 +30,60 @@
 //!     the latency ordering and assignment ranking use; below them
 //!     the figures are anecdote and the member ranks as unmeasured);
 //!     finally the qualified id, so the order is fully deterministic.
+//!
+//! The four auto models ([`vibe_router_core::AUTO_MODELS`]) are
+//! generated alongside, gated by the same `server.auto_combos`
+//! switch and stored in the same lowest-precedence layer:
+//!   * Members are **every declared concrete `provider/model`**,
+//!     deduplicated by qualified id, capped at
+//!     [`AUTO_MODEL_MEMBER_CAP`] after ordering. Passthrough /
+//!     model-list-less providers contribute nothing — there is no
+//!     declared model to name. With no declared models at all, the
+//!     four are omitted entirely rather than advertised empty.
+//!   * `auto` reuses the same-model member ordering above
+//!     (free-first, then tier/score/measured).
+//!   * `auto/coding`: tool support class (known-capable, unknown,
+//!     known-incapable), stated tier (strong → weak, unknown last),
+//!     stated score, measured success rate, measured p50.
+//!   * `auto/fast`: known-bad members last (measured success rate
+//!     below 0.5 on ≥5 total samples — the driver's latency-ordering
+//!     definition), then measured p50, then stated p50, then
+//!     unknown latency; stated tier breaks latency-class ties in
+//!     standard → weak → strong order (unknown last): a fast model
+//!     for chat-shaped work should not be the weakest thing served,
+//!     and strong models are the slow ones by construction.
+//!   * `auto/cheap`: known-free (including an explicitly zero
+//!     stated price) first, then stated price ascending, then
+//!     unknown price, then known-paid-but-unpriced last — unknown
+//!     after known, but a model *known* to cost money with no
+//!     stated price cannot claim to be cheap.
+//!   * Every ordering **demotes, never drops** (the cap aside):
+//!     unknown metadata ranks after known metadata, evidence floors
+//!     are ≥5 samples (measured success/total, measured p50/success,
+//!     stated p50 when a sample count is stated), and the qualified
+//!     id is the final tiebreak, so each order is deterministic.
+//!   * Generation yields to an existing owner of each name: a
+//!     file/runtime combo or alias named `auto` (or a stored
+//!     `auto/coding` etc.) suppresses that one generated model, and
+//!     a provider whose id is `auto` suppresses all four — the
+//!     slash variants would otherwise shadow that provider's own
+//!     `coding`/`fast`/`cheap` models in resolution. New
+//!     providers/combos/aliases named `auto` are rejected at their
+//!     write boundaries, so an owner can only be pre-existing data.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use vibe_router_core::{Combo, MeasuredStats, ModelSpec, QualityTier};
+use vibe_router_core::{
+    Combo, MeasuredStats, ModelSpec, PriceMicros, QualityTier, StatedLatency, AUTO_MODEL,
+    AUTO_MODELS,
+};
+
+/// Member cap for each generated auto model. The chain is a
+/// failover list, not a catalog: past 64 candidates a request has
+/// long since exhausted its budget, and every extra member is
+/// advertised on `/v1/models` and walked on total failure. The cap
+/// is stated in each generated combo's description.
+pub const AUTO_MODEL_MEMBER_CAP: usize = 64;
 
 /// Name of the identity-unclear free-entries combo.
 pub const OTHERS_COMBO: &str = "others";
@@ -48,6 +100,13 @@ pub struct AutoMember {
     pub free: Option<bool>,
     pub tier: Option<QualityTier>,
     pub score_milli: Option<u32>,
+    /// Effective tool support (explicit declaration, else a recorded
+    /// tools capability; `None` is unknown, never guessed).
+    pub supports_tools: Option<bool>,
+    /// Stated per-million-token price, when known.
+    pub price_micros: Option<PriceMicros>,
+    /// Catalog-stated latency figures, when known.
+    pub stated_latency: Option<StatedLatency>,
 }
 
 impl AutoMember {
@@ -63,17 +122,25 @@ impl AutoMember {
             free: spec.effective_free(),
             tier: spec.quality.as_ref().and_then(|q| q.tier),
             score_milli: spec.quality.as_ref().and_then(|q| q.score_milli),
+            supports_tools: spec.effective_supports_tools(),
+            price_micros: spec.price_micros,
+            stated_latency: spec.stated_latency,
         }
     }
 }
 
-/// Generate auto-combos from served entries. `reserved` holds every
-/// name generation must not take (config/runtime combos, aliases,
-/// provider ids, reserved names). Returns the combos (sorted by name)
-/// and the names skipped on collision (sorted).
+/// Generate auto-combos from served entries: the same-model groups,
+/// the `others` bucket, and the four auto models. `reserved` holds
+/// every name generation must not take (config/runtime combos,
+/// aliases, provider ids, reserved names); `provider_ids` is passed
+/// separately because a provider id of `auto` suppresses all four
+/// auto models, while a combo/alias named `auto` owns only the bare
+/// name. Returns the combos (sorted by name) and the names skipped
+/// on collision (sorted).
 pub fn generate_auto_combos(
     members: &[AutoMember],
     reserved: &HashSet<String>,
+    provider_ids: &HashSet<String>,
     measured: &HashMap<String, MeasuredStats>,
 ) -> (Vec<Combo>, Vec<String>) {
     let mut groups: BTreeMap<&str, Vec<&AutoMember>> = BTreeMap::new();
@@ -93,7 +160,11 @@ pub fn generate_auto_combos(
         if providers.len() < 2 {
             continue;
         }
-        if reserved.contains(identity) {
+        // The four auto-model names are reserved against same-model
+        // generation too: an identity that canonicalizes to `auto`
+        // must not mint a second combo under the generated model's
+        // name (the auto model below is the one `auto`).
+        if reserved.contains(identity) || AUTO_MODELS.contains(&identity) {
             skipped.push(identity.to_string());
             continue;
         }
@@ -122,9 +193,93 @@ pub fn generate_auto_combos(
             });
         }
     }
+    generate_auto_models(
+        members,
+        reserved,
+        provider_ids,
+        measured,
+        &mut combos,
+        &mut skipped,
+    );
     combos.sort_by(|a, b| a.name.cmp(&b.name));
     skipped.sort();
+    skipped.dedup();
     (combos, skipped)
+}
+
+/// The four auto models over every declared concrete member (see
+/// module docs). Appends to `combos`/`skipped`.
+fn generate_auto_models(
+    members: &[AutoMember],
+    reserved: &HashSet<String>,
+    provider_ids: &HashSet<String>,
+    measured: &HashMap<String, MeasuredStats>,
+    combos: &mut Vec<Combo>,
+    skipped: &mut Vec<String>,
+) {
+    // Dedupe by qualified id: a provider declaring one model twice
+    // (stored data from before duplicate validation, an overlay
+    // merge) must not charge/contact the same candidate twice in
+    // one failover pass. First occurrence wins.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let declared: Vec<&AutoMember> = members
+        .iter()
+        .filter(|m| seen.insert(m.qualified.as_str()))
+        .collect();
+    if declared.is_empty() {
+        // Nothing declared to route to: omit the four rather than
+        // advertise empty chains that resolve to a 404.
+        return;
+    }
+    // A provider named `auto` owns the `auto/…` namespace: the
+    // slash variants would shadow its own models in resolution
+    // (combo names win over `provider/model`), and bare `auto` is
+    // already in `reserved` via the provider ids. Suppress all
+    // four; the provider's models stay directly addressable.
+    let auto_provider = provider_ids.contains(AUTO_MODEL);
+    type MemberOrder =
+        fn(&AutoMember, &AutoMember, &HashMap<String, MeasuredStats>) -> std::cmp::Ordering;
+    let orderings: [(&str, &str, MemberOrder); 4] = [
+        (
+            AUTO_MODELS[0],
+            "every declared model, known-free first, then stated tier/score and measured reliability",
+            member_order,
+        ),
+        (
+            AUTO_MODELS[1],
+            "every declared model, known tool-capable first, then stated tier/score and measured reliability",
+            coding_order,
+        ),
+        (
+            AUTO_MODELS[2],
+            "every declared model, lowest measured/stated latency first, known-unreliable last",
+            fast_order,
+        ),
+        (
+            AUTO_MODELS[3],
+            "every declared model, known-free first, then lowest stated price",
+            cheap_order,
+        ),
+    ];
+    for (name, what, order) in orderings {
+        if auto_provider || reserved.contains(name) {
+            skipped.push(name.to_string());
+            continue;
+        }
+        let mut group = declared.clone();
+        group.sort_by(|a, b| order(a, b, measured));
+        group.truncate(AUTO_MODEL_MEMBER_CAP);
+        combos.push(Combo {
+            name: name.to_string(),
+            description: Some(format!(
+                "Auto-generated model `{name}`: {what}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models)",
+                group.len(),
+                declared.len()
+            )),
+            models: group.iter().map(|m| m.qualified.clone()).collect(),
+            strategy: Default::default(),
+        });
+    }
 }
 
 /// Member ids in failover order (see module docs).
@@ -136,12 +291,100 @@ fn ordered_ids(
     group.iter().map(|m| m.qualified.clone()).collect()
 }
 
+/// Evidence floor for measured figures, mirroring the driver and
+/// assignment ranking: success rate needs ≥5 total samples, the
+/// p50 (over successes only) needs ≥5 success samples. Below the
+/// floor the figure is anecdote and the member ranks as unmeasured
+/// — one lucky sample must not outrank a proven member.
+const MIN_SAMPLES: u64 = 5;
+
+fn measured_success_rate(
+    member: &AutoMember,
+    measured: &HashMap<String, MeasuredStats>,
+) -> Option<f64> {
+    measured
+        .get(&member.qualified)
+        .filter(|s| s.samples >= MIN_SAMPLES)
+        .map(|s| s.success_rate)
+}
+
+fn measured_p50(member: &AutoMember, measured: &HashMap<String, MeasuredStats>) -> Option<u64> {
+    measured
+        .get(&member.qualified)
+        .filter(|s| s.success_samples >= MIN_SAMPLES)
+        .and_then(|s| s.latency_p50_ms)
+}
+
+/// Stated p50 as ordering evidence: a stated sample count below
+/// the floor makes the figure anecdote (unknown latency); no
+/// stated count means the source stated the figure without its
+/// evidence base, which still counts as stated, after measured.
+fn stated_p50(member: &AutoMember) -> Option<u64> {
+    let stated = member.stated_latency?;
+    if stated.samples.is_some_and(|n| n < MIN_SAMPLES) {
+        return None;
+    }
+    stated.p50_ms
+}
+
+/// Descending optional key: higher known first, unknown last.
+fn desc_f64(x: Option<f64>, y: Option<f64>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (x, y) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// Ascending optional key: lower known first, unknown last.
+fn asc_u64(x: Option<u64>, y: Option<u64>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (x, y) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// Stated tier, strong first; unknown after every known tier.
+fn tier_rank(tier: Option<QualityTier>) -> u8 {
+    tier.map_or(3, |t| 2 - t.rank())
+}
+
+/// Stated score, higher first; unknown last.
+fn score_order(a: &AutoMember, b: &AutoMember) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.score_milli, b.score_milli) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// Measured success, then measured p50, each unknown-last.
+fn measured_order(
+    a: &AutoMember,
+    b: &AutoMember,
+    measured: &HashMap<String, MeasuredStats>,
+) -> std::cmp::Ordering {
+    desc_f64(
+        measured_success_rate(a, measured),
+        measured_success_rate(b, measured),
+    )
+    .then_with(|| asc_u64(measured_p50(a, measured), measured_p50(b, measured)))
+}
+
+/// The same-model / `auto` ordering: known-free, unknown-free,
+/// known-paid; tier; score; measured; qualified id.
 fn member_order(
     a: &AutoMember,
     b: &AutoMember,
     measured: &HashMap<String, MeasuredStats>,
 ) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
     fn free_rank(free: Option<bool>) -> u8 {
         match free {
             Some(true) => 0,
@@ -149,48 +392,117 @@ fn member_order(
             Some(false) => 2,
         }
     }
-    fn tier_rank(tier: Option<QualityTier>) -> u8 {
-        // Strong first; unknown after every known tier.
-        tier.map_or(3, |t| 2 - t.rank())
-    }
     free_rank(a.free)
         .cmp(&free_rank(b.free))
         .then_with(|| tier_rank(a.tier).cmp(&tier_rank(b.tier)))
-        .then_with(|| match (a.score_milli, b.score_milli) {
-            (Some(x), Some(y)) => y.cmp(&x),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        })
-        .then_with(|| {
-            let (ma, mb) = (measured.get(&a.qualified), measured.get(&b.qualified));
-            // Evidence floors, mirroring the driver/assignment:
-            // success rate needs ≥5 total samples, the p50 (over
-            // successes only) needs ≥5 success samples. One lucky
-            // sample must not outrank a proven member.
-            const MIN_SAMPLES: u64 = 5;
-            let rate = |m: Option<&MeasuredStats>| {
-                m.filter(|s| s.samples >= MIN_SAMPLES)
-                    .map(|s| s.success_rate)
-            };
-            let p50 = |m: Option<&MeasuredStats>| {
-                m.filter(|s| s.success_samples >= MIN_SAMPLES)
-                    .and_then(|s| s.latency_p50_ms)
-            };
-            let desc = |x: Option<f64>, y: Option<f64>| match (x, y) {
-                (Some(x), Some(y)) => y.total_cmp(&x),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            };
-            let asc = |x: Option<u64>, y: Option<u64>| match (x, y) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            };
-            desc(rate(ma), rate(mb)).then_with(|| asc(p50(ma), p50(mb)))
-        })
+        .then_with(|| score_order(a, b))
+        .then_with(|| measured_order(a, b, measured))
+        .then_with(|| a.qualified.cmp(&b.qualified))
+}
+
+/// The `auto/coding` ordering: tool-support class (known-capable,
+/// unknown, known-incapable — demoted, never dropped, because the
+/// chain is also the failover of last resort), tier, score,
+/// measured, qualified id.
+fn coding_order(
+    a: &AutoMember,
+    b: &AutoMember,
+    measured: &HashMap<String, MeasuredStats>,
+) -> std::cmp::Ordering {
+    fn tools_rank(tools: Option<bool>) -> u8 {
+        match tools {
+            Some(true) => 0,
+            None => 1,
+            Some(false) => 2,
+        }
+    }
+    tools_rank(a.supports_tools)
+        .cmp(&tools_rank(b.supports_tools))
+        .then_with(|| tier_rank(a.tier).cmp(&tier_rank(b.tier)))
+        .then_with(|| score_order(a, b))
+        .then_with(|| measured_order(a, b, measured))
+        .then_with(|| a.qualified.cmp(&b.qualified))
+}
+
+/// The `auto/fast` ordering: known-bad last (measured success
+/// below 0.5 on ≥5 total samples — a fast p50 must not promote a
+/// candidate that usually fails); then latency class (measured
+/// p50 ascending, stated-only p50 ascending, unknown latency);
+/// then tier standard → weak → strong, unknown last; qualified id.
+fn fast_order(
+    a: &AutoMember,
+    b: &AutoMember,
+    measured: &HashMap<String, MeasuredStats>,
+) -> std::cmp::Ordering {
+    fn known_bad(member: &AutoMember, measured: &HashMap<String, MeasuredStats>) -> u8 {
+        u8::from(measured_success_rate(member, measured).is_some_and(|rate| rate < 0.5))
+    }
+    /// (latency class, p50): measured evidence outranks stated,
+    /// stated outranks unknown, whatever the figures say — a
+    /// stated 100 ms is a claim, a measured 900 ms is a fact
+    /// about this deployment.
+    fn latency(member: &AutoMember, measured: &HashMap<String, MeasuredStats>) -> (u8, u64) {
+        if let Some(p50) = measured_p50(member, measured) {
+            (0, p50)
+        } else if let Some(p50) = stated_p50(member) {
+            (1, p50)
+        } else {
+            (2, u64::MAX)
+        }
+    }
+    fn fast_tier_rank(tier: Option<QualityTier>) -> u8 {
+        match tier {
+            Some(QualityTier::Standard) => 0,
+            Some(QualityTier::Weak) => 1,
+            Some(QualityTier::Strong) => 2,
+            None => 3,
+        }
+    }
+    known_bad(a, measured)
+        .cmp(&known_bad(b, measured))
+        .then_with(|| latency(a, measured).cmp(&latency(b, measured)))
+        .then_with(|| fast_tier_rank(a.tier).cmp(&fast_tier_rank(b.tier)))
+        .then_with(|| a.qualified.cmp(&b.qualified))
+}
+
+/// The `auto/cheap` ordering: known-free (including an explicitly
+/// zero stated price) first; stated price ascending (prompt +
+/// completion micros per million, then prompt, then completion);
+/// unknown price; known-paid-but-unpriced last; qualified id.
+fn cheap_order(
+    a: &AutoMember,
+    b: &AutoMember,
+    _measured: &HashMap<String, MeasuredStats>,
+) -> std::cmp::Ordering {
+    fn cheap_class(member: &AutoMember) -> u8 {
+        match (member.free, member.price_micros) {
+            // Known-free: an explicit free statement, or a stated
+            // zero price (effective_free already lets price win,
+            // so the two never disagree here).
+            (Some(true), _) => 0,
+            // Stated (non-zero) price: orderable by price.
+            (_, Some(_)) => 1,
+            // Nothing stated either way.
+            (None, None) => 2,
+            // Known to cost money, price unstated: cannot claim
+            // to be cheaper than an unknown.
+            (Some(false), None) => 3,
+        }
+    }
+    fn price_key(member: &AutoMember) -> (u64, u64, u64) {
+        member
+            .price_micros
+            .map_or((u64::MAX, u64::MAX, u64::MAX), |p| {
+                (
+                    p.prompt.saturating_add(p.completion),
+                    p.prompt,
+                    p.completion,
+                )
+            })
+    }
+    cheap_class(a)
+        .cmp(&cheap_class(b))
+        .then_with(|| price_key(a).cmp(&price_key(b)))
         .then_with(|| a.qualified.cmp(&b.qualified))
 }
 
@@ -222,6 +534,30 @@ mod tests {
         m
     }
 
+    fn gen(
+        members: &[AutoMember],
+        reserved: &HashSet<String>,
+        measured: &HashMap<String, MeasuredStats>,
+    ) -> (Vec<Combo>, Vec<String>) {
+        generate_auto_combos(members, reserved, &HashSet::new(), measured)
+    }
+
+    fn combo<'a>(combos: &'a [Combo], name: &str) -> &'a Combo {
+        combos
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("combo {name} generated: {combos:?}"))
+    }
+
+    fn stats(success_rate: f64, p50: Option<u64>, samples: u64, success: u64) -> MeasuredStats {
+        MeasuredStats {
+            success_rate,
+            latency_p50_ms: p50,
+            samples,
+            success_samples: success,
+        }
+    }
+
     #[test]
     fn groups_same_model_across_providers() {
         let members = vec![
@@ -231,11 +567,24 @@ mod tests {
             member("openrouter", "qwen/qwen3-32b:free"),
             member("openai", "gpt-4o"), // singleton: no combo
         ];
-        let (combos, skipped) = generate_auto_combos(&members, &HashSet::new(), &HashMap::new());
+        let (combos, skipped) = gen(&members, &HashSet::new(), &HashMap::new());
         assert!(skipped.is_empty());
         let names: Vec<_> = combos.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["deepseek-chat", "qwen-3-32b"]);
-        let deepseek = &combos[0];
+        assert_eq!(
+            names,
+            vec![
+                "auto",
+                "auto/cheap",
+                "auto/coding",
+                "auto/fast",
+                "deepseek-chat",
+                "qwen-3-32b"
+            ],
+            "the four auto models generate alongside same-model groups"
+        );
+        // `auto` carries every declared model, singleton included.
+        assert_eq!(combo(&combos, "auto").models.len(), 5);
+        let deepseek = combo(&combos, "deepseek-chat");
         assert_eq!(
             deepseek.models,
             vec![
@@ -252,8 +601,14 @@ mod tests {
             member("openrouter", "deepseek/deepseek-chat"),
             member("openrouter", "deepseek-chat"),
         ];
-        let (combos, _) = generate_auto_combos(&members, &HashSet::new(), &HashMap::new());
-        assert!(combos.is_empty(), "failover needs ≥2 providers");
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        assert!(
+            combos
+                .iter()
+                .all(|c| AUTO_MODELS.contains(&c.name.as_str())),
+            "no same-model group (failover needs ≥2 providers); only the auto models: {combos:?}"
+        );
+        assert_eq!(combo(&combos, "auto").models.len(), 2);
     }
 
     #[test]
@@ -264,10 +619,12 @@ mod tests {
             member("openrouter", "vendor/plain"), // unclear, not known-free
             free_member("groq", "llama-3.1-8b-instant"), // clear identity, singleton
         ];
-        let (combos, _) = generate_auto_combos(&members, &HashSet::new(), &HashMap::new());
-        assert_eq!(combos.len(), 1);
-        assert_eq!(combos[0].name, "others");
-        assert_eq!(combos[0].models, vec!["openrouter/free", "radar-x/model"]);
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        assert_eq!(combos.len(), 5, "others plus the four auto models");
+        assert_eq!(
+            combo(&combos, "others").models,
+            vec!["openrouter/free", "radar-x/model"]
+        );
     }
 
     #[test]
@@ -278,8 +635,13 @@ mod tests {
             free_member("openrouter", "free"),
         ];
         let reserved: HashSet<String> = ["deepseek-chat".into(), "others".into()].into();
-        let (combos, skipped) = generate_auto_combos(&members, &reserved, &HashMap::new());
-        assert!(combos.is_empty(), "config wins; nothing shadowed");
+        let (combos, skipped) = gen(&members, &reserved, &HashMap::new());
+        assert!(
+            combos
+                .iter()
+                .all(|c| AUTO_MODELS.contains(&c.name.as_str())),
+            "config wins; only the auto models generate: {combos:?}"
+        );
         assert_eq!(skipped, vec!["deepseek-chat", "others"]);
     }
 
@@ -304,9 +666,9 @@ mod tests {
             free_strong_low_score,
             free_strong_high_score,
         ];
-        let (combos, _) = generate_auto_combos(&members, &HashSet::new(), &HashMap::new());
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
         assert_eq!(
-            combos[0].models,
+            combo(&combos, "auto").models,
             vec![
                 "e/deepseek-chat", // free, strong, score 900
                 "d/deepseek-chat", // free, strong, score 500
@@ -355,9 +717,9 @@ mod tests {
             ),
         ]
         .into();
-        let (combos, _) = generate_auto_combos(&members, &HashSet::new(), &measured);
+        let (combos, _) = gen(&members, &HashSet::new(), &measured);
         assert_eq!(
-            combos[0].models,
+            combo(&combos, "auto").models,
             vec![
                 "b/deepseek-chat", // best success rate
                 "c/deepseek-chat", // same rate as a, faster
@@ -413,15 +775,255 @@ mod tests {
             ),
         ]
         .into();
-        let (combos, _) = generate_auto_combos(&members, &HashSet::new(), &measured);
+        let (combos, _) = gen(&members, &HashSet::new(), &measured);
         assert_eq!(
-            combos[0].models,
+            combo(&combos, "auto").models,
             vec![
                 "b/deepseek-chat",
                 "c/deepseek-chat",
                 "a/deepseek-chat",
                 "d/deepseek-chat",
             ]
+        );
+    }
+    #[test]
+    fn auto_models_omitted_without_declared_models_and_deduped() {
+        let (combos, skipped) = gen(&[], &HashSet::new(), &HashMap::new());
+        assert!(combos.is_empty(), "no declared models: no empty chains");
+        assert!(skipped.is_empty());
+
+        // The same qualified id declared twice is one member.
+        let members = vec![member("a", "x"), member("a", "x"), member("b", "y")];
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        for name in AUTO_MODELS {
+            assert_eq!(
+                combo(&combos, name).models,
+                vec!["a/x", "b/y"],
+                "{name} dedupes by qualified id"
+            );
+            let description = combo(&combos, name).description.as_deref().unwrap();
+            assert!(
+                description.contains("capped at 64 members (2 of 2 declared models)"),
+                "{name} description states the cap: {description}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_models_capped_at_64_after_ordering() {
+        // 70 declared models; the known-free one declared last must
+        // survive the cap in `auto` (ordering first, then cap).
+        let mut members: Vec<AutoMember> =
+            (0..69).map(|i| member(&format!("p{i:02}"), "m")).collect();
+        members.push(free_member("zz-free", "m"));
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        let auto = combo(&combos, "auto");
+        assert_eq!(auto.models.len(), AUTO_MODEL_MEMBER_CAP);
+        assert_eq!(auto.models[0], "zz-free/m", "free-first before the cap");
+        assert!(
+            auto.description
+                .as_deref()
+                .unwrap()
+                .contains("(64 of 70 declared models)"),
+            "description states kept/total: {:?}",
+            auto.description
+        );
+    }
+
+    #[test]
+    fn auto_coding_orders_tools_then_tier_score_measured() {
+        let mut incapable_strong = member("a", "m");
+        incapable_strong.supports_tools = Some(false);
+        incapable_strong.tier = Some(QualityTier::Strong);
+        incapable_strong.score_milli = Some(990);
+        let mut unknown_strong = member("b", "m");
+        unknown_strong.tier = Some(QualityTier::Strong);
+        let mut capable_weak = member("c", "m");
+        capable_weak.supports_tools = Some(true);
+        capable_weak.tier = Some(QualityTier::Weak);
+        let mut capable_strong_low = member("d", "m");
+        capable_strong_low.supports_tools = Some(true);
+        capable_strong_low.tier = Some(QualityTier::Strong);
+        capable_strong_low.score_milli = Some(500);
+        let mut capable_strong_high = member("e", "m");
+        capable_strong_high.supports_tools = Some(true);
+        capable_strong_high.tier = Some(QualityTier::Strong);
+        capable_strong_high.score_milli = Some(500);
+        let members = vec![
+            incapable_strong,
+            unknown_strong,
+            capable_weak,
+            capable_strong_low,
+            capable_strong_high,
+        ];
+        // d/e tie on stated metadata; measured success separates
+        // them, and a 1-sample perfect record for c is anecdote
+        // (c stays behind both on tier regardless).
+        let measured: HashMap<String, MeasuredStats> = [
+            ("d/m".into(), stats(0.80, Some(100), 10, 10)),
+            ("e/m".into(), stats(0.95, Some(900), 10, 10)),
+            ("c/m".into(), stats(1.0, Some(10), 1, 1)),
+        ]
+        .into();
+        let (combos, _) = gen(&members, &HashSet::new(), &measured);
+        assert_eq!(
+            combo(&combos, "auto/coding").models,
+            vec![
+                "e/m", // capable, strong, score 500, best measured success
+                "d/m", // capable, strong, score 500
+                "c/m", // capable, weak
+                "b/m", // tools unknown (after known-capable)
+                "a/m", // known-incapable last despite strong/990 (demoted, not dropped)
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_fast_orders_measured_stated_unknown_and_known_bad_last() {
+        let mut stated_fast = member("a", "m");
+        stated_fast.stated_latency = StatedLatency::stated(Some(50), Some(0.99), Some(40));
+        let mut stated_slow = member("b", "m");
+        stated_slow.stated_latency = StatedLatency::stated(Some(800), Some(0.9), Some(40));
+        // Stated figure on 2 samples: anecdote, ranks as unknown.
+        let mut stated_anecdote = member("c", "m");
+        stated_anecdote.stated_latency = StatedLatency::stated(Some(10), Some(1.0), Some(2));
+        let mut unknown_standard = member("d", "m");
+        unknown_standard.tier = Some(QualityTier::Standard);
+        let mut unknown_strong = member("e", "m");
+        unknown_strong.tier = Some(QualityTier::Strong);
+        let unknown_no_tier = member("f", "m");
+        let members = vec![
+            stated_fast,
+            stated_slow,
+            stated_anecdote,
+            unknown_standard,
+            unknown_strong,
+            unknown_no_tier,
+            member("g", "m"), // measured fast but known-bad
+            member("h", "m"), // measured slowest, healthy
+            member("i", "m"), // measured fast, healthy
+        ];
+        let measured: HashMap<String, MeasuredStats> = [
+            // Fastest p50 of all, but fails 80% on proven samples.
+            ("g/m".into(), stats(0.2, Some(20), 10, 10)),
+            ("h/m".into(), stats(0.99, Some(2000), 10, 10)),
+            ("i/m".into(), stats(0.9, Some(300), 10, 10)),
+            // a's stated 50 ms with 1 measured success: measured
+            // p50 is anecdote, the stated figure still counts.
+            ("a/m".into(), stats(1.0, Some(5), 1, 1)),
+        ]
+        .into();
+        let (combos, _) = gen(&members, &HashSet::new(), &measured);
+        assert_eq!(
+            combo(&combos, "auto/fast").models,
+            vec![
+                "i/m", // measured 300
+                "h/m", // measured 2000 (measured class before stated)
+                "a/m", // stated 50
+                "b/m", // stated 800
+                "d/m", // unknown latency, standard tier
+                "e/m", // unknown latency, strong tier
+                "c/m", // stated anecdote = unknown, no tier, id order
+                "f/m", // unknown latency, no tier
+                "g/m", // known-bad last despite the fastest p50
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_cheap_orders_free_priced_unknown_paid_unpriced() {
+        let mut paid_unpriced = member("a", "m");
+        paid_unpriced.free = Some(false);
+        let unknown = member("b", "m");
+        let mut pricey = member("c", "m");
+        pricey.free = Some(false);
+        pricey.price_micros = Some(PriceMicros {
+            prompt: 900,
+            completion: 900,
+        });
+        let mut cheap_priced = member("d", "m");
+        cheap_priced.free = Some(false);
+        cheap_priced.price_micros = Some(PriceMicros {
+            prompt: 100,
+            completion: 100,
+        });
+        let free_flag = free_member("e", "m");
+        let mut zero_priced = member("f", "m");
+        zero_priced.free = Some(true);
+        zero_priced.price_micros = Some(PriceMicros {
+            prompt: 0,
+            completion: 0,
+        });
+        // Same total as d, split differently: prompt breaks the tie.
+        let mut cheap_tie = member("g", "m");
+        cheap_tie.free = Some(false);
+        cheap_tie.price_micros = Some(PriceMicros {
+            prompt: 50,
+            completion: 150,
+        });
+        let members = vec![
+            paid_unpriced,
+            unknown,
+            pricey,
+            cheap_priced,
+            free_flag,
+            zero_priced,
+            cheap_tie,
+        ];
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        assert_eq!(
+            combo(&combos, "auto/cheap").models,
+            vec![
+                "f/m", // known-free, explicit zero price
+                "e/m", // known-free by statement
+                "g/m", // priced 200 total, prompt 50
+                "d/m", // priced 200 total, prompt 100
+                "c/m", // priced 1800 total
+                "b/m", // unknown price (after known)
+                "a/m", // known-paid, unpriced: last
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_models_yield_to_existing_owners() {
+        let members = vec![member("a", "x"), member("b", "y")];
+        // A combo/alias named `auto` owns only the bare name.
+        let reserved: HashSet<String> = ["auto".into()].into();
+        let (combos, skipped) = gen(&members, &reserved, &HashMap::new());
+        assert!(combos.iter().all(|c| c.name != "auto"));
+        for name in ["auto/coding", "auto/fast", "auto/cheap"] {
+            assert_eq!(
+                combo(&combos, name).models.len(),
+                2,
+                "{name} still generates"
+            );
+        }
+        assert_eq!(skipped, vec!["auto"]);
+
+        // A stored `auto/fast` owner suppresses only that variant.
+        let reserved: HashSet<String> = ["auto/fast".into()].into();
+        let (combos, skipped) = gen(&members, &reserved, &HashMap::new());
+        assert!(combos.iter().all(|c| c.name != "auto/fast"));
+        assert_eq!(combo(&combos, "auto").models.len(), 2);
+        assert_eq!(skipped, vec!["auto/fast"]);
+
+        // A provider named `auto` suppresses all four: the slash
+        // variants would shadow its own models.
+        let members = vec![member("auto", "coding"), member("b", "y")];
+        let reserved: HashSet<String> = ["auto".into(), "b".into()].into();
+        let provider_ids: HashSet<String> = ["auto".into(), "b".into()].into();
+        let (combos, skipped) =
+            generate_auto_combos(&members, &reserved, &provider_ids, &HashMap::new());
+        assert!(
+            combos
+                .iter()
+                .all(|c| !AUTO_MODELS.contains(&c.name.as_str())),
+            "provider `auto` suppresses every auto model: {combos:?}"
+        );
+        assert_eq!(
+            skipped,
+            vec!["auto", "auto/cheap", "auto/coding", "auto/fast"]
         );
     }
 }

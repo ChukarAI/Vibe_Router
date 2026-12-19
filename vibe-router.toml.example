@@ -68,11 +68,23 @@ auto_discover_local = false
 # remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
 # Refresh interval in seconds (clamped to a 30s floor). Default 900 (15 min).
 # remote_catalog_interval_secs = 900
-# Generate same-model auto-combos: one combo per canonical model
+# Generate auto-combos: one same-model combo per canonical model
 # identity served by >=2 providers (named after the model, e.g.
-# "deepseek-chat"), plus an "others" combo for identity-unclear free
-# entries. Default ON; a generated name never shadows a config/runtime
-# combo or alias. Set false to keep only declared combos (+ daily-free).
+# "deepseek-chat"), an "others" combo for identity-unclear free
+# entries, and four auto models over every declared model:
+#   auto         known-free first, then stated tier/score, measured
+#   auto/coding  known tool-capable first, then tier/score, measured
+#   auto/fast    lowest measured/stated latency first, known-bad last
+#   auto/cheap   known-free first, then lowest stated price
+# Each auto model is a failover chain capped at 64 members (the cap
+# and kept/total counts are in its /api/combos description), listed
+# on GET /v1/models, and usable as a [roles.*] model. Orderings
+# demote, never drop: unknown metadata ranks after known, measured
+# figures need >=5 samples. Default ON; a generated name never
+# shadows a config/runtime combo, alias, or provider, and the name
+# "auto" is reserved (a provider/combo/alias named "auto" is
+# rejected). Set false to keep only declared combos (+ daily-free),
+# with no auto models either.
 auto_combos = true
 # Order combo candidates by measured latency (p50 over trailing 24h,
 # >=5 success samples; unmeasured candidates keep their relative order).

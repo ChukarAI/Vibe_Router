@@ -108,6 +108,14 @@ pub const DAILY_FREE_COMBO: &str = "daily-free";
 /// Alias pointing at [`DAILY_FREE_COMBO`], registered only when unset.
 pub const FREE_ALIAS: &str = "free";
 
+/// Provider ids the catalog must never auto-register: the
+/// catalog's own combo/alias names, plus `auto` — reserved for
+/// the generated auto models, whose slash variants a provider
+/// named `auto` would shadow (see `crate::auto`).
+fn reserved_provider_id(id: &str) -> bool {
+    id == DAILY_FREE_COMBO || id == FREE_ALIAS || id == vibe_router_core::AUTO_MODEL
+}
+
 /// The `Vibe_Radar` catalog feed. Legacy and Radar-native fields coexist so a
 /// mixed document remains backwards compatible.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1594,7 +1602,7 @@ where
         }
         // Reserved ids never register from the feed; file and
         // disabled ids never reach a check (overlay / skip).
-        if cp.id == DAILY_FREE_COMBO || cp.id == FREE_ALIAS {
+        if reserved_provider_id(&cp.id) {
             continue;
         }
         if registry.is_file_provider(&cp.id) || registry.is_provider_disabled(&cp.id) {
@@ -1628,7 +1636,7 @@ where
         if !seen.insert(id) {
             continue;
         }
-        let reserved = id == DAILY_FREE_COMBO || id == FREE_ALIAS;
+        let reserved = reserved_provider_id(id);
         let qualifies = entry.qualifies_anonymous()
             && !reserved
             && entry.models.iter().any(|m| usable_model_id(&m.id));
@@ -2002,9 +2010,7 @@ async fn apply_catalog_doc(
             && runtime_existing
                 .as_deref()
                 .is_some_and(is_anonymous_catalog_shape);
-        if (cp.id == DAILY_FREE_COMBO || cp.id == FREE_ALIAS)
-            && (existing.is_none() || owned_anonymous)
-        {
+        if reserved_provider_id(&cp.id) && (existing.is_none() || owned_anonymous) {
             // Reserved names belong to the generated combo/alias; a
             // feed entry must not auto-register a provider under
             // them. (Overlaying an operator/file provider that
@@ -2398,7 +2404,7 @@ async fn apply_catalog_doc(
             );
             continue;
         }
-        let reserved = id == DAILY_FREE_COMBO || id == FREE_ALIAS;
+        let reserved = reserved_provider_id(&id);
         if reserved && entry.qualifies_anonymous() {
             tracing::warn!(
                 provider = %id,
@@ -3235,9 +3241,17 @@ async fn apply_catalog_doc(
         // — self-reference included — that the driver then fails
         // as a malformed candidate. The reserved names are
         // rejected explicitly because on the first sync neither
-        // the combo nor the alias exists yet to be looked up.
+        // the combo nor the alias exists yet to be looked up. The
+        // four auto models are rejected by name for the same
+        // reason: with `server.auto_combos = false` (or a provider
+        // named `auto` suppressing generation) `auto/coding` could
+        // otherwise resolve as a concrete member, and the chain
+        // must never contain a generated chain either way.
         let is_concrete_member = |entry: &str| {
-            if entry == DAILY_FREE_COMBO || entry == FREE_ALIAS {
+            if entry == DAILY_FREE_COMBO
+                || entry == FREE_ALIAS
+                || vibe_router_core::is_auto_model(entry)
+            {
                 return false;
             }
             let Some((provider_id, model_id)) = entry.split_once('/') else {

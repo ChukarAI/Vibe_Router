@@ -6,6 +6,38 @@ such change is called out below.
 
 ## Unreleased
 
+- **Generated `auto` models** (wave 28 batch 1): with
+  `server.auto_combos` on (the default), the registry now also
+  generates `auto`, `auto/coding`, `auto/fast`, and `auto/cheap`
+  over every declared concrete `provider/model` (deduplicated,
+  each chain capped at 64 members after ordering, the cap stated
+  in the combo description; omitted entirely when nothing is
+  declared). `auto` reuses the same-model ordering (known-free,
+  then stated tier/score, then measured success/p50);
+  `auto/coding` orders by tool-support class, tier, score, and
+  measured reliability; `auto/fast` by measured then stated p50
+  with known-unreliable members (success < 0.5 on ≥5 samples)
+  last and standard → weak → strong tier as the latency-class
+  tiebreak; `auto/cheap` by known-free/zero price, stated price
+  ascending, unknown price, then known-paid-unpriced. Orderings
+  demote, never drop; unknown metadata ranks after known;
+  measured/stated evidence floors are ≥5 samples. The four are
+  advertised on `GET /v1/models`, routable on both surfaces, and
+  valid `[roles.*]` models; assignment ranking (and the boss
+  heuristic fallback) never picks them (a configured role
+  pointing at one is still honored). The name
+  `auto` is now reserved: a config provider/combo named `auto`
+  is a config error, a new runtime provider/combo/alias named
+  `auto` is rejected on the admin API, CLI, and MCP surfaces,
+  combo members naming any of the four are rejected everywhere
+  (including the catalog `daily-free` chain), and the catalog
+  never auto-registers a provider named `auto`. Generation
+  yields to a pre-existing owner of a name (stored combo/alias,
+  or a provider named `auto`, which suppresses all four), and a
+  pre-existing stored `auto` provider/combo/alias stays editable
+  and disable-able. `server.auto_combos = false` removes the
+  four along with the same-model combos.
+
 - **Routing/health audit fixes (wave 26 batch A)**: latency
   ordering now runs within capability tiers (a fast
   stated-incapable candidate no longer jumps ahead of capable

@@ -624,8 +624,18 @@ fn ranked_pick(
 ) -> Option<String> {
     // Aliases carry no metadata of their own in the registry list;
     // ranking them would be ranking a name. Combos stay: their
-    // advertised metadata is the members' guarantee.
-    let candidates: Vec<&ModelInfo> = infos.iter().filter(|m| m.owned_by != "alias").collect();
+    // advertised metadata is the members' guarantee. The four
+    // generated auto models are excluded: their advertised
+    // metadata is the guarantee over *every* declared model
+    // (weakest tier, no tools guarantee), so ranking them would
+    // either never pick them or pick a chain whose head the
+    // ranking never evaluated — and a role the operator pointed
+    // at `auto/coding` explicitly is honored before ranking ever
+    // runs, so exclusion loses nothing.
+    let candidates: Vec<&ModelInfo> = infos
+        .iter()
+        .filter(|m| m.owned_by != "alias" && !vibe_router_core::is_auto_model(&m.id))
+        .collect();
     if candidates.is_empty() {
         return None;
     }
@@ -759,16 +769,27 @@ fn pick_boss_model(all_ids: &[&str], state: &AppState) -> String {
             return m.to_string();
         }
     }
-    // 3. Fallback to any combo or first available model
+    // 3. Fallback to any combo or first available model. The
+    // generated auto models are excluded here for the same reason
+    // ranked_pick excludes them: `auto` is a free-first chain, not
+    // a flagship, and it sorts ahead of operator combos — without
+    // the exclusion every metadata-less registry would assign the
+    // boss role to it. (An operator-configured boss role pointing
+    // at an auto model is honored before this heuristic runs.)
     if let Some(first_combo) = state
         .registry
         .list()
         .into_iter()
-        .find(|m| m.owned_by == "combo")
+        .find(|m| m.owned_by == "combo" && !vibe_router_core::is_auto_model(&m.id))
     {
         return first_combo.id;
     }
-    all_ids.first().copied().unwrap_or("default").to_string()
+    all_ids
+        .iter()
+        .copied()
+        .find(|id| !vibe_router_core::is_auto_model(id))
+        .unwrap_or("default")
+        .to_string()
 }
 
 fn pick_code_model(all_ids: &[&str], boss_model: &str, state: &AppState) -> String {
@@ -885,6 +906,46 @@ mod tests {
             "openai/gpt-4o",
         );
         assert_eq!(pick.as_deref(), Some("vendor/plain-model"));
+    }
+
+    #[test]
+    fn ranked_pick_never_picks_generated_auto_models() {
+        // The auto models carry guarantee metadata over every
+        // declared model; even dressed as the strongest, most
+        // tool-capable entry they must not be ranked picks (an
+        // operator-configured role pointing at one is honored
+        // before ranking, separately).
+        let mut infos: Vec<ModelInfo> = vibe_router_core::AUTO_MODELS
+            .iter()
+            .map(|id| {
+                let mut m = ModelInfo::unknown(*id, "combo");
+                m.tier = Some(QualityTier::Strong);
+                m.quality_score_milli = Some(1000);
+                m.supports_tools = Some(true);
+                m
+            })
+            .collect();
+        let mut plain = info("vendor/plain");
+        plain.tier = Some(QualityTier::Weak);
+        infos.push(plain);
+        for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
+            assert_eq!(
+                ranked_pick(role, &infos, &HashMap::new(), &|_| true, "vendor/plain").as_deref(),
+                Some("vendor/plain"),
+                "{role:?} must not rank-pick an auto model"
+            );
+        }
+        // Auto models alone: no ranked pick at all (heuristic
+        // fallback decides), their metadata must not even
+        // activate ranking.
+        let only_auto = &infos[..4];
+        for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
+            assert_eq!(
+                ranked_pick(role, only_auto, &HashMap::new(), &|_| true, "auto"),
+                None,
+                "{role:?} with only auto models must not rank"
+            );
+        }
     }
 
     #[test]

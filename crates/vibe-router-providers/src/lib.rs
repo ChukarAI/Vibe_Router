@@ -25,7 +25,7 @@ use vibe_router_core::{
 };
 
 pub mod auto;
-pub use auto::{generate_auto_combos, AutoMember, OTHERS_COMBO};
+pub use auto::{generate_auto_combos, AutoMember, AUTO_MODEL_MEMBER_CAP, OTHERS_COMBO};
 
 mod http;
 pub use http::{default_client, HttpUpstream};
@@ -151,8 +151,9 @@ pub struct Registry {
     /// still serves: the file is a separate, explicit declaration.
     disabled_providers: Arc<RwLock<HashSet<String>>>,
     proxies: Arc<proxy::ProxyPool>,
-    /// Same-model auto-combo generation switch (`server.auto_combos`,
-    /// default on). Read on every rebuild; set from config on load.
+    /// Auto-combo generation switch (`server.auto_combos`, default
+    /// on): same-model groups plus the four `auto` models. Read on
+    /// every rebuild; set from config on load.
     auto_combos_enabled: Arc<AtomicBool>,
     /// Latest measured serving stats per `provider/model`, fed by the
     /// server for auto-combo member ordering and combo latency
@@ -223,9 +224,10 @@ struct RegistryData {
     /// cannot answer "what did the file say?" once a runtime combo shadows
     /// one by name — and deleting a runtime combo must reveal it again.
     file_combos: HashMap<String, Combo>,
-    /// Generated same-model auto-combos, unmerged. Lowest precedence:
-    /// a file or runtime combo of the same name replaces (in fact,
-    /// prevents) the generated one.
+    /// Generated auto-combos (same-model groups, `others`, and the
+    /// four `auto` models), unmerged. Lowest precedence: a file or
+    /// runtime combo of the same name replaces (in fact, prevents)
+    /// the generated one.
     auto_combos: HashMap<String, Combo>,
     /// Set of `provider/model` strings declared by providers with model lists.
     known: HashSet<String>,
@@ -325,7 +327,8 @@ impl Registry {
 
     /// Rebuild the merged registry view from the file half plus every
     /// runtime layer (runtime providers/combos, catalog overlays,
-    /// aliases, measured stats) and regenerate same-model auto-combos.
+    /// aliases, measured stats) and regenerate the auto-combos
+    /// (same-model groups plus the four `auto` models).
     /// Precedence, lowest first: auto-combos < file combos < runtime
     /// combos; for providers, runtime < file (see the type docs).
     /// Auto-combo generation additionally skips any name a
@@ -395,7 +398,12 @@ impl Registry {
                 .values()
                 .flat_map(|p| p.models.iter().map(|m| AutoMember::from_spec(&p.id, m)))
                 .collect();
-            let (combos, skipped) = generate_auto_combos(&members, &reserved, &measured);
+            // Provider ids separately: a provider named `auto`
+            // suppresses all four auto models, while a combo/alias
+            // named `auto` owns only the bare name (see auto.rs).
+            let provider_ids: HashSet<String> = providers.keys().cloned().collect();
+            let (combos, skipped) =
+                generate_auto_combos(&members, &reserved, &provider_ids, &measured);
             (
                 combos.into_iter().map(|c| (c.name.clone(), c)).collect(),
                 skipped,
@@ -755,7 +763,8 @@ impl Registry {
         self.rebuild_locked(file_providers, file_combos);
     }
 
-    /// Generated same-model auto-combo names currently live.
+    /// Generated auto-combo names currently live (same-model
+    /// groups, `others`, and the four `auto` models).
     pub fn auto_combo_names(&self) -> Vec<String> {
         let mut names: Vec<_> = self.inner.read().auto_combos.keys().cloned().collect();
         names.sort();
@@ -996,9 +1005,23 @@ impl Registry {
     /// (`resolve().is_ok()`), then fail in the driver as a
     /// malformed candidate — RPM charged, terminal masked as
     /// 503. Duplicates are rejected like file combos reject them.
+    /// A *new* combo named `auto` (or a slash variant) is rejected:
+    /// the name belongs to the generated auto model. A pre-existing
+    /// file/runtime combo of that name may still be updated — it
+    /// owns the name and generation yields to it — and a member
+    /// naming any of the four auto models is always rejected
+    /// (members are concrete ids, never a generated chain).
     pub fn validate_combo_members(&self, name: &str, models: &[String]) -> Result<(), String> {
         let data = self.inner.read();
         let aliases = self.aliases.read();
+        if vibe_router_core::is_auto_model(name)
+            && !data.file_combos.contains_key(name)
+            && !self.runtime.read().contains_key(name)
+        {
+            return Err(format!(
+                "combo `{name}` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`) and cannot be created"
+            ));
+        }
         // A new combo must not shadow an existing alias either
         // (replacing an existing combo of the same name stays
         // allowed even if a stored alias shadows it).
@@ -1015,6 +1038,11 @@ impl Registry {
             if m == name {
                 return Err(format!(
                     "combo `{name}` cannot contain itself; members must be concrete `provider/model` ids"
+                ));
+            }
+            if vibe_router_core::is_auto_model(m) {
+                return Err(format!(
+                    "combo member `{m}` is a generated auto model; members must be concrete `provider/model` ids"
                 ));
             }
             if data.combos.contains_key(m) {
@@ -1082,12 +1110,24 @@ impl Registry {
         }
         // Lock order inner -> aliases, matching resolve/list.
         let data = self.inner.read();
+        let aliases = self.aliases.read();
+        // A *new* alias named `auto` (or a slash variant) is
+        // reserved for the generated auto model, on every surface
+        // (the config-only CLI/MCP registry generates it too, so
+        // the shadow check below would catch the bare name there —
+        // but not when `server.auto_combos = false`, and the name
+        // stays reserved either way). A pre-existing alias of that
+        // name owns it — generation yields — and may be retargeted.
+        if vibe_router_core::is_auto_model(alias) && !aliases.contains_key(alias) {
+            return Err(format!(
+                "alias `{alias}` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`) and cannot be set"
+            ));
+        }
         if data.combos.contains_key(alias) {
             return Err(format!(
                 "alias `{alias}` shadows an existing combo of the same name"
             ));
         }
-        let aliases = self.aliases.read();
         // The chain as it would exist after this update. A combo
         // name stops the walk, mirroring `resolve` (a stored alias
         // shadowing a combo does not hijack it).
@@ -1911,7 +1951,19 @@ mod tests {
             }],
         ));
         let ids: Vec<_> = r.list().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec!["a/x", "a/y", "c1"]);
+        assert_eq!(
+            ids,
+            vec![
+                "a/x",
+                "a/y",
+                "auto",
+                "auto/cheap",
+                "auto/coding",
+                "auto/fast",
+                "c1"
+            ],
+            "concrete models, the four generated auto models, and the authored combo"
+        );
     }
 
     #[test]
@@ -2172,7 +2224,16 @@ mod tests {
         ds.models[0].quality_score = Some(0.85);
         let r = Registry::from_config(&cfg(vec![or, ds], vec![]));
 
-        assert_eq!(r.auto_combo_names(), vec!["deepseek-chat"]);
+        assert_eq!(
+            r.auto_combo_names(),
+            vec![
+                "auto",
+                "auto/cheap",
+                "auto/coding",
+                "auto/fast",
+                "deepseek-chat"
+            ]
+        );
         let combo = r.combo("deepseek-chat").expect("auto-combo resolves");
         assert_eq!(
             combo.models,
@@ -2219,7 +2280,10 @@ mod tests {
                 models: vec!["deepseek/deepseek-chat".into()],
             }],
         ));
-        assert!(r.auto_combo_names().is_empty());
+        assert_eq!(
+            r.auto_combo_names(),
+            vec!["auto", "auto/cheap", "auto/coding", "auto/fast"]
+        );
         assert_eq!(
             r.combo("deepseek-chat").unwrap().models,
             vec!["deepseek/deepseek-chat"],
@@ -2227,11 +2291,12 @@ mod tests {
         );
         // Alias owns the name.
         let r = Registry::from_config(&cfg(providers, vec![]));
-        assert_eq!(r.auto_combo_names(), vec!["deepseek-chat"]);
+        assert!(r.auto_combo_names().contains(&"deepseek-chat".to_string()));
         r.set_alias("deepseek-chat", "deepseek/deepseek-chat");
-        assert!(
-            r.auto_combo_names().is_empty(),
-            "alias reservation regenerates the auto-combo away"
+        assert_eq!(
+            r.auto_combo_names(),
+            vec!["auto", "auto/cheap", "auto/coding", "auto/fast"],
+            "alias reservation regenerates the same-model auto-combo away"
         );
     }
 
@@ -2248,10 +2313,163 @@ mod tests {
         let r = Registry::from_config(&c);
         assert!(r.auto_combo_names().is_empty());
         assert!(r.resolve("deepseek-chat").is_err(), "no generated combo");
+        for name in vibe_router_core::AUTO_MODELS {
+            assert!(r.resolve(name).is_err(), "auto_combos=false: no {name}");
+            assert!(r.combo(name).is_none(), "auto_combos=false: no {name}");
+        }
         assert!(
             r.resolve("deepseek/deepseek-chat").is_ok(),
             "concrete models unaffected"
         );
+    }
+
+    #[test]
+    fn auto_models_resolve_and_advertise() {
+        let mut free_side = provider("orx", vec!["model-a"], false);
+        free_side.models[0].free = Some(true);
+        let paid_side = provider("vendor", vec!["model-b"], false);
+        // Passthrough provider with no declared models contributes
+        // no member: there is no concrete id to name.
+        let gateway = provider("gw", vec![], true);
+        let r = Registry::from_config(&cfg(vec![free_side, paid_side, gateway], vec![]));
+        for name in vibe_router_core::AUTO_MODELS {
+            let combo = r.combo(name).unwrap_or_else(|| panic!("{name} generated"));
+            assert_eq!(combo.models.len(), 2, "{name} members: {:?}", combo.models);
+            assert!(
+                combo.models.iter().all(|m| !m.starts_with("gw/")),
+                "{name} has no passthrough member"
+            );
+            match r.resolve(name).unwrap() {
+                Resolution::Chain(cands) => {
+                    assert_eq!(cands.len(), 2);
+                    assert_eq!(cands[0].combo.as_deref(), Some(name));
+                }
+                other => panic!("{name} resolves to a chain, got {other:?}"),
+            }
+            let entry = r
+                .list()
+                .into_iter()
+                .find(|m| m.id == name)
+                .unwrap_or_else(|| panic!("{name} advertised in list()"));
+            assert_eq!(entry.owned_by, "combo");
+            assert_eq!(entry.models.as_deref(), Some(combo.models.as_slice()));
+        }
+        // `auto` is free-first.
+        assert_eq!(r.combo("auto").unwrap().models[0], "orx/model-a");
+        // No declared models anywhere: the four are omitted.
+        let empty = Registry::from_config(&cfg(vec![provider("gw", vec![], true)], vec![]));
+        assert!(empty.auto_combo_names().is_empty());
+        for name in vibe_router_core::AUTO_MODELS {
+            assert!(
+                empty.resolve(name).is_err(),
+                "no declared models: no {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_models_yield_to_existing_owners() {
+        let providers = || {
+            vec![
+                provider("a", vec!["x"], false),
+                provider("b", vec!["y"], false),
+            ]
+        };
+        // Pre-existing runtime combo named `auto` (stored data from
+        // before the reservation): generation yields, the stored
+        // combo serves, and updating it stays allowed.
+        let r = Registry::from_config(&cfg(providers(), vec![]));
+        r.set_runtime_combo(Combo::new("auto", vec!["b/y".into()]));
+        assert_eq!(r.combo("auto").unwrap().models, vec!["b/y"]);
+        assert!(
+            !r.auto_combo_names().contains(&"auto".to_string()),
+            "generated auto yielded to the runtime combo"
+        );
+        assert!(
+            r.auto_combo_names().contains(&"auto/fast".to_string()),
+            "slash variants still generate"
+        );
+        assert!(
+            r.validate_combo_members("auto", &["a/x".into()]).is_ok(),
+            "updating the existing owner stays allowed"
+        );
+        // Deleting the owner reveals the generated model again.
+        r.remove_runtime_combo("auto");
+        assert_eq!(r.combo("auto").unwrap().models.len(), 2);
+
+        // Pre-existing alias named `auto`: same yield, retargeting
+        // stays allowed.
+        let r = Registry::from_config(&cfg(providers(), vec![]));
+        r.set_alias("auto", "b/y");
+        assert!(!r.auto_combo_names().contains(&"auto".to_string()));
+        assert!(r.auto_combo_names().contains(&"auto/coding".to_string()));
+        assert!(
+            r.validate_alias("auto", "a/x").is_ok(),
+            "retargeting the existing alias stays allowed"
+        );
+        match r.resolve("auto").unwrap() {
+            Resolution::Single(cand) => assert_eq!(cand.model, "b/y"),
+            other => panic!("alias auto resolves to its target, got {other:?}"),
+        }
+
+        // Pre-existing provider named `auto` (runtime/stored data;
+        // config now rejects the id): all four yield so its own
+        // `coding` model stays addressable.
+        let r = Registry::from_config(&cfg(
+            vec![
+                provider("auto", vec!["coding", "fast"], false),
+                provider("b", vec!["y"], false),
+            ],
+            vec![],
+        ));
+        assert!(
+            r.auto_combo_names()
+                .iter()
+                .all(|n| !vibe_router_core::is_auto_model(n)),
+            "provider `auto` suppresses all four: {:?}",
+            r.auto_combo_names()
+        );
+        match r.resolve("auto/coding").unwrap() {
+            Resolution::Single(cand) => assert_eq!(cand.model, "auto/coding"),
+            other => panic!("provider auto's model resolves directly, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_names_reserved_at_write_boundaries() {
+        let r = Registry::from_config(&cfg(
+            vec![
+                provider("a", vec!["x"], false),
+                provider("b", vec!["y"], false),
+            ],
+            vec![],
+        ));
+        // New combo named `auto` / a slash variant: rejected even
+        // though the generated combo currently owns the name.
+        for name in vibe_router_core::AUTO_MODELS {
+            let err = r.validate_combo_members(name, &["a/x".into()]).unwrap_err();
+            assert!(err.contains("reserved"), "{name}: {err}");
+        }
+        // Combo members naming any of the four: rejected.
+        for member in vibe_router_core::AUTO_MODELS {
+            let err = r
+                .validate_combo_members("mine", &[member.to_string()])
+                .unwrap_err();
+            assert!(err.contains("auto model"), "{member}: {err}");
+        }
+        // New alias named `auto` / a slash variant: rejected.
+        for name in vibe_router_core::AUTO_MODELS {
+            let err = r.validate_alias(name, "a/x").unwrap_err();
+            assert!(err.contains("reserved"), "{name}: {err}");
+        }
+        // An alias *to* an auto model is fine.
+        assert!(r.validate_alias("smart", "auto/coding").is_ok());
+        // With auto_combos off the names stay reserved.
+        let mut c = cfg(vec![provider("a", vec!["x"], false)], vec![]);
+        c.server.auto_combos = false;
+        let r = Registry::from_config(&c);
+        assert!(r.validate_alias("auto", "a/x").is_err());
+        assert!(r.validate_combo_members("auto", &["a/x".into()]).is_err());
     }
 
     #[test]
@@ -2262,7 +2480,10 @@ mod tests {
         gw.models[0].free = Some(true);
         let paid = provider("openai", vec!["gpt-4o"], false);
         let r = Registry::from_config(&cfg(vec![or, gw, paid], vec![]));
-        assert_eq!(r.auto_combo_names(), vec!["others"]);
+        assert_eq!(
+            r.auto_combo_names(),
+            vec!["auto", "auto/cheap", "auto/coding", "auto/fast", "others"]
+        );
         assert_eq!(
             r.combo("others").unwrap().models,
             vec!["gateway/model", "openrouter/free"]
@@ -2284,7 +2505,16 @@ mod tests {
         assert!(list.iter().all(|m| m.tier.is_none()
             && m.quality_score_milli.is_none()
             && m.quality_source.is_none()));
-        assert_eq!(r.auto_combo_names(), vec!["qwen-3-32b"]);
+        assert_eq!(
+            r.auto_combo_names(),
+            vec![
+                "auto",
+                "auto/cheap",
+                "auto/coding",
+                "auto/fast",
+                "qwen-3-32b"
+            ]
+        );
     }
 
     #[test]

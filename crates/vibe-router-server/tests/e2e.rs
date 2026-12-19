@@ -4261,6 +4261,120 @@ async fn auto_combo_advertised_with_tier_and_routable_e2e() {
 }
 
 #[tokio::test]
+async fn auto_models_advertised_and_fail_over_on_both_surfaces_e2e() {
+    // Wave 28 batch 1: `auto` + `auto/coding` + `auto/fast` +
+    // `auto/cheap` generate over every declared model, advertise
+    // on /v1/models as combos with members, fail over like any
+    // combo, and echo the requested auto name on both surfaces.
+    let failing = MockUpstream::json(
+        500,
+        "Internal Server Error",
+        r#"{"error":{"message":"boom"}}"#,
+    )
+    .await;
+    let healthy = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    let mut free_side = provider("bad", &failing.url());
+    free_side.models[0].free = Some(true);
+    cfg.providers = vec![free_side, provider("good", &healthy.url())];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = vec![];
+    cfg.router.combos = vec![];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for name in ["auto", "auto/coding", "auto/fast", "auto/cheap"] {
+        let entry = model_entry(&v, name);
+        assert_eq!(entry["owned_by"], "combo", "{name}: {entry}");
+        assert_eq!(
+            entry["models"],
+            serde_json::json!(["bad/m", "good/m"]),
+            "{name} members (known-free / tiebreak first): {entry}"
+        );
+    }
+
+    // OpenAI surface: `auto` tries the free (failing) member
+    // first, fails over to the healthy one, echoes `auto`.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "auto", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["model"], "auto", "requested auto name echoed: {v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "hello");
+
+    // Anthropic surface: `auto/fast` likewise, echoing the
+    // slash variant name.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "auto/fast",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["model"], "auto/fast", "requested auto name echoed: {v}");
+    assert_eq!(v["type"], "message");
+}
+
+#[tokio::test]
+async fn auto_models_absent_when_auto_combos_disabled_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.auto_combos = false;
+    cfg.router.server.auto_combos = false;
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    for name in ["auto", "auto/coding", "auto/fast", "auto/cheap"] {
+        assert!(
+            !ids.contains(&name),
+            "auto_combos=false: no {name} in {ids:?}"
+        );
+    }
+    assert!(ids.contains(&"resilient"), "declared combos unaffected");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "auto", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "no generated auto model to route to");
+}
+
+#[tokio::test]
 async fn assignment_read_feeds_measured_stats_and_models_advertises_success_samples() {
     // Measured stats used to be fed only as a side effect of
     // GET /v1/models: enabling combo latency ordering (or relying

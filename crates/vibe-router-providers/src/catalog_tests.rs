@@ -1705,7 +1705,17 @@ async fn catalog_same_model_across_sources_forms_auto_combo() {
     .await
     .expect("sync ok");
 
-    assert_eq!(registry.auto_combo_names(), vec!["deepseek-chat", "others"]);
+    assert_eq!(
+        registry.auto_combo_names(),
+        vec![
+            "auto",
+            "auto/cheap",
+            "auto/coding",
+            "auto/fast",
+            "deepseek-chat",
+            "others"
+        ]
+    );
     assert_eq!(
         registry.combo("deepseek-chat").unwrap().models,
         vec![
@@ -2425,9 +2435,14 @@ async fn reserved_and_empty_catalog_entries_do_not_auto_register() {
         &registry,
         &mut tracked,
         serde_json::json!({
+            "providers": [
+                {"id":"auto","base_url":"https://93.184.216.40/v1/chat/completions",
+                 "models":[{"id":"coding"}]}
+            ],
             "providers_catalog": [
                 catalog_entry("daily-free", "truly_free", false, "openai_compat"),
                 catalog_entry("free", "truly_free", false, "openai_compat"),
+                catalog_entry("auto", "truly_free", false, "openai_compat"),
                 empty
             ]
         }),
@@ -2436,11 +2451,49 @@ async fn reserved_and_empty_catalog_entries_do_not_auto_register() {
     assert!(registry.provider("daily-free").is_none(), "reserved id");
     assert!(registry.provider("free").is_none(), "reserved id");
     assert!(
+        registry.provider("auto").is_none(),
+        "reserved id: `auto` belongs to the generated auto models"
+    );
+    assert!(
         registry.provider("emptyprov").is_none(),
         "no passthrough provider with no stated models"
     );
     assert!(tracked.is_empty());
     assert!(registry.combo("daily-free").is_none());
+}
+
+#[tokio::test]
+async fn daily_free_chain_rejects_auto_model_members() {
+    // The feed chain names the generated auto models: they are
+    // chains, never concrete daily-free members — rejected by
+    // name even though `auto/coding` parses as provider/model.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.41/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["auto", "auto/coding", "auto/fast", "auto/cheap", "catpub/m1"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        registry
+            .combo("daily-free")
+            .expect("daily-free built")
+            .models,
+        vec!["catpub/m1".to_string()],
+        "only the concrete member survives"
+    );
+    // And the generated auto models themselves exist over catpub/m1.
+    assert_eq!(
+        registry.combo("auto").expect("auto generated").models,
+        vec!["catpub/m1".to_string()]
+    );
 }
 
 #[tokio::test]
