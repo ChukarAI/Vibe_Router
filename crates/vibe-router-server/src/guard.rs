@@ -21,6 +21,10 @@
 //!   `env:` / `file:` secret references that would exfiltrate host secrets to
 //!   an attacker-controlled base URL. Those references are trusted only in the
 //!   on-disk config file loaded at startup.
+//! * [`cors`] — opt-in exact-origin CORS for the `/v1/*`
+//!   inference surface only (`server.cors_allowed_origins`).
+//!   Default off; never a wildcard, never credentials, never
+//!   on the admin surface or dashboard.
 //! * [`host_guard`] — DNS-rebinding defence for the
 //!   loopback-bound server, per surface: a rebinding site reaches
 //!   an *unauthenticated* surface with its own hostname in
@@ -146,6 +150,112 @@ pub(crate) fn admin_auth_failure(
     }
 
     None
+}
+
+/// Request headers a browser client may send cross-origin.
+/// A fixed list, not an echo of
+/// `Access-Control-Request-Headers`: echoing would bless
+/// headers this server never reads (including future admin
+/// headers) for any allowlisted origin.
+const CORS_ALLOW_HEADERS: &str = "authorization, content-type, x-api-key, \
+    anthropic-version, anthropic-beta, openai-beta, openai-organization, \
+    x-vibe-session, x-vibe-affinity, x-vibe-rtk, x-vibe-caveman, \
+    x-vibe-guardrails, x-vibe-role, x-vibe-retry";
+
+/// Response headers browser JS may read cross-origin: the
+/// router's own transparency headers plus `Retry-After`.
+const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-router-provider, \
+    x-vibe-router-served-model, x-vibe-router-failovers, \
+    x-vibe-router-latency-ms, x-vibe-router-cache, \
+    x-vibe-router-cost-micros, x-vibe-router-affinity, \
+    x-vibe-router-caveman, x-vibe-router-rtk-saved-bytes";
+
+/// Opt-in CORS for `/v1/*` (`server.cors_allowed_origins`).
+///
+/// Fail-closed in every dimension: empty allowlist (default)
+/// is a pass-through with no `Access-Control-*` headers at
+/// all; only an exact normalized origin match is echoed
+/// (never `*`); no `Access-Control-Allow-Credentials`, so
+/// cookies stay out; the admin surface and dashboard are
+/// never covered, so an allowlisted web app cannot read
+/// `/api/*` even with a leaked admin key in hand — it still
+/// faces auth + CSRF there. Preflight (`OPTIONS` +
+/// `Access-Control-Request-Method`) from an allowlisted
+/// origin answers `204` before auth, because browsers send
+/// preflights without credentials; the actual request still
+/// passes host guard and auth unchanged. A preflight from
+/// any other origin falls through to the ordinary routing
+/// verdict (405), revealing nothing. `Vary: Origin` on every
+/// CORS answer keeps shared caches from serving one origin's
+/// grant to another.
+pub async fn cors(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let allowed = state.cors_allowed_origins();
+    if allowed.is_empty() || surface_of(req.uri().path()) != Surface::OpenAi {
+        return next.run(req).await;
+    }
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(vibe_router_config::normalize_cors_origin)
+        .filter(|origin| allowed.iter().any(|entry| entry == origin));
+    let Some(origin) = origin else {
+        return next.run(req).await;
+    };
+    let is_preflight = req.method() == Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    if is_preflight {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let headers = resp.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            origin.parse().expect("normalized origin is a header value"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            "GET, POST, OPTIONS".parse().expect("static header"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            CORS_ALLOW_HEADERS.parse().expect("static header"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            "600".parse().expect("static header"),
+        );
+        headers.insert(header::VARY, "Origin".parse().expect("static header"));
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        origin.parse().expect("normalized origin is a header value"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        CORS_EXPOSE_HEADERS.parse().expect("static header"),
+    );
+    // Append to any existing Vary rather than replacing it.
+    match headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        Some(existing)
+            if !existing
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("origin")) =>
+        {
+            let merged = format!("{existing}, Origin");
+            if let Ok(value) = merged.parse() {
+                headers.insert(header::VARY, value);
+            }
+        }
+        Some(_) => {}
+        None => {
+            headers.insert(header::VARY, "Origin".parse().expect("static header"));
+        }
+    }
+    resp
 }
 
 /// DNS-rebinding guard, mounted over the whole router

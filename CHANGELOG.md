@@ -6,6 +6,21 @@ such change is called out below.
 
 ## Unreleased
 
+- **Opt-in exact-origin CORS** (wave 36; OmniRoute/9Router
+  browser-client demand). `server.cors_allowed_origins`
+  (default empty = off, no `Access-Control-*` headers at
+  all) lists bare `http(s)://host[:port]` origins allowed
+  to call `/v1/*` from a browser; `*`, paths, queries, and
+  userinfo are config errors, duplicates collide after
+  normalization to browser `Origin` spelling. Only an exact
+  match is echoed (never `*`, never credentials), preflight
+  answers `204` before auth with a fixed allow-header list
+  (no echo of requested headers), actual responses —
+  errors and streams included — carry the grant plus
+  `Vary: Origin` and exposed transparency headers. The
+  admin surface and dashboard are never covered, and auth
+  is unchanged. Applies on config reload.
+
 - **Observability cardinality caps + explanation truncation
   quality** (wave 35 batch A). `/metrics` per-model series cap
   at 1024 models and per-provider at 256, prioritising observed

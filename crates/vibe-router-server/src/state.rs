@@ -118,6 +118,12 @@ pub struct AppState {
     /// snapshot so a request never pairs a reloaded action
     /// with the previous scanner toggles.
     guardrails: RwLock<GuardrailsConfig>,
+    /// CORS origin allowlist (`server.cors_allowed_origins`),
+    /// reload-updated as one snapshot. Empty = CORS off.
+    /// Entries are stored normalized by config load; the
+    /// request check normalizes the presented `Origin` the
+    /// same way and exact-matches.
+    cors_allowed_origins: RwLock<Vec<String>>,
     /// Cumulative guardrails counters since process start:
     /// counts and kinds only — a matched value is never
     /// recorded anywhere.
@@ -1835,6 +1841,7 @@ impl AppState {
             rtk: RwLock::new(cfg.rtk.clone()),
             rtk_saved_total: AtomicU64::new(0),
             guardrails: RwLock::new(cfg.guardrails.clone()),
+            cors_allowed_origins: RwLock::new(cfg.server.cors_allowed_origins.clone()),
             guardrails_counters: GuardrailsCounterAtomics::default(),
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
@@ -2093,6 +2100,12 @@ impl AppState {
     /// (reload-updated).
     pub fn guardrails_snapshot(&self) -> GuardrailsConfig {
         self.guardrails.read().clone()
+    }
+
+    /// The normalized CORS origin allowlist snapshot
+    /// (`server.cors_allowed_origins`); empty means CORS off.
+    pub fn cors_allowed_origins(&self) -> Vec<String> {
+        self.cors_allowed_origins.read().clone()
     }
 
     /// Book one scanned request into the cumulative guardrails
@@ -2675,6 +2688,7 @@ impl AppState {
         // Guardrails likewise; the cumulative counters are
         // facts about traffic since start and survive reloads.
         *self.guardrails.write() = cfg.guardrails.clone();
+        *self.cors_allowed_origins.write() = cfg.server.cors_allowed_origins.clone();
         self.stream_early_commit_ms.store(
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             Ordering::Relaxed,

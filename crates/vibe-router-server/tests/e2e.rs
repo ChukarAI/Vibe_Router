@@ -12345,3 +12345,87 @@ async fn api_health_arrays_capped_with_omitted_counts() {
         "circuit omitted count exact"
     );
 }
+
+#[tokio::test]
+async fn cors_opt_in_exact_origin_preflight_and_actual() {
+    // Wave 36: default off; opt-in exact origins on /v1/* only.
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &good.url());
+    cfg.server.cors_allowed_origins = vec!["https://app.example.com".into()];
+    cfg.router.server.cors_allowed_origins = cfg.server.cors_allowed_origins.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Preflight from the allowlisted origin: 204, exact echo,
+    // no credentials, fixed header list.
+    let resp = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/v1/chat/completions"),
+        )
+        .header("Origin", "https://app.example.com")
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", "authorization, x-evil")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        resp.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    assert!(resp
+        .headers()
+        .get("access-control-allow-credentials")
+        .is_none());
+    let allow_headers = resp.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(allow_headers.contains("authorization"));
+    assert!(
+        !allow_headers.contains("x-evil"),
+        "no echo: {allow_headers}"
+    );
+
+    // Actual request from the allowlisted origin carries the grant.
+    let resp = c
+        .get(format!("{base}/v1/models"))
+        .header("Origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    assert!(resp.headers()["vary"].to_str().unwrap().contains("Origin"));
+
+    // Other origins get nothing; admin surface never covered.
+    let resp = c
+        .get(format!("{base}/v1/models"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get("access-control-allow-origin").is_none());
+    let resp = c
+        .get(format!("{base}/api/status"))
+        .header("Origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get("access-control-allow-origin").is_none());
+    let resp = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/v1/chat/completions"),
+        )
+        .header("Origin", "https://evil.example")
+        .header("Access-Control-Request-Method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 204, "foreign preflight not granted");
+}

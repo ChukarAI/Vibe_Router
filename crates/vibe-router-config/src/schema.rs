@@ -91,6 +91,84 @@ pub(crate) fn normalize_host_value(host: &str) -> String {
     host.to_string()
 }
 
+/// Canonical form of one CORS origin, or `None` when the value
+/// is not a bare `http(s)://host[:port]` origin. Shared by
+/// config normalization/validation and the server's request
+/// check, so both sides compare the same spelling a browser
+/// sends in `Origin`: lowercase scheme and host, default port
+/// dropped, one trailing slash dropped. Wildcards, userinfo,
+/// paths, queries, and fragments are not origins and return
+/// `None` — `*` in particular must never become an allowlist
+/// entry (any site could then spend the operator's keys from
+/// a visitor's browser).
+pub fn normalize_cors_origin(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@', ' ', '\\'])
+        || rest.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    // Split host and optional port; bracketed IPv6 keeps its
+    // brackets, a bare IPv6 literal is not a valid origin host.
+    let (host, port) = if let Some(inside) = rest.strip_prefix('[') {
+        let (inside, after) = inside.split_once(']')?;
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = match after.strip_prefix(':') {
+            Some(port) => Some(port),
+            None if after.is_empty() => None,
+            None => return None,
+        };
+        (format!("[{}]", inside.to_ascii_lowercase()), port)
+    } else {
+        match rest.rsplit_once(':') {
+            Some((host, port)) => (host.to_ascii_lowercase(), Some(port)),
+            None => (rest.to_ascii_lowercase(), None),
+        }
+    };
+    if host.is_empty()
+        || host.starts_with(['.', '-'])
+        || host.ends_with(['.', '-'])
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+    {
+        return None;
+    }
+    let port = match port {
+        None => None,
+        Some(port) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u32 = port.parse().ok()?;
+            if port == 0 || port > 65_535 {
+                return None;
+            }
+            // A browser omits the scheme's default port in
+            // `Origin`; keeping it would never match.
+            let default = if scheme == "https" { 443 } else { 80 };
+            if port == default {
+                None
+            } else {
+                Some(port)
+            }
+        }
+    };
+    Some(match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Redacting Debug impls
 //
@@ -182,6 +260,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("max_concurrent_requests", &self.max_concurrent_requests)
             .field("max_concurrent_body_mb", &self.max_concurrent_body_mb)
             .field("max_connections", &self.max_connections)
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
             .finish()
     }
 }
@@ -293,6 +372,7 @@ impl RouterConfig {
         let mut cfg: Self = toml::from_str(&raw).map_err(|e| ConfigError::parse(path, e))?;
         cfg.error_rules = merge_error_rules(cfg.error_rules, cfg.replace_default_error_rules);
         cfg.normalize_host();
+        cfg.normalize_cors_origins();
         cfg.resolve_relative_paths(path);
         cfg.validate()?;
         Ok(cfg)
@@ -341,6 +421,7 @@ impl RouterConfig {
         let mut cfg: Self = toml::from_str(raw).map_err(|e| ConfigError::parse("<inline>", e))?;
         cfg.error_rules = merge_error_rules(cfg.error_rules, cfg.replace_default_error_rules);
         cfg.normalize_host();
+        cfg.normalize_cors_origins();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -356,10 +437,54 @@ impl RouterConfig {
         self.server.host = normalize_host_value(&self.server.host);
     }
 
+    /// Canonicalize CORS origins to the exact spelling a
+    /// browser sends in `Origin` (lowercase scheme/host,
+    /// default port and one trailing slash dropped), so the
+    /// request-path check is a plain exact match. Entries that
+    /// do not parse as a bare origin are left as written for
+    /// `validate` to reject naming the field.
+    fn normalize_cors_origins(&mut self) {
+        for origin in &mut self.server.cors_allowed_origins {
+            if let Some(normalized) = normalize_cors_origin(origin) {
+                *origin = normalized;
+            }
+        }
+    }
+
     /// Reject structurally broken config before the server starts.
     fn validate(&self) -> ConfigResult<()> {
         if self.server.port == 0 {
             return Err(ConfigError::invalid("server.port must be > 0"));
+        }
+        // CORS allowlist: bare origins only, no wildcard, no
+        // duplicates (after normalization, so `HTTPS://A.com/`
+        // and `https://a.com` collide), bounded count. A bad
+        // entry would silently never match a browser `Origin`
+        // — or worse, `*` would match every site — so reject
+        // loudly naming the field, never echoing more than the
+        // operator's own entry.
+        if self.server.cors_allowed_origins.len() > 64 {
+            return Err(ConfigError::invalid(format!(
+                "server.cors_allowed_origins has {} entries, maximum 64",
+                self.server.cors_allowed_origins.len()
+            )));
+        }
+        {
+            let mut seen = std::collections::HashSet::new();
+            for origin in &self.server.cors_allowed_origins {
+                if normalize_cors_origin(origin).as_deref() != Some(origin.as_str()) {
+                    return Err(ConfigError::invalid(format!(
+                        "server.cors_allowed_origins entry `{origin}` is not a bare \
+                         http(s) origin (expected e.g. `https://app.example.com` or \
+                         `http://localhost:3000`; no path, query, userinfo, or `*`)"
+                    )));
+                }
+                if !seen.insert(origin.as_str()) {
+                    return Err(ConfigError::invalid(format!(
+                        "server.cors_allowed_origins entry `{origin}` is duplicated"
+                    )));
+                }
+            }
         }
         // A bind host that is neither a valid IP nor a plausible hostname
         // only fails at listen time with an OS error; reject it here with
@@ -1697,6 +1822,24 @@ pub struct ServerConfig {
     /// config error, not "no cap" — there is no off switch.
     #[serde(default)]
     pub max_connections: Option<usize>,
+    /// Browser origins allowed to call the `/v1/*` inference
+    /// surface cross-origin (CORS), e.g.
+    /// `["https://app.example.com", "http://localhost:3000"]`.
+    /// Default empty = CORS off: no `Access-Control-*` headers
+    /// and preflight `OPTIONS` answers the ordinary 405, so a
+    /// web page cannot read responses from a loopback router it
+    /// was never invited to use. Each entry must be a bare
+    /// origin — `http://` or `https://`, host, optional port,
+    /// no path/query/userinfo — and `*` is rejected outright:
+    /// a wildcard would let any site spend the operator's
+    /// inference keys from the visitor's browser. Only exact
+    /// listed origins are echoed back (never `*`, never with
+    /// credentials), only on `/v1/*` (the admin surface and
+    /// dashboard stay same-origin), and auth is unchanged: an
+    /// allowed origin still needs a valid inference key when
+    /// keys are configured. Applies on config reload.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
 }
 
 fn default_host() -> String {
@@ -1737,6 +1880,7 @@ impl Default for ServerConfig {
             max_concurrent_requests: None,
             max_concurrent_body_mb: None,
             max_connections: None,
+            cors_allowed_origins: Vec::new(),
         }
     }
 }
@@ -3136,6 +3280,55 @@ id = "gpt-plain:free"
         let toml = format!("[server]\nauto_free_only = true\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(cfg.server.auto_free_only);
+    }
+
+    #[test]
+    fn cors_origins_default_off_normalize_and_validate() {
+        // Wave 36: CORS is opt-in exact-origin only.
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(
+            cfg.server.cors_allowed_origins.is_empty(),
+            "absent = CORS off"
+        );
+        let toml = format!(
+            "[server]\ncors_allowed_origins = [\"HTTPS://App.Example.com/\", \
+             \"http://localhost:3000\", \"https://a.example:443\"]\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("valid origins");
+        assert_eq!(
+            cfg.server.cors_allowed_origins,
+            vec![
+                "https://app.example.com".to_string(),
+                "http://localhost:3000".to_string(),
+                "https://a.example".to_string(),
+            ],
+            "normalized to browser Origin spelling"
+        );
+        for bad in [
+            "*",
+            "https://app.example.com/path",
+            "https://user@app.example.com",
+            "ftp://app.example.com",
+            "app.example.com",
+            "https://app.example.com:99999",
+            "null",
+        ] {
+            let toml = format!("[server]\ncors_allowed_origins = [\"{bad}\"]\n{MINIMAL_PROVIDER}");
+            let err = RouterConfig::parse_str(&toml).expect_err("bad origin rejected");
+            assert!(
+                err.to_string().contains("cors_allowed_origins"),
+                "{bad}: {err}"
+            );
+        }
+        // Duplicates after normalization collide.
+        let toml = format!(
+            "[server]\ncors_allowed_origins = [\"https://a.example\", \
+             \"HTTPS://A.EXAMPLE/\"]\n{MINIMAL_PROVIDER}"
+        );
+        assert!(
+            RouterConfig::parse_str(&toml).is_err(),
+            "duplicate rejected"
+        );
     }
 
     #[test]

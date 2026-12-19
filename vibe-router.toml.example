@@ -101,6 +101,13 @@ auto_combos = true
 # listing are unaffected. Default false (paid/unknown demoted
 # last, never dropped). No effect while auto_combos = false.
 # auto_free_only = false
+# Browser origins allowed to call /v1/* cross-origin (CORS).
+# Default empty = CORS off (no Access-Control-* headers). Bare
+# origins only (scheme://host[:port], no path); "*" is rejected.
+# Exact listed origins are echoed, never with credentials, and
+# only on /v1/* — admin/dashboard stay same-origin. Auth is
+# unchanged. Hot-reloadable.
+# cors_allowed_origins = ["https://app.example.com", "http://localhost:3000"]
 # Order combo candidates by measured latency (p50 over trailing 24h,
 # >=5 success samples; unmeasured candidates keep their relative order).
 # auto/cheap and auto/tiered are exempt: their price/billing ladder

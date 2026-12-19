@@ -8870,6 +8870,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             guard::host_guard,
         ))
+        // Opt-in exact-origin CORS for /v1/*, outside the host
+        // guard so an allowlisted preflight (sent without
+        // credentials) can answer; actual requests still pass
+        // host guard + auth inside. Empty allowlist = inert.
+        .layer(middleware::from_fn_with_state(state.clone(), guard::cors))
         // Outermost (layers run outside-in): a panic anywhere
         // inside — guard, extractor, handler, fallback — answers
         // a 500 envelope instead of dropping the connection.
