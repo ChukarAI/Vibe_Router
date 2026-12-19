@@ -25,7 +25,7 @@ use crate::anthropic::{
 use crate::common::{
     content_text, explicit_reasoning_effort, history_tool_input, now_unix_seconds, openai_chunk,
     openai_error_payload, openai_usage_chunk, parse_data_uri, reject_inexpressible, stop_sequences,
-    synthesized_id,
+    synthesized_id, validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to an Ollama
@@ -54,6 +54,7 @@ pub fn openai_to_ollama_request_with_client_options(
     allow_client_options: bool,
 ) -> Result<Value, String> {
     reject_inexpressible(openai, "Ollama")?;
+    validate_canonical_tool_choice(openai)?;
     let model = openai
         .get("model")
         .and_then(Value::as_str)
@@ -419,6 +420,16 @@ fn ollama_tools(openai: &Value) -> Result<Option<Value>, String> {
         if name.is_empty() {
             return Err("tool without a function name cannot be expressed in Ollama shape".into());
         }
+        if out.iter().any(|t: &Value| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                == Some(name)
+        }) {
+            return Err(format!(
+                "duplicate tool name `{name}` cannot be expressed in Ollama shape"
+            ));
+        }
         let mut clean = json!({"name": name});
         if let Some(description) = function.get("description").and_then(Value::as_str) {
             if !description.is_empty() {
@@ -427,6 +438,12 @@ fn ollama_tools(openai: &Value) -> Result<Option<Value>, String> {
         }
         if let Some(parameters) = function.get("parameters") {
             if !parameters.is_null() {
+                if !parameters.is_object() {
+                    return Err(format!(
+                        "tool `{name}`: parameter schema must be a JSON object \
+                         in Ollama shape"
+                    ));
+                }
                 clean["parameters"] = parameters.clone();
             }
         }

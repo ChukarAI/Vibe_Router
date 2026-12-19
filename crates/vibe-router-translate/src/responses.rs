@@ -580,7 +580,12 @@ fn translate_tools(
                 .filter(|v| !v.is_null())
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            ensure_object_schema(&mut schema);
+            ensure_object_schema(&mut schema).map_err(|e| {
+                ResponsesError::new(
+                    format!("tool `{name}`: {e}"),
+                    format!("tools[{i}].parameters"),
+                )
+            })?;
             function["parameters"] = schema;
             if let Some(strict) = tool.get("strict").filter(|v| !v.is_null()) {
                 let strict = strict.as_bool().ok_or_else(|| {
@@ -669,6 +674,14 @@ fn translate_tool_choice(
     ctx.tool_choice = choice.clone();
     if let Some(kind) = choice.as_str() {
         return match kind {
+            // A required choice with no declared tools can never
+            // be honoured; loud 400, never a silent `auto` (the
+            // canonical body only carries `tool_choice` beside
+            // tools, so this used to vanish entirely).
+            "required" if tool_names.is_empty() => Err(ResponsesError::new(
+                "`tool_choice: required` without declared tools cannot be honoured",
+                "tool_choice",
+            )),
             "auto" | "none" | "required" => Ok(CanonicalToolChoice {
                 choice: Some(json!(kind)),
                 allowed_names: None,
@@ -1287,10 +1300,15 @@ fn responses_usage(usage: Option<&Value>) -> Value {
     let output = get(&["completion_tokens"]);
     let cached =
         get(&["prompt_tokens_details", "cached_tokens"]).max(get(&["cache_read_input_tokens"]));
+    // Cache-write (creation) tokens are the other half of the
+    // prompt-cache detail; Anthropic-shaped upstreams report
+    // them as `cache_creation_input_tokens`.
+    let cache_write = get(&["prompt_tokens_details", "cache_write_tokens"])
+        .max(get(&["cache_creation_input_tokens"]));
     let reasoning = get(&["completion_tokens_details", "reasoning_tokens"]);
     json!({
         "input_tokens": input,
-        "input_tokens_details": {"cached_tokens": cached},
+        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": cache_write},
         "output_tokens": output,
         "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": input.saturating_add(output)

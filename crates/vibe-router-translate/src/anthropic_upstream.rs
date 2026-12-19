@@ -24,7 +24,7 @@ use crate::anthropic::{
 };
 use crate::common::{
     base64_decode, copy_cache_control, effort_to_budget, history_tool_input, is_server_tool_block,
-    server_tool_placeholder,
+    reject_inexpressible, server_tool_placeholder, validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to an Anthropic Messages request.
@@ -36,27 +36,17 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
 
     // Inexpressible request fields fail loudly (the transport
     // treats Err as not-contacted and the combo fails over)
-    // instead of silently changing semantics: multiple choices,
-    // schema-less JSON mode, legacy function definitions, and
-    // sampling controls Anthropic has no equivalent for (seed,
-    // penalties, logit bias, logprobs). No-op values (n: 1, zero
-    // penalties) are expressible and pass.
-    if let Some(n) = openai.get("n").and_then(Value::as_u64) {
-        if n != 1 {
-            return Err(format!(
-                "`n: {n}` cannot be expressed in Anthropic shape (one choice only)"
-            ));
-        }
-    }
-    if openai
-        .get("functions")
-        .and_then(Value::as_array)
-        .is_some_and(|f| !f.is_empty())
-    {
-        return Err(
-            "legacy `functions` cannot be expressed in Anthropic shape; use `tools`".to_string(),
-        );
-    }
+    // instead of silently changing semantics: the shared set
+    // (multiple choices, legacy functions, logit bias, logprobs,
+    // non-text modalities, audio/prediction, non-default
+    // verbosity, safety_identifier, prompt_cache_key, non-auto
+    // service_tier), schema-less JSON mode, and sampling controls
+    // Anthropic has no equivalent for (seed, penalties). No-op
+    // values (n: 1, zero penalties) are expressible and pass.
+    // A required/named `tool_choice` with no declared tools is
+    // likewise loud, never a silent `auto`.
+    reject_inexpressible(openai, "Anthropic")?;
+    validate_canonical_tool_choice(openai)?;
     if let Some(format) = openai.get("response_format") {
         match format.get("type").and_then(Value::as_str) {
             Some("json_object") => {
@@ -81,10 +71,8 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
             _ => {}
         }
     }
-    for field in ["seed", "logit_bias"] {
-        if openai.get(field).is_some_and(|v| !v.is_null()) {
-            return Err(format!("`{field}` cannot be expressed in Anthropic shape"));
-        }
+    if openai.get("seed").is_some_and(|v| !v.is_null()) {
+        return Err("`seed` cannot be expressed in Anthropic shape".to_string());
     }
     for field in ["presence_penalty", "frequency_penalty"] {
         if let Some(v) = openai.get(field).and_then(Value::as_f64) {
@@ -92,9 +80,6 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
                 return Err(format!("`{field}` cannot be expressed in Anthropic shape"));
             }
         }
-    }
-    if openai.get("logprobs").and_then(Value::as_bool) == Some(true) {
-        return Err("`logprobs` cannot be expressed in Anthropic shape".to_string());
     }
 
     // Verbatim system blocks preserved from an Anthropic client win
@@ -269,13 +254,35 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
         }
     }
     // A direct `service_tier` in Anthropic vocabulary passes;
-    // OpenAI's values (default/flex/priority) have no equivalent
-    // and are dropped rather than forwarded to a 400.
+    // OpenAI's values (default/flex/priority) were already
+    // refused loudly by `reject_inexpressible` above.
     if req.get("service_tier").is_none() {
         if let Some(tier) = openai.get("service_tier").and_then(Value::as_str) {
             if matches!(tier, "auto" | "standard_only") {
                 req["service_tier"] = json!(tier);
             }
+        }
+    }
+    // Unenumerated Anthropic top-level fields preserved by an
+    // Anthropic client restore verbatim (`cache_control`,
+    // `inference_geo`, `speed`, `diagnostics`, `fallbacks`, …).
+    // They never overwrite a field this converter produced, and
+    // router-internal `_vibe_*` keys inside the bag are skipped.
+    if let Some(fields) = openai
+        .get("_vibe_anthropic_fields")
+        .and_then(Value::as_object)
+    {
+        for (field, value) in fields {
+            if !field.starts_with("_vibe_") && req.get(field).is_none() {
+                req[field] = value.clone();
+            }
+        }
+    }
+    // A canonical top-level `cache_control` (OpenAI-shaped
+    // client) is Anthropic's top-level cache breakpoint.
+    if req.get("cache_control").is_none() {
+        if let Some(cc) = openai.get("cache_control").filter(|v| !v.is_null()) {
+            req["cache_control"] = cc.clone();
         }
     }
 
@@ -399,31 +406,53 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
         let mut anth_tools = Vec::new();
         for t in tools {
             if let Some(verbatim) = t.get("_vibe_anthropic_tool") {
-                if let Some(name) = verbatim.get("name").and_then(Value::as_str) {
-                    tool_names.push(name.to_string());
+                let name = verbatim
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    return Err(
+                        "tool without a name cannot be expressed in Anthropic shape".to_string()
+                    );
                 }
+                if tool_names.iter().any(|n| n == name) {
+                    return Err(format!(
+                        "duplicate tool name `{name}` cannot be expressed in Anthropic shape"
+                    ));
+                }
+                tool_names.push(name.to_string());
                 anth_tools.push(verbatim.clone());
                 continue;
             }
             // Non-function tools (`web_search_preview`, `file_search`,
-            // …) have no Anthropic tool shape; forwarding them as a
-            // tool named "" 400s the whole request. Skip them (and
-            // any tool_choice that names only a skipped tool).
+            // …) have no Anthropic tool shape: loud `Err` like
+            // Gemini/Ollama, so the combo fails over instead of
+            // silently serving without the tool the client asked for.
             let kind = t.get("type").and_then(Value::as_str).unwrap_or("function");
             if kind != "function" {
-                continue;
+                return Err(format!(
+                    "tool of type `{kind}` cannot be expressed in Anthropic shape"
+                ));
             }
             let func = t.get("function").cloned().unwrap_or(json!({}));
             let name = func.get("name").and_then(Value::as_str).unwrap_or_default();
             if name.is_empty() {
-                continue;
+                return Err(
+                    "tool without a function name cannot be expressed in Anthropic shape"
+                        .to_string(),
+                );
+            }
+            if tool_names.iter().any(|n| n == name) {
+                return Err(format!(
+                    "duplicate tool name `{name}` cannot be expressed in Anthropic shape"
+                ));
             }
             let desc = func
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let mut schema = func.get("parameters").cloned().unwrap_or(json!({}));
-            ensure_object_schema(&mut schema);
+            ensure_object_schema(&mut schema).map_err(|e| format!("tool `{name}`: {e}"))?;
             let mut tool = json!({"name": name, "description": desc, "input_schema": schema});
             if let Some(strict) = func.get("strict").and_then(Value::as_bool) {
                 tool["strict"] = json!(strict);
@@ -432,23 +461,27 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
             tool_names.push(name.to_string());
             anth_tools.push(tool);
         }
+        // `allowed_tools` has no Anthropic spelling; enforce it
+        // by construction (filter the tool list, mode becomes
+        // the choice), exactly as the Responses surface does.
+        if let Some(allowed) = allowed_tool_names(openai.get("tool_choice")) {
+            anth_tools.retain(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| allowed.iter().any(|n| n == name))
+            });
+        }
         if !anth_tools.is_empty() {
             req["tools"] = json!(anth_tools);
         }
     }
 
+    // `validate_canonical_tool_choice` above already refused a
+    // required/named choice with no (or undeclared) tools, so a
+    // named choice here always names a declared tool.
     let mut choice = openai
         .get("tool_choice")
         .and_then(openai_tool_choice_to_anthropic);
-    // A choice naming a tool that was skipped above would 400.
-    if let Some(c) = &choice {
-        if c.get("type").and_then(Value::as_str) == Some("tool") {
-            let name = c.get("name").and_then(Value::as_str).unwrap_or_default();
-            if !tool_names.iter().any(|n| n == name) {
-                choice = None;
-            }
-        }
-    }
     // `parallel_tool_calls: false` is OpenAI's spelling of
     // Anthropic's `tool_choice.disable_parallel_tool_use`.
     if openai.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
@@ -675,10 +708,14 @@ fn tool_result_content(content: Option<&Value>) -> Result<Value, String> {
         Some(Value::String(s)) => Ok(json!(s)),
         Some(Value::Array(parts)) => {
             let blocks = openai_user_content_to_anthropic(&Value::Array(parts.clone()))?;
-            let has_non_text = blocks
-                .iter()
-                .any(|b| b.get("type").and_then(Value::as_str) != Some("text"));
-            if has_non_text {
+            // Keep the block array when any block is non-text OR
+            // carries a cache breakpoint: collapsing to a plain
+            // string would drop the breakpoint's position.
+            let keep_blocks = blocks.iter().any(|b| {
+                b.get("type").and_then(Value::as_str) != Some("text")
+                    || b.get("cache_control").is_some()
+            });
+            if keep_blocks {
                 Ok(json!(blocks))
             } else {
                 // Text-only: keep the established plain-string shape.
@@ -712,7 +749,10 @@ fn openai_user_content_to_anthropic(content: &Value) -> Result<Vec<Value>, Strin
                     let Some(t) = part.get("text").and_then(Value::as_str) else {
                         continue;
                     };
-                    if t.is_empty() {
+                    // An empty text part is dropped — unless it
+                    // carries a cache breakpoint, whose position
+                    // is the whole point of the part.
+                    if t.is_empty() && part.get("cache_control").is_none() {
                         continue;
                     }
                     let mut block = json!({"type": "text", "text": t});
@@ -898,6 +938,32 @@ fn document_block_from_file_part(part: &Value) -> Result<Value, String> {
     Ok(block)
 }
 
+/// Names in an `allowed_tools` choice, if that is the choice.
+fn allowed_tool_names(choice: Option<&Value>) -> Option<Vec<String>> {
+    let choice = choice?;
+    if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return None;
+    }
+    Some(
+        choice
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| {
+                        tool.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .or_else(|| tool.get("name").and_then(Value::as_str))
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
 fn openai_tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
     if let Some(s) = choice.as_str() {
         return match s {
@@ -907,14 +973,26 @@ fn openai_tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
             _ => None,
         };
     }
-    if choice.get("type").and_then(Value::as_str) == Some("function") {
-        let name = choice
-            .get("function")
-            .and_then(|f| f.get("name"))
-            .and_then(Value::as_str)?;
-        return Some(json!({"type": "tool", "name": name}));
+    match choice.get("type").and_then(Value::as_str) {
+        Some("function" | "custom" | "tool") => {
+            let name = choice
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| choice.get("name").and_then(Value::as_str))?;
+            Some(json!({"type": "tool", "name": name}))
+        }
+        Some("auto") => Some(json!({"type": "auto"})),
+        Some("required" | "any") => Some(json!({"type": "any"})),
+        Some("none") => Some(json!({"type": "none"})),
+        // The tool list was filtered to the allowed set; the
+        // mode is the choice.
+        Some("allowed_tools") => match choice.get("mode").and_then(Value::as_str) {
+            Some("required") => Some(json!({"type": "any"})),
+            _ => Some(json!({"type": "auto"})),
+        },
+        _ => None,
     }
-    None
 }
 
 /// Convert an Anthropic Messages JSON response to OpenAI chat-completions shape.
@@ -1073,6 +1151,15 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
     if let Some(server_tool_use) = usage_src.and_then(|u| u.get("server_tool_use")) {
         usage["server_tool_use"] = server_tool_use.clone();
     }
+    // Anthropic usage extras ride canonical usage so an
+    // Anthropic client gets them back (JSON and stream).
+    for field in ["service_tier", "inference_geo"] {
+        if let Some(value) = usage_src.and_then(|u| u.get(field)) {
+            if !value.is_null() {
+                usage[field] = value.clone();
+            }
+        }
+    }
 
     let mut choice = json!({"index": 0, "message": message, "finish_reason": finish_reason});
     if let Some(seq) = anthropic.get("stop_sequence").and_then(Value::as_str) {
@@ -1127,6 +1214,8 @@ pub struct AnthropicToOpenAiStream {
     container: Option<Value>,
     server_tool_use: Option<Value>,
     cache_creation_breakdown: Option<Value>,
+    usage_service_tier: Option<Value>,
+    usage_inference_geo: Option<Value>,
     /// Block-start input already emitted as arguments, per block
     /// index, so a delta repeating it is not duplicated.
     start_input: HashMap<u64, String>,
@@ -1210,6 +1299,12 @@ impl AnthropicToOpenAiStream {
         if let Some(server_tool_use) = &self.server_tool_use {
             usage["server_tool_use"] = server_tool_use.clone();
         }
+        if let Some(service_tier) = &self.usage_service_tier {
+            usage["service_tier"] = service_tier.clone();
+        }
+        if let Some(inference_geo) = &self.usage_inference_geo {
+            usage["inference_geo"] = inference_geo.clone();
+        }
         let mut chunk = json!({
             "id": self.id,
             "object": "chat.completion.chunk",
@@ -1245,6 +1340,12 @@ impl AnthropicToOpenAiStream {
         }
         if let Some(v) = usage.get("cache_creation") {
             self.cache_creation_breakdown = Some(v.clone());
+        }
+        if let Some(v) = usage.get("service_tier").filter(|v| !v.is_null()) {
+            self.usage_service_tier = Some(v.clone());
+        }
+        if let Some(v) = usage.get("inference_geo").filter(|v| !v.is_null()) {
+            self.usage_inference_geo = Some(v.clone());
         }
     }
 
@@ -1909,25 +2010,27 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [
                 {"type": "function", "function": {"name": "f", "description": "d",
-                    "parameters": {"properties": {"x": {"type": "string"}}}}},
-                {"type": "web_search_preview"},
-                {"type": "function", "function": {"name": "", "parameters": {}}}
-            ],
-            "tool_choice": {"type": "function", "function": {"name": "web_search_preview"}}
+                    "parameters": {"properties": {"x": {"type": "string"}}}}}
+            ]
         });
         let anth = openai_to_anthropic_request(&openai).unwrap();
         assert_eq!(anth["temperature"], 1.0);
         let tools = anth["tools"].as_array().unwrap();
-        assert_eq!(
-            tools.len(),
-            1,
-            "non-function and nameless tools skipped: {anth}"
-        );
+        assert_eq!(tools.len(), 1, "{anth}");
         assert_eq!(tools[0]["input_schema"]["type"], "object");
-        assert!(
-            anth.get("tool_choice").is_none(),
-            "choice naming a skipped tool dropped"
-        );
+        // Non-function and nameless tools are loud errors like
+        // Gemini/Ollama, never silently skipped (wave 32 D).
+        for bad_tools in [
+            json!([{"type": "web_search_preview"}]),
+            json!([{"type": "function", "function": {"name": "", "parameters": {}}}]),
+        ] {
+            let bad = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": bad_tools
+            });
+            assert!(openai_to_anthropic_request(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

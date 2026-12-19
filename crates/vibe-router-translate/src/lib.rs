@@ -40,6 +40,13 @@
 //!   cited-text blocks), `_vibe_container` on a response, and
 //!   `_vibe_service_tier` / `_vibe_container` / `_vibe_mcp_servers`
 //!   / `_vibe_context_management` on a request;
+//! * `_vibe_anthropic_fields` bags every unenumerated Anthropic
+//!   top-level request field (`cache_control`, `inference_geo`,
+//!   `speed`, `diagnostics`, `fallbacks`, and future fields)
+//!   verbatim; it restores only toward an Anthropic upstream and
+//!   marks the request require-anthropic-format when non-empty,
+//!   as do non-standard `thinking` types (`between_tools`,
+//!   `compaction`, …);
 //! * `_vibe_anthropic_beta`
 //!   carries the client's `anthropic-beta` header value to the
 //!   transport (extracted by the routing driver, never sent in a
@@ -94,6 +101,7 @@ pub use caveman::apply_caveman;
 pub use chat::{
     strip_canonical_extensions, translate_request, translator_for, Translator, OPENAI_IDENTITY,
 };
+pub use common::validate_canonical_tool_choice;
 pub use effort::{clamp_reasoning_effort, coerce_reasoning_effort};
 pub use gemini_upstream::{
     gemini_to_openai_response, openai_to_gemini_request, GeminiToOpenAiStream,

@@ -1017,6 +1017,12 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     if body.get("stream").is_some_and(|v| !v.is_boolean()) {
         return Some("`stream` must be a boolean".into());
     }
+    // Shared tool_choice validation: required/any/named with no
+    // declared tools (or an undeclared named tool) is a local
+    // 400 on this surface too, never a silent `auto` upstream.
+    if let Err(message) = vibe_router_translate::validate_canonical_tool_choice(body) {
+        return Some(message);
+    }
     None
 }
 
@@ -2087,6 +2093,7 @@ pub async fn anthropic_messages(
                     let started2 = started;
                     let failovers = routed.fell_back_past as u32;
                     let request_model = requested_model.clone();
+                    let request_stops = requested_stops.clone();
                     let role_clone = role.clone();
                     let explanation = explanation_json(&explain);
 
@@ -2098,6 +2105,7 @@ pub async fn anthropic_messages(
                         let (completed, client_disconnected, final_usage) = anthropic_stream_task(
                             events,
                             &request_model,
+                            request_stops,
                             tx,
                             sse::HEARTBEAT_INTERVAL,
                         )
@@ -3896,6 +3904,7 @@ fn anthropic_committed_stream(
                         let (completed, client_disconnected, final_usage) = anthropic_stream_task(
                             events,
                             &requested_model,
+                            requested_stops.clone(),
                             tx,
                             sse::HEARTBEAT_INTERVAL,
                         )
@@ -4499,10 +4508,14 @@ fn error_response(err: &RouterError) -> Response {
 pub(crate) async fn anthropic_stream_task(
     mut events: tokio::sync::mpsc::Receiver<vibe_router_core::StreamEvent>,
     requested_model: &str,
+    requested_stops: Vec<String>,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
 ) -> (bool, bool, vibe_router_core::Usage) {
-    let mut stream_state = vibe_router_translate::AnthropicStreamState::new(requested_model);
+    // Requested stops ride the stream state so a tail-matched
+    // stop reports `stop_sequence`, parity with the JSON path.
+    let mut stream_state =
+        vibe_router_translate::AnthropicStreamState::with_stops(requested_model, requested_stops);
     let mut acc = vibe_router_translate::UsageAccumulator::new();
     let mut completed = false;
     let mut client_disconnected = false;
@@ -9492,9 +9505,14 @@ mod batch3_tests {
             }
             frames
         });
-        let (completed, disconnected, usage) =
-            anthropic_stream_task(erx, "claude-test", tx, std::time::Duration::from_millis(20))
-                .await;
+        let (completed, disconnected, usage) = anthropic_stream_task(
+            erx,
+            "claude-test",
+            Vec::new(),
+            tx,
+            std::time::Duration::from_millis(20),
+        )
+        .await;
         assert!(!disconnected);
         let frames = tokio::time::timeout(std::time::Duration::from_secs(5), collector)
             .await
@@ -9533,8 +9551,14 @@ mod batch3_tests {
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let task = tokio::spawn(async move {
-            anthropic_stream_task(erx, "claude-test", tx, std::time::Duration::from_millis(20))
-                .await
+            anthropic_stream_task(
+                erx,
+                "claude-test",
+                Vec::new(),
+                tx,
+                std::time::Duration::from_millis(20),
+            )
+            .await
         });
         let _first = rx.recv().await.expect("first frame");
         drop(rx);
@@ -9932,8 +9956,14 @@ mod second_pass_audit_tests {
         // Capacity 1 and the receiver is held but never read.
         let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
         let task = tokio::spawn(async move {
-            anthropic_stream_task(erx, "claude-test", tx, std::time::Duration::from_millis(20))
-                .await
+            anthropic_stream_task(
+                erx,
+                "claude-test",
+                Vec::new(),
+                tx,
+                std::time::Duration::from_millis(20),
+            )
+            .await
         });
         let (completed, disconnected, _usage) =
             tokio::time::timeout(std::time::Duration::from_secs(2), task)

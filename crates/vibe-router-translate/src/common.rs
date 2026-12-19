@@ -256,12 +256,143 @@ pub(crate) fn merge_name_fragment(accumulated: &str, fragment: &str, id_resent: 
     merge_identity_fragment(accumulated, fragment)
 }
 
-/// Request fields neither Gemini nor Ollama shape can express:
-/// multiple choices, logit bias, logprobs, and legacy `functions`
-/// definitions. Loud `Err` (the transport treats it as
+/// Declared tool names in a canonical body: function tools,
+/// verbatim Anthropic tools, named non-function tools, and legacy
+/// `functions` definitions.
+pub(crate) fn declared_tool_names(openai: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(tools) = openai.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            let name = tool
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    tool.get("_vibe_anthropic_tool")
+                        .and_then(|t| t.get("name"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| tool.get("name").and_then(Value::as_str))
+                .unwrap_or_default();
+            if !name.is_empty() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    if let Some(functions) = openai.get("functions").and_then(Value::as_array) {
+        for function in functions {
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Shared `tool_choice` validation for every surface: a
+/// `required`/`any` choice, a named choice, or an
+/// `allowed_tools` list with no (or undeclared) tools is a loud
+/// error, never a silent downgrade to `auto`. `auto`/`none`
+/// without tools are expressible no-ops and pass.
+pub fn validate_canonical_tool_choice(openai: &Value) -> Result<(), String> {
+    let Some(choice) = openai.get("tool_choice").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let names = declared_tool_names(openai);
+    let require_tools = |what: &str| -> Result<(), String> {
+        if names.is_empty() {
+            Err(format!(
+                "`tool_choice: {what}` without declared tools cannot be honoured; \
+                 declare `tools` or use `tool_choice: auto`"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    if let Some(kind) = choice.as_str() {
+        return match kind {
+            "auto" | "none" => Ok(()),
+            "required" | "any" => require_tools(kind),
+            other => Err(format!("`tool_choice: {other}` is not supported")),
+        };
+    }
+    let Some(kind) = choice.get("type").and_then(Value::as_str) else {
+        return Err("`tool_choice` must be a string or an object with a `type`".to_string());
+    };
+    match kind {
+        "auto" | "none" => Ok(()),
+        "required" | "any" => require_tools(kind),
+        "function" | "custom" | "tool" => {
+            let name = choice
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| choice.get("name").and_then(Value::as_str))
+                .unwrap_or_default();
+            if name.is_empty() {
+                return Err("named `tool_choice` without a function name".to_string());
+            }
+            if names.iter().any(|n| n == name) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "`tool_choice` names undeclared tool `{name}`; \
+                     a named choice is never silently downgraded to `auto`"
+                ))
+            }
+        }
+        "allowed_tools" => {
+            let mode = choice.get("mode").and_then(Value::as_str).unwrap_or("auto");
+            if !matches!(mode, "auto" | "required") {
+                return Err("`tool_choice.mode` must be \"auto\" or \"required\"".to_string());
+            }
+            let entries = choice
+                .get("tools")
+                .and_then(Value::as_array)
+                .filter(|tools| !tools.is_empty())
+                .ok_or_else(|| {
+                    "`tool_choice: allowed_tools` without named tools cannot be honoured"
+                        .to_string()
+                })?;
+            for entry in entries {
+                let name = entry
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.get("name").and_then(Value::as_str))
+                    .unwrap_or_default();
+                if !names.iter().any(|n| n == name) {
+                    return Err(format!(
+                        "`tool_choice: allowed_tools` names undeclared tool `{name}`"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("`tool_choice` of type `{other}` is not supported")),
+    }
+}
+
+/// Request fields a native (Anthropic/Gemini/Ollama) shape cannot
+/// express: multiple choices, logit bias, logprobs, legacy
+/// `functions`, non-text output `modalities`, output `audio`
+/// config, `prediction`, non-default `verbosity`,
+/// `safety_identifier`, `prompt_cache_key`, and a non-`auto`
+/// `service_tier` (Anthropic additionally expresses its own
+/// `standard_only`). Loud `Err` (the transport treats it as
 /// not-contacted and the combo fails over) instead of silently
-/// changing semantics, mirroring the Anthropic converter. No-op
-/// values (`n: 1`, `logprobs: false`) pass.
+/// changing semantics. No-op values (`n: 1`, `logprobs: false`,
+/// `modalities: ["text"]`, `verbosity: "medium"`,
+/// `service_tier: "auto"`, empty identifier/key) pass.
+///
+/// Deliberate known loss, NOT rejected here: `cache_control`
+/// breakpoints and tool `strict` toward Gemini/Ollama have no
+/// spelling in those shapes and are dropped (declared in the
+/// conformance fixtures and docs). Rejecting them would block
+/// Claude Code failover to Gemini/Ollama candidates entirely;
+/// a cache breakpoint is a cost hint, not a semantic constraint.
 pub(crate) fn reject_inexpressible(openai: &Value, shape: &str) -> Result<(), String> {
     if let Some(n) = openai.get("n").and_then(Value::as_u64) {
         if n != 1 {
@@ -284,6 +415,73 @@ pub(crate) fn reject_inexpressible(openai: &Value, shape: &str) -> Result<(), St
     }
     if openai.get("logprobs").and_then(Value::as_bool) == Some(true) {
         return Err(format!("`logprobs` cannot be expressed in {shape} shape"));
+    }
+    if let Some(modalities) = openai.get("modalities").filter(|v| !v.is_null()) {
+        let text_only = modalities
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item.as_str() == Some("text")));
+        if !text_only {
+            return Err(format!(
+                "`modalities` beyond text cannot be expressed in {shape} shape"
+            ));
+        }
+    }
+    for field in ["audio", "prediction"] {
+        if openai.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(format!("`{field}` cannot be expressed in {shape} shape"));
+        }
+    }
+    if let Some(verbosity) = openai.get("verbosity").filter(|v| !v.is_null()) {
+        if verbosity.as_str() != Some("medium") {
+            return Err(format!(
+                "`verbosity` other than the default \"medium\" cannot be expressed \
+                 in {shape} shape"
+            ));
+        }
+    }
+    for field in ["safety_identifier", "prompt_cache_key"] {
+        match openai.get(field).filter(|v| !v.is_null()) {
+            None => {}
+            Some(Value::String(s)) if s.is_empty() => {}
+            Some(_) => {
+                return Err(format!("`{field}` cannot be expressed in {shape} shape"));
+            }
+        }
+    }
+    // `service_tier`: `auto` is the no-op every shape accepts;
+    // Anthropic also expresses its own `standard_only`. Anything
+    // else (OpenAI `default`/`flex`/`priority`/`scale`, or an
+    // Anthropic `standard_only` toward Gemini/Ollama, whether it
+    // arrives canonically or as `_vibe_service_tier`) is a loud
+    // failover, not a silent drop.
+    let tier_ok = |tier: &str| tier == "auto" || (shape == "Anthropic" && tier == "standard_only");
+    for field in ["service_tier", "_vibe_service_tier"] {
+        if let Some(tier) = openai.get(field).filter(|v| !v.is_null()) {
+            if !tier.as_str().is_some_and(tier_ok) {
+                return Err(format!(
+                    "`service_tier` other than \"auto\"{} cannot be expressed in {shape} shape",
+                    if shape == "Anthropic" {
+                        " or \"standard_only\""
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
+    // Preserved unknown Anthropic top-level fields only restore
+    // toward an Anthropic upstream (routing already refuses
+    // other candidates via the require-anthropic mark; this is
+    // the converter-level backstop).
+    if shape != "Anthropic"
+        && openai
+            .get("_vibe_anthropic_fields")
+            .and_then(Value::as_object)
+            .is_some_and(|fields| !fields.is_empty())
+    {
+        return Err(format!(
+            "preserved Anthropic request fields cannot be expressed in {shape} shape"
+        ));
     }
     Ok(())
 }

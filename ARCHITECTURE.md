@@ -674,6 +674,32 @@ impl HealthView for HealthState { /* the concrete tracker */ }
 `vibe-router-server` wires the concrete registry and `HealthState` into
 the routing driver at startup.
 
+### Translation fidelity contract
+
+The canonical body is OpenAI-shaped; Anthropic detail with no
+canonical spelling rides `_vibe_*` extensions (crate-root docs in
+`vibe-router-translate`) and is stripped before an OpenAI-shaped
+upstream sees the body. Unenumerated Anthropic top-level fields
+bag into `_vibe_anthropic_fields`, restore only toward an
+Anthropic upstream, and mark the request
+require-anthropic-format (as do non-standard `thinking` types);
+guardrails scan/redact the bag like other client text. Shared
+validation (`validate_canonical_tool_choice`,
+`reject_inexpressible`) makes inexpressible requests loud
+`Err`/400 — required/named `tool_choice` without declared
+tools, non-function/duplicate tools, non-object schemas,
+non-text `modalities`, `audio`, `prediction`, non-default
+`verbosity`, `safety_identifier`, `prompt_cache_key`, non-`auto`
+`service_tier` toward native shapes — so combos fail over
+instead of serving a mutilated request. The one declared known
+loss is `cache_control`/`strict` toward Gemini/Ollama (dropped,
+never blocking Claude Code failover). Anthropic
+`max_tokens: 0` pre-warm is deferred: it marks
+require-anthropic-format and the Anthropic converter refuses it
+loudly. `tests/conformance.rs` in the translate crate is the
+table-driven fixture suite pinning outcomes per shape, the
+no-`_vibe_`-leak invariant, and the known-loss declarations.
+
 ---
 
 ## Part 5 — MVP boundary

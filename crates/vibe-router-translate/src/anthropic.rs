@@ -106,6 +106,17 @@ pub struct AnthropicStreamState {
     container: Option<Value>,
     server_tool_use: Option<Value>,
     cache_creation_breakdown: Option<Value>,
+    /// Anthropic usage extras (`service_tier` / `inference_geo`)
+    /// preserved from the canonical stream for the terminal
+    /// `message_delta` usage.
+    usage_service_tier: Option<Value>,
+    usage_inference_geo: Option<Value>,
+    /// The request's stop sequences, for tail-match reporting
+    /// parity with the JSON response path.
+    requested_stops: Vec<String>,
+    /// Bounded tail of streamed text (enough to test
+    /// `ends_with` against the longest requested stop).
+    text_tail: String,
     /// True once an error event has been emitted for this stream.
     pub errored: bool,
 }
@@ -179,7 +190,44 @@ impl AnthropicStreamState {
             container: None,
             server_tool_use: None,
             cache_creation_breakdown: None,
+            usage_service_tier: None,
+            usage_inference_geo: None,
+            requested_stops: Vec::new(),
+            text_tail: String::new(),
             errored: false,
+        }
+    }
+
+    /// As [`AnthropicStreamState::new`], with the request's stop
+    /// sequences: when the stream finishes `stop` and the text
+    /// tail ends with a requested stop string, the terminal
+    /// `message_delta` reports `stop_reason: "stop_sequence"`
+    /// with that string — the same evidence rule as the JSON
+    /// response path (`openai_to_anthropic_response_with_stops`).
+    pub fn with_stops(model: impl Into<String>, requested_stops: Vec<String>) -> Self {
+        let mut state = Self::new(model);
+        state.requested_stops = requested_stops;
+        state
+    }
+
+    fn note_text(&mut self, text: &str) {
+        if self.requested_stops.is_empty() {
+            return;
+        }
+        self.text_tail.push_str(text);
+        // Keep only enough tail to test every requested stop.
+        let keep = self
+            .requested_stops
+            .iter()
+            .map(|s| s.len())
+            .max()
+            .unwrap_or(0);
+        if self.text_tail.len() > keep {
+            let mut cut = self.text_tail.len() - keep;
+            while cut < self.text_tail.len() && !self.text_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text_tail.drain(..cut);
         }
     }
 
@@ -276,11 +324,75 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         }
     }
     // Anthropic `metadata` is `{user_id}`; OpenAI `metadata` is a
-    // string map. Forward only the shape both sides accept.
-    if let Some(metadata) = anthropic.get("metadata").and_then(Value::as_object) {
-        if metadata.values().all(Value::is_string) && !metadata.is_empty() {
+    // string map. Forward only the shape both sides accept; any
+    // other non-null shape is preserved in the unknown-field bag
+    // below instead of vanishing.
+    let mut anthropic_fields = serde_json::Map::new();
+    match anthropic.get("metadata") {
+        Some(Value::Object(metadata))
+            if metadata.values().all(Value::is_string) && !metadata.is_empty() =>
+        {
             openai_req["metadata"] = Value::Object(metadata.clone());
         }
+        Some(value) if !value.is_null() && !value.as_object().is_some_and(|map| map.is_empty()) => {
+            anthropic_fields.insert("metadata".to_string(), value.clone());
+        }
+        _ => {}
+    }
+    // Unenumerated top-level fields (`cache_control`,
+    // `inference_geo`, `speed`, `diagnostics`, `fallbacks`, and
+    // whatever Anthropic adds next) have no canonical spelling:
+    // bag them verbatim for restoration toward an Anthropic
+    // upstream and mark the request require-anthropic-format, so
+    // they are never silently dropped toward another shape.
+    // Client-supplied `_vibe_*` keys are router-internal and are
+    // never bagged (a forged marker must not round-trip).
+    const KNOWN_FIELDS: &[&str] = &[
+        "model",
+        "messages",
+        "system",
+        "stream",
+        "temperature",
+        "top_p",
+        "top_k",
+        "max_tokens",
+        "stop_sequences",
+        "metadata",
+        "service_tier",
+        "container",
+        "mcp_servers",
+        "context_management",
+        "thinking",
+        "output_config",
+        "tools",
+        "tool_choice",
+    ];
+    if let Some(obj) = anthropic.as_object() {
+        for (field, value) in obj {
+            // Empty containers carry no feature to degrade.
+            let empty_container = value.as_array().is_some_and(|items| items.is_empty())
+                || value.as_object().is_some_and(|map| map.is_empty());
+            if !KNOWN_FIELDS.contains(&field.as_str())
+                && !field.starts_with("_vibe_")
+                && !value.is_null()
+                && !empty_container
+            {
+                anthropic_fields.insert(field.clone(), value.clone());
+            }
+        }
+    }
+    if !anthropic_fields.is_empty() {
+        openai_req["_vibe_anthropic_fields"] = Value::Object(anthropic_fields);
+        require_anthropic_format = true;
+    }
+    // `max_tokens: 0` is Anthropic's cache pre-warm spelling.
+    // Deferred (documented): no upstream shape here can express
+    // a zero-output pre-warm end-to-end yet, so mark it
+    // require-anthropic-format and let the Anthropic converter
+    // refuse loudly (failover) instead of forwarding a `0` an
+    // OpenAI-shaped upstream would reinterpret.
+    if anthropic.get("max_tokens").and_then(Value::as_u64) == Some(0) {
+        require_anthropic_format = true;
     }
 
     // Anthropic-only request fields with no OpenAI shape ride the
@@ -308,8 +420,23 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     // mapped to `reasoning_effort` for OpenAI-shaped ones. Dropping
     // it (the old behaviour) silently turned extended thinking off.
     let mut adaptive_thinking = false;
-    if let Some(thinking) = anthropic.get("thinking") {
-        if thinking.is_object() {
+    if let Some(thinking) = anthropic.get("thinking").filter(|v| !v.is_null()) {
+        if !thinking.is_object() {
+            return Err("`thinking` must be an object".to_string());
+        }
+        {
+            // Non-standard thinking types (`between_tools`,
+            // `compaction`, and future spellings) have no
+            // canonical effort mapping: preserved verbatim in
+            // `_vibe_thinking`, and the request requires an
+            // Anthropic-format candidate rather than degrading
+            // to a default-effort request elsewhere.
+            if !matches!(
+                thinking.get("type").and_then(Value::as_str),
+                Some("enabled" | "disabled" | "adaptive")
+            ) {
+                require_anthropic_format = true;
+            }
             openai_req["_vibe_thinking"] = thinking.clone();
             match thinking.get("type").and_then(Value::as_str) {
                 Some("enabled") => {
@@ -338,8 +465,11 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     }
     // `output_config`: preserved verbatim; its structured-output
     // format and effort map onto the OpenAI shapes.
-    if let Some(output_config) = anthropic.get("output_config") {
-        if output_config.is_object() {
+    if let Some(output_config) = anthropic.get("output_config").filter(|v| !v.is_null()) {
+        if !output_config.is_object() {
+            return Err("`output_config` must be an object".to_string());
+        }
+        {
             openai_req["_vibe_output_config"] = output_config.clone();
             if let Some(format) = output_config.get("format") {
                 if format.get("type").and_then(Value::as_str) == Some("json_schema") {
@@ -366,19 +496,27 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         }
     }
 
-    if let Some(tools) = anthropic.get("tools").and_then(Value::as_array) {
+    let mut declared_tools: Vec<String> = Vec::new();
+    if let Some(tools) = anthropic.get("tools").filter(|v| !v.is_null()) {
+        let tools = tools
+            .as_array()
+            .ok_or_else(|| "`tools` must be an array".to_string())?;
         let mut openai_tools = Vec::new();
         for t in tools {
             let name = t.get("name").and_then(Value::as_str).unwrap_or_default();
             if name.is_empty() {
-                continue;
+                return Err("tool without a `name` in Anthropic request".to_string());
             }
+            if declared_tools.iter().any(|n| n == name) {
+                return Err(format!("duplicate tool name `{name}` in Anthropic request"));
+            }
+            declared_tools.push(name.to_string());
             let desc = t
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let mut schema = t.get("input_schema").cloned().unwrap_or(json!({}));
-            ensure_object_schema(&mut schema);
+            ensure_object_schema(&mut schema).map_err(|e| format!("tool `{name}`: {e}"))?;
             let mut function = json!({"name": name, "description": desc, "parameters": schema});
             if let Some(strict) = t.get("strict").and_then(Value::as_bool) {
                 function["strict"] = json!(strict);
@@ -416,10 +554,37 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         openai_req["_vibe_require_anthropic_format"] = json!(true);
     }
 
-    if let Some(choice) = anthropic.get("tool_choice") {
-        if let Some(mapped) = translate_tool_choice(choice) {
-            openai_req["tool_choice"] = mapped;
+    if let Some(choice) = anthropic.get("tool_choice").filter(|v| !v.is_null()) {
+        // Shared validation: `any`/named with no declared tools,
+        // a named choice for an undeclared tool, and unknown
+        // choice types are loud errors, never a silent `auto`.
+        let mapped = translate_tool_choice(choice).ok_or_else(|| {
+            "`tool_choice` must be an object with `type` one of \
+             `auto`/`any`/`tool`/`none` (`tool` requires a `name`)"
+                .to_string()
+        })?;
+        match &mapped {
+            Value::String(kind) if kind == "required" && declared_tools.is_empty() => {
+                return Err(
+                    "`tool_choice: any` without declared tools cannot be honoured".to_string(),
+                );
+            }
+            Value::Object(_) => {
+                let name = mapped
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !declared_tools.iter().any(|n| n == name) {
+                    return Err(format!(
+                        "`tool_choice` names undeclared tool `{name}`; \
+                         a named choice is never silently downgraded to `auto`"
+                    ));
+                }
+            }
+            _ => {}
         }
+        openai_req["tool_choice"] = mapped;
         // `disable_parallel_tool_use` is Anthropic's spelling of
         // OpenAI's `parallel_tool_calls: false`.
         if let Some(disable) = choice
@@ -454,7 +619,10 @@ fn tool_needs_preservation(tool: &Value) -> bool {
 /// Make a tool parameter schema an object schema: Anthropic and
 /// OpenAI both require `type: "object"` at the top level, and a
 /// schema that merely omits it (common in the wild) 400s otherwise.
-pub(crate) fn ensure_object_schema(schema: &mut Value) {
+/// A schema that is not a JSON object at all (string, array,
+/// number, …) is a loud `Err`: substituting an empty object
+/// schema would silently widen the tool's inputs to anything.
+pub(crate) fn ensure_object_schema(schema: &mut Value) -> Result<(), String> {
     match schema {
         Value::Object(map) => {
             match map.get("type").and_then(Value::as_str) {
@@ -474,10 +642,19 @@ pub(crate) fn ensure_object_schema(schema: &mut Value) {
                     });
                 }
             }
+            Ok(())
         }
-        _ => {
-            *schema = json!({"type": "object", "properties": {}});
-        }
+        other => Err(format!(
+            "tool parameter schema must be a JSON object, not {}",
+            match other {
+                Value::Null => "null",
+                Value::Bool(_) => "a boolean",
+                Value::Number(_) => "a number",
+                Value::String(_) => "a string",
+                Value::Array(_) => "an array",
+                Value::Object(_) => unreachable!(),
+            }
+        )),
     }
 }
 
@@ -1343,6 +1520,14 @@ pub fn openai_to_anthropic_response_with_stops(
     if let Some(server_tool_use) = usage_src.and_then(|u| u.get("server_tool_use")) {
         usage["server_tool_use"] = server_tool_use.clone();
     }
+    // Anthropic usage extras carried through canonical form.
+    for field in ["service_tier", "inference_geo"] {
+        if let Some(value) = usage_src.and_then(|u| u.get(field)) {
+            if !value.is_null() {
+                usage[field] = value.clone();
+            }
+        }
+    }
 
     let mut response = json!({
         "id": if id.starts_with("msg_") { id.to_string() } else { format!("msg_{id}") },
@@ -1387,6 +1572,8 @@ pub fn anthropic_response_to_stream_events(message: &Value) -> Vec<String> {
         "cache_creation_input_tokens",
         "cache_creation",
         "server_tool_use",
+        "service_tier",
+        "inference_geo",
     ] {
         if let Some(value) = usage.get(field) {
             start_usage[field] = value.clone();
@@ -1630,6 +1817,12 @@ pub fn openai_chunk_to_anthropic_events(
         if let Some(v) = u.get("cache_creation") {
             state.cache_creation_breakdown = Some(v.clone());
         }
+        if let Some(v) = u.get("service_tier").filter(|v| !v.is_null()) {
+            state.usage_service_tier = Some(v.clone());
+        }
+        if let Some(v) = u.get("inference_geo").filter(|v| !v.is_null()) {
+            state.usage_inference_geo = Some(v.clone());
+        }
     }
     if let Some(container) = parsed.get("_vibe_container") {
         state.container = Some(container.clone());
@@ -1845,6 +2038,7 @@ pub fn openai_chunk_to_anthropic_events(
         .map(str::to_string);
     for text in [content_text, refusal_text].into_iter().flatten() {
         if !text.is_empty() {
+            state.note_text(&text);
             flush_pending_tools(state, &mut out);
             let idx = ensure_text_block(state, &mut out);
             // Estimate output tokens at ~4 chars/token (the same rule the
@@ -2378,6 +2572,25 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     state.finish_pending = false;
     flush_pending_tools(state, out);
     close_open_block(state, out);
+    // Stop-sequence tail-match parity with the JSON path: a
+    // plain `end_turn` finish whose streamed text ends with a
+    // requested stop string reports `stop_sequence`. Length,
+    // refusal, pause, and tool finishes keep their precedence.
+    if state.stop_sequence.is_none()
+        && state.stop_reason == "end_turn"
+        && !state.saw_tool_calls
+        && !state.requested_stops.is_empty()
+    {
+        state.stop_sequence = state
+            .requested_stops
+            .iter()
+            .filter(|s| !s.is_empty() && state.text_tail.ends_with(s.as_str()))
+            .max_by_key(|s| s.len())
+            .cloned();
+        if state.stop_sequence.is_some() {
+            state.stop_reason = "stop_sequence".to_string();
+        }
+    }
     let stop_reason = if state.saw_tool_calls && state.stop_reason == "end_turn" {
         "tool_use"
     } else {
@@ -2406,6 +2619,12 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     }
     if let Some(server_tool_use) = &state.server_tool_use {
         usage["server_tool_use"] = server_tool_use.clone();
+    }
+    if let Some(service_tier) = &state.usage_service_tier {
+        usage["service_tier"] = service_tier.clone();
+    }
+    if let Some(inference_geo) = &state.usage_inference_geo {
+        usage["inference_geo"] = inference_geo.clone();
     }
     let mut delta = json!({"stop_reason": stop_reason, "stop_sequence": state.stop_sequence});
     if let Some(container) = &state.container {

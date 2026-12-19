@@ -28,9 +28,10 @@ use crate::anthropic::{
     reasoning_text, MAX_TOOL_CALLS_PER_STREAM, MAX_TOOL_ID_BYTES, MAX_TOOL_NAME_BYTES,
 };
 use crate::common::{
-    content_text, effort_to_budget, explicit_reasoning_effort, history_tool_input,
-    now_unix_seconds, openai_chunk, openai_error_payload, openai_usage_chunk, parse_data_uri,
-    reject_inexpressible, stop_sequences, synthesized_id,
+    content_text, declared_tool_names, effort_to_budget, explicit_reasoning_effort,
+    history_tool_input, now_unix_seconds, openai_chunk, openai_error_payload, openai_usage_chunk,
+    parse_data_uri, reject_inexpressible, stop_sequences, synthesized_id,
+    validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to a Gemini
@@ -39,6 +40,7 @@ use crate::common::{
 /// `vibe_router_core::gemini_effective_url`).
 pub fn openai_to_gemini_request(openai: &Value) -> Result<Value, String> {
     reject_inexpressible(openai, "Gemini")?;
+    validate_canonical_tool_choice(openai)?;
 
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
@@ -46,6 +48,7 @@ pub fn openai_to_gemini_request(openai: &Value) -> Result<Value, String> {
     // Gemini `functionResponse` is named, and the name is only
     // knowable from the call it answers.
     let mut tool_names: HashMap<String, String> = HashMap::new();
+    let mut responded_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut function_call_counts: HashMap<String, usize> = HashMap::new();
     let mut function_result_counts: HashMap<String, usize> = HashMap::new();
 
@@ -74,6 +77,7 @@ pub fn openai_to_gemini_request(openai: &Value) -> Result<Value, String> {
                         msg,
                         role,
                         &tool_names,
+                        &mut responded_ids,
                         &mut function_result_counts,
                     )?;
                     contents.push(json!({"role": "user", "parts": [part]}));
@@ -111,7 +115,7 @@ pub fn openai_to_gemini_request(openai: &Value) -> Result<Value, String> {
     if let Some(tools) = tools {
         req["tools"] = tools;
     }
-    if let Some(config) = tool_config(openai, has_tools)? {
+    if let Some(config) = tool_config(openai, has_tools, &declared_tool_names(openai))? {
         req["toolConfig"] = config;
     }
     let generation = generation_config(openai)?;
@@ -361,6 +365,14 @@ fn assistant_parts(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
+                // A duplicate id makes the call/result pairing
+                // ambiguous; Gemini functionResponse ids must be
+                // unique per call.
+                if tool_names.contains_key(id) {
+                    return Err(format!(
+                        "duplicate tool_call_id `{id}` cannot be expressed in Gemini shape"
+                    ));
+                }
                 function_call["id"] = json!(id);
                 tool_names.insert(id.to_string(), name.to_string());
             }
@@ -413,6 +425,7 @@ fn function_response_part(
     msg: &Value,
     role: &str,
     tool_names: &HashMap<String, String>,
+    responded_ids: &mut std::collections::HashSet<String>,
     function_result_counts: &mut HashMap<String, usize>,
 ) -> Result<Value, String> {
     let id = if role == "function" {
@@ -433,6 +446,11 @@ fn function_response_part(
              in Gemini shape (the function name comes from the assistant call)"
         ));
     };
+    if !responded_ids.insert(id.clone()) {
+        return Err(format!(
+            "duplicate tool result for tool_call_id `{id}` cannot be expressed in Gemini shape"
+        ));
+    }
     let value = tool_result_value(msg.get("content"))?;
     let is_error = msg.get("_vibe_is_error").and_then(Value::as_bool) == Some(true)
         || msg.get("is_error").and_then(Value::as_bool) == Some(true);
@@ -503,6 +521,14 @@ fn gemini_tools(openai: &Value) -> Result<Option<Value>, String> {
         if name.is_empty() {
             return Err("tool without a function name cannot be expressed in Gemini shape".into());
         }
+        if declarations
+            .iter()
+            .any(|d: &Value| d.get("name").and_then(Value::as_str) == Some(name))
+        {
+            return Err(format!(
+                "duplicate tool name `{name}` cannot be expressed in Gemini shape"
+            ));
+        }
         let mut declaration = json!({"name": name});
         if let Some(description) = function.get("description").and_then(Value::as_str) {
             if !description.is_empty() {
@@ -511,6 +537,12 @@ fn gemini_tools(openai: &Value) -> Result<Option<Value>, String> {
         }
         if let Some(parameters) = function.get("parameters") {
             if !parameters.is_null() {
+                if !parameters.is_object() {
+                    return Err(format!(
+                        "tool `{name}`: parameter schema must be a JSON object \
+                         in Gemini shape"
+                    ));
+                }
                 declaration["parametersJsonSchema"] = parameters.clone();
             }
         }
@@ -523,7 +555,11 @@ fn gemini_tools(openai: &Value) -> Result<Option<Value>, String> {
     }
 }
 
-fn tool_config(openai: &Value, has_tools: bool) -> Result<Option<Value>, String> {
+fn tool_config(
+    openai: &Value,
+    has_tools: bool,
+    declared: &[String],
+) -> Result<Option<Value>, String> {
     if openai.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) && has_tools {
         return Err("`parallel_tool_calls: false` cannot be expressed in Gemini shape".to_string());
     }
@@ -556,23 +592,36 @@ fn tool_config(openai: &Value, has_tools: bool) -> Result<Option<Value>, String>
         };
     }
     match choice.get("type").and_then(Value::as_str).unwrap_or("") {
-        "function" => {
+        "function" | "custom" | "tool" => {
             let name = choice
                 .get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
+                .or_else(|| choice.get("name").and_then(Value::as_str))
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     "named `tool_choice` without a function name cannot be expressed \
                      in Gemini shape"
                         .to_string()
                 })?;
-            if !has_tools {
-                return Err("named `tool_choice` without tools cannot be expressed \
-                     in Gemini shape"
-                    .to_string());
+            if !has_tools || !declared.iter().any(|n| n == name) {
+                return Err(format!(
+                    "`tool_choice` names undeclared tool `{name}`; a named choice \
+                     is never silently downgraded to AUTO in Gemini shape"
+                ));
             }
             Ok(Some(config("ANY", Some(vec![name.to_string()]))))
+        }
+        "auto" => Ok(has_tools.then(|| config("AUTO", None))),
+        "none" => Ok(has_tools.then(|| config("NONE", None))),
+        "required" | "any" => {
+            if has_tools {
+                Ok(Some(config("ANY", None)))
+            } else {
+                Err("`tool_choice: required` without tools cannot be expressed \
+                     in Gemini shape"
+                    .to_string())
+            }
         }
         "allowed_tools" => {
             let mode = match choice.get("mode").and_then(Value::as_str).unwrap_or("auto") {
@@ -601,6 +650,14 @@ fn tool_config(openai: &Value, has_tools: bool) -> Result<Option<Value>, String>
                      expressed in Gemini shape"
                         .to_string(),
                 );
+            }
+            for name in &allowed {
+                if !declared.iter().any(|n| n == name) {
+                    return Err(format!(
+                        "`tool_choice: allowed_tools` names undeclared tool `{name}` \
+                         in Gemini shape"
+                    ));
+                }
             }
             Ok(Some(config(mode, Some(allowed))))
         }
@@ -725,7 +782,8 @@ fn usage_from_metadata(metadata: Option<&Value>) -> Value {
             .unwrap_or(0)
     };
     let prompt = get("promptTokenCount");
-    let completion = get("candidatesTokenCount").saturating_add(get("thoughtsTokenCount"));
+    let thoughts = get("thoughtsTokenCount");
+    let completion = get("candidatesTokenCount").saturating_add(thoughts);
     let total = metadata
         .and_then(|m| m.get("totalTokenCount"))
         .and_then(Value::as_u64)
@@ -739,6 +797,9 @@ fn usage_from_metadata(metadata: Option<&Value>) -> Value {
     if cached > 0 {
         usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
         usage["cache_read_input_tokens"] = json!(cached);
+    }
+    if thoughts > 0 {
+        usage["completion_tokens_details"] = json!({"reasoning_tokens": thoughts});
     }
     usage
 }

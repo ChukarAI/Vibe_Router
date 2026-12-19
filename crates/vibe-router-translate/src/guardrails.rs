@@ -256,6 +256,13 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
             scan_value(defs, cfg, true, &mut stats);
         }
     }
+    // Preserved unknown Anthropic top-level fields are
+    // client-supplied text with no canonical copy: scan them
+    // once (both scanners), or the bag would smuggle PII past
+    // guardrails to an Anthropic upstream.
+    if let Some(fields) = body.get("_vibe_anthropic_fields") {
+        scan_value(fields, cfg, true, &mut stats);
+    }
     stats.blocked = (cfg.pii_action == PiiAction::Block && stats.pii_total() > 0)
         || (cfg.injection_action == InjectionAction::Block && stats.injection > 0);
     if !stats.blocked && cfg.scan_pii && cfg.pii_action == PiiAction::Redact {
@@ -267,7 +274,7 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
             if let Some(blocks) = body.get_mut("_vibe_system_blocks") {
                 redact_value(blocks, cfg);
             }
-            for field in ["tools", "functions"] {
+            for field in ["tools", "functions", "_vibe_anthropic_fields"] {
                 if let Some(defs) = body.get_mut(field) {
                     redact_value(defs, cfg);
                 }

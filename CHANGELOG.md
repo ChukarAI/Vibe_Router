@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **Translation fidelity fixes** (wave 32 batch D): unenumerated
+  Anthropic top-level fields (`cache_control`, `inference_geo`,
+  `speed`, `diagnostics`, `fallbacks`, …) are preserved in a
+  `_vibe_anthropic_fields` bag, restored toward Anthropic
+  upstreams, and mark the request require-anthropic-format (as
+  do non-standard `thinking` types `between_tools`/`compaction`);
+  guardrails scan/redact the bag. Shared `tool_choice`
+  validation on every surface: `required`/`any`/named with no
+  declared tools, or naming an undeclared tool, is a loud
+  error/400, never silent `auto` (Gemini named/`allowed_tools`
+  validated against declarations; Anthropic upstream rejects
+  non-function tools like Gemini/Ollama). `reject_inexpressible`
+  now covers non-text `modalities`, output `audio`,
+  `prediction`, non-default `verbosity`, `safety_identifier`,
+  `prompt_cache_key`, and non-`auto` `service_tier` toward
+  Anthropic/Gemini/Ollama (loud failover). Declared known loss:
+  `cache_control`/`strict` toward Gemini/Ollama are dropped, not
+  rejected, so Claude Code failover is not blocked. Usage
+  extras: Anthropic `service_tier`/`inference_geo` reach
+  Anthropic clients (JSON + stream), Gemini
+  `thoughtsTokenCount` reports as
+  `completion_tokens_details.reasoning_tokens`, Responses usage
+  gains `input_tokens_details.cache_write_tokens`. Also:
+  non-object tool schemas error instead of empty substitution,
+  duplicate tool names rejected (Anthropic ingress + native
+  shapes), duplicate Gemini `tool_call_id` errors,
+  `tool_result` content keeps its block array when a cache
+  breakpoint is present, and Anthropic streams report a
+  tail-matched `stop_sequence` like the JSON path. New
+  table-driven conformance suite
+  (`crates/vibe-router-translate/tests/conformance.rs`) pins
+  outcomes per shape with known-loss declarations. Deferred:
+  Anthropic `max_tokens: 0` cache pre-warm refuses loudly
+  (not expressible end-to-end yet).
+
 - **Per-API-key fairness caps + deferred audit fixes** (wave 32
   batch C): `[limits.per_api_key]` applies uniform caps to each
   configured client key individually —
