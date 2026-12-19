@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- **Docs/intro accuracy pass** (wave 41 batch C). README and
+  ARCHITECTURE binary/RSS figures synced to the current build
+  (12,704,280 bytes = 12.70 MB / 12.12 MiB, wave 41 batch B;
+  sampler recount: 1328 live one-minute samples,
+  2026-12-18T15:05Z–2026-12-19T15:03Z, mean 13.84 MiB,
+  median 13.49 MiB, range 7.6–20.6 MiB, assignment 200 on
+  1328/1328 live rows, 11 further pid-0 rows); ARCHITECTURE
+  operational list gains the persisted-rate price-ceiling
+  qualifier, `/v1/models` query filters, and streaming
+  `usage.cost`; introduction brief/demo numbers corrected to
+  the live recount (56 entries, 18 with stated tier/quality,
+  39 with a latency figure — feed-dependent; recorded totals
+  5 succeeded / 149 requests), 1690 tests, 41 launch waves,
+  and demo beats for the persisted-rate ceiling, models
+  filters, and streaming cost. No code or behavior change.
+
 - **Streaming `usage.cost` + `/v1/models` query filters**
   (wave 41 batch B). OpenAI chat streams now carry the recorded
   cost: a terminal usage-bearing chunk is held until
