@@ -6,6 +6,35 @@ such change is called out below.
 
 ## Unreleased
 
+- **Route explanation surface** (wave 32 batch B): the routing
+  driver fills a `RouteExplanation` sink progressively on every
+  return (success, client error, terminal failure, and the
+  missing-model / unknown-model / empty-combo / capability-gate /
+  budget-gate early returns): combo, chain length, served
+  candidate, `fell_back_past` (semantics unchanged), failover
+  transitions, and a chronological attempt trail capped at 32
+  entries (`truncated` flag; counts exact) with outcome codes
+  (`served`, `failed`, `client_error`, `blocked_cooldown`,
+  `blocked_rate_limited`, `demoted_capability`, `skipped_budget`,
+  `skipped_capability`, `malformed`, `format_mismatch`,
+  `budget_blocked`, `not_tried_attempt_cap`, `not_tried_deadline`),
+  honest statuses, contacted flags, verdicts, classifier-stated
+  cooldowns, per-candidate blocked-for times, and contacted
+  sends (retries included). Codes/statuses/counts only — no
+  detail strings, URLs, or key data. Storage gains
+  `UsageRecord.route_explanation` (byte-capped `{"v":1,...}`
+  JSON) in a nullable `usage`-only column via the additive
+  schema v3→v4 migration (old rows null, rollup untouched).
+  Every route call site passes the sink, including the
+  early-commit task; failed rows book real failovers.
+  `GET /api/usage/recent` rows gain `route` (object|null),
+  `error_code`, and `cached`. Responses carry
+  `x-vibe-router-failovers` / `x-vibe-router-served-model`
+  (plus `x-vr-` aliases) on success, stream, cache hit
+  (`cache`), and routed error (served-model absent); absent on
+  early-committed streams and pre-routing rejections. The
+  dashboard usage log shows a failovers badge and an
+  expandable attempt trail (en/fa, `textContent` only).
 - **Prometheus metrics** (wave 32 batch A): `GET /api/metrics`
   serves hand-rolled Prometheus text exposition
   (`text/plain; version=0.0.4`, zero new dependencies) from

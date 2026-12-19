@@ -15,6 +15,14 @@ Deployment notes:
   editing providers, pricing rates, and anything else that can
   tamper with spend accounting and the daily-budget gate. Treat an
   inference key as an admin credential until `admin_keys` is set.
+- Route explanations (the `usage.route_explanation` trail,
+  `GET /api/usage/recent` `route`, dashboard attempt trail, and
+  the failovers/served-model headers) carry outcome codes,
+  statuses, and counts only — never upstream error detail
+  strings, URLs, or credential material — so a provider error
+  body echoing a key or internal URL cannot leak into stored
+  usage rows or the dashboard through them. Candidate/combo
+  names are operator-configured identifiers and do appear.
 - Never commit `vibe-router.toml` with literal keys — it is git-ignored;
   prefer `env:` secret references.
 - The Cloudflare Worker relay requires a `RELAY_SECRET` Worker secret;

@@ -235,6 +235,33 @@ const I18N_EN = {
   th_tokens_pc: "Tokens (Prompt / Comp)",
   th_latency: "Latency",
   no_requests: "No requests recorded yet.",
+  failovers_badge: "{n} failovers",
+  cached_badge: "cached",
+  route_show: "Route",
+  route_hide: "Hide route",
+  route_chain_len: "chain of {n}",
+  route_combo: "combo {name}",
+  route_served: "served {model}",
+  route_truncated: "trail truncated",
+  route_status: "status {n}",
+  route_sends: "{n} sends",
+  route_blocked_for: "blocked {n} ms",
+  route_cooldown: "cooldown {n} ms",
+  route_verdict: "verdict {v}",
+  route_not_contacted: "not contacted",
+  outcome_served: "served",
+  outcome_failed: "failed",
+  outcome_client_error: "client error",
+  outcome_blocked_cooldown: "blocked (cooldown)",
+  outcome_blocked_rate_limited: "blocked (rate limited)",
+  outcome_demoted_capability: "demoted (capability)",
+  outcome_skipped_budget: "skipped (budget)",
+  outcome_skipped_capability: "skipped (capability)",
+  outcome_malformed: "malformed member",
+  outcome_format_mismatch: "format mismatch",
+  outcome_budget_blocked: "budget blocked",
+  outcome_not_tried_attempt_cap: "not tried (attempt cap)",
+  outcome_not_tried_deadline: "not tried (deadline)",
   locked: "Locked",
   unlocked: "Unlocked",
   auth_required_error: "Authentication required — enter the admin API key.",
@@ -616,6 +643,33 @@ const I18N_FA = {
   th_tokens_pc: "توکن (پرامپت / پاسخ)",
   th_latency: "تأخیر",
   no_requests: "هنوز درخواستی ثبت نشده است.",
+  failovers_badge: "{n} جایگزینی",
+  cached_badge: "کش",
+  route_show: "مسیر",
+  route_hide: "بستن مسیر",
+  route_chain_len: "زنجیره {n}تایی",
+  route_combo: "کومبو {name}",
+  route_served: "ارائه‌شده {model}",
+  route_truncated: "رد مسیر کوتاه شده",
+  route_status: "وضعیت {n}",
+  route_sends: "{n} ارسال",
+  route_blocked_for: "مسدود {n} میلی‌ثانیه",
+  route_cooldown: "سردشدن {n} میلی‌ثانیه",
+  route_verdict: "حکم {v}",
+  route_not_contacted: "تماس گرفته نشد",
+  outcome_served: "ارائه شد",
+  outcome_failed: "ناموفق",
+  outcome_client_error: "خطای کلاینت",
+  outcome_blocked_cooldown: "مسدود (سردشدن)",
+  outcome_blocked_rate_limited: "مسدود (محدودیت نرخ)",
+  outcome_demoted_capability: "تنزل‌یافته (قابلیت)",
+  outcome_skipped_budget: "ردشده (بودجه)",
+  outcome_skipped_capability: "ردشده (قابلیت)",
+  outcome_malformed: "عضو نامعتبر",
+  outcome_format_mismatch: "ناسازگاری قالب",
+  outcome_budget_blocked: "مسدود با بودجه",
+  outcome_not_tried_attempt_cap: "آزموده نشد (سقف تلاش)",
+  outcome_not_tried_deadline: "آزموده نشد (مهلت)",
   locked: "قفل است",
   unlocked: "باز شد",
   auth_required_error: "احراز هویت لازم است — کلید API مدیر را وارد کنید.",
@@ -2729,11 +2783,98 @@ async function loadUsage() {
       const tr = el("tr");
       tr.appendChild(td("mono muted font-xs", fmtTime(r.ts_ms)));
       tr.appendChild(td("mono font-bold", r.requested_model));
-      tr.appendChild(td("mono muted font-xs", `${r.provider || "—"} / ${r.served_model || "—"}`));
-      tr.appendChild(td("", badge(r.status, r.status < 300 ? "ok" : "err")));
+      const servedCell = td(
+        "mono muted font-xs",
+        `${r.provider || "—"} / ${r.served_model || "—"}`
+      );
+      // Failovers badge + expandable route trail. Every value
+      // renders via textContent (el/td/badge): candidate and
+      // combo names are operator/upstream strings, never HTML.
+      const route = r.route && Array.isArray(r.route.attempts) ? r.route : null;
+      let trailRow = null;
+      if (r.failovers > 0 || route) {
+        const meta = el("div", "route-meta");
+        if (r.failovers > 0) {
+          meta.appendChild(badge(t("failovers_badge", { n: r.failovers }), "warn"));
+        }
+        if (r.cached) meta.appendChild(badge(t("cached_badge"), "ok"));
+        if (route && route.attempts.length > 0) {
+          const toggle = el("button", "route-toggle", t("route_show"));
+          toggle.type = "button";
+          toggle.setAttribute("aria-expanded", "false");
+          toggle.addEventListener("click", () => {
+            if (!trailRow) return;
+            trailRow.hidden = !trailRow.hidden;
+            toggle.setAttribute("aria-expanded", String(!trailRow.hidden));
+            toggle.textContent = t(trailRow.hidden ? "route_show" : "route_hide");
+          });
+          meta.appendChild(toggle);
+        }
+        if (meta.childNodes.length > 0) servedCell.appendChild(meta);
+      }
+      tr.appendChild(servedCell);
+      const statusCell = td("", badge(r.status, r.status < 300 ? "ok" : "err"));
+      if (r.error_code) {
+        statusCell.appendChild(el("div", "muted font-xs mono", r.error_code));
+      }
+      tr.appendChild(statusCell);
       tr.appendChild(tokenCell);
       tr.appendChild(td("mono right muted font-xs", `${r.latency_ms} ms`));
       tbody.appendChild(tr);
+
+      if (route && route.attempts.length > 0) {
+        trailRow = el("tr", "route-trail-row");
+        trailRow.hidden = true;
+        const cell = td("route-trail-cell");
+        cell.colSpan = 6;
+        const head = [];
+        if (route.combo) head.push(t("route_combo", { name: route.combo }));
+        if (route.chain_len != null) {
+          head.push(t("route_chain_len", { n: route.chain_len }));
+        }
+        if (route.served) head.push(t("route_served", { model: route.served }));
+        if (route.truncated) head.push(t("route_truncated"));
+        if (head.length > 0) {
+          cell.appendChild(el("div", "muted font-xs", head.join(" · ")));
+        }
+        const list = el("ol", "route-trail");
+        const outcomeKeys = {
+          served: "outcome_served",
+          failed: "outcome_failed",
+          client_error: "outcome_client_error",
+          blocked_cooldown: "outcome_blocked_cooldown",
+          blocked_rate_limited: "outcome_blocked_rate_limited",
+          demoted_capability: "outcome_demoted_capability",
+          skipped_budget: "outcome_skipped_budget",
+          skipped_capability: "outcome_skipped_capability",
+          malformed: "outcome_malformed",
+          format_mismatch: "outcome_format_mismatch",
+          budget_blocked: "outcome_budget_blocked",
+          not_tried_attempt_cap: "outcome_not_tried_attempt_cap",
+          not_tried_deadline: "outcome_not_tried_deadline",
+        };
+        for (const a of route.attempts) {
+          const outcomeKey = outcomeKeys[a.outcome];
+          const parts = [
+            `#${a.index} ${a.candidate}`,
+            outcomeKey ? t(outcomeKey) : a.outcome,
+          ];
+          if (a.status != null) parts.push(t("route_status", { n: a.status }));
+          if (a.sends) parts.push(t("route_sends", { n: a.sends }));
+          if (a.blocked_for_ms != null) {
+            parts.push(t("route_blocked_for", { n: a.blocked_for_ms }));
+          }
+          if (a.cooldown_ms != null) {
+            parts.push(t("route_cooldown", { n: a.cooldown_ms }));
+          }
+          if (a.verdict) parts.push(t("route_verdict", { v: a.verdict }));
+          if (!a.contacted) parts.push(t("route_not_contacted"));
+          list.appendChild(el("li", "mono font-xs", parts.join(" · ")));
+        }
+        cell.appendChild(list);
+        trailRow.appendChild(cell);
+        tbody.appendChild(trailRow);
+      }
     }
   } catch (e) {
     console.error("Failed to load usage:", e);

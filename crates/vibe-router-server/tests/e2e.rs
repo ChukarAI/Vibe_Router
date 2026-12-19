@@ -807,6 +807,250 @@ async fn combo_failover_is_visible_in_the_usage_record() {
     assert_eq!(r.failovers, 1, "one candidate was skipped");
 }
 
+#[tokio::test]
+async fn route_explanation_headers_and_recent_on_failover() {
+    // The upstream error body carries a fake key + URL sentinel:
+    // it must appear nowhere in the explanation surface (headers,
+    // stored JSON, /api/usage/recent) — codes/statuses/counts only.
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"SENTINEL-FAKE-KEY https://upstream.example/secret"}}"#,
+    )
+    .await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-failovers"], "1");
+    assert_eq!(resp.headers()["x-vr-failovers"], "1");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    assert_eq!(resp.headers()["x-vr-served-model"], "good/m");
+    for (name, value) in resp.headers() {
+        assert!(
+            !value.to_str().unwrap_or_default().contains("SENTINEL"),
+            "sentinel in header {name}"
+        );
+    }
+    let _ = resp.text().await.unwrap();
+
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    let stored = rows[0]
+        .record
+        .route_explanation
+        .as_deref()
+        .expect("explanation stored");
+    assert!(!stored.contains("SENTINEL"), "sentinel stored: {stored}");
+    assert!(stored.len() <= vibe_router_storage::MAX_ROUTE_EXPLANATION_BYTES);
+
+    let recent_text = client()
+        .get(format!("{base}/api/usage/recent?limit=5"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !recent_text.contains("SENTINEL"),
+        "sentinel in recent: {recent_text}"
+    );
+    let recent: serde_json::Value = serde_json::from_str(&recent_text).unwrap();
+    let row = &recent[0];
+    assert_eq!(row["failovers"], 1);
+    assert_eq!(row["error_code"], serde_json::Value::Null);
+    assert_eq!(row["cached"], false);
+    let route = &row["route"];
+    assert_eq!(route["v"], 1);
+    assert_eq!(route["combo"], "resilient");
+    assert_eq!(route["chain_len"], 2);
+    assert_eq!(route["served"], "good/m");
+    assert_eq!(route["fell_back_past"], 1);
+    assert_eq!(route["failovers"], 1);
+    assert_eq!(route["truncated"], false);
+    assert_eq!(route["attempts"][0]["candidate"], "bad/m");
+    assert_eq!(route["attempts"][0]["outcome"], "failed");
+    assert_eq!(route["attempts"][0]["status"], 503);
+    assert_eq!(route["attempts"][0]["contacted"], true);
+    assert_eq!(route["attempts"][0]["sends"], 1);
+    assert_eq!(route["attempts"][1]["candidate"], "good/m");
+    assert_eq!(route["attempts"][1]["outcome"], "served");
+    assert_eq!(route["attempts"][1]["status"], 200);
+}
+
+#[tokio::test]
+async fn route_explanation_on_terminal_error_books_real_failovers() {
+    let bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"SENTINEL-FAKE-KEY https://upstream.example/secret"}}"#,
+    )
+    .await;
+    let worse = MockUpstream::json(
+        500,
+        "Internal Server Error",
+        r#"{"error":{"message":"on fire"}}"#,
+    )
+    .await;
+    let (base, state) = spawn_server(&combo_cfg(&worse.url(), &bad.url())).await;
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.headers()["x-vibe-router-failovers"], "1");
+    assert_eq!(resp.headers()["x-vr-failovers"], "1");
+    assert!(
+        resp.headers().get("x-vibe-router-served-model").is_none(),
+        "nothing served: no fabricated served-model"
+    );
+    let _ = resp.text().await.unwrap();
+
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(
+        rows[0].record.failovers, 1,
+        "failed row books real failovers"
+    );
+    let recent_text = client()
+        .get(format!("{base}/api/usage/recent?limit=5"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!recent_text.contains("SENTINEL"), "{recent_text}");
+    let recent: serde_json::Value = serde_json::from_str(&recent_text).unwrap();
+    let row = &recent[0];
+    assert_eq!(row["failovers"], 1);
+    assert_eq!(row["error_code"], "service_unavailable");
+    assert_eq!(row["cached"], false);
+    assert_eq!(row["route"]["served"], serde_json::Value::Null);
+    assert_eq!(row["route"]["fell_back_past"], serde_json::Value::Null);
+    assert_eq!(row["route"]["attempts"][0]["outcome"], "failed");
+    assert_eq!(row["route"]["attempts"][1]["outcome"], "failed");
+    assert_eq!(row["route"]["attempts"][1]["status"], 500);
+}
+
+#[tokio::test]
+async fn route_headers_on_stream_and_cache_hit() {
+    // Stream: failover before first byte, headers present.
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"overloaded"}}"#,
+    )
+    .await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "stream": true, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-failovers"], "1");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert!(
+        rows[0].record.route_explanation.is_some(),
+        "stream row carries the trail"
+    );
+
+    // Cache hit: failovers 0, served-model "cache", route null.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let body = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "cache me"}]
+    });
+    let first = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()["x-vibe-router-failovers"], "0");
+    assert_eq!(first.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = first.text().await.unwrap();
+    let second = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    assert_eq!(second.headers()["x-vibe-router-cache"], "HIT");
+    assert_eq!(second.headers()["x-vibe-router-failovers"], "0");
+    assert_eq!(second.headers()["x-vibe-router-served-model"], "cache");
+    assert_eq!(second.headers()["x-vr-served-model"], "cache");
+    let _ = second.text().await.unwrap();
+    let rows = wait_rows(&state, 2).await;
+    assert!(rows[0].record.cached);
+    assert_eq!(
+        rows[0].record.route_explanation, None,
+        "cache hit has no route trail"
+    );
+    let recent: serde_json::Value = client()
+        .get(format!("{base}/api/usage/recent?limit=5"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent[0]["cached"], true);
+    assert_eq!(recent[0]["route"], serde_json::Value::Null);
+    assert_eq!(recent[0]["error_code"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn early_commit_route_headers_absent_but_row_explained() {
+    // Headers are sent at commit, before routing resolves:
+    // failovers/served-model are honestly absent there, while
+    // the usage row still books the real trail.
+    let bad = MockUpstream::sequence(vec![Reply::DelayedJson {
+        status: 503,
+        body: r#"{"error":{"message":"overloaded"}}"#.into(),
+        header_delay: Duration::from_millis(300),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &bad.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-failovers").is_none());
+    assert!(resp.headers().get("x-vibe-router-served-model").is_none());
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.failovers, 1);
+    let stored = rows[0]
+        .record
+        .route_explanation
+        .as_deref()
+        .expect("early-committed row still explained");
+    assert!(stored.contains(r#""served":"good/m""#), "{stored}");
+}
+
 // ---------------------------------------------------------------- dashboard API
 
 #[tokio::test]

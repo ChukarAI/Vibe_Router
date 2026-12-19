@@ -447,6 +447,23 @@ assignment payload as `GET /v1/assignment` on the admin surface (admin
 auth, admin error envelope). Telemetry response headers
 (`x-vibe-router-cost-micros` / `-latency-ms` / `-cache` / `-provider`)
 are each duplicated under a short `x-vr-*` alias with the same value.
+Routed responses also carry `x-vibe-router-failovers` and, when a
+candidate (or the cache) actually served, `x-vibe-router-served-model`,
+each with its `x-vr-*` alias; both are absent on early-committed
+streams (headers precede the routing outcome) and pre-routing
+rejections, and served-model is absent on routed errors. The driver
+fills a `RouteExplanation` sink progressively on every return path
+(early returns included): combo, chain length, served candidate,
+`fell_back_past` (semantics unchanged), failover transitions, and a
+capped chronological attempt trail of outcome codes / statuses /
+counts only — never a detail string, URL, or credential. The server
+serializes it as byte-capped `{"v":1,...}` JSON into the nullable
+`usage.route_explanation` column (schema v4 additive migration,
+usage table only; the rollup never carries trails), books the real
+failover count on failed rows, and returns it sanitized to known
+fields as `route` (plus `error_code` / `cached`) on
+`GET /api/usage/recent`; the dashboard renders a failovers badge and
+expandable trail with `textContent` only.
 Admin errors share one envelope: `{"error": {"message", "type", "code"}}`.
 Usage aggregates carry the prompt-cache subsets under the same names
 everywhere: `cache_read_input_tokens` / `cache_creation_input_tokens`

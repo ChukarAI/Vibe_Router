@@ -35,9 +35,9 @@ pub use sqlite::{
     UsagePruneReport, DEFAULT_USAGE_RETENTION_DAYS,
 };
 pub use types::{
-    CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros,
-    Provider, ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
-    MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
+    capped_route_explanation, CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelRecord,
+    ModelUsageAggregate, PriceMicros, Provider, ProxyRecord, Rates, UsageMetricsSummary,
+    UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS, MAX_ROUTE_EXPLANATION_BYTES,
 };
 
 use std::path::Path;

@@ -114,6 +114,8 @@ pub enum Script {
     /// Local no-contact block with a known reopen (all keys
     /// cooling until the earliest key cooldown expires).
     LocalCooling(Duration),
+    /// Anthropic-format refusal (no contact, 400-class).
+    FormatMismatch,
 }
 
 impl ScriptedUpstream {
@@ -147,7 +149,10 @@ impl UpstreamClient for ScriptedUpstream {
         // Mirror the real transport: a send that reaches the
         // upstream (JSON answer or transport failure) marks the
         // dispatch signal; a local no-contact refusal does not.
-        if !matches!(script, Script::Local(_) | Script::LocalCooling(_)) {
+        if !matches!(
+            script,
+            Script::Local(_) | Script::LocalCooling(_) | Script::FormatMismatch
+        ) {
             req.contact.mark_contacted();
         }
         match script {
@@ -168,6 +173,11 @@ impl UpstreamClient for ScriptedUpstream {
             Script::Local(msg) => UpstreamResponse::Transport(TransportError {
                 kind: TransportErrorKind::NotContacted,
                 message: msg,
+                retry_after: None,
+            }),
+            Script::FormatMismatch => UpstreamResponse::Transport(TransportError {
+                kind: TransportErrorKind::FormatMismatch,
+                message: "candidate is not Anthropic-format".into(),
                 retry_after: None,
             }),
             Script::LocalCooling(d) => UpstreamResponse::Transport(TransportError {
@@ -2641,4 +2651,444 @@ async fn same_candidate_retry_claims_half_open_canary() {
         vibe_router_health::CircuitState::Closed,
         "the claimed canary's success closes the breaker"
     );
+}
+
+// -- route explanation -------------------------------------------------------
+
+use super::{AttemptOutcomeCode, RouteExplanation, VerdictCode};
+use vibe_router_core::UpstreamOperation;
+use vibe_router_health::HealthView;
+
+async fn explained<H: HealthView>(
+    r: &Router<MapRegistry, H, TestClassifier, ScriptedUpstream>,
+    body: serde_json::Value,
+) -> (Result<Routed, RouterError>, RouteExplanation) {
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, UpstreamOperation::Chat, None, &mut explain)
+        .await;
+    (routed, explain.expect("sink filled on every return"))
+}
+
+fn chain_body() -> serde_json::Value {
+    serde_json::json!({"model": "chain", "messages": []})
+}
+
+fn outcomes(e: &RouteExplanation) -> Vec<&'static str> {
+    e.attempts.iter().map(|a| a.outcome.as_str()).collect()
+}
+
+#[tokio::test]
+async fn explanation_direct_success() {
+    // No chain registered: `p/m` resolves direct, combo None.
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::Json(200, ok_body("m"))]);
+    let r = router_with(HashMap::new(), scripts, quick_policy());
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let (routed, e) = explained(&r, body).await;
+    routed.unwrap();
+    assert_eq!(e.combo, None);
+    assert_eq!(e.chain_len, 1);
+    assert_eq!(e.served.as_deref(), Some("p/m"));
+    assert_eq!(e.fell_back_past, Some(0));
+    assert_eq!(e.failovers, 0);
+    assert!(!e.truncated);
+    assert_eq!(outcomes(&e), ["served"]);
+    let a = &e.attempts[0];
+    assert_eq!(a.candidate, "p/m");
+    assert_eq!(a.provider.as_deref(), Some("p"));
+    assert_eq!(a.model.as_deref(), Some("m"));
+    assert_eq!(a.index, 0);
+    assert_eq!(a.status, Some(200));
+    assert!(a.contacted);
+    assert_eq!(a.verdict, Some(VerdictCode::Success));
+    assert_eq!(a.sends, 1);
+}
+
+#[tokio::test]
+async fn explanation_failover_trail_carries_no_detail_string() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            503,
+            err_body("SENTINEL-KEY https://upstream.example/secret"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap().fell_back_past, 1);
+    assert_eq!(e.combo.as_deref(), Some("chain"));
+    assert_eq!(e.chain_len, 2);
+    assert_eq!(e.served.as_deref(), Some("b/y"));
+    assert_eq!(e.fell_back_past, Some(1));
+    assert_eq!(e.failovers, 1);
+    assert_eq!(outcomes(&e), ["failed", "served"]);
+    assert_eq!(e.attempts[0].status, Some(503));
+    assert_eq!(e.attempts[0].verdict, Some(VerdictCode::Fallback));
+    assert_eq!(
+        e.attempts[0].cooldown_ms, None,
+        "none stated, none invented"
+    );
+    assert!(
+        !format!("{e:?}").contains("SENTINEL"),
+        "explanation must never carry upstream detail: {e:?}"
+    );
+}
+
+#[tokio::test]
+async fn explanation_blocked_cooldown_and_rate_limited() {
+    // Cooldown-blocked primary, fallback serves.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("a/x", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = health_router(chains.clone(), scripts.clone(), health);
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap().fell_back_past, 1);
+    assert_eq!(outcomes(&e), ["blocked_cooldown", "served"]);
+    let blocked = &e.attempts[0];
+    assert_eq!(blocked.status, None);
+    assert!(!blocked.contacted);
+    assert_eq!(blocked.sends, 0);
+    assert!(
+        blocked
+            .blocked_for_ms
+            .is_some_and(|ms| ms > 0 && ms <= 30_000),
+        "blocked_for_ms {:?}",
+        blocked.blocked_for_ms
+    );
+
+    // Rate-limited primary (full RPM window), fallback serves.
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    health.set_rpm("a/x", 1, 100);
+    assert!(health.reserve("a/x").is_ready());
+    let r = health_router(chains, scripts, health);
+    let (routed, e) = explained(&r, chain_body()).await;
+    routed.unwrap();
+    assert_eq!(outcomes(&e), ["blocked_rate_limited", "served"]);
+    assert!(e.attempts[0].blocked_for_ms.is_some());
+}
+
+#[tokio::test]
+async fn explanation_demoted_and_budget_skipped() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let (r, _u) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let (routed, e) = explained(&r, tools_body()).await;
+    routed.unwrap();
+    assert_eq!(outcomes(&e), ["demoted_capability", "served"]);
+    assert_eq!(e.attempts[0].index, 0);
+    assert_eq!(e.failovers, 1);
+
+    let (r, _u) = chain_router(&["a/x", "c/z", "b/y"], budget_metadata(), quick_policy());
+    let r = r.with_budget_gate(Arc::new(FixedBudget(true)));
+    let (routed, e) = explained(&r, chain_body()).await;
+    routed.unwrap();
+    assert_eq!(outcomes(&e), ["skipped_budget", "skipped_budget", "served"]);
+    assert_eq!(e.chain_len, 3);
+    assert_eq!(e.fell_back_past, Some(2));
+    assert_eq!(e.failovers, 2);
+}
+
+#[tokio::test]
+async fn explanation_budget_gate_early_return() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(false)));
+    metadata.insert("c/z".to_string(), (None, None, None));
+    let (r, _u) = chain_router(&["a/x", "c/z"], metadata, quick_policy());
+    let r = r.with_budget_gate(Arc::new(FixedBudget(true)));
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap_err().status(), 429);
+    assert_eq!(outcomes(&e), ["skipped_budget", "skipped_budget"]);
+    assert_eq!(e.served, None);
+    assert_eq!(e.fell_back_past, None);
+    assert_eq!(e.failovers, 1);
+}
+
+#[tokio::test]
+async fn explanation_malformed_member() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["bogus".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let (routed, e) = explained(&r, chain_body()).await;
+    routed.unwrap();
+    assert_eq!(outcomes(&e), ["malformed", "served"]);
+    assert_eq!(e.attempts[0].candidate, "bogus");
+    assert_eq!(e.attempts[0].provider, None);
+    assert_eq!(e.attempts[0].model, None);
+    assert_eq!(e.attempts[0].status, Some(404));
+    assert!(!e.attempts[0].contacted);
+    assert_eq!(e.failovers, 1);
+}
+
+#[tokio::test]
+async fn explanation_attempt_cap_and_deadline_remainders() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let policy = Policy {
+        max_attempts: 1,
+        ..quick_policy()
+    };
+    let r = router_with(chains.clone(), scripts.clone(), policy);
+    let (routed, e) = explained(&r, chain_body()).await;
+    routed.unwrap_err();
+    assert_eq!(
+        outcomes(&e),
+        ["failed", "not_tried_attempt_cap", "not_tried_attempt_cap"]
+    );
+    assert_eq!(e.attempts[1].status, None);
+    assert_eq!(e.attempts[1].sends, 0);
+    assert_eq!(e.failovers, 0, "the cap prevented the failover");
+    assert_eq!(e.chain_len, 3);
+
+    let policy = Policy {
+        request_budget: Duration::ZERO,
+        ..quick_policy()
+    };
+    let r = router_with(chains, scripts, policy);
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap_err().status(), 504);
+    assert_eq!(
+        outcomes(&e),
+        [
+            "not_tried_deadline",
+            "not_tried_deadline",
+            "not_tried_deadline"
+        ]
+    );
+    assert_eq!(e.failovers, 0);
+}
+
+#[tokio::test]
+async fn explanation_all_fail_and_client_error() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(500, err_body("boom"))]);
+    let r = router_with(chains.clone(), scripts, quick_policy());
+    let (routed, e) = explained(&r, chain_body()).await;
+    routed.unwrap_err();
+    assert_eq!(outcomes(&e), ["failed", "failed"]);
+    assert_eq!(e.served, None);
+    assert_eq!(e.fell_back_past, None);
+    assert_eq!(e.failovers, 1, "one transition a -> b");
+
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(400, err_body("bad"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap_err().status(), 400);
+    assert_eq!(outcomes(&e), ["client_error"]);
+    assert_eq!(e.attempts[0].status, Some(400));
+    assert_eq!(e.attempts[0].verdict, Some(VerdictCode::ClientError));
+    assert_eq!(e.chain_len, 2, "remainder implied by chain_len");
+    assert_eq!(e.failovers, 0);
+}
+
+#[tokio::test]
+async fn explanation_retries_count_sends() {
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let (routed, e) = explained(&r, chain_body()).await;
+    routed.unwrap();
+    assert_eq!(outcomes(&e), ["served"]);
+    assert_eq!(e.attempts[0].sends, 2, "retry is a second send");
+}
+
+#[tokio::test]
+async fn explanation_format_mismatch_and_keys_cooling() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::FormatMismatch]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains.clone(), scripts, quick_policy());
+    let (routed, e) = explained(&r, chain_body()).await;
+    routed.unwrap();
+    assert_eq!(outcomes(&e), ["format_mismatch", "served"]);
+    assert_eq!(e.attempts[0].status, Some(400));
+    assert!(!e.attempts[0].contacted);
+
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::LocalCooling(Duration::from_secs(30))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap().fell_back_past, 1);
+    assert_eq!(outcomes(&e), ["blocked_cooldown", "served"]);
+    assert_eq!(e.attempts[0].blocked_for_ms, Some(30_000));
+}
+
+#[tokio::test]
+async fn explanation_skipped_capability_side_gate() {
+    let (r, _u) = chain_router(&["a/x", "b/y"], HashMap::new(), quick_policy());
+    let mut explain = None;
+    let routed = r
+        .route_operation(
+            chain_body(),
+            UpstreamOperation::Embeddings,
+            None,
+            &mut explain,
+        )
+        .await;
+    assert_eq!(routed.unwrap_err().status(), 404);
+    let e = explain.expect("sink filled on the capability-gate return");
+    assert_eq!(outcomes(&e), ["skipped_capability", "skipped_capability"]);
+    assert_eq!(e.chain_len, 2);
+    assert_eq!(e.failovers, 0, "ineligible members never count");
+}
+
+#[tokio::test]
+async fn explanation_budget_blocked_mid_chain() {
+    // Gate trips after the route-start and first-attempt checks:
+    // a/x fails contacted, then paid b/y is budget-blocked.
+    struct CountingBudget(std::sync::atomic::AtomicUsize);
+    impl BudgetGate for CountingBudget {
+        fn over_budget(&self) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst) >= 2
+        }
+    }
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("b/y".to_string(), (None, None, Some(false)));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(CountingBudget(
+        std::sync::atomic::AtomicUsize::new(0),
+    )));
+    let (routed, e) = explained(&r, chain_body()).await;
+    routed.unwrap_err();
+    assert_eq!(outcomes(&e), ["failed", "budget_blocked"]);
+    assert_eq!(e.attempts[1].status, Some(429));
+    assert!(!e.attempts[1].contacted);
+    assert_eq!(e.attempts[1].sends, 0);
+    assert_eq!(e.failovers, 1);
+}
+
+#[tokio::test]
+async fn explanation_truncates_trail_but_counts_stay_exact() {
+    let members: Vec<String> = (0..40).map(|i| format!("bogus{i}")).collect();
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), members);
+    let r = router_with(chains, HashMap::new(), quick_policy());
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap_err().status(), 404);
+    assert_eq!(e.chain_len, 40);
+    assert_eq!(e.attempts.len(), super::MAX_EXPLAINED_ATTEMPTS);
+    assert!(e.truncated);
+    assert_eq!(e.failovers, 39, "exact despite the capped trail");
+}
+
+#[tokio::test]
+async fn explanation_filled_on_early_returns() {
+    let r = router_with(HashMap::new(), HashMap::new(), quick_policy());
+    let (routed, e) = explained(&r, serde_json::json!({"messages": []})).await;
+    assert_eq!(routed.unwrap_err().status(), 400);
+    assert_eq!(e.chain_len, 0);
+    assert!(e.attempts.is_empty());
+
+    let (routed, e) = explained(&r, serde_json::json!({"model": "nope", "messages": []})).await;
+    assert_eq!(routed.unwrap_err().status(), 404);
+    assert_eq!(e.chain_len, 0);
+    assert_eq!(e.served, None);
+}
+
+#[tokio::test]
+async fn explanation_cooldown_ms_from_classifier() {
+    struct CooldownClassifier;
+    impl ErrorClassifier for CooldownClassifier {
+        fn classify(&self, status: u16, _body: &str, _prev: u32) -> Outcome {
+            Outcome::Fallback(
+                vibe_router_core::Fallback::new(status).with_cooldown(Duration::from_secs(7)),
+            )
+        }
+        fn retry_for(&self, _status: u16) -> Option<RetryHint> {
+            None
+        }
+    }
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        Arc::new(NoopHealth),
+        Arc::new(CooldownClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let mut explain = None;
+    let routed = r
+        .route_operation(chain_body(), UpstreamOperation::Chat, None, &mut explain)
+        .await;
+    routed.unwrap();
+    let e = explain.unwrap();
+    assert_eq!(e.attempts[0].outcome, AttemptOutcomeCode::Failed);
+    assert_eq!(e.attempts[0].cooldown_ms, Some(7_000));
 }

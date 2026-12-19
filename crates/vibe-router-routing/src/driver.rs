@@ -44,6 +44,206 @@ pub struct Routed {
     pub fell_back_past: usize,
 }
 
+/// Cap on explained attempt entries per route. Longer trails
+/// (64-member chains, repeated blocked wait passes) keep the
+/// first entries and set [`RouteExplanation::truncated`]; the
+/// counts (`chain_len`, `fell_back_past`, `failovers`) stay
+/// exact regardless.
+pub const MAX_EXPLAINED_ATTEMPTS: usize = 32;
+
+/// Why one candidate did or did not serve, as a stable code.
+/// Codes and counts only — an explanation never carries an
+/// upstream detail string, URL, or credential material, so it
+/// is safe to persist and to show on the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcomeCode {
+    Served,
+    Failed,
+    ClientError,
+    BlockedCooldown,
+    BlockedRateLimited,
+    DemotedCapability,
+    SkippedBudget,
+    SkippedCapability,
+    Malformed,
+    FormatMismatch,
+    BudgetBlocked,
+    NotTriedAttemptCap,
+    NotTriedDeadline,
+}
+
+impl AttemptOutcomeCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Served => "served",
+            Self::Failed => "failed",
+            Self::ClientError => "client_error",
+            Self::BlockedCooldown => "blocked_cooldown",
+            Self::BlockedRateLimited => "blocked_rate_limited",
+            Self::DemotedCapability => "demoted_capability",
+            Self::SkippedBudget => "skipped_budget",
+            Self::SkippedCapability => "skipped_capability",
+            Self::Malformed => "malformed",
+            Self::FormatMismatch => "format_mismatch",
+            Self::BudgetBlocked => "budget_blocked",
+            Self::NotTriedAttemptCap => "not_tried_attempt_cap",
+            Self::NotTriedDeadline => "not_tried_deadline",
+        }
+    }
+}
+
+/// The health verdict booked for a contacted attempt, as a
+/// stable code (`None` on entries that booked no verdict:
+/// blocked, skipped, demoted, malformed, not tried, and local
+/// no-contact refusals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictCode {
+    Success,
+    Fallback,
+    ClientError,
+    FailoverNoCooldown,
+    TimedOut,
+}
+
+impl VerdictCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Fallback => "fallback",
+            Self::ClientError => "client_error",
+            Self::FailoverNoCooldown => "failover_no_cooldown",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+/// One candidate's step in a route explanation. A candidate can
+/// appear more than once (demoted then attempted, blocked then
+/// served after a wait pass): entries are chronological
+/// decisions, not a per-candidate summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptExplanation {
+    /// Full `provider/model` candidate id (a malformed member
+    /// keeps its stored string).
+    pub candidate: String,
+    /// Provider half of the candidate id; `None` when the
+    /// stored member is not a concrete `provider/model` id.
+    pub provider: Option<String>,
+    /// Upstream-model half of the candidate id; `None` when
+    /// malformed.
+    pub model: Option<String>,
+    /// Position in the resolved chain (0-based). Side-endpoint
+    /// capability removals keep their resolved position;
+    /// eligible candidates are restamped after that gate, so a
+    /// skipped entry's index can coincide with an eligible one.
+    pub index: usize,
+    pub outcome: AttemptOutcomeCode,
+    /// HTTP status where one honestly exists: the upstream
+    /// status for contacted attempts, the terminal class for
+    /// malformed (404) / format mismatch (400) / budget block
+    /// (429). `None` for blocked, skipped, demoted, and
+    /// not-tried entries — no status was ever produced.
+    pub status: Option<u16>,
+    /// An upstream send was dispatched for this entry.
+    pub contacted: bool,
+    pub verdict: Option<VerdictCode>,
+    /// Classifier-stated cooldown for a fallback verdict;
+    /// `None` when the classifier stated none (health then
+    /// applies its own default, which is not restated here).
+    pub cooldown_ms: Option<u64>,
+    /// Known time until a blocked candidate reopens, measured
+    /// when the block was observed.
+    pub blocked_for_ms: Option<u64>,
+    /// Contacted upstream sends for this entry, same-candidate
+    /// retries included (multi-key rotation inside one send
+    /// counts as that send, like `max_attempts`).
+    pub sends: u32,
+}
+
+/// The route explanation sink filled progressively by
+/// [`Router::route_operation`]: present from entry, updated at
+/// every decision, and complete on every return — success,
+/// client error, terminal failure, and the early returns
+/// (missing model, unknown model, empty combo, capability
+/// gate, budget gate) alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteExplanation {
+    /// Combo the chain came from; `None` for a direct
+    /// `provider/model` request (and before resolution).
+    pub combo: Option<String>,
+    /// Resolved chain length, before capability/budget
+    /// filtering removed or demoted anyone.
+    pub chain_len: usize,
+    /// `provider/model` that served; `None` when nothing did.
+    pub served: Option<String>,
+    /// Candidates passed over before the serving one — exactly
+    /// [`Routed::fell_back_past`]. `None` when nothing served.
+    pub fell_back_past: Option<usize>,
+    /// Failover transitions: on success `fell_back_past`; on
+    /// failure the distinct candidates passed over (failed,
+    /// blocked, demoted, budget-skipped, malformed,
+    /// format-refused, budget-blocked) minus the terminal one,
+    /// floored at 0 — a single direct failure is 0 failovers,
+    /// `a` 503 then `b` 503 is 1. Side-endpoint capability
+    /// removals and not-tried remainders never count.
+    pub failovers: usize,
+    /// Chronological attempt entries, capped at
+    /// [`MAX_EXPLAINED_ATTEMPTS`].
+    pub attempts: Vec<AttemptExplanation>,
+    /// Entries were dropped at the cap; counts stay exact.
+    pub truncated: bool,
+}
+
+impl RouteExplanation {
+    fn new() -> Self {
+        Self {
+            combo: None,
+            chain_len: 0,
+            served: None,
+            fell_back_past: None,
+            failovers: 0,
+            attempts: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, entry: AttemptExplanation) {
+        if self.attempts.len() >= MAX_EXPLAINED_ATTEMPTS {
+            self.truncated = true;
+            return;
+        }
+        self.attempts.push(entry);
+    }
+}
+
+/// Build one explanation entry for `cand` with the no-contact
+/// defaults; callers override the fields their path knows.
+fn explain_entry(cand: &Candidate, outcome: AttemptOutcomeCode) -> AttemptExplanation {
+    let (provider, model) = match split_model(&cand.model) {
+        Some((p, m)) => (Some(p.to_string()), Some(m.to_string())),
+        None => (None, None),
+    };
+    AttemptExplanation {
+        candidate: cand.model.clone(),
+        provider,
+        model,
+        index: cand.index,
+        outcome,
+        status: None,
+        contacted: false,
+        verdict: None,
+        cooldown_ms: None,
+        blocked_for_ms: None,
+        sends: 0,
+    }
+}
+
+/// Milliseconds until `t`, saturating: a reopen in the past is
+/// 0, never a wrapped figure.
+fn ms_until(t: Instant) -> u64 {
+    u64::try_from(t.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u64::MAX)
+}
+
 /// A failed candidate attempt: the client-facing error plus the *upstream*
 /// status that produced it, so the chain can surface an accurate terminal code
 /// (429/401/403) rather than the router's 502/503 wrapper.
@@ -71,6 +271,13 @@ struct AttemptFailure {
     /// Anthropic-format. Terminal selection surfaces a chain of
     /// only such refusals as a 400, not a 503.
     format_mismatch: bool,
+    /// This attempt's explanation entry, built where the
+    /// verdict/status/sends are known; the driver pushes it
+    /// into the sink verbatim.
+    // Boxed: the entry carries three owned strings and the
+    // failure path is cold; unboxed it bloats every attempt
+    // result past clippy's large-err bound.
+    explanation: Box<AttemptExplanation>,
 }
 
 /// Per-attempt gate state resolved at route time: the canary
@@ -354,8 +561,12 @@ where
     }
 
     /// Route `body` (a client request already validated) to a provider.
+    /// Discarding wrapper over [`Self::route_operation`]: callers
+    /// that book usage or answer telemetry headers pass their
+    /// own explanation sink there instead.
     pub async fn route(&self, body: serde_json::Value) -> RouterResult<Routed> {
-        self.route_operation(body, UpstreamOperation::Chat, None)
+        let mut explain = None;
+        self.route_operation(body, UpstreamOperation::Chat, None, &mut explain)
             .await
     }
 
@@ -375,12 +586,21 @@ where
     /// transcriptions (the JSON `body` then holds only
     /// `model`); the transport rewrites the model part per
     /// candidate.
+    ///
+    /// `explain` is the route-explanation sink: overwritten
+    /// with a fresh [`RouteExplanation`] on entry and filled
+    /// progressively at every decision, so it is complete on
+    /// every return path, early returns included. Codes,
+    /// statuses, and counts only — never a detail string, URL,
+    /// or credential.
     pub async fn route_operation(
         &self,
         body: serde_json::Value,
         operation: UpstreamOperation,
         multipart: Option<Vec<MultipartPart>>,
+        explain: &mut Option<RouteExplanation>,
     ) -> RouterResult<Routed> {
+        *explain = Some(RouteExplanation::new());
         let requested = body
             .get("model")
             .and_then(|v| v.as_str())
@@ -401,13 +621,49 @@ where
         let (mut candidates, is_chain) = match self.registry.resolve(&requested)? {
             Resolution::Single(c) => (vec![c], false),
             Resolution::Chain(cs) if cs.is_empty() => {
+                if let Some(e) = explain.as_mut() {
+                    e.combo = Some(requested.clone());
+                }
                 return Err(RouterError::ModelNotFound {
                     requested,
                     detail: "combo is empty".into(),
-                })
+                });
             }
             Resolution::Chain(cs) => (cs, true),
         };
+        if let Some(e) = explain.as_mut() {
+            e.chain_len = candidates.len();
+            e.combo = candidates.first().and_then(|c| c.combo.clone());
+        }
+        // The sink is always `Some` from here; the helper keeps
+        // every push one line without an unwrap per site.
+        macro_rules! explain_push {
+            ($entry:expr) => {
+                if let Some(e) = explain.as_mut() {
+                    e.push($entry);
+                }
+            };
+        }
+        // Explain the untried remainder from `$pos` onward when
+        // the attempt cap or the deadline ends the walk:
+        // candidates already attempted (any pass) or already
+        // given a verdict this pass (blocked/malformed) keep
+        // their existing entry; duplicates explain once.
+        macro_rules! explain_remainder {
+            ($pos:expr, $code:expr, $attempted:expr, $seen:expr) => {{
+                let mut explained: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                for rest in &candidates[$pos..] {
+                    if $attempted.contains(&rest.model)
+                        || $seen.contains(&rest.model)
+                        || !explained.insert(rest.model.as_str())
+                    {
+                        continue;
+                    }
+                    explain_push!(explain_entry(rest, $code));
+                }
+            }};
+        }
 
         // Original positions, for `fell_back_past` accounting:
         // a candidate passed over before the serving one —
@@ -425,7 +681,13 @@ where
         // counts eligible candidates passed over, not ineligible
         // members that were never candidates for this surface.
         if let Some(required) = operation.required_capability() {
-            candidates.retain(|c| c.capabilities.contains(&required));
+            let (eligible, ineligible): (Vec<Candidate>, Vec<Candidate>) = candidates
+                .into_iter()
+                .partition(|c| c.capabilities.contains(&required));
+            for cand in &ineligible {
+                explain_push!(explain_entry(cand, AttemptOutcomeCode::SkippedCapability));
+            }
+            candidates = eligible;
             if candidates.is_empty() {
                 return Err(RouterError::ModelNotFound {
                     requested,
@@ -480,6 +742,9 @@ where
                         demoted = demoted.len(),
                         "capability filter demoted stated-incapable candidates to last resort"
                     );
+                    for cand in &demoted {
+                        explain_push!(explain_entry(cand, AttemptOutcomeCode::DemotedCapability));
+                    }
                     pre_skipped.extend(demoted.iter().map(|c| (c.index, c.model.clone())));
                 }
                 candidates = capable.into_iter().chain(demoted).collect();
@@ -494,7 +759,22 @@ where
         if self.budget.over_budget() {
             let (free, skipped): (Vec<Candidate>, Vec<Candidate>) =
                 candidates.into_iter().partition(|c| c.free == Some(true));
+            for cand in &skipped {
+                explain_push!(explain_entry(cand, AttemptOutcomeCode::SkippedBudget));
+            }
             if free.is_empty() {
+                // Failover transitions over the distinct
+                // candidates passed over before this terminal
+                // verdict (demoted + budget-skipped), minus the
+                // terminal one.
+                let passed: std::collections::HashSet<&str> = pre_skipped
+                    .iter()
+                    .map(|(_, m)| m.as_str())
+                    .chain(skipped.iter().map(|c| c.model.as_str()))
+                    .collect();
+                if let Some(e) = explain.as_mut() {
+                    e.failovers = passed.len().saturating_sub(1);
+                }
                 return Err(RouterError::BudgetExceeded {
                     requested,
                     detail: "daily spend cap reached and no known-free candidate can serve \
@@ -599,6 +879,11 @@ where
         // only at 0, so undercounting caches a fallback answer
         // as the primary's.
         let mut passed_over: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Distinct candidates ever blocked (any pass), for the
+        // terminal failover count: a candidate blocked in an
+        // earlier wait pass was still passed over, even when a
+        // later pass gives it a different verdict.
+        let mut blocked_ever: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Total time slept waiting for blocked candidates,
         // bounded by `max_blocked_wait` across all wait passes.
         let mut waited_total = std::time::Duration::ZERO;
@@ -646,8 +931,14 @@ where
             let mut seen_this_pass: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
 
-            for cand in &candidates {
+            for (pos, cand) in candidates.iter().enumerate() {
                 if Instant::now() >= deadline {
+                    explain_remainder!(
+                        pos,
+                        AttemptOutcomeCode::NotTriedDeadline,
+                        attempted,
+                        seen_this_pass
+                    );
                     let blocked_known = blocked_rate_limited.is_some()
                         || blocked_cooldown.is_some()
                         || prev_blocked.0.is_some()
@@ -687,6 +978,12 @@ where
                     // not a mystery truncation.
                     if !attempt_cap_hit {
                         attempt_cap_hit = true;
+                        explain_remainder!(
+                            pos,
+                            AttemptOutcomeCode::NotTriedAttemptCap,
+                            attempted,
+                            seen_this_pass
+                        );
                         if let Some(best) = &mut best_failure {
                             best.detail.push_str(&format!(
                                 " (attempt cap {} reached; remaining candidates not tried)",
@@ -715,6 +1012,9 @@ where
                 if split_model(&cand.model).is_none() {
                     attempted.insert(cand.model.clone());
                     passed_over.insert(cand.model.clone());
+                    let mut entry = explain_entry(cand, AttemptOutcomeCode::Malformed);
+                    entry.status = Some(404);
+                    explain_push!(entry);
                     record_failure(
                         &mut best_failure,
                         &mut failures,
@@ -742,11 +1042,19 @@ where
                     Usability::Cooldown(t) => {
                         blocked_cooldown = Some(blocked_cooldown.map_or(t, |x| x.min(t)));
                         blocked_this_pass.insert(cand.model.clone());
+                        blocked_ever.insert(cand.model.clone());
+                        let mut entry = explain_entry(cand, AttemptOutcomeCode::BlockedCooldown);
+                        entry.blocked_for_ms = Some(ms_until(t));
+                        explain_push!(entry);
                         continue;
                     }
                     Usability::RateLimited(t) => {
                         blocked_rate_limited = Some(blocked_rate_limited.map_or(t, |x| x.min(t)));
                         blocked_this_pass.insert(cand.model.clone());
+                        blocked_ever.insert(cand.model.clone());
+                        let mut entry = explain_entry(cand, AttemptOutcomeCode::BlockedRateLimited);
+                        entry.blocked_for_ms = Some(ms_until(t));
+                        explain_push!(entry);
                         continue;
                     }
                 }
@@ -771,7 +1079,8 @@ where
                     )
                     .await
                 {
-                    Ok(mut routed) => {
+                    Ok((mut routed, entry)) => {
+                        explain_push!(entry);
                         let mut past: std::collections::HashSet<&str> = passed_over
                             .iter()
                             .chain(blocked_this_pass.iter())
@@ -784,12 +1093,31 @@ where
                         }
                         past.remove(cand.model.as_str());
                         routed.fell_back_past = past.len();
+                        if let Some(e) = explain.as_mut() {
+                            e.served = Some(cand.model.clone());
+                            e.fell_back_past = Some(routed.fell_back_past);
+                            e.failovers = routed.fell_back_past;
+                        }
                         return Ok(routed);
                     }
                     // A client error stops the chain: the next provider would
                     // see the same bad request, so do not punish them for it.
-                    Err(f) if matches!(f.err, RouterError::Upstream { .. }) => return Err(f.err),
+                    Err(f) if matches!(f.err, RouterError::Upstream { .. }) => {
+                        explain_push!(*f.explanation);
+                        let passed: std::collections::HashSet<&str> = passed_over
+                            .iter()
+                            .chain(blocked_ever.iter())
+                            .map(String::as_str)
+                            .chain(pre_skipped.iter().map(|(_, m)| m.as_str()))
+                            .chain(std::iter::once(cand.model.as_str()))
+                            .collect();
+                        if let Some(e) = explain.as_mut() {
+                            e.failovers = passed.len().saturating_sub(1);
+                        }
+                        return Err(f.err);
+                    }
                     Err(f) => {
+                        explain_push!((*f.explanation).clone());
                         contacted_any = contacted_any || f.contacted;
                         contacted_ever = contacted_ever || f.contacted;
                         if let Some(until) = f.blocked_until {
@@ -802,6 +1130,7 @@ where
                                 // exactly like a health cooldown.
                                 attempted.remove(&cand.model);
                                 blocked_this_pass.insert(cand.model.clone());
+                                blocked_ever.insert(cand.model.clone());
                             }
                         }
                         if f.contacted || f.blocked_until.is_none() {
@@ -895,6 +1224,21 @@ where
             break;
         }
 
+        // Terminal failover transitions over the distinct
+        // candidates passed over (failed / blocked / demoted /
+        // budget-skipped), minus the terminal one. Exact even
+        // when the attempt trail truncated at its cap.
+        {
+            let passed: std::collections::HashSet<&str> = passed_over
+                .iter()
+                .chain(blocked_ever.iter())
+                .map(String::as_str)
+                .chain(pre_skipped.iter().map(|(_, m)| m.as_str()))
+                .collect();
+            if let Some(e) = explain.as_mut() {
+                e.failovers = passed.len().saturating_sub(1);
+            }
+        }
         if let Some(best) = best_failure {
             // Malformed members (or format refusals) plus genuinely
             // blocked members: the block (429/cooldown with
@@ -1011,7 +1355,28 @@ where
         attempt_started: Instant,
         mut gate: AttemptGate,
         attempts_used: &mut u32,
-    ) -> Result<Routed, AttemptFailure> {
+    ) -> Result<(Routed, AttemptExplanation), AttemptFailure> {
+        // Explanation entry builder for this candidate: codes,
+        // statuses, and counts only, built where each return
+        // path knows them.
+        let entry = |outcome: AttemptOutcomeCode,
+                     status: Option<u16>,
+                     contacted: bool,
+                     verdict: Option<VerdictCode>,
+                     cooldown_ms: Option<u64>,
+                     blocked_for_ms: Option<u64>,
+                     sends: u32| {
+            let mut e = explain_entry(cand, outcome);
+            e.status = status;
+            e.contacted = contacted;
+            e.verdict = verdict;
+            e.cooldown_ms = cooldown_ms;
+            e.blocked_for_ms = blocked_for_ms;
+            e.sends = sends;
+            Box::new(e)
+        };
+        // Contacted upstream sends so far, retries included.
+        let mut sends = 0u32;
         // Owns the reserve's RPM slot (refundable until contact)
         // and the canary claim until a verdict is recorded. Every
         // early return below — and cancellation of the whole
@@ -1045,6 +1410,15 @@ where
                     format_mismatch: false,
                     contacted: false,
                     blocked_until: None,
+                    explanation: entry(
+                        AttemptOutcomeCode::Malformed,
+                        Some(404),
+                        false,
+                        None,
+                        None,
+                        None,
+                        0,
+                    ),
                 });
             }
         };
@@ -1159,6 +1533,15 @@ where
                         format_mismatch: false,
                         contacted: false,
                         blocked_until: None,
+                        explanation: entry(
+                            AttemptOutcomeCode::NotTriedDeadline,
+                            None,
+                            false,
+                            None,
+                            None,
+                            None,
+                            0,
+                        ),
                     });
                 }
                 // Budget expired during the retry sleep
@@ -1194,6 +1577,15 @@ where
                             format_mismatch: false,
                             contacted: false,
                             blocked_until: None,
+                            explanation: entry(
+                                AttemptOutcomeCode::BudgetBlocked,
+                                Some(429),
+                                false,
+                                None,
+                                None,
+                                None,
+                                0,
+                            ),
                         });
                     }
                     budget_blocked = true;
@@ -1258,6 +1650,7 @@ where
             match classify_response(&response) {
                 ResponseClass::Ok => {
                     *attempts_used = attempts_used.saturating_add(1);
+                    sends = sends.saturating_add(1);
                     guard.contacted();
                     // Verdict recorded below (JSON) or owned by
                     // the stream pump from here (Stream): the
@@ -1285,16 +1678,36 @@ where
                             gate.claim,
                         );
                     }
-                    return Ok(Routed {
-                        candidate: cand.clone(),
-                        provider: provider.to_string(),
-                        response,
-                        usage,
-                        fell_back_past: 0,
-                    });
+                    // Upstream status where one exists; an
+                    // opened stream states none here.
+                    let served_status = match &response {
+                        UpstreamResponse::Json { status, .. } => Some(*status),
+                        UpstreamResponse::Binary(binary) => Some(binary.status),
+                        _ => None,
+                    };
+                    let explanation = *entry(
+                        AttemptOutcomeCode::Served,
+                        served_status,
+                        true,
+                        Some(VerdictCode::Success),
+                        None,
+                        None,
+                        sends,
+                    );
+                    return Ok((
+                        Routed {
+                            candidate: cand.clone(),
+                            provider: provider.to_string(),
+                            response,
+                            usage,
+                            fell_back_past: 0,
+                        },
+                        explanation,
+                    ));
                 }
                 ResponseClass::Fail { status: s, body: m } => {
                     *attempts_used = attempts_used.saturating_add(1);
+                    sends = sends.saturating_add(1);
                     guard.contacted();
                     status = s;
                     detail = m;
@@ -1303,6 +1716,7 @@ where
                 }
                 ResponseClass::Transport { timeout, message } => {
                     *attempts_used = attempts_used.saturating_add(1);
+                    sends = sends.saturating_add(1);
                     // Connect/DNS/timeout: the send happened (or
                     // was attempted against the network) — its
                     // slot is spent, unlike a local refusal.
@@ -1354,6 +1768,40 @@ where
                                 },
                             )
                         };
+                        let explanation = if format_mismatch {
+                            entry(
+                                AttemptOutcomeCode::FormatMismatch,
+                                Some(400),
+                                false,
+                                None,
+                                None,
+                                None,
+                                0,
+                            )
+                        } else if let Some(d) = retry_after {
+                            // A known reopen (all keys cooling):
+                            // blocked, not failed — the wait
+                            // pass may retry this candidate.
+                            entry(
+                                AttemptOutcomeCode::BlockedCooldown,
+                                None,
+                                false,
+                                None,
+                                None,
+                                Some(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                                0,
+                            )
+                        } else {
+                            entry(
+                                AttemptOutcomeCode::Failed,
+                                Some(status),
+                                false,
+                                None,
+                                None,
+                                None,
+                                0,
+                            )
+                        };
                         return Err(AttemptFailure {
                             status,
                             err,
@@ -1361,6 +1809,7 @@ where
                             contacted: false,
                             blocked_until: retry_after.map(|d| instant_plus(Instant::now(), d)),
                             format_mismatch,
+                            explanation,
                         });
                     }
                     if retry_claim_acquired {
@@ -1426,6 +1875,18 @@ where
         // after a contacted failure) is refunded on drop.
         guard.release_claim = false;
         guard.in_flight_owned = false;
+        let (verdict, cooldown_ms) = match &outcome {
+            Outcome::Success => (Some(VerdictCode::Success), None),
+            Outcome::Fallback(f) => (
+                Some(VerdictCode::Fallback),
+                f.cooldown
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            ),
+            Outcome::ClientError { .. } => (Some(VerdictCode::ClientError), None),
+            Outcome::FailoverNoCooldown { .. } => (Some(VerdictCode::FailoverNoCooldown), None),
+            Outcome::TimedOut => (Some(VerdictCode::TimedOut), None),
+        };
+        let blocked_for_ms = blocked_until.map(ms_until);
         if budget_blocked {
             return Err(AttemptFailure {
                 status: 429,
@@ -1439,6 +1900,15 @@ where
                 format_mismatch: false,
                 contacted: true,
                 blocked_until,
+                explanation: entry(
+                    AttemptOutcomeCode::BudgetBlocked,
+                    Some(429),
+                    true,
+                    verdict,
+                    cooldown_ms,
+                    blocked_for_ms,
+                    sends,
+                ),
             });
         }
 
@@ -1453,6 +1923,15 @@ where
                 format_mismatch: false,
                 contacted: true,
                 blocked_until,
+                explanation: entry(
+                    AttemptOutcomeCode::ClientError,
+                    Some(status),
+                    true,
+                    verdict,
+                    cooldown_ms,
+                    blocked_for_ms,
+                    sends,
+                ),
             }),
             Outcome::TimedOut => Err(AttemptFailure {
                 status: 504,
@@ -1464,6 +1943,15 @@ where
                 format_mismatch: false,
                 contacted: true,
                 blocked_until,
+                explanation: entry(
+                    AttemptOutcomeCode::Failed,
+                    Some(504),
+                    true,
+                    verdict,
+                    cooldown_ms,
+                    blocked_for_ms,
+                    sends,
+                ),
             }),
             Outcome::Fallback(f) => Err(AttemptFailure {
                 status: f.status,
@@ -1484,6 +1972,15 @@ where
                 format_mismatch: false,
                 contacted: true,
                 blocked_until,
+                explanation: entry(
+                    AttemptOutcomeCode::Failed,
+                    Some(f.status),
+                    true,
+                    verdict,
+                    cooldown_ms,
+                    blocked_for_ms,
+                    sends,
+                ),
             }),
             // Account-scoped fault: fail over without cooling
             // (health already recorded it that way). The error
@@ -1504,6 +2001,15 @@ where
                 format_mismatch: false,
                 contacted: true,
                 blocked_until,
+                explanation: entry(
+                    AttemptOutcomeCode::Failed,
+                    Some(status),
+                    true,
+                    verdict,
+                    cooldown_ms,
+                    blocked_for_ms,
+                    sends,
+                ),
             }),
             // Converted to a fallback above; kept total so no
             // classifier output can panic the request task.
@@ -1517,6 +2023,15 @@ where
                 format_mismatch: false,
                 contacted: true,
                 blocked_until,
+                explanation: entry(
+                    AttemptOutcomeCode::Failed,
+                    Some(status),
+                    true,
+                    verdict,
+                    cooldown_ms,
+                    blocked_for_ms,
+                    sends,
+                ),
             }),
         }
     }

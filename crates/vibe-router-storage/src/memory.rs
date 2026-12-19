@@ -54,7 +54,11 @@ impl MemoryStore {
 }
 
 impl UsageStore for MemoryStore {
-    fn append(&self, record: UsageRecord) {
+    fn append(&self, mut record: UsageRecord) {
+        // Same byte cap as the SQLite boundary.
+        if crate::types::capped_route_explanation(&record.route_explanation).is_none() {
+            record.route_explanation = None;
+        }
         let row = self.next_row(record);
         let mut g = self.rows.lock();
         g.push_front(row);

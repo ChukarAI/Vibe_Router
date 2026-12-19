@@ -1243,6 +1243,7 @@ pub async fn chat_completions(
                 HeaderValue::from_static("application/json"),
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_route_headers(&mut resp, 0, Some("cache"));
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -1262,6 +1263,7 @@ pub async fn chat_completions(
             let mut resp = Response::new(Body::from_stream(stream));
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_route_headers(&mut resp, 0, Some("cache"));
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -1312,6 +1314,7 @@ pub async fn chat_completions(
     // outlives the grace period commits to 200 SSE + keep-alive
     // while failover continues (see openai_committed_stream).
     // Absent the config, this is exactly the old await.
+    let mut explain = None;
     let routed = if streaming {
         match state.stream_early_commit() {
             Some(grace) => {
@@ -1330,7 +1333,7 @@ pub async fn chat_completions(
                 )
                 .await
                 {
-                    Ok(routed) => {
+                    Ok((routed, filled)) => {
                         disconnect_guard.rearm(DisconnectBooking {
                             state: state.clone(),
                             requested_model: requested_model.clone(),
@@ -1338,6 +1341,7 @@ pub async fn chat_completions(
                             started,
                             streamed: true,
                         });
+                        explain = filled;
                         routed
                     }
                     Err(task) => {
@@ -1357,11 +1361,29 @@ pub async fn chat_completions(
                     }
                 }
             }
-            None => router.route(routed_body).await,
+            None => {
+                router
+                    .route_operation(
+                        routed_body,
+                        vibe_router_core::UpstreamOperation::Chat,
+                        None,
+                        &mut explain,
+                    )
+                    .await
+            }
         }
     } else {
-        router.route(routed_body).await
+        router
+            .route_operation(
+                routed_body,
+                vibe_router_core::UpstreamOperation::Chat,
+                None,
+                &mut explain,
+            )
+            .await
     };
+    let route_failovers = explanation_failovers(&explain);
+    let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
 
     match routed {
         Ok(routed) => {
@@ -1417,7 +1439,7 @@ pub async fn chat_completions(
                         );
                     }
                 }
-                let rec = record_for(
+                let mut rec = record_for(
                     &requested_model,
                     &candidate,
                     &provider,
@@ -1428,6 +1450,7 @@ pub async fn chat_completions(
                     routed.fell_back_past as u32,
                     role,
                 );
+                rec.route_explanation = explanation_json(&explain);
                 let cost = state.record_usage(rec).await;
                 // Terminal row booked: a disconnect from here
                 // must not add a 499 beside it. (Cancellation
@@ -1448,6 +1471,7 @@ pub async fn chat_completions(
                 let latency_ms = started.elapsed().as_millis() as u64;
                 let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
                 attach_caveman_headers(&mut resp, caveman);
                 attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                 attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -1476,6 +1500,7 @@ pub async fn chat_completions(
                 None
             };
             let role_clone = role.clone();
+            let explanation = explanation_json(&explain);
             tokio::spawn(async move {
                 // Hold the concurrency slot until the stream
                 // outcome lands (stream end), not just until
@@ -1527,6 +1552,7 @@ pub async fn chat_completions(
                 if outcome.client_disconnected && !outcome.completed {
                     rec.error_code = Some("client_disconnected".to_string());
                 }
+                rec.route_explanation = explanation;
                 let _ = state2.record_usage(rec).await;
                 state2
                     .health
@@ -1539,6 +1565,7 @@ pub async fn chat_completions(
             let mut resp = Response::new(body);
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -1554,18 +1581,20 @@ pub async fn chat_completions(
                 streaming,
                 &vibe_router_core::Usage::default(),
                 started,
-                0,
+                route_failovers,
                 role,
             );
             // Tag the row with the router error code so measured
             // aggregates can exclude non-upstream evidence
             // (daily-budget 429s) instead of demoting the model.
             rec.error_code = Some(err.code().to_string());
+            rec.route_explanation = explanation_json(&explain);
             // Deferred: the error response carries no priced cost
             // header, so it must not wait on storage.
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = error_response(&err);
+            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_guardrails_headers(&mut resp, guardrails_stats);
             resp
         }
@@ -1770,6 +1799,7 @@ pub async fn anthropic_messages(
             );
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_route_headers(&mut resp, 0, Some("cache"));
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -1790,6 +1820,7 @@ pub async fn anthropic_messages(
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
     state.refresh_budget().await;
+    let mut explain = None;
     let routed = if streaming {
         match state.stream_early_commit() {
             Some(grace) => {
@@ -1808,7 +1839,7 @@ pub async fn anthropic_messages(
                 )
                 .await
                 {
-                    Ok(routed) => {
+                    Ok((routed, filled)) => {
                         disconnect_guard.rearm(DisconnectBooking {
                             state: state.clone(),
                             requested_model: requested_model.clone(),
@@ -1816,6 +1847,7 @@ pub async fn anthropic_messages(
                             started,
                             streamed: true,
                         });
+                        explain = filled;
                         routed
                     }
                     Err(task) => {
@@ -1834,11 +1866,29 @@ pub async fn anthropic_messages(
                     }
                 }
             }
-            None => router.route(routed_body).await,
+            None => {
+                router
+                    .route_operation(
+                        routed_body,
+                        vibe_router_core::UpstreamOperation::Chat,
+                        None,
+                        &mut explain,
+                    )
+                    .await
+            }
         }
     } else {
-        router.route(routed_body).await
+        router
+            .route_operation(
+                routed_body,
+                vibe_router_core::UpstreamOperation::Chat,
+                None,
+                &mut explain,
+            )
+            .await
     };
+    let route_failovers = explanation_failovers(&explain);
+    let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
 
     match routed {
         Ok(routed) => {
@@ -1869,7 +1919,7 @@ pub async fn anthropic_messages(
                             );
                         }
                     }
-                    let rec = record_for(
+                    let mut rec = record_for(
                         &requested_model,
                         &candidate,
                         &provider,
@@ -1880,6 +1930,7 @@ pub async fn anthropic_messages(
                         routed.fell_back_past as u32,
                         role,
                     );
+                    rec.route_explanation = explanation_json(&explain);
                     let cost = state.record_usage(rec).await;
                     // Terminal row booked (see the OpenAI path).
                     disconnect_guard.disarm();
@@ -1896,6 +1947,11 @@ pub async fn anthropic_messages(
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                    attach_route_headers(
+                        &mut resp,
+                        route_failovers,
+                        served_model_header.as_deref(),
+                    );
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -1910,6 +1966,7 @@ pub async fn anthropic_messages(
                     let failovers = routed.fell_back_past as u32;
                     let request_model = requested_model.clone();
                     let role_clone = role.clone();
+                    let explanation = explanation_json(&explain);
 
                     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
                     tokio::spawn(async move {
@@ -1939,6 +1996,7 @@ pub async fn anthropic_messages(
                         if client_disconnected && !completed {
                             rec.error_code = Some("client_disconnected".to_string());
                         }
+                        rec.route_explanation = explanation;
                         let _ = state2.record_usage(rec).await;
                         state2.health.record_provider_latency(
                             &provider_echo,
@@ -1953,6 +2011,11 @@ pub async fn anthropic_messages(
                     let mut resp = Response::new(Body::from_stream(stream));
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+                    attach_route_headers(
+                        &mut resp,
+                        route_failovers,
+                        served_model_header.as_deref(),
+                    );
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -1991,13 +2054,15 @@ pub async fn anthropic_messages(
                 streaming,
                 &vibe_router_core::Usage::default(),
                 started,
-                0,
+                route_failovers,
                 role,
             );
             rec.error_code = Some(err.code().to_string());
+            rec.route_explanation = explanation_json(&explain);
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = anthropic_error_for(&err);
+            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_guardrails_headers(&mut resp, guardrails_stats);
             resp
         }
@@ -2164,6 +2229,7 @@ pub async fn responses(
                 vibe_router_translate::openai_to_responses_response(&hit_body, &ctx);
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_route_headers(&mut resp, 0, Some("cache"));
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2184,6 +2250,7 @@ pub async fn responses(
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
     state.refresh_budget().await;
+    let mut explain = None;
     let routed = if streaming {
         match state.stream_early_commit() {
             Some(grace) => {
@@ -2202,7 +2269,7 @@ pub async fn responses(
                 )
                 .await
                 {
-                    Ok(routed) => {
+                    Ok((routed, filled)) => {
                         disconnect_guard.rearm(DisconnectBooking {
                             state: state.clone(),
                             requested_model: requested_model.clone(),
@@ -2210,6 +2277,7 @@ pub async fn responses(
                             started,
                             streamed: true,
                         });
+                        explain = filled;
                         routed
                     }
                     Err(task) => {
@@ -2228,11 +2296,29 @@ pub async fn responses(
                     }
                 }
             }
-            None => router.route(routed_body).await,
+            None => {
+                router
+                    .route_operation(
+                        routed_body,
+                        vibe_router_core::UpstreamOperation::Chat,
+                        None,
+                        &mut explain,
+                    )
+                    .await
+            }
         }
     } else {
-        router.route(routed_body).await
+        router
+            .route_operation(
+                routed_body,
+                vibe_router_core::UpstreamOperation::Chat,
+                None,
+                &mut explain,
+            )
+            .await
     };
+    let route_failovers = explanation_failovers(&explain);
+    let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
 
     match routed {
         Ok(routed) => {
@@ -2263,7 +2349,7 @@ pub async fn responses(
                             );
                         }
                     }
-                    let rec = record_for(
+                    let mut rec = record_for(
                         &requested_model,
                         &candidate,
                         &provider,
@@ -2274,6 +2360,7 @@ pub async fn responses(
                         routed.fell_back_past as u32,
                         role,
                     );
+                    rec.route_explanation = explanation_json(&explain);
                     let cost = state.record_usage(rec).await;
                     // Terminal row booked (see the OpenAI path).
                     disconnect_guard.disarm();
@@ -2286,6 +2373,11 @@ pub async fn responses(
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                    attach_route_headers(
+                        &mut resp,
+                        route_failovers,
+                        served_model_header.as_deref(),
+                    );
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2300,6 +2392,7 @@ pub async fn responses(
                     let failovers = routed.fell_back_past as u32;
                     let request_model = requested_model.clone();
                     let role_clone = role.clone();
+                    let explanation = explanation_json(&explain);
 
                     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
                     tokio::spawn(async move {
@@ -2324,6 +2417,7 @@ pub async fn responses(
                         if client_disconnected && !completed {
                             rec.error_code = Some("client_disconnected".to_string());
                         }
+                        rec.route_explanation = explanation;
                         let _ = state2.record_usage(rec).await;
                         state2.health.record_provider_latency(
                             &provider_echo,
@@ -2338,6 +2432,11 @@ pub async fn responses(
                     let mut resp = Response::new(Body::from_stream(stream));
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+                    attach_route_headers(
+                        &mut resp,
+                        route_failovers,
+                        served_model_header.as_deref(),
+                    );
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2371,13 +2470,15 @@ pub async fn responses(
                 streaming,
                 &vibe_router_core::Usage::default(),
                 started,
-                0,
+                route_failovers,
                 role,
             );
             rec.error_code = Some(err.code().to_string());
+            rec.route_explanation = explanation_json(&explain);
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = error_response(&err);
+            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_guardrails_headers(&mut resp, guardrails_stats);
             resp
         }
@@ -2594,7 +2695,12 @@ async fn side_route(
     });
     state.refresh_budget().await;
     let router = state.router();
-    let routed = router.route_operation(body, operation, multipart).await;
+    let mut explain = None;
+    let routed = router
+        .route_operation(body, operation, multipart, &mut explain)
+        .await;
+    let route_failovers = explanation_failovers(&explain);
+    let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
     match routed {
         Ok(routed) => {
             let candidate = routed.candidate;
@@ -2604,7 +2710,7 @@ async fn side_route(
             let usage = routed
                 .usage
                 .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
-            let rec = record_for(
+            let mut rec = record_for(
                 &requested_model,
                 &candidate,
                 &provider,
@@ -2615,6 +2721,7 @@ async fn side_route(
                 routed.fell_back_past as u32,
                 role,
             );
+            rec.route_explanation = explanation_json(&explain);
             let cost = state.record_usage(rec).await;
             disconnect_guard.disarm();
             state
@@ -2662,6 +2769,7 @@ async fn side_route(
                 }
             };
             attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             resp
         }
         Err(err) => {
@@ -2674,13 +2782,16 @@ async fn side_route(
                 false,
                 &vibe_router_core::Usage::default(),
                 started,
-                0,
+                route_failovers,
                 role,
             );
             rec.error_code = Some(err.code().to_string());
+            rec.route_explanation = explanation_json(&explain);
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
-            error_response(&err)
+            let mut resp = error_response(&err);
+            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            resp
         }
     }
 }
@@ -3017,8 +3128,16 @@ fn parse_multipart_part(header_text: &str, data: Vec<u8>) -> Result<MultipartPar
 
 // ------------------------------------------------- early commit (opt-in)
 
-type RouteTask =
-    tokio::task::JoinHandle<vibe_router_core::RouterResult<vibe_router_routing::Routed>>;
+/// The spawned route task returns its explanation sink with
+/// the result: the sink lives inside the task (the driver
+/// fills it progressively), so an early-committed stream
+/// still books the real trail and failover count when routing
+/// resolves. A disconnect aborting the task loses it — that
+/// 499 row honestly carries no explanation.
+type RouteTask = tokio::task::JoinHandle<(
+    vibe_router_core::RouterResult<vibe_router_routing::Routed>,
+    Option<vibe_router_routing::RouteExplanation>,
+)>;
 
 /// What to book when the client disconnects before a terminal
 /// row exists: the same 499 row a disconnect during committed
@@ -3145,9 +3264,26 @@ async fn race_route(
     body: Value,
     grace: std::time::Duration,
     booking: DisconnectBooking,
-) -> Result<vibe_router_core::RouterResult<vibe_router_routing::Routed>, RouteTask> {
+) -> Result<
+    (
+        vibe_router_core::RouterResult<vibe_router_routing::Routed>,
+        Option<vibe_router_routing::RouteExplanation>,
+    ),
+    RouteTask,
+> {
     let mut guard = RouteTaskGuard {
-        task: Some(tokio::spawn(async move { router.route(body).await })),
+        task: Some(tokio::spawn(async move {
+            let mut explain = None;
+            let routed = router
+                .route_operation(
+                    body,
+                    vibe_router_core::UpstreamOperation::Chat,
+                    None,
+                    &mut explain,
+                )
+                .await;
+            (routed, explain)
+        })),
         booking: Some(booking),
     };
     tokio::select! {
@@ -3156,7 +3292,10 @@ async fn race_route(
             guard.task = None;
             guard.booking = None;
             Ok(joined.unwrap_or_else(|_| {
-                Err(RouterError::Internal("routing task failed".into()))
+                (
+                    Err(RouterError::Internal("routing task failed".into())),
+                    None,
+                )
             }))
         },
         _ = tokio::time::sleep(grace) => {
@@ -3167,7 +3306,14 @@ async fn race_route(
 }
 
 enum CommittedWait {
-    Routed(vibe_router_core::RouterResult<vibe_router_routing::Routed>),
+    // Boxed: the routed result + explanation trail is large
+    // and this enum's other variant carries nothing.
+    Routed(
+        Box<(
+            vibe_router_core::RouterResult<vibe_router_routing::Routed>,
+            Option<vibe_router_routing::RouteExplanation>,
+        )>,
+    ),
     /// The client went away during committed silence: the route
     /// task has been cancelled.
     Disconnected,
@@ -3196,9 +3342,13 @@ async fn wait_committed(
     loop {
         tokio::select! {
             joined = &mut *task => {
-                return CommittedWait::Routed(joined.unwrap_or_else(|_| {
-                    Err(RouterError::Internal("routing task failed".into()))
-                }));
+                let (routed, explain) = joined.unwrap_or_else(|_| {
+                    (
+                        Err(RouterError::Internal("routing task failed".into())),
+                        None,
+                    )
+                });
+                return CommittedWait::Routed(Box::new((routed, explain)));
             }
             _ = tx.closed() => {
                 task.abort();
@@ -3257,6 +3407,7 @@ async fn record_committed_error(
     role: Option<String>,
     started: Instant,
     err: &RouterError,
+    explain: &Option<vibe_router_routing::RouteExplanation>,
 ) {
     let mut rec = record_for(
         requested_model,
@@ -3266,9 +3417,10 @@ async fn record_committed_error(
         true,
         &vibe_router_core::Usage::default(),
         started,
-        0,
+        explanation_failovers(explain),
         role,
     );
+    rec.route_explanation = explanation_json(explain);
     rec.error_code = Some(err.code().to_string());
     let _ = state.record_usage(rec).await;
 }
@@ -3298,18 +3450,19 @@ fn openai_committed_stream(
         // The slot is held across committed silence and the
         // relay, until the stream ends (or the client leaves).
         let _permit = permit;
-        let routed = match wait_committed(&mut task, &tx).await {
+        let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
                 record_committed_disconnect(&state, &requested_model, role, started, true);
                 return;
             }
-            CommittedWait::Routed(routed) => routed,
+            CommittedWait::Routed(boxed) => *boxed,
         };
         match routed {
             Err(err) => {
                 let frame = format!("data: {}\n\n", err.to_json());
                 let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE).await;
-                record_committed_error(&state, &requested_model, role, started, &err).await;
+                record_committed_error(&state, &requested_model, role, started, &err, &explain)
+                    .await;
             }
             Ok(routed) => {
                 let candidate = routed.candidate;
@@ -3367,6 +3520,7 @@ fn openai_committed_stream(
                         if outcome.client_disconnected && !outcome.completed {
                             rec.error_code = Some("client_disconnected".to_string());
                         }
+                        rec.route_explanation = explanation_json(&explain);
                         let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
@@ -3398,7 +3552,7 @@ fn openai_committed_stream(
                             sse::CLIENT_SEND_DEADLINE,
                         )
                         .await;
-                        let rec = record_for(
+                        let mut rec = record_for(
                             &requested_model,
                             &candidate,
                             &provider,
@@ -3409,6 +3563,7 @@ fn openai_committed_stream(
                             failovers,
                             role,
                         );
+                        rec.route_explanation = explanation_json(&explain);
                         let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
@@ -3423,7 +3578,15 @@ fn openai_committed_stream(
                         let frame = format!("data: {}\n\n", err.to_json());
                         let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE)
                             .await;
-                        record_committed_error(&state, &requested_model, role, started, &err).await;
+                        record_committed_error(
+                            &state,
+                            &requested_model,
+                            role,
+                            started,
+                            &err,
+                            &explain,
+                        )
+                        .await;
                     }
                     UpstreamResponse::Binary(_) => {
                         tracing::error!("router returned Ok(Binary) for chat");
@@ -3433,7 +3596,15 @@ fn openai_committed_stream(
                         let frame = format!("data: {}\n\n", err.to_json());
                         let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE)
                             .await;
-                        record_committed_error(&state, &requested_model, role, started, &err).await;
+                        record_committed_error(
+                            &state,
+                            &requested_model,
+                            role,
+                            started,
+                            &err,
+                            &explain,
+                        )
+                        .await;
                     }
                 }
             }
@@ -3470,12 +3641,12 @@ fn anthropic_committed_stream(
         // The slot is held across committed silence and the
         // relay, until the stream ends (or the client leaves).
         let _permit = permit;
-        let routed = match wait_committed(&mut task, &tx).await {
+        let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
                 record_committed_disconnect(&state, &requested_model, role, started, true);
                 return;
             }
-            CommittedWait::Routed(routed) => routed,
+            CommittedWait::Routed(boxed) => *boxed,
         };
         match routed {
             Err(err) => {
@@ -3492,7 +3663,8 @@ fn anthropic_committed_stream(
                         break;
                     }
                 }
-                record_committed_error(&state, &requested_model, role, started, &err).await;
+                record_committed_error(&state, &requested_model, role, started, &err, &explain)
+                    .await;
             }
             Ok(routed) => {
                 let candidate = routed.candidate;
@@ -3525,6 +3697,7 @@ fn anthropic_committed_stream(
                         if client_disconnected && !completed {
                             rec.error_code = Some("client_disconnected".to_string());
                         }
+                        rec.route_explanation = explanation_json(&explain);
                         let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
@@ -3558,7 +3731,7 @@ fn anthropic_committed_stream(
                                 break;
                             }
                         }
-                        let rec = record_for(
+                        let mut rec = record_for(
                             &requested_model,
                             &candidate,
                             &provider,
@@ -3569,6 +3742,7 @@ fn anthropic_committed_stream(
                             failovers,
                             role,
                         );
+                        rec.route_explanation = explanation_json(&explain);
                         let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
@@ -3595,7 +3769,15 @@ fn anthropic_committed_stream(
                                 break;
                             }
                         }
-                        record_committed_error(&state, &requested_model, role, started, &err).await;
+                        record_committed_error(
+                            &state,
+                            &requested_model,
+                            role,
+                            started,
+                            &err,
+                            &explain,
+                        )
+                        .await;
                     }
                 }
             }
@@ -3632,12 +3814,12 @@ fn responses_committed_stream(
         // The slot is held across committed silence and the
         // relay, until the stream ends (or the client leaves).
         let _permit = permit;
-        let routed = match wait_committed(&mut task, &tx).await {
+        let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
                 record_committed_disconnect(&state, &requested_model, role, started, true);
                 return;
             }
-            CommittedWait::Routed(routed) => routed,
+            CommittedWait::Routed(boxed) => *boxed,
         };
         match routed {
             Err(err) => {
@@ -3654,7 +3836,8 @@ fn responses_committed_stream(
                         break;
                     }
                 }
-                record_committed_error(&state, &requested_model, role, started, &err).await;
+                record_committed_error(&state, &requested_model, role, started, &err, &explain)
+                    .await;
             }
             Ok(routed) => {
                 let candidate = routed.candidate;
@@ -3682,6 +3865,7 @@ fn responses_committed_stream(
                         if client_disconnected && !completed {
                             rec.error_code = Some("client_disconnected".to_string());
                         }
+                        rec.route_explanation = explanation_json(&explain);
                         let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
@@ -3713,7 +3897,7 @@ fn responses_committed_stream(
                                 break;
                             }
                         }
-                        let rec = record_for(
+                        let mut rec = record_for(
                             &requested_model,
                             &candidate,
                             &provider,
@@ -3724,6 +3908,7 @@ fn responses_committed_stream(
                             failovers,
                             role,
                         );
+                        rec.route_explanation = explanation_json(&explain);
                         let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
@@ -3751,7 +3936,15 @@ fn responses_committed_stream(
                                 break;
                             }
                         }
-                        record_committed_error(&state, &requested_model, role, started, &err).await;
+                        record_committed_error(
+                            &state,
+                            &requested_model,
+                            role,
+                            started,
+                            &err,
+                            &explain,
+                        )
+                        .await;
                     }
                 }
             }
@@ -3940,6 +4133,88 @@ fn record_for(
         failovers,
         role,
         ..vibe_router_storage::UsageRecord::default()
+    }
+}
+
+/// Serialize a route explanation for the usage row:
+/// `{"v":1,...}` with codes/statuses/counts only — the driver
+/// never puts a detail string, URL, or credential in it, and
+/// this serializer adds none. Byte-capped at
+/// `MAX_ROUTE_EXPLANATION_BYTES` by popping attempt entries
+/// (marking `truncated`) from the tail; if even the empty
+/// trail exceeds the cap (pathological combo/served names),
+/// the explanation is dropped (`None`) rather than stored
+/// truncated into invalid JSON.
+fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> Option<String> {
+    let e = explain.as_ref()?;
+    let mut attempts: Vec<Value> = e
+        .attempts
+        .iter()
+        .map(|a| {
+            json!({
+                "candidate": a.candidate,
+                "provider": a.provider,
+                "model": a.model,
+                "index": a.index,
+                "outcome": a.outcome.as_str(),
+                "status": a.status,
+                "contacted": a.contacted,
+                "verdict": a.verdict.map(|v| v.as_str()),
+                "cooldown_ms": a.cooldown_ms,
+                "blocked_for_ms": a.blocked_for_ms,
+                "sends": a.sends,
+            })
+        })
+        .collect();
+    let mut truncated = e.truncated;
+    loop {
+        let value = json!({
+            "v": 1,
+            "combo": e.combo,
+            "chain_len": e.chain_len,
+            "served": e.served,
+            "fell_back_past": e.fell_back_past,
+            "failovers": e.failovers,
+            "truncated": truncated,
+            "attempts": attempts,
+        });
+        let text = value.to_string();
+        if text.len() <= vibe_router_storage::MAX_ROUTE_EXPLANATION_BYTES {
+            return Some(text);
+        }
+        attempts.pop()?;
+        truncated = true;
+    }
+}
+
+/// Failover count for a routed request's usage row / headers:
+/// the explanation's transition count, 0 when routing never
+/// ran (no sink filled).
+fn explanation_failovers(explain: &Option<vibe_router_routing::RouteExplanation>) -> u32 {
+    explain
+        .as_ref()
+        .map(|e| u32::try_from(e.failovers).unwrap_or(u32::MAX))
+        .unwrap_or(0)
+}
+
+/// Route telemetry headers (with the short `x-vr-` aliases,
+/// like the other telemetry headers): failover transitions
+/// always, served model only when something actually served
+/// (`"cache"` on a cache hit) — never a fabricated server on
+/// an error. Absent on early-committed streams, where the
+/// outcome is unknown when headers are sent, and on
+/// pre-routing rejections (auth/validation/guardrails).
+fn attach_route_headers(resp: &mut Response, failovers: u32, served_model: Option<&str>) {
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&failovers.to_string()) {
+        h.insert("x-vibe-router-failovers", v.clone());
+        h.insert("x-vr-failovers", v);
+    }
+    if let Some(model) = served_model {
+        if let Ok(v) = HeaderValue::from_str(model) {
+            h.insert("x-vibe-router-served-model", v.clone());
+            h.insert("x-vr-served-model", v);
+        }
     }
 }
 
@@ -5914,6 +6189,75 @@ fn managed_conflict_error(message: String) -> Response {
     )
 }
 
+/// Parse a stored route explanation for `/api/usage/recent`,
+/// re-emitting only the known v1 fields: a corrupt, foreign,
+/// or wrong-version value reads as `null`, and no field the
+/// driver did not write can ride along.
+fn route_explanation_value(stored: Option<&str>) -> Value {
+    let Some(text) = stored else {
+        return Value::Null;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Value::Null;
+    };
+    if value.get("v").and_then(Value::as_u64) != Some(1) {
+        return Value::Null;
+    }
+    let pick = |obj: &Value, keys: &[&str]| {
+        let mut out = serde_json::Map::new();
+        for key in keys {
+            out.insert(
+                (*key).to_string(),
+                obj.get(key).cloned().unwrap_or(Value::Null),
+            );
+        }
+        Value::Object(out)
+    };
+    let attempts: Vec<Value> = value
+        .get("attempts")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|a| {
+                    pick(
+                        a,
+                        &[
+                            "candidate",
+                            "provider",
+                            "model",
+                            "index",
+                            "outcome",
+                            "status",
+                            "contacted",
+                            "verdict",
+                            "cooldown_ms",
+                            "blocked_for_ms",
+                            "sends",
+                        ],
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = pick(
+        &value,
+        &[
+            "v",
+            "combo",
+            "chain_len",
+            "served",
+            "fell_back_past",
+            "failovers",
+            "truncated",
+        ],
+    );
+    if let Value::Object(map) = &mut out {
+        map.insert("attempts".to_string(), Value::Array(attempts));
+    }
+    out
+}
+
 /// `GET /api/usage/recent?limit=N`
 pub async fn api_usage_recent(
     State(state): State<Arc<AppState>>,
@@ -5970,6 +6314,13 @@ pub async fn api_usage_recent(
                         "usage_estimated": r.record.usage_estimated,
                         "latency_ms": r.record.latency.as_millis() as u64,
                         "failovers": r.record.failovers,
+                        "error_code": r.record.error_code,
+                        "cached": r.record.cached,
+                        // Route explanation object, or null for
+                        // cache hits / disconnects / pre-v4 rows.
+                        "route": route_explanation_value(
+                            r.record.route_explanation.as_deref()
+                        ),
                     })
                 })
                 .collect();
@@ -9003,7 +9354,7 @@ mod early_commit_guard_tests {
         let task: RouteTask = tokio::spawn(async move {
             let _set = SetOnDrop(flag);
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            Err(RouterError::Internal("unreachable".into()))
+            (Err(RouterError::Internal("unreachable".into())), None)
         });
         let guard = RouteTaskGuard {
             task: Some(task),

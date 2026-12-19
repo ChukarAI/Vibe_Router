@@ -269,7 +269,10 @@ pub struct UsageRecord {
     /// Wall-clock time from request receipt to response completion.
     #[serde(default, with = "duration_secs")]
     pub latency: Duration,
-    /// Candidates tried before success.
+    /// Failover transitions: candidates passed over before
+    /// the serving one on success; on failure, distinct
+    /// candidates passed over minus the terminal one (a
+    /// single direct failure is 0).
     #[serde(default)]
     pub failovers: u32,
     /// Cost in micro-dollars (1 USD = 1_000_000), computed at write time so
@@ -299,6 +302,30 @@ pub struct UsageRecord {
     /// unpriced count survives restarts.
     #[serde(default)]
     pub unpriced: bool,
+    /// Route explanation JSON (`{"v":1,...}`: combo, chain
+    /// length, served candidate, failover count, and the
+    /// chronological attempt trail of outcome codes / statuses
+    /// / counts — never a detail string, URL, or credential),
+    /// byte-capped at [`MAX_ROUTE_EXPLANATION_BYTES`]. `None`
+    /// for cache hits, disconnect rows, rows written before
+    /// the column existed, and explanations dropped for
+    /// exceeding the cap.
+    #[serde(default)]
+    pub route_explanation: Option<String>,
+}
+
+/// Byte cap on a stored route explanation. The server pops
+/// attempt entries (marking the trail truncated) to fit; a
+/// value still over the cap is stored as `None` rather than
+/// truncated into invalid JSON.
+pub const MAX_ROUTE_EXPLANATION_BYTES: usize = 8192;
+
+/// The explanation as stored: itself when within the byte
+/// cap, `None` when over it.
+pub fn capped_route_explanation(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .filter(|v| v.len() <= MAX_ROUTE_EXPLANATION_BYTES)
 }
 
 /// A tagged proxy persisted in storage.
@@ -361,6 +388,7 @@ impl Default for UsageRecord {
             cached: false,
             error_code: None,
             unpriced: false,
+            route_explanation: None,
         }
     }
 }

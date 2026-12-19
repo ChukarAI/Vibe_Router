@@ -23,5 +23,8 @@ mod driver;
 mod policy;
 
 pub use budget::{BudgetGate, NoBudget};
-pub use driver::{Routed, Router};
+pub use driver::{
+    AttemptExplanation, AttemptOutcomeCode, RouteExplanation, Routed, Router, VerdictCode,
+    MAX_EXPLAINED_ATTEMPTS,
+};
 pub use policy::Policy;

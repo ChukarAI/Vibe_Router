@@ -915,3 +915,38 @@ input, select { unicode-bidi: plaintext; }
   unicode-bidi: isolate;
   text-align: left;
 }
+
+/* Route explanation trail (usage log): badge + toggle under the
+   served-by cell, expandable attempt list in its own row.
+   Wraps anywhere so a long candidate id cannot force the
+   390px phone layout wider than the table scroll area. */
+.route-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.route-toggle {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 12px;
+  padding: 2px 8px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.route-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.route-meta .badge { white-space: nowrap; }
+.route-trail-cell { white-space: normal; overflow-wrap: anywhere; }
+.route-trail-cell > * { max-width: calc(100vw - 88px); }
+.route-trail {
+  margin: 6px 0 2px;
+  padding-inline-start: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+[dir="rtl"] .route-trail { direction: ltr; unicode-bidi: isolate; text-align: left; }
