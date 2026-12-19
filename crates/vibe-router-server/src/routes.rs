@@ -864,6 +864,27 @@ fn record_guardrails_stats(state: &AppState, stats: &vibe_router_translate::Guar
     }
 }
 
+/// Whether an `anthropic-beta` header value is a beta flag
+/// list: comma-separated tokens of `[A-Za-z0-9._-]`, each
+/// starting alphanumeric, 1024 bytes at most (wave 34 audit
+/// M6). Anything else — an email, a phrase, a `+phone` — is
+/// not a beta flag and never forwards; a key-shaped token
+/// passes the charset and is left to guardrails scanning.
+fn valid_anthropic_beta(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 1024
+        && value.split(',').all(|token| {
+            let token = token.trim();
+            token
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+}
+
 fn apply_guardrails_config(
     state: &AppState,
     body: &mut Value,
@@ -875,22 +896,43 @@ fn apply_guardrails_config(
     Some(stats)
 }
 
-/// Side-endpoint guardrails (wave 32 audit M1, widened wave
-/// 33 audit H1): PII only, over the whole forwarded body —
+/// Fold one part's scan into the request totals.
+fn merge_guardrails_stats(
+    into: &mut vibe_router_translate::GuardrailsStats,
+    part: vibe_router_translate::GuardrailsStats,
+) {
+    into.email += part.email;
+    into.phone += part.phone;
+    into.credit_card += part.credit_card;
+    into.api_key += part.api_key;
+    into.iban += part.iban;
+    into.injection += part.injection;
+    into.redacted += part.redacted;
+    into.blocked |= part.blocked;
+}
+
+/// Side-endpoint guardrails (wave 32 audit M1, widened waves
+/// 33/34): PII only, over the whole forwarded body —
 /// `side_route` forwards every field but `_vibe_*`, so
 /// `metadata` and unknown fields are outbound exactly like
 /// each operation's named input — plus every transcription
-/// multipart text part but `model` (an identifier, rewritten
-/// per candidate). The injection scanner never runs here:
-/// side inputs are data to embed/rank/speak/draw/classify,
-/// and a moderations input carrying an override phrase is
-/// the subject matter being judged — it must reach the
-/// classifier. `None` when guardrails do not apply.
+/// multipart carrier: part name, filename, and content-type
+/// (re-emitted upstream), and the data of every part but the
+/// `model` field (an identifier, rewritten per candidate)
+/// and the `file` audio bytes. A text part carrying a
+/// filename is still a text part, and non-UTF-8 data scans
+/// by ASCII projection (wave 34 audit M4). The injection
+/// scanner never runs here: side inputs are data to
+/// embed/rank/speak/draw/classify, and a moderations input
+/// carrying an override phrase is the subject matter being
+/// judged — it must reach the classifier. `None` when
+/// guardrails do not apply.
 fn apply_side_guardrails(
     state: &AppState,
     body: &mut Value,
     operation: UpstreamOperation,
     multipart: Option<&mut Vec<MultipartPart>>,
+
     cfg: Option<&vibe_router_config::GuardrailsConfig>,
 ) -> Option<vibe_router_translate::GuardrailsStats> {
     let cfg = cfg?;
@@ -898,45 +940,44 @@ fn apply_side_guardrails(
     let mut stats = vibe_router_translate::apply_guardrails_side(body, &params);
     if operation == UpstreamOperation::AudioTranscriptions {
         if let Some(parts) = multipart {
+            let mut seen_model = false;
             for part in parts.iter_mut() {
-                // The filename rides the disposition header
-                // upstream: scan it as text, never the file
-                // bytes themselves.
+                // Classify on the original name/filename: a
+                // redaction below must not reclassify the part.
+                let is_model_field = part.name == "model" && part.filename.is_none() && !seen_model;
+                if part.name == "model" && part.filename.is_none() {
+                    seen_model = true;
+                }
+                let is_file = part.name == "file";
+                // Name, filename, and content-type ride the
+                // part headers upstream: scan all three.
+                merge_guardrails_stats(
+                    &mut stats,
+                    vibe_router_translate::apply_guardrails_text(&mut part.name, &params),
+                );
                 if let Some(filename) = part.filename.as_mut() {
-                    let part_stats =
-                        vibe_router_translate::apply_guardrails_text(filename, &params);
-                    stats.email += part_stats.email;
-                    stats.phone += part_stats.phone;
-                    stats.credit_card += part_stats.credit_card;
-                    stats.api_key += part_stats.api_key;
-                    stats.iban += part_stats.iban;
-                    stats.injection += part_stats.injection;
-                    stats.redacted += part_stats.redacted;
-                    stats.blocked |= part_stats.blocked;
+                    merge_guardrails_stats(
+                        &mut stats,
+                        vibe_router_translate::apply_guardrails_text(filename, &params),
+                    );
+                }
+                if let Some(content_type) = part.content_type.as_mut() {
+                    merge_guardrails_stats(
+                        &mut stats,
+                        vibe_router_translate::apply_guardrails_text(content_type, &params),
+                    );
+                }
+                // The model id is rewritten per candidate; the
+                // file part is audio bytes, not text. Every
+                // other part's data is a forwarded text field —
+                // filename or not, UTF-8 or not.
+                if is_model_field || is_file {
                     continue;
                 }
-                if part.name == "model" {
-                    continue;
-                }
-                // Only UTF-8 text is scannable; a non-UTF-8
-                // part forwards verbatim (the upstream owns
-                // its decoding).
-                let Ok(text) = std::str::from_utf8(&part.data) else {
-                    continue;
-                };
-                let mut text = text.to_string();
-                let part_stats = vibe_router_translate::apply_guardrails_text(&mut text, &params);
-                if part_stats.redacted > 0 {
-                    part.data = text.into_bytes();
-                }
-                stats.email += part_stats.email;
-                stats.phone += part_stats.phone;
-                stats.credit_card += part_stats.credit_card;
-                stats.api_key += part_stats.api_key;
-                stats.iban += part_stats.iban;
-                stats.injection += part_stats.injection;
-                stats.redacted += part_stats.redacted;
-                stats.blocked |= part_stats.blocked;
+                merge_guardrails_stats(
+                    &mut stats,
+                    vibe_router_translate::apply_guardrails_bytes(&mut part.data, &params),
+                );
             }
         }
     }
@@ -1983,6 +2024,29 @@ pub async fn anthropic_messages(
     // RTK compression on the canonical body (verbatim
     // tool_result blocks dual-written), before the cache key.
     let rtk_stats = apply_rtk_config(&state, &mut routed_body, rtk.as_ref());
+    // Forward the client's `anthropic-beta` header to Anthropic
+    // upstreams (beta features are opt-in per request through
+    // it). It rides the canonical body as an internal marker —
+    // the driver extracts it into the upstream request and
+    // strips it from the body — and it is set only from the
+    // header, never from a client-supplied body field. It is
+    // set BEFORE guardrails so the value scans like every
+    // other forwarded carrier (wave 34 audit M6), and it
+    // stays in the cache key: beta flags shape the response.
+    // A value outside the beta token charset (comma-separated
+    // `[A-Za-z0-9._-]` tokens) is not a beta flag list and
+    // drops silently, as an overlong/non-printable value did.
+    if let Some(obj) = routed_body.as_object_mut() {
+        obj.remove("_vibe_anthropic_beta");
+    }
+    if let Some(beta) = headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| valid_anthropic_beta(v))
+    {
+        routed_body["_vibe_anthropic_beta"] = Value::String(beta.to_string());
+    }
     // Guardrails on the canonical body (verbatim blocks
     // dual-redacted), before the cache key. A block refuses
     // locally in the Anthropic envelope.
@@ -1998,6 +2062,17 @@ pub async fn anthropic_messages(
         );
         attach_guardrails_headers(&mut resp, guardrails_stats);
         return resp;
+    }
+    // A beta value guardrails redacted is no longer a beta
+    // flag list: drop it rather than forwarding the marker.
+    if routed_body
+        .get("_vibe_anthropic_beta")
+        .and_then(Value::as_str)
+        .is_some_and(|beta| !valid_anthropic_beta(beta))
+    {
+        if let Some(obj) = routed_body.as_object_mut() {
+            obj.remove("_vibe_anthropic_beta");
+        }
     }
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
@@ -2035,27 +2110,6 @@ pub async fn anthropic_messages(
         obj.remove("_vibe_retry");
     }
     inject_affinity_marker(&mut routed_body, &affinity_marker);
-
-    // Forward the client's `anthropic-beta` header to Anthropic
-    // upstreams (beta features are opt-in per request through it).
-    // It rides the canonical body as an internal marker — the
-    // driver extracts it into the upstream request and strips it
-    // from the body — and it is set only from the header, never
-    // from a client-supplied body field. It stays in the cache key:
-    // beta flags shape the response.
-    if let Some(obj) = routed_body.as_object_mut() {
-        obj.remove("_vibe_anthropic_beta");
-    }
-    if let Some(beta) = headers
-        .get("anthropic-beta")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| {
-            !v.is_empty() && v.len() <= 1024 && v.bytes().all(|b| (0x20..=0x7e).contains(&b))
-        })
-    {
-        routed_body["_vibe_anthropic_beta"] = Value::String(beta.to_string());
-    }
 
     // Requested stop strings, for reporting a matched
     // stop_sequence back to Anthropic clients.
@@ -3359,12 +3413,15 @@ pub async fn audio_transcriptions(
         Ok(parts) => parts,
         Err(message) => return side_bad_request(message),
     };
-    let model_parts: Vec<&MultipartPart> = parts
-        .iter()
-        .filter(|part| part.name == "model" && part.filename.is_none())
-        .collect();
-    if model_parts.len() != 1 {
-        return side_bad_request("exactly one `model` form field is required".into());
+    // Exactly one `model` part, and it must be a plain field:
+    // a second `model` part hiding behind a filename would
+    // forward unscanned and unrewritten (wave 34 audit M4).
+    let model_parts: Vec<&MultipartPart> =
+        parts.iter().filter(|part| part.name == "model").collect();
+    if model_parts.len() != 1 || model_parts[0].filename.is_some() {
+        return side_bad_request(
+            "exactly one `model` form field (without a filename) is required".into(),
+        );
     }
     let requested_model = String::from_utf8_lossy(&model_parts[0].data)
         .trim()

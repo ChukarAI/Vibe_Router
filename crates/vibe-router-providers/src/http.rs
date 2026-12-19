@@ -3047,6 +3047,14 @@ fn encode_multipart(parts: &[MultipartPart], model: &str) -> (String, Vec<u8>) {
         if part.name.contains(['\r', '\n']) {
             continue;
         }
+        // Only the one plain `model` field forwards (rewritten
+        // below): a duplicate, or a `model` part carrying a
+        // filename, is not a model field and must not ride
+        // along unscanned/unrewritten (wave 34 audit M4; the
+        // server rejects these, this is the second lock).
+        if part.name == "model" && (part.filename.is_some() || wrote_model) {
+            continue;
+        }
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         let mut disposition = format!(
             "Content-Disposition: form-data; name=\"{}\"",
@@ -3198,6 +3206,31 @@ pub fn default_client() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_multipart_drops_duplicate_and_filename_model_parts() {
+        let part = |name: &str, filename: Option<&str>, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let parts = vec![
+            part("model", None, "client/model"),
+            part("model", Some("m.txt"), "smuggled"),
+            part("model", None, "second"),
+            part("prompt", Some("p.txt"), "hello"),
+            part("file", Some("a.mp3"), "BYTES"),
+        ];
+        let (_content_type, bytes) = encode_multipart(&parts, "upstream/model");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("upstream/model"), "{text}");
+        assert!(!text.contains("client/model"), "{text}");
+        assert!(!text.contains("smuggled"), "{text}");
+        assert!(!text.contains("second"), "{text}");
+        assert_eq!(text.matches("name=\"model\"").count(), 1, "{text}");
+        assert!(text.contains("hello"), "{text}");
+    }
 
     #[tokio::test]
     async fn forward_to_slow_client_is_bounded_by_total_deadline() {

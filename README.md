@@ -615,14 +615,29 @@ curl http://localhost:20128/v1/chat/completions \
 ```
 
 Every surface (OpenAI chat, Anthropic messages, Responses)
-scans the canonical request text — message content, text
-parts, and tool-call arguments — after Caveman/RTK and before
-the cache key, so what is scanned is exactly what would go
-upstream and, under `redact`, the redacted form is what is
-cached. Tool definitions, structural fields (ids, names,
-signatures, media payloads), and router-internal fields are
-not scanned; redactions dual-write verbatim Anthropic blocks
-so an Anthropic upstream cannot replay the original.
+scans every forwarded text carrier after Caveman/RTK and
+before the cache key, so what is scanned is exactly what
+would go upstream and, under `redact`, the redacted form is
+what is cached: message content and text parts, tool-call
+arguments, tool definitions (descriptions and schema text
+are instruction text the model reads), identifier fields
+(names, ids), `metadata`/`user`/`response_format` and unknown
+top-level fields (keys included), the Anthropic carriers
+restored verbatim upstream (`mcp_servers`, `container`,
+`thinking`, …), the `anthropic-beta` header value (a value
+outside the beta token charset drops silently), and verbatim
+Anthropic blocks — citation text, document titles, unknown
+blocks, tool extra fields — deduplicated against exact
+canonical twins so the same text is never double-counted.
+Only the model id, router-internal fields, and opaque media
+at exact known paths (data-URI `image_url.url`, base64
+`source.data`, thinking signatures) are exempt. Side
+endpoints scan PII only over their whole forwarded body,
+transcription multipart part names/filenames/content-types
+and text-part data included (the `file` audio bytes and the
+`model` field aside); redactions dual-write verbatim
+Anthropic blocks so an Anthropic upstream cannot replay the
+original.
 
 PII/secret patterns are hand-rolled and conservative: email
 (placeholder locals and example domains never match), phone

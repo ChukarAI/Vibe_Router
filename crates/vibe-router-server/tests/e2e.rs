@@ -11420,6 +11420,148 @@ async fn guardrails_carriers_block_with_zero_upstream_contact() {
 }
 
 #[tokio::test]
+async fn guardrails_multipart_carriers_redact_and_duplicate_model_rejected() {
+    // Wave 34 audit M4: a prompt part WITH a filename, a
+    // non-UTF-8 text part, part name/content-type, and a
+    // duplicate model part with a filename all forwarded
+    // unscanned. Every text carrier redacts; the duplicate
+    // model part is malformed outright.
+    let mut mock = MockUpstream::json(200, "OK", r#"{"text":"hi"}"#).await;
+    let mut cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Redact,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let boundary = "----carrier-boundary";
+    let email = "jane.doe@company.co.uk";
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"; filename=\"p.txt\"\r\n\r\nnames: {email}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"{email}\"\r\n\r\nclean\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"note\"\r\nContent-Type: text/plain; owner={email}\r\n\r\nclean\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(b"hint \xff mail ");
+    body.extend_from_slice(email.as_bytes());
+    body.extend_from_slice(b" \xfe\r\n");
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n\r\nBYTES\r\n\
+             --{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-guardrails-action"], "redact");
+    assert_eq!(resp.headers()["x-vibe-guardrails-matches"], "4");
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains(email), "multipart carrier leaked: {sent}");
+    assert!(sent.contains("[REDACTED:email]"), "{sent}");
+
+    // A second `model` part hiding behind a filename is not
+    // the model field and must not forward unscanned.
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"model\"; filename=\"m.txt\"\r\n\r\n{email}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n\r\nBYTES\r\n\
+         --{boundary}--\r\n"
+    );
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "duplicate model part rejected");
+    assert_eq!(mock.request_count(), 1, "no second upstream contact");
+}
+
+#[tokio::test]
+async fn guardrails_anthropic_beta_header_scans_and_allowlist_drops() {
+    // Wave 34 audit M6: anthropic-beta forwards to Anthropic
+    // upstreams; a key-shaped value must hit guardrails, a
+    // value outside the beta token charset drops silently,
+    // and a legit beta flag passes.
+    let fake_key = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345_pqr678");
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let payload = serde_json::json!({
+        "model": "good/m", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .header("anthropic-beta", &fake_key)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "key-shaped beta blocks");
+    assert_eq!(resp.headers()["x-vibe-guardrails-action"], "block");
+    assert_eq!(mock.request_count(), 0, "zero upstream contact");
+
+    for beta in [
+        "interleaved-thinking-2025-05-14",
+        "context-1m-2025-08-07, interleaved-thinking-2025-05-14",
+        // Outside the token charset: dropped, not forwarded,
+        // and not a guardrails block (it never goes upstream).
+        "jane.doe@company.co.uk",
+    ] {
+        let resp = client()
+            .post(format!("{base}/v1/messages"))
+            .header("anthropic-beta", beta)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "beta {beta}");
+        assert_eq!(
+            resp.headers()["x-vibe-guardrails-matches"],
+            "0",
+            "beta {beta}"
+        );
+    }
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains(&fake_key), "{sent}");
+    assert!(!sent.contains("jane.doe@company.co.uk"), "{sent}");
+}
+
+#[tokio::test]
 async fn side_binary_content_type_allowlist_and_nosniff() {
     // Speech: audio/* passes, anything else becomes octet-stream.
     for (upstream_type, want) in [
