@@ -9314,6 +9314,217 @@ pub async fn api_usage_recent(
     }
 }
 
+/// Export columns, in order: the existing usage fields
+/// (the `/api/usage/recent` row plus cost/role/unpriced,
+/// and the route trail's combo strategy stated flat).
+/// No prompt/response content exists in a usage row, so
+/// none can leak; the full route trail stays on
+/// `/api/usage/recent`.
+const USAGE_EXPORT_FIELDS: [&str; 23] = [
+    "id",
+    "ts_ms",
+    "requested_model",
+    "served_model",
+    "provider",
+    "combo",
+    "status",
+    "streamed",
+    "prompt_tokens",
+    "completion_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "usage_estimated",
+    "latency_ms",
+    "failovers",
+    "cost_micros",
+    "unpriced",
+    "role",
+    "cached",
+    "error_code",
+    "operation",
+    "combo_strategy",
+    "sticky_limit",
+];
+
+/// One export row as a JSON object over
+/// [`USAGE_EXPORT_FIELDS`].
+fn usage_export_row(row: &vibe_router_storage::StoredUsage) -> Value {
+    let r = &row.record;
+    let route = route_explanation_value(r.route_explanation.as_deref());
+    json!({
+        "id": row.id,
+        "ts_ms": row.ts_ms,
+        "requested_model": r.requested_model,
+        "served_model": r.served_model,
+        "provider": r.provider,
+        "combo": r.combo,
+        "status": r.status,
+        "streamed": r.streamed,
+        "prompt_tokens": r.prompt_tokens,
+        "completion_tokens": r.completion_tokens,
+        "cache_read_input_tokens": r.cache_read_input_tokens,
+        "cache_creation_input_tokens": r.cache_creation_input_tokens,
+        "usage_estimated": r.usage_estimated,
+        "latency_ms": r.latency.as_millis() as u64,
+        "failovers": r.failovers,
+        "cost_micros": r.cost_micros,
+        "unpriced": r.unpriced,
+        "role": r.role,
+        "cached": r.cached,
+        "error_code": r.error_code,
+        "operation": r.operation,
+        "combo_strategy": route.get("combo_strategy").cloned().unwrap_or(Value::Null),
+        "sticky_limit": route.get("sticky_limit").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// One CSV cell: RFC 4180 quoting, plus a spreadsheet
+/// formula guard — a client-stated model/role name
+/// starting with `=`, `+`, `-`, `@`, tab, or CR is
+/// prefixed with `'` so opening the export in a
+/// spreadsheet cannot execute it.
+fn usage_export_csv_cell(value: &Value) -> String {
+    let raw = match value {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(text) => {
+            if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                format!("'{text}")
+            } else {
+                text.clone()
+            }
+        }
+        other => other.to_string(),
+    };
+    if raw.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw
+    }
+}
+
+/// `GET /api/usage/export?format=csv|jsonl&from_ms=&to_ms=&limit=`
+/// (wave 53 batch B) — admin-authed usage/audit export.
+/// Chronological rows in the inclusive epoch-ms range
+/// (either bound open), bounded by `limit` (default
+/// 1,000, max 10,000; one extra row is read so
+/// `x-vibe-export-truncated` states honestly whether the
+/// cap cut the range). Unknown params and malformed
+/// values are loud 400s, like `/api/usage/recent`.
+pub async fn api_usage_export(
+    State(state): State<Arc<AppState>>,
+    EnvelopeQuery(params): EnvelopeQuery<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Some(unknown) = params
+        .keys()
+        .find(|k| !matches!(k.as_str(), "format" | "from_ms" | "to_ms" | "limit"))
+    {
+        return bad_request(&format!(
+            "unknown query parameter: `{unknown}` (expected `format`, `from_ms`, `to_ms`, `limit`)"
+        ));
+    }
+    let format = match params.get("format").map(String::as_str) {
+        None | Some("jsonl") => "jsonl",
+        Some("csv") => "csv",
+        Some(other) => {
+            return bad_request(&format!(
+                "invalid `format` query parameter: `{other}` (expected `csv` or `jsonl`)"
+            ))
+        }
+    };
+    let bound = |name: &str| -> Result<Option<i64>, String> {
+        match params.get(name) {
+            None => Ok(None),
+            Some(raw) => match raw.parse::<i64>() {
+                Ok(n) if n >= 0 => Ok(Some(n)),
+                _ => Err(format!(
+                    "invalid `{name}` query parameter: `{raw}` (expected epoch milliseconds)"
+                )),
+            },
+        }
+    };
+    let from_ms = match bound("from_ms") {
+        Ok(v) => v,
+        Err(message) => return bad_request(&message),
+    };
+    let to_ms = match bound("to_ms") {
+        Ok(v) => v,
+        Err(message) => return bad_request(&message),
+    };
+    if let (Some(from), Some(to)) = (from_ms, to_ms) {
+        if from > to {
+            return bad_request("`from_ms` must not exceed `to_ms`");
+        }
+    }
+    let limit = match params.get("limit") {
+        None => 1_000,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(0) => {
+                return bad_request(
+                    "invalid `limit` query parameter: `0` (expected a positive integer)",
+                )
+            }
+            Ok(n) => n.min(10_000),
+            Err(_) => {
+                return bad_request(&format!(
+                    "invalid `limit` query parameter: `{raw}` (expected a positive integer)"
+                ))
+            }
+        },
+    };
+    if let Err(e) = state.sqlite.flush().await {
+        return persistence_error(&e.to_string());
+    }
+    // One row past the cap states truncation honestly.
+    let mut rows = match state.store.export_range(from_ms, to_ms, limit + 1) {
+        Ok(rows) => rows,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
+    let truncated = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let values: Vec<Value> = rows.iter().map(usage_export_row).collect();
+    let (content_type, filename, body) = if format == "csv" {
+        let mut body = USAGE_EXPORT_FIELDS.join(",");
+        body.push('\n');
+        for value in &values {
+            let cells: Vec<String> = USAGE_EXPORT_FIELDS
+                .iter()
+                .map(|field| usage_export_csv_cell(value.get(field).unwrap_or(&Value::Null)))
+                .collect();
+            body.push_str(&cells.join(","));
+            body.push('\n');
+        }
+        ("text/csv; charset=utf-8", "vibe-router-usage.csv", body)
+    } else {
+        let mut body = String::new();
+        for value in &values {
+            body.push_str(&value.to_string());
+            body.push('\n');
+        }
+        (
+            "application/x-ndjson; charset=utf-8",
+            "vibe-router-usage.jsonl",
+            body,
+        )
+    };
+    let mut resp = Response::new(Body::from(body));
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(disposition) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    if let Ok(count) = HeaderValue::from_str(&values.len().to_string()) {
+        headers.insert("x-vibe-export-rows", count);
+    }
+    headers.insert(
+        "x-vibe-export-truncated",
+        HeaderValue::from_static(if truncated { "true" } else { "false" }),
+    );
+    resp
+}
+
 /// `GET /api/usage/totals`
 pub async fn api_usage_totals(State(state): State<Arc<AppState>>) -> Response {
     match state.totals_cached().await {
@@ -11129,6 +11340,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(api_health))
         .route("/free-tiers", get(api_free_tiers))
         .route("/usage/recent", get(api_usage_recent))
+        .route("/usage/export", get(api_usage_export))
         .route("/usage/totals", get(api_usage_totals))
         .route("/cache/stats", get(api_cache_stats))
         .route("/cache/purge", post(api_cache_purge))
@@ -11919,6 +12131,14 @@ mod storage_error_tests {
     impl UsageStore for FailingStore {
         fn append(&self, _r: UsageRecord) {}
         fn recent(&self, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+            store_err()
+        }
+        fn export_range(
+            &self,
+            _f: Option<i64>,
+            _t: Option<i64>,
+            _l: u32,
+        ) -> StorageResult<Vec<StoredUsage>> {
             store_err()
         }
         fn totals(&self) -> StorageResult<Totals> {

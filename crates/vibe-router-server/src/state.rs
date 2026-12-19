@@ -3167,6 +3167,15 @@ mod tests {
             {
                 Err(StorageError::Backend("down".into()))
             }
+            fn export_range(
+                &self,
+                _f: Option<i64>,
+                _t: Option<i64>,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Err(StorageError::Backend("down".into()))
+            }
             fn totals(&self) -> vibe_router_storage::StorageResult<vibe_router_storage::Totals> {
                 Err(StorageError::Backend("down".into()))
             }

@@ -2749,6 +2749,38 @@ impl UsageStore for SqliteStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
+    fn export_range(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        limit: u32,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        self.check_writer_alive().map_err(StorageError::from)?;
+        // Stored `ts` is epoch seconds and `ts_ms` reads
+        // back as `ts * 1000`, so the inclusive ms range
+        // maps to whole seconds: from rounds up, to rounds
+        // down (a row is in range iff its stated ts_ms is).
+        let from_secs = from_ms.map(|ms| ms.div_euclid(1000) + i64::from(ms.rem_euclid(1000) > 0));
+        let to_secs = to_ms.map(|ms| ms.div_euclid(1000));
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, ts, requested_model, served_model, provider, combo,
+                        status, streamed, prompt_tokens, completion_tokens,
+                        usage_estimated, latency_ms, failovers, cost_micros, role, cached,
+                        error_code, unpriced, cache_read_input_tokens,
+                        cache_creation_input_tokens, route_explanation, operation
+                 FROM usage
+                 WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts <= ?2)
+                 ORDER BY id ASC LIMIT ?3",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params![from_secs, to_secs, limit], row_to_stored)
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
     fn totals(&self) -> StorageResult<Totals> {
         self.check_writer_alive().map_err(StorageError::from)?;
         totals_conn(&self.conn.lock()).map_err(StorageError::from)

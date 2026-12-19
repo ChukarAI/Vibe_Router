@@ -77,6 +77,28 @@ impl UsageStore for MemoryStore {
             .collect())
     }
 
+    fn export_range(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        limit: u32,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        // Ring is newest-first; export is chronological.
+        let mut rows: Vec<StoredUsage> = self
+            .rows
+            .lock()
+            .iter()
+            .filter(|row| {
+                from_ms.is_none_or(|from| row.ts_ms >= from)
+                    && to_ms.is_none_or(|to| row.ts_ms <= to)
+            })
+            .cloned()
+            .collect();
+        rows.reverse();
+        rows.truncate(limit as usize);
+        Ok(rows)
+    }
+
     fn totals(&self) -> StorageResult<Totals> {
         let g = self.rows.lock();
         let mut t = Totals {
@@ -211,6 +233,29 @@ mod tests {
         let rows = s.recent(10).unwrap();
         assert_eq!(rows[0].record.requested_model, "b");
         assert_eq!(s.totals().unwrap().requests, 2);
+    }
+
+    #[test]
+    fn export_range_is_chronological_and_bounded() {
+        let s = MemoryStore::default();
+        for name in ["a", "b", "c"] {
+            s.append(record(name));
+        }
+        let all = s.export_range(None, None, 10).unwrap();
+        let names: Vec<&str> = all
+            .iter()
+            .map(|r| r.record.requested_model.as_str())
+            .collect();
+        assert_eq!(names, ["a", "b", "c"], "oldest first");
+        // Inclusive bounds on ts_ms; cap truncates the tail.
+        let mid = all[1].ts_ms;
+        let ranged = s.export_range(Some(mid), Some(mid), 10).unwrap();
+        assert!(ranged.iter().all(|r| r.ts_ms == mid));
+        assert_eq!(s.export_range(None, None, 2).unwrap().len(), 2);
+        assert!(s
+            .export_range(Some(mid + 60_000), None, 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

@@ -380,6 +380,18 @@ pub trait UsageStore: Send + Sync {
     /// or read — never lose it silently.
     fn append(&self, record: UsageRecord);
     fn recent(&self, limit: u32) -> StorageResult<Vec<StoredUsage>>;
+    /// Chronological (oldest first) rows whose `ts_ms`
+    /// lies in the inclusive `[from_ms, to_ms]` range
+    /// (either bound open when `None`), at most `limit`
+    /// rows — the usage/audit export read (wave 53). The
+    /// caller asks for one row past its cap to state
+    /// truncation honestly.
+    fn export_range(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        limit: u32,
+    ) -> StorageResult<Vec<StoredUsage>>;
     fn totals(&self) -> StorageResult<Totals>;
 }
 

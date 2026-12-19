@@ -15873,6 +15873,141 @@ async fn count_tokens_on_round_robin_combo_carries_strategy_header() {
 }
 
 #[tokio::test]
+async fn usage_export_csv_jsonl_range_cap_and_admin_auth_e2e() {
+    // Wave 53 batch B: GET /api/usage/export — admin-authed
+    // usage/audit export, csv|jsonl, inclusive epoch-ms
+    // range, bounded rows with an honest truncation header,
+    // existing usage fields only (no prompt content exists
+    // to leak), chronological order.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-inference".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    cfg.server.admin_keys = vec!["sk-admin".into()];
+    cfg.router.server.admin_keys = cfg.server.admin_keys.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    // Seed three rows an hour apart; the first carries a
+    // spreadsheet-hostile model name (formula + comma +
+    // quote) to pin CSV escaping.
+    for (i, name) in ["=evil,\"model\"", "spread", "ladder"].iter().enumerate() {
+        state.store.append(vibe_router_storage::UsageRecord {
+            requested_model: (*name).into(),
+            served_model: "good/m".into(),
+            provider: "good".into(),
+            combo: Some("spread".into()),
+            status: 200,
+            prompt_tokens: 10 + i as u32,
+            completion_tokens: 2,
+            cost_micros: 42,
+            ts: 1_700_000_000 + i as i64 * 3600,
+            role: Some("code".into()),
+            operation: "chat".into(),
+            route_explanation: Some(
+                r#"{"v":1,"combo":"spread","combo_strategy":"round_robin","sticky_limit":2,"attempts":[]}"#
+                    .into(),
+            ),
+            ..Default::default()
+        });
+    }
+    state.sqlite.flush().await.unwrap();
+    let url = format!("{base}/api/usage/export");
+    // Admin auth: no key and the inference key are 401.
+    for key in [None, Some("sk-inference")] {
+        let mut req = c.get(&url);
+        if let Some(key) = key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 401, "key {key:?}");
+        let _ = resp.text().await.unwrap();
+    }
+    // JSONL default: chronological, fields present, no
+    // prompt-shaped field anywhere.
+    let resp = c.get(&url).bearer_auth("sk-admin").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["content-type"],
+        "application/x-ndjson; charset=utf-8"
+    );
+    assert_eq!(resp.headers()["x-vibe-export-rows"], "3");
+    assert_eq!(resp.headers()["x-vibe-export-truncated"], "false");
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains("prompt\""), "no prompt field: {text}");
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["requested_model"], "=evil,\"model\"");
+    assert_eq!(rows[0]["ts_ms"], 1_700_000_000_000i64);
+    assert_eq!(rows[0]["cost_micros"], 42);
+    assert_eq!(rows[0]["combo_strategy"], "round_robin");
+    assert_eq!(rows[0]["sticky_limit"], 2);
+    assert_eq!(rows[0]["operation"], "chat");
+    assert_eq!(rows[2]["requested_model"], "ladder", "chronological");
+    // Inclusive range: middle row only.
+    let resp = c
+        .get(format!(
+            "{url}?format=jsonl&from_ms={}&to_ms={}",
+            1_700_003_600_000i64, 1_700_003_600_000i64
+        ))
+        .bearer_auth("sk-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{text}");
+    assert_eq!(rows[0]["requested_model"], "spread");
+    // CSV: header row, formula guard + RFC 4180 quoting,
+    // limit cap with truncation stated.
+    let resp = c
+        .get(format!("{url}?format=csv&limit=2"))
+        .bearer_auth("sk-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/csv; charset=utf-8");
+    assert_eq!(resp.headers()["x-vibe-export-rows"], "2");
+    assert_eq!(resp.headers()["x-vibe-export-truncated"], "true");
+    let text = resp.text().await.unwrap();
+    let mut lines = text.lines();
+    let header = lines.next().unwrap();
+    assert!(header.starts_with("id,ts_ms,requested_model,"), "{header}");
+    assert!(header.contains("combo_strategy"), "{header}");
+    let first = lines.next().unwrap();
+    assert!(
+        first.contains("\"'=evil,\"\"model\"\"\""),
+        "formula-guarded + quoted cell: {first}"
+    );
+    assert_eq!(lines.count(), 1, "cap holds: {text}");
+    // Loud validation: bad format, unknown param, inverted
+    // range, zero limit.
+    for query in [
+        "format=xml",
+        "limt=2",
+        "from_ms=2000&to_ms=1000",
+        "limit=0",
+        "from_ms=banana",
+    ] {
+        let resp = c
+            .get(format!("{url}?{query}"))
+            .bearer_auth("sk-admin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{query}");
+        let _ = resp.text().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn exact_cache_semantics_are_pinned() {
     // Wave 52 cache honesty audit: the prompt cache is an
     // exact-match cache by design. This pins the stated
