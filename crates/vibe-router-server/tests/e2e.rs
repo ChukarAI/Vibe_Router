@@ -45,6 +45,7 @@ fn provider(id: &str, url: &str) -> ProviderConfig {
             quality_source: None,
         }],
         passthrough: false,
+        billing: None,
     }
 }
 
@@ -1234,6 +1235,7 @@ async fn disabled_runtime_provider_stays_disabled_across_restart_restore() {
             quality_source: None,
         }],
         passthrough: false,
+        billing: None,
         enabled,
         last_health_check: None,
     };
@@ -2236,6 +2238,7 @@ async fn provider_key_pool_rotates_and_survives_429() {
             quality_source: None,
         }],
         passthrough: false,
+        billing: None,
     }];
     cfg.router.providers = cfg.providers.clone();
 
@@ -2520,6 +2523,7 @@ async fn provider_api_exposes_key_counts() {
             quality_source: None,
         }],
         passthrough: false,
+        billing: None,
     }];
     cfg.router.providers = cfg.providers.clone();
 
@@ -4108,6 +4112,7 @@ fn pooled_cfg(url: &str, keys: Vec<&str>) -> AppConfig {
             quality_source: None,
         }],
         passthrough: false,
+        billing: None,
     }];
     cfg.router.providers = cfg.providers.clone();
     cfg
@@ -4262,8 +4267,9 @@ async fn auto_combo_advertised_with_tier_and_routable_e2e() {
 
 #[tokio::test]
 async fn auto_models_advertised_and_fail_over_on_both_surfaces_e2e() {
-    // Wave 28 batch 1: `auto` + `auto/coding` + `auto/fast` +
-    // `auto/cheap` generate over every declared model, advertise
+    // Wave 28 batch 1 + wave 29 batch 2: `auto` + `auto/coding`
+    // + `auto/fast` + `auto/cheap` + `auto/tiered` generate over
+    // every declared model, advertise
     // on /v1/models as combos with members, fail over like any
     // combo, and echo the requested auto name on both surfaces.
     let failing = MockUpstream::json(
@@ -4302,6 +4308,16 @@ async fn auto_models_advertised_and_fail_over_on_both_surfaces_e2e() {
             "{name} members (known-free / tiebreak first): {entry}"
         );
     }
+
+    // `auto/tiered` inverts the free position: unknown (good)
+    // ahead of known-free (bad) — free is the last resort.
+    let entry = model_entry(&v, "auto/tiered");
+    assert_eq!(entry["owned_by"], "combo", "{entry}");
+    assert_eq!(
+        entry["models"],
+        serde_json::json!(["good/m", "bad/m"]),
+        "tiered members: {entry}"
+    );
 
     // OpenAI surface: `auto` tries the free (failing) member
     // first, fails over to the healthy one, echoes `auto`.
@@ -4358,7 +4374,13 @@ async fn auto_models_absent_when_auto_combos_disabled_e2e() {
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    for name in ["auto", "auto/coding", "auto/fast", "auto/cheap"] {
+    for name in [
+        "auto",
+        "auto/coding",
+        "auto/fast",
+        "auto/cheap",
+        "auto/tiered",
+    ] {
         assert!(
             !ids.contains(&name),
             "auto_combos=false: no {name} in {ids:?}"
@@ -7831,6 +7853,429 @@ async fn caveman_reload_toggle_applies_live_and_status_reports() {
         .await
         .unwrap();
     assert!(resp.headers().get("x-vibe-router-caveman").is_none());
+}
+
+// ---------------------------------------------------------------- rtk + tiered (wave 29 batch 2)
+
+fn set_rtk(cfg: &mut AppConfig, enabled: bool) {
+    cfg.rtk.enabled = enabled;
+    cfg.rtk.min_bytes = 2_048;
+    cfg.rtk.head_bytes = 512;
+    cfg.rtk.tail_bytes = 512;
+    cfg.router.rtk = cfg.rtk.clone();
+}
+
+/// 100 distinct 40-byte lines (4000 bytes): over the test
+/// `min_bytes`, head/tail keep 12 lines each.
+fn big_tool_text() -> String {
+    let mut out = String::new();
+    for i in 0..100 {
+        out.push_str(&format!("line {i:04} {}\n", "x".repeat(29)));
+    }
+    out
+}
+
+fn rtk_chat_payload() -> serde_json::Value {
+    serde_json::json!({
+        "model": "good/m",
+        "messages": [
+            {"role": "user", "content": "run it"},
+            {"role": "assistant", "content": null,
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": big_tool_text()},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "next"}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn rtk_openai_surface_header_override_and_invalid() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_rtk(&mut cfg, true);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Config-enabled: upstream sees the omission marker (not the
+    // middle lines), saved bytes reported on both spellings.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&rtk_chat_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let saved: usize = resp
+        .headers()
+        .get("x-vibe-router-rtk-saved-bytes")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(saved > 0, "exact saved bytes reported");
+    assert_eq!(
+        resp.headers().get("x-vr-rtk-saved-bytes").unwrap(),
+        saved.to_string().as_str()
+    );
+    let upstream = mock.request_text(0).await;
+    assert!(upstream.contains("vibe-router rtk: omitted"), "{upstream}");
+    assert!(upstream.contains("line 0000"), "{upstream}");
+    assert!(
+        !upstream.contains("line 0050"),
+        "middle omitted: {upstream}"
+    );
+    assert!(upstream.contains("line 0099"), "{upstream}");
+
+    // Header `off` overrides the enabled config.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-rtk", "off")
+        .json(&rtk_chat_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp
+        .headers()
+        .get("x-vibe-router-rtk-saved-bytes")
+        .is_none());
+    let upstream = mock.request_text(1).await;
+    assert!(upstream.contains("line 0050"), "uncompressed: {upstream}");
+    assert!(!upstream.contains("vibe-router rtk"), "{upstream}");
+
+    // Invalid header value: 400, upstream untouched.
+    let before = mock.request_count();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-rtk", "banana")
+        .json(&rtk_chat_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(mock.request_count(), before);
+}
+
+#[tokio::test]
+async fn rtk_header_on_enables_and_other_surfaces() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_rtk(&mut cfg, false);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Config disabled, no header: uncompressed, no header.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&rtk_chat_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vr-rtk-saved-bytes").is_none());
+
+    // Header `on` enables against the disabled config.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-rtk", "on")
+        .json(&rtk_chat_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vr-rtk-saved-bytes").is_some());
+    assert!(mock
+        .request_text(1)
+        .await
+        .contains("vibe-router rtk: omitted"));
+
+    // Anthropic surface: tool_result compresses in the canonical
+    // body the (OpenAI-shaped) mock receives.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-rtk", "on")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "run it"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu1", "name": "f", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu1",
+                     "content": big_tool_text()}
+                ]},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": "next"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vr-rtk-saved-bytes").is_some());
+    assert!(mock
+        .request_text(2)
+        .await
+        .contains("vibe-router rtk: omitted"));
+
+    // Invalid on Anthropic: Anthropic-envelope 400.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-rtk", "banana")
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+
+    // Responses surface: function_call_output compresses.
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .header("x-vibe-rtk", "on")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "input": [
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "run it"}]},
+                {"type": "function_call", "call_id": "call_1",
+                 "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1",
+                 "output": big_tool_text()},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "done"}]},
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "next"}]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vr-rtk-saved-bytes").is_some());
+    assert!(mock
+        .request_text(3)
+        .await
+        .contains("vibe-router rtk: omitted"));
+
+    // Invalid on Responses: 400.
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .header("x-vibe-rtk", "banana")
+        .json(&serde_json::json!({"model": "good/m", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn rtk_cache_entries_are_separated_and_hit_reports_saved() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    set_rtk(&mut cfg, true);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = rtk_chat_payload();
+
+    // Uncompressed entry first (header off): MISS then HIT.
+    for expected in ["MISS", "HIT"] {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-rtk", "off")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers().get("x-vr-cache").unwrap(), expected);
+        assert!(r.headers().get("x-vr-rtk-saved-bytes").is_none());
+    }
+    assert_eq!(mock.request_count(), 1);
+
+    // Compressed: a different cache identity, so MISS, then its
+    // own HIT — and the HIT still reports this request's exact
+    // saved bytes.
+    let mut saved = None;
+    for expected in ["MISS", "HIT"] {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-rtk", "on")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers().get("x-vr-cache").unwrap(), expected);
+        let header = r
+            .headers()
+            .get("x-vr-rtk-saved-bytes")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        match &saved {
+            None => saved = Some(header),
+            Some(first) => assert_eq!(&header, first, "hit reports same saved bytes"),
+        }
+    }
+    assert_eq!(mock.request_count(), 2);
+
+    // Plain again: still the plain entry, no saved header.
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-rtk", "off")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert!(r.headers().get("x-vr-rtk-saved-bytes").is_none());
+    assert_eq!(mock.request_count(), 2);
+}
+
+#[tokio::test]
+async fn rtk_status_block_reload_and_saved_total() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.storage.sqlite_path = String::new();
+    cfg.router.storage.sqlite_path = String::new();
+    cfg.server.auto_discover_proxies = false;
+    cfg.router.server.auto_discover_proxies = false;
+    set_rtk(&mut cfg, false);
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["rtk"]["enabled"], false);
+    assert_eq!(status["rtk"]["min_bytes"], 2_048);
+    assert_eq!(status["rtk"]["head_bytes"], 512);
+    assert_eq!(status["rtk"]["tail_bytes"], 512);
+    assert_eq!(status["rtk"]["dedupe_repeated_lines"], true);
+    assert_eq!(status["rtk"]["keep_latest"], true);
+    assert_eq!(status["rtk"]["saved_bytes_total"], 0);
+
+    // Hot-reload enables RTK: status and requests follow.
+    let mut reloaded = cfg.clone();
+    set_rtk(&mut reloaded, true);
+    state.swap_config(&reloaded).expect("reload applies");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&rtk_chat_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let saved: u64 = resp
+        .headers()
+        .get("x-vr-rtk-saved-bytes")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(saved > 0);
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["rtk"]["enabled"], true);
+    assert_eq!(
+        status["rtk"]["saved_bytes_total"], saved,
+        "cumulative exact bytes since start"
+    );
+}
+
+#[tokio::test]
+async fn auto_tiered_subscription_billing_e2e() {
+    // Subscription provider (priced high) heads auto/tiered;
+    // priced next; known-free last. Billing is operator
+    // declaration only, set here in config.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    let mut sub = provider("subco", &mock.url());
+    sub.billing = Some(vibe_router_config::ProviderBilling::Subscription);
+    sub.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 5_000_000,
+        completion: 5_000_000,
+    });
+    let mut priced = provider("metered", &mock.url());
+    priced.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 100,
+        completion: 100,
+    });
+    let mut free = provider("freeco", &mock.url());
+    free.models[0].free = Some(true);
+    cfg.providers = vec![free, priced, sub];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = vec![];
+    cfg.router.combos = vec![];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = model_entry(&v, "auto/tiered");
+    assert_eq!(
+        entry["models"],
+        serde_json::json!(["subco/m", "metered/m", "freeco/m"]),
+        "{entry}"
+    );
+
+    // Routable: the subscription member serves first.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "auto/tiered", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "subco");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["model"], "auto/tiered");
+
+    // Status echoes the billing declaration.
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let subco = status["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "subco")
+        .unwrap();
+    assert_eq!(subco["billing"], "subscription", "{subco}");
 }
 
 #[tokio::test]

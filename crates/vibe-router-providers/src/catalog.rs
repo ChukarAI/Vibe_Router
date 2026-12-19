@@ -1225,7 +1225,14 @@ pub enum CatalogSnapshotPayload {
 /// replace the operator's model list, or deregister their provider
 /// when terms change or the entry disappears.
 fn is_anonymous_catalog_shape(p: &ConfigProvider) -> bool {
-    matches!(p.auth, Auth::None) && p.key_pool.is_empty() && p.transport.headers.is_empty()
+    // A billing declaration is operator authorship too: an
+    // anonymous registration never carries one, so a provider
+    // the operator marked `billing = "subscription"` (even with
+    // no auth/headers) is not catalog-owned shape to clobber.
+    matches!(p.auth, Auth::None)
+        && p.key_pool.is_empty()
+        && p.transport.headers.is_empty()
+        && p.billing.is_none()
 }
 
 /// Run one catalog sync/replay future, converting a panic into
@@ -2190,6 +2197,7 @@ async fn apply_catalog_doc(
                             cp.models.iter().filter_map(CatalogModel::to_spec).collect(),
                         ),
                         passthrough: true,
+                        billing: None,
                         key_pool: Arc::new(ProviderKeyPool::empty()),
                         discovery_claim_base: None,
                     },
@@ -2670,6 +2678,7 @@ async fn apply_catalog_doc(
                         auth: Auth::None,
                         models,
                         passthrough: true,
+                        billing: None,
                         key_pool: Arc::new(ProviderKeyPool::empty()),
                         discovery_claim_base: None,
                     },
@@ -2901,6 +2910,7 @@ async fn apply_catalog_doc(
                 auth: Auth::None,
                 models,
                 passthrough: true,
+                billing: None,
                 key_pool: Arc::new(ProviderKeyPool::empty()),
                 discovery_claim_base: None,
             },
@@ -3242,7 +3252,7 @@ async fn apply_catalog_doc(
         // as a malformed candidate. The reserved names are
         // rejected explicitly because on the first sync neither
         // the combo nor the alias exists yet to be looked up. The
-        // four auto models are rejected by name for the same
+        // five auto models are rejected by name for the same
         // reason: with `server.auto_combos = false` (or a provider
         // named `auto` suppressing generation) `auto/coding` could
         // otherwise resolve as a concrete member, and the chain
@@ -3850,6 +3860,7 @@ mod retention_tests {
             },
             models: vec![spec("m0")],
             passthrough: true,
+            billing: None,
             key_pool: Arc::new(ProviderKeyPool::empty()),
             discovery_claim_base: None,
         }
@@ -4024,6 +4035,7 @@ mod prevalidation_tests {
             auth: Auth::None,
             models: Vec::new(),
             passthrough: true,
+            billing: None,
             key_pool: Arc::new(ProviderKeyPool::empty()),
             discovery_claim_base: None,
         }

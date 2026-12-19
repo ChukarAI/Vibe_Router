@@ -23,7 +23,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use vibe_router_config::connect::KeyRef;
-use vibe_router_config::{AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier};
+use vibe_router_config::{
+    AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier, ProviderBilling, RtkConfig,
+};
 use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
 use vibe_router_health::HealthState;
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyOrigin, ProxyTag, Registry};
@@ -96,6 +98,14 @@ pub struct AppState {
     caveman_state: AtomicU8,
     /// Caveman directive override (`caveman.prompt`), reload-updated.
     caveman_prompt: RwLock<Option<String>>,
+    /// RTK compression (`[rtk]`), reload-updated as one snapshot
+    /// so a request never pairs a reloaded threshold with the
+    /// previous head/tail bounds.
+    rtk: RwLock<RtkConfig>,
+    /// Cumulative exact tool-result bytes RTK removed since
+    /// process start (canonical text; verbatim dual-write not
+    /// double-counted). Bytes only — no token/dollar derivation.
+    rtk_saved_total: AtomicU64,
     /// Opt-in pre-header stream early-commit grace
     /// (`strategy.stream_early_commit_ms`), reload-updated.
     /// `0` = disabled (config validation rejects an explicit 0,
@@ -1342,6 +1352,8 @@ impl AppState {
             stream_cache_enabled: AtomicBool::new(cfg.cache.stream_cache),
             caveman_state: AtomicU8::new(pack_caveman(&cfg.caveman)),
             caveman_prompt: RwLock::new(cfg.caveman.prompt.clone()),
+            rtk: RwLock::new(cfg.rtk.clone()),
+            rtk_saved_total: AtomicU64::new(0),
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
@@ -1536,6 +1548,25 @@ impl AppState {
             prompt: self.caveman_prompt.read().clone(),
         }
         .directive(level)
+    }
+
+    /// The `[rtk]` config as one snapshot (reload-updated).
+    pub fn rtk_snapshot(&self) -> RtkConfig {
+        self.rtk.read().clone()
+    }
+
+    /// Book one request's exact RTK saving into the cumulative
+    /// since-start total reported on `GET /api/status`.
+    pub fn record_rtk_saved(&self, saved_bytes: u64) {
+        if saved_bytes > 0 {
+            self.rtk_saved_total
+                .fetch_add(saved_bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Cumulative RTK saved bytes since process start.
+    pub fn rtk_saved_total(&self) -> u64 {
+        self.rtk_saved_total.load(Ordering::Relaxed)
     }
 
     /// How connection snippets refer to the inference key: the
@@ -2070,6 +2101,8 @@ impl AppState {
         *self.caveman_prompt.write() = cfg.caveman.prompt.clone();
         self.caveman_state
             .store(pack_caveman(&cfg.caveman), Ordering::Relaxed);
+        // RTK applies on reload the same way: one snapshot swap.
+        *self.rtk.write() = cfg.rtk.clone();
         self.stream_early_commit_ms.store(
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             Ordering::Relaxed,
@@ -2275,6 +2308,13 @@ pub fn provider_from_runtime(
             })
             .collect(),
         passthrough: rp.passthrough,
+        // Stored billing was validated at the write boundary;
+        // anything but the one known spelling reads as
+        // undeclared rather than inventing a ranking.
+        billing: match rp.billing.as_deref() {
+            Some("subscription") => Some(ProviderBilling::Subscription),
+            _ => None,
+        },
     }
 }
 
@@ -2322,6 +2362,7 @@ pub fn runtime_from_provider_config(
             })
             .collect(),
         passthrough: p.passthrough,
+        billing: p.billing.map(|b| b.as_str().to_string()),
         enabled: None,
         last_health_check: None,
     }
@@ -2831,6 +2872,7 @@ mod tests {
                 quality_source: None,
             }],
             passthrough: false,
+            billing: None,
             enabled: Some(true),
             last_health_check: None,
         });
@@ -3276,6 +3318,7 @@ mod tests {
                 quality_source: Some("benchmark:test".into()),
             }],
             passthrough: false,
+            billing: None,
             enabled: Some(false),
             last_health_check: Some(123),
         };
@@ -3347,6 +3390,7 @@ mod tests {
                 quality_source: None,
             }],
             passthrough: false,
+            billing: None,
         }];
         c.router.providers = c.providers.clone();
         let state = AppState::build(&c, None).await.unwrap();
@@ -4376,6 +4420,7 @@ mod tests {
                         })
                         .collect(),
                     passthrough: false,
+                    billing: None,
                     enabled: Some(true),
                     last_health_check: None,
                 };

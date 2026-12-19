@@ -624,7 +624,7 @@ fn ranked_pick(
 ) -> Option<String> {
     // Aliases carry no metadata of their own in the registry list;
     // ranking them would be ranking a name. Combos stay: their
-    // advertised metadata is the members' guarantee. The four
+    // advertised metadata is the members' guarantee. The five
     // generated auto models are excluded: their advertised
     // metadata is the guarantee over *every* declared model
     // (weakest tier, no tools guarantee), so ranking them would

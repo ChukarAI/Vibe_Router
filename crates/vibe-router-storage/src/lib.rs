@@ -105,6 +105,10 @@ pub struct RuntimeProvider {
     pub models: Vec<RuntimeModel>,
     #[serde(default)]
     pub passthrough: bool,
+    /// Operator-declared billing shape (`"subscription"`), as
+    /// written; absent in older payloads reads as undeclared.
+    #[serde(default)]
+    pub billing: Option<String>,
     /// `None` = unspecified: an upsert preserves the stored value
     /// (a brand-new provider defaults to enabled). `Some(false)` is
     /// an explicit disable that round-trips losslessly.
@@ -136,6 +140,7 @@ impl std::fmt::Debug for RuntimeProvider {
             .field("headers", &header_names(&self.headers))
             .field("models", &self.models)
             .field("passthrough", &self.passthrough)
+            .field("billing", &self.billing)
             .field("enabled", &self.enabled)
             .field("last_health_check", &self.last_health_check)
             .finish()
@@ -229,6 +234,7 @@ impl From<RuntimeProvider> for types::Provider {
                 })
                 .collect(),
             passthrough: rp.passthrough,
+            billing: rp.billing,
             last_health_check: rp.last_health_check,
             enabled: rp.enabled.unwrap_or(true),
         }
@@ -266,6 +272,7 @@ impl From<types::Provider> for RuntimeProvider {
                 })
                 .collect(),
             passthrough: p.passthrough,
+            billing: p.billing,
             enabled: Some(p.enabled),
             last_health_check: p.last_health_check,
         }
@@ -412,6 +419,7 @@ mod tests {
             )],
             models: Vec::new(),
             passthrough: false,
+            billing: None,
             enabled: None,
             last_health_check: None,
         };
@@ -457,6 +465,7 @@ mod tests {
                 quality_source: Some("src".into()),
             }],
             passthrough: true,
+            billing: None,
             enabled: Some(false),
             last_health_check: Some(12345),
         };

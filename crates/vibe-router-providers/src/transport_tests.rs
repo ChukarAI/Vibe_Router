@@ -42,6 +42,7 @@ fn provider(id: &str, base_url: &str, secret: &str) -> ProviderConfig {
             quality_source: None,
         }],
         passthrough: false,
+        billing: None,
     }
 }
 
@@ -77,6 +78,7 @@ fn pooled_provider(id: &str, base_url: &str, keys: Vec<&str>) -> ProviderConfig 
             quality_source: None,
         }],
         passthrough: false,
+        billing: None,
     }
 }
 
@@ -223,6 +225,7 @@ async fn bearer_scheme_with_empty_pool_is_no_credential_not_connect() {
         },
         models: vec![],
         passthrough: true,
+        billing: None,
         key_pool: Arc::new(ProviderKeyPool::empty()),
         discovery_claim_base: None,
     });
@@ -257,6 +260,7 @@ async fn allow_local_upstreams_shared_atomic_is_read_live() {
         auth: Auth::None,
         models: vec![],
         passthrough: true,
+        billing: None,
         key_pool: Arc::new(ProviderKeyPool::empty()),
         discovery_claim_base: None,
     });

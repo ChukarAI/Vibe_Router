@@ -43,6 +43,9 @@ pub struct RouterConfig {
     /// Caveman mode: an opt-in terse-style system directive.
     #[serde(default)]
     pub caveman: CavemanConfig,
+    /// RTK compression: opt-in shrinking of oversized tool results.
+    #[serde(default)]
+    pub rtk: RtkConfig,
     /// When true, custom `error_rules` fully replace the built-in defaults.
     /// When false (default), custom rules are merged ahead of the defaults so
     /// the baseline classification still applies to anything not overridden.
@@ -65,6 +68,7 @@ impl Default for RouterConfig {
             roles: None,
             cache: CacheConfig::default(),
             caveman: CavemanConfig::default(),
+            rtk: RtkConfig::default(),
             replace_default_error_rules: false,
         }
     }
@@ -127,6 +131,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("roles", &self.roles)
             .field("cache", &self.cache)
             .field("caveman", &self.caveman)
+            .field("rtk", &self.rtk)
             .field(
                 "replace_default_error_rules",
                 &self.replace_default_error_rules,
@@ -191,6 +196,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("headers", &header_names(&self.headers))
             .field("models", &self.models)
             .field("passthrough", &self.passthrough)
+            .field("billing", &self.billing)
             .finish()
     }
 }
@@ -421,12 +427,13 @@ impl RouterConfig {
                 )));
             }
             // `auto` is reserved for the generated auto model
-            // (`auto` / `auto/coding` / `auto/fast` / `auto/cheap`):
+            // (`auto` / `auto/coding` / `auto/fast` / `auto/cheap` /
+            // `auto/tiered`):
             // a provider with that id would own the `auto/…`
             // namespace and shadow/confuse every generated chain.
             if p.id == vibe_router_core::AUTO_MODEL {
                 return Err(ConfigError::invalid(
-                    "provider id `auto` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`); rename the provider",
+                    "provider id `auto` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/tiered`); rename the provider",
                 ));
             }
             // base_url must be an absolute http(s) URL with a host: a
@@ -896,6 +903,38 @@ impl RouterConfig {
                 ));
             }
         }
+        // RTK bounds: head+tail plus marker room must stay below
+        // the eligibility threshold, or a "compressed" result
+        // could be as large as the original; floors keep the
+        // kept context meaningful, ceilings keep a typo (an
+        // extra zero) from disabling compression silently.
+        // Validated even when disabled, like caveman.prompt: a
+        // broken section must fail at load, not at first enable.
+        {
+            let rtk = &self.rtk;
+            for (name, value, max) in [
+                ("rtk.min_bytes", rtk.min_bytes, RTK_MIN_BYTES_MAX),
+                ("rtk.head_bytes", rtk.head_bytes, RTK_HEAD_TAIL_MAX),
+                ("rtk.tail_bytes", rtk.tail_bytes, RTK_HEAD_TAIL_MAX),
+            ] {
+                if value < RTK_BYTES_FLOOR {
+                    return Err(ConfigError::invalid(format!(
+                        "{name} {value} is below the minimum {RTK_BYTES_FLOOR}"
+                    )));
+                }
+                if value > max {
+                    return Err(ConfigError::invalid(format!(
+                        "{name} {value} exceeds the maximum {max}"
+                    )));
+                }
+            }
+            if rtk.head_bytes + rtk.tail_bytes + RTK_MARKER_ROOM_BYTES >= rtk.min_bytes {
+                return Err(ConfigError::invalid(format!(
+                    "rtk.head_bytes + rtk.tail_bytes + {RTK_MARKER_ROOM_BYTES} must be below rtk.min_bytes ({} + {} + {RTK_MARKER_ROOM_BYTES} >= {})",
+                    rtk.head_bytes, rtk.tail_bytes, rtk.min_bytes
+                )));
+            }
+        }
         // A catalog URL typo otherwise fails every sync forever
         // with a fetch error instead of failing config load.
         if let Some(url) = &self.server.remote_catalog_url {
@@ -1046,7 +1085,7 @@ impl RouterConfig {
             // silently replace the generated chain.
             if c.name == vibe_router_core::AUTO_MODEL {
                 return Err(ConfigError::invalid(
-                    "combo name `auto` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`); rename the combo",
+                    "combo name `auto` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/tiered`); rename the combo",
                 ));
             }
             if c.models.is_empty() {
@@ -1357,11 +1396,13 @@ pub struct ServerConfig {
     /// Generate auto-combos: one same-model combo per canonical
     /// model identity served by ≥2 providers (e.g. `deepseek-chat`
     /// grouping every provider's DeepSeek Chat), an `others` combo
-    /// for identity-unclear free entries, and the four auto models
+    /// for identity-unclear free entries, and the five auto models
     /// over every declared model — `auto` (known-free first),
     /// `auto/coding` (known tool-capable/strong first), `auto/fast`
     /// (lowest measured/stated latency first, known-unreliable
-    /// last), `auto/cheap` (known-free/lowest stated price first) —
+    /// last), `auto/cheap` (known-free/lowest stated price first),
+    /// `auto/tiered` (subscription providers first, then priced,
+    /// then unknown/unpriced-paid, known-free last) —
     /// each a failover chain capped at 64 members. Default ON —
     /// automatic grouping is the point; set `false` to keep only
     /// config/runtime combos (and `daily-free`), with no `auto`
@@ -1378,7 +1419,11 @@ pub struct ServerConfig {
     /// because measured order can oscillate as samples age; the
     /// declared combo order stays authoritative until the operator
     /// asks otherwise. Never drops a candidate and never reorders
-    /// a direct `provider/model` request.
+    /// a direct `provider/model` request. The generated
+    /// `auto/cheap` and `auto/tiered` chains are exempt: their
+    /// order is a price/billing ladder, and latency reordering
+    /// would silently spend past a cheaper tier. Capability
+    /// demotion and the daily-budget gate still apply to them.
     ///
     /// Feed: while this or `auto_combos` is enabled, the server
     /// refreshes the measured aggregates into the registry every
@@ -1679,6 +1724,79 @@ impl CavemanConfig {
         format!(
             "{style} Keep code, JSON, tool arguments, error messages, file              paths, commands, and numbers exact and complete; never              abbreviate or alter them. Do not drop required detail,              warnings, or caveats that affect correctness or safety."
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RTK: opt-in tool-result compression
+// ---------------------------------------------------------------------------
+
+/// Floor for every `[rtk]` byte bound. Below 1 KiB the kept
+/// head/tail (or the eligibility threshold) is too small to be
+/// meaningful context.
+pub const RTK_BYTES_FLOOR: usize = 1_024;
+/// Ceiling for `rtk.min_bytes` (4 MiB): a threshold above this
+/// would compress almost nothing a client can send (bodies cap
+/// at 32 MiB) and reads as a typo.
+pub const RTK_MIN_BYTES_MAX: usize = 4 * 1024 * 1024;
+/// Ceiling for `rtk.head_bytes` / `rtk.tail_bytes` (1 MiB each).
+pub const RTK_HEAD_TAIL_MAX: usize = 1024 * 1024;
+/// Marker room in the `head + tail + room < min` validation:
+/// the omission marker itself must fit inside the saving.
+pub const RTK_MARKER_ROOM_BYTES: usize = 512;
+
+fn default_rtk_min_bytes() -> usize {
+    16_384
+}
+fn default_rtk_head_tail_bytes() -> usize {
+    6_144
+}
+
+/// `[rtk]` — compress oversized tool results in the canonical
+/// request body before routing (see `vibe-router-translate::rtk`
+/// for the rewrite rules). Off by default; a per-request
+/// `x-vibe-rtk` header (`off|on`) overrides this section either
+/// way. Savings are exact bytes of tool-result text removed —
+/// no token or dollar figure is claimed anywhere.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RtkConfig {
+    /// Master switch for requests without an `x-vibe-rtk`
+    /// header. Default `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// A tool-result text must exceed this many bytes (and span
+    /// at least 50 lines) to be eligible. Default 16384.
+    #[serde(default = "default_rtk_min_bytes")]
+    pub min_bytes: usize,
+    /// Whole lines kept from the head, up to this many bytes.
+    /// Default 6144.
+    #[serde(default = "default_rtk_head_tail_bytes")]
+    pub head_bytes: usize,
+    /// Whole lines kept from the tail, up to this many bytes.
+    /// Default 6144.
+    #[serde(default = "default_rtk_head_tail_bytes")]
+    pub tail_bytes: usize,
+    /// Collapse consecutive duplicate-line runs (≥4) before, and
+    /// possibly instead of, truncating. Default `true`.
+    #[serde(default = "default_true")]
+    pub dedupe_repeated_lines: bool,
+    /// Skip tool results after the last assistant message (the
+    /// newest, not-yet-answered evidence). Default `true`.
+    #[serde(default = "default_true")]
+    pub keep_latest: bool,
+}
+
+impl Default for RtkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_bytes: default_rtk_min_bytes(),
+            head_bytes: default_rtk_head_tail_bytes(),
+            tail_bytes: default_rtk_head_tail_bytes(),
+            dedupe_repeated_lines: true,
+            keep_latest: true,
+        }
     }
 }
 
@@ -2001,6 +2119,39 @@ pub struct ProviderConfig {
     /// resolution time rather than being tried and failed.
     #[serde(default)]
     pub passthrough: bool,
+    /// Operator-declared billing shape. The only value is
+    /// `"subscription"`: this provider is paid for by a flat
+    /// subscription the operator already holds, so its marginal
+    /// per-request cost is zero *to them* and `auto/tiered`
+    /// tries it first. This is an operator declaration only —
+    /// never inferred from the provider id, URL, or model names,
+    /// and it changes nothing else: stated prices still price
+    /// recorded usage and the daily budget exactly as before.
+    /// Absent = undeclared (the provider ranks by its models'
+    /// stated free/price metadata). An unknown value is a
+    /// config parse error, never a silent default.
+    #[serde(default)]
+    pub billing: Option<ProviderBilling>,
+}
+
+/// Provider billing shape (`billing = "subscription"`). One
+/// variant on purpose: the enum is the extension point, and an
+/// unrecognized spelling rejects at parse instead of silently
+/// ranking as undeclared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderBilling {
+    /// Flat subscription already paid for; marginal cost zero.
+    Subscription,
+}
+
+impl ProviderBilling {
+    /// Wire/log spelling (`subscription`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderBilling::Subscription => "subscription",
+        }
+    }
 }
 
 /// Serde-compatible wrapper around [`vibe_router_core::WireFormat`].
@@ -2298,6 +2449,7 @@ mod tests {
             headers: vec![("Authorization".into(), "Bearer SENTINEL_HEADER".into())],
             models: Vec::new(),
             passthrough: false,
+            billing: None,
         });
         for dbg in [
             format!("{cfg:?}"),
@@ -2490,7 +2642,7 @@ id = "gpt-plain:free"
             format!("{MINIMAL_PROVIDER}[[combos]]\nname = \"auto\"\nmodels = [\"openai/gpt-x\"]\n");
         let err = RouterConfig::parse_str(&toml).expect_err("combo `auto` must reject");
         assert!(err.to_string().contains("reserved"), "{err}");
-        // Combo members naming any of the four auto models reject
+        // Combo members naming any of the five auto models reject
         // by name (not as an unknown provider).
         for member in vibe_router_core::AUTO_MODELS {
             let toml =
@@ -2830,6 +2982,83 @@ id = "gpt-x"
         }
         // Unknown key in the section rejects (deny_unknown_fields).
         assert!(RouterConfig::parse_str("[caveman]\nsavings = 65\n").is_err());
+    }
+
+    #[test]
+    fn rtk_config_defaults_and_parse() {
+        let cfg = RouterConfig::parse_str("").unwrap();
+        assert!(!cfg.rtk.enabled, "off by default");
+        assert_eq!(cfg.rtk.min_bytes, 16_384);
+        assert_eq!(cfg.rtk.head_bytes, 6_144);
+        assert_eq!(cfg.rtk.tail_bytes, 6_144);
+        assert!(cfg.rtk.dedupe_repeated_lines);
+        assert!(cfg.rtk.keep_latest);
+
+        let cfg = RouterConfig::parse_str(
+            "[rtk]\nenabled = true\nmin_bytes = 8192\nhead_bytes = 2048\ntail_bytes = 1024\ndedupe_repeated_lines = false\nkeep_latest = false\n",
+        )
+        .unwrap();
+        assert!(cfg.rtk.enabled);
+        assert_eq!(cfg.rtk.min_bytes, 8_192);
+        assert_eq!(cfg.rtk.head_bytes, 2_048);
+        assert_eq!(cfg.rtk.tail_bytes, 1_024);
+        assert!(!cfg.rtk.dedupe_repeated_lines);
+        assert!(!cfg.rtk.keep_latest);
+    }
+
+    #[test]
+    fn rtk_invalid_bounds_and_unknown_keys_are_rejected() {
+        for (toml, needle) in [
+            // Below the 1 KiB floor.
+            ("[rtk]\nmin_bytes = 512\n", "rtk.min_bytes"),
+            ("[rtk]\nhead_bytes = 100\n", "rtk.head_bytes"),
+            ("[rtk]\ntail_bytes = 0\n", "rtk.tail_bytes"),
+            // Above the ceilings.
+            ("[rtk]\nmin_bytes = 8388608\n", "rtk.min_bytes"),
+            ("[rtk]\nhead_bytes = 2097152\n", "rtk.head_bytes"),
+            // head + tail + 512 must stay below min_bytes
+            // (6144 + 6144 + 512 = 12800 >= 8192), even disabled.
+            (
+                "[rtk]\nmin_bytes = 8192\n",
+                "rtk.head_bytes + rtk.tail_bytes",
+            ),
+            (
+                "[rtk]\nmin_bytes = 12800\n",
+                "rtk.head_bytes + rtk.tail_bytes",
+            ),
+        ] {
+            let err = RouterConfig::parse_str(toml).expect_err("must reject");
+            assert!(err.to_string().contains(needle), "{toml}: {err}");
+        }
+        // Boundary: head + tail + 512 == min - 1 parses.
+        RouterConfig::parse_str("[rtk]\nmin_bytes = 12801\n").unwrap();
+        // Unknown key rejects (deny_unknown_fields): no savings
+        // percentage knob exists to claim.
+        assert!(RouterConfig::parse_str("[rtk]\nsavings_pct = 65\n").is_err());
+    }
+
+    #[test]
+    fn provider_billing_subscription_parses_and_unknown_rejects() {
+        let toml = "[[providers]]\nid = \"sub\"\nbase_url = \"https://api.example/v1\"\nbilling = \"subscription\"\n[[providers.models]]\nid = \"m\"\n";
+        let cfg = RouterConfig::parse_str(toml).unwrap();
+        assert_eq!(
+            cfg.providers[0].billing,
+            Some(ProviderBilling::Subscription)
+        );
+        assert_eq!(ProviderBilling::Subscription.as_str(), "subscription");
+
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).unwrap();
+        assert_eq!(cfg.providers[0].billing, None, "absent = undeclared");
+
+        for bad in ["free", "paid", "Subscription", "sub"] {
+            let toml = format!(
+                "[[providers]]\nid = \"sub\"\nbase_url = \"https://api.example/v1\"\nbilling = \"{bad}\"\n"
+            );
+            assert!(
+                RouterConfig::parse_str(&toml).is_err(),
+                "billing = {bad:?} must reject, never rank as undeclared"
+            );
+        }
     }
 
     #[test]

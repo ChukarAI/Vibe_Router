@@ -18,14 +18,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use vibe_router_config::{AppConfig, ProviderConfig};
+use vibe_router_config::{AppConfig, ProviderBilling, ProviderConfig};
 use vibe_router_core::{
     Candidate, Combo, MeasuredStats, ModelInfo, ModelRegistry, ModelSpec, Resolution, RouterError,
     Transport,
 };
 
 pub mod auto;
-pub use auto::{generate_auto_combos, AutoMember, AUTO_MODEL_MEMBER_CAP, OTHERS_COMBO};
+pub use auto::{
+    generate_auto_combos, AutoMember, AUTO_MODEL_MEMBER_CAP, OTHERS_COMBO, TIERED_FREE_RESERVE,
+};
 
 mod http;
 pub use http::{default_client, HttpUpstream};
@@ -76,6 +78,11 @@ pub struct ConfigProvider {
     pub models: Vec<ModelSpec>,
     /// Whether undeclared models are forwarded rather than rejected.
     pub passthrough: bool,
+    /// Operator-declared billing shape (`billing =
+    /// "subscription"`), carried from config/runtime declaration
+    /// into `auto/tiered` member ordering. `None` = undeclared;
+    /// never inferred.
+    pub billing: Option<ProviderBilling>,
     /// Rotation/cooldown state for this provider's API keys. Shared across
     /// clones, so a 429 on one in-flight request cools the key for every
     /// later one.
@@ -152,7 +159,7 @@ pub struct Registry {
     disabled_providers: Arc<RwLock<HashSet<String>>>,
     proxies: Arc<proxy::ProxyPool>,
     /// Auto-combo generation switch (`server.auto_combos`, default
-    /// on): same-model groups plus the four `auto` models. Read on
+    /// on): same-model groups plus the five `auto` models. Read on
     /// every rebuild; set from config on load.
     auto_combos_enabled: Arc<AtomicBool>,
     /// Latest measured serving stats per `provider/model`, fed by the
@@ -225,7 +232,7 @@ struct RegistryData {
     /// one by name — and deleting a runtime combo must reveal it again.
     file_combos: HashMap<String, Combo>,
     /// Generated auto-combos (same-model groups, `others`, and the
-    /// four `auto` models), unmerged. Lowest precedence: a file or
+    /// five `auto` models), unmerged. Lowest precedence: a file or
     /// runtime combo of the same name replaces (in fact, prevents)
     /// the generated one.
     auto_combos: HashMap<String, Combo>,
@@ -328,7 +335,7 @@ impl Registry {
     /// Rebuild the merged registry view from the file half plus every
     /// runtime layer (runtime providers/combos, catalog overlays,
     /// aliases, measured stats) and regenerate the auto-combos
-    /// (same-model groups plus the four `auto` models).
+    /// (same-model groups plus the five `auto` models).
     /// Precedence, lowest first: auto-combos < file combos < runtime
     /// combos; for providers, runtime < file (see the type docs).
     /// Auto-combo generation additionally skips any name a
@@ -396,10 +403,15 @@ impl Registry {
             reserved.insert(crate::catalog::FREE_ALIAS.to_string());
             let members: Vec<AutoMember> = providers
                 .values()
-                .flat_map(|p| p.models.iter().map(|m| AutoMember::from_spec(&p.id, m)))
+                .flat_map(|p| {
+                    let subscription = p.billing == Some(ProviderBilling::Subscription);
+                    p.models
+                        .iter()
+                        .map(move |m| AutoMember::from_spec(&p.id, subscription, m))
+                })
                 .collect();
             // Provider ids separately: a provider named `auto`
-            // suppresses all four auto models, while a combo/alias
+            // suppresses all five auto models, while a combo/alias
             // named `auto` owns only the bare name (see auto.rs).
             let provider_ids: HashSet<String> = providers.keys().cloned().collect();
             let (combos, skipped) =
@@ -764,7 +776,7 @@ impl Registry {
     }
 
     /// Generated auto-combo names currently live (same-model
-    /// groups, `others`, and the four `auto` models).
+    /// groups, `others`, and the five `auto` models).
     pub fn auto_combo_names(&self) -> Vec<String> {
         let mut names: Vec<_> = self.inner.read().auto_combos.keys().cloned().collect();
         names.sort();
@@ -1009,7 +1021,7 @@ impl Registry {
     /// the name belongs to the generated auto model. A pre-existing
     /// file/runtime combo of that name may still be updated — it
     /// owns the name and generation yields to it — and a member
-    /// naming any of the four auto models is always rejected
+    /// naming any of the five auto models is always rejected
     /// (members are concrete ids, never a generated chain).
     pub fn validate_combo_members(&self, name: &str, models: &[String]) -> Result<(), String> {
         let data = self.inner.read();
@@ -1019,7 +1031,7 @@ impl Registry {
             && !self.runtime.read().contains_key(name)
         {
             return Err(format!(
-                "combo `{name}` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`) and cannot be created"
+                "combo `{name}` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/tiered`) and cannot be created"
             ));
         }
         // A new combo must not shadow an existing alias either
@@ -1120,7 +1132,7 @@ impl Registry {
         // name owns it — generation yields — and may be retargeted.
         if vibe_router_core::is_auto_model(alias) && !aliases.contains_key(alias) {
             return Err(format!(
-                "alias `{alias}` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`) and cannot be set"
+                "alias `{alias}` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/tiered`) and cannot be set"
             ));
         }
         if data.combos.contains_key(alias) {
@@ -1378,6 +1390,7 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
         // cannot drift between config's view and the registry's.
         models: p.model_specs(),
         passthrough: p.passthrough,
+        billing: p.billing,
         key_pool: Arc::new(key_pool),
         discovery_claim_base: None,
     }
@@ -1706,6 +1719,7 @@ mod tests {
                 })
                 .collect(),
             passthrough,
+            billing: None,
         }
     }
 
@@ -1717,6 +1731,7 @@ mod tests {
             strategy: Default::default(),
             cache: Default::default(),
             caveman: Default::default(),
+            rtk: Default::default(),
             providers: providers.clone(),
             combos: combos.clone(),
             roles: None,
@@ -1731,6 +1746,7 @@ mod tests {
                 roles: None,
                 cache: Default::default(),
                 caveman: Default::default(),
+                rtk: Default::default(),
                 replace_default_error_rules: false,
             },
             source_path: None,
@@ -1962,9 +1978,10 @@ mod tests {
                 "auto/cheap",
                 "auto/coding",
                 "auto/fast",
+                "auto/tiered",
                 "c1"
             ],
-            "concrete models, the four generated auto models, and the authored combo"
+            "concrete models, the five generated auto models, and the authored combo"
         );
     }
 
@@ -2233,6 +2250,7 @@ mod tests {
                 "auto/cheap",
                 "auto/coding",
                 "auto/fast",
+                "auto/tiered",
                 "deepseek-chat"
             ]
         );
@@ -2284,7 +2302,13 @@ mod tests {
         ));
         assert_eq!(
             r.auto_combo_names(),
-            vec!["auto", "auto/cheap", "auto/coding", "auto/fast"]
+            vec![
+                "auto",
+                "auto/cheap",
+                "auto/coding",
+                "auto/fast",
+                "auto/tiered"
+            ]
         );
         assert_eq!(
             r.combo("deepseek-chat").unwrap().models,
@@ -2297,7 +2321,13 @@ mod tests {
         r.set_alias("deepseek-chat", "deepseek/deepseek-chat");
         assert_eq!(
             r.auto_combo_names(),
-            vec!["auto", "auto/cheap", "auto/coding", "auto/fast"],
+            vec![
+                "auto",
+                "auto/cheap",
+                "auto/coding",
+                "auto/fast",
+                "auto/tiered"
+            ],
             "alias reservation regenerates the same-model auto-combo away"
         );
     }
@@ -2358,7 +2388,7 @@ mod tests {
         }
         // `auto` is free-first.
         assert_eq!(r.combo("auto").unwrap().models[0], "orx/model-a");
-        // No declared models anywhere: the four are omitted.
+        // No declared models anywhere: the five are omitted.
         let empty = Registry::from_config(&cfg(vec![provider("gw", vec![], true)], vec![]));
         assert!(empty.auto_combo_names().is_empty());
         for name in vibe_router_core::AUTO_MODELS {
@@ -2367,6 +2397,56 @@ mod tests {
                 "no declared models: no {name}"
             );
         }
+    }
+
+    #[test]
+    fn auto_tiered_ranks_subscription_provider_first() {
+        // Billing plumbs config -> ConfigProvider -> AutoMember:
+        // the subscription provider's model heads auto/tiered
+        // even with a high stated price; priced next; free last.
+        // Without the declaration the same provider ranks priced.
+        let mut sub = provider("subco", vec!["big"], false);
+        sub.billing = Some(ProviderBilling::Subscription);
+        sub.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+            prompt: 5_000_000,
+            completion: 5_000_000,
+        });
+        let mut priced = provider("metered", vec!["mid"], false);
+        priced.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+            prompt: 100,
+            completion: 100,
+        });
+        let mut free = provider("freeco", vec!["small"], false);
+        free.models[0].free = Some(true);
+
+        assert_eq!(
+            build_provider(&sub).billing,
+            Some(ProviderBilling::Subscription),
+            "build_provider carries the declaration"
+        );
+        let r = Registry::from_config(&cfg(
+            vec![free.clone(), priced.clone(), sub.clone()],
+            vec![],
+        ));
+        assert_eq!(
+            r.combo("auto/tiered").unwrap().models,
+            vec!["subco/big", "metered/mid", "freeco/small"]
+        );
+        // auto/cheap is unaffected by billing: free first, then
+        // price (the subscription model is the priciest there).
+        assert_eq!(
+            r.combo("auto/cheap").unwrap().models,
+            vec!["freeco/small", "metered/mid", "subco/big"]
+        );
+
+        // Undeclared: subco ranks by its stated price, last of
+        // the priced class, ahead of free.
+        sub.billing = None;
+        let r = Registry::from_config(&cfg(vec![free, priced, sub], vec![]));
+        assert_eq!(
+            r.combo("auto/tiered").unwrap().models,
+            vec!["metered/mid", "subco/big", "freeco/small"]
+        );
     }
 
     #[test]
@@ -2415,7 +2495,7 @@ mod tests {
         }
 
         // Pre-existing provider named `auto` (runtime/stored data;
-        // config now rejects the id): all four yield so its own
+        // config now rejects the id): all five yield so its own
         // `coding` model stays addressable.
         let r = Registry::from_config(&cfg(
             vec![
@@ -2428,7 +2508,7 @@ mod tests {
             r.auto_combo_names()
                 .iter()
                 .all(|n| !vibe_router_core::is_auto_model(n)),
-            "provider `auto` suppresses all four: {:?}",
+            "provider `auto` suppresses all five: {:?}",
             r.auto_combo_names()
         );
         match r.resolve("auto/coding").unwrap() {
@@ -2452,7 +2532,7 @@ mod tests {
             let err = r.validate_combo_members(name, &["a/x".into()]).unwrap_err();
             assert!(err.contains("reserved"), "{name}: {err}");
         }
-        // Combo members naming any of the four: rejected.
+        // Combo members naming any of the five: rejected.
         for member in vibe_router_core::AUTO_MODELS {
             let err = r
                 .validate_combo_members("mine", &[member.to_string()])
@@ -2484,7 +2564,14 @@ mod tests {
         let r = Registry::from_config(&cfg(vec![or, gw, paid], vec![]));
         assert_eq!(
             r.auto_combo_names(),
-            vec!["auto", "auto/cheap", "auto/coding", "auto/fast", "others"]
+            vec![
+                "auto",
+                "auto/cheap",
+                "auto/coding",
+                "auto/fast",
+                "auto/tiered",
+                "others"
+            ]
         );
         assert_eq!(
             r.combo("others").unwrap().models,
@@ -2514,6 +2601,7 @@ mod tests {
                 "auto/cheap",
                 "auto/coding",
                 "auto/fast",
+                "auto/tiered",
                 "qwen-3-32b"
             ]
         );

@@ -1,4 +1,4 @@
-//! Generated combos: same-model grouping plus the four `auto`
+//! Generated combos: same-model grouping plus the five `auto`
 //! models.
 //!
 //! Generation is a pure function over the registry's served entries so
@@ -19,7 +19,7 @@
 //!   * The combo name is the canonical identity itself
 //!     (`deepseek-chat`, `qwen-3-32b`). A name that collides with a
 //!     config/runtime combo, an alias, a provider id, or a reserved
-//!     name (`daily-free`, `free`, the four auto models) is
+//!     name (`daily-free`, `free`, the five auto models) is
 //!     **skipped, never shadowed** — config wins, and the skip is
 //!     returned for logging.
 //!   * Member ordering, best first: known-free, then unknown-free,
@@ -31,7 +31,7 @@
 //!     the figures are anecdote and the member ranks as unmeasured);
 //!     finally the qualified id, so the order is fully deterministic.
 //!
-//! The four auto models ([`vibe_router_core::AUTO_MODELS`]) are
+//! The five auto models ([`vibe_router_core::AUTO_MODELS`]) are
 //! generated alongside, gated by the same `server.auto_combos`
 //! switch and stored in the same lowest-precedence layer:
 //!   * Members are **every declared concrete `provider/model`**,
@@ -57,6 +57,20 @@
 //!     unknown price, then known-paid-but-unpriced last — unknown
 //!     after known, but a model *known* to cost money with no
 //!     stated price cannot claim to be cheap.
+//!   * `auto/tiered`: a cost ladder in four classes —
+//!     subscription providers first (operator-declared
+//!     `billing = "subscription"` only, never inferred; their
+//!     stated price is ignored for ordering because the
+//!     subscription is already paid), then known-priced models
+//!     by stated price ascending, then known-paid-unpriced and
+//!     unknown together, then known-free last, best first.
+//!     Free models are the last resort here, not the first:
+//!     the ladder spends sunk subscription, then metered
+//!     money, and only then falls back to free tiers. The cap
+//!     is class-aware: up to [`TIERED_FREE_RESERVE`] slots are
+//!     reserved for the best known-free members so a long
+//!     priced/unknown list cannot cap the free fallback out
+//!     of the chain entirely.
 //!   * Every ordering **demotes, never drops** (the cap aside):
 //!     unknown metadata ranks after known metadata, evidence floors
 //!     are ≥5 samples (measured success/total, measured p50/success,
@@ -65,9 +79,9 @@
 //!   * Generation yields to an existing owner of each name: a
 //!     file/runtime combo or alias named `auto` (or a stored
 //!     `auto/coding` etc.) suppresses that one generated model, and
-//!     a provider whose id is `auto` suppresses all four — the
+//!     a provider whose id is `auto` suppresses all five — the
 //!     slash variants would otherwise shadow that provider's own
-//!     `coding`/`fast`/`cheap` models in resolution. New
+//!     `coding`/`fast`/`cheap`/`tiered` models in resolution. New
 //!     providers/combos/aliases named `auto` are rejected at their
 //!     write boundaries, so an owner can only be pre-existing data.
 
@@ -84,6 +98,13 @@ use vibe_router_core::{
 /// advertised on `/v1/models` and walked on total failure. The cap
 /// is stated in each generated combo's description.
 pub const AUTO_MODEL_MEMBER_CAP: usize = 64;
+
+/// Slots `auto/tiered` reserves for the best known-free members
+/// inside [`AUTO_MODEL_MEMBER_CAP`]: the free class sorts last,
+/// so a plain truncate would cap it out whenever 64+
+/// subscription/priced/unknown members exist, deleting the
+/// ladder's last resort. 56 + 8 stays within the cap.
+pub const TIERED_FREE_RESERVE: usize = 8;
 
 /// Name of the identity-unclear free-entries combo.
 pub const OTHERS_COMBO: &str = "others";
@@ -107,10 +128,14 @@ pub struct AutoMember {
     pub price_micros: Option<PriceMicros>,
     /// Catalog-stated latency figures, when known.
     pub stated_latency: Option<StatedLatency>,
+    /// The provider is operator-declared `billing =
+    /// "subscription"` (flat, already paid). Only `auto/tiered`
+    /// reads this; every other ordering ignores it.
+    pub subscription: bool,
 }
 
 impl AutoMember {
-    pub fn from_spec(provider: &str, spec: &ModelSpec) -> Self {
+    pub fn from_spec(provider: &str, subscription: bool, spec: &ModelSpec) -> Self {
         Self {
             qualified: format!("{provider}/{}", spec.id),
             provider: provider.to_string(),
@@ -125,15 +150,16 @@ impl AutoMember {
             supports_tools: spec.effective_supports_tools(),
             price_micros: spec.price_micros,
             stated_latency: spec.stated_latency,
+            subscription,
         }
     }
 }
 
 /// Generate auto-combos from served entries: the same-model groups,
-/// the `others` bucket, and the four auto models. `reserved` holds
+/// the `others` bucket, and the five auto models. `reserved` holds
 /// every name generation must not take (config/runtime combos,
 /// aliases, provider ids, reserved names); `provider_ids` is passed
-/// separately because a provider id of `auto` suppresses all four
+/// separately because a provider id of `auto` suppresses all five
 /// auto models, while a combo/alias named `auto` owns only the bare
 /// name. Returns the combos (sorted by name) and the names skipped
 /// on collision (sorted).
@@ -160,7 +186,7 @@ pub fn generate_auto_combos(
         if providers.len() < 2 {
             continue;
         }
-        // The four auto-model names are reserved against same-model
+        // The five auto-model names are reserved against same-model
         // generation too: an identity that canonicalizes to `auto`
         // must not mint a second combo under the generated model's
         // name (the auto model below is the one `auto`).
@@ -207,7 +233,7 @@ pub fn generate_auto_combos(
     (combos, skipped)
 }
 
-/// The four auto models over every declared concrete member (see
+/// The five auto models over every declared concrete member (see
 /// module docs). Appends to `combos`/`skipped`.
 fn generate_auto_models(
     members: &[AutoMember],
@@ -227,7 +253,7 @@ fn generate_auto_models(
         .filter(|m| seen.insert(m.qualified.as_str()))
         .collect();
     if declared.is_empty() {
-        // Nothing declared to route to: omit the four rather than
+        // Nothing declared to route to: omit the five rather than
         // advertise empty chains that resolve to a 404.
         return;
     }
@@ -239,7 +265,7 @@ fn generate_auto_models(
     let auto_provider = provider_ids.contains(AUTO_MODEL);
     type MemberOrder =
         fn(&AutoMember, &AutoMember, &HashMap<String, MeasuredStats>) -> std::cmp::Ordering;
-    let orderings: [(&str, &str, MemberOrder); 4] = [
+    let orderings: [(&str, &str, MemberOrder); 5] = [
         (
             AUTO_MODELS[0],
             "every declared model, known-free first, then stated tier/score and measured reliability",
@@ -260,6 +286,11 @@ fn generate_auto_models(
             "every declared model, known-free first, then lowest stated price",
             cheap_order,
         ),
+        (
+            AUTO_MODELS[4],
+            "every declared model as a cost ladder: subscription providers first (operator-declared billing), then lowest stated price, then unknown/unpriced-paid, known-free last (best first)",
+            tiered_order,
+        ),
     ];
     for (name, what, order) in orderings {
         if auto_provider || reserved.contains(name) {
@@ -268,11 +299,28 @@ fn generate_auto_models(
         }
         let mut group = declared.clone();
         group.sort_by(|a, b| order(a, b, measured));
-        group.truncate(AUTO_MODEL_MEMBER_CAP);
+        // `auto/tiered` caps class-aware (free reserve) and
+        // states its class counts; the rest truncate plainly.
+        let (group, class_counts) = if name == AUTO_MODELS[4] {
+            let counts = tiered_class_counts(&declared);
+            let kept = tiered_capped(group);
+            let kept_counts = tiered_class_counts(&kept);
+            let text = format!(
+                "; classes kept/declared: subscription {}/{}, priced {}/{}, unknown-or-unpriced-paid {}/{}, known-free {}/{}",
+                kept_counts[0], counts[0],
+                kept_counts[1], counts[1],
+                kept_counts[2], counts[2],
+                kept_counts[3], counts[3],
+            );
+            (kept, text)
+        } else {
+            group.truncate(AUTO_MODEL_MEMBER_CAP);
+            (group, String::new())
+        };
         combos.push(Combo {
             name: name.to_string(),
             description: Some(format!(
-                "Auto-generated model `{name}`: {what}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models)",
+                "Auto-generated model `{name}`: {what}{class_counts}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models)",
                 group.len(),
                 declared.len()
             )),
@@ -489,21 +537,110 @@ fn cheap_order(
             (Some(false), None) => 3,
         }
     }
-    fn price_key(member: &AutoMember) -> (u64, u64, u64) {
-        member
-            .price_micros
-            .map_or((u64::MAX, u64::MAX, u64::MAX), |p| {
-                (
-                    p.prompt.saturating_add(p.completion),
-                    p.prompt,
-                    p.completion,
-                )
-            })
-    }
     cheap_class(a)
         .cmp(&cheap_class(b))
         .then_with(|| price_key(a).cmp(&price_key(b)))
         .then_with(|| a.qualified.cmp(&b.qualified))
+}
+
+/// Stated-price ordering key: total, then prompt, then
+/// completion; unpriced last.
+fn price_key(member: &AutoMember) -> (u64, u64, u64) {
+    member
+        .price_micros
+        .map_or((u64::MAX, u64::MAX, u64::MAX), |p| {
+            (
+                p.prompt.saturating_add(p.completion),
+                p.prompt,
+                p.completion,
+            )
+        })
+}
+
+/// The `auto/tiered` class of a member: 0 subscription
+/// (operator-declared), 1 known-priced (non-zero stated price —
+/// a stated price wins over a free flag, mirroring
+/// `effective_free`), 2 known-paid-unpriced or unknown, 3
+/// known-free (explicit statement or zero stated price).
+fn tiered_class(member: &AutoMember) -> u8 {
+    if member.subscription {
+        0
+    } else if member
+        .price_micros
+        .is_some_and(|p| p.prompt.saturating_add(p.completion) > 0)
+    {
+        1
+    } else if member.free == Some(true) {
+        3
+    } else {
+        2
+    }
+}
+
+/// Per-class member counts, indexed by [`tiered_class`].
+fn tiered_class_counts(members: &[&AutoMember]) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for member in members {
+        counts[tiered_class(member) as usize] += 1;
+    }
+    counts
+}
+
+/// The `auto/tiered` ordering: class first (subscription,
+/// priced, unknown/unpriced-paid, known-free); inside the
+/// priced class, stated price ascending; then stated tier,
+/// score, measured reliability, qualified id — best first in
+/// every class. A subscription member's stated price never
+/// orders it: the subscription is already paid, so price is
+/// not its marginal cost.
+fn tiered_order(
+    a: &AutoMember,
+    b: &AutoMember,
+    measured: &HashMap<String, MeasuredStats>,
+) -> std::cmp::Ordering {
+    let (class_a, class_b) = (tiered_class(a), tiered_class(b));
+    class_a
+        .cmp(&class_b)
+        .then_with(|| {
+            if class_a == 1 {
+                price_key(a).cmp(&price_key(b))
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| tier_rank(a.tier).cmp(&tier_rank(b.tier)))
+        .then_with(|| score_order(a, b))
+        .then_with(|| measured_order(a, b, measured))
+        .then_with(|| a.qualified.cmp(&b.qualified))
+}
+
+/// Cap a tiered-sorted group at [`AUTO_MODEL_MEMBER_CAP`],
+/// reserving up to [`TIERED_FREE_RESERVE`] slots for the best
+/// known-free members (the free class sorts last, so a plain
+/// truncate could delete the ladder's last resort). Leftover
+/// slots fill with the next free members rather than going
+/// unused when the non-free classes are short.
+fn tiered_capped(group: Vec<&AutoMember>) -> Vec<&AutoMember> {
+    if group.len() <= AUTO_MODEL_MEMBER_CAP {
+        return group;
+    }
+    let free_total = group.iter().filter(|m| tiered_class(m) == 3).count();
+    let reserve = TIERED_FREE_RESERVE.min(free_total);
+    let non_free_cap = AUTO_MODEL_MEMBER_CAP - reserve;
+    let mut kept: Vec<&AutoMember> = Vec::with_capacity(AUTO_MODEL_MEMBER_CAP);
+    let mut deferred_free: Vec<&AutoMember> = Vec::new();
+    for member in group {
+        if tiered_class(member) == 3 {
+            deferred_free.push(member);
+        } else if kept.len() < non_free_cap {
+            kept.push(member);
+        }
+    }
+    // Free members fill every remaining slot: at least the
+    // reserve, more when non-free classes came up short.
+    let free_slots = AUTO_MODEL_MEMBER_CAP - kept.len();
+    kept.extend(deferred_free.into_iter().take(free_slots));
+    kept
 }
 
 #[cfg(test)]
@@ -525,7 +662,7 @@ mod tests {
             quality: None,
             stated_latency: None,
         };
-        AutoMember::from_spec(provider, &spec)
+        AutoMember::from_spec(provider, false, &spec)
     }
 
     fn free_member(provider: &str, model: &str) -> AutoMember {
@@ -577,10 +714,11 @@ mod tests {
                 "auto/cheap",
                 "auto/coding",
                 "auto/fast",
+                "auto/tiered",
                 "deepseek-chat",
                 "qwen-3-32b"
             ],
-            "the four auto models generate alongside same-model groups"
+            "the five auto models generate alongside same-model groups"
         );
         // `auto` carries every declared model, singleton included.
         assert_eq!(combo(&combos, "auto").models.len(), 5);
@@ -620,7 +758,7 @@ mod tests {
             free_member("groq", "llama-3.1-8b-instant"), // clear identity, singleton
         ];
         let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
-        assert_eq!(combos.len(), 5, "others plus the four auto models");
+        assert_eq!(combos.len(), 6, "others plus the five auto models");
         assert_eq!(
             combo(&combos, "others").models,
             vec!["openrouter/free", "radar-x/model"]
@@ -992,7 +1130,7 @@ mod tests {
         let reserved: HashSet<String> = ["auto".into()].into();
         let (combos, skipped) = gen(&members, &reserved, &HashMap::new());
         assert!(combos.iter().all(|c| c.name != "auto"));
-        for name in ["auto/coding", "auto/fast", "auto/cheap"] {
+        for name in ["auto/coding", "auto/fast", "auto/cheap", "auto/tiered"] {
             assert_eq!(
                 combo(&combos, name).models.len(),
                 2,
@@ -1008,7 +1146,7 @@ mod tests {
         assert_eq!(combo(&combos, "auto").models.len(), 2);
         assert_eq!(skipped, vec!["auto/fast"]);
 
-        // A provider named `auto` suppresses all four: the slash
+        // A provider named `auto` suppresses all five: the slash
         // variants would shadow its own models.
         let members = vec![member("auto", "coding"), member("b", "y")];
         let reserved: HashSet<String> = ["auto".into(), "b".into()].into();
@@ -1023,7 +1161,169 @@ mod tests {
         );
         assert_eq!(
             skipped,
-            vec!["auto", "auto/cheap", "auto/coding", "auto/fast"]
+            vec![
+                "auto",
+                "auto/cheap",
+                "auto/coding",
+                "auto/fast",
+                "auto/tiered"
+            ]
         );
+    }
+
+    fn priced_member(provider: &str, model: &str, prompt: u64, completion: u64) -> AutoMember {
+        let mut m = member(provider, model);
+        m.free = Some(false);
+        m.price_micros = Some(PriceMicros { prompt, completion });
+        m
+    }
+
+    fn subscription_member(provider: &str, model: &str) -> AutoMember {
+        let mut m = member(provider, model);
+        m.subscription = true;
+        m
+    }
+
+    #[test]
+    fn auto_tiered_orders_subscription_priced_unknown_free() {
+        let mut sub_weak = subscription_member("sub-a", "m");
+        sub_weak.tier = Some(QualityTier::Weak);
+        // Subscription with a huge stated price: price is ignored,
+        // the subscription is already paid.
+        let mut sub_pricey = subscription_member("sub-b", "m");
+        sub_pricey.tier = Some(QualityTier::Strong);
+        sub_pricey.price_micros = Some(PriceMicros {
+            prompt: 999_999,
+            completion: 999_999,
+        });
+        sub_pricey.free = Some(false);
+        let cheap = priced_member("cheap", "m", 100, 100);
+        let pricey = priced_member("pricey", "m", 900, 900);
+        // Same price as cheap, stronger tier: price ties break on
+        // tier/score/measured, not id alone.
+        let mut cheap_strong = priced_member("aaa-cheap", "m", 100, 100);
+        cheap_strong.tier = Some(QualityTier::Strong);
+        let mut paid_unpriced = member("paid", "m");
+        paid_unpriced.free = Some(false);
+        paid_unpriced.tier = Some(QualityTier::Strong);
+        let unknown = member("unknown", "m");
+        let mut free_weak = free_member("free-a", "m");
+        free_weak.tier = Some(QualityTier::Weak);
+        let mut free_strong = free_member("free-b", "m");
+        free_strong.tier = Some(QualityTier::Strong);
+        let mut zero_priced = member("free-c", "m");
+        zero_priced.free = Some(true);
+        zero_priced.price_micros = Some(PriceMicros {
+            prompt: 0,
+            completion: 0,
+        });
+        let members = vec![
+            free_weak,
+            unknown,
+            pricey,
+            sub_weak,
+            zero_priced,
+            paid_unpriced,
+            cheap,
+            free_strong,
+            sub_pricey,
+            cheap_strong,
+        ];
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        assert_eq!(
+            combo(&combos, "auto/tiered").models,
+            vec![
+                "sub-b/m",     // subscription, strong (price ignored)
+                "sub-a/m",     // subscription, weak
+                "aaa-cheap/m", // priced 200, strong
+                "cheap/m",     // priced 200
+                "pricey/m",    // priced 1800
+                "paid/m",      // known-paid-unpriced, strong
+                "unknown/m",   // unknown, same class as paid-unpriced
+                "free-b/m",    // known-free last, best first
+                "free-a/m",
+                "free-c/m", // zero-priced = known-free, tier unknown last
+            ]
+        );
+        let description = combo(&combos, "auto/tiered")
+            .description
+            .as_deref()
+            .unwrap();
+        assert!(
+            description.contains(
+                "classes kept/declared: subscription 2/2, priced 3/3, \
+                 unknown-or-unpriced-paid 2/2, known-free 3/3"
+            ),
+            "description states class counts: {description}"
+        );
+        assert!(
+            description.contains("capped at 64 members (10 of 10 declared models)"),
+            "description states kept/total: {description}"
+        );
+    }
+
+    #[test]
+    fn auto_tiered_cap_reserves_best_free_slots() {
+        // 70 priced + 20 free: a plain truncate would keep 64
+        // priced and delete the free fallback. The reserve keeps
+        // 56 priced + the 8 best free (strong tier first).
+        let mut members: Vec<AutoMember> = (0..70)
+            .map(|i| priced_member(&format!("p{i:02}"), "m", 100 + i, 100))
+            .collect();
+        for i in 0..20 {
+            let mut free = free_member(&format!("f{i:02}"), "m");
+            if i >= 12 {
+                free.tier = Some(QualityTier::Strong);
+            }
+            members.push(free);
+        }
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        let tiered = combo(&combos, "auto/tiered");
+        assert_eq!(tiered.models.len(), AUTO_MODEL_MEMBER_CAP);
+        assert_eq!(tiered.models[0], "p00/m", "cheapest priced first");
+        assert_eq!(tiered.models[55], "p55/m", "56 priced kept");
+        assert_eq!(
+            &tiered.models[56..],
+            &["f12/m", "f13/m", "f14/m", "f15/m", "f16/m", "f17/m", "f18/m", "f19/m"],
+            "the 8 reserved slots hold the best (strong) free members"
+        );
+        let description = tiered.description.as_deref().unwrap();
+        assert!(
+            description.contains("priced 56/70") && description.contains("known-free 8/20"),
+            "kept/declared class counts under the cap: {description}"
+        );
+        assert!(
+            description.contains("(64 of 90 declared models)"),
+            "{description}"
+        );
+
+        // Short non-free classes: leftover slots fill with free
+        // members instead of going unused (10 priced + 70 free
+        // keeps 10 + 54, not 10 + 8).
+        let mut members: Vec<AutoMember> = (0..10)
+            .map(|i| priced_member(&format!("p{i:02}"), "m", 100, 100))
+            .collect();
+        members.extend((0..70).map(|i| free_member(&format!("f{i:02}"), "m")));
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        let tiered = combo(&combos, "auto/tiered");
+        assert_eq!(tiered.models.len(), AUTO_MODEL_MEMBER_CAP);
+        assert_eq!(tiered.models[10], "f00/m");
+        assert_eq!(tiered.models[63], "f53/m", "54 free fill the chain");
+    }
+
+    #[test]
+    fn auto_tiered_yields_to_existing_owner() {
+        let members = vec![member("a", "x"), member("b", "y")];
+        let reserved: HashSet<String> = ["auto/tiered".into()].into();
+        let (combos, skipped) = gen(&members, &reserved, &HashMap::new());
+        assert!(combos.iter().all(|c| c.name != "auto/tiered"));
+        for name in ["auto", "auto/coding", "auto/fast", "auto/cheap"] {
+            assert_eq!(
+                combo(&combos, name).models.len(),
+                2,
+                "{name} still generates"
+            );
+        }
+        assert_eq!(skipped, vec!["auto/tiered"]);
     }
 }

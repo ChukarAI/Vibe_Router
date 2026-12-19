@@ -8,15 +8,26 @@ use crate::Candidate;
 /// generation yields to a pre-existing owner of the name.
 pub const AUTO_MODEL: &str = "auto";
 
-/// The four generated auto models, in documentation order:
+/// The five generated auto models, in documentation order:
 /// `auto` (free-first), `auto/coding` (tool-capable, strong
-/// first), `auto/fast` (lowest latency first), and `auto/cheap`
-/// (known-free / lowest stated price first). All four are reserved
-/// combo-member names: a combo member must be a concrete
-/// `provider/model`, never one of these generated chains.
-pub const AUTO_MODELS: [&str; 4] = ["auto", "auto/coding", "auto/fast", "auto/cheap"];
+/// first), `auto/fast` (lowest latency first), `auto/cheap`
+/// (known-free / lowest stated price first), and `auto/tiered`
+/// (subscription providers first, then priced, then
+/// unknown/unpriced-paid, known-free last — a cost ladder that
+/// spends the already-paid subscription before metered money
+/// and keeps free models as the last resort). All five are
+/// reserved combo-member names: a combo member must be a
+/// concrete `provider/model`, never one of these generated
+/// chains.
+pub const AUTO_MODELS: [&str; 5] = [
+    "auto",
+    "auto/coding",
+    "auto/fast",
+    "auto/cheap",
+    "auto/tiered",
+];
 
-/// True when `name` is one of the four generated auto models.
+/// True when `name` is one of the five generated auto models.
 pub fn is_auto_model(name: &str) -> bool {
     AUTO_MODELS.contains(&name)
 }

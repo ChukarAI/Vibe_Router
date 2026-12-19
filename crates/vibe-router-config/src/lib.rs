@@ -19,8 +19,9 @@ pub use error::{ConfigError, ConfigResult};
 pub use schema::{
     valid_header_name, valid_header_value, AuthConfig, AuthScheme, CacheConfig, CavemanConfig,
     CavemanLevel, ComboConfig, ErrorRule, ErrorRuleMatch, LimitsConfig, ModelConfig,
-    ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry, RoleConfig,
-    RolesConfig, RouterConfig, ServerConfig, StorageConfig, StrategyConfig, WireFormatSerde,
+    ProviderBilling, ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry,
+    RoleConfig, RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig, StrategyConfig,
+    WireFormatSerde,
 };
 
 /// A fully loaded, validated configuration plus the secret environment.
@@ -38,6 +39,7 @@ pub struct AppConfig {
     pub strategy: StrategyConfig,
     pub cache: CacheConfig,
     pub caveman: CavemanConfig,
+    pub rtk: RtkConfig,
     pub providers: Vec<ProviderConfig>,
     pub combos: Vec<ComboConfig>,
     pub roles: Option<RolesConfig>,
@@ -58,6 +60,7 @@ impl AppConfig {
             strategy: router.strategy.clone(),
             cache: router.cache.clone(),
             caveman: router.caveman.clone(),
+            rtk: router.rtk.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
             roles: router.roles.clone(),
@@ -76,6 +79,7 @@ impl AppConfig {
             strategy: router.strategy.clone(),
             cache: router.cache.clone(),
             caveman: router.caveman.clone(),
+            rtk: router.rtk.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
             roles: router.roles.clone(),
@@ -94,6 +98,7 @@ impl AppConfig {
             strategy: StrategyConfig::default(),
             cache: CacheConfig::default(),
             caveman: CavemanConfig::default(),
+            rtk: RtkConfig::default(),
             providers: Vec::new(),
             combos: Vec::new(),
             roles: None,
@@ -156,6 +161,7 @@ impl std::fmt::Debug for AppConfig {
             .field("strategy", &self.strategy)
             .field("cache", &self.cache)
             .field("caveman", &self.caveman)
+            .field("rtk", &self.rtk)
             .field("providers", &self.providers)
             .field("combos", &self.combos)
             .field("roles", &self.roles)

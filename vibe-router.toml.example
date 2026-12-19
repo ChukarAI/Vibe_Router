@@ -71,11 +71,15 @@ auto_discover_local = false
 # Generate auto-combos: one same-model combo per canonical model
 # identity served by >=2 providers (named after the model, e.g.
 # "deepseek-chat"), an "others" combo for identity-unclear free
-# entries, and four auto models over every declared model:
+# entries, and five auto models over every declared model:
 #   auto         known-free first, then stated tier/score, measured
 #   auto/coding  known tool-capable first, then tier/score, measured
 #   auto/fast    lowest measured/stated latency first, known-bad last
 #   auto/cheap   known-free first, then lowest stated price
+#   auto/tiered  cost ladder: subscription providers first (declare
+#                billing = "subscription" on the provider), then
+#                lowest stated price, then unknown/unpriced-paid,
+#                known-free last (8 cap slots reserved for free)
 # Each auto model is a failover chain capped at 64 members (the cap
 # and kept/total counts are in its /api/combos description), listed
 # on GET /v1/models, and usable as a [roles.*] model. Orderings
@@ -88,6 +92,8 @@ auto_discover_local = false
 auto_combos = true
 # Order combo candidates by measured latency (p50 over trailing 24h,
 # >=5 success samples; unmeasured candidates keep their relative order).
+# auto/cheap and auto/tiered are exempt: their price/billing ladder
+# order stands (capability demotion and the budget gate still apply).
 # Stats refresh every 60s in the background while this or auto_combos is
 # on; stats older than 2h are treated as absent. Opt-in; default false.
 # combo_latency_ordering = false
@@ -184,6 +190,25 @@ level = "medium"
 # every level (max 2048 bytes, no control characters).
 # prompt = "Answer tersely. Keep code and numbers exact."
 
+[rtk]
+# Opt-in compression of oversized tool results (tool/function text
+# over min_bytes and >= 50 lines) on every surface, before the
+# cache key. Duplicate-line runs collapse, then the middle is
+# omitted behind an exact bytes/lines marker, keeping whole
+# head/tail lines. cache_control-bearing and already-marked
+# results skip; keep_latest leaves the newest results (after the
+# last assistant message) whole. A per-request `x-vibe-rtk: off|on`
+# header overrides this section either way; responses that saved
+# bytes carry `x-vibe-router-rtk-saved-bytes` (exact bytes only,
+# no token/dollar figure). Hot-reload applies live. Default off.
+# Validation: each bound >= 1024, head+tail+512 < min_bytes.
+enabled = false
+min_bytes = 16384
+head_bytes = 6144
+tail_bytes = 6144
+dedupe_repeated_lines = true
+keep_latest = true
+
 [limits]
 # Daily spend cap in micro-dollars (1000000 = $1), UTC day, from recorded
 # usage. Once reached, routing restricts to known-free models; with none
@@ -260,7 +285,7 @@ delay_ms = 2000
 # Upstream Providers (generic public examples)
 # Provider keys: id, display_name, base_url, format ("openai" default or
 # "anthropic"; unknown values are a config error), auth, api_keys,
-# key_strategy, headers, models, passthrough.
+# key_strategy, headers, models, passthrough, billing.
 # Auth keys: scheme ("Bearer" default, or { Custom = { header_name = "x" } }),
 # secret (single env:/file:/literal, "" = no auth), secrets and api_keys
 # (extra rotation keys), strategy ("round-robin" default, "least-loaded",
@@ -275,6 +300,11 @@ id = "openai"
 display_name = "OpenAI"
 base_url = "https://api.openai.com/v1/chat/completions"
 auth = { scheme = "Bearer", secret = "env:OPENAI_API_KEY" }
+# billing = "subscription"  # operator declaration only: flat
+# subscription already paid, so auto/tiered tries this provider
+# first (stated price ignored for that ordering; usage pricing
+# and the daily budget are unchanged). Omit = undeclared; any
+# other value is a config error.
 # Extra rotation keys and selection strategy (optional):
 # api_keys = ["env:OPENAI_API_KEY_2"]
 # key_strategy = "round-robin"

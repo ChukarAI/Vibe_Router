@@ -5032,6 +5032,7 @@ mod tests {
                 quality_source: Some("benchmark:test".into()),
             }],
             passthrough: true,
+            billing: None,
             enabled: Some(false),
             last_health_check: Some(456),
         };
@@ -5765,6 +5766,7 @@ mod tests {
             headers: vec![],
             models: vec![],
             passthrough: false,
+            billing: None,
             enabled: Some(false),
             last_health_check: Some(777),
         };
@@ -7084,6 +7086,7 @@ mod tests {
                     headers: vec![],
                     models: vec![],
                     passthrough: false,
+                    billing: None,
                     enabled: Some(true),
                     last_health_check: None,
                 })

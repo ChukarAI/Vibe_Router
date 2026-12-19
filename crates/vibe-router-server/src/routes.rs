@@ -560,7 +560,9 @@ fn retry_ordinal(headers: &axum::http::HeaderMap) -> Option<usize> {
 /// member's answer). While latency ordering is on, the driver
 /// reorders candidates per request from measured stats, beyond
 /// any key's reach, so combo answers skip get AND put entirely;
-/// concrete models cache as usual.
+/// concrete models cache as usual. The latency-exempt ladders
+/// (`auto/cheap`, `auto/tiered`) keep their generated order
+/// under latency ordering, so they cache like any combo.
 fn request_cache_key(
     state: &AppState,
     combo_latency_ordering: bool,
@@ -570,7 +572,7 @@ fn request_cache_key(
 ) -> Option<String> {
     match state.registry.combo(effective_model) {
         Some(combo) => {
-            if combo_latency_ordering {
+            if combo_latency_ordering && !matches!(effective_model, "auto/cheap" | "auto/tiered") {
                 None
             } else {
                 Some(vibe_router_cache::compute_combo_request_cache_key(
@@ -642,6 +644,79 @@ fn attach_caveman_headers(resp: &mut Response, level: Option<vibe_router_config:
         resp.headers_mut()
             .insert("x-vibe-router-caveman", value.clone());
         resp.headers_mut().insert("x-vr-caveman", value);
+    }
+}
+
+/// Resolve RTK compression for one request: the `x-vibe-rtk`
+/// header (`off|on`) overrides `[rtk]` either way; absent, the
+/// config decides. An unrecognized value is `Err(())` — the
+/// caller answers its surface's 400 rather than silently
+/// serving an uncompressed (or compressed) body the client did
+/// not ask for. Returns the effective config when RTK applies.
+fn resolve_rtk(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<vibe_router_config::RtkConfig>, ()> {
+    let cfg = state.rtk_snapshot();
+    match headers.get("x-vibe-rtk") {
+        None => Ok(cfg.enabled.then_some(cfg)),
+        Some(value) => {
+            let raw = value.to_str().map_err(|_| ())?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "off" => Ok(None),
+                "on" => Ok(Some(cfg)),
+                _ => Err(()),
+            }
+        }
+    }
+}
+
+/// Apply RTK compression to a canonical body. Called before the
+/// cache key on every surface (after Caveman), so compressed
+/// and uncompressed answers never share a cache entry — and a
+/// cache hit still reports the saved bytes this request's
+/// application removed. Logs counts only, once per request
+/// that actually saved bytes; books the cumulative total.
+fn apply_rtk_config(
+    state: &AppState,
+    body: &mut Value,
+    cfg: Option<&vibe_router_config::RtkConfig>,
+) -> vibe_router_translate::RtkStats {
+    let Some(cfg) = cfg else {
+        return vibe_router_translate::RtkStats::default();
+    };
+    let params = vibe_router_translate::RtkConfig {
+        min_bytes: cfg.min_bytes,
+        head_bytes: cfg.head_bytes,
+        tail_bytes: cfg.tail_bytes,
+        dedupe_repeated_lines: cfg.dedupe_repeated_lines,
+        keep_latest: cfg.keep_latest,
+    };
+    let stats = vibe_router_translate::apply_rtk(body, &params);
+    if stats.saved_bytes > 0 {
+        tracing::info!(
+            rtk_tool_results = stats.tool_results,
+            rtk_original_bytes = stats.original_bytes,
+            rtk_saved_bytes = stats.saved_bytes,
+            "rtk compression applied"
+        );
+        state.record_rtk_saved(stats.saved_bytes as u64);
+    }
+    stats
+}
+
+/// Transparency headers for exact RTK saved bytes, on success,
+/// stream, committed-stream, and cache-hit responses of every
+/// surface (with the short `x-vr-` alias, like the other
+/// telemetry headers). Absent when nothing was saved. Bytes
+/// only — never a token or dollar figure.
+fn attach_rtk_headers(resp: &mut Response, saved_bytes: usize) {
+    if saved_bytes > 0 {
+        if let Ok(value) = HeaderValue::from_str(&saved_bytes.to_string()) {
+            resp.headers_mut()
+                .insert("x-vibe-router-rtk-saved-bytes", value.clone());
+            resp.headers_mut().insert("x-vr-rtk-saved-bytes", value);
+        }
     }
 }
 
@@ -916,6 +991,18 @@ pub async fn chat_completions(
     };
     apply_caveman_level(&state, &mut body, caveman);
 
+    // RTK compression: resolve (header overrides `[rtk]`) and
+    // compress BEFORE the cache key below, after Caveman.
+    let rtk = match resolve_rtk(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return error_response(&RouterError::BadRequest(
+                "`x-vibe-rtk` header must be one of off|on".into(),
+            ));
+        }
+    };
+    let rtk_stats = apply_rtk_config(&state, &mut body, rtk.as_ref());
+
     let router = state.router();
 
     // Vibe-Link context headers
@@ -991,6 +1078,7 @@ pub async fn chat_completions(
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_caveman_headers(&mut resp, caveman);
+            attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             return resp;
         }
     }
@@ -1008,6 +1096,7 @@ pub async fn chat_completions(
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_caveman_headers(&mut resp, caveman);
+            attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             return resp;
         }
     }
@@ -1094,6 +1183,7 @@ pub async fn chat_completions(
                             cache_generation,
                             permit,
                             caveman,
+                            rtk_stats.saved_bytes,
                         )
                     }
                 }
@@ -1181,6 +1271,7 @@ pub async fn chat_completions(
                 let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                 attach_caveman_headers(&mut resp, caveman);
+                attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                 return resp;
             }
 
@@ -1270,6 +1361,7 @@ pub async fn chat_completions(
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
             attach_caveman_headers(&mut resp, caveman);
+            attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             resp
         }
         Err(err) => {
@@ -1354,6 +1446,16 @@ pub async fn anthropic_messages(
             );
         }
     };
+    let rtk = match resolve_rtk(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "`x-vibe-rtk` header must be one of off|on",
+            );
+        }
+    };
 
     let openai_body = match vibe_router_translate::anthropic_to_openai_request(&body) {
         Ok(v) => v,
@@ -1379,6 +1481,9 @@ pub async fn anthropic_messages(
     // Caveman injection on the canonical body (verbatim system
     // blocks included), before the cache key below.
     apply_caveman_level(&state, &mut routed_body, caveman);
+    // RTK compression on the canonical body (verbatim
+    // tool_result blocks dual-written), before the cache key.
+    let rtk_stats = apply_rtk_config(&state, &mut routed_body, rtk.as_ref());
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
@@ -1458,6 +1563,7 @@ pub async fn anthropic_messages(
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_caveman_headers(&mut resp, caveman);
+            attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             return resp;
         }
     }
@@ -1513,6 +1619,7 @@ pub async fn anthropic_messages(
                             started,
                             permit,
                             caveman,
+                            rtk_stats.saved_bytes,
                         )
                     }
                 }
@@ -1580,6 +1687,7 @@ pub async fn anthropic_messages(
                     let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     attach_caveman_headers(&mut resp, caveman);
+                    attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     resp
                 }
                 UpstreamResponse::Stream { events, .. } => {
@@ -1635,6 +1743,7 @@ pub async fn anthropic_messages(
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
                     attach_caveman_headers(&mut resp, caveman);
+                    attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     resp
                 }
                 UpstreamResponse::Transport(e) => {
@@ -1733,6 +1842,15 @@ pub async fn responses(
             );
         }
     };
+    let rtk = match resolve_rtk(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "`x-vibe-rtk` header must be one of off|on",
+            );
+        }
+    };
 
     let (openai_body, ctx) = match vibe_router_translate::responses_to_openai_request(&body) {
         Ok(pair) => pair,
@@ -1751,6 +1869,9 @@ pub async fn responses(
     // Caveman injection on the canonical body, before the cache
     // key below, as on the other surfaces.
     apply_caveman_level(&state, &mut routed_body, caveman);
+    // RTK compression, before the cache key, as on the other
+    // surfaces.
+    let rtk_stats = apply_rtk_config(&state, &mut routed_body, rtk.as_ref());
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
@@ -1796,6 +1917,7 @@ pub async fn responses(
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_caveman_headers(&mut resp, caveman);
+            attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             return resp;
         }
     }
@@ -1851,6 +1973,7 @@ pub async fn responses(
                             started,
                             permit,
                             caveman,
+                            rtk_stats.saved_bytes,
                         )
                     }
                 }
@@ -1914,6 +2037,7 @@ pub async fn responses(
                     let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     attach_caveman_headers(&mut resp, caveman);
+                    attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     resp
                 }
                 UpstreamResponse::Stream { events, .. } => {
@@ -1964,6 +2088,7 @@ pub async fn responses(
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
                     attach_caveman_headers(&mut resp, caveman);
+                    attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     resp
                 }
                 UpstreamResponse::Transport(e) => {
@@ -2274,6 +2399,7 @@ fn openai_committed_stream(
     cache_generation: u64,
     permit: ConcurrencyPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
+    rtk_saved_bytes: usize,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -2415,6 +2541,7 @@ fn openai_committed_stream(
     let mut resp = Response::new(Body::from_stream(stream));
     attach_sse_headers(&mut resp, "text/event-stream");
     attach_caveman_headers(&mut resp, caveman);
+    attach_rtk_headers(&mut resp, rtk_saved_bytes);
     resp
 }
 
@@ -2432,6 +2559,7 @@ fn anthropic_committed_stream(
     started: Instant,
     permit: ConcurrencyPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
+    rtk_saved_bytes: usize,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -2571,6 +2699,7 @@ fn anthropic_committed_stream(
     let mut resp = Response::new(Body::from_stream(stream));
     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
     attach_caveman_headers(&mut resp, caveman);
+    attach_rtk_headers(&mut resp, rtk_saved_bytes);
     resp
 }
 
@@ -2588,6 +2717,7 @@ fn responses_committed_stream(
     started: Instant,
     permit: ConcurrencyPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
+    rtk_saved_bytes: usize,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -2721,6 +2851,7 @@ fn responses_committed_stream(
     let mut resp = Response::new(Body::from_stream(stream));
     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
     attach_caveman_headers(&mut resp, caveman);
+    attach_rtk_headers(&mut resp, rtk_saved_bytes);
     resp
 }
 
@@ -3594,6 +3725,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
                 "base_url": vibe_router_providers::redact_url_for_log(&p.transport.base_url),
                 "models": p.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
                 "passthrough": p.passthrough,
+                "billing": p.billing.map(|b| b.as_str()),
                 "from_file": registry.is_file_provider(&p.id),
             }));
         }
@@ -3700,6 +3832,19 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         "caveman": {
             "enabled": state.caveman_snapshot().0,
             "level": state.caveman_snapshot().1.as_str(),
+        },
+        // RTK compression (`[rtk]`): config state plus the
+        // cumulative exact saved bytes since process start.
+        // A per-request `x-vibe-rtk` header can still override
+        // the config either way. Bytes only, never tokens.
+        "rtk": {
+            "enabled": state.rtk_snapshot().enabled,
+            "min_bytes": state.rtk_snapshot().min_bytes,
+            "head_bytes": state.rtk_snapshot().head_bytes,
+            "tail_bytes": state.rtk_snapshot().tail_bytes,
+            "dedupe_repeated_lines": state.rtk_snapshot().dedupe_repeated_lines,
+            "keep_latest": state.rtk_snapshot().keep_latest,
+            "saved_bytes_total": state.rtk_saved_total(),
         },
     }))
     .into_response()
@@ -3845,6 +3990,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
             "base_url": vibe_router_providers::redact_url_for_log(&p.transport.base_url),
             "from_file": registry.is_file_provider(&p.id),
             "passthrough": p.passthrough,
+            "billing": p.billing.map(|b| b.as_str()),
             "enabled": enabled,
             "key_count": p.key_pool.total_keys(),
             "healthy_keys": p.key_pool.healthy_keys(),
@@ -3874,6 +4020,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
             "base_url": vibe_router_providers::redact_url_for_log(&rp.base_url),
             "from_file": false,
             "passthrough": rp.passthrough,
+            "billing": rp.billing,
             "enabled": false,
             "key_count": built.key_pool.total_keys(),
             "healthy_keys": 0,
@@ -3925,6 +4072,11 @@ pub struct ProviderInput {
     pub models: Option<Vec<RuntimeModelInput>>,
     #[serde(default)]
     pub passthrough: Option<bool>,
+    /// Operator-declared billing shape: only `"subscription"`
+    /// (absent preserves, explicit `null` clears). Anything else
+    /// is a 400 at config parity — never silently undeclared.
+    #[serde(default, deserialize_with = "double_option")]
+    pub billing: Option<Option<String>>,
     /// Explicit enable/disable. Absent preserves the stored value on
     /// update (new providers default to enabled).
     #[serde(default)]
@@ -4005,7 +4157,7 @@ fn validate_runtime_provider(
     if is_new && rp.id == vibe_router_core::AUTO_MODEL {
         return Err(
             "provider id `auto` is reserved for the generated auto model \
-             (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`); rename the provider"
+             (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/tiered`); rename the provider"
                 .into(),
         );
     }
@@ -4036,6 +4188,13 @@ fn validate_runtime_provider(
         {
             return Err(format!(
                 "auth_scheme `{scheme}` is neither `Bearer` nor a valid header name"
+            ));
+        }
+    }
+    if let Some(billing) = &rp.billing {
+        if billing != "subscription" {
+            return Err(format!(
+                "unknown billing `{billing}` (expected `subscription`, or omit/null for undeclared)"
             ));
         }
     }
@@ -4211,6 +4370,7 @@ fn provider_echo(rp: &vibe_router_storage::RuntimeProvider, enabled: bool) -> Va
             "quality_source": m.quality_source,
         })).collect::<Vec<_>>(),
         "passthrough": rp.passthrough,
+        "billing": rp.billing,
         "enabled": enabled,
     })
 }
@@ -4361,6 +4521,10 @@ pub async fn api_provider_create(
         passthrough: input
             .passthrough
             .unwrap_or_else(|| existing.is_some_and(|p| p.passthrough)),
+        billing: pick(
+            input.billing.clone(),
+            existing.and_then(|p| p.billing.as_ref()),
+        ),
         enabled: input.enabled,
         last_health_check: None,
     };
@@ -4535,7 +4699,7 @@ pub async fn api_provider_delete(
 }
 
 /// One combo in an admin payload. `auto` / `origin` distinguish
-/// generated auto-combos (same-model groups and the four `auto`
+/// generated auto-combos (same-model groups and the five `auto`
 /// models) from file/runtime combos so the UI does not offer
 /// delete on a combo that would regenerate.
 fn combo_json(
@@ -6794,6 +6958,8 @@ mod batch3_tests {
                    "models": [{"id": "m", "quality_score": 1.7}]}),
             json!({"id": "p", "base_url": "https://93.184.216.34/v1",
                    "models": [{"id": "m", "context": 0}]}),
+            json!({"id": "p", "base_url": "https://93.184.216.34/v1",
+                   "billing": "free"}),
             json!({"id": "p", "base_url": "not a url"}),
             json!({"id": "new-provider"}),
         ];
@@ -6860,6 +7026,54 @@ mod batch3_tests {
             .unwrap()
             .models
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_billing_subscription_round_trips() {
+        let state = state_from(EMPTY).await;
+        let create: ProviderInput = serde_json::from_value(json!({
+            "id": "subco",
+            "base_url": "https://93.184.216.34/v1",
+            "billing": "subscription",
+            "models": [{"id": "m1"}]
+        }))
+        .unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(create)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        assert_eq!(body["provider"]["billing"], "subscription", "{body}");
+        // Persisted and live in the registry (auto/tiered input).
+        let stored = state.store.list_providers().unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .find(|p| p.id == "subco")
+                .unwrap()
+                .billing
+                .as_deref(),
+            Some("subscription")
+        );
+        assert_eq!(
+            state.registry.provider("subco").unwrap().billing,
+            Some(vibe_router_config::ProviderBilling::Subscription)
+        );
+        assert_eq!(
+            state.registry.combo("auto/tiered").unwrap().models,
+            vec!["subco/m1".to_string()]
+        );
+
+        // Omitted on update preserves; explicit null clears.
+        let update: ProviderInput =
+            serde_json::from_value(json!({"id": "subco", "enabled": true})).unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(update)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(body_json(resp).await["provider"]["billing"], "subscription");
+        let clear: ProviderInput =
+            serde_json::from_value(json!({"id": "subco", "billing": null})).unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(clear)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert!(body_json(resp).await["provider"]["billing"].is_null());
+        assert!(state.registry.provider("subco").unwrap().billing.is_none());
     }
 
     #[tokio::test]
@@ -6984,9 +7198,9 @@ mod batch3_tests {
             assert!(body.to_string().contains("***@"), "{body}");
         }
         // models_tracked counts registry models: the one declared
-        // model plus the four generated auto models.
+        // model plus the five generated auto models.
         let body = body_json(api_status(State(state.clone())).await).await;
-        assert_eq!(body["models_tracked"], 5);
+        assert_eq!(body["models_tracked"], 6);
     }
 
     #[tokio::test]
@@ -7780,6 +7994,7 @@ mod wave24_admin_tests {
             headers: Vec::new(),
             models: Vec::new(),
             passthrough: false,
+            billing: None,
             enabled: Some(true),
             last_health_check: None,
         };
@@ -7904,7 +8119,7 @@ mod wave24_admin_tests {
 
     /// Wave 28: `auto` is reserved for the generated auto models
     /// at every admin write boundary — new provider/combo/alias
-    /// named `auto` and combo members naming any of the four are
+    /// named `auto` and combo members naming any of the five are
     /// 400s; deleting the generated `auto` combo is a 409; a
     /// pre-existing stored provider named `auto` can still be
     /// disabled (it owns the name, generation yields).
@@ -7928,13 +8143,15 @@ mod wave24_admin_tests {
                 .contains("reserved"),
             "{body}"
         );
-        // New combo named `auto`, and members naming the four.
+        // New combo named `auto`, and members naming the five.
         for case in [
             json!({"name": "auto", "models": ["p/m"]}),
             json!({"name": "mine", "models": ["auto"]}),
             json!({"name": "mine", "models": ["auto/coding"]}),
             json!({"name": "mine", "models": ["auto/fast"]}),
             json!({"name": "mine", "models": ["auto/cheap"]}),
+            json!({"name": "mine", "models": ["auto/tiered"]}),
+            json!({"name": "auto/tiered", "models": ["p/m"]}),
         ] {
             let input: ComboInput = serde_json::from_value(case.clone()).unwrap();
             let resp = api_combo_create(State(state.clone()), AdminJson(input)).await;
@@ -7976,6 +8193,7 @@ mod wave24_admin_tests {
                 headers: vec![],
                 models: vec![],
                 passthrough: true,
+                billing: None,
                 enabled: Some(true),
                 last_health_check: None,
             })

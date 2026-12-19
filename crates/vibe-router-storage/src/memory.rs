@@ -273,6 +273,7 @@ mod tests {
             headers: vec![],
             models: vec![],
             passthrough: false,
+            billing: None,
             enabled: Some(false),
             last_health_check: Some(42),
         };

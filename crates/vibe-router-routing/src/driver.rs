@@ -468,7 +468,19 @@ where
         // list after the capability partition re-promoted a
         // stated-incapable candidate with a fast p50 ahead of
         // every capable one, undoing the demotion.
-        if self.policy.combo_latency_ordering && is_chain && candidates.len() > 1 {
+        //
+        // Exempt: `auto/cheap` and `auto/tiered`. Their order is
+        // a price/billing ladder — latency reordering would
+        // silently spend past a cheaper tier (a fast priced
+        // model ahead of the subscription, a fast unknown ahead
+        // of known-free). Capability demotion and the budget
+        // gate above still apply to them; only the latency
+        // reorder does not.
+        let latency_exempt = candidates
+            .iter()
+            .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
+        if self.policy.combo_latency_ordering && is_chain && candidates.len() > 1 && !latency_exempt
+        {
             let incapable = |c: &Candidate| {
                 (needs_tools && c.supports_tools == Some(false))
                     || (has_image && c.supports_vision == Some(false))

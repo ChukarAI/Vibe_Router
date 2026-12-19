@@ -48,6 +48,7 @@ fn file_provider(id: &str, base_url: &str, secret: &str, models: Vec<&str>) -> P
             })
             .collect(),
         passthrough: false,
+        billing: None,
     }
 }
 
@@ -1712,6 +1713,7 @@ async fn catalog_same_model_across_sources_forms_auto_combo() {
             "auto/cheap",
             "auto/coding",
             "auto/fast",
+            "auto/tiered",
             "deepseek-chat",
             "others"
         ]
@@ -2477,7 +2479,7 @@ async fn daily_free_chain_rejects_auto_model_members() {
                 {"id":"catpub","base_url":"https://93.184.216.41/v1/chat/completions",
                  "models":[{"id":"m1"}]}
             ],
-            "daily_free_chain": ["auto", "auto/coding", "auto/fast", "auto/cheap", "catpub/m1"]
+            "daily_free_chain": ["auto", "auto/coding", "auto/fast", "auto/cheap", "auto/tiered", "catpub/m1"]
         }),
     )
     .await;
@@ -3885,6 +3887,7 @@ async fn operator_takeover_and_disabled_id_survive_replay() {
         auth: Auth::bearer_single(SecretRef::Literal("operator-key".to_string())),
         models: Vec::new(),
         passthrough: false,
+        billing: None,
         key_pool: std::sync::Arc::new(crate::pool::ProviderKeyPool::new(
             vec![SecretRef::Literal("operator-key".to_string())],
             vibe_router_core::KeySelectionStrategy::RoundRobin,

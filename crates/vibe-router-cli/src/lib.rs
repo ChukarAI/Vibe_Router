@@ -7540,6 +7540,7 @@ models = ["deepseek/deepseek-chat"]
             headers: Vec::new(),
             models: Vec::new(),
             passthrough: false,
+            billing: None,
             enabled: Some(true),
             last_health_check: None,
         };

@@ -4,7 +4,10 @@
 //! (`/v1/messages`) and OpenAI Responses clients (`/v1/responses`)
 //! are translated into that shape on the way in and back on the way
 //! out; Anthropic-shaped upstreams get the reverse conversion at
-//! the transport. The Responses surface keeps its echo state
+//! the transport. RTK compression (`rtk`) shrinks oversized canonical tool
+//! results before routing, dual-writing verbatim Anthropic
+//! `tool_result` blocks so both upstream shapes see the same
+//! text. The Responses surface keeps its echo state
 //! server-side (`ResponsesContext`) and writes no `_vibe_*`
 //! extensions at all. The genuinely load-bearing pieces are
 //! the two Anthropic converters and the SSE machinery: an incremental
@@ -67,6 +70,7 @@ mod chat;
 mod common;
 pub mod effort;
 pub mod responses;
+pub mod rtk;
 mod sse;
 
 pub use anthropic::{
@@ -89,4 +93,5 @@ pub use responses::{
     responses_stream_error_events_typed, responses_stream_finish_events,
     responses_to_openai_request, ResponsesContext, ResponsesError, ResponsesStreamState,
 };
+pub use rtk::{apply_rtk, RtkConfig, RtkStats};
 pub use sse::{encode_frame, SseDecoder, SseEvent, SseFailure, UsageAccumulator, DONE_TOKEN};

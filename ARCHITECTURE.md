@@ -653,7 +653,7 @@ noted as such; the rest remain future work.
 | Capability auto-switch (vision/pdf reordering) | **Implemented** as capability *filtering* for tools and vision: candidates stated incapable (`supports_tools`/`supports_vision` = false) are skipped for requests that need them; unknowns are never skipped and an all-incapable chain keeps its original list. PDF/audio/video filtering remains future work. |
 | Model catalog sync (e.g. models.dev) | **Implemented.** `RemoteCatalog` (`Vibe_Radar`) sync in `vibe-router-providers::catalog`; credential-preserving merge, SSRF-guarded new providers, `daily-free` auto-combo. `providers_catalog[]` is consumed narrowly: auto-register only stated keyless + `truly_free` + `openai_compat`; other entries overlay metadata on configured providers only. See Part 6. |
 | Provider auto-discovery | **Implemented.** `Vibe Local` UDP + HTTP discovery in `vibe-router-providers::discovery` (`server.auto_discover_local`). |
-| Automatic combo generation | **Implemented.** Auto-combos (`server.auto_combos`, default on): one generated same-model combo per canonical model identity served by ≥2 providers, `others` for identity-unclear free entries, and four auto models over every declared model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`; each capped at 64 members, name `auto` reserved). The catalog's `daily_free_chain` additionally builds the `daily-free` runtime combo (alias `free`). |
+| Automatic combo generation | **Implemented.** Auto-combos (`server.auto_combos`, default on): one generated same-model combo per canonical model identity served by ≥2 providers, `others` for identity-unclear free entries, and five auto models over every declared model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/tiered`; each capped at 64 members, name `auto` reserved). The catalog's `daily_free_chain` additionally builds the `daily-free` runtime combo (alias `free`). |
 | OAuth / device-code provider flows | Highest complexity, lowest value for a single-user VPS router. API keys first. |
 | Explicit upstream health probes | Availability is error-driven with proactive circuit-breaker recovery; active probing is reserved. |
 | Dashboard auth (password/SSO/SAML) | API-key admin auth + CSRF guard **implemented**; password/SSO/SAML remain a deployment concern. |
@@ -724,10 +724,14 @@ endpoints, cost tier. Sync only fills in model metadata.
 (`server.auto_combos`, default on, `vibe-router-providers::auto`): one
 same-model combo per canonical model identity served by ≥2 providers,
 named after the model, an `others` combo for identity-unclear free
-entries, and four auto models over every declared concrete model
+entries, and five auto models over every declared concrete model
 (`auto` free-first, `auto/coding` tool-capable/strong first,
 `auto/fast` lowest measured/stated latency first with known-bad last,
-`auto/cheap` known-free/lowest stated price first; each capped at 64
+`auto/cheap` known-free/lowest stated price first, `auto/tiered` a
+cost ladder — operator-declared `billing = "subscription"` providers
+first, then priced ascending, then unknown/unpriced-paid, known-free
+last with 8 cap slots reserved for the best free members, and exempt
+with `auto/cheap` from latency ordering; each capped at 64
 members, orderings demote-never-drop with ≥5-sample evidence floors);
 a generated name never shadows a config/runtime combo, alias, or
 provider, and `auto` is a reserved name at every write boundary.

@@ -280,6 +280,7 @@ fn operator_provider(id: &str) -> ConfigProvider {
         },
         models: vec![],
         passthrough: false,
+        billing: None,
         key_pool: Arc::new(ProviderKeyPool::new(
             vec![secret],
             KeySelectionStrategy::RoundRobin,

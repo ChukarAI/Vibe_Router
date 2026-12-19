@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **RTK compression + `auto/tiered`** (wave 29 batch 2): RTK
+  (`[rtk]`, `enabled = false` default, `min_bytes = 16384`,
+  `head_bytes`/`tail_bytes = 6144`, `dedupe_repeated_lines` and
+  `keep_latest` default on; bounds validated at load) shrinks
+  oversized canonical tool results on every surface before the
+  cache key: only `tool`/`function` text over `min_bytes` and
+  ≥50 lines, consecutive duplicate runs (≥4) collapse behind an
+  exact-count marker, then the middle is omitted behind an
+  exact bytes/lines marker keeping whole head/tail lines.
+  `cache_control`-bearing and already-marked results skip
+  (idempotent); `keep_latest` leaves results after the last
+  assistant message whole; verbatim Anthropic `tool_result`
+  blocks dual-write when simple and skip the result entirely
+  when complex. Per-request `x-vibe-rtk: off|on` overrides the
+  config (invalid = 400 on chat/messages/responses);
+  `x-vibe-router-rtk-saved-bytes` (+ `x-vr-` alias) reports
+  exact saved bytes on success/stream/committed-stream/cache
+  hit, `GET /api/status` gains the `rtk` block with cumulative
+  `saved_bytes_total`, hot reload applies live. Bytes only —
+  no token/dollar figure anywhere. Fifth generated auto model
+  `auto/tiered`: a cost ladder over every declared model —
+  operator-declared `billing = "subscription"` providers first
+  (new provider field, config and `POST /api/providers`,
+  persisted for runtime providers; unknown values reject,
+  never inferred, stated price ignored for this ordering),
+  then known-priced by stated price ascending, then
+  known-paid-unpriced/unknown, then known-free last best-first,
+  with up to 8 of the 64 cap slots reserved for the best free
+  members and kept/declared class counts in its description.
+  `auto/tiered` and `auto/cheap` are exempt from
+  `server.combo_latency_ordering` reordering (capability
+  demotion and the daily-budget gate still apply); reservation,
+  generation-yield, and assignment exclusion inherit from the
+  five-name `AUTO_MODELS` set.
+
 - **OpenAI Responses endpoint** (wave 29 batch 1):
   `POST /v1/responses` — the third client surface, for Codex.
   Requests translate to the canonical OpenAI-chat shape at

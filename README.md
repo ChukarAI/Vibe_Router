@@ -280,6 +280,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - **Claude Code (`/v1/messages`)**: Native Anthropic protocol adapter supporting both JSON completions and real-time SSE streaming. Run `vibe-router env claude-code` to connect Claude CLI in seconds.
   - **Codex (`/v1/responses`)**: OpenAI Responses API adapter (JSON + SSE streaming with `sequence_number` events, function and custom tools — Codex's `apply_patch` included) translated onto the same canonical routing as chat. Server-side state is not stored: `previous_response_id` / `conversation` / `prompt` / `background: true` / `item_reference` and built-in server tools (`web_search`, …) answer a loud `400` with `param` instead of silently degrading; `store` echoes `false`. Run `vibe-router env codex` for the `config.toml` provider block.
   - **Tool Connection Snippets**: `vibe-router env <tool>` (`claude-code`, `codex`, `cursor`, `cline`, `opencode`, `openai`) and the dashboard Connect tab (`GET /api/connect`, admin-guarded) render the same server-side snippet for your endpoint, key reference, and first combo/model. Keys are referenced by `$ENV_NAME` or placeholder — a literal configured key (and never the admin key) is never printed. Codex's snippet points `wire_api = "responses"` at the Router's `/v1/responses` endpoint.
+  - **RTK Tool-Result Compression (opt-in)**: `[rtk] enabled = true` shrinks oversized tool results (over `min_bytes`, default 16384, and at least 50 lines) on every surface before the cache key: consecutive duplicate-line runs (≥4) collapse behind an exact-count marker, then the middle is omitted behind a marker stating exactly how many bytes/lines were dropped, keeping whole head/tail lines (`head_bytes`/`tail_bytes`, default 6144 each). Only `tool`/`function` text is touched; `cache_control`-bearing and already-marked results skip, and with `keep_latest` (default) the newest results after the last assistant message stay whole. A per-request `x-vibe-rtk: off|on` header overrides the config either way (invalid = 400); responses that saved bytes carry `x-vibe-router-rtk-saved-bytes` (alias `x-vr-rtk-saved-bytes`) on success, stream, and cache hit; `GET /api/status` reports the `[rtk]` config plus cumulative exact `saved_bytes_total`; hot reload applies live. Savings are exact bytes only — no token or dollar figure is derived.
   - **Caveman Mode (opt-in)**: `[caveman] enabled = true` with `level = "light" | "medium" | "full"` appends a terse-style directive to the system prompt on every surface (before the cache key, so caveman and plain answers never share a cache entry); a per-request `x-vibe-caveman: off|light|medium|full` header overrides the config either way, and an invalid value is a 400. Applied responses carry `x-vibe-router-caveman: <level>` (plus `x-vr-caveman` alias) on success, stream, and cache hit; `GET /api/status` reports `caveman.{enabled,level}`; hot reload applies live. The directive keeps code, JSON, tool arguments, errors, and numbers exact — and no token-savings figure is claimed anywhere: compliance is the model's behaviour, not a measured Router property.
 - **Native `Vibe-Link` Synergy Protocol (with Vibe Assembly)**:
   - Telemetry response headers: `X-Vibe-Router-Cost-Micros`, `X-Vibe-Router-Latency-Ms`, `X-Vibe-Router-Cache`, and `X-Vibe-Router-Provider`, each also sent under a short alias (`x-vr-cost-micros`, `x-vr-latency-ms`, `x-vr-cache`, `x-vr-provider`) with the same value.
@@ -322,7 +323,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - Runtime-created providers cannot use `env:`/`file:` secret references or shadow config-file provider IDs, and their `base_url`/proxy URLs are SSRF-guarded (loopback, link-local, and RFC1918 targets blocked unless `server.allow_local_upstreams = true`).
 - **Budgets, Ordering & Stated Model Metadata**:
   - `limits.daily_budget_micros` caps daily spend (UTC day, micro-dollars): once reached, routing restricts to known-free models or fails `429 daily_budget_exceeded`. Per-model requests-per-minute limits live under `limits.rate_limits."provider/model"` (the only rate-limit scope implemented).
-  - `server.auto_combos` (default on) generates same-model combos across providers plus four auto models over every declared model — `auto` (known-free first, then stated tier/score and measured reliability), `auto/coding` (known tool-capable/strong first), `auto/fast` (lowest measured/stated latency first, known-unreliable last), and `auto/cheap` (known-free/lowest stated price first) — each a failover chain capped at 64 members, advertised on `GET /v1/models` with its member list, and usable as a request model and a `[roles.*]` model (not as a combo member — members stay concrete `provider/model` ids). Orderings demote, never drop: unknown metadata ranks after known, measured figures need ≥5 samples, and the qualified id breaks ties. The name `auto` is reserved — a new provider/combo/alias named `auto` is rejected on every surface, and generation yields to a pre-existing owner of the name; set `server.auto_combos = false` to remove the generated combos and auto models alike. `server.combo_latency_ordering` (opt-in) orders combo candidates by measured p50 latency. `strategy.stream_total_timeout_ms` optionally caps one stream's total lifetime. `strategy.stream_early_commit_ms` (opt-in, off by default) commits a streaming response to `200` SSE with keep-alives when routing outlives the grace period, trading exact terminal status codes (failures after commit arrive as in-stream error frames; the usage row keeps the real status) for bounded time-to-first-byte behind header-timeout proxies. `strategy.max_blocked_wait_ms` (default 2000) caps how long a request sleeps when every candidate is cooling down / rate-limited: a reopen inside the cap waits and retries, beyond it the request fails fast with 429/503 + `Retry-After` (0 = never wait).
+  - `server.auto_combos` (default on) generates same-model combos across providers plus five auto models over every declared model — `auto` (known-free first, then stated tier/score and measured reliability), `auto/coding` (known tool-capable/strong first), `auto/fast` (lowest measured/stated latency first, known-unreliable last), `auto/cheap` (known-free/lowest stated price first), and `auto/tiered` (a cost ladder: providers the operator declares `billing = "subscription"` first — already paid, stated price ignored for ordering — then lowest stated price, then unknown/unpriced-paid, known-free last with up to 8 of the 64 cap slots reserved for the best free members) — each a failover chain capped at 64 members, advertised on `GET /v1/models` with its member list, and usable as a request model and a `[roles.*]` model (not as a combo member — members stay concrete `provider/model` ids). Orderings demote, never drop: unknown metadata ranks after known, measured figures need ≥5 samples, and the qualified id breaks ties. The name `auto` is reserved — a new provider/combo/alias named `auto` is rejected on every surface, and generation yields to a pre-existing owner of the name; set `server.auto_combos = false` to remove the generated combos and auto models alike. `server.combo_latency_ordering` (opt-in) orders combo candidates by measured p50 latency — except `auto/cheap` and `auto/tiered`, whose price/billing ladder order it must not spend past (capability demotion and the daily-budget gate still apply to them). `strategy.stream_total_timeout_ms` optionally caps one stream's total lifetime. `strategy.stream_early_commit_ms` (opt-in, off by default) commits a streaming response to `200` SSE with keep-alives when routing outlives the grace period, trading exact terminal status codes (failures after commit arrive as in-stream error frames; the usage row keeps the real status) for bounded time-to-first-byte behind header-timeout proxies. `strategy.max_blocked_wait_ms` (default 2000) caps how long a request sleeps when every candidate is cooling down / rate-limited: a reopen inside the cap waits and retries, beyond it the request fails fast with 429/503 + `Retry-After` (0 = never wait).
   - Per-model stated metadata — `supports_vision`, `supports_tools`, `free`, `price_micros`, `tier`, `quality_score`, `quality_source` — is advertised on `GET /v1/models` (`null` when unknown, never guessed from the model id), together with live `rpm_used` / `rpm_limit` / `rpm_reset_after_ms` (ms until the RPM window resets; `null` when no finite limit's window is running). `effort_levels` is the exception to the always-present shape: it is **absent when unknown** and present (possibly `[]`, known to accept no explicit effort) only when declared. Only an explicit `supports_vision = false` lets the capability filter skip a model for image requests. On `GET /v1/assignment` / `GET /api/assignment`, each role's `context_window_defaulted` flags whether `context_window` is a documented boss/code fallback default rather than a known model window.
 - **Unified Storage**:
   - Relative `storage.sqlite_path` and `file:` secret references resolve against the config file's directory, not the process working directory, so MCP/TUI/CLI launches from elsewhere open the same database as the server. A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`, `usage_rollup`, `catalog_snapshot`), so every request is recorded exactly once and priced by tier: a persisted operator rate (`POST /api/rates`, `vibe-router rates set|unset`; zero states free), then a declared `price_micros` (config/catalog/runtime, in-memory only — never seeded into the rates table), then an embedded frontier estimate. `GET /api/rates` / `vibe-router rates list` shows which tier prices each model, with frontier estimates flagged (`~frontier-estimate`) because they also gate the daily budget; they are never advertised as a stated price on `GET /v1/models`. Raw usage rows fold into the per-day rollup after `storage.usage_retention_days` (default 90; `0` keeps forever), keeping aggregates exact without unbounded growth.
@@ -505,6 +506,54 @@ is the model's compliance, not a measured Router property.
 
 ---
 
+## RTK Compression
+
+Opt-in shrinking of oversized tool results. Enable in config
+(hot-reloadable) or per request:
+
+```toml
+[rtk]
+enabled = true
+min_bytes = 16384          # eligible only above this (and >= 50 lines)
+head_bytes = 6144          # whole lines kept from the head
+tail_bytes = 6144          # whole lines kept from the tail
+dedupe_repeated_lines = true
+keep_latest = true         # newest results (after last assistant) stay whole
+```
+
+```bash
+curl http://localhost:20128/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'x-vibe-rtk: on' \
+  -d '{"model":"smart-fallback","messages":[...]}'
+```
+
+Only canonical `tool`/`function` text compresses — user, system,
+and assistant text, tool calls, and tool definitions are never
+touched. Duplicate-line runs collapse first (exact count in the
+marker); if that is not enough, the middle is omitted behind
+`[vibe-router rtk: omitted N bytes (M lines) from tool output;
+head and tail preserved]`. Results carrying `cache_control` and
+already-marked results are skipped, so compression is idempotent
+and never moves a prompt-cache breakpoint. It runs before the
+cache key on every surface, so compressed and uncompressed
+answers cache separately, and a cache hit still reports the saved
+bytes. `x-vibe-rtk: off` disables it for one request even when the
+config enables it; an invalid value is a 400 on every surface.
+Responses that saved bytes carry
+`x-vibe-router-rtk-saved-bytes: <exact bytes>` (alias
+`x-vr-rtk-saved-bytes`), and `GET /api/status` reports the `[rtk]`
+config plus cumulative `saved_bytes_total` since start. Bytes
+only — no token or dollar savings figure is claimed.
+
+Declare a flat-subscription provider for `auto/tiered` with
+`billing = "subscription"` on the provider (config or
+`POST /api/providers`); it is an operator declaration only, never
+inferred, and changes nothing else — stated prices still price
+recorded usage and the daily budget.
+
+---
+
 ## Local Discovery & Remote Catalog
 
 Both features are configured under `[server]` and are off-the-shelf optional:
@@ -526,10 +575,12 @@ remote_catalog_interval_secs = 900   # 15 minutes; clamped to a 30s floor
 
 # Auto-combos (default true): one generated same-model combo per model
 # served by >=2 providers, an "others" combo for identity-unclear free
-# entries, and four auto models over every declared model — `auto`
+# entries, and five auto models over every declared model — `auto`
 # (known-free first), `auto/coding` (tool-capable/strong first),
 # `auto/fast` (lowest latency first), `auto/cheap` (known-free/lowest
-# stated price first) — each capped at 64 members. Never shadows a
+# stated price first), `auto/tiered` (subscription providers first,
+# then priced, then unknown/unpriced-paid, known-free last) — each
+# capped at 64 members. Never shadows a
 # config/runtime combo, alias, or provider; the name `auto` is
 # reserved. Set false to keep only declared combos (+ daily-free).
 # auto_combos = true

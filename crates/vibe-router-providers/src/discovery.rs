@@ -650,6 +650,7 @@ pub fn reconcile(
             auth,
             models: node.models.clone(),
             passthrough: true,
+            billing: None,
             key_pool: Arc::new(fresh_pool),
             // Trust boundary (see ConfigProvider docs): this
             // mark is what lets the transport execute a

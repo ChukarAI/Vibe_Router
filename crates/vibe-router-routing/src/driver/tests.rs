@@ -685,9 +685,18 @@ fn latency_router(
     stats: HashMap<String, MeasuredStats>,
     ordering: bool,
 ) -> Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream> {
+    latency_router_named("chain", members, stats, ordering)
+}
+
+fn latency_router_named(
+    name: &str,
+    members: &[&str],
+    stats: HashMap<String, MeasuredStats>,
+    ordering: bool,
+) -> Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream> {
     let mut chains = HashMap::new();
     chains.insert(
-        "chain".to_string(),
+        name.to_string(),
         members.iter().map(|m| m.to_string()).collect(),
     );
     let mut scripts = HashMap::new();
@@ -731,6 +740,34 @@ async fn latency_ordering_puts_fastest_measured_first() {
     let body = serde_json::json!({"model": "chain", "messages": []});
     let routed = r.route(body).await.unwrap();
     assert_eq!(routed.provider, "b");
+}
+
+#[tokio::test]
+async fn latency_ordering_exempts_cheap_and_tiered_ladders() {
+    // b/y is far faster on proven samples, but auto/cheap and
+    // auto/tiered are price/billing ladders: latency ordering
+    // must not spend past the first (cheapest/subscription)
+    // rung. A plain combo with the same stats does reorder.
+    for name in ["auto/cheap", "auto/tiered"] {
+        let mut stats = HashMap::new();
+        stats.insert("a/x".to_string(), measured(900, 10));
+        stats.insert("b/y".to_string(), measured(100, 10));
+        let r = latency_router_named(name, &["a/x", "b/y"], stats, true);
+        let body = serde_json::json!({"model": name, "messages": []});
+        let routed = r.route(body).await.unwrap();
+        assert_eq!(
+            routed.provider, "a",
+            "{name} keeps ladder order under latency ordering"
+        );
+        assert_eq!(routed.candidate.combo.as_deref(), Some(name));
+    }
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert("b/y".to_string(), measured(100, 10));
+    let r = latency_router(&["a/x", "b/y"], stats, true);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b", "plain combos still reorder");
 }
 
 #[tokio::test]

@@ -47,6 +47,12 @@ pub struct Provider {
     pub models: Vec<ModelRecord>,
     #[serde(default)]
     pub passthrough: bool,
+    /// Operator-declared billing shape (`"subscription"`), as
+    /// written. Absent in older payloads reads as undeclared.
+    /// Storage keeps the string; the config enum validates it
+    /// at the write boundaries.
+    #[serde(default)]
+    pub billing: Option<String>,
     /// Epoch seconds; `None` means "never seen a health probe".
     #[serde(default)]
     pub last_health_check: Option<i64>,
@@ -77,6 +83,7 @@ impl std::fmt::Debug for Provider {
             .field("headers", &crate::header_names(&self.headers))
             .field("models", &self.models)
             .field("passthrough", &self.passthrough)
+            .field("billing", &self.billing)
             .field("last_health_check", &self.last_health_check)
             .field("enabled", &self.enabled)
             .finish()
@@ -106,6 +113,7 @@ impl Provider {
             headers: Vec::new(),
             models: Vec::new(),
             passthrough: false,
+            billing: None,
             last_health_check: None,
             enabled: true,
         }
