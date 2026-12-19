@@ -32,6 +32,7 @@ use crate::guard::{
     self, admin_auth_failure, bearer_token, is_forbidden_runtime_secret, validate_upstream_url, CSP,
 };
 use crate::sse;
+use crate::sse::inject_usage_cost;
 use crate::state::{
     declared_body_weight_units, purge_around_publish, AppState, InferenceIdentity, PerKeyGate,
     RequestPermit, MAX_REQUEST_BODY_BYTES,
@@ -1758,6 +1759,9 @@ pub async fn chat_completions(
     // body be mutated in place and moved into routing instead of
     // cloned, so no second full Value tree lives through the send.
     let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    // Terminal usage chunk held for recorded-cost injection,
+    // unless the client opted out of usage entirely.
+    let hold_usage_chunk = hold_usage_chunk_for_cost(&body);
 
     // Keyed on the effective model, not the requested name:
     // retargeting an alias must not replay the old target's answer.
@@ -1838,8 +1842,11 @@ pub async fn chat_completions(
                 role.clone(),
                 started.elapsed(),
             );
+            // Recorded frames are pre-injection; the replay
+            // states the hit's true 0 in the terminal usage
+            // frame (never the miss's cost).
             let stream = futures_util::stream::iter(
-                hit.frames
+                replay_stream_frames(hit.frames, hold_usage_chunk)
                     .into_iter()
                     .map(Ok::<_, std::convert::Infallible>),
             );
@@ -1941,6 +1948,7 @@ pub async fn chat_completions(
                             caveman,
                             rtk_stats.saved_bytes,
                             guardrails_stats,
+                            hold_usage_chunk,
                         )
                     }
                 }
@@ -2073,13 +2081,39 @@ pub async fn chat_completions(
             let record_cap = stream_cache_key
                 .is_some()
                 .then(|| state.cache.stream_partition_bytes());
-            let (body, outcome_rx) =
-                stream_body(routed.response, candidate, &requested_model, record_cap);
             let provider_echo = provider.clone();
             let state2 = state.clone();
             let started2 = started;
             let failovers = routed.fell_back_past as u32;
             let request_model = requested_model.clone();
+            let role_clone = role.clone();
+            let explanation = explanation_json(&explain);
+            // The resolver books the row during the terminal
+            // hold so the held usage chunk can carry the
+            // recorded cost; the outcome task below then skips
+            // its own record. Without a held chunk (no usage
+            // reported, or include_usage opted out) the outcome
+            // task records exactly as before.
+            let mut candidate_rec = Candidate::direct(&served_model);
+            candidate_rec.combo = combo.clone();
+            let options = sse::RelayOptions {
+                record_cap,
+                hold_usage_chunk,
+                cost_resolver: hold_usage_chunk.then(|| {
+                    stream_cost_resolver(
+                        state.clone(),
+                        requested_model.clone(),
+                        candidate_rec,
+                        provider.clone(),
+                        failovers,
+                        role_clone.clone(),
+                        explanation.clone(),
+                        started,
+                    )
+                }),
+            };
+            let (body, outcome_rx) =
+                stream_body(routed.response, candidate, &requested_model, options);
             // Fallback-served streams are not cached either (see the
             // non-streaming put): the primary must be retried next
             // time, not replayed past.
@@ -2088,8 +2122,6 @@ pub async fn chat_completions(
             } else {
                 None
             };
-            let role_clone = role.clone();
-            let explanation = explanation_json(&explain);
             tokio::spawn(async move {
                 // Hold the concurrency slot until the stream
                 // outcome lands (stream end), not just until
@@ -2103,6 +2135,8 @@ pub async fn chat_completions(
                     recorded_frames: Vec::new(),
                     recording_truncated: false,
                     terminal_marker_seen: false,
+                    usage_recorded: false,
+                    recorded_cost_micros: None,
                 });
                 if let Some(key) = s_cache_key {
                     // Never cache a truncated recording: it would
@@ -2123,26 +2157,28 @@ pub async fn chat_completions(
                         );
                     }
                 }
-                let mut candidate_rec = Candidate::direct(&served_model);
-                candidate_rec.combo = combo;
-                // Client hang-up is 499/client_disconnected, not a
-                // 502 upstream fault (see StreamOutcome).
-                let mut rec = record_for(
-                    &request_model,
-                    &candidate_rec,
-                    &provider_echo,
-                    stream_status(outcome.completed, outcome.client_disconnected),
-                    true,
-                    &outcome.usage,
-                    started2,
-                    failovers,
-                    role_clone,
-                );
-                if outcome.client_disconnected && !outcome.completed {
-                    rec.error_code = Some("client_disconnected".to_string());
+                if !outcome.usage_recorded {
+                    let mut candidate_rec = Candidate::direct(&served_model);
+                    candidate_rec.combo = combo;
+                    // Client hang-up is 499/client_disconnected, not a
+                    // 502 upstream fault (see StreamOutcome).
+                    let mut rec = record_for(
+                        &request_model,
+                        &candidate_rec,
+                        &provider_echo,
+                        stream_status(outcome.completed, outcome.client_disconnected),
+                        true,
+                        &outcome.usage,
+                        started2,
+                        failovers,
+                        role_clone,
+                    );
+                    if outcome.client_disconnected && !outcome.completed {
+                        rec.error_code = Some("client_disconnected".to_string());
+                    }
+                    rec.route_explanation = explanation;
+                    let _ = state2.record_usage(rec).await;
                 }
-                rec.route_explanation = explanation;
-                let _ = state2.record_usage(rec).await;
                 state2
                     .health
                     .record_provider_latency(&provider_echo, started2.elapsed().as_millis() as u64);
@@ -4362,6 +4398,7 @@ fn openai_committed_stream(
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
+    hold_usage_chunk: bool,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -4398,14 +4435,31 @@ fn openai_committed_stream(
                         let record_cap = stream_cache_key
                             .is_some()
                             .then(|| state.cache.stream_partition_bytes());
-                        let outcome = sse::relay(
-                            &candidate,
-                            routed.response,
-                            &requested_model,
-                            tx,
+                        // Same terminal cost hold as the
+                        // uncommitted stream: the resolver books
+                        // the row during the hold and the held
+                        // usage chunk carries the recorded cost.
+                        let mut candidate_rec = Candidate::direct(&served_model);
+                        candidate_rec.combo = combo.clone();
+                        let options = sse::RelayOptions {
                             record_cap,
-                        )
-                        .await;
+                            hold_usage_chunk,
+                            cost_resolver: hold_usage_chunk.then(|| {
+                                stream_cost_resolver(
+                                    state.clone(),
+                                    requested_model.clone(),
+                                    candidate_rec,
+                                    provider.clone(),
+                                    failovers,
+                                    role.clone(),
+                                    explanation_json(&explain),
+                                    started,
+                                )
+                            }),
+                        };
+                        let outcome =
+                            sse::relay(&candidate, routed.response, &requested_model, tx, options)
+                                .await;
                         if failovers == 0 {
                             if let Some(key) = &stream_cache_key {
                                 if outcome.completed
@@ -4422,24 +4476,26 @@ fn openai_committed_stream(
                                 }
                             }
                         }
-                        let mut candidate_rec = Candidate::direct(&served_model);
-                        candidate_rec.combo = combo;
-                        let mut rec = record_for(
-                            &requested_model,
-                            &candidate_rec,
-                            &provider,
-                            stream_status(outcome.completed, outcome.client_disconnected),
-                            true,
-                            &outcome.usage,
-                            started,
-                            failovers,
-                            role,
-                        );
-                        if outcome.client_disconnected && !outcome.completed {
-                            rec.error_code = Some("client_disconnected".to_string());
+                        if !outcome.usage_recorded {
+                            let mut candidate_rec = Candidate::direct(&served_model);
+                            candidate_rec.combo = combo;
+                            let mut rec = record_for(
+                                &requested_model,
+                                &candidate_rec,
+                                &provider,
+                                stream_status(outcome.completed, outcome.client_disconnected),
+                                true,
+                                &outcome.usage,
+                                started,
+                                failovers,
+                                role,
+                            );
+                            if outcome.client_disconnected && !outcome.completed {
+                                rec.error_code = Some("client_disconnected".to_string());
+                            }
+                            rec.route_explanation = explanation_json(&explain);
+                            let _ = state.record_usage(rec).await;
                         }
-                        rec.route_explanation = explanation_json(&explain);
-                        let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
                             started.elapsed().as_millis() as u64,
@@ -4455,26 +4511,16 @@ fn openai_committed_stream(
                             body["model"] = Value::String(requested_model.clone());
                         }
                         ensure_created(&mut body);
-                        // Streaming carries no usage.cost (the
-                        // documented exception, as with the cost
-                        // header): strip any upstream-sent cost
-                        // from this replayed frame too.
-                        inject_usage_cost(&mut body, None);
                         let usage = routed
                             .usage
                             .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
-                        let _ = sse::send_frame(
-                            &tx,
-                            format!("data: {body}\n\n").into_bytes(),
-                            sse::CLIENT_SEND_DEADLINE,
-                        )
-                        .await;
-                        let _ = sse::send_frame(
-                            &tx,
-                            b"data: [DONE]\n\n".to_vec(),
-                            sse::CLIENT_SEND_DEADLINE,
-                        )
-                        .await;
+                        // Record before replaying, so the frame
+                        // carries the recorded cost in its usage
+                        // object like a held terminal chunk (an
+                        // include_usage opt-out strips instead;
+                        // unknown cost strips, never 0). The row
+                        // books 200 either way, as it did when
+                        // recording followed the send.
                         let mut rec = record_for(
                             &requested_model,
                             &candidate,
@@ -4487,7 +4533,20 @@ fn openai_committed_stream(
                             role,
                         );
                         rec.route_explanation = explanation_json(&explain);
-                        let _ = state.record_usage(rec).await;
+                        let cost = state.record_usage(rec).await;
+                        inject_usage_cost(&mut body, hold_usage_chunk.then_some(cost).flatten());
+                        let _ = sse::send_frame(
+                            &tx,
+                            format!("data: {body}\n\n").into_bytes(),
+                            sse::CLIENT_SEND_DEADLINE,
+                        )
+                        .await;
+                        let _ = sse::send_frame(
+                            &tx,
+                            b"data: [DONE]\n\n".to_vec(),
+                            sse::CLIENT_SEND_DEADLINE,
+                        )
+                        .await;
                         state.health.record_provider_latency(
                             &provider,
                             started.elapsed().as_millis() as u64,
@@ -5288,133 +5347,6 @@ fn attach_route_headers(resp: &mut Response, failovers: u32, served_model: Optio
     }
 }
 
-/// Mirror the recorded per-request cost into a non-streaming
-/// response body's `usage` object, so clients that never read
-/// headers still see what the request cost: `usage.cost` in
-/// USD (micro-dollars / 1e6) beside the exact integer
-/// `usage.cost_micros`, the same figure the
-/// `x-vibe-router-cost-micros` header carries.
-///
-/// `Some(m)` overwrites any upstream-sent cost (the router's
-/// recorded figure is the one the operator's rates produced)
-/// and drops `cost_details`, whose breakdown would describe
-/// the upstream's pricing, not the router's. `None` — cost
-/// unknown (unpriced, or the usage record failed) — removes
-/// `cost`/`cost_micros`/`cost_details` rather than letting an
-/// upstream figure masquerade as the router's, exactly as the
-/// cost header is omitted then. A body with no `usage` object
-/// is left untouched: usage is never synthesized just to carry
-/// cost. Cache hits pass a true `Some(0)`.
-///
-/// Streaming is the documented exception: no `usage.cost` is
-/// injected into streams (the cost is not known when headers
-/// and early chunks go out, the same reason the cost header is
-/// absent there), and upstream-sent cost fields are stripped
-/// from relayed chunks (see `sse::rewrite_model`).
-fn inject_usage_cost(body: &mut Value, cost_micros: Option<u64>) {
-    let Some(usage) = body.get_mut("usage").and_then(Value::as_object_mut) else {
-        return;
-    };
-    match cost_micros {
-        Some(micros) => {
-            usage.insert("cost".to_string(), json!(micros as f64 / 1_000_000.0));
-            usage.insert("cost_micros".to_string(), json!(micros));
-            usage.remove("cost_details");
-        }
-        None => {
-            usage.remove("cost");
-            usage.remove("cost_micros");
-            usage.remove("cost_details");
-        }
-    }
-}
-
-#[cfg(test)]
-mod inject_usage_cost_tests {
-    use super::*;
-
-    #[test]
-    fn priced_overwrites_upstream_cost_and_drops_details() {
-        let mut body = json!({
-            "id": "c1",
-            "usage": {
-                "prompt_tokens": 7,
-                "completion_tokens": 5,
-                "cost": 9.99,
-                "cost_micros": 9_990_000,
-                "cost_details": {"upstream": true}
-            }
-        });
-        inject_usage_cost(&mut body, Some(12));
-        assert_eq!(body["usage"]["cost_micros"], 12);
-        assert_eq!(body["usage"]["cost"].as_f64(), Some(0.000012));
-        assert!(body["usage"].get("cost_details").is_none(), "{body}");
-        // Token fields are untouched.
-        assert_eq!(body["usage"]["prompt_tokens"], 7);
-        assert_eq!(body["usage"]["completion_tokens"], 5);
-    }
-
-    #[test]
-    fn zero_cost_is_a_true_zero() {
-        // Cache hits: cost 0 stated, not omitted.
-        let mut body = json!({"usage": {"prompt_tokens": 7, "completion_tokens": 5}});
-        inject_usage_cost(&mut body, Some(0));
-        assert_eq!(body["usage"]["cost_micros"], 0);
-        assert_eq!(body["usage"]["cost"].as_f64(), Some(0.0));
-    }
-
-    #[test]
-    fn unknown_cost_strips_upstream_cost_fields() {
-        // Unpriced / record failed: no upstream figure may
-        // masquerade as the router's recorded cost.
-        let mut body = json!({
-            "usage": {
-                "prompt_tokens": 7,
-                "cost": 1.5,
-                "cost_micros": 1_500_000,
-                "cost_details": {"upstream": true}
-            }
-        });
-        inject_usage_cost(&mut body, None);
-        for field in ["cost", "cost_micros", "cost_details"] {
-            assert!(body["usage"].get(field).is_none(), "{field}: {body}");
-        }
-        assert_eq!(body["usage"]["prompt_tokens"], 7);
-    }
-
-    #[test]
-    fn no_usage_object_is_never_synthesized() {
-        for cost in [Some(12), Some(0), None] {
-            let mut body = json!({"id": "c1", "choices": []});
-            inject_usage_cost(&mut body, cost);
-            assert!(body.get("usage").is_none(), "{cost:?}: {body}");
-        }
-        // Non-object usage (null / string / number) and a
-        // non-object body are left exactly as served.
-        for mut body in [
-            json!({"usage": null}),
-            json!({"usage": "lots"}),
-            json!({"usage": 42}),
-            json!(["usage"]),
-            json!("usage"),
-        ] {
-            let before = body.clone();
-            inject_usage_cost(&mut body, Some(12));
-            assert_eq!(body, before);
-            inject_usage_cost(&mut body, None);
-            assert_eq!(body, before);
-        }
-    }
-
-    #[test]
-    fn cost_is_micros_over_a_million_usd() {
-        let mut body = json!({"usage": {}});
-        inject_usage_cost(&mut body, Some(1_234_567));
-        assert_eq!(body["usage"]["cost_micros"], 1_234_567);
-        assert_eq!(body["usage"]["cost"].as_f64(), Some(1.234567));
-    }
-}
-
 fn attach_telemetry_headers(
     resp: &mut Response,
     // `None` = cost unknown (live stream not yet finished/recorded,
@@ -5794,6 +5726,105 @@ fn attach_sse_headers(resp: &mut Response, content_type: &'static str) {
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
 }
 
+/// Whether a streaming chat request's terminal usage chunk is
+/// held for cost injection: everything except an explicit
+/// `stream_options.include_usage: false` opt-out. Absent
+/// `stream_options` means the router asks the upstream for usage
+/// itself (translate ensures `include_usage: true`), so the
+/// chunk the client already receives gains the recorded cost.
+/// Opted out, usage is never synthesized and an upstream usage
+/// chunk relays cost-stripped exactly as before.
+fn hold_usage_chunk_for_cost(body: &Value) -> bool {
+    body.get("stream_options")
+        .and_then(|options| options.get("include_usage"))
+        .and_then(Value::as_bool)
+        != Some(false)
+}
+
+/// The terminal cost resolver for one OpenAI stream: books the
+/// usage row during the relay's hold (same record the post-stream
+/// task used to write) and returns the priced cost for injection
+/// into the held chunk. When it runs, the caller must not record
+/// again (`StreamOutcome::usage_recorded`).
+#[allow(clippy::too_many_arguments)]
+fn stream_cost_resolver(
+    state: Arc<AppState>,
+    requested_model: String,
+    candidate: Candidate,
+    provider: String,
+    failovers: u32,
+    role: Option<String>,
+    explanation: Option<String>,
+    started: Instant,
+) -> sse::CostResolver {
+    Box::new(move |info: sse::TerminalStreamInfo| {
+        Box::pin(async move {
+            let mut rec = record_for(
+                &requested_model,
+                &candidate,
+                &provider,
+                stream_status(info.completed, info.client_disconnected),
+                true,
+                &info.usage,
+                started,
+                failovers,
+                role,
+            );
+            if info.client_disconnected && !info.completed {
+                rec.error_code = Some("client_disconnected".to_string());
+            }
+            rec.route_explanation = explanation;
+            state.record_usage(rec).await
+        })
+    })
+}
+
+/// Stream-cache replay frames with the hit's true `0` cost
+/// injected into the last usage-bearing frame (the recording is
+/// pre-injection, so no frame carries the miss's cost; earlier
+/// usage-bearing frames stay stripped, mirroring the miss where
+/// only the terminal chunk carried cost). `inject_zero` is false
+/// for an `include_usage: false` request — the cache key carries
+/// `stream_options`, so a replay always matches the recorded
+/// request's opt-out. Unparseable frames and `[DONE]` pass
+/// through untouched.
+fn replay_stream_frames(frames: Vec<Vec<u8>>, inject_zero: bool) -> Vec<Vec<u8>> {
+    if !inject_zero {
+        return frames;
+    }
+    let parse_frame = |frame: &[u8]| -> Option<Value> {
+        let text = std::str::from_utf8(frame).ok()?;
+        let payload = text.strip_prefix("data:")?.trim();
+        let value: Value = serde_json::from_str(payload).ok()?;
+        value
+            .get("usage")
+            .is_some_and(|usage| usage.is_object())
+            .then_some(value)
+    };
+    let Some(last_usage) = frames
+        .iter()
+        .rposition(|frame| parse_frame(frame).is_some())
+    else {
+        return frames;
+    };
+    frames
+        .into_iter()
+        .enumerate()
+        .map(|(index, frame)| {
+            if index != last_usage {
+                return frame;
+            }
+            match parse_frame(&frame) {
+                Some(mut value) => {
+                    inject_usage_cost(&mut value, Some(0));
+                    format!("data: {value}\n\n").into_bytes()
+                }
+                None => frame,
+            }
+        })
+        .collect()
+}
+
 /// Bridge the channel-based SSE relay into an axum response body.
 ///
 /// The relay task pushes encoded frames into a bounded channel;
@@ -5806,14 +5837,14 @@ fn stream_body(
     response: UpstreamResponse,
     candidate: Candidate,
     requested_model: &str,
-    record_cap: Option<usize>,
+    options: sse::RelayOptions,
 ) -> (Body, tokio::sync::oneshot::Receiver<sse::StreamOutcome>) {
     const CHANNEL_CAPACITY: usize = 64;
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
     let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
     let model = requested_model.to_string();
     tokio::spawn(async move {
-        let outcome = sse::relay(&candidate, response, &model, tx, record_cap).await;
+        let outcome = sse::relay(&candidate, response, &model, tx, options).await;
         let _ = outcome_tx.send(outcome);
     });
     let stream = tokio_stream_from_receiver(rx);
@@ -5827,6 +5858,410 @@ fn tokio_stream_from_receiver(
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
 ) -> impl futures_util::stream::Stream<Item = Result<Vec<u8>, std::convert::Infallible>> {
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx).map(|opt| opt.map(Ok)))
+}
+
+/// Query filters for `GET /v1/models`. Every parameter is
+/// optional and they combine with AND; no parameters is the
+/// unchanged full listing. A filter judges the entry's
+/// advertised (stated) fields exactly as the listing presents
+/// them — persisted rates, combo guarantee aggregation, and
+/// alias target metadata included — and an unknown (`null`)
+/// field never satisfies a filter that requires a stated
+/// value, in either direction: `free=false` means known-paid,
+/// not "not known-free", and `tools=false` means stated
+/// no-tools. Unknown is excluded only by a filter that
+/// requires the value; unfiltered fields exclude nothing.
+///
+/// * `capability=<name>` — repeatable, and comma-separated
+///   lists are accepted (`capability=tools,vision`); every
+///   named capability must be stated. Names are the canonical
+///   `capabilities` spellings (aliases like `tts` parse too).
+///   `tools`/`vision` are also satisfied by a stated
+///   `supports_tools`/`supports_vision` of `true`, the same
+///   positive evidence the listing folds into those fields.
+/// * `min_context=<tokens>` — stated `context_length` at
+///   least this many tokens (positive integer).
+/// * `max_price_micros=<micros>` — stated per-million-token
+///   price with both sides at most this many micro-dollars;
+///   `max_prompt_price_micros` / `max_completion_price_micros`
+///   cap one side. Combined caps all apply. A combo whose
+///   members state differing prices advertises no single
+///   price, so it satisfies no price cap.
+/// * `free=true|false`, `tools=true|false`,
+///   `vision=true|false` — the stated tri-state field equals
+///   the given value exactly.
+///
+/// Anything else — an unknown parameter, a duplicate
+/// single-value parameter, an empty value, a non-`true`/`false`
+/// boolean, a signed/decimal/non-numeric number, an unknown
+/// capability — is a loud 400 naming the parameter, never a
+/// silently ignored filter returning the full list.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ModelFilters {
+    capabilities: Vec<vibe_router_core::Capability>,
+    min_context: Option<u64>,
+    max_price_micros: Option<u64>,
+    max_prompt_price_micros: Option<u64>,
+    max_completion_price_micros: Option<u64>,
+    free: Option<bool>,
+    tools: Option<bool>,
+    vision: Option<bool>,
+}
+
+impl ModelFilters {
+    fn parse(query: Option<&str>) -> Result<Self, String> {
+        let mut filters = Self::default();
+        let Some(query) = query.filter(|q| !q.is_empty()) else {
+            return Ok(filters);
+        };
+        let mut seen: Vec<String> = Vec::new();
+        for (index, pair) in query.split('&').enumerate() {
+            if index >= 64 {
+                return Err("too many query parameters (max 64)".to_string());
+            }
+            let Some((raw_key, raw_value)) = pair.split_once('=') else {
+                return Err(format!(
+                    "query parameter `{pair}` must be `name=value`; supported: {}",
+                    Self::SUPPORTED
+                ));
+            };
+            let key = percent_decode(raw_key)?;
+            let value = percent_decode(raw_value)?;
+            if key.is_empty() || value.is_empty() {
+                return Err(format!(
+                    "query parameter `{key}` must have a non-empty value"
+                ));
+            }
+            // `capability` is the one repeatable parameter.
+            if key != "capability" {
+                if seen.contains(&key) {
+                    return Err(format!("duplicate query parameter `{key}`"));
+                }
+                seen.push(key.clone());
+            }
+            match key.as_str() {
+                "capability" => {
+                    for name in value.split(',') {
+                        let name = name.trim();
+                        let Some(capability) = vibe_router_core::Capability::parse_stated(name)
+                        else {
+                            return Err(format!(
+                                "unknown capability `{name}`; valid: {}",
+                                vibe_router_core::Capability::ALL
+                                    .iter()
+                                    .map(|c| c.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ));
+                        };
+                        if !filters.capabilities.contains(&capability) {
+                            filters.capabilities.push(capability);
+                        }
+                    }
+                }
+                "min_context" => {
+                    let parsed = Self::parse_u64(&key, &value)?;
+                    if parsed == 0 {
+                        return Err(
+                            "query parameter `min_context` must be a positive integer".to_string()
+                        );
+                    }
+                    filters.min_context = Some(parsed);
+                }
+                "max_price_micros" => {
+                    filters.max_price_micros = Some(Self::parse_u64(&key, &value)?);
+                }
+                "max_prompt_price_micros" => {
+                    filters.max_prompt_price_micros = Some(Self::parse_u64(&key, &value)?);
+                }
+                "max_completion_price_micros" => {
+                    filters.max_completion_price_micros = Some(Self::parse_u64(&key, &value)?);
+                }
+                "free" => filters.free = Some(Self::parse_bool(&key, &value)?),
+                "tools" => filters.tools = Some(Self::parse_bool(&key, &value)?),
+                "vision" => filters.vision = Some(Self::parse_bool(&key, &value)?),
+                _ => {
+                    return Err(format!(
+                        "unknown query parameter `{key}`; supported: {}",
+                        Self::SUPPORTED
+                    ));
+                }
+            }
+        }
+        Ok(filters)
+    }
+
+    const SUPPORTED: &'static str = "capability, min_context, max_price_micros, \
+        max_prompt_price_micros, max_completion_price_micros, free, tools, vision";
+
+    fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
+        match value {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(format!(
+                "query parameter `{key}` must be `true` or `false`, got `{value}`"
+            )),
+        }
+    }
+
+    fn parse_u64(key: &str, value: &str) -> Result<u64, String> {
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "query parameter `{key}` must be a non-negative integer, got `{value}`"
+            ));
+        }
+        value
+            .parse::<u64>()
+            .map_err(|_| format!("query parameter `{key}` is too large, got `{value}`"))
+    }
+
+    fn matches(&self, info: &ModelInfo) -> bool {
+        for capability in &self.capabilities {
+            let stated = info.capabilities.contains(capability)
+                || (*capability == vibe_router_core::Capability::Tools
+                    && info.supports_tools == Some(true))
+                || (*capability == vibe_router_core::Capability::Vision
+                    && info.supports_vision == Some(true));
+            if !stated {
+                return false;
+            }
+        }
+        if let Some(min_context) = self.min_context {
+            if info
+                .context_length
+                .map(u64::from)
+                .is_none_or(|c| c < min_context)
+            {
+                return false;
+            }
+        }
+        if self.max_price_micros.is_some()
+            || self.max_prompt_price_micros.is_some()
+            || self.max_completion_price_micros.is_some()
+        {
+            let Some(price) = info.price_micros else {
+                return false;
+            };
+            if self
+                .max_price_micros
+                .is_some_and(|cap| price.prompt > cap || price.completion > cap)
+                || self
+                    .max_prompt_price_micros
+                    .is_some_and(|cap| price.prompt > cap)
+                || self
+                    .max_completion_price_micros
+                    .is_some_and(|cap| price.completion > cap)
+            {
+                return false;
+            }
+        }
+        if self.free.is_some_and(|free| info.free != Some(free)) {
+            return false;
+        }
+        if self
+            .tools
+            .is_some_and(|tools| info.supports_tools != Some(tools))
+        {
+            return false;
+        }
+        if self
+            .vision
+            .is_some_and(|vision| info.supports_vision != Some(vision))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Percent-decode one query component (`+` is a space, per
+/// form encoding). Malformed escapes and non-UTF-8 bytes are
+/// an error, never a lossy guess.
+fn percent_decode(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = bytes
+                    .get(i + 1..i + 3)
+                    .ok_or_else(|| format!("malformed percent-encoding in `{raw}`"))?;
+                let hex = std::str::from_utf8(hex)
+                    .map_err(|_| format!("malformed percent-encoding in `{raw}`"))?;
+                let byte = u8::from_str_radix(hex, 16)
+                    .map_err(|_| format!("malformed percent-encoding in `{raw}`"))?;
+                out.push(byte);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("query parameter is not valid UTF-8: `{raw}`"))
+}
+
+#[cfg(test)]
+mod model_filter_tests {
+    use super::*;
+
+    fn info() -> ModelInfo {
+        let mut info = ModelInfo::unknown("p/m", "p");
+        info.context_length = Some(128_000);
+        info.supports_tools = Some(true);
+        info.supports_vision = Some(false);
+        info.free = Some(false);
+        info.price_micros = Some(PriceMicros {
+            prompt: 1_000_000,
+            completion: 2_000_000,
+        });
+        info.capabilities = vec![vibe_router_core::Capability::Pdf];
+        info
+    }
+
+    #[test]
+    fn empty_query_is_the_unchanged_listing() {
+        for query in [None, Some("")] {
+            let filters = ModelFilters::parse(query).unwrap();
+            assert_eq!(filters, ModelFilters::default());
+            assert!(filters.matches(&ModelInfo::unknown("x/y", "x")));
+        }
+    }
+
+    #[test]
+    fn filters_judge_stated_fields_exactly() {
+        let info = info();
+        for query in [
+            "capability=pdf",
+            "capability=tools", // stated supports_tools=true is the same evidence
+            "capability=pdf,tools",
+            "capability=pdf&capability=tools",
+            "min_context=128000",
+            "min_context=1",
+            "max_price_micros=2000000",
+            "max_prompt_price_micros=1000000&max_completion_price_micros=2000000",
+            "free=false",
+            "tools=true",
+            "vision=false",
+            "tools=true&vision=false&free=false&min_context=100000",
+        ] {
+            let filters = ModelFilters::parse(Some(query)).unwrap();
+            assert!(filters.matches(&info), "{query}");
+        }
+        for query in [
+            "capability=vision", // supports_vision=false stated
+            "capability=embeddings",
+            "capability=pdf,vision",
+            "min_context=128001",
+            "max_price_micros=1999999", // completion side over
+            "max_prompt_price_micros=999999",
+            "max_completion_price_micros=1999999",
+            "free=true",
+            "tools=false",
+            "vision=true",
+        ] {
+            let filters = ModelFilters::parse(Some(query)).unwrap();
+            assert!(!filters.matches(&info), "{query}");
+        }
+    }
+
+    #[test]
+    fn unknown_fields_never_satisfy_a_filter_in_either_direction() {
+        // Unknown is not false, not free, not cheap, not
+        // long-context: every filter requiring a stated value
+        // excludes it, whichever direction it asks.
+        let unknown = ModelInfo::unknown("x/y", "x");
+        for query in [
+            "capability=tools",
+            "min_context=1",
+            "max_price_micros=0",
+            "max_price_micros=999999999",
+            "free=true",
+            "free=false",
+            "tools=true",
+            "tools=false",
+            "vision=true",
+            "vision=false",
+        ] {
+            let filters = ModelFilters::parse(Some(query)).unwrap();
+            assert!(!filters.matches(&unknown), "{query}");
+        }
+    }
+
+    #[test]
+    fn invalid_filter_parameters_are_loud() {
+        for query in [
+            "bogus=1",
+            "free=yes",
+            "free=TRUE",
+            "free=",
+            "free",
+            "free=true&free=false",
+            "min_context=0",
+            "min_context=-1",
+            "min_context=1.5",
+            "min_context=128k",
+            "min_context=99999999999999999999999",
+            "max_price_micros=-0",
+            "capability=bogus",
+            "capability=",
+            "capability=tools,,vision",
+            "=true",
+            "free=true&",
+            "free=%zz",
+            "free=%ff",
+        ] {
+            assert!(ModelFilters::parse(Some(query)).is_err(), "{query}");
+        }
+        // Percent-encoded valid values still parse.
+        let filters = ModelFilters::parse(Some("capability=audio%5Finput&free=true")).unwrap();
+        assert_eq!(
+            filters.capabilities,
+            vec![vibe_router_core::Capability::AudioInput]
+        );
+        assert_eq!(filters.free, Some(true));
+    }
+
+    #[test]
+    fn hold_usage_chunk_opt_out_is_exact() {
+        assert!(hold_usage_chunk_for_cost(&json!({"stream": true})));
+        assert!(hold_usage_chunk_for_cost(
+            &json!({"stream_options": {"include_usage": true}})
+        ));
+        assert!(hold_usage_chunk_for_cost(&json!({"stream_options": {}})));
+        assert!(!hold_usage_chunk_for_cost(
+            &json!({"stream_options": {"include_usage": false}})
+        ));
+    }
+
+    #[test]
+    fn replay_injects_true_zero_into_last_usage_frame_only() {
+        let frames = vec![
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n".to_vec(),
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n".to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        let replayed = replay_stream_frames(frames.clone(), true);
+        let text: Vec<String> = replayed
+            .iter()
+            .map(|f| String::from_utf8_lossy(f).into_owned())
+            .collect();
+        assert!(!text[0].contains("cost"), "{}", text[0]);
+        assert!(text[1].contains("\"cost_micros\":0"), "{}", text[1]);
+        assert!(text[1].contains("\"cost\":0.0"), "{}", text[1]);
+        assert_eq!(text[2], "data: [DONE]\n\n");
+        // Opted out: frames pass through untouched.
+        assert_eq!(replay_stream_frames(frames.clone(), false), frames);
+        // No usage frame: nothing synthesized.
+        let no_usage = vec![b"data: [DONE]\n\n".to_vec()];
+        assert_eq!(replay_stream_frames(no_usage.clone(), true), no_usage);
+    }
 }
 
 /// `GET /v1/models` — every addressable id: concrete provider/model entries
@@ -5851,10 +6286,17 @@ fn tokio_stream_from_receiver(
 pub async fn models(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     if let Some(err) = check_auth_readonly(&state, &headers) {
         return err;
     }
+    // Invalid filter parameters are a loud 400 before any
+    // storage work; no parameters is the unchanged listing.
+    let filters = match ModelFilters::parse(uri.query()) {
+        Ok(filters) => filters,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
     let registry = router_registry(&state);
     let mut list = registry.list();
 
@@ -5938,6 +6380,11 @@ pub async fn models(
             alias_targets.insert(info.id.clone(), target);
         }
     }
+
+    // Filters judge the final advertised fields (persisted
+    // rates, combo aggregation, alias targets all folded in
+    // above); the default empty filter keeps every entry.
+    list.retain(|info| filters.matches(info));
 
     // TTL-cached + single-flight (45s): the 24h aggregate scan
     // is O(rows in window) and /v1/models is polled by clients.
@@ -10210,7 +10657,12 @@ mod storage_error_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "/api/status"
         );
-        let resp = models(State(state.clone()), axum::http::HeaderMap::new()).await;
+        let resp = models(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            OriginalUri("/v1/models".parse().unwrap()),
+        )
+        .await;
         assert_eq!(
             resp.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -10852,10 +11304,24 @@ mod batch3_tests {
              [[providers.models]]\nid = \"m\"\nname = \"Em Model\"\n",
         )
         .await;
-        let first =
-            body_json(models(State(state.clone()), axum::http::HeaderMap::new()).await).await;
-        let second =
-            body_json(models(State(state.clone()), axum::http::HeaderMap::new()).await).await;
+        let first = body_json(
+            models(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                OriginalUri("/v1/models".parse().unwrap()),
+            )
+            .await,
+        )
+        .await;
+        let second = body_json(
+            models(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                OriginalUri("/v1/models".parse().unwrap()),
+            )
+            .await,
+        )
+        .await;
         // The declared model (the generated auto models sort
         // ahead of it in the list).
         let entry = |v: &Value| {

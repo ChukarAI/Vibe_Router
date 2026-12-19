@@ -6,6 +6,35 @@ such change is called out below.
 
 ## Unreleased
 
+- **Streaming `usage.cost` + `/v1/models` query filters**
+  (wave 41 batch B). OpenAI chat streams now carry the recorded
+  cost: a terminal usage-bearing chunk is held until
+  `[DONE]`/EOF, the usage row is recorded during the hold
+  (keep-alives ride it; a disconnect during the hold still
+  books exactly one row and sends nothing more), and the
+  recorded `usage.cost` / `usage.cost_micros` is injected into
+  that chunk before release — early-committed streams and the
+  JSON-after-commit replay included. Only the terminal chunk
+  carries cost; usage riding earlier chunks relays stripped.
+  Unknown cost (unpriced / record failed) leaves the fields
+  absent, never `0`; no usage chunk is ever synthesized, and
+  an explicit `stream_options.include_usage: false` opts out
+  entirely. Stream-cache recordings stay pre-injection, so a
+  replay injects the hit's true `0`. Streams still carry no
+  cost header (headers precede the cost), and
+  Anthropic/Responses streams remain the documented exception
+  (translator-generated terminal events; their non-streaming
+  bodies carry cost). `GET /v1/models` accepts AND-combined
+  query filters over the advertised stated fields —
+  `capability` (repeatable/comma list, all must be stated),
+  `min_context`, `max_price_micros` /
+  `max_prompt_price_micros` / `max_completion_price_micros`,
+  and `free` / `tools` / `vision` as `true|false` — where an
+  unknown field never satisfies a filter requiring a stated
+  value in either direction (`free=false` is known-paid, not
+  unknown), the unfiltered listing is unchanged, and an
+  unknown/duplicate/malformed parameter is a loud 400.
+
 - **Audit fixes** (wave 41 batch A). The price ceiling now
   judges the persisted operator rate beside the declared
   price (per side the higher; persisted-only counts as

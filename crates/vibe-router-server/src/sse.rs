@@ -6,6 +6,11 @@
 //!     same contract the non-streaming path fulfils;
 //!   * accumulate usage from the stream (last non-zero report wins, else an
 //!     estimate — flagged as such all the way into storage);
+//!   * hold a terminal usage-bearing chunk until `[DONE]`/EOF, have the
+//!     caller record the usage row, and inject the recorded cost into
+//!     that chunk before it (and `[DONE]`) reaches the client — the
+//!     stream-cache recording keeps the pre-injection chunk, so a
+//!     replay can state its own true `0`;
 //!   * detect client disconnect and stop relaying (the upstream pump notices
 //!     its receiver dropped and tears the connection down);
 //!   * terminate cleanly with `data: [DONE]`.
@@ -23,6 +28,8 @@
 //! still recorded with whatever was streamed, and the stream simply ends
 //! without `[DONE]` so well-behaved clients notice truncation.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use vibe_router_core::{openai_body_usable, Candidate, StreamEvent, UpstreamResponse, Usage};
@@ -62,6 +69,64 @@ pub struct StreamOutcome {
     /// `completed && terminal_marker_seen`; health booking keeps
     /// using `completed` alone.
     pub terminal_marker_seen: bool,
+    /// True when the terminal cost resolver already recorded the
+    /// usage row (the held usage chunk carried the recorded
+    /// cost): the caller must not record a second row. False
+    /// when no usage chunk was held (none arrived, the client
+    /// opted out with `include_usage: false`, or the client
+    /// disconnected before the terminal sequence) — the caller
+    /// records exactly as it always has.
+    pub usage_recorded: bool,
+    /// The recorded cost the resolver returned, when it ran:
+    /// `Some(micros)` priced, `None` unknown (unpriced / record
+    /// failed — the held chunk then carries no cost fields,
+    /// never a fabricated `0`).
+    pub recorded_cost_micros: Option<u64>,
+}
+
+/// What the relay knows at the terminal sequence, handed to the
+/// cost resolver so it can book the usage row *before* the held
+/// usage chunk is released with the recorded cost injected.
+pub struct TerminalStreamInfo {
+    pub usage: Usage,
+    /// The stream completed upstream (`[DONE]`/EOF, usable
+    /// payload, no in-stream error). The held chunk and `[DONE]`
+    /// have not been sent yet; a disconnect during the hold is
+    /// reported on the outcome, but the row booked here keeps
+    /// this status — the upstream work finished and its tokens
+    /// were spent either way.
+    pub completed: bool,
+    pub client_disconnected: bool,
+    pub terminal_marker_seen: bool,
+}
+
+/// Records the terminal usage row and returns its priced cost
+/// in micro-dollars (`None` = unknown). Invoked at most once,
+/// only when a usage-bearing terminal chunk was held and the
+/// client was still connected when the terminal sequence began.
+pub type CostResolver =
+    Box<dyn FnOnce(TerminalStreamInfo) -> Pin<Box<dyn Future<Output = Option<u64>> + Send>> + Send>;
+
+/// Relay knobs: stream-cache recording budget, whether a
+/// terminal usage chunk is held for cost injection (false when
+/// the client opted out with `stream_options.include_usage:
+/// false` — usage is then never synthesized and an upstream
+/// usage chunk relays stripped, exactly as before), and the
+/// resolver that books the row during the hold.
+pub struct RelayOptions {
+    pub record_cap: Option<usize>,
+    pub hold_usage_chunk: bool,
+    pub cost_resolver: Option<CostResolver>,
+}
+
+impl RelayOptions {
+    pub fn new(record_cap: Option<usize>) -> Self {
+        Self {
+            record_cap,
+            hold_usage_chunk: false,
+            cost_resolver: None,
+        }
+    }
 }
 
 /// Absolute cap on recorded stream-cache frames (32 MiB, matching
@@ -142,26 +207,59 @@ pub(crate) async fn send_frame(
 /// `out` carries encoded SSE frames (`data: …\n\n`). A send error means the
 /// receiver is gone — the client disconnected — and stops the relay.
 /// `requested_model` is the client's original model string, echoed into every
-/// chunk. `record_cap` selects whether frames are accumulated for the
-/// stream cache at all, and up to what byte budget (the cache's stream
+/// chunk. `options.record_cap` selects whether frames are accumulated for
+/// the stream cache at all, and up to what byte budget (the cache's stream
 /// partition): when no cache key exists there is nothing to record, and
 /// accumulating anyway would pin the whole stream in memory for no reason.
+///
+/// When `options.hold_usage_chunk` is set, a terminal usage-bearing
+/// chunk (a `usage` object on a chunk with a `finish_reason`, or with
+/// no usable payload of its own — the `include_usage` shape) is held
+/// instead of relayed: at `[DONE]`/EOF the cost resolver records the
+/// usage row and the recorded cost is injected into the held chunk
+/// before it and `[DONE]` are sent. The recording keeps the
+/// pre-injection (cost-stripped) chunk, so a stream-cache replay
+/// states its own true `0`, never the miss's cost. A held chunk
+/// followed by more upstream chunks was not terminal after all: it
+/// flushes stripped, in order, and only the chunk held at the actual
+/// terminal sequence carries cost — exactly one chunk ever does.
+/// No usage chunk, no synthesis: a stream whose upstream never
+/// reports usage ends exactly as it always has.
 pub async fn relay(
     candidate: &Candidate,
     response: UpstreamResponse,
     requested_model: &str,
     out: tokio::sync::mpsc::Sender<Vec<u8>>,
-    record_cap: Option<usize>,
+    options: RelayOptions,
 ) -> StreamOutcome {
     relay_with_heartbeat(
         candidate,
         response,
         requested_model,
         out,
-        record_cap,
+        options,
         HEARTBEAT_INTERVAL,
     )
     .await
+}
+
+/// How the upstream side ended, when it ended on its own terms.
+/// A client disconnect is not a terminal kind: it aborts the relay
+/// with no terminal sequence (the held chunk, if any, is dropped
+/// and the resolver never runs — the caller books the 499).
+enum Terminal {
+    /// Upstream sent the `[DONE]` token.
+    DoneToken,
+    /// Upstream closed cleanly without `[DONE]`
+    /// (`StreamEvent::Done`): `[DONE]` is synthesized.
+    Eof,
+    /// Upstream failed mid-stream: no `[DONE]`, so well-behaved
+    /// clients notice truncation.
+    Error,
+    /// The event channel closed with no terminal event: no
+    /// `[DONE]` is synthesized (the pump died; inventing a clean
+    /// end would hide it).
+    Closed,
 }
 
 /// [`relay`] with an explicit heartbeat interval (tests use a
@@ -171,9 +269,14 @@ pub(crate) async fn relay_with_heartbeat(
     response: UpstreamResponse,
     requested_model: &str,
     out: tokio::sync::mpsc::Sender<Vec<u8>>,
-    record_cap: Option<usize>,
+    options: RelayOptions,
     heartbeat: Duration,
 ) -> StreamOutcome {
+    let RelayOptions {
+        record_cap,
+        hold_usage_chunk,
+        mut cost_resolver,
+    } = options;
     let UpstreamResponse::Stream { mut events, .. } = response else {
         // Callers only invoke this for streams; anything else is a bug.
         tracing::error!("relay called with a non-stream response");
@@ -185,6 +288,8 @@ pub(crate) async fn relay_with_heartbeat(
             recorded_frames: Vec::new(),
             recording_truncated: false,
             terminal_marker_seen: false,
+            usage_recorded: false,
+            recorded_cost_micros: None,
         };
     };
 
@@ -196,6 +301,8 @@ pub(crate) async fn relay_with_heartbeat(
         recorded_frames: Vec::new(),
         recording_truncated: false,
         terminal_marker_seen: false,
+        usage_recorded: false,
+        recorded_cost_micros: None,
     };
     let mut acc = UsageAccumulator::new();
     // An in-stream error payload (top-level `error`) means the stream
@@ -221,6 +328,10 @@ pub(crate) async fn relay_with_heartbeat(
         .unwrap_or(0);
     let mut recording = record_cap.is_some();
     let mut recorded_bytes = 0usize;
+    // The held terminal usage chunk (rewritten, cost-stripped),
+    // awaiting the terminal sequence. Its stripped frame is
+    // already in the recording, in stream order.
+    let mut held: Option<serde_json::Value> = None;
 
     // Reset-on-send heartbeat: the ticker only fires after a full
     // idle interval with nothing sent, and a failed keep-alive
@@ -229,11 +340,15 @@ pub(crate) async fn relay_with_heartbeat(
     let mut ticker = tokio::time::interval(heartbeat.max(Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await; // interval's first tick is immediate; consume it
+    let mut terminal: Option<Terminal> = None;
     'relay: loop {
         let event = tokio::select! {
             event = events.recv() => match event {
                 Some(event) => event,
-                None => break 'relay,
+                None => {
+                    terminal = Some(Terminal::Closed);
+                    break 'relay;
+                }
             },
             _ = ticker.tick() => {
                 if send_frame(&out, KEEPALIVE_FRAME.to_vec(), deadline).await.is_err() {
@@ -249,37 +364,79 @@ pub(crate) async fn relay_with_heartbeat(
             StreamEvent::Chunk(data) => {
                 if data.trim() == DONE_TOKEN {
                     saw_done_token = true;
-                    // Terminate: pass [DONE] through untouched.
-                    let frame = encode_frame(DONE_TOKEN);
-                    push_recorded(
-                        &mut outcome,
-                        &mut recording,
-                        &mut recorded_bytes,
-                        record_cap.unwrap_or(0),
-                        max_recorded_frames,
-                        &frame,
-                    );
-                    if send_frame(&out, frame, deadline).await.is_err() {
-                        outcome.client_disconnected = true;
-                    } else if !saw_error && saw_usable {
-                        outcome.completed = true;
-                    }
+                    terminal = Some(Terminal::DoneToken);
                     break 'relay;
                 }
-                let (is_error, finish, usable) = inspect_chunk(&data);
-                if usable {
+                let inspected = inspect_chunk(&data);
+                if inspected.usable {
                     saw_usable = true;
                 }
-                if is_error {
+                if inspected.is_error {
                     saw_error = true;
                 }
-                match finish.as_deref() {
+                match inspected.finish.as_deref() {
                     Some("error") => saw_error_finish = true,
                     Some(_) => saw_finish_reason = true,
                     None => {}
                 }
                 acc.observe(&data);
                 outcome.events_sent += 1;
+                // Terminal-shaped usage chunk: hold it for the
+                // cost injection instead of relaying it now. A
+                // usage object riding a content chunk with no
+                // finish_reason is not terminal (some providers
+                // report usage on every chunk) and relays
+                // stripped like any other chunk — holding it
+                // would lag the whole stream by one chunk.
+                let hold_candidate = hold_usage_chunk
+                    && inspected.has_usage_object
+                    && !inspected.is_error
+                    && (inspected.finish.is_some() || !inspected.usable);
+                if hold_candidate {
+                    if let Some(value) = rewrite_chunk_value(&data, requested_model) {
+                        // A previously held chunk was not terminal
+                        // after all: flush it stripped, in order,
+                        // before holding this one. Only the chunk
+                        // held at the terminal sequence carries
+                        // cost.
+                        if let Some(previous) = held.take() {
+                            let frame = encode_frame(&previous.to_string());
+                            if send_frame(&out, frame, deadline).await.is_err() {
+                                tracing::debug!(candidate = %candidate, "client disconnected mid-stream");
+                                outcome.client_disconnected = true;
+                                break 'relay;
+                            }
+                        }
+                        // Record pre-injection: the cache replay
+                        // injects its own true 0.
+                        let frame = encode_frame(&value.to_string());
+                        push_recorded(
+                            &mut outcome,
+                            &mut recording,
+                            &mut recorded_bytes,
+                            record_cap.unwrap_or(0),
+                            max_recorded_frames,
+                            &frame,
+                        );
+                        held = Some(value);
+                        ticker.reset();
+                        continue 'relay;
+                    }
+                    // Unparseable despite the inspection (cannot
+                    // happen — inspection parsed it): fall through
+                    // to the plain relay below.
+                }
+                // Any other chunk flushes a held chunk first, in
+                // order and stripped: more upstream content means
+                // the held chunk was not terminal.
+                if let Some(previous) = held.take() {
+                    let frame = encode_frame(&previous.to_string());
+                    if send_frame(&out, frame, deadline).await.is_err() {
+                        tracing::debug!(candidate = %candidate, "client disconnected mid-stream");
+                        outcome.client_disconnected = true;
+                        break 'relay;
+                    }
+                }
                 let payload = rewrite_model(&data, requested_model);
                 let frame = encode_frame(&payload);
                 push_recorded(
@@ -300,48 +457,148 @@ pub(crate) async fn relay_with_heartbeat(
                 ticker.reset();
             }
             StreamEvent::Done => {
-                // Upstream closed without [DONE]: synthesize it so the
-                // client's parser sees a well-formed stream end.
-                let frame = encode_frame(DONE_TOKEN);
-                push_recorded(
-                    &mut outcome,
-                    &mut recording,
-                    &mut recorded_bytes,
-                    record_cap.unwrap_or(0),
-                    max_recorded_frames,
-                    &frame,
-                );
-                if send_frame(&out, frame, deadline).await.is_err() {
-                    outcome.client_disconnected = true;
-                } else if !saw_error && saw_usable {
-                    outcome.completed = true;
-                }
+                terminal = Some(Terminal::Eof);
                 break 'relay;
             }
             StreamEvent::Error(message) => {
                 // Terminal: bytes already went out; failover is impossible.
                 tracing::warn!(candidate = %candidate, "stream failed mid-flight: {message}");
+                terminal = Some(Terminal::Error);
                 break 'relay;
             }
         }
     }
+
     outcome.terminal_marker_seen =
         (saw_done_token || saw_finish_reason) && !saw_error_finish && !saw_error && saw_usable;
     outcome.usage = acc.finish();
+
+    // Terminal sequence. A client disconnect (terminal is None)
+    // skips it entirely: the held chunk is dropped, the resolver
+    // never runs, and the caller books the 499 with the usage
+    // accumulated so far.
+    let Some(terminal) = terminal else {
+        return outcome;
+    };
+    let completed_upstream =
+        matches!(terminal, Terminal::DoneToken | Terminal::Eof) && !saw_error && saw_usable;
+    let mut disconnected_during_hold = false;
+    if let Some(mut value) = held.take() {
+        if out.is_closed() {
+            // The client left while the usage chunk was held
+            // (or before it): do not book the row here — the
+            // caller records the disconnect, exactly as a
+            // disconnect before the terminal chunk always has.
+            outcome.client_disconnected = true;
+            return outcome;
+        }
+        if let Some(resolver) = cost_resolver.take() {
+            // Record first, inject the recorded figure, then
+            // release: body, stored row, and (where headers could
+            // carry it) header are one number. Keep-alives ride
+            // the hold so a slow store cannot idle-timeout the
+            // client; a failed keep-alive is the disconnect
+            // signal during the hold — the record still lands
+            // exactly once (cancelling it mid-write could lose
+            // or duplicate the row), the held chunk and `[DONE]`
+            // are simply never sent.
+            let info = TerminalStreamInfo {
+                usage: outcome.usage,
+                completed: completed_upstream,
+                client_disconnected: false,
+                terminal_marker_seen: outcome.terminal_marker_seen,
+            };
+            let mut record = resolver(info);
+            let cost = loop {
+                match tokio::time::timeout(heartbeat.max(Duration::from_millis(1)), &mut record)
+                    .await
+                {
+                    Ok(cost) => break cost,
+                    Err(_) => {
+                        if disconnected_during_hold {
+                            // Already known gone: just await the
+                            // record, no more keep-alives.
+                            break record.await;
+                        }
+                        if send_frame(&out, KEEPALIVE_FRAME.to_vec(), deadline)
+                            .await
+                            .is_err()
+                        {
+                            tracing::debug!(candidate = %candidate, "client disconnected during terminal cost hold");
+                            disconnected_during_hold = true;
+                        }
+                    }
+                }
+            };
+            outcome.usage_recorded = true;
+            outcome.recorded_cost_micros = cost;
+            // Unknown cost strips (never a fabricated 0);
+            // priced cost overwrites any upstream figure.
+            inject_usage_cost(&mut value, cost);
+        }
+        if !disconnected_during_hold {
+            let frame = encode_frame(&value.to_string());
+            if send_frame(&out, frame, deadline).await.is_err() {
+                // Disconnected during the hold (or in the race
+                // just after it): the row, if booked, stands —
+                // the upstream completed and its tokens were
+                // spent — but nothing more is sent.
+                outcome.client_disconnected = true;
+                return outcome;
+            }
+        } else {
+            outcome.client_disconnected = true;
+            return outcome;
+        }
+    }
+    if matches!(terminal, Terminal::DoneToken | Terminal::Eof) {
+        // Terminate: `[DONE]` passed through, or synthesized on
+        // clean EOF so the client's parser sees a well-formed
+        // stream end.
+        let frame = encode_frame(DONE_TOKEN);
+        push_recorded(
+            &mut outcome,
+            &mut recording,
+            &mut recorded_bytes,
+            record_cap.unwrap_or(0),
+            max_recorded_frames,
+            &frame,
+        );
+        if send_frame(&out, frame, deadline).await.is_err() {
+            outcome.client_disconnected = true;
+        } else if completed_upstream {
+            outcome.completed = true;
+        }
+    }
     outcome
 }
 
-/// Inspect one chunk in a single parse: (is_error_payload,
-/// finish_reason, has_usable_payload). The error test is an
-/// OpenAI-shaped in-stream error: a JSON object whose top-level
-/// `error` is present and non-null. The finish reason is the first
-/// choice's non-null `finish_reason`, when any choice carries one.
-/// Usable payload is core's predicate: envelope-only chunks
-/// (`{"choices":[{}]}`, role/empty/finish-only deltas, usage-only)
-/// and unparseable garbage carry none.
-fn inspect_chunk(data: &str) -> (bool, Option<String>, bool) {
+/// One chunk's inspection, in a single parse.
+struct InspectedChunk {
+    /// OpenAI-shaped in-stream error: a JSON object whose
+    /// top-level `error` is present and non-null.
+    is_error: bool,
+    /// First choice's non-null `finish_reason`, when any choice
+    /// carries one.
+    finish: Option<String>,
+    /// Core's usable-payload predicate: envelope-only chunks
+    /// (`{"choices":[{}]}`, role/empty/finish-only deltas,
+    /// usage-only) and unparseable garbage carry none.
+    usable: bool,
+    /// A top-level `usage` object is present (the terminal
+    /// cost-hold candidate test; `usage: null` on non-final
+    /// `include_usage` chunks is not usage-bearing).
+    has_usage_object: bool,
+}
+
+fn inspect_chunk(data: &str) -> InspectedChunk {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-        return (false, None, false);
+        return InspectedChunk {
+            is_error: false,
+            finish: None,
+            usable: false,
+            has_usage_object: false,
+        };
     };
     let is_error = v.get("error").is_some_and(|e| !e.is_null());
     let finish = v
@@ -354,7 +611,13 @@ fn inspect_chunk(data: &str) -> (bool, Option<String>, bool) {
         })
         .map(str::to_string);
     let usable = !is_error && openai_body_usable(&v);
-    (is_error, finish, usable)
+    let has_usage_object = v.get("usage").is_some_and(|u| u.is_object());
+    InspectedChunk {
+        is_error,
+        finish,
+        usable,
+        has_usage_object,
+    }
 }
 
 /// Record one frame for the stream cache when recording is on. Once the
@@ -393,18 +656,13 @@ fn push_recorded(
 /// it). An upstream-provided value is never overwritten.
 ///
 /// Upstream-sent `usage.cost` / `usage.cost_micros` /
-/// `usage.cost_details` are stripped: streaming carries no
-/// router `usage.cost` (the documented exception — the cost is
-/// not known until the stream ends and is recorded, the same
-/// reason the cost header is absent on streams), and an
-/// upstream figure must not masquerade as the router's. The
-/// recorded frames inherit the strip, so stream-cache replays
-/// are clean too.
-///
-/// Chunks that fail to parse pass through untouched: dropping a chunk over a
-/// cosmetic rewrite would corrupt the client's view of the conversation far
-/// worse than a mismatched model label.
-fn rewrite_model(data: &str, requested_model: &str) -> String {
+/// `usage.cost_details` are stripped here: the only cost a client
+/// ever sees is the router's recorded figure, injected into the
+/// held terminal chunk after recording (see [`relay`]) or into a
+/// non-streaming body / stream-cache replay by the caller. The
+/// recorded frames inherit the strip, so stream-cache recordings
+/// carry no router cost and a replay states its own true `0`.
+fn rewrite_chunk_value(data: &str, requested_model: &str) -> Option<serde_json::Value> {
     match serde_json::from_str::<serde_json::Value>(data) {
         Ok(mut v) if v.is_object() => {
             v["model"] = serde_json::Value::String(requested_model.to_string());
@@ -420,9 +678,67 @@ fn rewrite_model(data: &str, requested_model: &str) -> String {
                     .unwrap_or(0);
                 v["created"] = serde_json::Value::from(created);
             }
-            v.to_string()
+            Some(v)
         }
-        _ => data.to_string(),
+        _ => None,
+    }
+}
+
+/// [`rewrite_chunk_value`] as a payload string. Chunks that fail to
+/// parse pass through untouched: dropping a chunk over a cosmetic
+/// rewrite would corrupt the client's view of the conversation far
+/// worse than a mismatched model label.
+fn rewrite_model(data: &str, requested_model: &str) -> String {
+    match rewrite_chunk_value(data, requested_model) {
+        Some(v) => v.to_string(),
+        None => data.to_string(),
+    }
+}
+
+/// Mirror the recorded per-request cost into a response body's
+/// `usage` object, so clients that never read headers still see
+/// what the request cost: `usage.cost` in USD (micro-dollars /
+/// 1e6) beside the exact integer `usage.cost_micros`, the same
+/// figure the `x-vibe-router-cost-micros` header carries where
+/// headers can carry it.
+///
+/// `Some(m)` overwrites any upstream-sent cost (the router's
+/// recorded figure is the one the operator's rates produced)
+/// and drops `cost_details`, whose breakdown would describe
+/// the upstream's pricing, not the router's. `None` — cost
+/// unknown (unpriced, or the usage record failed) — removes
+/// `cost`/`cost_micros`/`cost_details` rather than letting an
+/// upstream figure masquerade as the router's, exactly as the
+/// cost header is omitted then. A body with no `usage` object
+/// is left untouched: usage is never synthesized just to carry
+/// cost. Cache hits and stream-cache replays pass a true
+/// `Some(0)`.
+///
+/// Streaming OpenAI chat carries the cost in the held terminal
+/// usage chunk (see [`relay`]); the cost *header* is still
+/// absent on streams, because headers go out before the cost
+/// exists. Anthropic/Responses streams are the remaining
+/// exception: their terminal events are translator-generated,
+/// so no `usage.cost` is injected there (non-streaming
+/// Anthropic/Responses bodies carry it like chat).
+pub(crate) fn inject_usage_cost(body: &mut serde_json::Value, cost_micros: Option<u64>) {
+    let Some(usage) = body.get_mut("usage").and_then(|u| u.as_object_mut()) else {
+        return;
+    };
+    match cost_micros {
+        Some(micros) => {
+            usage.insert(
+                "cost".to_string(),
+                serde_json::json!(micros as f64 / 1_000_000.0),
+            );
+            usage.insert("cost_micros".to_string(), serde_json::json!(micros));
+            usage.remove("cost_details");
+        }
+        None => {
+            usage.remove("cost");
+            usage.remove("cost_micros");
+            usage.remove("cost_details");
+        }
     }
 }
 
@@ -474,7 +790,7 @@ mod tests {
             resp,
             requested_model,
             tx,
-            record_cap,
+            RelayOptions::new(record_cap),
         )
         .await;
         // rx is drained by the collector; give it a moment to finish.
@@ -512,9 +828,9 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_usage_cost_is_stripped_from_streamed_chunks() {
-        // Streaming carries no usage.cost (documented
-        // exception): an upstream-sent cost must not reach the
-        // client — or the stream-cache recording — as if it
+        // Without the cost hold (include_usage opted out, or no
+        // resolver wired): an upstream-sent cost must not reach
+        // the client — or the stream-cache recording — as if it
         // were the router's recorded figure.
         let usage_chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"hidden/upstream","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"cost":1.5,"cost_micros":1500000,"cost_details":{"upstream":true}}}"#;
         let (frames, outcome) = run(
@@ -620,7 +936,7 @@ mod tests {
             resp,
             "a/x",
             tx,
-            Some(MAX_RECORDED_BYTES),
+            RelayOptions::new(Some(MAX_RECORDED_BYTES)),
         )
         .await;
         assert!(!outcome.completed);
@@ -746,7 +1062,14 @@ mod tests {
             }
             frames
         });
-        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, None).await;
+        let outcome = relay(
+            &Candidate::direct("a/x"),
+            resp,
+            "a/x",
+            tx,
+            RelayOptions::new(None),
+        )
+        .await;
         assert!(outcome.completed);
         assert!(outcome.recorded_frames.is_empty());
         let frames = tokio::time::timeout(Duration::from_secs(5), collector)
@@ -790,7 +1113,7 @@ mod tests {
             resp,
             "a/x",
             tx,
-            Some(MAX_RECORDED_BYTES),
+            RelayOptions::new(Some(MAX_RECORDED_BYTES)),
         )
         .await;
         assert!(outcome.completed);
@@ -843,7 +1166,7 @@ mod tests {
             resp,
             "a/x",
             tx,
-            Some(MAX_RECORDED_BYTES),
+            RelayOptions::new(Some(MAX_RECORDED_BYTES)),
             Duration::from_millis(20),
         )
         .await;
@@ -896,7 +1219,7 @@ mod tests {
                 resp,
                 "a/x",
                 tx,
-                Some(MAX_RECORDED_BYTES),
+                RelayOptions::new(Some(MAX_RECORDED_BYTES)),
                 Duration::from_millis(20),
             )
             .await
@@ -943,7 +1266,7 @@ mod tests {
                 resp,
                 "a/x",
                 tx,
-                Some(MAX_RECORDED_BYTES),
+                RelayOptions::new(Some(MAX_RECORDED_BYTES)),
                 Duration::from_millis(20),
             )
             .await
@@ -1054,5 +1377,380 @@ mod tests {
         assert!(outcome.recording_truncated, "frame-count cap must truncate");
         assert!(outcome.recorded_frames.is_empty());
         assert_eq!(frames.len(), 70_001, "client receives every frame");
+    }
+    /// Drive `relay` with explicit options (cost hold tests).
+    async fn run_with_options(
+        events: Vec<StreamEvent>,
+        options: RelayOptions,
+    ) -> (Vec<String>, StreamOutcome) {
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(4096);
+        tokio::spawn(async move {
+            for e in events {
+                if etx.send(e).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(bytes) = rx.recv().await {
+                frames.push(String::from_utf8_lossy(&bytes).trim().to_string());
+            }
+            frames
+        });
+        let outcome = relay(&Candidate::direct("a/x"), resp, "a/x", tx, options).await;
+        let frames = tokio::time::timeout(Duration::from_secs(5), collector)
+            .await
+            .expect("collector finished")
+            .expect("collector ok");
+        (frames, outcome)
+    }
+
+    fn hold_options(
+        cost: Option<u64>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<(Usage, bool)>>>,
+    ) -> RelayOptions {
+        RelayOptions {
+            record_cap: Some(MAX_RECORDED_BYTES),
+            hold_usage_chunk: true,
+            cost_resolver: Some(Box::new(move |info: TerminalStreamInfo| {
+                seen.lock().unwrap().push((info.usage, info.completed));
+                Box::pin(async move { cost })
+            })),
+        }
+    }
+
+    fn usage_chunk(prompt: u64, completion: u64) -> String {
+        format!(
+            r#"{{"id":"c1","object":"chat.completion.chunk","model":"hidden/upstream","choices":[],"usage":{{"prompt_tokens":{prompt},"completion_tokens":{completion},"cost":9.99,"cost_micros":9990000,"cost_details":{{"upstream":true}}}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn held_terminal_usage_chunk_carries_recorded_cost() {
+        // The terminal usage chunk is held until [DONE], the
+        // resolver books the row, and the recorded cost (not the
+        // upstream's 9.99) rides the chunk before [DONE]. The
+        // stream-cache recording stays pre-injection.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (frames, outcome) = run_with_options(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(usage_chunk(4, 2)),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            hold_options(Some(12), seen.clone()),
+        )
+        .await;
+        assert!(outcome.completed);
+        assert!(outcome.usage_recorded);
+        assert_eq!(outcome.recorded_cost_micros, Some(12));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(Usage::reported(4, 2), true)],
+            "resolver saw the final usage exactly once"
+        );
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert!(frames[1].contains("\"cost_micros\":12"), "{frames:?}");
+        assert!(frames[1].contains("\"cost\":0.000012"), "{frames:?}");
+        assert!(!frames[1].contains("cost_details"), "{frames:?}");
+        assert!(!frames[1].contains("9.99"), "{frames:?}");
+        assert_eq!(frames[2], "data: [DONE]");
+        // Recording is pre-injection: replay injects its own 0.
+        for frame in &outcome.recorded_frames {
+            let text = String::from_utf8_lossy(frame);
+            assert!(!text.contains("cost"), "recorded frame: {text}");
+        }
+        assert_eq!(outcome.recorded_frames.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn held_terminal_usage_chunk_unknown_cost_stays_absent() {
+        // Unpriced: cost fields absent, never a fabricated 0 —
+        // and the row was still booked by the resolver.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (frames, outcome) = run_with_options(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(usage_chunk(4, 2)),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            hold_options(None, seen),
+        )
+        .await;
+        assert!(outcome.completed);
+        assert!(outcome.usage_recorded);
+        assert_eq!(outcome.recorded_cost_micros, None);
+        for frame in &frames {
+            assert!(!frame.contains("cost"), "{frame}");
+        }
+        assert!(
+            frames.iter().any(|f| f.contains("\"prompt_tokens\":4")),
+            "{frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_usage_chunk_never_synthesizes_usage_or_records() {
+        // include_usage with an upstream that never reports: no
+        // usage chunk is invented to carry cost, and the caller
+        // keeps the booking (resolver untouched).
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (frames, outcome) = run_with_options(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            hold_options(Some(12), seen.clone()),
+        )
+        .await;
+        assert!(outcome.completed);
+        assert!(!outcome.usage_recorded);
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert!(!frames.join("").contains("usage"), "{frames:?}");
+    }
+
+    #[tokio::test]
+    async fn only_the_terminal_usage_chunk_carries_cost() {
+        // Usage riding a content chunk (no finish) relays
+        // stripped without lagging the stream; a held chunk
+        // followed by more content flushes stripped; only the
+        // chunk held at [DONE] carries the recorded cost.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let content_usage = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}],"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":9.99}}"#;
+        let (frames, outcome) = run_with_options(
+            vec![
+                StreamEvent::Chunk(content_usage.into()),
+                StreamEvent::Chunk(usage_chunk(2, 2)),
+                StreamEvent::Chunk(chunk("b")),
+                StreamEvent::Chunk(usage_chunk(4, 2)),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            hold_options(Some(12), seen),
+        )
+        .await;
+        assert!(outcome.completed);
+        let cost_frames: Vec<&String> = frames
+            .iter()
+            .filter(|f| f.contains("cost_micros"))
+            .collect();
+        assert_eq!(cost_frames.len(), 1, "{frames:?}");
+        assert!(cost_frames[0].contains("\"prompt_tokens\":4"), "{frames:?}");
+        assert_eq!(frames.last().unwrap(), "data: [DONE]");
+        // Order preserved: a, usage(2), b, usage(4)+cost, DONE.
+        assert!(frames[0].contains("\"content\":\"a\""), "{frames:?}");
+        assert!(frames[1].contains("\"prompt_tokens\":2"), "{frames:?}");
+        assert!(frames[2].contains("\"content\":\"b\""), "{frames:?}");
+    }
+
+    #[tokio::test]
+    async fn held_usage_chunk_injects_on_clean_eof_without_done_token() {
+        // Upstream EOF (no [DONE] token): the held chunk still
+        // carries the recorded cost, then [DONE] is synthesized.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (frames, outcome) = run_with_options(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(usage_chunk(4, 2)),
+                StreamEvent::Done,
+            ],
+            hold_options(Some(7), seen),
+        )
+        .await;
+        assert!(outcome.completed);
+        assert!(outcome.usage_recorded);
+        assert!(frames[1].contains("\"cost_micros\":7"), "{frames:?}");
+        assert_eq!(frames.last().unwrap(), "data: [DONE]");
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_cost_hold_records_once_and_sends_nothing_more() {
+        // The client hangs up while the resolver is recording:
+        // the record lands exactly once (never cancelled
+        // mid-write), the held chunk and [DONE] are not sent,
+        // and the outcome reports the disconnect so the caller
+        // does not book a second row.
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let records = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let records2 = records.clone();
+        let options = RelayOptions {
+            record_cap: Some(MAX_RECORDED_BYTES),
+            hold_usage_chunk: true,
+            cost_resolver: Some(Box::new(move |_info: TerminalStreamInfo| {
+                let rx = release_rx.lock().unwrap().take().unwrap();
+                let records = records2.clone();
+                Box::pin(async move {
+                    let _ = rx.await;
+                    records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(12)
+                })
+            })),
+        };
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+        tokio::spawn(async move {
+            let _ = etx.send(StreamEvent::Chunk(chunk("hi"))).await;
+            let _ = etx.send(StreamEvent::Chunk(usage_chunk(4, 2))).await;
+            let _ = etx.send(StreamEvent::Chunk(DONE_TOKEN.into())).await;
+        });
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let relay = tokio::spawn(async move {
+            relay_with_heartbeat(
+                &Candidate::direct("a/x"),
+                resp,
+                "a/x",
+                tx,
+                options,
+                Duration::from_millis(20),
+            )
+            .await
+        });
+        let first = rx.recv().await.expect("content frame");
+        assert!(String::from_utf8_lossy(&first).contains("hi"));
+        // Let the relay reach the hold, then hang up during it.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(rx);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = release_tx.send(());
+        let outcome = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay must finish after the record lands")
+            .expect("relay ok");
+        assert_eq!(
+            records.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one record"
+        );
+        assert!(outcome.usage_recorded);
+        assert!(outcome.client_disconnected);
+        assert!(!outcome.completed);
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_usage_chunk_held_never_invokes_resolver() {
+        // Held chunk, upstream pause, client leaves: the failed
+        // keep-alive ends the relay, the resolver never runs,
+        // and the caller books the 499.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let options = hold_options(Some(12), seen.clone());
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+        let producer = tokio::spawn(async move {
+            let _ = etx.send(StreamEvent::Chunk(chunk("hi"))).await;
+            let _ = etx.send(StreamEvent::Chunk(usage_chunk(4, 2))).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(etx);
+        });
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let relay = tokio::spawn(async move {
+            relay_with_heartbeat(
+                &Candidate::direct("a/x"),
+                resp,
+                "a/x",
+                tx,
+                options,
+                Duration::from_millis(20),
+            )
+            .await
+        });
+        let _first = rx.recv().await.expect("content frame");
+        drop(rx);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay must terminate on disconnect during hold")
+            .expect("relay ok");
+        producer.abort();
+        assert!(outcome.client_disconnected);
+        assert!(!outcome.usage_recorded);
+        assert!(seen.lock().unwrap().is_empty(), "resolver untouched");
+        assert_eq!(outcome.usage, Usage::reported(4, 2));
+    }
+
+    #[test]
+    fn inject_usage_cost_priced_overwrites_upstream_cost_and_drops_details() {
+        let mut body = serde_json::json!({
+            "id": "c1",
+            "usage": {
+                "prompt_tokens": 7,
+                "completion_tokens": 5,
+                "cost": 9.99,
+                "cost_micros": 9_990_000,
+                "cost_details": {"upstream": true}
+            }
+        });
+        inject_usage_cost(&mut body, Some(12));
+        assert_eq!(body["usage"]["cost_micros"], 12);
+        assert_eq!(body["usage"]["cost"].as_f64(), Some(0.000012));
+        assert!(body["usage"].get("cost_details").is_none(), "{body}");
+        assert_eq!(body["usage"]["prompt_tokens"], 7);
+        assert_eq!(body["usage"]["completion_tokens"], 5);
+    }
+
+    #[test]
+    fn inject_usage_cost_zero_is_a_true_zero() {
+        let mut body = serde_json::json!({"usage": {"prompt_tokens": 7, "completion_tokens": 5}});
+        inject_usage_cost(&mut body, Some(0));
+        assert_eq!(body["usage"]["cost_micros"], 0);
+        assert_eq!(body["usage"]["cost"].as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn inject_usage_cost_unknown_strips_upstream_cost_fields() {
+        let mut body = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 7,
+                "cost": 1.5,
+                "cost_micros": 1_500_000,
+                "cost_details": {"upstream": true}
+            }
+        });
+        inject_usage_cost(&mut body, None);
+        for field in ["cost", "cost_micros", "cost_details"] {
+            assert!(body["usage"].get(field).is_none(), "{field}: {body}");
+        }
+        assert_eq!(body["usage"]["prompt_tokens"], 7);
+    }
+
+    #[test]
+    fn inject_usage_cost_never_synthesizes_usage() {
+        for cost in [Some(12), Some(0), None] {
+            let mut body = serde_json::json!({"id": "c1", "choices": []});
+            inject_usage_cost(&mut body, cost);
+            assert!(body.get("usage").is_none(), "{cost:?}: {body}");
+        }
+        for mut body in [
+            serde_json::json!({"usage": null}),
+            serde_json::json!({"usage": "lots"}),
+            serde_json::json!({"usage": 42}),
+            serde_json::json!(["usage"]),
+            serde_json::json!("usage"),
+        ] {
+            let before = body.clone();
+            inject_usage_cost(&mut body, Some(12));
+            assert_eq!(body, before);
+            inject_usage_cost(&mut body, None);
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn inject_usage_cost_is_micros_over_a_million_usd() {
+        let mut body = serde_json::json!({"usage": {}});
+        inject_usage_cost(&mut body, Some(1_234_567));
+        assert_eq!(body["usage"]["cost_micros"], 1_234_567);
+        assert_eq!(body["usage"]["cost"].as_f64(), Some(1.234567));
     }
 }
