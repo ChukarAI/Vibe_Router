@@ -43,7 +43,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Start the OpenAI/Anthropic proxy server and dashboard (default)
+    /// Start the OpenAI/Anthropic/Responses proxy server and dashboard (default)
     Serve(ServeArgs),
 
     /// Validate configuration

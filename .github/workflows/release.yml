@@ -1,11 +1,23 @@
 name: Release
 
-# Distribution pipeline (wave 27). A version tag (v*) builds every
-# platform binary, packages it with checksums, and publishes a GitHub
-# Release. workflow_dispatch is a dry run: same builds, artifacts only,
-# nothing published. The first real release (1.0.0, owner-approved
-# version) happens by pushing the v1.0.0 tag in the release wave —
-# this workflow never creates tags or bumps versions itself.
+# Distribution pipeline (wave 27; hardened wave 34 batch C). A version
+# tag (v*) builds every platform binary, packages it with checksums,
+# and creates a DRAFT GitHub Release with notes from
+# docs/release-<version>.md (or the CHANGELOG section) — a human
+# reviews and publishes the draft; nothing goes public automatically.
+# workflow_dispatch is a dry run: same builds, artifacts only (each
+# artifact carries its own checksums.txt, so install.sh / install.ps1
+# are verifiable against a dry run), nothing published.
+#
+# Version guard (fail-loud): the tag version — or an explicit
+# workflow_dispatch version input — must equal the version in EVERY
+# manifest (root Cargo.toml + all 11 crates/*/Cargo.toml; there is no
+# workspace version inheritance). A mismatch fails the build before
+# anything is packaged, so a mislabeled binary can never ship. A
+# dispatch with no version input packages the tree's actual Cargo
+# version. This workflow never creates tags or bumps versions itself;
+# the first real release (1.0.0, owner-approved) happens by pushing
+# the v1.0.0 tag in the release wave, after the bump commit.
 
 on:
   push:
@@ -13,9 +25,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version label for dry-run artifacts (no publish)"
+        description: "Dry-run version; must equal the Cargo version in every manifest (empty = use the tree's Cargo version)"
         required: false
-        default: "1.0.0"
+        default: ""
 
 permissions:
   contents: read
@@ -28,13 +40,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pinned (not ubuntu-latest) so the glibc floor of the
+          # shipped binary is deliberate: ubuntu-24.04 = glibc 2.39.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-13
+          # macos-13 (Intel) is retired; macos-15-intel is the
+          # current Intel runner for x86_64-apple-darwin.
+          - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -43,14 +59,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Resolve version
+      - name: Resolve and guard version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
+          # Every manifest carries its own version (no workspace
+          # inheritance): root + all 11 crates must agree.
+          manifests=(Cargo.toml crates/*/Cargo.toml)
+          cargo_version=""
+          for manifest in "${manifests[@]}"; do
+            v="$(grep -m1 '^version[[:space:]]*=' "$manifest" \
+              | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
+            if [ -z "$v" ]; then
+              echo "::error::no version found in $manifest"
+              exit 1
+            fi
+            if [ -z "$cargo_version" ]; then
+              cargo_version="$v"
+            elif [ "$v" != "$cargo_version" ]; then
+              echo "::error::version mismatch: $manifest says $v, Cargo.toml says $cargo_version — bump every manifest together"
+              exit 1
+            fi
+          done
           if [ "${{ github.event_name }}" = "push" ]; then
-            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            requested="${GITHUB_REF_NAME#v}"
           else
-            echo "VERSION=${{ inputs.version }}" >> "$GITHUB_ENV"
+            requested="${INPUT_VERSION#v}"
           fi
+          if [ -z "$requested" ]; then
+            requested="$cargo_version"
+            echo "::notice::dry run with no version input: packaging the tree's Cargo version $cargo_version"
+          elif [ "$requested" != "$cargo_version" ]; then
+            echo "::error::requested version $requested != Cargo version $cargo_version (all ${#manifests[@]} manifests) — refusing to package a mislabeled binary; bump the manifests first or dispatch with the Cargo version"
+            exit 1
+          fi
+          echo "VERSION=$requested" >> "$GITHUB_ENV"
+          echo "Version guard OK: $requested in all ${#manifests[@]} manifests"
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package (unix)
@@ -64,6 +110,12 @@ jobs:
           cp README.md LICENSE CHANGELOG.md vibe-router.toml.example "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           rm -rf "dist/${name}"
+          # Checksums in the build job, so dry-run artifacts are
+          # install-script verifiable exactly like a published
+          # release (install.sh reads checksums.txt from the same
+          # base URL as the archive).
+          (cd dist && sha256sum "${name}.tar.gz" > checksums.txt \
+            && sha256sum -c checksums.txt && cat checksums.txt)
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -74,6 +126,11 @@ jobs:
           Copy-Item README.md, LICENSE, CHANGELOG.md, vibe-router.toml.example "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse "dist/$name"
+          # Same checksums.txt contract as the unix package step:
+          # "<sha256>  <archive>" lines install.ps1 can verify.
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$name.zip").Hash.ToLower()
+          Set-Content -Encoding ascii "dist/checksums.txt" "$hash  $name.zip"
+          Get-Content "dist/checksums.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: vibe-router-${{ matrix.target }}
@@ -81,25 +138,70 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: publish release
+    name: draft release
     needs: build
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      # Checkout for the release notes (docs/release-<version>.md /
+      # CHANGELOG.md); artifacts land in dist/ beside it.
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          merge-multiple: true
-      - name: Checksums
-        working-directory: dist
-        run: sha256sum vibe-router-* > checksums.txt && cat checksums.txt
-      - name: Publish
+          # No merge-multiple: every build artifact carries its own
+          # checksums.txt, and merging would collide on that name.
+          # The combined checksums.txt is regenerated below.
+      - name: Collect assets and combined checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find dist -type f \( -name 'vibe-router-*.tar.gz' \
+            -o -name 'vibe-router-*.zip' \) \
+            -exec cp {} release-assets/ \;
+          count="$(find release-assets -type f | wc -l)"
+          if [ "$count" -ne 5 ]; then
+            echo "::error::expected 5 platform archives, found $count"
+            ls -R dist release-assets
+            exit 1
+          fi
+          (cd release-assets \
+            && sha256sum vibe-router-* > checksums.txt \
+            && sha256sum -c checksums.txt && cat checksums.txt)
+      - name: Release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          notes=""
+          if [ -f "docs/release-${version}.md" ]; then
+            # The user-facing draft lives under this heading in the
+            # rehearsal doc; the checklist around it is not notes.
+            notes="$(awk '/^## Release notes draft/{flag=1; next} \
+              /^## /{flag=0} flag' "docs/release-${version}.md")"
+          fi
+          if [ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
+            notes="$(awk -v v="$version" \
+              '$0 ~ "^## " v "( |$|—|-)"{flag=1; next} \
+               /^## /{flag=0} flag' CHANGELOG.md)"
+          fi
+          if [ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
+            echo "::error::no release notes found: expected a '## Release notes draft' section in docs/release-${version}.md or a '## ${version}' section in CHANGELOG.md"
+            exit 1
+          fi
+          printf '%s\n' "$notes" > release-notes.md
+          cat release-notes.md
+      - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
             --repo "${{ github.repository }}" \
             --title "Vibe Router ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --notes-file release-notes.md \
+            --draft \
+            --verify-tag
+          echo "Draft release created for ${GITHUB_REF_NAME} — review the notes and assets, then publish it manually."

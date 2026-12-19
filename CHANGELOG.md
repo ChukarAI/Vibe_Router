@@ -6,6 +6,42 @@ such change is called out below.
 
 ## Unreleased
 
+- **Release readiness: workflow hardening, docs accuracy,
+  local dry-run rehearsal** (wave 34 batch C). Release workflow:
+  `macos-13` (retired) → `macos-15-intel`, Linux pinned to
+  `ubuntu-24.04` (glibc 2.39 floor); a fail-loud version guard
+  requires the tag — or an explicit `workflow_dispatch` version —
+  to equal the version in all 12 manifests (no workspace
+  inheritance), and an empty dispatch input packages the tree's
+  actual Cargo version, so a mislabeled binary cannot ship;
+  each build artifact now carries its own `checksums.txt` (dry
+  runs are install-script verifiable); the release job creates a
+  **draft** release with notes extracted from
+  `docs/release-<version>.md` (CHANGELOG section fallback)
+  instead of an immediately public `--generate-notes` release.
+  `docs/release-1.0.0.md` corrected: all-12-manifest bump list,
+  pre-1.0 wording flips (README/CONTRIBUTING/SECURITY/CHANGELOG/
+  ARCHITECTURE), Cursor public-HTTPS+key qualification, Docker
+  build-from-clone only (no published image), demo not in the
+  tarball, dry-run steps (checksums in artifacts; `install.ps1`
+  needs an HTTP base URL), shipped headlines (affinity,
+  free-tiers, side endpoints, translation fidelity), and the
+  pre-existing remote `v0.1.0` tag recorded (left untouched).
+  Docs accuracy: README/ARCHITECTURE binary size (12.36 MB /
+  11.79 MiB) and RSS sampler (903 samples, mean 13.7 MiB,
+  assignment 903/903), CLI `env` tool list, dashboard i18n/RTL +
+  quota/health + Free Tiers + Connect, auto/affinity/free-tiers
+  headline bullets, quickstart install honesty, Responses/
+  Gemini/Ollama/side-endpoint compatibility, ARCHITECTURE API
+  surface/auth split/per-key caps (spend caps future) and a
+  dated 9Router snapshot; missing wave 27 distribution,
+  wave 30 batch 2 i18n, and wave 34 batch A entries added here,
+  auto models clarified as five. Local dry run executed against
+  the host target packaged exactly as the workflow does:
+  `install.sh` via `file://` base, corrupt-byte checksum refusal,
+  installed-binary demo (all 10 beats), serve smoke, and
+  `update --check` against a local v1.0.0 stub + 404 case.
+  No version bump, tag, or publish.
 - **Audit fixes: affinity trust boundary, explanation
   honesty, reserved provider ids, wrong-typed fields**
   (wave 34 batch B). Session-affinity pins are now salted
@@ -41,6 +77,21 @@ such change is called out below.
   non-object `_vibe_anthropic_fields`) are loud errors
   instead of silent drops. Docs corrected: affinity
   promotion runs after latency ordering, not ahead of it.
+- **Audit fixes: guardrails carrier sweep** (wave 34 batch A).
+  Guardrails scanning now covers the remaining forwarded text
+  carriers on every surface: verbatim Anthropic blocks
+  (citation text, document titles, unknown blocks, tool extra
+  fields — deduplicated against exact canonical twins so nothing
+  is double-counted, redactions dual-written so an Anthropic
+  upstream cannot replay the original), identifier fields
+  (names, ids), multipart part names/filenames/content-types
+  and text-part data on transcriptions, and the `anthropic-beta`
+  header value (outside the beta token charset it drops
+  silently). Only the model id, router-internal fields, and
+  opaque media at exact known paths (data-URI `image_url.url`,
+  base64 `source.data`, thinking signatures) stay exempt.
+  Side-endpoint binary responses carry an allowlisted
+  `Content-Type` plus `X-Content-Type-Options: nosniff`.
 - **Docs: named-client spend caps design + 1.0.0 release
   rehearsal** (wave 33 batch C). `docs/design/
   named-client-spend-caps.md` records the design (not implemented;
@@ -375,6 +426,16 @@ such change is called out below.
   with Persian/English strings, and hot reload applies live.
   Hand-rolled matchers, no new dependencies.
 
+- **Persian/English dashboard i18n with RTL** (wave 30 batch 2):
+  the embedded dashboard ships full English and Persian string
+  tables with a persisted language toggle; Persian renders
+  right-to-left (layout mirrors, while numbers, ids, and code
+  stay LTR), and every dashboard surface — status, providers,
+  combos, usage, quota/health cards, Free Tiers, Connect,
+  guardrails counters, route-explanation trail — is translated,
+  including the zero-provider onboarding empty state. No build
+  step and no new dependency: the string tables ship in the
+  same embedded static bundle.
 - **Honest free-tiers dashboard** (wave 30 batch 1): catalog
   stated free-tier limits (`limits` object: rpm/rpd/rpw/rpmo/
   tpm/tpd/tpw/tpmo/concurrency + basis/reset/source) now
@@ -586,7 +647,31 @@ such change is called out below.
   or a provider named `auto`, which suppresses all four), and a
   pre-existing stored `auto` provider/combo/alias stays editable
   and disable-able. `server.auto_combos = false` removes the
-  four along with the same-model combos.
+  four along with the same-model combos. (A fifth,
+  `auto/tiered`, joined in wave 29 batch 2 — five generated
+  auto models in total today: `auto`, `auto/coding`,
+  `auto/fast`, `auto/cheap`, `auto/tiered`.)
+
+- **Distribution pipeline + `update --check`** (wave 27):
+  `.github/workflows/release.yml` builds five platform targets
+  (Linux x86_64/arm64, macOS x86_64/arm64, Windows x86_64) on a
+  `v*` tag and packages each binary with README/LICENSE/
+  CHANGELOG/example config; `workflow_dispatch` is an
+  artifacts-only dry run. One-line installers `install.sh`
+  (Linux/macOS) and `install.ps1` (Windows) download the
+  archive for the host platform from GitHub Releases, verify
+  its SHA-256 against `checksums.txt`, and refuse to install
+  on mismatch (`VIBE_ROUTER_VERSION` / `VIBE_ROUTER_INSTALL_DIR`
+  / `VIBE_ROUTER_BASE_URL` overrides for mirrors and local
+  testing). A `Dockerfile` builds a minimal non-root image
+  (build-from-clone; no published image) with a `/v1/models`
+  healthcheck. `vibe-router update --check` asks GitHub for the
+  latest release tag and compares it with the running version —
+  read-only, it prints the install command instead of replacing
+  the binary, and answers "no published release found yet" on
+  a 404. Nothing was published in this wave: the first binary
+  release is 1.0.0, and until then the installers have nothing
+  to download.
 
 - **Routing/health audit fixes (wave 26 batch A)**: latency
   ordering now runs within capability tiers (a fast

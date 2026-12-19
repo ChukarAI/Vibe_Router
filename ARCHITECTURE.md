@@ -1,10 +1,14 @@
 # Vibe Router — Architecture
 
-A single-binary, Rust-native LLM router: OpenAI-compatible API in, pluggable
-providers out, with health- and rate-limit-aware failover.
+A single-binary, Rust-native LLM router: OpenAI (`/v1/chat/completions`),
+Anthropic (`/v1/messages`), and OpenAI Responses (`/v1/responses`) client
+surfaces in; OpenAI-, Anthropic-, Gemini-, and Ollama-format providers out;
+health- and rate-limit-aware failover between them.
 
-**Status:** implemented (v0.1). This document records the design rationale and
-the 9Router reference analysis; the workspace under `crates/` is the built
+**Status:** implemented (v0.1, pre-1.0; 1.0.0 in preparation). This document
+records the design rationale and the 9Router reference analysis — Part 1 is
+a snapshot from the initial design phase (December 2026) and is **not**
+re-verified against current 9Router; treat its counts and claims as dated. the workspace under `crates/` is the built
 system. Where the prose below says "v0.1 ships only X", the code has since grown
 (Anthropic tool use, tagged proxies, unified storage); the layering and the
 trait boundaries it describes still hold.
@@ -93,7 +97,8 @@ exactly that.
                      ┌────────────────────────────────────────────┐
    HTTP client ──▶   │  vibe-router-server                                │
    (OpenAI API)      │   /v1/chat/completions  /v1/models         │
-   Browser    ──▶    │   /v1/messages  /v1/assignment             │
+   Browser    ──▶    │   /v1/messages  /v1/responses              │
+                     │   /v1/assignment  side endpoints           │
                      │   /api/* admin surface   embedded UI       │
                      └───────────────┬────────────────────────────┘
                                      │
@@ -495,7 +500,10 @@ fallback default from a stated window.
 
 A single static HTML/CSS/JS bundle embedded with `rust-embed`, served from the
 same port. It shows: endpoint + key, provider status, model list, combo
-editor, usage log, costs, and an API playground. No build step, no
+editor, usage log, costs, quota/health cards, a Free Tiers tab
+(catalog-stated limits only), a Connect tab (per-tool connection snippets,
+the same renderer as `vibe-router env`), and an API playground — in English
+and Persian, with RTL layout for Persian (numbers/ids stay LTR). No build step, no
 framework, no Node. The admin API it calls is a small JSON surface under
 `/api/*` — deliberately **not versioned** (only the client-compat surface
 is `/v1/*`). Admin auth is `server.admin_keys` / `server.admin_key_env`
@@ -670,14 +678,14 @@ one crate without API changes, because module boundaries already match.
 | `vibe-router-core` | The vocabulary: `Provider` trait, `Model`, `ModelSpec`, `Combo`, `Candidate`, `WireFormat`, `RouterError` — plus two pure-logic exceptions: canonical model identity (`identity.rs`, same-model grouping keys) and hardware/runtime-profile detection (`runtime.rs`, RAM/cores/portable markers, `{{PORTABLE_ROOT}}` expansion). | Network I/O, routing policy. |
 | `vibe-router-config` | Load/validate TOML + env, expose typed config, error-classification rule engine. (The file watcher / hot-reload loop lives in `vibe-router-cli`.) | Interpreting config (routing reads it, config doesn't route); watching the file. |
 | `vibe-router-providers` | Turn config records into live `Provider` values; the OpenAI-compatible HTTP transport; connection pooling; timeouts; proxy env. | Deciding which provider to use. |
-| `vibe-router-translate` | Convert request/response between wire formats direct converter pairs (OpenAI ↔ Anthropic); SSE chunk conversion; `[DONE]` handling. | Talking to the network. |
+| `vibe-router-translate` | Convert request/response between wire formats (OpenAI chat ↔ Anthropic messages ↔ Responses client surfaces; native Anthropic/Gemini/Ollama upstream shapes); SSE/NDJSON chunk conversion; translation-fidelity validation (inexpressible = loud error, never silent degradation). | Talking to the network. |
 | `vibe-router-health` | Track per-`(provider, model)` availability: cooldown until, backoff level, rate-limit window and token count; answer "is this candidate usable now?". | Executing requests. |
 | `vibe-router-routing` | The decision path: resolve a model string to candidates, order them, apply health filter, drive retry + failover, record outcomes back into health. | HTTP, formats. |
 | `vibe-router-storage` | Persist usage rows and runtime state (providers/combos/aliases/proxies/rates/catalog_snapshot); expose aggregates and cost breakdowns. | Anything on the request path except a final write. |
 | `vibe-router-server` | HTTP surface: compat routes, admin API, SSE plumbing, auth middleware, embedded static UI, graceful shutdown. | Policy decisions (delegates to routing). |
 | `vibe-router-cache` | Bounded LRU prompt/stream cache; SHA-256 keys over the effective model id + whole request body minus the non-shaping denylist (`user`, `metadata`, `store`, `safety_identifier`, `prompt_cache_key`, `stream`, `_vibe_retry`). | Routing or persistence. |
 | `vibe-router-ui` | Static bundle. | Nothing server-side. |
-| `vibe-router-cli` | Subcommands: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`; the serve loop's background tasks (config watcher/hot reload, discovery, catalog sync). | Business logic. |
+| `vibe-router-cli` | Subcommands: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update` (read-only `--check`); the serve loop's background tasks (config watcher/hot reload, discovery, catalog sync). | Business logic. |
 
 ### The contract that keeps it clean
 
@@ -739,11 +747,28 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 
 ### v0.1 — included
 
-**API surface**
+**API surface** (grown since v0.1; current list)
 - `POST /v1/chat/completions` (streaming + non-streaming)
-- `GET /v1/models`
-- OpenAI-shaped error bodies and status codes
-- Single API key auth (`Authorization: Bearer`), constant-time compare
+- `POST /v1/messages` (Anthropic surface, streaming + non-streaming)
+- `POST /v1/responses` (OpenAI Responses surface; stateless — stored-response
+  state and built-in server tools refuse loudly with `400` + `param`)
+- Side endpoints, stated-capability gated: `POST /v1/embeddings`,
+  `/v1/rerank`, `/v1/moderations`, `/v1/audio/speech`,
+  `/v1/audio/transcriptions`, `/v1/images/generations` — capability is
+  stated in config/catalog, never inferred from the model id
+- `GET /v1/models`, `GET /v1/assignment` (+ `GET /api/assignment`)
+- `GET /api/*` admin surface (status, providers, combos, usage, costs,
+  free-tiers, connect, metrics, …) behind admin auth
+- `vibe-router update --check` (read-only latest-release check)
+- Surface-shaped error bodies and status codes (OpenAI / Anthropic /
+  Responses envelopes)
+- Split auth, constant-time compare: inference keys
+  (`server.api_keys` / `api_key_env`) for `/v1/*` inference, distinct
+  admin keys (`server.admin_keys` / `admin_key_env`) for `/api/*` and the
+  dashboard, falling back to inference keys when unset; no keys of either
+  kind = open mode (loopback/trusted-network only). A distinct admin key
+  may read `GET /v1/models` / `GET /v1/assignment` but cannot spend
+  inference quota
 
 **Routing**
 - Model string resolution: literal `provider/model`, alias, combo name
@@ -767,8 +792,8 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - Structured logging (tracing) to stderr; usage in SQLite (no request-log file)
 - Usage logging (prompt/completion tokens, model, latency, status, cost)
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
-- CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.05 MB / 11.49 MiB stripped x86_64 as measured, ~14 MiB typical live RSS)
+- CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.36 MB / 11.79 MiB stripped x86_64 as measured 2026-12-19, ~14 MiB typical live RSS — mean 13.7 MiB over 903 one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T07:43Z)
 
 ### Explicitly postponed (and why)
 
@@ -778,12 +803,12 @@ noted as such; the rest remain future work.
 | Feature | Status / why later |
 |---|---|
 | Anthropic `/v1/messages` (in **and** out) | **Implemented.** Full bidirectional tool use, streaming tool calls, and vision; native Anthropic upstreams via configured `format`. |
-| Gemini, Responses-API formats | Later. Translation surface is large; the converter-pair seam is ready. |
+| Gemini, Responses-API formats | **Implemented.** `POST /v1/responses` client surface (Codex; function + custom tools, loud 400s for stored state/server tools) and native Gemini + Ollama upstream formats (`format = "gemini"` / `"ollama"`), all translated through the canonical body with the fidelity contract above. |
 | Key-pool strategies (`round-robin` / `least-loaded` / `weighted`) | **Implemented**, with a caveat: `weighted` is selectable but every key is built with weight 1 and no config/API surface sets per-key weights yet, so it currently behaves as round-robin. Per-provider multi-key pools with 429 backoff and 401/403 auth-fault retirement. |
-| Combo-level `round-robin` / `sticky` / `fusion` strategies | Later. `fallback` covers the value proposition. Opt-in measured-latency ordering (`server.combo_latency_ordering`, default off; ≥5 success samples, unmeasured keep relative order, never drops; stats fed every 60s in the background while ordering or auto-combos is enabled and expire after 2h unrefreshed) is implemented as ordering only, not a strategy. |
+| Combo-level `round-robin` / `sticky` / `fusion` strategies | Later as named strategies; `fallback` plus ordering layers cover the value proposition. Implemented ordering: opt-in measured-latency ordering (`server.combo_latency_ordering`, default off; ≥5 success samples, unmeasured keep relative order, never drops), the five generated auto models (`auto`/`coding`/`fast`/`cheap`/`tiered` ladders), and opt-in cache-aware session affinity (`[strategy.affinity]` — pin a session to its last server, promote within its capability tier, cost ladders exempt). |
 | Multi-account pools per provider | **Implemented.** See key-pool strategies above. |
 | Cost tracking (micro-dollar pricing) | **Implemented.** Per-request cost from a persisted rate table; cost breakdowns and p50/p95/p99 latency. Prompt-cache tokens price separately from the rest of the prompt: reported cache-read / cache-creation tokens are subsets of the canonical prompt total (Anthropic translation adds them to `input_tokens`; OpenAI `prompt_tokens` already includes cached tokens), are recorded on the usage row and folded into the rollup, and charge at stated cache rates when the persisted rate carries them (`cache_read_micros` / `cache_creation_micros` on `POST /api/rates`, `rates set --cache-read-micros/--cache-creation-micros`), otherwise at the Anthropic-convention multipliers of the prompt rate — 0.1x for a cache read, 1.25x for a cache creation. Declared `price_micros` keeps its `{prompt, completion}` wire shape and therefore always prices cache tokens at the multipliers. Cache components clamp to the prompt total, so a partial/hostile usage report can neither double-count nor underflow. |
-| Quota tracking / budget enforcement | **Implemented** as a daily spend cap: `limits.daily_budget_micros` (absent = disabled, zero is a config error). At/over the cap (UTC day, recorded spend cached ≤30s) routing restricts to known-free candidates; none available → 429 `daily_budget_exceeded`. Per-key/per-model quotas remain future work. |
+| Quota tracking / budget enforcement | **Implemented** as a daily spend cap: `limits.daily_budget_micros` (absent = disabled, zero is a config error). At/over the cap (UTC day, recorded spend cached ≤30s) routing restricts to known-free candidates; none available → 429 `daily_budget_exceeded`. Uniform per-API-key fairness caps are **implemented** (`[limits.per_api_key]`: per-key concurrency count + declared-body bytes + fixed-window RPM; saturation 503/429 with `Retry-After`, other keys unaffected). Per-key *spend* caps remain future work — keys are anonymous slots, not named clients; the named-client design is recorded in `docs/design/named-client-spend-caps.md` (not implemented, awaiting owner decisions). |
 | Capability auto-switch (vision/pdf reordering) | **Implemented** as capability *filtering* for tools and vision: candidates stated incapable (`supports_tools`/`supports_vision` = false) are skipped for requests that need them; unknowns are never skipped and an all-incapable chain keeps its original list. PDF/audio/video filtering remains future work. |
 | Model catalog sync (e.g. models.dev) | **Implemented.** `RemoteCatalog` (`Vibe_Radar`) sync in `vibe-router-providers::catalog`; credential-preserving merge, SSRF-guarded new providers, `daily-free` auto-combo. `providers_catalog[]` is consumed narrowly: auto-register only stated keyless + `truly_free` + `openai_compat`; other entries overlay metadata on configured providers only. See Part 6. |
 | Provider auto-discovery | **Implemented.** `Vibe Local` UDP + HTTP discovery in `vibe-router-providers::discovery` (`server.auto_discover_local`). |
@@ -791,7 +816,7 @@ noted as such; the rest remain future work.
 | OAuth / device-code provider flows | Highest complexity, lowest value for a single-user VPS router. API keys first. |
 | Explicit upstream health probes | Availability is error-driven with proactive circuit-breaker recovery; active probing is reserved. |
 | Dashboard auth (password/SSO/SAML) | API-key admin auth + CSRF guard **implemented**; password/SSO/SAML remain a deployment concern. |
-| Cloud sync, tunnels, MITM, skills, media providers | Out of scope for the project's purpose. |
+| Cloud sync, tunnels, MITM, skills | Out of scope for the project's purpose. Media *endpoints* are implemented as stated-capability-gated side endpoints (embeddings/rerank/moderations/speech/transcriptions/images, forwarded verbatim to OpenAI-format providers); there are no hand-written media providers. |
 
 The v0.1 boundary is chosen so that a single user can point one client at one
 endpoint and get working failover across cheap OpenAI-compatible providers,
