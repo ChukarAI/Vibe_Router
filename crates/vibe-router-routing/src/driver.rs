@@ -974,7 +974,10 @@ where
     /// slugs and an empty remainder are loud 400s. `sort`
     /// (wave 47) orders within each (demotion-tier, explicit
     /// order-rank, list-entry-rank) segment before the head
-    /// is picked. Selection then mirrors the generating
+    /// is picked; without a sort, combo latency ordering
+    /// orders the same segments by measured p50 (wave 51
+    /// audit), cost ladders exempt as in the walk.
+    /// Selection then mirrors the generating
     /// walk's head-shaping stages (wave 50 audit: it diverged
     /// here): `require_parameters` excludes a candidate
     /// stated incapable of any judged parameter — tools,
@@ -1161,55 +1164,76 @@ where
                 }
             }
         }
-        if let Some(pref) = &provider_pref {
-            if let Some(sort) = pref.sort {
-                if eligible.len() > 1 {
-                    // Sort within (demotion-tier, explicit
-                    // order-rank, models[] entry-rank)
-                    // segments, as in the generating walk
-                    // (wave 49 audit: the entry rank was
-                    // discarded here; wave 50: the demotion
-                    // tier was too, so sort re-promoted a
-                    // demoted candidate to the count head).
-                    let tier_rank = |c: &Candidate| -> u8 {
-                        let too_small = context_needed.is_some_and(|needed| {
-                            c.context_length
-                                .is_some_and(|window| u64::from(window) < needed)
-                        });
-                        let incapable = capability_demoted_active
-                            && ((needs_tools && c.supports_tools == Some(false))
-                                || (has_image && c.supports_vision == Some(false)));
-                        u8::from(too_small) * 2 + u8::from(incapable)
-                    };
-                    let order_rank = |c: &Candidate| -> (u8, usize, usize) {
-                        let slug = c.model.split('/').next().unwrap_or(&c.model);
-                        (
-                            tier_rank(c),
-                            pref.order
-                                .iter()
-                                .position(|s| s == slug)
-                                .unwrap_or(usize::MAX),
-                            entry_rank.get(&c.model).copied().unwrap_or(0),
-                        )
-                    };
-                    let mut ordered: Vec<Candidate> = Vec::with_capacity(eligible.len());
-                    let mut segment: Vec<Candidate> = Vec::new();
-                    let mut segment_rank: Option<(u8, usize, usize)> = None;
-                    for cand in eligible {
-                        let rank = order_rank(&cand);
-                        if segment_rank.is_some_and(|r| r != rank) {
-                            ordered.extend(vibe_router_core::sort_candidates(
-                                sort,
-                                std::mem::take(&mut segment),
-                            ));
-                        }
-                        segment_rank = Some(rank);
-                        segment.push(cand);
-                    }
-                    ordered.extend(vibe_router_core::sort_candidates(sort, segment));
-                    eligible = ordered;
+        // Ordering stage, as in the generating walk: an
+        // explicit `provider.sort` orders each segment by
+        // stated data and replaces measured-latency ordering;
+        // without a sort, combo latency ordering (when the
+        // operator enabled it) orders each segment by
+        // measured p50 — the count head must be the candidate
+        // a generating request would try first (wave 51
+        // audit: latency ordering was missing here, so a
+        // native count sent the prompt to the stored head
+        // the walk would have tried later). The cost ladders
+        // `auto/cheap` / `auto/tiered` are latency-exempt in
+        // both walks. A multi-candidate remainder only ever
+        // comes from a chain/list, so the generating walk's
+        // `is_chain` condition is implied by `len() > 1`.
+        let pref_sort = provider_pref.as_ref().and_then(|pref| pref.sort);
+        let latency_exempt = eligible
+            .iter()
+            .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
+        if eligible.len() > 1
+            && (pref_sort.is_some() || (self.policy.combo_latency_ordering && !latency_exempt))
+        {
+            // Order within (demotion-tier, explicit
+            // order-rank, models[] entry-rank) segments, as
+            // in the generating walk (wave 49 audit: the
+            // entry rank was discarded here; wave 50: the
+            // demotion tier was too, so sort re-promoted a
+            // demoted candidate to the count head).
+            let tier_rank = |c: &Candidate| -> u8 {
+                let too_small = context_needed.is_some_and(|needed| {
+                    c.context_length
+                        .is_some_and(|window| u64::from(window) < needed)
+                });
+                let incapable = capability_demoted_active
+                    && ((needs_tools && c.supports_tools == Some(false))
+                        || (has_image && c.supports_vision == Some(false)));
+                u8::from(too_small) * 2 + u8::from(incapable)
+            };
+            let pref_order: &[String] = provider_pref
+                .as_ref()
+                .map(|pref| pref.order.as_slice())
+                .unwrap_or(&[]);
+            let order_rank = |c: &Candidate| -> (u8, usize, usize) {
+                let slug = c.model.split('/').next().unwrap_or(&c.model);
+                (
+                    tier_rank(c),
+                    pref_order
+                        .iter()
+                        .position(|s| s == slug)
+                        .unwrap_or(usize::MAX),
+                    entry_rank.get(&c.model).copied().unwrap_or(0),
+                )
+            };
+            let stats = |model: &str| self.registry.measured_stats(model);
+            let order_segment = |segment: Vec<Candidate>| match pref_sort {
+                Some(sort) => vibe_router_core::sort_candidates(sort, segment),
+                None => order_by_measured_latency(segment, stats),
+            };
+            let mut ordered: Vec<Candidate> = Vec::with_capacity(eligible.len());
+            let mut segment: Vec<Candidate> = Vec::new();
+            let mut segment_rank: Option<(u8, usize, usize)> = None;
+            for cand in eligible {
+                let rank = order_rank(&cand);
+                if segment_rank.is_some_and(|r| r != rank) {
+                    ordered.extend(order_segment(std::mem::take(&mut segment)));
                 }
+                segment_rank = Some(rank);
+                segment.push(cand);
             }
+            ordered.extend(order_segment(segment));
+            eligible = ordered;
         }
         let Some(selected) = eligible.into_iter().next() else {
             // No eligible candidate: estimate locally without
@@ -2689,10 +2713,17 @@ where
                 // sleep rule inside `attempt`. The sole/last
                 // member (or one followed only by duplicates
                 // of itself / already-attempted members) has
-                // no alternative and stays uncapped.
-                let has_alternative = candidates[pos + 1..]
-                    .iter()
-                    .any(|c| c.model != cand.model && !attempted.contains(&c.model));
+                // no alternative and stays uncapped. A
+                // malformed tail member (no `provider/model`
+                // slash, wave 51 audit) is no alternative
+                // either: it can never be contacted, so it
+                // must not cut or fail over away from the
+                // only contactable member.
+                let has_alternative = candidates[pos + 1..].iter().any(|c| {
+                    c.model != cand.model
+                        && !attempted.contains(&c.model)
+                        && split_model(&c.model).is_some()
+                });
                 match self
                     .attempt(
                         &cand,

@@ -701,8 +701,20 @@ impl Registry {
     /// purging on every sync (interval can be 30s) would gut the
     /// cache. Generated auto-combos are excluded: their member
     /// order follows measured stats, and a stats refeed must not
-    /// purge. Model metadata (context, price, tier…) is excluded
-    /// for the same reason — it does not change who answers. The
+    /// purge. Routing-decision metadata is included (wave 51
+    /// audit): stated price / free / billing (sort:price,
+    /// max_price, budget gate), declared data policy
+    /// (deny/zdr gates), capability / context / effort /
+    /// stated-latency declarations (require_parameters,
+    /// demotions, sort:latency), passthrough and the Ollama
+    /// client-options opt-in — each changes who may answer or
+    /// what is forwarded, so a sync changing only metadata
+    /// must purge exactly as a persisted-rate change does
+    /// (wave 50 audit). Display/provenance text (names,
+    /// quality source, policy source/as-of) and auto-only
+    /// ordering inputs (quality tier/score, stated limits —
+    /// generated chains are member-keyed in the cache and
+    /// skip it as fallbacks) stay excluded. The
     /// credential *shape* is included (auth scheme, auth header
     /// name, configured header names — never secret values or
     /// header values, which can carry credentials): switching a
@@ -762,6 +774,111 @@ impl Registry {
             field(&mut out, &header_names.len().to_string());
             for name in &header_names {
                 field(&mut out, name);
+            }
+            // Routing-decision declarations (wave 51 audit,
+            // see fn docs): every field a gate, demotion, or
+            // sort judges, in declaration order for models
+            // (list order can rank) and sorted order for
+            // capability/region sets (order states nothing).
+            fn opt_bool(out: &mut String, value: Option<bool>) {
+                field(
+                    out,
+                    match value {
+                        None => "unknown",
+                        Some(true) => "true",
+                        Some(false) => "false",
+                    },
+                );
+            }
+            fn opt_u64(out: &mut String, value: Option<u64>) {
+                match value {
+                    None => field(out, "unknown"),
+                    Some(v) => field(out, &v.to_string()),
+                }
+            }
+            field(
+                &mut out,
+                if p.passthrough {
+                    "passthrough"
+                } else {
+                    "declared"
+                },
+            );
+            field(
+                &mut out,
+                match p.billing {
+                    Some(ProviderBilling::Subscription) => "billing:subscription",
+                    None => "billing:undeclared",
+                },
+            );
+            field(
+                &mut out,
+                if p.allow_ollama_client_options {
+                    "ollama-options:client"
+                } else {
+                    "ollama-options:stripped"
+                },
+            );
+            match &p.data_policy {
+                None => field(&mut out, "data-policy:unknown"),
+                Some(policy) => {
+                    field(&mut out, "data-policy:declared");
+                    opt_bool(&mut out, policy.training);
+                    field(&mut out, policy.retention.map_or("unknown", |r| r.as_str()));
+                    opt_u64(&mut out, policy.retention_days.map(u64::from));
+                    match &policy.regions {
+                        None => field(&mut out, "regions:unknown"),
+                        Some(regions) => {
+                            let mut regions = regions.clone();
+                            regions.sort();
+                            field(&mut out, &regions.len().to_string());
+                            for region in &regions {
+                                field(&mut out, region);
+                            }
+                        }
+                    }
+                }
+            }
+            field(&mut out, &p.models.len().to_string());
+            for model in &p.models {
+                field(&mut out, "model");
+                field(&mut out, &model.id);
+                opt_u64(&mut out, model.context.map(u64::from));
+                opt_u64(&mut out, model.max_output.map(u64::from));
+                let mut capabilities: Vec<&str> =
+                    model.capabilities.iter().map(|c| c.as_str()).collect();
+                capabilities.sort_unstable();
+                field(&mut out, &capabilities.len().to_string());
+                for capability in capabilities {
+                    field(&mut out, capability);
+                }
+                match &model.effort_levels {
+                    None => field(&mut out, "effort:unknown"),
+                    Some(levels) => {
+                        field(&mut out, &levels.len().to_string());
+                        for level in levels {
+                            field(&mut out, level);
+                        }
+                    }
+                }
+                opt_bool(&mut out, model.supports_tools);
+                opt_bool(&mut out, model.supports_vision);
+                opt_bool(&mut out, model.free);
+                match model.price_micros {
+                    None => field(&mut out, "price:unknown"),
+                    Some(price) => {
+                        field(&mut out, &price.prompt.to_string());
+                        field(&mut out, &price.completion.to_string());
+                    }
+                }
+                match model.stated_latency {
+                    None => field(&mut out, "stated-latency:unknown"),
+                    Some(latency) => {
+                        opt_u64(&mut out, latency.p50_ms);
+                        opt_u64(&mut out, latency.success_rate_milli.map(u64::from));
+                        opt_u64(&mut out, latency.samples);
+                    }
+                }
             }
         }
         // File combos merged with runtime combos (runtime wins) —
@@ -2163,6 +2280,68 @@ mod tests {
             before_reload,
             r.identity_fingerprint(),
             "provider base_url change is an identity change"
+        );
+    }
+
+    #[test]
+    fn identity_fingerprint_tracks_routing_metadata() {
+        // Wave 51 audit: stated metadata now decides who may
+        // answer — price (sort:price / max_price), data
+        // policy (deny/zdr gates), capability/context/effort
+        // (require_parameters + demotions), free/billing
+        // (budget gate). A catalog/discovery sync changing
+        // only metadata must move the fingerprint so the
+        // prompt cache purges, exactly as a persisted-rate
+        // change does (wave 50 audit). Before the fix the
+        // fingerprint excluded all metadata and a cached
+        // answer replayed under the new declaration.
+        let fingerprint = |mutate: &dyn Fn(&mut ProviderConfig)| {
+            let mut p = provider("a", vec!["m"], false);
+            mutate(&mut p);
+            Registry::from_config(&cfg(vec![p], vec![])).identity_fingerprint()
+        };
+        let base = fingerprint(&|_| {});
+        assert_ne!(
+            base,
+            fingerprint(&|p| {
+                p.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+                    prompt: 1_000_000,
+                    completion: 2_000_000,
+                });
+            }),
+            "stated price is routing identity"
+        );
+        assert_ne!(
+            base,
+            fingerprint(&|p| {
+                p.data_policy = Some(vibe_router_core::DataPolicy {
+                    training: Some(true),
+                    ..Default::default()
+                });
+            }),
+            "declared data policy is routing identity"
+        );
+        assert_ne!(
+            base,
+            fingerprint(&|p| p.models[0].supports_tools = Some(false)),
+            "stated capability is routing identity"
+        );
+        assert_ne!(
+            base,
+            fingerprint(&|p| p.models[0].context = Some(4096)),
+            "stated context is routing identity"
+        );
+        assert_ne!(
+            base,
+            fingerprint(&|p| p.models[0].free = Some(true)),
+            "stated free state is routing identity"
+        );
+        // Provenance/display text does not route: renaming
+        // the model must not purge the cache.
+        assert_eq!(
+            base,
+            fingerprint(&|p| p.models[0].name = Some("Pretty Name".into())),
+            "display name is not routing identity"
         );
     }
 

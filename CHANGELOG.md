@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 51 audit fixes** (batch A). Three proven bugs:
+  a malformed tail combo member (no `provider/model`
+  slash) counted as the "real alternative" arming the
+  per-member elapsed cap and the `Retry-After`
+  failover-instead-of-sleep rule, so both could cut the
+  only contactable member and terminal-fail on an entry
+  that can never be contacted — malformed members no
+  longer arm either. The `count_tokens` head ignored
+  combo latency ordering, so a native count could send
+  the prompt to the stored head the generating walk
+  would have tried later; it now orders the same
+  (demotion-tier, order-rank, list-entry-rank) segments
+  by measured p50 when no `provider.sort` is stated
+  (cost ladders exempt, as in the walk). The routing
+  identity fingerprint excluded all stated metadata, so
+  a catalog/discovery sync changing only price, data
+  policy, capability, context, effort, free/billing, or
+  stated latency never purged the prompt cache and a
+  cached answer replayed under the new declaration
+  (the wave-50 persisted-rate identity, one layer
+  down); routing-decision metadata now fingerprints,
+  while display/provenance text and auto-only ordering
+  inputs stay excluded so refeeds do not gut the cache.
+
 - **Side-operation pricing honesty** (wave 50 batch C).
   Cohere-shape rerank answers now price: token counts are
   read from `meta.billed_units.input_tokens` /

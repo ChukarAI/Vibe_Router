@@ -678,6 +678,72 @@ async fn member_elapsed_cap_never_caps_sole_or_last_member() {
 }
 
 #[tokio::test]
+async fn malformed_tail_is_not_a_member_budget_alternative() {
+    // Wave 51 audit: a malformed tail member (no
+    // `provider/model` slash) can never be contacted, so it
+    // is not a real alternative — it must neither arm the
+    // per-member elapsed cap nor trigger the Retry-After
+    // failover-instead-of-sleep rule. Before the fix both
+    // cut the only contactable member and terminal-failed
+    // on the malformed entry.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "malformed".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_millis(300),
+            200,
+            ok_body("x"),
+        )],
+    );
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_member_elapsed: Some(Duration::from_millis(50)),
+            ..quick_policy()
+        },
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(
+        routed.expect("only contactable member uncapped").provider,
+        "a"
+    );
+    assert!(!e.attempts[0].member_budget_exhausted);
+
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "malformed".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::JsonRetryAfter(502, err_body("bad gateway"), Duration::from_millis(300)),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let started = std::time::Instant::now();
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(
+        routed.expect("retry after stated wait serves").provider,
+        "a"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "stated wait slept, not failed over to nowhere: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(e.attempts[0].sends, 2);
+}
+
+#[tokio::test]
 async fn member_attempts_cap_refuses_retry_and_fails_over() {
     // Wave 50 batch B: max_member_attempts counts the
     // first send, so 1 refuses the 502 retry the table
@@ -7061,6 +7127,85 @@ async fn count_tokens_sort_and_require_parameters() {
         .await
         .unwrap_err();
     assert!(format!("{err:?}").contains("require_parameters"), "{err:?}");
+}
+
+#[tokio::test]
+async fn count_tokens_head_follows_combo_latency_ordering() {
+    // Wave 51 audit: with combo latency ordering on, the
+    // generating walk tries the measured-fast member first;
+    // the count head must be that same candidate (a native
+    // count sends the prompt to it), not the chain's stored
+    // head. Before the fix the count ignored latency
+    // ordering entirely.
+    use super::CountTokensOutcome;
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["slow/s".to_string(), "fast/f".to_string()],
+    );
+    let mut formats = HashMap::new();
+    formats.insert(
+        "slow/s".to_string(),
+        vibe_router_core::WireFormat::Anthropic,
+    );
+    formats.insert(
+        "fast/f".to_string(),
+        vibe_router_core::WireFormat::Anthropic,
+    );
+    let mut stats = HashMap::new();
+    stats.insert("slow/s".to_string(), measured(900, 10));
+    stats.insert("fast/f".to_string(), measured(100, 10));
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_formats(formats)
+            .with_measured(stats),
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "s".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 11}))],
+    );
+    scripts.insert(
+        "f".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 22}))],
+    );
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        Policy {
+            combo_latency_ordering: true,
+            ..quick_policy()
+        },
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hello"}],
+    });
+    let outcome = r
+        .count_tokens(
+            body,
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted {
+            input_tokens,
+            native,
+            candidate,
+        } => {
+            assert_eq!(candidate, "fast/f", "latency-ordered head counts");
+            assert!(native);
+            assert_eq!(input_tokens, 22);
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
 }
 
 // -- client `models[]` fallback list (wave 48 batch B) ---------------------
