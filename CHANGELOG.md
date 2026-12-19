@@ -6,6 +6,57 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 53 design docs + numbers** (batch C).
+  `docs/design/weighted-combo-strategy.md` and
+  `docs/design/per-combo-budget.md` record the decisions
+  an implementation needs — weighted: smooth vs batch
+  algorithm (smooth recommended), weight surface
+  (parallel `weights` array recommended), zero-weight as
+  drain, sticky rejected under smooth; per-combo budget:
+  daily micros mirroring the global cap (recommended),
+  restrict-to-known-free vs hard-fail, placement on the
+  combo, `combo_daily_budget_exceeded` error code, and
+  name-identity/attribution rules. Design only, no
+  implementation. README/ARCHITECTURE numbers sync to
+  wave 53 (the introduction brief/demo script carry no
+  wave-53 number changes in-repo; demo beats unchanged).
+  Numbers (wave 53, batches A–C): binary 13,084,216
+  bytes (13.08 MB / 12.48 MiB), 1835 tests (1834 pass /
+  1 sandbox UDP fail), 53 waves, sampler 1820
+  assignment-200 one-minute samples (mean RSS
+  13.84 MiB, median 13.49 MiB, range 7.6–20.6 MiB,
+  2026-12-18T15:05Z–2026-12-19T23:34Z; 2
+  redeploy-moment 000 rows, 15 pid-0 rows), live
+  models tracked 55, assignment roles boss 7 / chat 7 /
+  code 8 / debug 7 (feed-dependent).
+
+- **Usage/audit export** (wave 53 batch B).
+  `GET /api/usage/export?format=csv|jsonl&from_ms=&to_ms=&limit=`
+  (admin auth) downloads chronological usage rows in the
+  inclusive epoch-ms range, bounded (default 1,000, max
+  10,000) with `x-vibe-export-rows` /
+  `x-vibe-export-truncated` stating the cap. Existing
+  usage fields only — no prompt content exists in a row
+  to leak; CSV is RFC 4180-quoted with a
+  spreadsheet-formula guard.
+
+- **Wave 53 audit fixes** (batch A). Session affinity is
+  exempt server-side on a directly requested round-robin
+  combo (no marker, no prompt-cache skip, stray affinity
+  headers inert; a client `models[]` list keeps
+  affinity). `member_budget_exhausted` survives the
+  `/api/usage/recent` route pick-list. Rerank: an
+  explicit-zero `usage` object no longer overrides
+  authoritative `meta.billed_units`, and a mixed
+  search+token bill stays unpriced instead of pricing
+  the tokens and silently dropping the search charge.
+  The dashboard combo editor sends a cleared description
+  as explicit `null` (omit preserved the stored one).
+  CORS exposes `x-vibe-router-combo-strategy`,
+  `x-vr-combo-strategy`, and `x-vibe-count-tokens`;
+  `count_tokens` on a round-robin combo carries the
+  combo-strategy header.
+
 - **Wave 52 numbers + exact-cache honesty** (batch C).
   The prompt cache was audited against exact-match
   honesty criteria and found already correct in
