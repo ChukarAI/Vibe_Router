@@ -759,6 +759,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 **API surface** (grown since v0.1; current list)
 - `POST /v1/chat/completions` (streaming + non-streaming)
 - `POST /v1/messages` (Anthropic surface, streaming + non-streaming)
+- `POST /v1/messages/count_tokens` (Anthropic token counting: same auth/envelope as `/v1/messages`; head of the resolved candidate chain after data-policy eligibility, no usage/cost/cooldown/budget recorded; Anthropic-dialect candidate counts natively with the body verbatim, any other dialect answers a documented local estimate over `system` + `messages` + `tools`; `x-vibe-count-tokens: native|estimate` states which, response stays `{"input_tokens": N}`)
 - `POST /v1/responses` (OpenAI Responses surface; stateless — stored-response
   state and built-in server tools refuse loudly with `400` + `param`)
 - Side endpoints, stated-capability gated: `POST /v1/embeddings`,
@@ -806,7 +807,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - `GET /v1/models` query filters (AND-combined over stated fields: `capability`, `min_context`, `max_price_micros` + per-side variants, `free`/`tools`/`vision`; unknown never satisfies a stated-value filter in either direction; unknown/duplicate/malformed parameter is a loud 400) and streaming `usage.cost` on OpenAI chat (held terminal usage chunk; Anthropic/Responses streams excepted)
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.73 MB / 12.14 MiB (12,733,944 bytes) stripped x86_64 as measured 2026-12-19 (wave 43 batch B), ~14 MiB typical live RSS — mean 13.86 MiB, median 13.51 MiB, range 7.6–20.6 MiB over 1387 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T16:06Z, assignment 200 on 1387/1387 live rows (12 further pid-0 rows))
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.79 MB / 12.19 MiB (12,786,680 bytes) stripped x86_64 as measured 2026-12-19 (wave 44 batch B), ~14 MiB typical live RSS — mean 13.84 MiB, median 13.50 MiB, range 7.6–20.6 MiB over 1425 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T16:44Z, assignment 200 on 1425/1425 live rows (12 further pid-0 rows))
 
 ### Explicitly postponed (and why)
 
