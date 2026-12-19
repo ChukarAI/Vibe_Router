@@ -3382,12 +3382,14 @@ async fn vibe_link_telemetry_and_headers_e2e() {
     assert_eq!(resp.status(), 200);
     let headers = resp.headers();
 
-    // Verify all required Vibe-Link telemetry headers (both canonical and compat alias)
-    assert!(headers.get("x-vibe-router-cost-micros").is_some());
+    // Verify all required Vibe-Link telemetry headers (both canonical and compat alias).
+    // good/m is unpriced: cost is unknown, so no cost header —
+    // never a fabricated 0 (wave 33 audit M2).
+    assert!(headers.get("x-vibe-router-cost-micros").is_none());
     assert!(headers.get("x-vibe-router-latency-ms").is_some());
     assert_eq!(headers.get("x-vibe-router-cache").unwrap(), "MISS");
     assert_eq!(headers.get("x-vibe-router-provider").unwrap(), "good");
-    assert!(headers.get("x-vr-cost-micros").is_some());
+    assert!(headers.get("x-vr-cost-micros").is_none());
     assert_eq!(headers.get("x-vr-cache").unwrap(), "MISS");
 }
 
@@ -3486,11 +3488,12 @@ async fn anthropic_messages_protocol_adapter_non_streaming_e2e() {
 
     assert_eq!(resp.status(), 200);
     let headers = resp.headers();
-    assert!(headers.get("x-vibe-router-cost-micros").is_some());
+    // Unpriced model: no cost header (unknown, not $0).
+    assert!(headers.get("x-vibe-router-cost-micros").is_none());
     assert!(headers.get("x-vibe-router-latency-ms").is_some());
     assert_eq!(headers.get("x-vibe-router-cache").unwrap(), "MISS");
     assert_eq!(headers.get("x-vibe-router-provider").unwrap(), "good");
-    assert!(headers.get("x-vr-cost-micros").is_some());
+    assert!(headers.get("x-vr-cost-micros").is_none());
     assert_eq!(headers.get("x-vr-cache").unwrap(), "MISS");
 
     let val: serde_json::Value = resp.json().await.unwrap();
@@ -3980,6 +3983,48 @@ async fn portable_mode_zero_wear_sqlite_sync_e2e() {
 }
 
 #[tokio::test]
+async fn unpriced_success_omits_cost_header_cache_hit_reports_true_zero() {
+    // Wave 33 audit M2: an unpriced success used to emit
+    // cost-micros: 0. Unknown cost omits the header; a cache
+    // hit's true zero still reports 0.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "unpriced then cached"}]
+    });
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-cache").unwrap(), "MISS");
+    assert!(
+        resp.headers().get("x-vibe-router-cost-micros").is_none(),
+        "unpriced success: unknown cost, no header: {:?}",
+        resp.headers()
+    );
+    assert!(resp.headers().get("x-vr-cost-micros").is_none());
+    let _ = resp.text().await.unwrap();
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert_eq!(
+        resp.headers().get("x-vibe-router-cost-micros").unwrap(),
+        "0",
+        "cache hit is a true zero"
+    );
+}
+
+#[tokio::test]
 async fn canonical_vibe_router_telemetry_headers_e2e() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
@@ -3998,8 +4043,10 @@ async fn canonical_vibe_router_telemetry_headers_e2e() {
     assert_eq!(resp.status(), 200);
     let h = resp.headers();
 
-    // Must emit full-name canonical response headers:
-    assert!(h.get("x-vibe-router-cost-micros").is_some());
+    // Must emit full-name canonical response headers; the
+    // unpriced model's cost is unknown, so that one header is
+    // absent rather than a fabricated 0 (wave 33 audit M2).
+    assert!(h.get("x-vibe-router-cost-micros").is_none());
     assert!(h.get("x-vibe-router-latency-ms").is_some());
     assert_eq!(h.get("x-vibe-router-cache").unwrap(), "MISS");
     assert_eq!(h.get("x-vibe-router-provider").unwrap(), "good");
@@ -11283,6 +11330,93 @@ async fn guardrails_side_redact_speech_rerank_transcription_prompt() {
     let sent = mock.request_text(0).await;
     assert!(!sent.contains("jane.doe@company.co.uk"), "{sent}");
     assert!(sent.contains("[REDACTED:email]"), "{sent}");
+}
+
+#[tokio::test]
+async fn guardrails_carriers_block_with_zero_upstream_contact() {
+    // Wave 33 audit H1: PII outside messages/tools/input —
+    // embeddings metadata + unknown fields, chat
+    // response_format schema text, Anthropic mcp_servers —
+    // is forwarded outbound and must block locally.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":1,"total_tokens":1}}"#,
+    )
+    .await;
+    let mut cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    for payload in [
+        serde_json::json!({"model": "emb/m", "input": "hello",
+            "metadata": {"owner": "jane.doe@company.co.uk"}}),
+        serde_json::json!({"model": "emb/m", "input": "hello",
+            "some_unknown_field": "jane.doe@company.co.uk"}),
+        serde_json::json!({"model": "emb/m", "input": "hello",
+            "user": "jane.doe@company.co.uk"}),
+    ] {
+        let resp = client()
+            .post(format!("{base}/v1/embeddings"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "carrier PII blocks: {payload}");
+        assert_eq!(resp.headers()["x-vibe-guardrails-action"], "block");
+    }
+    assert_eq!(mock.request_count(), 0, "zero upstream contact");
+
+    // Chat response_format schema description.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "answer",
+                "schema": {"type": "object", "properties": {
+                    "contact": {"type": "string",
+                                "description": "mail jane.doe@company.co.uk"}}}}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "response_format PII blocks");
+    assert_eq!(mock.request_count(), 0, "zero upstream contact");
+
+    // Anthropic mcp_servers carrier.
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "mcp_servers": [{"type": "url", "name": "docs",
+                             "url": "https://mcp.example.com",
+                             "authorization_token": "jane.doe@company.co.uk"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "mcp_servers PII blocks");
+    assert_eq!(mock.request_count(), 0, "zero upstream contact");
 }
 
 #[tokio::test]

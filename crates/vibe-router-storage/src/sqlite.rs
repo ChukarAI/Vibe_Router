@@ -2999,7 +2999,7 @@ impl StorageBackend for SqliteStore {
         Ok(changed > 0)
     }
 
-    async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64> {
+    async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<Option<u64>> {
         // Price before enqueueing so the stored cost matches the rates at
         // the moment of the request, not whenever the writer gets to it.
         // Both rate maps are in-memory snapshots: pricing never takes
@@ -3024,7 +3024,11 @@ impl StorageBackend for SqliteStore {
             .send(Message::Usage(Box::new(record)))
             .await
             .map_err(|_| BackendError::Unavailable("usage writer stopped".into()))?;
-        Ok(cost)
+        // Unpriced is unknown, not $0: the caller must not emit
+        // a zero cost header or credit the budget with a
+        // fabricated figure. The stored row keeps cost 0 +
+        // unpriced flag, so aggregates stay a labelled floor.
+        Ok((!unpriced).then_some(cost))
     }
 
     async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
@@ -5256,7 +5260,7 @@ mod tests {
             .record_usage(&priced_record("paid", "paid/m"))
             .await
             .unwrap();
-        assert_eq!(cost, MAX_RATE_MICROS);
+        assert_eq!(cost, Some(MAX_RATE_MICROS));
         assert_eq!(
             reopened.get_spend_micros_since(0).await.unwrap(),
             MAX_RATE_MICROS
@@ -5294,7 +5298,7 @@ mod tests {
             .record_usage(&priced_record("paid", "paid/m"))
             .await
             .unwrap();
-        assert_eq!(cost, 1_000_000);
+        assert_eq!(cost, Some(1_000_000));
         store.flush().await.unwrap();
         assert_eq!(
             store.get_spend_micros_since(0).await.unwrap(),
@@ -5314,7 +5318,7 @@ mod tests {
                 .record_usage(&priced_record("paid", "paid/m"))
                 .await
                 .unwrap(),
-            1_000_000
+            Some(1_000_000)
         );
         // Bare served id resolves provider/bare before bare.
         assert_eq!(
@@ -5322,7 +5326,7 @@ mod tests {
                 .record_usage(&priced_record("paid", "m"))
                 .await
                 .unwrap(),
-            1_000_000
+            Some(1_000_000)
         );
         // A different provider falls back to the bare-name rate.
         assert_eq!(
@@ -5330,8 +5334,33 @@ mod tests {
                 .record_usage(&priced_record("other", "other/m"))
                 .await
                 .unwrap(),
-            3_000_000
+            Some(3_000_000)
         );
+    }
+
+    #[tokio::test]
+    async fn unpriced_record_returns_unknown_not_zero() {
+        // Wave 33 audit M2: tokens consumed with no rate is
+        // unknown cost (`None`), so no $0 header is emitted; a
+        // cache hit and a zero-token row are true zeros.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        assert_eq!(
+            store
+                .record_usage(&priced_record("paid", "paid/m"))
+                .await
+                .unwrap(),
+            None,
+            "unpriced success is unknown, not $0"
+        );
+        let mut hit = priced_record("paid", "paid/m");
+        hit.cached = true;
+        assert_eq!(store.record_usage(&hit).await.unwrap(), Some(0));
+        let mut idle = priced_record("paid", "paid/m");
+        idle.prompt_tokens = 0;
+        assert_eq!(store.record_usage(&idle).await.unwrap(), Some(0));
+        // The stored row still counts as unpriced in aggregates.
+        store.flush().await.unwrap();
+        assert_eq!(store.get_cost_breakdown().await.unwrap().unpriced_rows, 1);
     }
 
     #[tokio::test]
@@ -5343,20 +5372,21 @@ mod tests {
                 .record_usage(&priced_record("paid", "paid/m"))
                 .await
                 .unwrap(),
-            2_000_000,
+            Some(2_000_000),
             "a stated price must price usage even with no persisted rate"
         );
         // Declared prices are not seeded into the rates table and are
         // not advertised as persisted operator rates.
         assert!(store.get_rates().await.unwrap().is_empty());
-        // Replacing the declared map removes the price again.
+        // Replacing the declared map removes the price again:
+        // unpriced is `None` (unknown), never a fabricated $0.
         store.set_declared_rates(HashMap::new());
         assert_eq!(
             store
                 .record_usage(&priced_record("paid", "paid/m"))
                 .await
                 .unwrap(),
-            0
+            None
         );
         assert_eq!(store.get_cost_breakdown().await.unwrap().unpriced_rows, 1);
     }
@@ -5375,7 +5405,7 @@ mod tests {
                 .record_usage(&priced_record("openai", "openai/gpt-4o"))
                 .await
                 .unwrap(),
-            100_000
+            Some(100_000)
         );
         // A persisted operator rate beats the declared price.
         store
@@ -5387,7 +5417,7 @@ mod tests {
                 .record_usage(&priced_record("openai", "openai/gpt-4o"))
                 .await
                 .unwrap(),
-            200_000
+            Some(200_000)
         );
         // With neither stated, the frontier default still estimates.
         let fresh = SqliteStore::open_in_memory().await.unwrap();
@@ -5396,7 +5426,7 @@ mod tests {
                 .record_usage(&priced_record("openai", "openai/gpt-4o"))
                 .await
                 .unwrap(),
-            2_500_000
+            Some(2_500_000)
         );
     }
 
@@ -5409,7 +5439,8 @@ mod tests {
                 .record_usage(&priced_record("freeprov", "freeprov/m"))
                 .await
                 .unwrap(),
-            0
+            Some(0),
+            "a stated zero rate is priced, not unpriced"
         );
         assert_eq!(
             store.get_cost_breakdown().await.unwrap().unpriced_rows,
@@ -5433,7 +5464,11 @@ mod tests {
         rec.cache_read_input_tokens = 900_000;
         rec.ts = now_secs();
         let cost = store.record_usage(&rec).await.unwrap();
-        assert_eq!(cost, 570_000, "100k full-rate + 900k at 0.1x, not $3.00");
+        assert_eq!(
+            cost,
+            Some(570_000),
+            "100k full-rate + 900k at 0.1x, not $3.00"
+        );
         store.flush().await.unwrap();
         // The budget gate reads the corrected spend.
         assert_eq!(store.get_spend_micros_since(0).await.unwrap(), 570_000);
@@ -5472,12 +5507,12 @@ mod tests {
         {
             let store = SqliteStore::open(&path).await.unwrap();
             store.set_rate("paid/m", stated).await.unwrap();
-            assert_eq!(store.record_usage(&rec).await.unwrap(), 1_540_000);
+            assert_eq!(store.record_usage(&rec).await.unwrap(), Some(1_540_000));
             store.flush().await.unwrap();
         }
         let reopened = SqliteStore::open(&path).await.unwrap();
         assert_eq!(reopened.get_rates().await.unwrap()["paid/m"], stated);
-        assert_eq!(reopened.record_usage(&rec).await.unwrap(), 1_540_000);
+        assert_eq!(reopened.record_usage(&rec).await.unwrap(), Some(1_540_000));
         // Re-setting without cache rates clears them back to
         // unstated (multiplier pricing), never stale explicit ones.
         reopened.set_rate("paid/m", rate(3_000_000)).await.unwrap();
@@ -5486,7 +5521,7 @@ mod tests {
         assert_eq!(cleared.cache_creation_micros, None);
         assert_eq!(
             reopened.record_usage(&rec).await.unwrap(),
-            1_500_000 + 120_000 + 375_000,
+            Some(1_500_000 + 120_000 + 375_000),
             "multipliers apply again once unstated"
         );
         drop(reopened);
@@ -5599,7 +5634,7 @@ mod tests {
         assert_eq!(loaded.cache_creation_micros, None);
         let mut rec = priced_record("paid", "paid/m");
         rec.cache_read_input_tokens = 900_000;
-        assert_eq!(store.record_usage(&rec).await.unwrap(), 570_000);
+        assert_eq!(store.record_usage(&rec).await.unwrap(), Some(570_000));
         store.flush().await.unwrap();
         assert_eq!(store.totals().unwrap().cache_read_input_tokens, 900_000);
         drop(store);
@@ -5684,7 +5719,7 @@ mod tests {
                     .record_usage(&priced_record("paid", "paid/m"))
                     .await
                     .unwrap(),
-                1_000_000
+                Some(1_000_000)
             );
             store.set_rate("paid/m", rate(4_000_000)).await.unwrap();
             assert_eq!(
@@ -5692,7 +5727,7 @@ mod tests {
                     .record_usage(&priced_record("paid", "paid/m"))
                     .await
                     .unwrap(),
-                4_000_000
+                Some(4_000_000)
             );
             store.flush().await.unwrap();
         }
@@ -5703,7 +5738,7 @@ mod tests {
                 .record_usage(&priced_record("paid", "paid/m"))
                 .await
                 .unwrap(),
-            4_000_000
+            Some(4_000_000)
         );
         assert_eq!(
             reopened.get_rates().await.unwrap()["paid/m"],
@@ -5723,7 +5758,7 @@ mod tests {
                 .record_usage(&priced_record("paid", "paid/m"))
                 .await
                 .unwrap(),
-            1_000_000,
+            Some(1_000_000),
             "persisted rate wins while present"
         );
         assert!(store.delete_rate("paid/m").await.unwrap());
@@ -5736,7 +5771,7 @@ mod tests {
                 .record_usage(&priced_record("paid", "paid/m"))
                 .await
                 .unwrap(),
-            2_000_000,
+            Some(2_000_000),
             "pricing falls back to the declared tier after delete"
         );
         assert!(
@@ -5767,7 +5802,7 @@ mod tests {
                 .record_usage(&priced_record("paid", "paid/m"))
                 .await
                 .unwrap(),
-            1_000_000
+            Some(1_000_000)
         );
         std::fs::remove_dir_all(dir).ok();
     }
@@ -7702,7 +7737,7 @@ mod tests {
             locker.execute_batch("ROLLBACK").unwrap();
         });
         let cost = store.record_usage(&record("p/m1")).await.unwrap();
-        assert_eq!(cost, 15);
+        assert_eq!(cost, Some(15));
         store.flush().await.unwrap();
         releaser.join().unwrap();
         assert_eq!(
@@ -7740,7 +7775,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(store.record_usage(&record("p/m1")).await.unwrap(), 15);
+        assert_eq!(store.record_usage(&record("p/m1")).await.unwrap(), Some(15));
         let spend = store.get_spend_micros_since(0).await;
         assert!(
             spend.is_err(),
@@ -7754,7 +7789,7 @@ mod tests {
             conn.execute_batch("DROP TRIGGER wave12_block_usage")
                 .unwrap();
         }
-        assert_eq!(store.record_usage(&record("p/m1")).await.unwrap(), 15);
+        assert_eq!(store.record_usage(&record("p/m1")).await.unwrap(), Some(15));
         assert_eq!(store.get_spend_micros_since(0).await.unwrap(), 15);
         assert_eq!(
             store.dropped_usage_rows(),
@@ -7988,7 +8023,7 @@ mod tests {
         r.prompt_tokens = 0;
         r.completion_tokens = 0;
         r.error_code = Some("daily_budget_exceeded".into());
-        assert_eq!(store.record_usage(&r).await.unwrap(), 0);
+        assert_eq!(store.record_usage(&r).await.unwrap(), Some(0));
         let breakdown = store.get_cost_breakdown().await.unwrap();
         assert_eq!(breakdown.unpriced_rows, 0);
         assert!(!store.recent(1).unwrap()[0].record.unpriced);

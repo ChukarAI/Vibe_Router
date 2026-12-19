@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes: guardrails carriers, classifier boundaries,
+  unpriced cost, failover count, tool_choice** (wave 33
+  batch B). Guardrails now scan every forwarded text carrier,
+  not just messages/tools/named side inputs: `metadata`,
+  `user`, `response_format` schema text, unknown fields
+  (recursively, keys included), the restored Anthropic
+  carriers (`mcp_servers`, `container`,
+  `context_management`, `output_config`, `thinking`), the
+  whole side-endpoint body, and every transcription multipart
+  text part but `model` — PII there blocks/redacts exactly
+  like message text, with zero upstream contact on block.
+  The invalid-model 400 classifier matches on token
+  boundaries: `invalid_model_parameter` / "unknown model
+  parameter" stay client errors, while "model `x` does not
+  exist", "model x not found", "unsupported model", "model
+  is not supported", and "deployment not found" now fail
+  over. An unpriced success no longer emits a fabricated
+  `cost-micros: 0` header (unknown cost omits it; a cache
+  hit's true zero stays), and `/api/status` `daily_budget`
+  gains `unknown_spend_rows_today` so spend reads as a floor
+  while unknown-cost rows exist. Client-error failover
+  counts ignore capability-demoted candidates that stood
+  behind the terminal candidate and were never reached
+  (parity with the success path), and explanation truncation
+  drops early blocked entries first, never the served/
+  terminal attempt. Accepted non-OpenAI `tool_choice`
+  spellings normalize toward the chat shape (`any` →
+  `required`, `{type: auto}` → `"auto"`, flat named/allowed
+  nest) instead of forwarding verbatim, and `allowed_tools`
+  entry types plus named-choice kinds must match the
+  declared tool. Dashboard: the cached badge renders on
+  cache hits, the per-api-key caps strip renders from
+  `/api/status`, and unknown-cost rows label the budget
+  spend a floor.
+
 - **Cache-aware session affinity** (wave 33 batch A, opt-in
   `[strategy.affinity]`, default off): a session is pinned to
   the concrete model that last served it and that model is

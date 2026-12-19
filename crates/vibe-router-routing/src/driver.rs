@@ -46,10 +46,12 @@ pub struct Routed {
 }
 
 /// Cap on explained attempt entries per route. Longer trails
-/// (64-member chains, repeated blocked wait passes) keep the
-/// first entries and set [`RouteExplanation::truncated`]; the
-/// counts (`chain_len`, `fell_back_past`, `failovers`) stay
-/// exact regardless.
+/// (64-member chains, repeated blocked wait passes) evict the
+/// earliest non-contacted entries (then earliest generally)
+/// and set [`RouteExplanation::truncated`] — the terminal
+/// served/client-error entry is never the one dropped (wave
+/// 33 audit L2); the counts (`chain_len`, `fell_back_past`,
+/// `failovers`) stay exact regardless.
 pub const MAX_EXPLAINED_ATTEMPTS: usize = 32;
 
 /// Why one candidate did or did not serve, as a stable code.
@@ -218,7 +220,8 @@ impl RouteExplanation {
     fn push(&mut self, entry: AttemptExplanation) {
         if self.attempts.len() >= MAX_EXPLAINED_ATTEMPTS {
             self.truncated = true;
-            return;
+            let pos = self.attempts.iter().position(|a| !a.contacted).unwrap_or(0);
+            self.attempts.remove(pos);
         }
         self.attempts.push(entry);
     }
@@ -1394,11 +1397,21 @@ where
                     // see the same bad request, so do not punish them for it.
                     Err(f) if matches!(f.err, RouterError::Upstream { .. }) => {
                         explain_push!(*f.explanation);
+                        // Parity with the success path (wave 33
+                        // audit M3): only demoted/budget-skipped
+                        // candidates that stood *ahead* of the
+                        // terminal candidate were passed over;
+                        // one behind it was never reached.
                         let passed: std::collections::HashSet<&str> = passed_over
                             .iter()
                             .chain(blocked_ever.iter())
                             .map(String::as_str)
-                            .chain(pre_skipped.iter().map(|(_, m)| m.as_str()))
+                            .chain(
+                                pre_skipped
+                                    .iter()
+                                    .filter(|(index, _)| *index < cand.index)
+                                    .map(|(_, m)| m.as_str()),
+                            )
                             .chain(std::iter::once(cand.model.as_str()))
                             .collect();
                         if let Some(e) = explain.as_mut() {
@@ -1543,11 +1556,29 @@ where
         // budget-skipped), minus the terminal one. Exact even
         // when the attempt trail truncated at its cap.
         {
+            // Same parity at the terminal verdict: a demoted /
+            // budget-skipped candidate behind every candidate
+            // that was attempted or blocked (attempt cap,
+            // deadline) was never passed over.
+            let furthest = candidates
+                .iter()
+                .filter(|c| {
+                    attempted.contains(&c.model)
+                        || blocked_ever.contains(&c.model)
+                        || passed_over.contains(&c.model)
+                })
+                .map(|c| c.index)
+                .max();
             let passed: std::collections::HashSet<&str> = passed_over
                 .iter()
                 .chain(blocked_ever.iter())
                 .map(String::as_str)
-                .chain(pre_skipped.iter().map(|(_, m)| m.as_str()))
+                .chain(
+                    pre_skipped
+                        .iter()
+                        .filter(|(index, _)| furthest.is_some_and(|f| *index < f))
+                        .map(|(_, m)| m.as_str()),
+                )
                 .collect();
             if let Some(e) = explain.as_mut() {
                 e.failovers = passed.len().saturating_sub(1);

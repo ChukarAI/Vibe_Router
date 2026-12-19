@@ -85,8 +85,12 @@ pub trait StorageBackend: Send + Sync {
     /// [`Self::get_usage_metrics`], [`Self::get_cost_breakdown`],
     /// [`Self::get_model_usage_aggregates`]) and is counted/logged
     /// by the backend. A zero-token row costs 0 and is never
-    /// "unpriced" — nothing was consumed.
-    async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64>;
+    /// "unpriced" — nothing was consumed. Returns the priced
+    /// cost, or `None` when the row is unpriced (tokens
+    /// consumed, no rate anywhere): unknown cost is never
+    /// reported as a fabricated $0 (wave 33 audit M2), while a
+    /// cache hit's true zero stays `Some(0)`.
+    async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<Option<u64>>;
 
     /// Aggregate metrics over all recorded history. Sums
     /// saturate at `i64::MAX` on absurd/corrupt rows instead of

@@ -28,10 +28,10 @@ use crate::anthropic::{
     reasoning_text, MAX_TOOL_CALLS_PER_STREAM, MAX_TOOL_ID_BYTES, MAX_TOOL_NAME_BYTES,
 };
 use crate::common::{
-    content_text, declared_tool_names, effort_to_budget, explicit_reasoning_effort,
-    history_tool_input, now_unix_seconds, openai_chunk, openai_error_payload, openai_usage_chunk,
-    parse_data_uri, reject_inexpressible, stop_sequences, synthesized_id,
-    validate_canonical_tool_choice,
+    allowed_tools_parts, content_text, declared_tool_names, effort_to_budget,
+    explicit_reasoning_effort, history_tool_input, now_unix_seconds, openai_chunk,
+    openai_error_payload, openai_usage_chunk, parse_data_uri, reject_inexpressible, stop_sequences,
+    synthesized_id, tool_choice_entry_name, validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to a Gemini
@@ -593,17 +593,11 @@ fn tool_config(
     }
     match choice.get("type").and_then(Value::as_str).unwrap_or("") {
         "function" | "custom" | "tool" => {
-            let name = choice
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .or_else(|| choice.get("name").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    "named `tool_choice` without a function name cannot be expressed \
+            let name = tool_choice_entry_name(choice).ok_or_else(|| {
+                "named `tool_choice` without a function name cannot be expressed \
                      in Gemini shape"
-                        .to_string()
-                })?;
+                    .to_string()
+            })?;
             if !has_tools || !declared.iter().any(|n| n == name) {
                 return Err(format!(
                     "`tool_choice` names undeclared tool `{name}`; a named choice \
@@ -624,23 +618,16 @@ fn tool_config(
             }
         }
         "allowed_tools" => {
-            let mode = match choice.get("mode").and_then(Value::as_str).unwrap_or("auto") {
+            let (mode_value, entries) = allowed_tools_parts(choice).unwrap_or((None, None));
+            let mode = match mode_value.and_then(Value::as_str).unwrap_or("auto") {
                 "required" => "ANY",
                 _ => "AUTO",
             };
-            let allowed: Vec<String> = choice
-                .get("tools")
-                .and_then(Value::as_array)
+            let allowed: Vec<String> = entries
                 .map(|tools| {
                     tools
                         .iter()
-                        .filter_map(|tool| {
-                            tool.get("function")
-                                .and_then(|f| f.get("name"))
-                                .and_then(Value::as_str)
-                                .or_else(|| tool.get("name").and_then(Value::as_str))
-                                .map(str::to_string)
-                        })
+                        .filter_map(|tool| tool_choice_entry_name(tool).map(str::to_string))
                         .collect()
                 })
                 .unwrap_or_default();

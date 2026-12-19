@@ -127,9 +127,19 @@ pub fn openai_to_ollama_request_with_client_options(
                 ));
             }
         },
-        Some(_) => {
-            return Err("named `tool_choice` cannot be expressed in Ollama shape".to_string());
-        }
+        Some(choice) => match choice.get("type").and_then(Value::as_str) {
+            // Object spellings of the string choices: auto/none
+            // are expressible, required is not.
+            Some("auto" | "none") => {}
+            Some("required" | "any") => {
+                return Err(
+                    "`tool_choice: required` cannot be expressed in Ollama shape".to_string(),
+                );
+            }
+            _ => {
+                return Err("named `tool_choice` cannot be expressed in Ollama shape".to_string());
+            }
+        },
     }
     if has_tools {
         req["tools"] = tools.unwrap();

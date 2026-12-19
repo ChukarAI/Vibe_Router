@@ -149,6 +149,16 @@ impl ConfigClassifier {
 /// transport extracted one). Deliberately phrase-shaped, not
 /// keyword-shaped: "invalid model parameter" or "model field is
 /// required" are client errors and must not match.
+///
+/// Matching is token-bounded (wave 33 audit M1): a phrase that
+/// merely *prefixes* a longer token — code
+/// `invalid_model_parameter`, wording "unknown model
+/// parameter" — is a client parameter error, not a gone model,
+/// so a match needs a non-word boundary after it and must not
+/// be followed by a parameter-shaped word. The named form
+/// ("model `x` does not exist", "model x not found") matches
+/// with the model name between `model` and the gone wording
+/// (wave 33 audit L1).
 fn is_invalid_model_wording(lower: &str) -> bool {
     const PHRASES: &[&str] = &[
         "invalid model or alias",
@@ -158,13 +168,19 @@ fn is_invalid_model_wording(lower: &str) -> bool {
         "invalid model id",
         "invalid model name",
         "unknown model",
+        "unsupported model",
         "model not found",
         "no such model",
         "model does not exist",
         "model doesn't exist",
+        "model is not supported",
+        "model not supported",
         "invalid alias",
         "unknown alias",
         "alias not found",
+        "deployment not found",
+        "unknown deployment",
+        "invalid deployment",
         // Machine codes (error.code, appended by the driver).
         "invalid_model",
         "unknown_model",
@@ -172,7 +188,115 @@ fn is_invalid_model_wording(lower: &str) -> bool {
         "invalid_alias",
         "unknown_alias",
     ];
-    PHRASES.iter().any(|phrase| lower.contains(phrase))
+    PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower)
+}
+
+/// Words that turn a model phrase into a parameter error:
+/// "unknown model parameter", "unsupported model field", …
+const PARAMETER_WORDS: &[&str] = &["parameter", "param", "field", "property", "option"];
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `phrase` occurs in `lower` at a token boundary: no word byte
+/// directly before it, none directly after a word-final phrase
+/// (`invalid_model` inside `invalid_model_parameter` fails),
+/// and the following word is not parameter-shaped ("unknown
+/// model parameter" fails; "unknown model: x" passes).
+fn bounded_phrase(lower: &str, phrase: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(phrase) {
+        let start = from + pos;
+        let end = start + phrase.len();
+        let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after_ok = phrase.bytes().last().is_none_or(|b| !is_word_byte(b))
+            || end == bytes.len()
+            || !is_word_byte(bytes[end]);
+        if before_ok && after_ok && !followed_by_parameter_word(&lower[end..]) {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// The next word in `rest` (skipping separators) is
+/// parameter-shaped. A separator that ends the clause
+/// (`:`, `,`, quote, …) means the phrase stood alone.
+fn followed_by_parameter_word(rest: &str) -> bool {
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    // Only a plain space-separated continuation can qualify the
+    // phrase ("model parameter"); punctuation ends it.
+    if trimmed.len() == rest.len() {
+        return false;
+    }
+    let rest = trimmed;
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    PARAMETER_WORDS.contains(&word.as_str())
+}
+
+/// "model `x` does not exist" / "model x not found" / "model x
+/// is not supported": `model`, one name token (optionally
+/// quoted), then gone wording. A parameter-shaped name token
+/// ("model parameter is not supported") is a client error.
+fn named_model_gone(lower: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "does not exist",
+        "doesn't exist",
+        "was not found",
+        "not found",
+        "is not supported",
+        "not supported",
+        "is unsupported",
+    ];
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find("model") {
+        let start = from + pos;
+        let after = start + "model".len();
+        from = start + 1;
+        if start > 0 && is_word_byte(bytes[start - 1]) {
+            continue;
+        }
+        // Exactly "model" then a space: "models x not found"
+        // and "model: x" are other shapes (the phrase list
+        // covers the colon forms that name a gone model).
+        let Some(rest) = lower[after..].strip_prefix(' ') else {
+            continue;
+        };
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let rest = rest.strip_prefix(['`', '\'', '"']).unwrap_or(rest);
+        let name_len = rest
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':'))
+            })
+            .unwrap_or(rest.len());
+        let name = &rest[..name_len];
+        if name.is_empty() || PARAMETER_WORDS.contains(&name) {
+            continue;
+        }
+        let rest = rest[name_len..]
+            .strip_prefix(['`', '\'', '"'])
+            .unwrap_or(&rest[name_len..]);
+        let Some(rest) = rest.strip_prefix(' ') else {
+            continue;
+        };
+        let rest = rest.trim_start_matches([' ', '\t']);
+        if SUFFIXES.iter().any(|suffix| {
+            rest.strip_prefix(suffix).is_some_and(|tail| {
+                tail.bytes().next().is_none_or(|b| !is_word_byte(b))
+                    && !followed_by_parameter_word(tail)
+            })
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 impl ErrorClassifier for ConfigClassifier {
@@ -460,6 +584,13 @@ mod tests {
             "request failed (code: model_not_found)",
             "request failed (code: invalid_model)",
             "unknown alias: daily-free",
+            // Wave 33 audit L1: quoted/named model + gone wording.
+            "The model `foo/bar` does not exist",
+            "model foo/bar not found",
+            "unsupported model: foo/bar",
+            "model is not supported",
+            "model foo/bar is not supported",
+            "deployment not found: foo",
         ] {
             let o = c.classify(400, body, 0);
             assert_eq!(o.status(), 400, "{body}");
@@ -471,6 +602,14 @@ mod tests {
         for body in [
             "invalid parameter: temperature",
             "invalid model parameter: max_tokens must be positive",
+            // Wave 33 audit M1: code/wording that merely contains
+            // an invalid-model phrase as a prefix is a client
+            // parameter error, not a gone model.
+            "request failed (code: invalid_model_parameter)",
+            "request failed (code: unknown_model_parameter)",
+            "unknown model parameter: temperature",
+            "unsupported model parameter: temperature",
+            "model parameter is not supported",
             "model field is required",
             "context length exceeded",
             "bad params",

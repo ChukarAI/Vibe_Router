@@ -9,6 +9,8 @@
 use serde_json::Value;
 use vibe_router_core::WireFormat;
 
+use crate::common::normalize_tool_choice_for_openai;
+
 /// Translate a client request body toward the provider.
 ///
 /// Identity while both sides are OpenAI. Also the place where
@@ -32,6 +34,10 @@ pub fn translate_request(
     }
     surface_tool_errors(&mut body);
     strip_canonical_extensions(&mut body);
+    // Accepted non-OpenAI `tool_choice` spellings (`any`,
+    // `{type: auto}`, flat named/allowed) normalize to the
+    // chat shape instead of forwarding verbatim (wave 33 M4).
+    normalize_tool_choice_for_openai(&mut body);
     body
 }
 
@@ -156,6 +162,117 @@ mod tests {
             serde_json::json!({"model": "gpt", "messages": [{"role": "user", "content": "x"}]});
         let out = translate_request(WireFormat::OpenAi, WireFormat::OpenAi, body.clone(), false);
         assert_eq!(out, body);
+    }
+
+    #[test]
+    fn identity_normalizes_tool_choice_spellings() {
+        // Wave 33 audit M4: validation accepts Anthropic /
+        // Responses spellings (`any`, `{type: auto}`, flat named,
+        // flat allowed_tools) but the OpenAI identity forwarded
+        // them verbatim — invalid on an OpenAI-shaped upstream.
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "f"}},
+            {"type": "custom", "custom": {"name": "c"}}
+        ]);
+        let run = |choice: Value| {
+            let body = serde_json::json!({
+                "model": "gpt", "messages": [], "tools": tools, "tool_choice": choice
+            });
+            translate_request(WireFormat::OpenAi, WireFormat::OpenAi, body, false)
+        };
+        assert_eq!(run(serde_json::json!("any"))["tool_choice"], "required");
+        assert_eq!(
+            run(serde_json::json!({"type": "auto"}))["tool_choice"],
+            "auto"
+        );
+        assert_eq!(
+            run(serde_json::json!({"type": "none"}))["tool_choice"],
+            "none"
+        );
+        assert_eq!(
+            run(serde_json::json!({"type": "any"}))["tool_choice"],
+            "required"
+        );
+        // disable_parallel_tool_use maps to parallel_tool_calls.
+        let out = run(serde_json::json!({"type": "auto", "disable_parallel_tool_use": true}));
+        assert_eq!(out["tool_choice"], "auto");
+        assert_eq!(out["parallel_tool_calls"], false);
+        // Flat named spellings nest under their kind.
+        assert_eq!(
+            run(serde_json::json!({"type": "function", "name": "f"}))["tool_choice"],
+            serde_json::json!({"type": "function", "function": {"name": "f"}})
+        );
+        assert_eq!(
+            run(serde_json::json!({"type": "tool", "name": "f"}))["tool_choice"],
+            serde_json::json!({"type": "function", "function": {"name": "f"}})
+        );
+        assert_eq!(
+            run(serde_json::json!({"type": "custom", "name": "c"}))["tool_choice"],
+            serde_json::json!({"type": "custom", "custom": {"name": "c"}})
+        );
+        // Flat allowed_tools nests into the chat shape, entries
+        // nested under their kind.
+        assert_eq!(
+            run(
+                serde_json::json!({"type": "allowed_tools", "mode": "required",
+                "tools": [{"type": "function", "name": "f"},
+                          {"type": "custom", "name": "c"}]})
+            )["tool_choice"],
+            serde_json::json!({"type": "allowed_tools", "allowed_tools": {
+                "mode": "required",
+                "tools": [{"type": "function", "function": {"name": "f"}},
+                          {"type": "custom", "custom": {"name": "c"}}]}})
+        );
+        // Already OpenAI-shaped choices pass through untouched.
+        let shaped = serde_json::json!({"type": "allowed_tools", "allowed_tools": {
+            "mode": "auto", "tools": [{"type": "function", "function": {"name": "f"}}]}});
+        assert_eq!(run(shaped.clone())["tool_choice"], shaped);
+    }
+
+    #[test]
+    fn tool_choice_entry_type_and_named_kind_are_validated() {
+        // Wave 33 audit M4: an allowed_tools entry with a bogus
+        // or mismatched type, and a named choice whose kind
+        // does not match the declared tool, were accepted and
+        // forwarded verbatim.
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "f"}},
+            {"type": "custom", "custom": {"name": "c"}},
+            {"type": "web_search_preview", "name": "web"}
+        ]);
+        let validate = |choice: Value| {
+            crate::common::validate_canonical_tool_choice(&serde_json::json!({
+                "tools": tools, "tool_choice": choice
+            }))
+        };
+        for bad in [
+            serde_json::json!({"type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "banana", "name": "f"}]}),
+            serde_json::json!({"type": "allowed_tools", "mode": "auto",
+                "tools": [{"name": "f"}]}),
+            serde_json::json!({"type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "custom", "name": "f"}]}),
+            serde_json::json!({"type": "allowed_tools", "mode": 3,
+                "tools": [{"type": "function", "name": "f"}]}),
+            serde_json::json!({"type": "function", "function": {"name": "c"}}),
+            serde_json::json!({"type": "custom", "custom": {"name": "f"}}),
+            serde_json::json!({"type": "function", "function": {"name": "web"}}),
+        ] {
+            assert!(validate(bad.clone()).is_err(), "rejected: {bad}");
+        }
+        for good in [
+            serde_json::json!({"type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "f"},
+                          {"type": "custom", "name": "c"}]}),
+            serde_json::json!({"type": "allowed_tools", "allowed_tools": {
+                "mode": "required",
+                "tools": [{"type": "function", "function": {"name": "f"}}]}}),
+            serde_json::json!({"type": "function", "function": {"name": "f"}}),
+            serde_json::json!({"type": "custom", "custom": {"name": "c"}}),
+            serde_json::json!({"type": "tool", "name": "f"}),
+        ] {
+            assert!(validate(good.clone()).is_ok(), "accepted: {good}");
+        }
     }
 
     #[test]

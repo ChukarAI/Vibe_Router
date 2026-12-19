@@ -951,6 +951,14 @@ struct BudgetInner {
     /// note may or may not be inside the query total, so the
     /// monotonic max stands for that install.
     note_generation: u64,
+    /// Rows recorded today whose cost is unknown (unpriced, or
+    /// storage failed): the cached spend total is a floor while
+    /// this is nonzero, and the snapshot says so instead of
+    /// presenting the floor as the total (wave 33 audit M2).
+    /// Process-local and day-scoped: rows from before a restart
+    /// are in storage's unpriced count, not here.
+    unknown_spend_day_start: i64,
+    unknown_spend_rows: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1015,6 +1023,10 @@ pub struct DailyBudgetSnapshot {
     pub reset_in_ms: u64,
     /// Age of the cached spend total, when one is reported.
     pub spend_as_of_age_ms: Option<u64>,
+    /// Rows recorded today (this process) whose cost is
+    /// unknown: spend/remaining are a floor/ceiling pair while
+    /// nonzero, never exact.
+    pub unknown_spend_rows_today: u64,
 }
 
 impl DailyBudget {
@@ -1078,6 +1090,23 @@ impl DailyBudget {
         }
     }
 
+    /// Count one recorded row whose cost is unknown (unpriced
+    /// or storage failure) against today, so the snapshot can
+    /// label the cached spend a floor. No cap, no count: the
+    /// gauge only exists under a cap.
+    pub fn note_unknown_spend(&self) {
+        if self.cap_micros.lock().is_none() {
+            return;
+        }
+        let day_start = utc_day_start(now_unix_secs());
+        let mut inner = self.inner.lock();
+        if inner.unknown_spend_day_start != day_start {
+            inner.unknown_spend_day_start = day_start;
+            inner.unknown_spend_rows = 0;
+        }
+        inner.unknown_spend_rows = inner.unknown_spend_rows.saturating_add(1);
+    }
+
     /// Read-only snapshot for dashboards: never refreshes, so a
     /// 5s status poll cannot turn into a storage query (the
     /// request path owns refresh; between requests the cached
@@ -1126,6 +1155,11 @@ impl DailyBudget {
                 now.checked_duration_since(c.refreshed_at)
                     .map_or(0, |d| d.as_millis() as u64)
             }),
+            unknown_spend_rows_today: if inner.unknown_spend_day_start == day_start {
+                inner.unknown_spend_rows
+            } else {
+                0
+            },
         })
     }
 
@@ -2125,23 +2159,30 @@ impl AppState {
 
     /// Record one request exactly once, priced by the storage owner. Returns
     /// the stored cost in micro-dollars for telemetry headers, or
-    /// `None` when storage failed and the cost is unknown — never a
-    /// fabricated $0, which would also undercount the daily budget.
-    /// The priced cost is folded into the daily-budget cache so the
-    /// gate sees this spend on the next request, not at the next
-    /// refresh.
+    /// `None` when the cost is unknown — unpriced (tokens consumed,
+    /// no rate) or storage failed — never a fabricated $0, which
+    /// would also undercount the daily budget (wave 33 audit M2).
+    /// A cache hit's true zero stays `Some(0)`. The priced cost is
+    /// folded into the daily-budget cache so the gate sees this
+    /// spend on the next request, not at the next refresh; an
+    /// unknown cost counts against the budget gauge's honesty
+    /// label instead.
     pub async fn record_usage(&self, rec: UsageRecord) -> Option<u64> {
         match self.backend.record_usage(&rec).await {
             Ok(cost) => {
-                self.budget.note_spend(cost);
+                match cost {
+                    Some(cost) => self.budget.note_spend(cost),
+                    None => self.budget.note_unknown_spend(),
+                }
                 // Invalidate cached usage totals: the dashboard
                 // must not show a request count that lags a row
                 // already recorded (a cache hit moved the live
                 // cache counter while totals stayed put).
                 self.totals_generation.fetch_add(1, Ordering::Relaxed);
-                Some(cost)
+                cost
             }
             Err(e) => {
+                self.budget.note_unknown_spend();
                 tracing::error!(
                     error = %e,
                     model = %rec.served_model,
@@ -3008,7 +3049,7 @@ mod tests {
             async fn record_usage(
                 &self,
                 _s: &UsageRecord,
-            ) -> vibe_router_storage::BackendResult<u64> {
+            ) -> vibe_router_storage::BackendResult<Option<u64>> {
                 Err(BackendError::Unavailable("down".into()))
             }
             async fn get_usage_metrics(
@@ -4113,13 +4154,13 @@ mod tests {
         async fn delete_proxy(&self, _id: &str) -> BackendResult<bool> {
             unimplemented!()
         }
-        async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<u64> {
+        async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<Option<u64>> {
             self.record_entered.store(true, Ordering::Relaxed);
             while !self.record_released.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             self.recorded.lock().push(stat.clone());
-            Ok(0)
+            Ok(Some(0))
         }
         async fn get_usage_metrics(
             &self,

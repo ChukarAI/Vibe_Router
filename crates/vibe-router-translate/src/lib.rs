@@ -107,7 +107,7 @@ pub use gemini_upstream::{
     gemini_to_openai_response, openai_to_gemini_request, GeminiToOpenAiStream,
 };
 pub use guardrails::{
-    apply_guardrails, apply_guardrails_fields, apply_guardrails_text, GuardrailKind,
+    apply_guardrails, apply_guardrails_side, apply_guardrails_text, GuardrailKind,
     GuardrailsConfig, GuardrailsStats, InjectionAction, PiiAction,
 };
 pub use ndjson::{NdjsonDecoder, NdjsonFailure};

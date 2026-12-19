@@ -2952,6 +2952,56 @@ async fn explanation_all_fail_and_client_error() {
 }
 
 #[tokio::test]
+async fn explanation_client_error_failovers_ignore_unreached_demoted() {
+    // Wave 33 audit M3: the client-error path counted every
+    // capability-demoted candidate as passed over, including
+    // ones standing *behind* the terminal candidate that were
+    // never reached — the success path only counts demoted
+    // candidates ahead of the server. Parity: index < terminal.
+    let build = |members: &[&str], demoted: &str, failing: &str| {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            members.iter().map(|m| m.to_string()).collect(),
+        );
+        let mut metadata = HashMap::new();
+        metadata.insert(demoted.to_string(), (Some(false), None, None));
+        let mut scripts = HashMap::new();
+        for m in members {
+            let upstream = m.split_once('/').unwrap().1;
+            let script = if *m == failing {
+                Script::Json(400, err_body("bad"))
+            } else {
+                Script::Json(200, ok_body(upstream))
+            };
+            scripts.insert(upstream.to_string(), vec![script]);
+        }
+        Router::new(
+            Arc::new(MapRegistry::new(chains).with_metadata(metadata)),
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            Arc::new(ScriptedUpstream::new(scripts)),
+            quick_policy(),
+        )
+    };
+
+    // Capable a/x (index 0) client-errors; demoted b/y stood
+    // behind it (index 1) and was never reached: 0 failovers.
+    let r = build(&["a/x", "b/y"], "b/y", "a/x");
+    let (routed, e) = explained(&r, tools_body()).await;
+    assert_eq!(routed.unwrap_err().status(), 400);
+    assert_eq!(e.failovers, 0, "unreached demoted candidate not counted");
+
+    // Demoted a/x (index 0) stood ahead of capable b/y
+    // (index 1), which client-errors: the demotion was a real
+    // pass-over, exactly like the success path counts it.
+    let r = build(&["a/x", "b/y"], "a/x", "b/y");
+    let (routed, e) = explained(&r, tools_body()).await;
+    assert_eq!(routed.unwrap_err().status(), 400);
+    assert_eq!(e.failovers, 1, "demoted ahead of terminal counted");
+}
+
+#[tokio::test]
 async fn explanation_retries_count_sends() {
     let mut chains = HashMap::new();
     chains.insert("chain".to_string(), vec!["a/x".to_string()]);

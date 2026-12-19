@@ -875,16 +875,17 @@ fn apply_guardrails_config(
     Some(stats)
 }
 
-/// Side-endpoint guardrails (wave 32 audit M1): PII only,
-/// over exactly the text each operation sends upstream —
-/// embeddings/moderations `input`, rerank `query` +
-/// `documents`, speech `input` + `instructions`, images
-/// `prompt`, transcription multipart `prompt` parts. The
-/// injection scanner never runs here: side inputs are data
-/// to embed/rank/speak/draw/classify, and a moderations
-/// input carrying an override phrase is the subject matter
-/// being judged — it must reach the classifier. `None` when
-/// guardrails do not apply to this request.
+/// Side-endpoint guardrails (wave 32 audit M1, widened wave
+/// 33 audit H1): PII only, over the whole forwarded body —
+/// `side_route` forwards every field but `_vibe_*`, so
+/// `metadata` and unknown fields are outbound exactly like
+/// each operation's named input — plus every transcription
+/// multipart text part but `model` (an identifier, rewritten
+/// per candidate). The injection scanner never runs here:
+/// side inputs are data to embed/rank/speak/draw/classify,
+/// and a moderations input carrying an override phrase is
+/// the subject matter being judged — it must reach the
+/// classifier. `None` when guardrails do not apply.
 fn apply_side_guardrails(
     state: &AppState,
     body: &mut Value,
@@ -894,23 +895,32 @@ fn apply_side_guardrails(
 ) -> Option<vibe_router_translate::GuardrailsStats> {
     let cfg = cfg?;
     let params = guardrails_params(cfg);
-    let fields: &[&str] = match operation {
-        UpstreamOperation::Embeddings | UpstreamOperation::Moderations => &["input"],
-        UpstreamOperation::Rerank => &["query", "documents"],
-        UpstreamOperation::AudioSpeech => &["input", "instructions"],
-        UpstreamOperation::ImagesGenerations => &["prompt"],
-        UpstreamOperation::Chat | UpstreamOperation::AudioTranscriptions => &[],
-    };
-    let mut stats = vibe_router_translate::apply_guardrails_fields(body, fields, &params);
+    let mut stats = vibe_router_translate::apply_guardrails_side(body, &params);
     if operation == UpstreamOperation::AudioTranscriptions {
         if let Some(parts) = multipart {
             for part in parts.iter_mut() {
-                if part.name != "prompt" || part.filename.is_some() {
+                // The filename rides the disposition header
+                // upstream: scan it as text, never the file
+                // bytes themselves.
+                if let Some(filename) = part.filename.as_mut() {
+                    let part_stats =
+                        vibe_router_translate::apply_guardrails_text(filename, &params);
+                    stats.email += part_stats.email;
+                    stats.phone += part_stats.phone;
+                    stats.credit_card += part_stats.credit_card;
+                    stats.api_key += part_stats.api_key;
+                    stats.iban += part_stats.iban;
+                    stats.injection += part_stats.injection;
+                    stats.redacted += part_stats.redacted;
+                    stats.blocked |= part_stats.blocked;
                     continue;
                 }
-                // Only UTF-8 prompt text is scannable; a
-                // non-UTF-8 part forwards verbatim (the
-                // upstream owns its decoding).
+                if part.name == "model" {
+                    continue;
+                }
+                // Only UTF-8 text is scannable; a non-UTF-8
+                // part forwards verbatim (the upstream owns
+                // its decoding).
                 let Ok(text) = std::str::from_utf8(&part.data) else {
                     continue;
                 };
@@ -4553,11 +4563,15 @@ fn record_for(
 /// `{"v":1,...}` with codes/statuses/counts only — the driver
 /// never puts a detail string, URL, or credential in it, and
 /// this serializer adds none. Byte-capped at
-/// `MAX_ROUTE_EXPLANATION_BYTES` by popping attempt entries
-/// (marking `truncated`) from the tail; if even the empty
-/// trail exceeds the cap (pathological combo/served names),
-/// the explanation is dropped (`None`) rather than stored
-/// truncated into invalid JSON.
+/// `MAX_ROUTE_EXPLANATION_BYTES` by dropping attempt entries
+/// (marking `truncated`): earliest non-contacted entries
+/// (blocked / skipped / demoted / not-tried) first, then
+/// earliest entries generally — never the terminal attempt,
+/// which is the served or client-error entry the trail exists
+/// to show (wave 33 audit L2; tail-pop dropped it first). If
+/// even the empty trail exceeds the cap (pathological
+/// combo/served names), the explanation is dropped (`None`)
+/// rather than stored truncated into invalid JSON.
 fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> Option<String> {
     let e = explain.as_ref()?;
     let mut attempts: Vec<Value> = e
@@ -4603,8 +4617,89 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
         if text.len() <= vibe_router_storage::MAX_ROUTE_EXPLANATION_BYTES {
             return Some(text);
         }
-        attempts.pop()?;
+        if attempts.is_empty() {
+            return None;
+        }
+        // Drop the earliest non-contacted entry; failing that
+        // the earliest entry — but keep the last (terminal)
+        // attempt while anything else remains.
+        let droppable = attempts.len().saturating_sub(1);
+        let pos = attempts[..droppable]
+            .iter()
+            .position(|a| a.get("contacted").and_then(Value::as_bool) != Some(true))
+            .unwrap_or(0);
+        attempts.remove(pos);
         truncated = true;
+    }
+}
+
+#[cfg(test)]
+mod explanation_truncation_tests {
+    use super::*;
+    use vibe_router_routing::{AttemptExplanation, AttemptOutcomeCode, RouteExplanation};
+
+    fn attempt(candidate: String, outcome: AttemptOutcomeCode) -> AttemptExplanation {
+        AttemptExplanation {
+            candidate,
+            provider: None,
+            model: None,
+            index: 0,
+            outcome,
+            status: None,
+            contacted: outcome == AttemptOutcomeCode::Served,
+            verdict: None,
+            cooldown_ms: None,
+            blocked_for_ms: None,
+            sends: 0,
+        }
+    }
+
+    #[test]
+    fn truncation_keeps_served_attempt_drops_early_blocked_first() {
+        // Wave 33 audit L2: tail-pop truncation dropped the
+        // served (last) attempt first — the one entry the trail
+        // exists to show. Early blocked entries go first, then
+        // early entries generally; the terminal attempt stays.
+        let long = "x".repeat(600);
+        let mut attempts: Vec<AttemptExplanation> = (0..20)
+            .map(|i| {
+                attempt(
+                    format!("blocked-{i}-{long}"),
+                    AttemptOutcomeCode::BlockedCooldown,
+                )
+            })
+            .collect();
+        attempts.push(attempt(
+            format!("failed-{long}"),
+            AttemptOutcomeCode::Failed,
+        ));
+        attempts.push(attempt("winner/model".into(), AttemptOutcomeCode::Served));
+        let explain = Some(RouteExplanation {
+            combo: Some("chain".into()),
+            chain_len: 22,
+            served: Some("winner/model".into()),
+            fell_back_past: Some(21),
+            failovers: 21,
+            attempts,
+            affinity: None,
+            truncated: false,
+        });
+        let text = explanation_json(&explain).expect("explanation fits after truncation");
+        assert!(text.len() <= vibe_router_storage::MAX_ROUTE_EXPLANATION_BYTES);
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["truncated"], true);
+        let kept = value["attempts"].as_array().unwrap();
+        assert_eq!(
+            kept.last().unwrap()["candidate"],
+            "winner/model",
+            "served attempt survives truncation: {kept:?}"
+        );
+        assert_eq!(kept.last().unwrap()["outcome"], "served");
+        // The contacted failure is kept ahead of blocked filler.
+        assert!(
+            kept.iter().any(|a| a["outcome"] == "failed"),
+            "failed attempt kept: {kept:?}"
+        );
     }
 }
 
@@ -5450,6 +5545,9 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "remaining_micros": b.remaining_micros,
             "reset_in_ms": b.reset_in_ms,
             "spend_as_of_age_ms": b.spend_as_of_age_ms,
+            // Unknown-cost rows today (this process): spend is
+            // a floor while nonzero, never presented exact.
+            "unknown_spend_rows_today": b.unknown_spend_rows_today,
         })),
         // Authentication failures across every surface since
         // process start: credential probing must not be silent.
@@ -8923,7 +9021,7 @@ mod storage_error_tests {
         async fn delete_proxy(&self, _id: &str) -> BackendResult<bool> {
             backend_err()
         }
-        async fn record_usage(&self, _s: &UsageRecord) -> BackendResult<u64> {
+        async fn record_usage(&self, _s: &UsageRecord) -> BackendResult<Option<u64>> {
             backend_err()
         }
         async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
@@ -9223,7 +9321,10 @@ mod batch3_tests {
             cache_creation_input_tokens: 100,
             ..Default::default()
         };
-        assert!(state.record_usage(rec).await.is_some());
+        // Unpriced (no rate for paid/m): cost unknown (`None`,
+        // wave 33 audit M2), but the row is still recorded —
+        // the totals/recent/status asserts below prove it.
+        assert!(state.record_usage(rec).await.is_none());
 
         let totals = body_json(api_usage_totals(State(state.clone())).await).await;
         assert_eq!(totals["prompt_tokens"], 1_000, "{totals}");

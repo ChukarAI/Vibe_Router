@@ -407,6 +407,20 @@ mod tests {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
         assert!(html.contains("id=\"provider-note\""));
+        // Wave 33 audit L5: the cached badge renders on cache
+        // hits (no failovers, no route trail), the per-api-key
+        // status strip renders, and unknown-cost rows label
+        // the budget spend a floor.
+        for needle in [
+            "r.failovers > 0 || route || r.cached",
+            "renderPerApiKey",
+            "statusData.per_api_key",
+            "unknown_spend_rows_today",
+            "spend is a floor, not exact",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(html.contains("id=\"per-api-key-strip\""));
 
         let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
         assert!(

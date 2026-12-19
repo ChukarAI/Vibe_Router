@@ -23,8 +23,9 @@ use crate::anthropic::{
     MAX_TOOL_NAME_BYTES,
 };
 use crate::common::{
-    base64_decode, copy_cache_control, effort_to_budget, history_tool_input, is_server_tool_block,
-    reject_inexpressible, server_tool_placeholder, validate_canonical_tool_choice,
+    allowed_tools_parts, base64_decode, copy_cache_control, effort_to_budget, history_tool_input,
+    is_server_tool_block, reject_inexpressible, server_tool_placeholder, tool_choice_entry_name,
+    validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to an Anthropic Messages request.
@@ -938,26 +939,16 @@ fn document_block_from_file_part(part: &Value) -> Result<Value, String> {
     Ok(block)
 }
 
-/// Names in an `allowed_tools` choice, if that is the choice.
+/// Names in an `allowed_tools` choice, if that is the choice
+/// (either spelling — see `allowed_tools_parts`).
 fn allowed_tool_names(choice: Option<&Value>) -> Option<Vec<String>> {
-    let choice = choice?;
-    if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
-        return None;
-    }
+    let (_, entries) = allowed_tools_parts(choice?)?;
     Some(
-        choice
-            .get("tools")
-            .and_then(Value::as_array)
+        entries
             .map(|tools| {
                 tools
                     .iter()
-                    .filter_map(|tool| {
-                        tool.get("function")
-                            .and_then(|f| f.get("name"))
-                            .and_then(Value::as_str)
-                            .or_else(|| tool.get("name").and_then(Value::as_str))
-                            .map(str::to_string)
-                    })
+                    .filter_map(|tool| tool_choice_entry_name(tool).map(str::to_string))
                     .collect()
             })
             .unwrap_or_default(),
@@ -975,11 +966,7 @@ fn openai_tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
     }
     match choice.get("type").and_then(Value::as_str) {
         Some("function" | "custom" | "tool") => {
-            let name = choice
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .or_else(|| choice.get("name").and_then(Value::as_str))?;
+            let name = tool_choice_entry_name(choice)?;
             Some(json!({"type": "tool", "name": name}))
         }
         Some("auto") => Some(json!({"type": "auto"})),
@@ -987,10 +974,15 @@ fn openai_tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
         Some("none") => Some(json!({"type": "none"})),
         // The tool list was filtered to the allowed set; the
         // mode is the choice.
-        Some("allowed_tools") => match choice.get("mode").and_then(Value::as_str) {
-            Some("required") => Some(json!({"type": "any"})),
-            _ => Some(json!({"type": "auto"})),
-        },
+        Some("allowed_tools") => {
+            match allowed_tools_parts(choice)
+                .and_then(|(mode, _)| mode)
+                .and_then(Value::as_str)
+            {
+                Some("required") => Some(json!({"type": "any"})),
+                _ => Some(json!({"type": "auto"})),
+            }
+        }
         _ => None,
     }
 }

@@ -256,53 +256,115 @@ pub(crate) fn merge_name_fragment(accumulated: &str, fragment: &str, id_resent: 
     merge_identity_fragment(accumulated, fragment)
 }
 
-/// Declared tool names in a canonical body: function tools,
-/// verbatim Anthropic tools, named non-function tools, and legacy
-/// `functions` definitions.
-pub(crate) fn declared_tool_names(openai: &Value) -> Vec<String> {
-    let mut names = Vec::new();
+/// Declared tools in a canonical body as `(name, kind)`:
+/// function tools, custom tools, verbatim Anthropic tools
+/// (kind `tool`), named non-function tools (their stated
+/// type), and legacy `functions` definitions.
+pub(crate) fn declared_tools(openai: &Value) -> Vec<(String, String)> {
+    let mut declared = Vec::new();
     if let Some(tools) = openai.get("tools").and_then(Value::as_array) {
         for tool in tools {
+            let verbatim = tool.get("_vibe_anthropic_tool");
             let name = tool
                 .get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
                 .or_else(|| {
-                    tool.get("_vibe_anthropic_tool")
-                        .and_then(|t| t.get("name"))
+                    tool.get("custom")
+                        .and_then(|c| c.get("name"))
                         .and_then(Value::as_str)
                 })
+                .or_else(|| verbatim.and_then(|t| t.get("name")).and_then(Value::as_str))
                 .or_else(|| tool.get("name").and_then(Value::as_str))
                 .unwrap_or_default();
-            if !name.is_empty() {
-                names.push(name.to_string());
+            if name.is_empty() {
+                continue;
             }
+            let kind = if verbatim.is_some() && tool.get("function").is_none() {
+                "tool"
+            } else {
+                tool.get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("function")
+            };
+            declared.push((name.to_string(), kind.to_string()));
         }
     }
     if let Some(functions) = openai.get("functions").and_then(Value::as_array) {
         for function in functions {
             if let Some(name) = function.get("name").and_then(Value::as_str) {
                 if !name.is_empty() {
-                    names.push(name.to_string());
+                    declared.push((name.to_string(), "function".to_string()));
                 }
             }
         }
     }
-    names
+    declared
+}
+
+/// Declared tool names in a canonical body (see
+/// [`declared_tools`]).
+pub(crate) fn declared_tool_names(openai: &Value) -> Vec<String> {
+    declared_tools(openai)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The name a named `tool_choice` or an `allowed_tools` entry
+/// carries, in any accepted spelling (nested `function` /
+/// `custom`, or flat `name`).
+pub(crate) fn tool_choice_entry_name(entry: &Value) -> Option<&str> {
+    entry
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            entry
+                .get("custom")
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| entry.get("name").and_then(Value::as_str))
+        .filter(|name| !name.is_empty())
+}
+
+/// `(mode, entries)` of an `allowed_tools` choice in either
+/// spelling: the OpenAI chat shape nests both under
+/// `allowed_tools`; the Responses/canonical shape carries them
+/// flat on the choice. `None` when this is not an
+/// `allowed_tools` choice.
+pub(crate) fn allowed_tools_parts(choice: &Value) -> Option<(Option<&Value>, Option<&Vec<Value>>)> {
+    if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return None;
+    }
+    let holder = choice
+        .get("allowed_tools")
+        .filter(|v| v.is_object())
+        .unwrap_or(choice);
+    Some((
+        holder.get("mode"),
+        holder.get("tools").and_then(Value::as_array),
+    ))
 }
 
 /// Shared `tool_choice` validation for every surface: a
 /// `required`/`any` choice, a named choice, or an
 /// `allowed_tools` list with no (or undeclared) tools is a loud
 /// error, never a silent downgrade to `auto`. `auto`/`none`
-/// without tools are expressible no-ops and pass.
+/// without tools are expressible no-ops and pass. The named
+/// kind must match the declared tool's kind and every
+/// `allowed_tools` entry must state a matching
+/// `function`/`custom` type (wave 33 audit M4): a mismatched
+/// spelling forwarded verbatim is an upstream 400 at best and
+/// a silently different constraint at worst.
 pub fn validate_canonical_tool_choice(openai: &Value) -> Result<(), String> {
     let Some(choice) = openai.get("tool_choice").filter(|v| !v.is_null()) else {
         return Ok(());
     };
-    let names = declared_tool_names(openai);
+    let declared = declared_tools(openai);
     let require_tools = |what: &str| -> Result<(), String> {
-        if names.is_empty() {
+        if declared.is_empty() {
             Err(format!(
                 "`tool_choice: {what}` without declared tools cannot be honoured; \
                  declare `tools` or use `tool_choice: auto`"
@@ -322,50 +384,89 @@ pub fn validate_canonical_tool_choice(openai: &Value) -> Result<(), String> {
         return Err("`tool_choice` must be a string or an object with a `type`".to_string());
     };
     match kind {
-        "auto" | "none" => Ok(()),
-        "required" | "any" => require_tools(kind),
-        "function" | "custom" | "tool" => {
-            let name = choice
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .or_else(|| choice.get("name").and_then(Value::as_str))
-                .unwrap_or_default();
-            if name.is_empty() {
-                return Err("named `tool_choice` without a function name".to_string());
+        "auto" | "none" | "required" | "any" => {
+            // Object spellings of the string choices: only
+            // Anthropic's `disable_parallel_tool_use` may ride
+            // along (it normalizes to `parallel_tool_calls`);
+            // anything else would be dropped silently by
+            // normalization, so refuse it loudly.
+            if let Some(obj) = choice.as_object() {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "type" | "disable_parallel_tool_use") {
+                        return Err(format!(
+                            "`tool_choice.{key}` is not supported on a `{kind}` choice"
+                        ));
+                    }
+                }
             }
-            if names.iter().any(|n| n == name) {
+            if let Some(disable) = choice.get("disable_parallel_tool_use") {
+                if !disable.is_boolean() {
+                    return Err(
+                        "`tool_choice.disable_parallel_tool_use` must be a boolean".to_string()
+                    );
+                }
+            }
+            match kind {
+                "auto" | "none" => Ok(()),
+                _ => require_tools(kind),
+            }
+        }
+        "function" | "custom" | "tool" => {
+            let Some(name) = tool_choice_entry_name(choice) else {
+                return Err("named `tool_choice` without a function name".to_string());
+            };
+            let Some((_, declared_kind)) = declared.iter().find(|(n, _)| n == name) else {
+                return Err(format!(
+                    "`tool_choice` names undeclared tool `{name}`; \
+                     a named choice is never silently downgraded to `auto`"
+                ));
+            };
+            // `tool` is Anthropic's spelling and may name a
+            // function, custom, or verbatim Anthropic tool; the
+            // OpenAI kinds must match the declaration exactly
+            // (a `function` choice naming a custom or
+            // non-function tool is inexpressible as sent).
+            let kind_ok = match kind {
+                "tool" => matches!(declared_kind.as_str(), "function" | "custom" | "tool"),
+                _ => declared_kind == kind,
+            };
+            if kind_ok {
                 Ok(())
             } else {
                 Err(format!(
-                    "`tool_choice` names undeclared tool `{name}`; \
-                     a named choice is never silently downgraded to `auto`"
+                    "`tool_choice` of type `{kind}` names tool `{name}` declared as \
+                     `{declared_kind}`; the kinds must match"
                 ))
             }
         }
         "allowed_tools" => {
-            let mode = choice.get("mode").and_then(Value::as_str).unwrap_or("auto");
-            if !matches!(mode, "auto" | "required") {
-                return Err("`tool_choice.mode` must be \"auto\" or \"required\"".to_string());
+            let (mode, entries) = allowed_tools_parts(choice).unwrap_or((None, None));
+            if let Some(mode) = mode {
+                if !matches!(mode.as_str(), Some("auto" | "required")) {
+                    return Err("`tool_choice.mode` must be \"auto\" or \"required\"".to_string());
+                }
             }
-            let entries = choice
-                .get("tools")
-                .and_then(Value::as_array)
-                .filter(|tools| !tools.is_empty())
-                .ok_or_else(|| {
-                    "`tool_choice: allowed_tools` without named tools cannot be honoured"
-                        .to_string()
-                })?;
+            let entries = entries.filter(|tools| !tools.is_empty()).ok_or_else(|| {
+                "`tool_choice: allowed_tools` without named tools cannot be honoured".to_string()
+            })?;
             for entry in entries {
-                let name = entry
-                    .get("function")
-                    .and_then(|f| f.get("name"))
-                    .and_then(Value::as_str)
-                    .or_else(|| entry.get("name").and_then(Value::as_str))
-                    .unwrap_or_default();
-                if !names.iter().any(|n| n == name) {
+                let entry_kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+                if !matches!(entry_kind, "function" | "custom") {
+                    return Err(format!(
+                        "`tool_choice: allowed_tools` entry type `{entry_kind}` is not \
+                         supported; entries must state `function` or `custom`"
+                    ));
+                }
+                let name = tool_choice_entry_name(entry).unwrap_or_default();
+                let Some((_, declared_kind)) = declared.iter().find(|(n, _)| n == name) else {
                     return Err(format!(
                         "`tool_choice: allowed_tools` names undeclared tool `{name}`"
+                    ));
+                };
+                if declared_kind != entry_kind {
+                    return Err(format!(
+                        "`tool_choice: allowed_tools` entry of type `{entry_kind}` names \
+                         tool `{name}` declared as `{declared_kind}`; the kinds must match"
                     ));
                 }
             }
@@ -373,6 +474,118 @@ pub fn validate_canonical_tool_choice(openai: &Value) -> Result<(), String> {
         }
         other => Err(format!("`tool_choice` of type `{other}` is not supported")),
     }
+}
+
+/// Normalize an accepted `tool_choice` spelling toward the
+/// OpenAI chat shape before the identity forwards it (wave 33
+/// audit M4): `any` → `required`, `{type: auto|none|required}`
+/// → the string (Anthropic's `disable_parallel_tool_use`
+/// becomes `parallel_tool_calls: false`), flat named choices
+/// nest under `function`/`custom` (`tool` resolves through the
+/// declaration), and flat `allowed_tools` nests into the chat
+/// shape with nested entries. Already-shaped choices and
+/// anything validation would refuse pass through untouched —
+/// normalization never invents a constraint.
+pub(crate) fn normalize_tool_choice_for_openai(body: &mut Value) {
+    let Some(choice) = body.get("tool_choice").cloned() else {
+        return;
+    };
+    if choice.is_null() {
+        return;
+    }
+    let declared = declared_tools(body);
+    let mut parallel_off = false;
+    let normalized = normalize_choice(&choice, &declared, &mut parallel_off);
+    if let Some(normalized) = normalized {
+        body["tool_choice"] = normalized;
+    }
+    if parallel_off && body.get("parallel_tool_calls").is_none() {
+        body["parallel_tool_calls"] = json!(false);
+    }
+}
+
+fn normalize_choice(
+    choice: &Value,
+    declared: &[(String, String)],
+    parallel_off: &mut bool,
+) -> Option<Value> {
+    if let Some(kind) = choice.as_str() {
+        return (kind == "any").then(|| json!("required"));
+    }
+    let kind = choice.get("type").and_then(Value::as_str)?;
+    match kind {
+        "auto" | "none" | "required" | "any" => {
+            if choice
+                .get("disable_parallel_tool_use")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                *parallel_off = true;
+            }
+            Some(json!(if kind == "any" { "required" } else { kind }))
+        }
+        "function" | "custom" | "tool" => {
+            let name = tool_choice_entry_name(choice)?;
+            let nested_kind = match kind {
+                "tool" => match declared.iter().find(|(n, _)| n == name) {
+                    Some((_, declared_kind)) if declared_kind == "custom" => "custom",
+                    _ => "function",
+                },
+                other => other,
+            };
+            // Already nested under the right kind: untouched.
+            if kind == nested_kind && choice.get(nested_kind).is_some() {
+                return None;
+            }
+            let mut out = choice.clone();
+            if let Some(obj) = out.as_object_mut() {
+                obj.remove("name");
+                obj.insert("type".to_string(), json!(nested_kind));
+                obj.insert(nested_kind.to_string(), json!({ "name": name }));
+            }
+            Some(out)
+        }
+        "allowed_tools" => {
+            let (mode, entries) = allowed_tools_parts(choice)?;
+            let entries = entries?;
+            let normalized_entries: Vec<Value> =
+                entries.iter().map(normalize_allowed_entry).collect();
+            let mode = mode.and_then(Value::as_str).unwrap_or("auto");
+            let nested = json!({
+                "type": "allowed_tools",
+                "allowed_tools": { "mode": mode, "tools": normalized_entries },
+            });
+            // Preserve any other top-level keys the client sent.
+            let mut out = nested;
+            if let (Some(src), Some(dst)) = (choice.as_object(), out.as_object_mut()) {
+                for (key, value) in src {
+                    if !matches!(key.as_str(), "type" | "mode" | "tools" | "allowed_tools") {
+                        dst.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+            (out != *choice).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+fn normalize_allowed_entry(entry: &Value) -> Value {
+    let Some(kind) = entry.get("type").and_then(Value::as_str) else {
+        return entry.clone();
+    };
+    if !matches!(kind, "function" | "custom") || entry.get(kind).is_some() {
+        return entry.clone();
+    }
+    let Some(name) = tool_choice_entry_name(entry) else {
+        return entry.clone();
+    };
+    let mut out = entry.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("name");
+        obj.insert(kind.to_string(), json!({ "name": name }));
+    }
+    out
 }
 
 /// Request fields a native (Anthropic/Gemini/Ollama) shape cannot

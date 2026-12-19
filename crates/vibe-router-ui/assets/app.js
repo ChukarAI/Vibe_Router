@@ -297,6 +297,12 @@ const I18N_EN = {
   budget_remaining_title: "Daily budget remaining",
   budget_resets: "resets in {when} (UTC midnight)",
   budget_as_of: "spend as of {age} ago",
+  budget_unknown_rows: "+{n} unknown-cost rows today — spend is a floor, not exact",
+  per_api_key: "Per-key caps",
+  per_key_concurrent: "{n} concurrent",
+  per_key_body: "{n} MB body in flight",
+  per_key_rpm: "{n} req/min",
+  per_key_rejected: "{n} rejected",
   disabled: "disabled",
   disabled_title: "Stored but not serving",
   circuit_open: "circuit open",
@@ -707,6 +713,12 @@ const I18N_FA = {
   budget_remaining_title: "باقی‌مانده بودجه روزانه",
   budget_resets: "بازنشانی تا {when} دیگر (نیمه‌شب UTC)",
   budget_as_of: "هزینه تا {age} پیش",
+  budget_unknown_rows: "+{n} ردیف با هزینه نامعلوم امروز — هزینه کف است، نه دقیق",
+  per_api_key: "سقف هر کلید",
+  per_key_concurrent: "{n} هم‌زمان",
+  per_key_body: "{n} مگابایت بدنه در حال پردازش",
+  per_key_rpm: "{n} درخواست/دقیقه",
+  per_key_rejected: "{n} رد شده",
   disabled: "غیرفعال",
   disabled_title: "ذخیره شده ولی سرویس نمی‌دهد",
   circuit_open: "مدار باز",
@@ -1490,10 +1502,44 @@ function renderDailyBudget(budget, fetchedAt) {
     strip.appendChild(bar);
   }
   const meta = [t("budget_resets", { when: fmtCountdown(budget.reset_in_ms, fetchedAt) })];
+  if (budget.unknown_spend_rows_today > 0) {
+    meta.push(t("budget_unknown_rows", { n: budget.unknown_spend_rows_today }));
+  }
   if (budget.spend_as_of_age_ms != null) {
     meta.push(t("budget_as_of", { age: fmtAge(budget.spend_as_of_age_ms, fetchedAt) }));
   }
   strip.appendChild(el("div", "quota-line", meta.join(" · ")));
+}
+
+// Per-client-key fairness caps from /api/status `per_api_key`
+// (wave 33 audit L5: the status carried them, nothing rendered
+// them). Aggregate only — the server never sends a per-key
+// breakdown. Null (table absent) hides the strip.
+function renderPerApiKey(caps) {
+  const strip = $("per-api-key-strip");
+  if (!strip) return;
+  if (!caps) {
+    strip.hidden = true;
+    strip.replaceChildren();
+    return;
+  }
+  strip.hidden = false;
+  strip.replaceChildren();
+  const line = el("div", "quota-line");
+  line.appendChild(el("b", "", t("per_api_key")));
+  const parts = [];
+  if (caps.max_concurrent_requests != null) {
+    parts.push(t("per_key_concurrent", { n: caps.max_concurrent_requests }));
+  }
+  if (caps.max_concurrent_body_mb != null) {
+    parts.push(t("per_key_body", { n: caps.max_concurrent_body_mb }));
+  }
+  if (caps.requests_per_minute != null) {
+    parts.push(t("per_key_rpm", { n: caps.requests_per_minute }));
+  }
+  parts.push(t("per_key_rejected", { n: caps.rejected_total || 0 }));
+  line.appendChild(document.createTextNode(" · " + parts.join(" · ")));
+  strip.appendChild(line);
 }
 
 // Worst-state badge: disabled/open/no-keys outrank cooling and
@@ -1719,6 +1765,7 @@ function renderQuota(healthData, statusData, fetchedAt) {
   // The budget strip rides /api/status, so it renders even
   // when /api/health failed.
   renderDailyBudget(statusData ? statusData.daily_budget : null, fetchedAt);
+  renderPerApiKey(statusData ? statusData.per_api_key : null);
   const grid = $("quota-grid");
   const note = $("quota-note");
   if (!grid || !note) return;
@@ -1748,10 +1795,12 @@ function renderQuota(healthData, statusData, fetchedAt) {
 }
 
 function renderQuotaUnavailable() {
-  const strip = $("daily-budget-strip");
-  if (strip) {
-    strip.hidden = true;
-    strip.replaceChildren();
+  for (const id of ["daily-budget-strip", "per-api-key-strip"]) {
+    const strip = $(id);
+    if (strip) {
+      strip.hidden = true;
+      strip.replaceChildren();
+    }
   }
   const grid = $("quota-grid");
   const note = $("quota-note");
@@ -2818,7 +2867,7 @@ async function loadUsage() {
       // combo names are operator/upstream strings, never HTML.
       const route = r.route && Array.isArray(r.route.attempts) ? r.route : null;
       let trailRow = null;
-      if (r.failovers > 0 || route) {
+      if (r.failovers > 0 || route || r.cached) {
         const meta = el("div", "route-meta");
         if (r.failovers > 0) {
           meta.appendChild(badge(t("failovers_badge", { n: r.failovers }), "warn"));
