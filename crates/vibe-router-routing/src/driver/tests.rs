@@ -174,6 +174,8 @@ pub struct ScriptedUpstream {
 #[derive(Clone, Debug)]
 pub enum Script {
     Json(u16, serde_json::Value),
+    /// A JSON error carrying an upstream-stated `Retry-After`.
+    JsonRetryAfter(u16, serde_json::Value, Duration),
     /// An opened stream (no events scripted; the receiver
     /// just closes).
     Stream,
@@ -235,12 +237,22 @@ impl UpstreamClient for ScriptedUpstream {
                 status,
                 body,
                 usage: Some(Usage::reported(1, 2)),
+                retry_after: None,
+                dropped_fields: Vec::new(),
+            },
+            Script::JsonRetryAfter(status, body, retry_after) => UpstreamResponse::Json {
+                status,
+                body,
+                usage: None,
+                retry_after: Some(retry_after),
+                dropped_fields: Vec::new(),
             },
             Script::Stream => {
                 let (_tx, events) = tokio::sync::mpsc::channel(1);
                 UpstreamResponse::Stream {
                     status: 200,
                     events,
+                    dropped_fields: Vec::new(),
                 }
             }
             Script::Transport { timeout, msg } => UpstreamResponse::Transport(TransportError {
@@ -273,9 +285,12 @@ impl UpstreamClient for ScriptedUpstream {
 
 // -- mock classifier -------------------------------------------------------
 
-/// Default table: 400/404 are client errors; 429 and 5xx fall back; 502 also
-/// retries once at 1ms. Context-overflow wording on 400 mirrors the
-/// config classifier's builtin (wave 43 batch A).
+/// Default table: a generic 400 is a client error; 404 and a
+/// 400 naming an unknown/gone model are candidate faults that
+/// fall back (mirroring the config classifier's builtin); 429
+/// and 5xx fall back; 502 also retries once at 1ms.
+/// Context-overflow wording on 400 mirrors the builtin too
+/// (wave 43 batch A).
 pub struct TestClassifier;
 
 impl ErrorClassifier for TestClassifier {
@@ -286,7 +301,9 @@ impl ErrorClassifier for TestClassifier {
             return Outcome::ContextOverflow { status };
         }
         match status {
-            400 | 404 => Outcome::ClientError { status },
+            400 if !(body.contains("model_not_found") || body.contains("unknown model")) => {
+                Outcome::ClientError { status }
+            }
             _ => Outcome::fallback(status),
         }
     }
@@ -1243,6 +1260,161 @@ async fn mixed_401_then_503_chain_surfaces_401() {
 }
 
 #[tokio::test]
+async fn terminal_429_preserves_upstream_retry_after() {
+    // Wave 46: the upstream stated an hour; a later generic
+    // 503 must not mask the 429, and the advertised wait is
+    // the upstream's stated hour — not a shorter local
+    // cooldown and not absent.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::JsonRetryAfter(
+            429,
+            err_body("quota window exhausted"),
+            Duration::from_secs(3600),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 429, "got {}: {}", err.status(), err.message());
+    let retry = err.retry_after_secs().expect("stated wait advertised");
+    assert!((3590..=3600).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn terminal_429_wait_is_earliest_stated_reopen() {
+    // Two 429s: first detail stands, but the wait is the
+    // earliest stated reopen (a retry then may reach the
+    // second candidate).
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::JsonRetryAfter(
+            429,
+            err_body("first window"),
+            Duration::from_secs(3600),
+        )],
+    );
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::JsonRetryAfter(
+            429,
+            err_body("second window"),
+            Duration::from_secs(60),
+        )],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 429);
+    assert!(err.message().contains("first window"), "{}", err.message());
+    let retry = err.retry_after_secs().expect("stated wait advertised");
+    assert!((50..=60).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn explicit_refusal_not_masked_by_generic_or_local_fallback() {
+    // Wave 46: a gone model (404) and an unknown-model 400 are
+    // explicit candidate-scoped refusals; a later empty/generic
+    // 502 or a local ineligible refusal must not replace them
+    // with a masked 503.
+    for (status, msg, later) in [
+        (
+            404u16,
+            "model_not_found: gone",
+            Script::Json(502, err_body("empty")),
+        ),
+        (
+            400,
+            "unknown model: gone",
+            Script::Local("provider vanished".into()),
+        ),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/y".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, err_body(msg))]);
+        scripts.insert("y".to_string(), vec![later]);
+        let r = router_with(chains, scripts, quick_policy());
+        let body = serde_json::json!({"model": "chain", "messages": []});
+        let err = r.route(body).await.unwrap_err();
+        assert_eq!(
+            err.status(),
+            status,
+            "explicit {status} masked: {} {}",
+            err.status(),
+            err.message()
+        );
+        assert!(err.message().contains("gone"), "{}", err.message());
+    }
+}
+
+#[tokio::test]
+async fn billing_refusal_preserves_status_and_stated_wait() {
+    // 402 with a stated wait, then a generic 503: terminal is
+    // the billing refusal with its Retry-After, not a 503.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::JsonRetryAfter(
+            402,
+            err_body("insufficient balance"),
+            Duration::from_secs(120),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 402, "got {}: {}", err.status(), err.message());
+    let retry = err.retry_after_secs().expect("stated wait advertised");
+    assert!((110..=120).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn generic_503_stated_wait_survives_terminal() {
+    // A 503 that stated a wait keeps it on the terminal
+    // AllUnavailable instead of dropping it.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::JsonRetryAfter(
+            503,
+            err_body("overloaded"),
+            Duration::from_secs(45),
+        )],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 503);
+    let retry = err.retry_after_secs().expect("stated wait advertised");
+    assert!((35..=45).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
 async fn single_candidate_terminal_status_unchanged() {
     // Precedence must not change single-candidate behaviour.
     for (upstream, want) in [(429u16, 429u16), (401, 401), (503, 503)] {
@@ -1466,6 +1638,8 @@ async fn budget_tripping_mid_chain_blocks_later_paid_candidate() {
                 status: 503,
                 body: err_body("down"),
                 usage: None,
+                retry_after: None,
+                dropped_fields: Vec::new(),
             }
         }
     }
@@ -2362,18 +2536,24 @@ async fn same_candidate_retry_rechecks_health_gate() {
                         status: 502,
                         body: err_body("bad gateway"),
                         usage: None,
+                        retry_after: None,
+                        dropped_fields: Vec::new(),
                     };
                 }
                 return UpstreamResponse::Json {
                     status: 200,
                     body: ok_body("x"),
                     usage: None,
+                    retry_after: None,
+                    dropped_fields: Vec::new(),
                 };
             }
             UpstreamResponse::Json {
                 status: 200,
                 body: ok_body("y"),
                 usage: None,
+                retry_after: None,
+                dropped_fields: Vec::new(),
             }
         }
     }
@@ -2717,6 +2897,8 @@ async fn same_candidate_retry_claims_half_open_canary() {
                     status: 502,
                     body: err_body("bad gateway"),
                     usage: None,
+                    retry_after: None,
+                    dropped_fields: Vec::new(),
                 }
             } else {
                 *self.retry_claim.lock() = Some(req.probe_claim);
@@ -2726,6 +2908,8 @@ async fn same_candidate_retry_claims_half_open_canary() {
                     status: 200,
                     body: ok_body("m"),
                     usage: Some(Usage::reported(1, 2)),
+                    retry_after: None,
+                    dropped_fields: Vec::new(),
                 }
             }
         }

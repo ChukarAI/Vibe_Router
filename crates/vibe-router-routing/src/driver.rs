@@ -43,6 +43,11 @@ pub struct Routed {
     /// How many candidates were tried before the one that succeeded
     /// (0 = the first candidate served it).
     pub fell_back_past: usize,
+    /// Top-level client fields translation dropped toward the
+    /// serving candidate's wire format (names only; see
+    /// `UpstreamResponse::Json::dropped_fields`). The server
+    /// signals them as `x-vibe-dropped-fields`.
+    pub dropped_fields: Vec<String>,
 }
 
 /// The answer to a `POST /v1/messages/count_tokens` count:
@@ -363,6 +368,10 @@ struct AttemptFailure {
     /// left it is the honest terminal 400, like a client
     /// error.
     context_overflow: bool,
+    /// The upstream's stated wait (`Retry-After` / reset hint)
+    /// on a contacted error response, when it sent one.
+    /// Terminal selection preserves it for the client.
+    retry_after: Option<std::time::Duration>,
     /// This attempt's explanation entry, built where the
     /// verdict/status/sends are known; the driver pushes it
     /// into the sink verbatim.
@@ -407,32 +416,47 @@ struct TerminalFailure {
     /// terminal verdict a still-blocked larger/unknown window
     /// outranks this 400 (wave 44 audit B2).
     context_overflow: bool,
+    /// When the upstream's stated wait expires, resolved to an
+    /// instant at record time so failover time already spent
+    /// is not advertised twice.
+    retry_after: Option<Instant>,
 }
 
 /// How informative a terminal status is, most first: 429 (the
 /// client can act: wait `Retry-After`), then 401/403 (the
 /// operator can act: fix the credential), then 402 (the
-/// operator can act: pay), then 504 (the upstream never
-/// answered), then everything else (502/503-class, where the
-/// last failure wins as before). A malformed member ranks
-/// below every real attempt — it only surfaces when *every*
-/// attempt was malformed, as a 404. Single-candidate chains are
-/// unaffected: the only failure is trivially the best.
+/// operator can act: pay), then 504/408 (the upstream never
+/// answered), then an explicit candidate-scoped 4xx refusal
+/// (400 invalid/unknown model, 404 gone model, 413 context
+/// overflow, or an operator-rule fallback 4xx — a generic
+/// client 4xx stops the chain before terminal selection), then
+/// everything else (502/503-class generic, empty/unusable, and
+/// local ineligible refusals, where the last failure wins as
+/// before). An explicit refusal must never be masked by a
+/// later empty/generic/local fallback: it is the only verdict
+/// that tells the client/operator what to fix. A malformed
+/// member ranks below every real attempt — it only surfaces
+/// when *every* attempt was malformed, as a 404.
+/// Single-candidate chains are unaffected: the only failure is
+/// trivially the best.
 fn terminal_rank(f: &TerminalFailure) -> i32 {
     if f.malformed {
         return -1;
     }
-    if f.budget {
+    if f.budget || f.format_mismatch {
         // Above malformed, below every real upstream verdict: a
         // free candidate's actual failure is more informative
-        // than a paid candidate the gate never let run.
+        // than a paid candidate the gate never let run, and a
+        // format refusal (status 400) is a local ineligibility,
+        // not an upstream's explicit refusal.
         return 0;
     }
     match f.status {
         429 => 5,
         401 | 403 => 4,
         402 => 3,
-        504 => 2,
+        504 | 408 => 2,
+        400..=428 | 430..=499 => 1,
         _ => 0,
     }
 }
@@ -452,6 +476,21 @@ fn record_failure(
     // concrete members is still the actionable verdict (an
     // all-malformed chain is reported first, as 404).
     *all_format_mismatch = *all_format_mismatch && (f.format_mismatch || f.malformed);
+    // Two upstream 429s: the first detail stands (equal rank),
+    // but the advertised wait is the earliest stated reopen —
+    // a retry then may reach the candidate that asked for the
+    // shorter wait, and a stated wait must not be lost because
+    // the first 429 carried none.
+    if f.status == 429 && !f.budget {
+        if let Some(b) = best.as_mut() {
+            if b.status == 429 && !b.budget {
+                b.retry_after = match (b.retry_after, f.retry_after) {
+                    (Some(a), Some(c)) => Some(a.min(c)),
+                    (a, c) => a.or(c),
+                };
+            }
+        }
+    }
     let replace = match best {
         None => true,
         Some(b) => {
@@ -2001,6 +2040,7 @@ where
                                 budget: false,
                                 format_mismatch: false,
                                 context_overflow: false,
+                                retry_after: None,
                             },
                         );
                     } else {
@@ -2078,6 +2118,7 @@ where
                             budget: false,
                             format_mismatch: false,
                             context_overflow: false,
+                            retry_after: None,
                         },
                     );
                     pos += 1;
@@ -2339,6 +2380,9 @@ where
                                     budget: f.budget,
                                     format_mismatch: f.format_mismatch,
                                     context_overflow: f.context_overflow,
+                                    retry_after: f
+                                        .retry_after
+                                        .map(|d| instant_plus(Instant::now(), d)),
                                 },
                             );
                         }
@@ -2621,26 +2665,43 @@ where
                 return Err(match best.status {
                     429 => RouterError::RateLimited {
                         requested,
-                        retry_after_secs: [self.earliest_reopen(&candidates), earliest_blocked]
-                            .into_iter()
-                            .flatten()
-                            .min()
-                            .map(secs_until),
+                        // An upstream-stated wait is preserved:
+                        // the health cooldown of the 429'd
+                        // candidate may be far shorter than the
+                        // wait it asked for, and advertising it
+                        // invites an immediate retry into the
+                        // same wall. A merely-blocked candidate
+                        // reopening sooner is still the honest
+                        // earliest retry. With no stated wait,
+                        // the health reopen stands as before.
+                        retry_after_secs: match best.retry_after {
+                            Some(stated) => [Some(stated), earliest_blocked]
+                                .into_iter()
+                                .flatten()
+                                .min()
+                                .map(secs_until),
+                            None => [self.earliest_reopen(&candidates), earliest_blocked]
+                                .into_iter()
+                                .flatten()
+                                .min()
+                                .map(secs_until),
+                        },
                         detail: best.detail,
                     },
-                    // Preserve account-scoped terminal statuses
-                    // instead of masking them behind a later 503.
-                    // 402 included: payment-required is the
-                    // operator's to fix, not a generic 503. 400
-                    // reaches here only as a fallback verdict
-                    // (invalid/unknown model-or-alias, or an
-                    // operator fallback rule) — a generic client
-                    // 400 returned early above — so a single
-                    // gone model surfaces as its honest 400 with
-                    // the upstream wording, not a masked 503.
-                    400..=403 => RouterError::Upstream {
+                    // Preserve explicit terminal statuses
+                    // instead of masking them behind a 503:
+                    // account-scoped 401/402/403 (the operator's
+                    // to fix) and candidate-scoped fallback 4xx
+                    // (400 invalid/unknown model-or-alias, 404
+                    // gone model, 413 overflow, operator-rule
+                    // fallbacks). A generic client 4xx returned
+                    // early above, so what reaches here is the
+                    // upstream's own refusal, surfaced with its
+                    // status, wording, and stated wait.
+                    400..=428 | 430..=499 => RouterError::Upstream {
                         status: best.status,
                         message: best.detail,
+                        retry_after_secs: best.retry_after.map(secs_until),
                     },
                     // Propagate a chain-wide timeout as 504 — masking
                     // it as 503 would hide "the upstream never
@@ -2652,7 +2713,15 @@ where
                     _ => RouterError::AllUnavailable {
                         requested,
                         detail: best.detail,
-                        retry_after_secs: earliest_blocked.map(secs_until),
+                        // A generic failure that stated a wait
+                        // (503 + `Retry-After`) keeps it, like
+                        // the 429 arm; a sooner blocked reopen
+                        // still wins as the earliest retry.
+                        retry_after_secs: [best.retry_after, earliest_blocked]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .map(secs_until),
                     },
                 });
             }
@@ -2753,6 +2822,7 @@ where
                     context_overflow: false,
                     contacted: false,
                     blocked_until: None,
+                    retry_after: None,
                     explanation: entry(
                         AttemptOutcomeCode::Malformed,
                         Some(404),
@@ -2865,6 +2935,9 @@ where
         // all (connect/DNS/read error): the Fallback detail must not then
         // fabricate an "(upstream N)" for a response that never existed.
         let mut transport_failure = false;
+        // The last contacted send's upstream-stated wait
+        // (`Retry-After` / reset hint), when it sent one.
+        let mut upstream_retry_after: Option<std::time::Duration> = None;
         // The budget gate tripped after a contacted failure, so
         // the retry is blocked: record the contacted verdict,
         // then surface the budget error.
@@ -2899,6 +2972,7 @@ where
                         context_overflow: false,
                         contacted: false,
                         blocked_until: None,
+                        retry_after: None,
                         explanation: entry(
                             AttemptOutcomeCode::NotTriedDeadline,
                             None,
@@ -2944,6 +3018,7 @@ where
                             context_overflow: false,
                             contacted: false,
                             blocked_until: None,
+                            retry_after: None,
                             explanation: entry(
                                 AttemptOutcomeCode::BudgetBlocked,
                                 Some(429),
@@ -3031,6 +3106,11 @@ where
                         UpstreamResponse::Binary(binary) => binary.usage,
                         _ => None,
                     };
+                    let dropped_fields = match &response {
+                        UpstreamResponse::Json { dropped_fields, .. }
+                        | UpstreamResponse::Stream { dropped_fields, .. } => dropped_fields.clone(),
+                        _ => Vec::new(),
+                    };
                     // Streams are judged by the pump when they end, not
                     // at open: recording Success here would mark the
                     // provider healthy before a single byte arrived (and
@@ -3078,11 +3158,16 @@ where
                             response,
                             usage,
                             fell_back_past: 0,
+                            dropped_fields,
                         },
                         explanation,
                     ));
                 }
-                ResponseClass::Fail { status: s, body: m } => {
+                ResponseClass::Fail {
+                    status: s,
+                    body: m,
+                    retry_after,
+                } => {
                     *attempts_used = attempts_used.saturating_add(1);
                     sends = sends.saturating_add(1);
                     guard.contacted();
@@ -3090,6 +3175,7 @@ where
                     detail = m;
                     timed_out = false;
                     transport_failure = false;
+                    upstream_retry_after = retry_after;
                 }
                 ResponseClass::Transport { timeout, message } => {
                     *attempts_used = attempts_used.saturating_add(1);
@@ -3102,6 +3188,7 @@ where
                     detail = message;
                     timed_out = timeout;
                     transport_failure = true;
+                    upstream_retry_after = None;
                 }
                 ResponseClass::Local {
                     message,
@@ -3185,6 +3272,7 @@ where
                             budget: false,
                             contacted: false,
                             blocked_until: retry_after.map(|d| instant_plus(Instant::now(), d)),
+                            retry_after: None,
                             format_mismatch,
                             context_overflow: false,
                             explanation,
@@ -3280,6 +3368,7 @@ where
                 context_overflow: false,
                 contacted: true,
                 blocked_until,
+                retry_after: upstream_retry_after,
                 explanation: entry(
                     AttemptOutcomeCode::BudgetBlocked,
                     Some(429),
@@ -3298,12 +3387,17 @@ where
                 err: RouterError::Upstream {
                     status,
                     message: truncate(&detail),
+                    retry_after_secs: upstream_retry_after.map(|d| {
+                        u32::try_from(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
+                            .unwrap_or(u32::MAX)
+                    }),
                 },
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
                 contacted: true,
                 blocked_until,
+                retry_after: upstream_retry_after,
                 explanation: entry(
                     AttemptOutcomeCode::ClientError,
                     Some(status),
@@ -3326,12 +3420,17 @@ where
                 err: RouterError::Upstream {
                     status,
                     message: truncate(&detail),
+                    retry_after_secs: upstream_retry_after.map(|d| {
+                        u32::try_from(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
+                            .unwrap_or(u32::MAX)
+                    }),
                 },
                 budget: false,
                 format_mismatch: false,
                 context_overflow: true,
                 contacted: true,
                 blocked_until,
+                retry_after: upstream_retry_after,
                 explanation: entry(
                     AttemptOutcomeCode::ContextOverflow,
                     Some(status),
@@ -3353,6 +3452,7 @@ where
                 context_overflow: false,
                 contacted: true,
                 blocked_until,
+                retry_after: upstream_retry_after,
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(504),
@@ -3383,6 +3483,7 @@ where
                 context_overflow: false,
                 contacted: true,
                 blocked_until,
+                retry_after: upstream_retry_after,
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(f.status),
@@ -3413,6 +3514,7 @@ where
                 context_overflow: false,
                 contacted: true,
                 blocked_until,
+                retry_after: upstream_retry_after,
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(status),
@@ -3436,6 +3538,7 @@ where
                 context_overflow: false,
                 contacted: true,
                 blocked_until,
+                retry_after: upstream_retry_after,
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(status),
@@ -3802,8 +3905,13 @@ fn split_model(model: &str) -> Option<(&str, &str)> {
 enum ResponseClass {
     /// 2xx — deliver it.
     Ok,
-    /// An HTTP error: status + the message extracted from the body.
-    Fail { status: u16, body: String },
+    /// An HTTP error: status + the message extracted from the
+    /// body + the upstream's stated wait, when it sent one.
+    Fail {
+        status: u16,
+        body: String,
+        retry_after: Option<std::time::Duration>,
+    },
     /// Never got a parseable HTTP response.
     Transport { timeout: bool, message: String },
     /// Never contacted an upstream for a local reason; no
@@ -3820,13 +3928,19 @@ enum ResponseClass {
 
 fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
     match resp {
-        UpstreamResponse::Json { status, body, .. } => {
+        UpstreamResponse::Json {
+            status,
+            body,
+            retry_after,
+            ..
+        } => {
             if (200..300).contains(status) {
                 ResponseClass::Ok
             } else {
                 ResponseClass::Fail {
                     status: *status,
                     body: extract_error_message(body, *status),
+                    retry_after: *retry_after,
                 }
             }
         }
@@ -3841,6 +3955,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 ResponseClass::Fail {
                     status: *status,
                     body: format!("upstream returned HTTP {status}"),
+                    retry_after: None,
                 }
             }
         }

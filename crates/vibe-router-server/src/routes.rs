@@ -2012,6 +2012,7 @@ pub async fn chat_completions(
         Ok(routed) => {
             let candidate = routed.candidate;
             let provider = routed.provider;
+            let dropped_fields = routed.dropped_fields;
             let mut resp_body = match &routed.response {
                 UpstreamResponse::Json { body, .. } => body.clone(),
                 UpstreamResponse::Stream { .. } => Value::Null, // handled below
@@ -2098,6 +2099,7 @@ pub async fn chat_completions(
                 let latency_ms = started.elapsed().as_millis() as u64;
                 let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                attach_dropped_fields_header(&mut resp, &dropped_fields);
                 attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
                 attach_caveman_headers(&mut resp, caveman);
                 attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -2221,6 +2223,7 @@ pub async fn chat_completions(
             let mut resp = Response::new(body);
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+            attach_dropped_fields_header(&mut resp, &dropped_fields);
             attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -2643,6 +2646,7 @@ pub async fn anthropic_messages(
         Ok(routed) => {
             let candidate = routed.candidate;
             let provider = routed.provider;
+            let dropped_fields = routed.dropped_fields;
 
             match routed.response {
                 UpstreamResponse::Json {
@@ -2725,6 +2729,7 @@ pub async fn anthropic_messages(
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                    attach_dropped_fields_header(&mut resp, &dropped_fields);
                     attach_route_headers(
                         &mut resp,
                         route_failovers,
@@ -2808,6 +2813,7 @@ pub async fn anthropic_messages(
                     let mut resp = Response::new(Body::from_stream(stream));
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+                    attach_dropped_fields_header(&mut resp, &dropped_fields);
                     attach_route_headers(
                         &mut resp,
                         route_failovers,
@@ -3346,6 +3352,7 @@ pub async fn responses(
         Ok(routed) => {
             let candidate = routed.candidate;
             let provider = routed.provider;
+            let dropped_fields = routed.dropped_fields;
 
             match routed.response {
                 UpstreamResponse::Json {
@@ -3396,6 +3403,7 @@ pub async fn responses(
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                    attach_dropped_fields_header(&mut resp, &dropped_fields);
                     attach_route_headers(
                         &mut resp,
                         route_failovers,
@@ -3477,6 +3485,7 @@ pub async fn responses(
                     let mut resp = Response::new(Body::from_stream(stream));
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+                    attach_dropped_fields_header(&mut resp, &dropped_fields);
                     attach_route_headers(
                         &mut resp,
                         route_failovers,
@@ -3884,6 +3893,7 @@ async fn side_route(
         Ok(routed) => {
             let candidate = routed.candidate;
             let provider = routed.provider;
+            let dropped_fields = routed.dropped_fields;
             // No usage from the upstream is an estimated zero,
             // never a reported zero (chat discipline).
             let usage = routed
@@ -3947,6 +3957,7 @@ async fn side_route(
                 }
             };
             attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+            attach_dropped_fields_header(&mut resp, &dropped_fields);
             attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_guardrails_headers(&mut resp, guardrails_stats);
             // Side success bodies are upstream-shaped bytes
@@ -5647,6 +5658,24 @@ fn attach_route_headers(resp: &mut Response, failovers: u32, served_model: Optio
             h.insert("x-vibe-router-served-model", v.clone());
             h.insert("x-vr-served-model", v);
         }
+    }
+}
+
+/// `x-vibe-dropped-fields`: top-level client fields translation
+/// dropped toward the serving candidate's wire format (names
+/// only, comma-separated, capped/sanitized by the translator).
+/// Absent when nothing was dropped. Present on non-streaming
+/// and normally-committed streaming successes on chat,
+/// Anthropic, Responses, and side surfaces; absent on
+/// early-committed streams (headers precede routing), cache
+/// hits (no conversion runs), and routed errors (no serving
+/// conversion to report).
+fn attach_dropped_fields_header(resp: &mut Response, dropped_fields: &[String]) {
+    if dropped_fields.is_empty() {
+        return;
+    }
+    if let Ok(v) = HeaderValue::from_str(&dropped_fields.join(",")) {
+        resp.headers_mut().insert("x-vibe-dropped-fields", v);
     }
 }
 

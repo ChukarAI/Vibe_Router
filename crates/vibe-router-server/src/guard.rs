@@ -171,7 +171,7 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
 const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-router-provider, \
     x-vibe-router-served-model, x-vibe-router-failovers, \
     x-vibe-router-latency-ms, x-vibe-router-cache, \
-    x-vibe-router-cost-micros, x-vibe-router-affinity, \
+    x-vibe-router-cost-micros, x-vibe-router-affinity, x-vibe-dropped-fields, \
     x-vibe-router-caveman, x-vibe-router-rtk-saved-bytes, \
     x-vibe-guardrails-action, x-vibe-guardrails-matches, \
     x-vibe-guardrails-kinds, x-vr-provider, x-vr-served-model, \

@@ -774,6 +774,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
         // The collector holds only rx; dropping tx in the collector's scope
@@ -928,6 +929,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
         drop(rx); // client is already gone
@@ -1053,6 +1055,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let collector = tokio::spawn(async move {
@@ -1099,6 +1102,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let collector = tokio::spawn(async move {
@@ -1152,6 +1156,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let collector = tokio::spawn(async move {
@@ -1211,6 +1216,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let relay = tokio::spawn(async move {
@@ -1258,6 +1264,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
         let relay = tokio::spawn(async move {
@@ -1394,6 +1401,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
         let collector = tokio::spawn(async move {
@@ -1602,6 +1610,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let relay = tokio::spawn(async move {
@@ -1653,6 +1662,7 @@ mod tests {
         let resp = UpstreamResponse::Stream {
             status: 200,
             events: erx,
+            dropped_fields: Vec::new(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let relay = tokio::spawn(async move {

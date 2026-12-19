@@ -218,6 +218,7 @@ mod tests {
         let err = RouterError::Upstream {
             status: 400,
             message: "context length exceeded".into(),
+            retry_after_secs: None,
         };
         assert_eq!(into_response(&err).status().as_u16(), 400);
         assert_eq!(err.to_json()["error"]["message"], "context length exceeded");

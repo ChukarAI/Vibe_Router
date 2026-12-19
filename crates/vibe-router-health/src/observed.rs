@@ -188,13 +188,18 @@ impl ObservedLimit {
     }
 }
 
-/// Parse a `Retry-After` value into milliseconds from `now_ms`:
+/// Parse a `Retry-After` value into milliseconds from `now_ms`,
+/// unclamped: the cooldown path clamps to
+/// [`MAX_OBSERVED_COOLDOWN_MS`] so a hostile header cannot
+/// brick a key, but the wait an upstream stated for the
+/// *client* is preserved as stated (the error layer caps the
+/// advertised header at one day).
 /// either delay-seconds (`"45"`) or an HTTP-date in IMF-fixdate
 /// form (`"Fri, 27 Nov 2026 12:01:05 GMT"`, RFC 9110) — the
 /// date form used to be ignored entirely, dropping the
 /// upstream's stated wait. A date in the past is `Some(0)`
 /// ("retry now"), not absent.
-fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
+pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     let v = raw.trim();
     if let Ok(secs) = v.parse::<u64>() {
         return Some(secs.saturating_mul(1000));

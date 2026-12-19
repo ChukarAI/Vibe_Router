@@ -50,7 +50,9 @@ use vibe_router_core::{
     MultipartPart, Outcome, SecretRef, StreamEvent, TransportError, TransportErrorKind,
     UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
-use vibe_router_health::{HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
+use vibe_router_health::{
+    parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
+};
 use vibe_router_translate::{NdjsonDecoder, SseDecoder};
 
 use crate::pool::InFlightGuard;
@@ -272,6 +274,33 @@ impl HttpUpstream {
             }
         }
         Some(observed)
+    }
+
+    /// The wait an upstream stated on an error response, for
+    /// terminal-error fidelity: a parseable `Retry-After`
+    /// header as stated (unclamped by the health-cooldown
+    /// ceiling — a 429 asking for an hour must not reach the
+    /// client as the router's shorter local cooldown), else
+    /// the observed rate-limit reset hint. `Retry-After: 0`
+    /// ("retry now") does not suppress a positive reset hint.
+    fn upstream_stated_wait(
+        headers: &reqwest::header::HeaderMap,
+        observed: Option<&ObservedLimit>,
+    ) -> Option<Duration> {
+        for value in headers.get_all(reqwest::header::RETRY_AFTER) {
+            if let Ok(raw) = value.to_str() {
+                if let Some(ms) = parse_retry_after_ms(raw, now_ms()) {
+                    if ms > 0 {
+                        return Some(Duration::from_millis(ms));
+                    }
+                    break;
+                }
+            }
+        }
+        observed
+            .and_then(|o| o.cooldown_hint_ms())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
     }
 
     /// Request-time SSRF check for a runtime-authored (non-file) provider:
@@ -688,6 +717,7 @@ impl HttpUpstream {
         relay_target: Option<&str>,
         format: WireFormat,
         contact: &ContactSignal,
+        dropped_fields: &[String],
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         let builder =
             match self.build_request(provider, client, req, key, url, relay_target, format) {
@@ -725,6 +755,7 @@ impl HttpUpstream {
         // Rate-limit headers ride on 2xx and 429 alike; capture them before
         // the body is consumed.
         let observed = self.observe_headers(req, response.headers());
+        let stated_wait = Self::upstream_stated_wait(response.headers(), observed.as_ref());
         let is_success = (200..300).contains(&status);
         let response_content_type = response
             .headers()
@@ -858,6 +889,8 @@ impl HttpUpstream {
                     status,
                     body: converted,
                     usage,
+                    retry_after: None,
+                    dropped_fields: dropped_fields.to_vec(),
                 },
                 observed,
             );
@@ -869,6 +902,8 @@ impl HttpUpstream {
                 status,
                 body,
                 usage,
+                retry_after: stated_wait,
+                dropped_fields: dropped_fields.to_vec(),
             },
             observed,
         )
@@ -886,6 +921,7 @@ impl HttpUpstream {
         format: WireFormat,
         completion: Option<Arc<StreamCompletion>>,
         contact: &ContactSignal,
+        dropped_fields: &[String],
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         let builder =
             match self.build_request(provider, client, req, key, url, relay_target, format) {
@@ -918,6 +954,7 @@ impl HttpUpstream {
         // Headers are complete at this point on both the streaming (2xx)
         // and pre-stream error paths; observe before the body moves.
         let observed = self.observe_headers(req, response.headers());
+        let stated_wait = Self::upstream_stated_wait(response.headers(), observed.as_ref());
         if !(200..300).contains(&status) {
             // An error before the first byte: the error body shares
             // the connect budget the headers already spent, then
@@ -936,6 +973,8 @@ impl HttpUpstream {
                     status,
                     body,
                     usage: None,
+                    retry_after: stated_wait,
+                    dropped_fields: dropped_fields.to_vec(),
                 },
                 observed,
             );
@@ -1013,6 +1052,8 @@ impl HttpUpstream {
                     status,
                     body: converted,
                     usage,
+                    retry_after: None,
+                    dropped_fields: dropped_fields.to_vec(),
                 },
                 observed,
             );
@@ -1056,7 +1097,14 @@ impl HttpUpstream {
             },
             completion,
         ));
-        (UpstreamResponse::Stream { status, events: rx }, observed)
+        (
+            UpstreamResponse::Stream {
+                status,
+                events: rx,
+                dropped_fields: dropped_fields.to_vec(),
+            },
+            observed,
+        )
     }
 }
 
@@ -1200,6 +1248,8 @@ fn unusable_json_response(format: WireFormat, body: &serde_json::Value) -> Upstr
             "type": "upstream_error",
         }}),
         usage: None,
+        retry_after: None,
+        dropped_fields: Vec::new(),
     }
 }
 
@@ -1535,6 +1585,10 @@ impl UpstreamClient for HttpUpstream {
         // derived endpoint URL differs. Everything below (SSRF
         // already checked, key pool rotation, RPM accounting,
         // health verdicts) is the shared attempt machinery.
+        // Fields translation toward this candidate's format
+        // drops silently (names only), signalled to the client
+        // on success. Side operations forward verbatim: none.
+        let mut dropped_fields: Vec<String> = Vec::new();
         let (body, base_url) = if req.operation != UpstreamOperation::Chat {
             let derived = if req.operation == UpstreamOperation::CountTokens {
                 count_tokens_url(&provider.transport.base_url)
@@ -1559,13 +1613,31 @@ impl UpstreamClient for HttpUpstream {
             };
             (request_body, url)
         } else {
+            dropped_fields = vibe_router_translate::dropped_fields(
+                format,
+                &request_body,
+                provider.allow_ollama_client_options,
+            );
             if let Some(levels) = provider
                 .models
                 .iter()
                 .find(|m| m.id == req.model)
                 .and_then(|m| m.effort_levels.as_ref())
             {
+                // Effort coercion strips a level no supported
+                // level sits at or below: that strip is a drop
+                // and signals like any other (a clamp to a
+                // supported level is an alteration, not a drop).
+                let had_effort = request_body.get("reasoning_effort").is_some();
                 vibe_router_translate::coerce_reasoning_effort(&mut request_body, levels);
+                if had_effort
+                    && request_body.get("reasoning_effort").is_none()
+                    && !dropped_fields.iter().any(|f| f == "reasoning_effort")
+                {
+                    dropped_fields.push("reasoning_effort".to_string());
+                    dropped_fields.sort();
+                    dropped_fields.truncate(vibe_router_translate::MAX_DROPPED_FIELDS);
+                }
             }
 
             // Shape the outgoing body for the provider's wire format.
@@ -1681,6 +1753,7 @@ impl UpstreamClient for HttpUpstream {
                     format,
                     completion,
                     &contact,
+                    &dropped_fields,
                 )
                 .await;
             // Single-key pacing: there is no other key to rotate to, so an
@@ -1880,6 +1953,7 @@ impl UpstreamClient for HttpUpstream {
                     format,
                     completion,
                     &contact,
+                    &dropped_fields,
                 )
                 .await;
 
@@ -2018,6 +2092,7 @@ impl HttpUpstream {
         format: WireFormat,
         completion: Option<Arc<StreamCompletion>>,
         contact: &ContactSignal,
+        dropped_fields: &[String],
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
         if req.stream {
             self.execute_stream(
@@ -2030,6 +2105,7 @@ impl HttpUpstream {
                 format,
                 completion,
                 contact,
+                dropped_fields,
             )
             .await
         } else {
@@ -2042,6 +2118,7 @@ impl HttpUpstream {
                 relay_target,
                 format,
                 contact,
+                dropped_fields,
             )
             .await
         }
@@ -3281,6 +3358,8 @@ fn unusable_side_response(operation: UpstreamOperation) -> UpstreamResponse {
             "type": "upstream_error",
         }}),
         usage: None,
+        retry_after: None,
+        dropped_fields: Vec::new(),
     }
 }
 

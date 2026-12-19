@@ -520,7 +520,15 @@ Routed responses also carry `x-vibe-router-failovers` and, when a
 candidate (or the cache) actually served, `x-vibe-router-served-model`,
 each with its `x-vr-*` alias; both are absent on early-committed
 streams (headers precede the routing outcome) and pre-routing
-rejections, and served-model is absent on routed errors. The driver
+rejections, and served-model is absent on routed errors. Successes served by a
+native-format candidate also carry `x-vibe-dropped-fields` when
+translation dropped top-level client fields it cannot express
+(names only, capped/sanitized in the translate crate; absent on
+early-committed streams, cache hits, and routed errors).
+Terminal-error selection ranks explicit upstream refusals above
+generic/empty/local fallbacks (429 > 401/403 > 402 > 504/408 >
+candidate-scoped 4xx > generic) and preserves an upstream-stated
+`Retry-After` unclamped by the health-cooldown ceiling. The driver
 fills a `RouteExplanation` sink progressively on every return path
 (early returns included): combo, chain length, served candidate,
 `fell_back_past` (semantics unchanged), failover transitions, and a

@@ -28,7 +28,7 @@ use vibe_router_core::{Candidate, Outcome};
 mod observed;
 mod ratelimit;
 
-pub use observed::{ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
+pub use observed::{parse_retry_after_ms, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
 pub use ratelimit::{FixedWindowRpm, RateLimiter, Usability};
 
 /// Hard ceiling for any duration health turns into an `Instant`

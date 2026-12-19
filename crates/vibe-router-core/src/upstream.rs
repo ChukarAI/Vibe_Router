@@ -451,6 +451,18 @@ pub enum UpstreamResponse {
         status: u16,
         body: Value,
         usage: Option<Usage>,
+        /// The upstream's stated wait on an error response
+        /// (`Retry-After`, else its rate-limit reset hint),
+        /// unclamped by the health-cooldown ceiling: terminal
+        /// error selection preserves it for the client instead
+        /// of substituting a shorter local cooldown. `None` on
+        /// success and when the upstream stated no wait.
+        retry_after: Option<Duration>,
+        /// Top-level client fields translation could not express
+        /// toward this candidate's wire format and dropped
+        /// (names only, capped/sanitized by the translator).
+        /// Empty when everything was expressed or forwarded.
+        dropped_fields: Vec<String>,
     },
     /// Upstream accepted the request and is streaming. `status` is 2xx.
     /// The receiver yields chunks until [`StreamEvent::Done`] or
@@ -461,6 +473,8 @@ pub enum UpstreamResponse {
     Stream {
         status: u16,
         events: tokio::sync::mpsc::Receiver<StreamEvent>,
+        /// See `Json::dropped_fields`.
+        dropped_fields: Vec<String>,
     },
     Binary(Box<BinaryResponse>),
     /// Never reached a parseable HTTP response.

@@ -4798,6 +4798,113 @@ async fn upstream_429_and_401_status_preserved() {
 }
 
 #[tokio::test]
+async fn terminal_error_fidelity_and_dropped_fields_e2e() {
+    // Wave 46 batch B. (1) Terminal fidelity: bad 429s with a
+    // stated hour, good 503s — the client sees the 429 with
+    // the upstream's Retry-After, not a masked 503 or a
+    // shorter local cooldown.
+    let bad = MockUpstream::json_with_headers(
+        429,
+        r#"{"error":{"message":"quota window exhausted"}}"#,
+        vec![("retry-after".into(), "3600".into())],
+    )
+    .await;
+    let good = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"down"}}"#,
+    )
+    .await;
+    let (base, _s) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let r = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 429, "explicit 429 masked by later 503");
+    let retry: u32 = r.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((3590..=3600).contains(&retry), "retry-after {retry}");
+
+    // (2) Dropped-fields signalling: an Anthropic-format
+    // candidate cannot express `store`/`custom_ext`; the
+    // response names them (names only). Consumed fields and
+    // the OpenAI-format candidate signal nothing.
+    let anthropic_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
+    let anthropic = MockUpstream::json(200, "OK", anthropic_body).await;
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&anthropic.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _s) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = |model: &str| {
+        serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "user": "u-1",
+            "store": true,
+            "custom_ext": {"secret": "never-signalled"}
+        })
+    };
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload("good/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers().get("x-vibe-dropped-fields").unwrap(),
+        "custom_ext,store"
+    );
+    // OpenAI-format candidate forwards unknown fields: no signal.
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload("bad/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-vibe-dropped-fields").is_none());
+
+    // (3) Normally-committed streaming carries the header too.
+    let anthropic_sse = MockUpstream::sse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n".into(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n".into(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+    ])
+    .await;
+    let mut cfg = combo_cfg(&anthropic_sse.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _s) = spawn_server(&cfg).await;
+    let mut stream_payload = payload("good/m");
+    stream_payload["stream"] = serde_json::json!(true);
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&stream_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers().get("x-vibe-dropped-fields").unwrap(),
+        "custom_ext,store"
+    );
+    let body = r.text().await.unwrap();
+    assert!(body.contains("[DONE]"), "{body}");
+}
+
+#[tokio::test]
 async fn canonical_cache_key_differentiates_max_tokens() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;

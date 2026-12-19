@@ -138,6 +138,7 @@ async fn non_stream_success_carries_reported_usage() {
             status,
             body,
             usage,
+            ..
         } => {
             assert_eq!(status, 200);
             assert_eq!(body["id"], "c1");
@@ -516,7 +517,10 @@ async fn stream_forwards_decoded_chunks_then_done() {
     let resp = upstream_for(&mock)
         .execute(req("mock", true, Duration::from_secs(5)))
         .await;
-    let UpstreamResponse::Stream { mut events, status } = resp else {
+    let UpstreamResponse::Stream {
+        mut events, status, ..
+    } = resp
+    else {
         panic!("expected Stream, got {resp:?}");
     };
     assert_eq!(status, 200);
@@ -702,6 +706,78 @@ async fn stream_error_status_becomes_json_for_failover() {
         }
         other => panic!("expected Json, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn error_response_carries_upstream_stated_wait_unclamped() {
+    // Wave 46: a 429 stating Retry-After: 3600 reaches the
+    // driver as a one-hour wait — the 600s health-cooldown
+    // clamp must not shorten the client-facing hint. Both the
+    // JSON and pre-stream error paths.
+    for stream in [false, true] {
+        let mock = MockUpstream::json_with_headers(
+            429,
+            r#"{"error":{"message":"rate limit"}}"#,
+            vec![("retry-after".into(), "3600".into())],
+        )
+        .await;
+        let resp = upstream_for(&mock)
+            .execute(req("mock", stream, Duration::from_secs(5)))
+            .await;
+        match resp {
+            UpstreamResponse::Json {
+                status,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(
+                    retry_after,
+                    Some(Duration::from_secs(3600)),
+                    "stream={stream}"
+                );
+            }
+            other => panic!("expected Json, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_conversion_reports_dropped_fields() {
+    // Wave 46: fields Anthropic shape cannot express are named
+    // on the response (names only); consumed fields are not.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#,
+    )
+    .await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.body = serde_json::json!({
+        "model": "m1",
+        "messages": [{"role": "user", "content": "x"}],
+        "user": "u-1",
+        "store": true,
+        "custom_ext": {"secret": "never-signalled"},
+    });
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    match resp {
+        UpstreamResponse::Json {
+            status,
+            dropped_fields,
+            ..
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(dropped_fields, ["custom_ext", "store"]);
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+    // The dropped fields never reached the wire either.
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains("custom_ext"), "{sent}");
+    assert!(!sent.contains("never-signalled"), "{sent}");
 }
 
 #[tokio::test]
@@ -2910,6 +2986,7 @@ async fn gemini_non_stream_url_header_and_body() {
             status,
             body,
             usage,
+            ..
         } => {
             assert_eq!(status, 200);
             assert_eq!(body["choices"][0]["message"]["content"], "hi");
@@ -3040,6 +3117,7 @@ async fn ollama_non_stream_explicit_stream_false() {
             status,
             body,
             usage,
+            ..
         } => {
             assert_eq!(status, 200);
             assert_eq!(body["choices"][0]["message"]["content"], "hi");
@@ -3200,6 +3278,7 @@ async fn prewarm_empty_max_tokens_answer_is_success_with_usage() {
             status,
             body,
             usage,
+            ..
         } => {
             assert_eq!(status, 200);
             assert_eq!(body["choices"][0]["finish_reason"], "length", "{body}");
@@ -3237,6 +3316,7 @@ async fn prewarm_absent_usage_is_unknown_not_zero() {
             status,
             body,
             usage,
+            ..
         } => {
             assert_eq!(status, 200);
             assert_eq!(usage, None, "absent usage is unknown, not reported zero");

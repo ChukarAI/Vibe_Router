@@ -108,7 +108,14 @@ pub enum RouterError {
     /// An upstream 4xx that is the *client's* problem: passed through with
     /// the upstream's status and message, since re-writing it here would
     /// hide what the provider actually said.
-    Upstream { status: u16, message: String },
+    Upstream {
+        status: u16,
+        message: String,
+        /// The upstream's stated `Retry-After` wait in seconds,
+        /// when it sent one: preserved on the client response
+        /// instead of being dropped with the envelope rewrite.
+        retry_after_secs: Option<u32>,
+    },
 }
 
 impl RouterError {
@@ -247,6 +254,9 @@ impl RouterError {
                 retry_after_secs, ..
             }
             | RouterError::AllUnavailable {
+                retry_after_secs, ..
+            }
+            | RouterError::Upstream {
                 retry_after_secs, ..
             } => retry_after_secs.map(|s| s.clamp(1, 86_400)),
             // The daily budget resets at the UTC day boundary, so
