@@ -4306,8 +4306,9 @@ pub async fn api_proxy_create(
     // only once the lock is held and reads `allow_local_upstreams`
     // fresh: validating before queueing on the lock let a reload
     // flip the flag true→false while this create waited, then
-    // persist a local proxy the new config forbids (and proxies
-    // have no request-time SSRF re-check to catch it later).
+    // persist a local proxy the new config forbids (the
+    // transport's use-time literal re-check would refuse it,
+    // but persisting a dead-on-arrival entry is still wrong).
     let _mutation = state.admin_mutations.lock().await;
     let mut allow_local = state.allow_local_upstreams();
     loop {
@@ -4339,6 +4340,7 @@ pub async fn api_proxy_create(
         weight: input
             .weight
             .unwrap_or_else(|| existing.as_ref().map_or(1, |p| p.weight)),
+        origin: vibe_router_providers::ProxyOrigin::Stored,
     };
     let record = crate::state::proxy_record_from_entry(&proxy);
     // Honest outcome against the previously stored record, so
@@ -6155,6 +6157,7 @@ mod second_pass_audit_tests {
                 tag: vibe_router_providers::ProxyTag::Direct,
                 enabled: true,
                 weight: 1,
+                origin: vibe_router_providers::ProxyOrigin::Stored,
             });
         for resp in [
             api_status(State(state.clone())).await,

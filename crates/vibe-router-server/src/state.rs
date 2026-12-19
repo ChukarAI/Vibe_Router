@@ -25,7 +25,7 @@ use parking_lot::{Mutex, RwLock};
 use vibe_router_config::{AppConfig, ConfigClassifier};
 use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
 use vibe_router_health::HealthState;
-use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyTag, Registry};
+use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyOrigin, ProxyTag, Registry};
 use vibe_router_routing::{BudgetGate, Policy, Router};
 use vibe_router_storage::{
     CostBreakdown, ModelUsageAggregate, ProxyRecord, Rates, SqliteStore, StorageBackend, Store,
@@ -1985,6 +1985,7 @@ pub fn proxy_entry_from_record(pr: &ProxyRecord) -> ProxyEntry {
         tag: pr.tag.parse::<ProxyTag>().unwrap_or(ProxyTag::Direct),
         enabled: pr.enabled,
         weight: pr.weight.max(1),
+        origin: ProxyOrigin::Stored,
     }
 }
 

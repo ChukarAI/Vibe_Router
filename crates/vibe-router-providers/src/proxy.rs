@@ -6,6 +6,7 @@
 //!     Each API key consistently routes through the same proxy instance to avoid IP-hopping fraud flags.
 //!   * Built-in Cloudflare Worker Reverse-Proxy Relay script ready to deploy.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -163,6 +164,23 @@ fn default_weight() -> u32 {
     1
 }
 
+/// Where a proxy entry came from. `Stored` entries are
+/// operator-authored (admin API / restored from storage) and
+/// get the transport's use-time literal SSRF re-check: a
+/// stored local/private proxy created while
+/// `allow_local_upstreams` was on must stop serving when a
+/// reload turns it off. `Discovered` entries (host env,
+/// probed local VPN ports) are local by construction and
+/// exempt — that is their whole point. Serialized additively
+/// on `GET /api/proxies`; absent in older payloads = `Stored`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyOrigin {
+    #[default]
+    Stored,
+    Discovered,
+}
+
 /// A registered proxy endpoint.
 ///
 /// `Debug` is manual: the URL routinely embeds `user:pass@`
@@ -178,6 +196,8 @@ pub struct ProxyEntry {
     pub enabled: bool,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    #[serde(default)]
+    pub origin: ProxyOrigin,
 }
 
 impl std::fmt::Debug for ProxyEntry {
@@ -188,6 +208,7 @@ impl std::fmt::Debug for ProxyEntry {
             .field("tag", &self.tag)
             .field("enabled", &self.enabled)
             .field("weight", &self.weight)
+            .field("origin", &self.origin)
             .finish()
     }
 }
@@ -200,7 +221,14 @@ impl ProxyEntry {
             tag,
             enabled: true,
             weight: 1,
+            origin: ProxyOrigin::Stored,
         }
+    }
+
+    /// Mark this entry auto-discovered (env / local probe).
+    pub fn discovered(mut self) -> Self {
+        self.origin = ProxyOrigin::Discovered;
+        self
     }
 }
 
@@ -229,13 +257,24 @@ pub fn sticky_proxy_index(key_identifier: &str, pool_len: usize) -> usize {
 /// impl, so pool dumps never print proxy credentials.
 #[derive(Default, Clone)]
 pub struct ProxyPool {
-    proxies: Arc<RwLock<Vec<ProxyEntry>>>,
+    inner: Arc<RwLock<ProxyPoolInner>>,
+}
+
+/// Visible entries plus discovered entries shadowed by a
+/// stored entry with the same id. Deleting the stored entry
+/// reveals the shadow instead of losing the discovered proxy
+/// until the next restart/discovery pass (the provider
+/// registry's shadowed-runtime layering, for proxies).
+#[derive(Default)]
+struct ProxyPoolInner {
+    proxies: Vec<ProxyEntry>,
+    shadowed_discovered: HashMap<String, ProxyEntry>,
 }
 
 impl std::fmt::Debug for ProxyPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyPool")
-            .field("proxies", &*self.proxies.read())
+            .field("proxies", &self.inner.read().proxies)
             .finish()
     }
 }
@@ -246,52 +285,92 @@ impl ProxyPool {
     }
 
     pub fn with_proxies(proxies: Vec<ProxyEntry>) -> Self {
-        Self {
-            proxies: Arc::new(RwLock::new(proxies)),
+        let pool = Self::new();
+        for proxy in proxies {
+            match proxy.origin {
+                ProxyOrigin::Stored => pool.add(proxy),
+                ProxyOrigin::Discovered => {
+                    pool.add_if_absent(proxy);
+                }
+            }
         }
+        pool
     }
 
-    /// Add or update a proxy entry by id.
+    /// Add or update a proxy entry by id. A stored entry
+    /// displacing a discovered one stashes the discovered
+    /// entry as a shadow (revealed when the stored entry is
+    /// deleted); a discovered entry arriving over a stored one
+    /// is stashed the same way and never displaces it.
     pub fn add(&self, proxy: ProxyEntry) {
-        let mut list = self.proxies.write();
-        list.retain(|p| p.id != proxy.id);
-        list.push(proxy);
+        let mut inner = self.inner.write();
+        if let Some(existing) = inner.proxies.iter().find(|p| p.id == proxy.id).cloned() {
+            match (existing.origin, proxy.origin) {
+                (ProxyOrigin::Discovered, ProxyOrigin::Stored) => {
+                    inner.shadowed_discovered.insert(proxy.id.clone(), existing);
+                }
+                (ProxyOrigin::Stored, ProxyOrigin::Discovered) => {
+                    inner.shadowed_discovered.insert(proxy.id.clone(), proxy);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        inner.proxies.retain(|p| p.id != proxy.id);
+        inner.proxies.push(proxy);
     }
 
     /// Add a proxy entry only when no entry with its id exists,
     /// returning whether it was inserted. Discovery uses this so
     /// a stored/configured entry (including one the operator
     /// disabled or reweighted) always wins over a rediscovered
-    /// candidate with the same id.
+    /// candidate with the same id; the refused discovered
+    /// candidate is stashed as a shadow, so deleting the stored
+    /// entry later reveals it instead of losing it until the
+    /// next discovery pass.
     pub fn add_if_absent(&self, proxy: ProxyEntry) -> bool {
-        let mut list = self.proxies.write();
-        if list.iter().any(|p| p.id == proxy.id) {
+        let mut inner = self.inner.write();
+        if let Some(existing) = inner.proxies.iter().find(|p| p.id == proxy.id) {
+            if existing.origin == ProxyOrigin::Stored && proxy.origin == ProxyOrigin::Discovered {
+                inner.shadowed_discovered.insert(proxy.id.clone(), proxy);
+            }
             return false;
         }
-        list.push(proxy);
+        inner.proxies.push(proxy);
         true
     }
 
-    /// Delete a proxy entry by id.
+    /// Delete a proxy entry by id. Deleting a stored entry
+    /// that shadowed a discovered one reveals the shadow (it
+    /// becomes the visible entry; deleting again then hits
+    /// the caller's discovered-only refusal).
     pub fn remove(&self, id: &str) -> bool {
-        let mut list = self.proxies.write();
-        let len_before = list.len();
-        list.retain(|p| p.id != id);
-        list.len() < len_before
+        let mut inner = self.inner.write();
+        let len_before = inner.proxies.len();
+        inner.proxies.retain(|p| p.id != id);
+        if inner.proxies.len() < len_before {
+            if let Some(shadow) = inner.shadowed_discovered.remove(id) {
+                inner.proxies.push(shadow);
+            }
+            true
+        } else {
+            inner.shadowed_discovered.remove(id).is_some()
+        }
     }
 
-    /// List all registered proxies.
+    /// List all registered (visible) proxies. Shadowed
+    /// discovered entries are not listed until revealed.
     pub fn list(&self) -> Vec<ProxyEntry> {
-        self.proxies.read().clone()
+        self.inner.read().proxies.clone()
     }
 
     /// Number of active proxies.
     pub fn len(&self) -> usize {
-        self.proxies.read().len()
+        self.inner.read().proxies.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.proxies.read().is_empty()
+        self.inner.read().proxies.is_empty()
     }
 
     /// Auto-discover host environment proxies and local VPN ports (`10808`, `10809`, `7890`, `2080`).
@@ -320,6 +399,7 @@ impl ProxyPool {
                         tag: ProxyTag::Direct,
                         enabled: true,
                         weight: 1,
+                        origin: ProxyOrigin::Discovered,
                     }) {
                         tracing::info!(
                             env = key,
@@ -350,6 +430,7 @@ impl ProxyPool {
                         tag: ProxyTag::Direct,
                         enabled: true,
                         weight: 1,
+                        origin: ProxyOrigin::Discovered,
                     })
                 {
                     tracing::info!(
@@ -362,14 +443,22 @@ impl ProxyPool {
         }
     }
 
-    /// Select a sticky proxy deterministically for `key_identifier` with optional tag whitelist.
+    /// Select a sticky proxy deterministically for
+    /// `key_identifier` with optional tag whitelist, weighted
+    /// by each entry's `weight`: the hash lands in
+    /// `[0, total_weight)` and a cumulative walk picks the
+    /// entry whose span contains it, so a weight-3 proxy
+    /// takes ~3x the keys of a weight-1 sibling while every
+    /// key still sticks to one proxy. All weights 1 (the
+    /// default) is exactly the old unweighted index.
     pub fn select_sticky(
         &self,
         key_identifier: &str,
         tag_whitelist: Option<&[ProxyTag]>,
     ) -> Option<ProxyEntry> {
-        let list = self.proxies.read();
-        let matching: Vec<&ProxyEntry> = list
+        let inner = self.inner.read();
+        let matching: Vec<&ProxyEntry> = inner
+            .proxies
             .iter()
             .filter(|p| p.enabled)
             .filter(|p| {
@@ -382,11 +471,20 @@ impl ProxyPool {
             .collect();
 
         if matching.is_empty() {
-            None
-        } else {
-            let idx = sticky_proxy_index(key_identifier, matching.len());
-            Some(matching[idx].clone())
+            return None;
         }
+        let total_weight: u64 = matching.iter().map(|p| u64::from(p.weight.max(1))).sum();
+        let mut slot = fnv1a_hash(key_identifier) % total_weight;
+        for entry in &matching {
+            let weight = u64::from(entry.weight.max(1));
+            if slot < weight {
+                return Some((*entry).clone());
+            }
+            slot -= weight;
+        }
+        // Unreachable: slot < total_weight and the walk
+        // subtracts exactly total_weight.
+        matching.last().map(|entry| (*entry).clone())
     }
 }
 
@@ -741,6 +839,7 @@ mod tests {
             tag: ProxyTag::Datacenter,
             enabled: false,
             weight: 7,
+            origin: ProxyOrigin::Stored,
         });
         std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9999");
         pool.auto_discover_local_proxies();
@@ -768,6 +867,110 @@ mod tests {
             "http://127.0.0.1:7890",
             ProxyTag::Direct,
         )));
+    }
+
+    #[test]
+    fn deleting_stored_proxy_reveals_shadowed_discovered() {
+        // Stored-over-discovered: the discovered entry is
+        // stashed, not destroyed, and delete reveals it.
+        let pool = ProxyPool::new();
+        assert!(pool.add_if_absent(
+            ProxyEntry::new("env-HTTPS_PROXY", "http://127.0.0.1:7890", ProxyTag::Direct)
+                .discovered()
+        ));
+        pool.add(ProxyEntry::new(
+            "env-HTTPS_PROXY",
+            "http://stored.example:8080",
+            ProxyTag::Datacenter,
+        ));
+        let list = pool.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].origin, ProxyOrigin::Stored);
+        assert!(pool.remove("env-HTTPS_PROXY"));
+        let list = pool.list();
+        assert_eq!(list.len(), 1, "shadow revealed: {list:?}");
+        assert_eq!(list[0].origin, ProxyOrigin::Discovered);
+        assert_eq!(list[0].url, "http://127.0.0.1:7890");
+        // Delete-again removes the discovered entry itself
+        // (the API layer 409s before reaching here).
+        assert!(pool.remove("env-HTTPS_PROXY"));
+        assert!(pool.is_empty());
+        assert!(!pool.remove("env-HTTPS_PROXY"));
+
+        // Discovered-after-stored (restart order: restore, then
+        // discovery): refused as visible, stashed as shadow.
+        let pool = ProxyPool::new();
+        pool.add(ProxyEntry::new(
+            "env-HTTPS_PROXY",
+            "http://stored.example:8080",
+            ProxyTag::Datacenter,
+        ));
+        assert!(!pool.add_if_absent(
+            ProxyEntry::new("env-HTTPS_PROXY", "http://127.0.0.1:7890", ProxyTag::Direct)
+                .discovered()
+        ));
+        assert_eq!(pool.list()[0].origin, ProxyOrigin::Stored);
+        assert!(pool.remove("env-HTTPS_PROXY"));
+        let list = pool.list();
+        assert_eq!(list.len(), 1, "shadow revealed: {list:?}");
+        assert_eq!(list[0].origin, ProxyOrigin::Discovered);
+    }
+
+    #[test]
+    fn weighted_sticky_selection_honors_weight() {
+        let pool = ProxyPool::new();
+        let mut heavy = ProxyEntry::new("heavy", "http://heavy.example", ProxyTag::Direct);
+        heavy.weight = 9;
+        pool.add(heavy);
+        pool.add(ProxyEntry::new(
+            "light",
+            "http://light.example",
+            ProxyTag::Direct,
+        ));
+        let mut heavy_count = 0;
+        for i in 0..1000 {
+            let picked = pool.select_sticky(&format!("key-{i}"), None).unwrap();
+            // Sticky: same key, same proxy, every time.
+            assert_eq!(
+                pool.select_sticky(&format!("key-{i}"), None).unwrap().id,
+                picked.id
+            );
+            if picked.id == "heavy" {
+                heavy_count += 1;
+            }
+        }
+        assert!(
+            (800..=970).contains(&heavy_count),
+            "weight 9:1 should take ~90% of keys, got {heavy_count}/1000"
+        );
+
+        // All weights 1: identical to the unweighted index.
+        let pool = ProxyPool::new();
+        for id in ["a", "b", "c", "d"] {
+            pool.add(ProxyEntry::new(
+                id,
+                format!("http://{id}.example"),
+                ProxyTag::Direct,
+            ));
+        }
+        for i in 0..200 {
+            let key = format!("key-{i}");
+            let expected = ["a", "b", "c", "d"][sticky_proxy_index(&key, 4)];
+            assert_eq!(pool.select_sticky(&key, None).unwrap().id, expected);
+        }
+    }
+
+    #[test]
+    fn proxy_origin_defaults_to_stored_and_serializes_additively() {
+        // Older payloads without `origin` read as stored; new
+        // payloads carry it (additive on GET /api/proxies).
+        let old: ProxyEntry = serde_json::from_value(serde_json::json!({
+            "id": "p", "url": "http://proxy.example", "tag": "direct"
+        }))
+        .unwrap();
+        assert_eq!(old.origin, ProxyOrigin::Stored);
+        let shown = serde_json::to_value(old.discovered()).unwrap();
+        assert_eq!(shown["origin"], "discovered");
     }
 
     #[test]

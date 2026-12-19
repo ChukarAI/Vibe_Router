@@ -54,7 +54,8 @@ use vibe_router_translate::SseDecoder;
 
 use crate::pool::InFlightGuard;
 use crate::proxy::{
-    no_proxy_entries_from_env, redact_proxy_url, should_bypass_proxy, ProxyEntry, ProxyTag,
+    no_proxy_entries_from_env, redact_proxy_url, should_bypass_proxy, ProxyEntry, ProxyOrigin,
+    ProxyTag,
 };
 use crate::{ConfigProvider, Registry};
 
@@ -469,6 +470,54 @@ impl HttpUpstream {
                 self.client.clone()
             }
         }
+    }
+
+    /// Use-time literal SSRF re-check for a selected proxy.
+    /// Stored proxies were validated at creation, but a reload
+    /// can tighten `allow_local_upstreams` afterwards — and
+    /// restored entries were never re-validated against the
+    /// current flag at all — so a stored proxy naming a
+    /// loopback/private/link-local literal (or `localhost`)
+    /// is refused here when the flag is off. Discovered
+    /// proxies (env / local VPN probes) are local by
+    /// construction and exempt. Literal-only, deliberately:
+    /// no per-request DNS for the proxy host, so a stored
+    /// hostname that rebinds to a private address stays a
+    /// deferred residual (creation-time validation resolved
+    /// it once). An unparseable URL is not literal-blocked;
+    /// the existing invalid-proxy handling decides it.
+    /// Refusal is a NotContacted transport error at the
+    /// selection sites — the driver fails over to the next
+    /// candidate; there is never a silent direct-egress
+    /// fallback past a refused proxy.
+    fn stored_proxy_is_blocked(&self, proxy: &ProxyEntry) -> bool {
+        if proxy.origin != ProxyOrigin::Stored || self.allow_local_upstreams() {
+            return false;
+        }
+        let Ok(url) = url::Url::parse(&proxy.url) else {
+            return false;
+        };
+        match url.host() {
+            Some(url::Host::Ipv4(ip)) => crate::ssrf::is_blocked_ip(&std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => crate::ssrf::is_blocked_ip(&std::net::IpAddr::V6(ip)),
+            Some(url::Host::Domain(domain)) => {
+                let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+                domain == "localhost" || domain.ends_with(".localhost")
+            }
+            None => false,
+        }
+    }
+
+    fn blocked_proxy_error(&self, proxy: &ProxyEntry) -> UpstreamResponse {
+        UpstreamResponse::Transport(transport(
+            TransportErrorKind::NotContacted,
+            format!(
+                "stored proxy `{}` targets a local/private address and \
+                 allow_local_upstreams is off; refusing to use it \
+                 (no direct fallback)",
+                proxy.id
+            ),
+        ))
     }
 
     /// Resolve (client, request URL, optional reverse-relay target) for a proxy.
@@ -1192,6 +1241,11 @@ impl UpstreamClient for HttpUpstream {
         // routed through a sticky proxy when one is registered.
         if provider.key_pool.is_empty() {
             let proxy = self.registry.proxies().select_sticky(&provider.id, None);
+            if let Some(proxy) = &proxy {
+                if self.stored_proxy_is_blocked(proxy) {
+                    return self.blocked_proxy_error(proxy);
+                }
+            }
             let (client, url, relay) = self.route_for(proxy.as_ref(), &base_url);
             // No key slot to own, but the stream's terminal outcome still
             // belongs in health (it used to be booked as a success at open).
@@ -1374,6 +1428,18 @@ impl UpstreamClient for HttpUpstream {
                 .registry
                 .proxies()
                 .select_sticky(&secret_identifier(&secret_ref), None);
+            if let Some(proxy) = &proxy {
+                if self.stored_proxy_is_blocked(proxy) {
+                    // A previous key already contacted the
+                    // upstream: its verdict stands, exactly as
+                    // when the health gate refuses rotation —
+                    // a local NotContacted here would mask it.
+                    if let Some(contacted_error) = last_contacted_error {
+                        return contacted_error;
+                    }
+                    return self.blocked_proxy_error(proxy);
+                }
+            }
             let (client, url, relay) = self.route_for(proxy.as_ref(), &base_url);
             // For streams the outcome is reported by the pump when the
             // stream ends, not at open — and the pump owns the in-flight

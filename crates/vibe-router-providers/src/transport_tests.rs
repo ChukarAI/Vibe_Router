@@ -298,13 +298,89 @@ async fn loopback_upstream_bypasses_a_dead_proxy() {
         "http://127.0.0.1:9",
         ProxyTag::Direct,
     ));
+    // Stored local proxy: only usable under the allow-local
+    // opt-in (use-time literal SSRF re-check).
     let resp = HttpUpstream::new(registry)
+        .with_allow_local_upstreams(true)
         .execute(req("mock", false, Duration::from_secs(5)))
         .await;
     assert!(
         matches!(resp, UpstreamResponse::Json { status: 200, .. }),
         "loopback must go direct, got {resp:?}"
     );
+}
+
+#[tokio::test]
+async fn stored_local_proxy_blocked_at_use_discovered_exempt() {
+    // A stored proxy naming a loopback literal (created while
+    // allow_local_upstreams was on, or restored) must refuse
+    // at use time when the flag is off — NotContacted, never
+    // silent direct egress. The same entry discovered is
+    // exempt (local by construction), and flipping the flag
+    // on unblocks the stored one. The mock upstream is
+    // loopback, so an unblocked proxy is bypassed for it and
+    // the request succeeds direct.
+    let mock = MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+
+    let registry = registry_for(provider("mock", &mock.url(), ""));
+    registry.proxies().add(ProxyEntry::new(
+        "stored-local",
+        "http://127.0.0.1:9",
+        ProxyTag::Direct,
+    ));
+    let resp = HttpUpstream::new(registry.clone())
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NotContacted, "{}", e.message);
+            assert!(e.message.contains("stored-local"), "{}", e.message);
+        }
+        other => panic!("expected blocked-proxy refusal, got {other:?}"),
+    }
+    // Opt-in on: the same stored proxy is usable again.
+    let resp = HttpUpstream::new(registry)
+        .with_allow_local_upstreams(true)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "allow-local on must unblock, got {resp:?}"
+    );
+
+    // Discovered twin: exempt with the flag off.
+    let registry = registry_for(provider("mock", &mock.url(), ""));
+    registry.proxies().add(
+        ProxyEntry::new("env-HTTPS_PROXY", "http://127.0.0.1:9", ProxyTag::Direct).discovered(),
+    );
+    let resp = HttpUpstream::new(registry)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "discovered local proxy must be exempt, got {resp:?}"
+    );
+
+    // `localhost` names are literal-blocked too (key-pool site).
+    let registry = registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-one", "sk-two"],
+    ));
+    registry.proxies().add(ProxyEntry::new(
+        "stored-localhost",
+        "http://localhost:9",
+        ProxyTag::Direct,
+    ));
+    let resp = HttpUpstream::new(registry)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NotContacted, "{}", e.message)
+        }
+        other => panic!("expected blocked-proxy refusal, got {other:?}"),
+    }
 }
 
 #[tokio::test]
