@@ -23,9 +23,9 @@ use crate::anthropic::{
     MAX_TOOL_NAME_BYTES,
 };
 use crate::common::{
-    allowed_tools_parts, base64_decode, copy_cache_control, effort_to_budget, history_tool_input,
-    is_server_tool_block, reject_inexpressible, server_tool_placeholder, tool_choice_entry_name,
-    validate_canonical_tool_choice,
+    allowed_tools_parts, base64_decode, copy_cache_control, effort_to_budget,
+    explicit_reasoning_effort, history_tool_input, is_server_tool_block, reject_inexpressible,
+    server_tool_placeholder, tool_choice_entry_name, validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to an Anthropic Messages request.
@@ -413,37 +413,42 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
     // `reasoning_effort` may also arrive nested (`reasoning:
     // {effort}`); "none" is an explicit disable and wins over a
     // preserved thinking config — it must not be upgraded.
-    let reasoning_effort = openai
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            openai
-                .get("reasoning")
-                .and_then(|r| r.get("effort"))
-                .and_then(Value::as_str)
-        });
-    if reasoning_effort == Some("none") {
+    // Normalized (trim + lowercase) like the Gemini/Ollama
+    // converters: a case-variant "None" is the explicit
+    // disable, not an unknown level to drop silently.
+    let reasoning_effort = explicit_reasoning_effort(openai);
+    if reasoning_effort.as_deref() == Some("none") {
         req["thinking"] = json!({"type": "disabled"});
     } else if let Some(thinking) = openai.get("_vibe_thinking") {
         if thinking.is_object() {
             req["thinking"] = thinking.clone();
         }
-    } else if let Some(effort) = reasoning_effort {
+    } else if let Some(effort) = reasoning_effort.as_deref() {
+        // An unknown level is loud here, as toward Gemini and
+        // Ollama — it used to vanish silently. (When the
+        // model's declared levels are known, coercion has
+        // already stripped it and signalled the drop instead.)
+        let Some(budget) = effort_to_budget(effort) else {
+            return Err(format!(
+                "`reasoning_effort: {effort}` cannot be expressed in Anthropic shape"
+            ));
+        };
         let temperature_ok = openai
             .get("temperature")
             .and_then(Value::as_f64)
             .is_none_or(|t| (t - 1.0).abs() < f64::EPSILON);
+        // Skipped thinking (temperature conflict, or no room
+        // for the minimum budget under max_tokens) is signalled
+        // as a dropped `reasoning_effort` — see dropped.rs.
         if temperature_ok {
-            if let Some(budget) = effort_to_budget(effort) {
-                let budget = budget.min(max_tokens.saturating_sub(1));
-                if budget >= 1024 {
-                    req["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
-                    // Anthropic requires temperature 1 (or unset)
-                    // with thinking; pin it explicitly when the
-                    // client set it to 1 already it is unchanged.
-                    if req.get("temperature").is_some() {
-                        req["temperature"] = json!(1.0);
-                    }
+            let budget = budget.min(max_tokens.saturating_sub(1));
+            if budget >= 1024 {
+                req["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                // Anthropic requires temperature 1 (or unset)
+                // with thinking; pin it explicitly when the
+                // client set it to 1 already it is unchanged.
+                if req.get("temperature").is_some() {
+                    req["temperature"] = json!(1.0);
                 }
             }
         }
@@ -456,7 +461,7 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
         if output_config.is_object() {
             let mut output_config = output_config.clone();
             // A "none" effort strips the preserved effort too.
-            if reasoning_effort == Some("none") {
+            if reasoning_effort.as_deref() == Some("none") {
                 if let Some(obj) = output_config.as_object_mut() {
                     obj.remove("effort");
                 }
@@ -2122,6 +2127,31 @@ mod tests {
         let anth = openai_to_anthropic_request(&conflict).unwrap();
         assert!(anth.get("thinking").is_none(), "{anth}");
         assert_eq!(anth["temperature"], 0.2);
+
+        // Wave 47 audit: an unknown effort used to vanish
+        // silently here while Gemini/Ollama reject it loudly;
+        // a case-variant "none" was not recognized as the
+        // explicit disable and also vanished. Wrong-typed
+        // effort spellings reject like other inexpressible
+        // fields.
+        for bad in [
+            json!({"model": "m", "reasoning_effort": "turbo",
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "reasoning_effort": 3,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "reasoning": {"effort": 3},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "reasoning": "high",
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            assert!(openai_to_anthropic_request(&bad).is_err(), "{bad}");
+        }
+        let none = json!({
+            "model": "m", "reasoning_effort": " None ",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let anth = openai_to_anthropic_request(&none).unwrap();
+        assert_eq!(anth["thinking"]["type"], "disabled", "{anth}");
     }
 
     #[test]

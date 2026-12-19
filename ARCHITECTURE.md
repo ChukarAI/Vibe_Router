@@ -442,6 +442,18 @@ for a combo. Coercion itself is a pure function in `vibe-router-translate`
 (`coerce_reasoning_effort`), applied by the HTTP transport against the
 concrete target model of each attempt — including a combo's selected
 member — so an upstream never receives a level it is known to reject.
+Coercion covers every effort spelling in the body (flat
+`reasoning_effort`, nested `reasoning.effort`, the verbatim
+Anthropic thinking/output config, Ollama `think`), because each
+converter reads a different one and the OpenAI identity forwards
+them all; a strip signals in `x-vibe-dropped-fields`. Native
+conversion of an explicit effort is generation-aware where the
+wire format is: Gemini 3+ takes `thinkingLevel` (no disable, no
+xhigh on 3.x), Gemini 2.5 a capped `thinkingBudget` (Pro cannot
+disable), Anthropic a thinking budget (unknown levels reject
+loudly; effort skipped for a temperature conflict or a cramped
+`max_tokens` signals as dropped), Ollama `think` as boolean or
+level string.
 
 ### Model-intelligence advertising
 

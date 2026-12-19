@@ -1625,16 +1625,18 @@ impl UpstreamClient for HttpUpstream {
                 .and_then(|m| m.effort_levels.as_ref())
             {
                 // Effort coercion strips a level no supported
-                // level sits at or below: that strip is a drop
-                // and signals like any other (a clamp to a
-                // supported level is an alteration, not a drop).
-                let had_effort = request_body.get("reasoning_effort").is_some();
-                vibe_router_translate::coerce_reasoning_effort(&mut request_body, levels);
-                if had_effort
-                    && request_body.get("reasoning_effort").is_none()
-                    && !dropped_fields.iter().any(|f| f == "reasoning_effort")
-                {
-                    dropped_fields.push("reasoning_effort".to_string());
+                // level sits at or below, across every effort
+                // spelling: that strip is a drop and signals
+                // like any other (a clamp to a supported level
+                // is an alteration, not a drop).
+                let stripped =
+                    vibe_router_translate::coerce_reasoning_effort(&mut request_body, levels);
+                for field in &stripped {
+                    if !dropped_fields.iter().any(|f| f == field) {
+                        dropped_fields.push(field.to_string());
+                    }
+                }
+                if !stripped.is_empty() {
                     dropped_fields.sort();
                     dropped_fields.truncate(vibe_router_translate::MAX_DROPPED_FIELDS);
                 }

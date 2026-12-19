@@ -710,6 +710,35 @@ pub(crate) fn reject_inexpressible(openai: &Value, shape: &str) -> Result<(), St
             }
         }
     }
+    // Effort spellings: a wrong-typed `reasoning_effort` /
+    // `reasoning` / `reasoning.effort` (or an empty string)
+    // used to read as absent in every native converter — the
+    // client's thinking ask vanished silently. Loud instead,
+    // like the other wrong-typed fields above. (An unknown
+    // *string* level is each converter's own loud Err, except
+    // where effort coercion already stripped it against a
+    // model's declared levels.)
+    if let Some(effort) = openai.get("reasoning_effort").filter(|v| !v.is_null()) {
+        if !effort.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(format!(
+                "`reasoning_effort` must be a non-empty string; it cannot be expressed in {shape} shape otherwise"
+            ));
+        }
+    }
+    if let Some(reasoning) = openai.get("reasoning").filter(|v| !v.is_null()) {
+        let Some(reasoning) = reasoning.as_object() else {
+            return Err(format!(
+                "`reasoning` must be an object; it cannot be expressed in {shape} shape otherwise"
+            ));
+        };
+        if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
+            if !effort.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(format!(
+                    "`reasoning.effort` must be a non-empty string; it cannot be expressed in {shape} shape otherwise"
+                ));
+            }
+        }
+    }
     // Preserved unknown Anthropic top-level fields only restore
     // toward an Anthropic upstream (routing already refuses
     // other candidates via the require-anthropic mark; this is

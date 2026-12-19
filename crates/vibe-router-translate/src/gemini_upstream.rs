@@ -723,17 +723,114 @@ fn generation_config(openai: &Value) -> Result<Value, String> {
         }
     }
     if let Some(effort) = explicit_reasoning_effort(openai) {
-        if effort == "none" {
-            config["thinkingConfig"] = json!({"thinkingBudget": 0, "includeThoughts": false});
-        } else if let Some(budget) = effort_to_budget(&effort) {
-            config["thinkingConfig"] = json!({"thinkingBudget": budget, "includeThoughts": true});
-        } else {
-            return Err(format!(
-                "`reasoning_effort: {effort}` cannot be expressed in Gemini shape"
-            ));
-        }
+        config["thinkingConfig"] = thinking_config(openai, &effort)?;
     }
     Ok(config)
+}
+
+/// How the target model takes a thinking control. Gemini 3+
+/// uses the `thinkingLevel` enum (`thinkingBudget` is
+/// deprecated there and rejected on Gemini 4) and cannot
+/// disable thinking; Gemini 2.5 uses a numeric budget with a
+/// per-model ceiling, and 2.5 Pro cannot disable thinking
+/// either. Unknown model names keep the legacy budget
+/// spelling — the provider may not be Google at all.
+enum GeminiThinking {
+    Level { major: u32 },
+    Budget { max: Option<u64>, can_disable: bool },
+}
+
+fn gemini_thinking(model: &str) -> GeminiThinking {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let Some(rest) = name.strip_prefix("gemini-") else {
+        return GeminiThinking::Budget {
+            max: None,
+            can_disable: true,
+        };
+    };
+    let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(major) = major.parse::<u32>() else {
+        return GeminiThinking::Budget {
+            max: None,
+            can_disable: true,
+        };
+    };
+    if major >= 3 {
+        return GeminiThinking::Level { major };
+    }
+    if rest.starts_with("2.5") {
+        // Documented 2.5 ceilings: Pro 32768 (and thinking
+        // cannot be switched off), Flash / Flash-Lite 24576.
+        if rest.contains("pro") {
+            return GeminiThinking::Budget {
+                max: Some(32768),
+                can_disable: false,
+            };
+        }
+        return GeminiThinking::Budget {
+            max: Some(24576),
+            can_disable: true,
+        };
+    }
+    GeminiThinking::Budget {
+        max: None,
+        can_disable: true,
+    }
+}
+
+fn thinking_config(openai: &Value, effort: &str) -> Result<Value, String> {
+    let model = openai.get("model").and_then(Value::as_str).unwrap_or("");
+    match gemini_thinking(model) {
+        GeminiThinking::Level { major } => {
+            if effort == "none" {
+                return Err(
+                    "`reasoning_effort: none` cannot be expressed in Gemini shape:                      thinking cannot be disabled on Gemini 3 and later models"
+                        .to_string(),
+                );
+            }
+            // No xhigh on Gemini 3.x (HIGH is its ceiling);
+            // some Gemini 4 models take XHIGH. A level the
+            // specific model does not take (e.g. MINIMAL on
+            // 3.8 Flash) is the upstream's loud 400, or the
+            // declared effort_levels clamp upstream of here.
+            let level = match effort {
+                "minimal" => "MINIMAL",
+                "low" => "LOW",
+                "medium" => "MEDIUM",
+                "high" => "HIGH",
+                "xhigh" | "max" if major >= 4 => "XHIGH",
+                "xhigh" | "max" => "HIGH",
+                other => {
+                    return Err(format!(
+                        "`reasoning_effort: {other}` cannot be expressed in Gemini shape"
+                    ));
+                }
+            };
+            Ok(json!({"thinkingLevel": level, "includeThoughts": true}))
+        }
+        GeminiThinking::Budget { max, can_disable } => {
+            if effort == "none" {
+                if !can_disable {
+                    return Err(
+                        "`reasoning_effort: none` cannot be expressed in Gemini shape:                          thinking cannot be disabled on this model"
+                            .to_string(),
+                    );
+                }
+                return Ok(json!({"thinkingBudget": 0, "includeThoughts": false}));
+            }
+            let Some(budget) = effort_to_budget(effort) else {
+                return Err(format!(
+                    "`reasoning_effort: {effort}` cannot be expressed in Gemini shape"
+                ));
+            };
+            let budget = max.map_or(budget, |max| budget.min(max));
+            Ok(json!({"thinkingBudget": budget, "includeThoughts": true}))
+        }
+    }
 }
 
 /// Gemini `finishReason` -> OpenAI `finish_reason`. A function
@@ -1449,6 +1546,54 @@ mod tests {
         ] {
             assert!(openai_to_gemini_request(&body).is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn thinking_encoding_follows_gemini_generation() {
+        // Wave 47 audit: Gemini 3+ takes `thinkingLevel`
+        // (`thinkingBudget` is deprecated there and rejected
+        // on Gemini 4), cannot disable thinking, and has no
+        // xhigh on 3.x; Gemini 2.5 Flash caps the budget at
+        // 24576 and 2.5 Pro cannot disable thinking. The old
+        // converter sent a raw budget for every model.
+        let user = json!([{"role": "user", "content": "hi"}]);
+        let out = request(json!({
+            "model": "gemini-3.6-flash", "messages": user,
+            "reasoning_effort": "low"
+        }));
+        let thinking = &out["generationConfig"]["thinkingConfig"];
+        assert_eq!(thinking["thinkingLevel"], "LOW", "{out}");
+        assert!(thinking.get("thinkingBudget").is_none(), "{out}");
+        assert_eq!(thinking["includeThoughts"], true, "{out}");
+
+        // xhigh has no Gemini 3 spelling: HIGH is the ceiling.
+        let out = request(json!({
+            "model": "google/gemini-3.1-pro-preview", "messages": user,
+            "reasoning_effort": "xhigh"
+        }));
+        assert_eq!(
+            out["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH",
+            "{out}"
+        );
+
+        // "none" cannot be expressed where thinking cannot be
+        // switched off: loud, so the chain can fail over.
+        for model in ["gemini-3.6-flash", "gemini-4-argon", "gemini-2.5-pro"] {
+            let body = json!({
+                "model": model, "messages": user, "reasoning_effort": "none"
+            });
+            assert!(openai_to_gemini_request(&body).is_err(), "{body}");
+        }
+
+        // 2.5 Flash budget ceiling.
+        let out = request(json!({
+            "model": "gemini-2.5-flash", "messages": user,
+            "reasoning_effort": "xhigh"
+        }));
+        assert_eq!(
+            out["generationConfig"]["thinkingConfig"]["thinkingBudget"], 24576,
+            "{out}"
+        );
     }
 
     #[test]

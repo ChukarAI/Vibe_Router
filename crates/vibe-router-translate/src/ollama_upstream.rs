@@ -187,9 +187,12 @@ pub fn openai_to_ollama_request_with_client_options(
         }
     }
     // Thinking is only ever asked for explicitly: an explicit
-    // `reasoning_effort` maps to `think`, a client-sent boolean
-    // `think` passes, and nothing is synthesized unprompted
-    // (several Ollama models reject `think` outright).
+    // `reasoning_effort` maps to `think`, a client-sent `think`
+    // passes in either native spelling (boolean, or a level
+    // string on models that support levels, e.g. gpt-oss), and
+    // nothing is synthesized unprompted (several Ollama models
+    // reject `think` outright). An unknown level or a
+    // wrong-typed `think` is loud, like an unknown effort.
     if let Some(effort) = explicit_reasoning_effort(openai) {
         if effort == "none" {
             req["think"] = json!(false);
@@ -200,8 +203,26 @@ pub fn openai_to_ollama_request_with_client_options(
                 "`reasoning_effort: {effort}` cannot be expressed in Ollama shape"
             ));
         }
-    } else if let Some(think) = openai.get("think").and_then(Value::as_bool) {
-        req["think"] = json!(think);
+    } else if let Some(think) = openai.get("think").filter(|v| !v.is_null()) {
+        match think {
+            Value::Bool(think) => req["think"] = json!(think),
+            Value::String(level) => {
+                let level = level.trim().to_ascii_lowercase();
+                if matches!(level.as_str(), "low" | "medium" | "high" | "max") {
+                    req["think"] = json!(level);
+                } else {
+                    return Err(format!(
+                        "`think: {level}` cannot be expressed in Ollama shape"
+                    ));
+                }
+            }
+            _ => {
+                return Err(
+                    "`think` must be a boolean or a level string; it cannot be expressed in Ollama shape"
+                        .to_string(),
+                );
+            }
+        }
     }
     Ok(req)
 }
@@ -908,6 +929,24 @@ mod tests {
         }));
         assert_eq!(out["think"], true);
         assert_eq!(out["format"], json!({"type": "object"}));
+
+        // Wave 47 audit: Ollama's native `think` also takes a
+        // level string ("low"/"medium"/"high"/"max" on models
+        // that support levels, e.g. gpt-oss); it used to be
+        // dropped. An unknown level is loud, like an unknown
+        // reasoning_effort.
+        let out = request(json!({
+            "model": "gpt-oss:20b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "think": "high"
+        }));
+        assert_eq!(out["think"], "high", "{out}");
+        let bad = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "think": "turbo"
+        });
+        assert!(openai_to_ollama_request(&bad).is_err(), "{bad}");
 
         // tool_choice none omits the tools entirely.
         let out = request(json!({

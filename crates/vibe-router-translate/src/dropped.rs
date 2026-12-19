@@ -138,6 +138,43 @@ fn ollama_options_dropped(value: &Value, allow_client_options: bool) -> bool {
     }
 }
 
+/// Synthesized Anthropic thinking is skipped when the client
+/// also set a temperature other than 1 (Anthropic rejects the
+/// combination; the sampling choice wins) or when `max_tokens`
+/// leaves no room for the minimum 1024 budget under it. The
+/// effort is then dropped — signal it. A verbatim thinking
+/// config wins over synthesis and is not a drop; `"none"` is
+/// expressed as disabled thinking in both cases; an unknown
+/// level is a loud converter `Err`, not a drop.
+fn anthropic_effort_dropped(canonical: &Value) -> bool {
+    let Some(effort) = crate::common::explicit_reasoning_effort(canonical) else {
+        return false;
+    };
+    if effort == "none" || crate::common::effort_to_budget(&effort).is_none() {
+        return false;
+    }
+    if canonical
+        .get("_vibe_thinking")
+        .is_some_and(Value::is_object)
+    {
+        return false;
+    }
+    let temperature_conflict = canonical
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .is_some_and(|t| (t - 1.0).abs() >= f64::EPSILON);
+    let max_tokens = canonical
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            canonical
+                .get("max_completion_tokens")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(4096);
+    temperature_conflict || max_tokens <= 1024
+}
+
 /// Top-level canonical-body fields conversion toward `format`
 /// drops silently, sorted, deduplicated, capped at
 /// [`MAX_DROPPED_FIELDS`] signalable names. `canonical` is the
@@ -154,6 +191,9 @@ pub fn dropped_fields(
         return Vec::new();
     };
     let mut dropped: Vec<String> = Vec::new();
+    if format == WireFormat::Anthropic && anthropic_effort_dropped(canonical) {
+        dropped.push("reasoning_effort".to_string());
+    }
     for (name, value) in obj {
         if value.is_null() || name.starts_with("_vibe_") {
             continue;
@@ -165,7 +205,18 @@ pub fn dropped_fields(
             (_, "reasoning") => reasoning_dropped(value),
             (WireFormat::Anthropic, "user" | "cache_control") => false,
             (WireFormat::Anthropic, "metadata") => anthropic_metadata_dropped(value),
-            (WireFormat::Ollama, "think") => !value.is_boolean(),
+            // Boolean and level-string spellings are both
+            // native Ollama `think`; an unknown level is a
+            // loud converter `Err`, never a silent drop.
+            (WireFormat::Ollama, "think") => {
+                !value.is_boolean()
+                    && !value.as_str().is_some_and(|level| {
+                        matches!(
+                            level.trim().to_ascii_lowercase().as_str(),
+                            "low" | "medium" | "high" | "max"
+                        )
+                    })
+            }
             (WireFormat::Ollama, "options") => {
                 ollama_options_dropped(value, allow_ollama_client_options)
             }
@@ -251,6 +302,48 @@ mod tests {
         assert!(dropped_fields(WireFormat::Ollama, &body, true).is_empty());
         let benign = json!({"model": "m", "messages": [], "options": {"seed": 1}});
         assert!(dropped_fields(WireFormat::Ollama, &benign, false).is_empty());
+    }
+
+    #[test]
+    fn anthropic_effort_conflicts_and_ollama_think_levels() {
+        // Wave 47 audit: synthesized Anthropic thinking is
+        // skipped when the client also set a temperature other
+        // than 1 (sampling wins, by design) or when max_tokens
+        // leaves no room for the minimum budget — that effort
+        // drop must signal, not vanish.
+        let conflict = json!({
+            "model": "m", "messages": [], "temperature": 0.2,
+            "reasoning_effort": "high", "max_tokens": 8192,
+        });
+        assert_eq!(
+            dropped_fields(WireFormat::Anthropic, &conflict, false),
+            ["reasoning_effort"]
+        );
+        let cramped = json!({
+            "model": "m", "messages": [],
+            "reasoning_effort": "high", "max_tokens": 1024,
+        });
+        assert_eq!(
+            dropped_fields(WireFormat::Anthropic, &cramped, false),
+            ["reasoning_effort"]
+        );
+        // No conflict: effort is expressed, nothing signals.
+        let fine = json!({
+            "model": "m", "messages": [], "temperature": 1.0,
+            "reasoning_effort": "high", "max_tokens": 8192,
+        });
+        assert!(dropped_fields(WireFormat::Anthropic, &fine, false).is_empty());
+        // "none" is expressed as disabled thinking even with a
+        // sampling temperature.
+        let none = json!({
+            "model": "m", "messages": [], "temperature": 0.2,
+            "reasoning_effort": "none",
+        });
+        assert!(dropped_fields(WireFormat::Anthropic, &none, false).is_empty());
+
+        // A valid Ollama think level is consumed, not dropped.
+        let think = json!({"model": "m", "messages": [], "think": "high"});
+        assert!(dropped_fields(WireFormat::Ollama, &think, false).is_empty());
     }
 
     #[test]

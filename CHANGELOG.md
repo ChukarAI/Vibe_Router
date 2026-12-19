@@ -6,6 +6,28 @@ such change is called out below.
 
 ## Unreleased
 
+- **Effort-leakage audit** (wave 47 batch A). Effort coercion
+  against a model's declared `effort_levels` now covers every
+  spelling, not just flat `reasoning_effort`: nested
+  `reasoning.effort` (which converters read when the flat field
+  is absent — including right after it was stripped), a verbatim
+  Anthropic output effort sitting above the canonical level, and
+  Ollama `think` (stripped toward models known to accept no
+  effort, string levels clamped); strips signal in
+  `x-vibe-dropped-fields`. Anthropic conversion rejects an
+  unknown effort loudly like Gemini/Ollama (it vanished
+  silently), recognizes a case-variant `"none"`, and signals
+  effort skipped for a temperature conflict or a `max_tokens`
+  with no room for the minimum thinking budget. Wrong-typed
+  effort spellings reject toward every native shape. Gemini
+  thinking follows the model generation: `thinkingLevel` on
+  Gemini 3+ (`thinkingBudget` is deprecated there, rejected on
+  Gemini 4; thinking cannot be disabled, so `"none"` is a loud
+  failover; no xhigh on 3.x), and Gemini 2.5 budgets respect
+  the documented ceilings (Flash 24576; Pro cannot disable).
+  Ollama level-string `think` (`"low"`…`"max"`, e.g. gpt-oss)
+  passes through instead of dropping; unknown levels reject.
+
 - **Terminal-error fidelity, dropped-fields signalling,
   docs/intro** (wave 46 batches B–C). An exhausted failover
   chain now surfaces the most meaningful upstream refusal

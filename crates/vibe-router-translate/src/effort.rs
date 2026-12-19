@@ -41,48 +41,161 @@ pub fn clamp_reasoning_effort(requested: &str, supported: &[String]) -> Option<S
 }
 
 /// Apply [`clamp_reasoning_effort`] to an OpenAI-shaped request body in
-/// place. A body without a string `reasoning_effort` is left untouched,
-/// except that a verbatim Anthropic thinking/output config with no
-/// canonical effort beside it is still coerced (it would otherwise
-/// bypass the clamp entirely toward an Anthropic upstream).
+/// place, across every effort spelling the body can carry: flat
+/// `reasoning_effort`, nested `reasoning.effort`, the verbatim
+/// Anthropic `_vibe_thinking` / `_vibe_output_config`, and Ollama's
+/// `think`. Coercing only the flat field leaked the others: the
+/// native converters read the nested spelling when the flat one is
+/// absent (including right after it was stripped), the OpenAI
+/// identity forwards both, a verbatim output effort can sit above
+/// the canonical level, and `think: true` reached models known to
+/// accept no effort at all.
 ///
-/// The verbatim `_vibe_thinking` / `_vibe_output_config` extensions
-/// are adjusted consistently with the canonical field: clamping
-/// `reasoning_effort` while the verbatim budget keeps the original
-/// level would send exactly the level the model is known to reject.
-/// `reasoning_effort: "none"` is honored as-is (never upgraded,
-/// never stripped into a budget) and removes the verbatim thinking.
-pub fn coerce_reasoning_effort(body: &mut Value, supported: &[String]) {
-    let requested = body
+/// Returns the names of fields stripped outright (for the
+/// dropped-fields signal); a clamp to a supported level is an
+/// alteration, not a drop, and is not named. `reasoning_effort:
+/// "none"` is honored as-is (never upgraded, never stripped into
+/// a budget) and removes the verbatim thinking and any `think`.
+pub fn coerce_reasoning_effort(body: &mut Value, supported: &[String]) -> Vec<&'static str> {
+    let mut stripped: Vec<&'static str> = Vec::new();
+    let flat = body
         .get("reasoning_effort")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(str::to_string);
+    let nested = body
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let requested = flat
+        .clone()
+        .or_else(|| nested.clone())
         .or_else(|| verbatim_effort(body));
     let Some(requested) = requested else {
-        return;
+        // No canonical ask: an Ollama `think` spelling is the
+        // only effort left to coerce.
+        coerce_think(body, supported, None, &mut stripped);
+        return stripped;
     };
     if requested.trim().eq_ignore_ascii_case("none") {
+        if flat.is_some() {
+            body["reasoning_effort"] = Value::String("none".to_string());
+        }
+        if nested.is_some() {
+            set_nested_effort(body, "none");
+        }
         strip_verbatim_thinking(body);
-        return;
+        if remove_think(body) {
+            stripped.push("think");
+        }
+        return stripped;
     }
     match clamp_reasoning_effort(&requested, supported) {
-        // Already supported: normalize the canonical spelling
-        // only — the verbatim budget is the client's exact ask
-        // and must not be rewritten to the ladder's round number.
-        Some(level) if level == requested.trim().to_ascii_lowercase() => {
-            if body.get("reasoning_effort").and_then(Value::as_str) != Some(level.as_str()) {
-                body["reasoning_effort"] = Value::String(level);
-            }
-        }
         Some(level) => {
-            body["reasoning_effort"] = Value::String(level.clone());
+            // Align every spelling that is present to the
+            // coerced level. The flat field is synthesized only
+            // when a verbatim config was the source (the
+            // pre-existing behavior); a nested-only ask stays
+            // nested. The verbatim config is brought down only
+            // where it sits above the level, so an exact budget
+            // at or below it is never rewritten to a round
+            // number.
+            if flat.is_some() || nested.is_none() {
+                body["reasoning_effort"] = Value::String(level.clone());
+            }
+            if nested.is_some() {
+                set_nested_effort(body, &level);
+            }
             clamp_verbatim_thinking(body, &level);
+            coerce_think(body, supported, Some(&level), &mut stripped);
         }
         None => {
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("reasoning_effort");
             }
+            remove_nested_effort(body);
             strip_verbatim_thinking(body);
+            stripped.push("reasoning_effort");
+            if remove_think(body) {
+                stripped.push("think");
+            }
+        }
+    }
+    stripped
+}
+
+fn set_nested_effort(body: &mut Value, level: &str) {
+    if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
+        reasoning.insert("effort".to_string(), Value::String(level.to_string()));
+    }
+}
+
+fn remove_nested_effort(body: &mut Value) {
+    if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
+        reasoning.remove("effort");
+    }
+}
+
+/// Remove a boolean/string `think`; reports whether one was
+/// present. A wrong-typed `think` is left for the converter to
+/// reject loudly.
+fn remove_think(body: &mut Value) -> bool {
+    let present = body
+        .get("think")
+        .is_some_and(|t| t.is_boolean() || t.is_string());
+    if present {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("think");
+        }
+    }
+    present
+}
+
+/// Coerce Ollama's `think` against the supported levels.
+/// `canonical` is the already-coerced canonical level when the
+/// body also carried one: a string `think` is then a redundant
+/// spelling the Ollama converter ignores in favor of the
+/// canonical effort, so it is removed rather than forwarded
+/// (the OpenAI identity would otherwise leak it unclamped);
+/// a boolean `think` carries no level and stays. With no
+/// canonical ask, a string level clamps like any other effort
+/// spelling, and any `think` strips when the model is known
+/// to accept no effort levels.
+fn coerce_think(
+    body: &mut Value,
+    supported: &[String],
+    canonical: Option<&str>,
+    stripped: &mut Vec<&'static str>,
+) {
+    let Some(think) = body.get("think").cloned() else {
+        return;
+    };
+    if supported.is_empty() {
+        if remove_think(body) && !stripped.contains(&"think") {
+            stripped.push("think");
+        }
+        return;
+    }
+    let Some(level) = think.as_str() else {
+        return;
+    };
+    if canonical.is_some() {
+        remove_think(body);
+        return;
+    }
+    match clamp_reasoning_effort(level, supported) {
+        Some(clamped) => {
+            // Ollama's level vocabulary: no `minimal`/`xhigh`.
+            let ollama_level = match clamped.as_str() {
+                "minimal" => "low",
+                "xhigh" => "max",
+                other => other,
+            };
+            body["think"] = Value::String(ollama_level.to_string());
+        }
+        None => {
+            remove_think(body);
+            stripped.push("think");
         }
     }
 }
@@ -130,14 +243,21 @@ fn strip_verbatim_thinking(body: &mut Value) {
     }
 }
 
-/// Bring the verbatim config down to `level` (canonical ladder):
-/// thinking budget and output-config effort both move. Adaptive
-/// thinking has no budget to rewrite and defaults to high, so the
-/// clamped level is materialized as `output_config.effort`
-/// (creating `_vibe_output_config` when absent) — otherwise the
-/// verbatim adaptive config would re-ask for the unclamped default
-/// on reconstruction toward an Anthropic upstream.
+/// Bring the verbatim config down to `level` (canonical ladder),
+/// moving only the parts that sit above it: an exact thinking
+/// budget or output effort at or below the level is the client's
+/// ask and is never rewritten (or upgraded) to a round number.
+/// Adaptive thinking has no budget to rewrite and defaults to
+/// high, so when the level is below that default and no output
+/// effort already constrains it, the level is materialized as
+/// `output_config.effort` (creating `_vibe_output_config` when
+/// absent) — otherwise the verbatim adaptive config would
+/// re-ask for the unclamped default on reconstruction toward an
+/// Anthropic upstream.
 fn clamp_verbatim_thinking(body: &mut Value, level: &str) {
+    let Some(level_rank) = effort_rank(level) else {
+        return;
+    };
     let adaptive = body
         .get("_vibe_thinking")
         .and_then(|t| t.get("type"))
@@ -148,45 +268,66 @@ fn clamp_verbatim_thinking(body: &mut Value, level: &str) {
         .and_then(Value::as_object_mut)
     {
         if thinking.get("type").and_then(Value::as_str) == Some("enabled") {
-            if let Some(budget) = crate::common::effort_to_budget(level) {
-                thinking.insert("budget_tokens".to_string(), Value::from(budget));
+            let above = thinking
+                .get("budget_tokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|b| {
+                    effort_rank(crate::common::budget_to_effort(b)).is_some_and(|r| r > level_rank)
+                });
+            if above {
+                if let Some(budget) = crate::common::effort_to_budget(level) {
+                    thinking.insert("budget_tokens".to_string(), Value::from(budget));
+                }
             }
         }
     }
     // Anthropic's effort vocabulary has no `minimal`.
     let anthropic_level = if level == "minimal" { "low" } else { level };
-    if adaptive {
-        match body
-            .get_mut("_vibe_output_config")
-            .and_then(Value::as_object_mut)
-        {
-            Some(config) => {
-                config.insert(
-                    "effort".to_string(),
-                    Value::String(anthropic_level.to_string()),
-                );
-            }
-            None => {
-                if let Some(obj) = body.as_object_mut() {
-                    let mut config = serde_json::Map::new();
+    let output_effort = body
+        .get("_vibe_output_config")
+        .and_then(|c| c.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match output_effort {
+        Some(effort) => {
+            // Above the level, or a value the ladder cannot
+            // order: bring it down. At or below: leave it.
+            if effort_rank(&effort).is_none_or(|r| r > level_rank) {
+                if let Some(config) = body
+                    .get_mut("_vibe_output_config")
+                    .and_then(Value::as_object_mut)
+                {
                     config.insert(
                         "effort".to_string(),
                         Value::String(anthropic_level.to_string()),
                     );
-                    obj.insert("_vibe_output_config".to_string(), Value::Object(config));
                 }
             }
         }
-    } else if let Some(config) = body
-        .get_mut("_vibe_output_config")
-        .and_then(Value::as_object_mut)
-    {
-        if config.contains_key("effort") {
-            config.insert(
-                "effort".to_string(),
-                Value::String(anthropic_level.to_string()),
-            );
+        None if adaptive && effort_rank("high").is_some_and(|r| level_rank < r) => {
+            match body
+                .get_mut("_vibe_output_config")
+                .and_then(Value::as_object_mut)
+            {
+                Some(config) => {
+                    config.insert(
+                        "effort".to_string(),
+                        Value::String(anthropic_level.to_string()),
+                    );
+                }
+                None => {
+                    if let Some(obj) = body.as_object_mut() {
+                        let mut config = serde_json::Map::new();
+                        config.insert(
+                            "effort".to_string(),
+                            Value::String(anthropic_level.to_string()),
+                        );
+                        obj.insert("_vibe_output_config".to_string(), Value::Object(config));
+                    }
+                }
+            }
         }
+        None => {}
     }
 }
 
@@ -375,5 +516,63 @@ mod tests {
         coerce_reasoning_effort(&mut body, &levels(&["low", "high"]));
         assert_eq!(body["reasoning_effort"], "none", "{body}");
         assert!(body.get("_vibe_thinking").is_none(), "{body}");
+    }
+
+    #[test]
+    fn coerce_covers_nested_reasoning_and_think_spellings() {
+        // Wave 47 audit: nested `reasoning.effort` bypassed
+        // coercion entirely — converters read it when the flat
+        // field is absent (including after the flat field was
+        // stripped), and the OpenAI identity forwards it.
+        let mut body = json!({"model": "m", "reasoning": {"effort": "xhigh", "summary": "auto"}});
+        coerce_reasoning_effort(&mut body, &levels(&["low"]));
+        assert_eq!(body["reasoning"]["effort"], "low", "{body}");
+        assert_eq!(body["reasoning"]["summary"], "auto", "{body}");
+
+        // Flat stripped, nested must not resurrect the level.
+        let mut body = json!({
+            "model": "m", "reasoning_effort": "high",
+            "reasoning": {"effort": "xhigh"}
+        });
+        coerce_reasoning_effort(&mut body, &levels(&[]));
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+        assert!(
+            body["reasoning"].get("effort").is_none(),
+            "nested effort leaked past strip: {body}"
+        );
+
+        // Flat supported but nested higher: nested comes down.
+        let mut body = json!({
+            "model": "m", "reasoning_effort": "low",
+            "reasoning": {"effort": "xhigh"}
+        });
+        coerce_reasoning_effort(&mut body, &levels(&["low", "high"]));
+        assert_eq!(body["reasoning_effort"], "low", "{body}");
+        assert_eq!(body["reasoning"]["effort"], "low", "{body}");
+
+        // Verbatim output effort above the supported canonical
+        // level (thinking budget low + output_config max, as an
+        // Anthropic client can send) must not leak either.
+        let mut body = json!({
+            "model": "m", "reasoning_effort": "low",
+            "_vibe_thinking": {"type": "enabled", "budget_tokens": 2048},
+            "_vibe_output_config": {"effort": "max"}
+        });
+        coerce_reasoning_effort(&mut body, &levels(&["low"]));
+        assert_eq!(body["_vibe_output_config"]["effort"], "low", "{body}");
+        assert_eq!(body["_vibe_thinking"]["budget_tokens"], 2048, "{body}");
+
+        // Ollama `think` spellings: a model known to accept no
+        // effort levels must not receive think at all; a string
+        // level clamps like any other effort spelling.
+        let mut body = json!({"model": "m", "think": true});
+        coerce_reasoning_effort(&mut body, &levels(&[]));
+        assert!(body.get("think").is_none(), "{body}");
+        let mut body = json!({"model": "m", "think": "high"});
+        coerce_reasoning_effort(&mut body, &levels(&["low", "medium"]));
+        assert_eq!(body["think"], "medium", "{body}");
+        let mut body = json!({"model": "m", "think": false});
+        coerce_reasoning_effort(&mut body, &levels(&["low"]));
+        assert_eq!(body["think"], false, "{body}");
     }
 }
