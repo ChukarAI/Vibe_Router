@@ -243,6 +243,8 @@ const I18N_EN = {
   route_combo: "combo {name}",
   route_served: "served {model}",
   route_truncated: "trail truncated",
+  route_affinity: "affinity {outcome} via {source}",
+  route_affinity_from: "promoted from #{n}",
   route_status: "status {n}",
   route_sends: "{n} sends",
   route_blocked_for: "blocked {n} ms",
@@ -659,6 +661,8 @@ const I18N_FA = {
   route_combo: "کومبو {name}",
   route_served: "ارائه‌شده {model}",
   route_truncated: "رد مسیر کوتاه شده",
+  route_affinity: "چسبندگی نشست {outcome} با {source}",
+  route_affinity_from: "ارتقایافته از #{n}",
   route_status: "وضعیت {n}",
   route_sends: "{n} ارسال",
   route_blocked_for: "مسدود {n} میلی‌ثانیه",
@@ -2908,6 +2912,19 @@ async function loadUsage() {
           head.push(t("route_chain_len", { n: route.chain_len }));
         }
         if (route.served) head.push(t("route_served", { model: route.served }));
+        if (route.affinity) {
+          head.push(
+            t("route_affinity", {
+              outcome: route.affinity.outcome,
+              source: route.affinity.source,
+            })
+          );
+          if (route.affinity.promoted_from_index != null) {
+            head.push(
+              t("route_affinity_from", { n: route.affinity.promoted_from_index })
+            );
+          }
+        }
         if (route.truncated) head.push(t("route_truncated"));
         if (head.length > 0) {
           cell.appendChild(el("div", "muted font-xs", head.join(" · ")));

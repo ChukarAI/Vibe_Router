@@ -54,15 +54,22 @@ pub struct Policy {
     /// its capability tier on the session's next request, so
     /// the provider-side prompt cache stays warm. The server
     /// reads this to decide whether to fingerprint a request
-    /// at all (a per-request `x-vibe-affinity: on|off` header
-    /// overrides it either way); the driver itself keys off
-    /// the internal marker the server injects. The cost
-    /// ladders `auto/cheap` / `auto/tiered` are exempt, like
-    /// latency ordering: affinity must not spend past a
-    /// cheaper tier.
+    /// at all (a per-request `x-vibe-affinity: off` header
+    /// always opts out; `on` opts in only when this or
+    /// `affinity_allow_header_override` permits); the driver
+    /// itself keys off the internal marker the server
+    /// injects. The cost ladders `auto/cheap` / `auto/tiered`
+    /// are exempt, like latency ordering: affinity must not
+    /// spend past a cheaper tier.
     pub affinity_enabled: bool,
+    /// Let `x-vibe-affinity: on` opt one request in while
+    /// `affinity_enabled` is off
+    /// (`strategy.affinity.allow_header_override`, default
+    /// off).
+    pub affinity_allow_header_override: bool,
     /// How long a session pin lives from the last record
-    /// (`strategy.affinity.ttl_seconds`, default 600).
+    /// (`strategy.affinity.ttl_seconds`, default 600),
+    /// total age capped at 4× this from first record.
     pub affinity_ttl: Duration,
 }
 
@@ -79,6 +86,7 @@ impl Default for Policy {
             stream_total_timeout: None,
             max_blocked_wait: Duration::from_millis(2_000),
             affinity_enabled: false,
+            affinity_allow_header_override: false,
             affinity_ttl: Duration::from_secs(600),
         }
     }

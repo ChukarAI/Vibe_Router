@@ -929,6 +929,12 @@ mod tests {
             json!({"model": "m", "messages": user, "n": 2}),
             json!({"model": "m", "messages": user, "logit_bias": {"1": 1}}),
             json!({"model": "m", "messages": user, "logprobs": true}),
+            // Wrong-typed inexpressible fields reject too.
+            json!({"model": "m", "messages": user, "n": "2"}),
+            json!({"model": "m", "messages": user, "logprobs": 1}),
+            json!({"model": "m", "messages": user, "functions": "f"}),
+            json!({"model": "m", "messages": user,
+                   "_vibe_anthropic_fields": "x"}),
             json!({"model": "m", "messages": user, "functions": [{"name": "f"}]}),
             json!({"model": "m", "messages": []}),
             json!({"model": "m", "messages": [

@@ -177,8 +177,12 @@ provider-side prompt cache stays warm. The server derives the session
 identity after Caveman/RTK/guardrails — `x-vibe-session` header, else
 `prompt_cache_key`, else a fingerprint of the stable prompt prefix
 (leading system/developer text + tools + first user message,
-`cache_control` stripped, ≥1024 canonical bytes) — hashes it with the
-client-key slot, stated user, and requested model/combo as salt/scope,
+`cache_control` stripped, ≥1024 canonical bytes) — hashes it with a
+truncated hash of the presenting client key's material
+(never its slot index, so pins survive key reordering and
+a slot's next occupant inherits nothing; open-auth shares
+one namespace), the stated user, and the requested
+model/combo as salt/scope,
 and passes only the truncated hash to the driver as the internal
 `_vibe_affinity` marker (stripped before any upstream send, like
 `_vibe_retry`; client-supplied markers are neutralized at ingress).
@@ -189,8 +193,13 @@ The driver promotes the pin after the capability filter, the
 daily-budget gate, and latency ordering, only within its capability
 tier; `auto/cheap`/`auto/tiered` are exempt and a judge retry turns
 affinity off. A merely-blocked pin (cooldown, budget, capability)
-fails over immediately and is kept; a contacted failure re-pins; no
-pin is written on client error or total failure. Affinity-active
+fails over immediately and is kept (its TTL refreshes, like
+a pinned serve's, only up to a total-age cap of 4× the TTL,
+after which the session re-probes); a contacted failure
+re-pins; no pin is written on client error or total
+failure. The `x-vibe-affinity: on` header cannot enable an
+operator-off affinity unless
+`strategy.affinity.allow_header_override` is set. Affinity-active
 multi-member combo requests skip the combo prompt cache, and the
 outcome (`hit|promoted|miss|blocked`) rides the response headers and
 the route explanation.

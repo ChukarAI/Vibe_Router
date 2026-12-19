@@ -2608,13 +2608,26 @@ mod tests {
             (json!({"presence_penalty": 0.5}), "presence_penalty"),
             (json!({"frequency_penalty": -0.5}), "frequency_penalty"),
             (json!({"max_tokens": 0}), "max_tokens"),
+            // Wrong-typed inexpressible fields are loud,
+            // never silently dropped as if absent.
+            (json!({"n": "2"}), "n"),
+            (json!({"n": 1.5}), "n"),
+            (json!({"logprobs": "true"}), "logprobs"),
+            (json!({"functions": {"name": "f"}}), "functions"),
+            (json!({"_vibe_anthropic_fields": ["x"]}), "Anthropic"),
         ] {
             let err = openai_to_anthropic_request(&base(extra.clone()))
                 .expect_err(&format!("{extra} must err"));
             assert!(err.contains(needle), "{extra}: {err}");
         }
-        // n: 1 and zero penalties are expressible (no-ops).
+        // n: 1 and zero penalties are expressible (no-ops);
+        // null wrong-type carriers are absent, not errors.
         openai_to_anthropic_request(&base(json!({"n": 1, "presence_penalty": 0.0}))).unwrap();
+        openai_to_anthropic_request(&base(json!({
+            "n": null, "logprobs": null, "functions": null,
+            "_vibe_anthropic_fields": null
+        })))
+        .unwrap();
         // user -> metadata.user_id; reasoning.effort nested.
         let out = openai_to_anthropic_request(&base(json!({
             "user": "user-123",

@@ -125,12 +125,39 @@ pub struct AffinityCounters {
     pub evictions: u64,
 }
 
+/// A pin's total age cap, as a multiple of the TTL: pinned
+/// serves and blocked outcomes refresh `expires_at` only up
+/// to `created_at + AFFINITY_MAX_AGE_TTLS * ttl`, so a
+/// session cannot stay pinned to one member forever without
+/// a re-probe (the first request after the cap routes
+/// unpromoted and re-pins whoever serves).
+pub const AFFINITY_MAX_AGE_TTLS: u32 = 4;
+
 struct Entry {
     model: String,
+    /// First record of this pin (reset when the pinned model
+    /// changes or an expired entry is overwritten): the
+    /// anchor for the total-age cap.
+    created_at: Instant,
     expires_at: Instant,
     /// LRU sequence of the last lookup/record touching this
     /// entry; the `order` index is keyed by it.
     seq: u64,
+}
+
+/// `now + ttl`, bounded by the total-age cap
+/// `created_at + AFFINITY_MAX_AGE_TTLS * ttl`. Overflow on
+/// either side falls back to the uncapped expiry (config
+/// bounds ttl to a day, so this is only for direct callers).
+fn capped_expiry(created_at: Instant, ttl: Duration, now: Instant) -> Instant {
+    let uncapped = now.checked_add(ttl).unwrap_or(now);
+    match ttl
+        .checked_mul(AFFINITY_MAX_AGE_TTLS)
+        .and_then(|age| created_at.checked_add(age))
+    {
+        Some(cap) => uncapped.min(cap),
+        None => uncapped,
+    }
 }
 
 struct Inner {
@@ -247,10 +274,9 @@ impl AffinityStore {
     /// The pinned model for `key`, if a live entry exists.
     /// An expired entry is reaped and reads as absent. A hit
     /// refreshes the LRU position but not the TTL — the TTL
-    /// runs from the last record (the last time the pin
-    /// actually served or was written), so a session that
-    /// keeps failing over to a blocked pin does not keep it
-    /// alive forever.
+    /// runs from the last record/refresh, bounded by the
+    /// total-age cap, so no outcome keeps a pin alive
+    /// forever without a re-probe.
     pub fn lookup(&self, key: &[u8; 16], now: Instant) -> Option<String> {
         let mut inner = self.lock();
         let entry = inner.map.get(key)?;
@@ -265,16 +291,24 @@ impl AffinityStore {
     }
 
     /// Pin `key` to `model` for `ttl` from `now`, overwriting
-    /// any prior pin. At capacity, expired entries are reaped
-    /// first, then the least-recently-touched live entry is
-    /// evicted.
+    /// any prior pin. Re-recording the same live pin (the
+    /// pinned member served again) refreshes the TTL only up
+    /// to the total-age cap ([`AFFINITY_MAX_AGE_TTLS`]×ttl
+    /// from `created_at`); a different model, or overwriting
+    /// an expired entry, starts a fresh pin age. At capacity,
+    /// expired entries are reaped first, then the
+    /// least-recently-touched live entry is evicted.
     pub fn record(&self, key: [u8; 16], model: &str, ttl: Duration, now: Instant) {
         let mut inner = self.lock();
         inner.records = inner.records.saturating_add(1);
-        let expires_at = now.checked_add(ttl).unwrap_or(now);
         if let Some(entry) = inner.map.get_mut(&key) {
-            entry.model = model.to_string();
-            entry.expires_at = expires_at;
+            if entry.model == model && entry.expires_at > now {
+                entry.expires_at = capped_expiry(entry.created_at, ttl, now);
+            } else {
+                entry.model = model.to_string();
+                entry.created_at = now;
+                entry.expires_at = now.checked_add(ttl).unwrap_or(now);
+            }
             inner.touch(key);
             return;
         }
@@ -285,12 +319,31 @@ impl AffinityStore {
             key,
             Entry {
                 model: model.to_string(),
-                expires_at,
+                created_at: now,
+                expires_at: now.checked_add(ttl).unwrap_or(now),
                 seq: 0,
             },
         );
         inner.touch(key);
         inner.evict_to_capacity();
+    }
+
+    /// Refresh a merely-blocked pin's TTL (the pin could not
+    /// be honoured this request — cooling down,
+    /// budget-skipped, capability-demoted — and is kept, not
+    /// overwritten): expiry extends to `now + ttl`, still
+    /// bounded by the total-age cap, so a long-blocked pin
+    /// survives its block but not forever. A missing or
+    /// already-expired entry is left alone (reaped on
+    /// lookup); the model never changes here.
+    pub fn refresh_blocked(&self, key: &[u8; 16], ttl: Duration, now: Instant) {
+        let mut inner = self.lock();
+        if let Some(entry) = inner.map.get_mut(key) {
+            if entry.expires_at > now {
+                entry.expires_at = capped_expiry(entry.created_at, ttl, now);
+                inner.touch(*key);
+            }
+        }
     }
 
     /// Resize live (config reload): shrinking evicts
@@ -381,6 +434,88 @@ mod tests {
         assert_eq!(store.lookup(&key(1), expired), None);
         assert_eq!(store.counters().entries, 0);
         assert_eq!(store.counters().evictions, 1);
+    }
+
+    #[test]
+    fn pin_total_age_capped_at_four_ttls() {
+        // Pinned serves refresh the TTL, but never past
+        // created_at + 4*ttl: the session must re-probe.
+        let store = AffinityStore::new(4);
+        let ttl = Duration::from_secs(60);
+        let now = Instant::now();
+        store.record(key(1), "a/x", ttl, now);
+        // Pinned serves keep refreshing within each TTL
+        // window; the last refresh would expire at 290s
+        // uncapped, the cap holds it at 240s (4 TTLs).
+        for at in [50, 100, 150, 200, 230] {
+            store.record(key(1), "a/x", ttl, now + Duration::from_secs(at));
+        }
+        assert_eq!(
+            store
+                .lookup(&key(1), now + Duration::from_secs(239))
+                .as_deref(),
+            Some("a/x")
+        );
+        assert_eq!(
+            store.lookup(&key(1), now + Duration::from_secs(240)),
+            None,
+            "age cap reached: pin expires despite the refresh"
+        );
+        // Re-recording after expiry starts a fresh age.
+        let reprobe = now + Duration::from_secs(240);
+        store.record(key(1), "a/x", ttl, reprobe);
+        assert_eq!(
+            store
+                .lookup(&key(1), reprobe + Duration::from_secs(59))
+                .as_deref(),
+            Some("a/x")
+        );
+        // A model change resets the age too.
+        let changed = reprobe + Duration::from_secs(30);
+        store.record(key(1), "b/y", ttl, changed);
+        for at in [50, 100, 150, 200, 230] {
+            store.record(key(1), "b/y", ttl, changed + Duration::from_secs(at));
+        }
+        assert_eq!(
+            store
+                .lookup(&key(1), changed + Duration::from_secs(239))
+                .as_deref(),
+            Some("b/y"),
+            "cap anchors at the model change, not the first pin"
+        );
+    }
+
+    #[test]
+    fn blocked_refresh_extends_ttl_up_to_age_cap() {
+        let store = AffinityStore::new(4);
+        let ttl = Duration::from_secs(60);
+        let now = Instant::now();
+        store.record(key(1), "a/x", ttl, now);
+        // Blocked at 50s: TTL extends to 110s, model kept.
+        store.refresh_blocked(&key(1), ttl, now + Duration::from_secs(50));
+        assert_eq!(
+            store
+                .lookup(&key(1), now + Duration::from_secs(109))
+                .as_deref(),
+            Some("a/x")
+        );
+        // Repeated blocked refreshes (each while live) still
+        // stop at 4*ttl.
+        store.refresh_blocked(&key(1), ttl, now + Duration::from_secs(100));
+        store.refresh_blocked(&key(1), ttl, now + Duration::from_secs(150));
+        store.refresh_blocked(&key(1), ttl, now + Duration::from_secs(200));
+        assert_eq!(
+            store
+                .lookup(&key(1), now + Duration::from_secs(239))
+                .as_deref(),
+            Some("a/x")
+        );
+        assert_eq!(store.lookup(&key(1), now + Duration::from_secs(240)), None);
+        // Refresh never resurrects an expired or absent pin.
+        store.refresh_blocked(&key(1), ttl, now + Duration::from_secs(300));
+        assert_eq!(store.lookup(&key(1), now + Duration::from_secs(300)), None);
+        store.refresh_blocked(&key(9), ttl, now);
+        assert_eq!(store.lookup(&key(9), now), None);
     }
 
     #[test]

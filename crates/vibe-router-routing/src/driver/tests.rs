@@ -106,6 +106,9 @@ pub struct ScriptedUpstream {
 #[derive(Clone, Debug)]
 pub enum Script {
     Json(u16, serde_json::Value),
+    /// An opened stream (no events scripted; the receiver
+    /// just closes).
+    Stream,
     Transport {
         timeout: bool,
         msg: String,
@@ -165,6 +168,13 @@ impl UpstreamClient for ScriptedUpstream {
                 body,
                 usage: Some(Usage::reported(1, 2)),
             },
+            Script::Stream => {
+                let (_tx, events) = tokio::sync::mpsc::channel(1);
+                UpstreamResponse::Stream {
+                    status: 200,
+                    events,
+                }
+            }
             Script::Transport { timeout, msg } => UpstreamResponse::Transport(TransportError {
                 kind: if timeout {
                     TransportErrorKind::Timeout
@@ -2736,6 +2746,25 @@ async fn explanation_direct_success() {
     assert!(a.contacted);
     assert_eq!(a.verdict, Some(VerdictCode::Success));
     assert_eq!(a.sends, 1);
+}
+
+#[tokio::test]
+async fn explanation_stream_open_books_no_verdict() {
+    // Wave 34 audit M2: a stream that merely opened must
+    // not book `verdict: success` — the pump judges it when
+    // it ends, and the row may still finish 502/499.
+    // `outcome: served` means opened.
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::Stream]);
+    let r = router_with(HashMap::new(), scripts, quick_policy());
+    let body = serde_json::json!({"model": "p/m", "messages": [], "stream": true});
+    let (routed, e) = explained(&r, body).await;
+    routed.unwrap();
+    assert_eq!(outcomes(&e), ["served"]);
+    let a = &e.attempts[0];
+    assert!(a.contacted);
+    assert_eq!(a.verdict, None, "stream-open books no verdict");
+    assert_eq!(a.status, None, "an opened stream states no status here");
 }
 
 #[tokio::test]

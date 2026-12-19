@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes: affinity trust boundary, explanation
+  honesty, reserved provider ids, wrong-typed fields**
+  (wave 34 batch B). Session-affinity pins are now salted
+  by a truncated hash of the presenting client key's
+  material instead of its slot index: pins survive a
+  key-list reorder, a rotated key re-pins naturally, and
+  a different client taking the slot inherits nothing
+  (open-auth requests still share one namespace, now
+  documented). Header `x-vibe-affinity: on` can no longer
+  enable an operator-off affinity unless the new
+  `strategy.affinity.allow_header_override = true` is set
+  (`off` always opts out; an unrecognized value is a 400
+  only when affinity would engage) — `/api/status` reports
+  the flag. Pin total age is capped at 4× `ttl_seconds`:
+  pinned serves and blocked outcomes refresh the TTL only
+  up to the cap, then the session re-probes.
+  `prompt_cache_key` trims and caps at 128 bytes like the
+  session header (whitespace-only/oversize falls through
+  to the prefix identity), and the stated-user salt caps
+  at 128 bytes. Route explanations: the affinity
+  disposition now survives `GET /api/usage/recent` (it was
+  stripped by the pick-list) and renders in the dashboard
+  trail head (English/Persian); a streamed attempt that
+  merely opened books no health verdict (`outcome:
+  served` means opened) instead of a premature `success`
+  on rows that finish 502/499. Provider ids `combo` and
+  `alias` are reserved like `auto` — config validation,
+  runtime creation, catalog auto-registration, and
+  discovery all refuse them, since they are the
+  `owned_by` values of virtual entries. Wrong-typed
+  inexpressible fields toward Anthropic/Gemini/Ollama
+  (`n: "2"`, `logprobs: "true"`, non-array `functions`,
+  non-object `_vibe_anthropic_fields`) are loud errors
+  instead of silent drops. Docs corrected: affinity
+  promotion runs after latency ordering, not ahead of it.
 - **Docs: named-client spend caps design + 1.0.0 release
   rehearsal** (wave 33 batch C). `docs/design/
   named-client-spend-caps.md` records the design (not implemented;
@@ -66,8 +101,8 @@ such change is called out below.
   and never stored or logged; pins are in-memory only
   (`ttl_seconds` default 600, range 60..=86400; `max_entries`
   default 4096, range 16..=65536, LRU, reload-resized live).
-  Semantics: promotion runs after the capability filter and
-  the daily-budget gate and ahead of latency ordering, and
+  Semantics: promotion runs after the capability filter,
+  the daily-budget gate, and latency ordering, and
   only within the pin's capability tier; the cost ladders
   `auto/cheap` / `auto/tiered` are exempt (affinity never
   spends past a cheaper tier, the latency-ordering exemption),

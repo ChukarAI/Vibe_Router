@@ -28,7 +28,10 @@ pub mod upstream;
 
 pub use candidate::{Candidate, Resolution};
 pub use classify::{ErrorClassifier, RetryHint};
-pub use combo::{is_auto_model, Combo, ComboStrategy, AUTO_MODEL, AUTO_MODELS};
+pub use combo::{
+    is_auto_model, is_reserved_provider_id, Combo, ComboStrategy, AUTO_MODEL, AUTO_MODELS,
+    RESERVED_PROVIDER_IDS,
+};
 pub use error::{Fallback, Outcome, RouterError, RouterResult};
 pub use format::{gemini_effective_url, validate_gemini_base_url, WireFormat};
 pub use identity::canonical_model_identity;

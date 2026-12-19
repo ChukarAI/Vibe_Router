@@ -598,7 +598,11 @@ fn normalize_allowed_entry(entry: &Value) -> Value {
 /// not-contacted and the combo fails over) instead of silently
 /// changing semantics. No-op values (`n: 1`, `logprobs: false`,
 /// `modalities: ["text"]`, `verbosity: "medium"`,
-/// `service_tier: "auto"`, empty identifier/key) pass.
+/// `service_tier: "auto"`, empty identifier/key) pass. A
+/// present, non-null field of the wrong type (`n: "2"`,
+/// `logprobs: "true"`, `functions: {...}`,
+/// `_vibe_anthropic_fields: [...]`) is likewise loud, never
+/// silently dropped as if absent.
 ///
 /// Deliberate known loss, NOT rejected here: `cache_control`
 /// breakpoints and tool `strict` toward Gemini/Ollama have no
@@ -607,27 +611,51 @@ fn normalize_allowed_entry(entry: &Value) -> Value {
 /// Claude Code failover to Gemini/Ollama candidates entirely;
 /// a cache breakpoint is a cost hint, not a semantic constraint.
 pub(crate) fn reject_inexpressible(openai: &Value, shape: &str) -> Result<(), String> {
-    if let Some(n) = openai.get("n").and_then(Value::as_u64) {
-        if n != 1 {
-            return Err(format!(
-                "`n: {n}` cannot be expressed in {shape} shape (one choice only)"
-            ));
+    if let Some(n) = openai.get("n").filter(|v| !v.is_null()) {
+        match n.as_u64() {
+            Some(1) => {}
+            Some(n) => {
+                return Err(format!(
+                    "`n: {n}` cannot be expressed in {shape} shape (one choice only)"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "`n` must be an integer; a non-integer `n` cannot be expressed in {shape} shape"
+                ));
+            }
         }
     }
-    if openai
-        .get("functions")
-        .and_then(Value::as_array)
-        .is_some_and(|f| !f.is_empty())
-    {
-        return Err(format!(
-            "legacy `functions` cannot be expressed in {shape} shape; use `tools`"
-        ));
+    if let Some(functions) = openai.get("functions").filter(|v| !v.is_null()) {
+        match functions.as_array() {
+            Some(f) if f.is_empty() => {}
+            Some(_) => {
+                return Err(format!(
+                    "legacy `functions` cannot be expressed in {shape} shape; use `tools`"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "`functions` must be an array; a non-array `functions` cannot be expressed in {shape} shape; use `tools`"
+                ));
+            }
+        }
     }
     if openai.get("logit_bias").is_some_and(|v| !v.is_null()) {
         return Err(format!("`logit_bias` cannot be expressed in {shape} shape"));
     }
-    if openai.get("logprobs").and_then(Value::as_bool) == Some(true) {
-        return Err(format!("`logprobs` cannot be expressed in {shape} shape"));
+    if let Some(logprobs) = openai.get("logprobs").filter(|v| !v.is_null()) {
+        match logprobs.as_bool() {
+            Some(false) => {}
+            Some(true) => {
+                return Err(format!("`logprobs` cannot be expressed in {shape} shape"));
+            }
+            None => {
+                return Err(format!(
+                    "`logprobs` must be a boolean; a non-boolean `logprobs` cannot be expressed in {shape} shape"
+                ));
+            }
+        }
     }
     if let Some(modalities) = openai.get("modalities").filter(|v| !v.is_null()) {
         let text_only = modalities
@@ -685,16 +713,27 @@ pub(crate) fn reject_inexpressible(openai: &Value, shape: &str) -> Result<(), St
     // Preserved unknown Anthropic top-level fields only restore
     // toward an Anthropic upstream (routing already refuses
     // other candidates via the require-anthropic mark; this is
-    // the converter-level backstop).
-    if shape != "Anthropic"
-        && openai
-            .get("_vibe_anthropic_fields")
-            .and_then(Value::as_object)
-            .is_some_and(|fields| !fields.is_empty())
+    // the converter-level backstop). A wrong-typed carrier is
+    // loud toward every shape, Anthropic included: restoring
+    // nothing would silently drop fields the client sent.
+    if let Some(fields) = openai
+        .get("_vibe_anthropic_fields")
+        .filter(|v| !v.is_null())
     {
-        return Err(format!(
-            "preserved Anthropic request fields cannot be expressed in {shape} shape"
-        ));
+        match fields.as_object() {
+            Some(fields) if fields.is_empty() => {}
+            Some(_) if shape == "Anthropic" => {}
+            Some(_) => {
+                return Err(format!(
+                    "preserved Anthropic request fields cannot be expressed in {shape} shape"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "preserved Anthropic request fields must be an object; a non-object carrier cannot be expressed in {shape} shape"
+                ));
+            }
+        }
     }
     Ok(())
 }

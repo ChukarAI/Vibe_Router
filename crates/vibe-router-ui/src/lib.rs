@@ -417,6 +417,10 @@ mod tests {
             "statusData.per_api_key",
             "unknown_spend_rows_today",
             "spend is a floor, not exact",
+            // Wave 34 audit M1: the trail head renders the
+            // affinity disposition the explanation carries.
+            "route.affinity",
+            "route_affinity_from",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }

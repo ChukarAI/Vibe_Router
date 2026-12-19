@@ -433,13 +433,22 @@ impl RouterConfig {
             }
             // `auto` is reserved for the generated auto model
             // (`auto` / `auto/coding` / `auto/fast` / `auto/cheap` /
-            // `auto/tiered`):
-            // a provider with that id would own the `auto/…`
-            // namespace and shadow/confuse every generated chain.
+            // `auto/tiered`): a provider with that id would own
+            // the `auto/…` namespace and shadow/confuse every
+            // generated chain. `combo` / `alias` are reserved
+            // as the `owned_by` values virtual entries carry:
+            // a real provider with either id would be filtered
+            // out wherever surfaces key on `owned_by`.
             if p.id == vibe_router_core::AUTO_MODEL {
                 return Err(ConfigError::invalid(
                     "provider id `auto` is reserved for the generated auto model (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/tiered`); rename the provider",
                 ));
+            }
+            if matches!(p.id.as_str(), "combo" | "alias") {
+                return Err(ConfigError::invalid(format!(
+                    "provider id `{}` is reserved for virtual {} entries (`owned_by`); rename the provider",
+                    p.id, p.id
+                )));
             }
             // base_url must be an absolute http(s) URL with a host: a
             // typo here otherwise surfaces as a connect failure on every
@@ -2329,8 +2338,10 @@ pub struct StrategyConfig {
     /// Cache-aware session affinity (`[strategy.affinity]`):
     /// pin a session to the concrete model that last served
     /// it so the provider-side prompt cache stays warm.
-    /// Default off; a per-request `x-vibe-affinity: on|off`
-    /// header overrides `enabled` either way.
+    /// Default off; a per-request `x-vibe-affinity: off`
+    /// header always opts one request out, and `on` opts one
+    /// in only when `enabled` or `allow_header_override`
+    /// permits it.
     #[serde(default)]
     pub affinity: AffinityConfig,
 }
@@ -2344,28 +2355,46 @@ pub struct StrategyConfig {
 /// model that served the session is remembered in memory
 /// for `ttl_seconds`. The session's next request promotes
 /// that model to the front of its capability tier — after
-/// the capability filter and the daily-budget gate, ahead
-/// of latency ordering — so the provider-side prompt/KV
-/// cache is reused instead of paying a cold prefill
-/// elsewhere. The cost ladders `auto/cheap` / `auto/tiered`
-/// are exempt: affinity never spends past a cheaper tier.
+/// the capability filter, the daily-budget gate, and
+/// latency ordering (a warm prompt cache beats a faster
+/// cold prefill; latency ordering still decides the order
+/// behind the pin) — so the provider-side prompt/KV cache
+/// is reused instead of paying a cold prefill elsewhere.
+/// The cost ladders `auto/cheap` / `auto/tiered` are
+/// exempt: affinity never spends past a cheaper tier.
 /// A blocked pin (cooling down, budget-skipped,
 /// capability-demoted) fails over immediately and is kept,
-/// not overwritten; only a contacted failure re-pins. The
-/// identity itself is never stored or logged — only its
-/// truncated hash keys the in-memory store, and only
-/// aggregate counters are reported.
+/// not overwritten; only a contacted failure re-pins.
+/// Pin total age is capped at 4× `ttl_seconds` from first
+/// record: pinned serves and blocked outcomes refresh the
+/// TTL only up to that cap, then the pin expires and the
+/// session re-probes. The identity itself is never stored
+/// or logged — only its truncated hash keys the in-memory
+/// store, and only aggregate counters are reported.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AffinityConfig {
-    /// Master switch. Default `false`; the
-    /// `x-vibe-affinity: on` header can still opt a single
-    /// request in (the Caveman precedent), and `off` opts
-    /// one out when this is on.
+    /// Master switch. Default `false`. The
+    /// `x-vibe-affinity: off` header always opts one
+    /// request out; `on` cannot enable affinity while this
+    /// is off unless `allow_header_override` is set — an
+    /// inference client must not switch on an operator-off
+    /// routing behaviour (and its combo-cache skip) with
+    /// one header.
     #[serde(default)]
     pub enabled: bool,
+    /// Let the `x-vibe-affinity: on` header opt a single
+    /// request in while `enabled` is `false` (the
+    /// guardrails `allow_header_override` pattern).
+    /// Default `false`: header `on` is then ignored, and
+    /// an unrecognized header value is not a 400 while
+    /// affinity cannot engage. Header `off` needs no
+    /// permission either way.
+    #[serde(default)]
+    pub allow_header_override: bool,
     /// Pin lifetime from the last record, seconds
-    /// (60..=86400, default 600). Roughly the provider
+    /// (60..=86400, default 600), total age capped at 4×
+    /// this from first record. Roughly the provider
     /// prompt-cache horizon: longer pins a session to a
     /// member whose cache is cold anyway.
     #[serde(default = "default_affinity_ttl_seconds")]
@@ -2388,6 +2417,7 @@ impl Default for AffinityConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            allow_header_override: false,
             ttl_seconds: default_affinity_ttl_seconds(),
             max_entries: default_affinity_max_entries(),
         }
@@ -3077,6 +3107,20 @@ id = "gpt-plain:free"
         let toml = "[[providers]]\nid = \"auto\"\nbase_url = \"https://api.example.test/v1/chat/completions\"\n[[providers.models]]\nid = \"coding\"\n";
         let err = RouterConfig::parse_str(toml).expect_err("provider `auto` must reject");
         assert!(err.to_string().contains("reserved"), "{err}");
+        // Provider ids `combo` / `alias`: reserved as the
+        // `owned_by` values of virtual entries, so a real
+        // provider is never filtered out as one.
+        for reserved in ["combo", "alias"] {
+            let toml = format!(
+                "[[providers]]\nid = \"{reserved}\"\nbase_url = \"https://api.example.test/v1/chat/completions\"\n[[providers.models]]\nid = \"m\"\n"
+            );
+            let err = RouterConfig::parse_str(&toml)
+                .expect_err(&format!("provider `{reserved}` must reject"));
+            assert!(
+                err.to_string().contains("reserved") && err.to_string().contains(reserved),
+                "{err}"
+            );
+        }
         // Combo name `auto`: same reservation.
         let toml =
             format!("{MINIMAL_PROVIDER}[[combos]]\nname = \"auto\"\nmodels = [\"openai/gpt-x\"]\n");
@@ -3267,13 +3311,18 @@ id = "gpt-plain:free"
     fn affinity_defaults_off_and_opt_in_parses() {
         let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
         assert!(!cfg.strategy.affinity.enabled, "affinity is opt-in");
+        assert!(
+            !cfg.strategy.affinity.allow_header_override,
+            "header `on` cannot enable an operator-off affinity by default"
+        );
         assert_eq!(cfg.strategy.affinity.ttl_seconds, 600);
         assert_eq!(cfg.strategy.affinity.max_entries, 4096);
         let toml = format!(
-            "[strategy.affinity]\nenabled = true\nttl_seconds = 60\nmax_entries = 16\n{MINIMAL_PROVIDER}"
+            "[strategy.affinity]\nenabled = true\nallow_header_override = true\nttl_seconds = 60\nmax_entries = 16\n{MINIMAL_PROVIDER}"
         );
         let cfg = RouterConfig::parse_str(&toml).expect("bounds are inclusive");
         assert!(cfg.strategy.affinity.enabled);
+        assert!(cfg.strategy.affinity.allow_header_override);
         assert_eq!(cfg.strategy.affinity.ttl_seconds, 60);
         assert_eq!(cfg.strategy.affinity.max_entries, 16);
         let toml = format!(

@@ -258,8 +258,31 @@ impl AffinityFingerprint {
 pub const AFFINITY_PREFIX_MIN_CANONICAL_BYTES: usize = 1024;
 
 /// Cap on the `x-vibe-session` header value, enforced by the
-/// server as a 400 and re-checked here defensively.
+/// server as a 400 and re-checked here defensively. The
+/// body's `prompt_cache_key` and the stated-user salt are
+/// capped at the same size here (oversize values fall
+/// through / read as absent, never pin).
 pub const AFFINITY_SESSION_MAX_BYTES: usize = 128;
+
+/// Stable affinity salt for one presenting client key: the
+/// first 16 bytes of a domain-separated SHA-256 of the key
+/// material. The raw key is hashed by the caller at auth
+/// time and never stored; the truncated hash is all that
+/// travels. Keying the salt to the material (not the key's
+/// slot index in config) means pins survive a key-list
+/// reorder, a rotated key re-pins naturally under its new
+/// salt, and a different client who later occupies the old
+/// slot inherits nothing.
+pub fn affinity_client_salt(presented_key: &str) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"vibe-router-affinity-client-v1");
+    hasher.update((presented_key.len() as u64).to_le_bytes());
+    hasher.update(presented_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&digest[..16]);
+    salt
+}
 
 /// Derive the session-affinity fingerprint for one canonical
 /// chat body, or `None` when no identity is available.
@@ -276,12 +299,16 @@ pub const AFFINITY_SESSION_MAX_BYTES: usize = 128;
 /// same value are the same identity, so a client that sends
 /// one on some turns and the other on the rest keeps its pin.
 ///
-/// The key is salted with the presenting client key's slot
-/// index (`client_key`, `None` in open mode) and the body's
-/// stated user (`metadata.user_id`, else `metadata.user`,
-/// else top-level `user`) when present, and scoped to
-/// `tier` (the effective model/combo), so two tenants, two
-/// users, or two combos never share a pin by accident.
+/// The key is salted with the presenting client key's
+/// stable material hash ([`affinity_client_salt`];
+/// `client_salt`, `None` in open mode — open-auth requests
+/// deliberately share one namespace, there being no client
+/// identity to separate) and the body's stated user
+/// (`metadata.user_id`, else `metadata.user`, else
+/// top-level `user`, each capped at
+/// [`AFFINITY_SESSION_MAX_BYTES`]) when present, and scoped
+/// to `tier` (the effective model/combo), so two tenants,
+/// two users, or two combos never share a pin by accident.
 /// `safety_identifier` is deliberately not read: it is a
 /// safety-attribution id, not a session id, and reusing it
 /// for routing would couple the two.
@@ -293,7 +320,7 @@ pub fn affinity_fingerprint(
     body: &serde_json::Value,
     session: Option<&str>,
     tier: &str,
-    client_key: Option<usize>,
+    client_salt: Option<&[u8; 16]>,
 ) -> Option<AffinityFingerprint> {
     let (identity, source): (Vec<u8>, AffinityIdentitySource) = match session
         .map(str::trim)
@@ -303,10 +330,15 @@ pub fn affinity_fingerprint(
             value.as_bytes().to_vec(),
             AffinityIdentitySource::SessionHeader,
         ),
+        // Trimmed and capped like the session header, so the
+        // same value via either carrier is one identity and
+        // a whitespace-only or oversize key falls through to
+        // the prefix instead of pinning on padding.
         None => match body
             .get("prompt_cache_key")
             .and_then(serde_json::Value::as_str)
-            .filter(|v| !v.is_empty())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= AFFINITY_SESSION_MAX_BYTES)
         {
             Some(value) => (
                 value.as_bytes().to_vec(),
@@ -331,10 +363,15 @@ pub fn affinity_fingerprint(
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     };
-    part(b"vibe-router-affinity-v1");
+    part(b"vibe-router-affinity-v2");
     part(tier.as_bytes());
-    match client_key {
-        Some(idx) => part(format!("key:{idx}").as_bytes()),
+    match client_salt {
+        Some(salt) => {
+            let mut keyed = b"key-hash:".to_vec();
+            keyed.extend_from_slice(salt);
+            part(&keyed);
+        }
+        // Open mode: one shared namespace by design.
         None => part(b"key:none"),
     }
     match affinity_user_salt(body) {
@@ -350,24 +387,27 @@ pub fn affinity_fingerprint(
 
 /// The stated user for salting: `metadata.user_id` (the
 /// Anthropic shape), else `metadata.user`, else the OpenAI
-/// top-level `user`. Non-string or empty values are absent.
+/// top-level `user`. Non-string, empty, or oversize
+/// (> [`AFFINITY_SESSION_MAX_BYTES`]) values are absent and
+/// the next carrier is tried, like an empty value.
 /// `safety_identifier` is never consulted.
 fn affinity_user_salt(body: &serde_json::Value) -> Option<&str> {
+    let usable = |v: &&str| !v.is_empty() && v.len() <= AFFINITY_SESSION_MAX_BYTES;
     let metadata = body.get("metadata");
     metadata
         .and_then(|m| m.get("user_id"))
         .and_then(serde_json::Value::as_str)
-        .filter(|v| !v.is_empty())
+        .filter(usable)
         .or_else(|| {
             metadata
                 .and_then(|m| m.get("user"))
                 .and_then(serde_json::Value::as_str)
-                .filter(|v| !v.is_empty())
+                .filter(usable)
         })
         .or_else(|| {
             body.get("user")
                 .and_then(serde_json::Value::as_str)
-                .filter(|v| !v.is_empty())
+                .filter(usable)
         })
 }
 
@@ -2102,15 +2142,17 @@ mod tests {
             "metadata": {"user_id": "user-1"},
             "safety_identifier": "sid-1",
         });
-        let base = affinity_fingerprint(&body, Some("sess"), "chain", Some(0)).unwrap();
+        let salt_a = affinity_client_salt("sk-client-a");
+        let salt_b = affinity_client_salt("sk-client-b");
+        let base = affinity_fingerprint(&body, Some("sess"), "chain", Some(&salt_a)).unwrap();
         // Different tier, client key, or user: different pin.
         assert_ne!(
             base,
-            affinity_fingerprint(&body, Some("sess"), "other", Some(0)).unwrap()
+            affinity_fingerprint(&body, Some("sess"), "other", Some(&salt_a)).unwrap()
         );
         assert_ne!(
             base,
-            affinity_fingerprint(&body, Some("sess"), "chain", Some(1)).unwrap()
+            affinity_fingerprint(&body, Some("sess"), "chain", Some(&salt_b)).unwrap()
         );
         assert_ne!(
             base,
@@ -2120,14 +2162,14 @@ mod tests {
         other_user["metadata"]["user_id"] = serde_json::json!("user-2");
         assert_ne!(
             base,
-            affinity_fingerprint(&other_user, Some("sess"), "chain", Some(0)).unwrap()
+            affinity_fingerprint(&other_user, Some("sess"), "chain", Some(&salt_a)).unwrap()
         );
         // safety_identifier is never identity or salt.
         let mut other_sid = body.clone();
         other_sid["safety_identifier"] = serde_json::json!("sid-2");
         assert_eq!(
             base,
-            affinity_fingerprint(&other_sid, Some("sess"), "chain", Some(0)).unwrap()
+            affinity_fingerprint(&other_sid, Some("sess"), "chain", Some(&salt_a)).unwrap()
         );
         // Top-level `user` salts the same way when metadata is absent.
         let mut top_user = body.clone();
@@ -2135,7 +2177,71 @@ mod tests {
         top_user["user"] = serde_json::json!("user-1");
         assert_eq!(
             base,
-            affinity_fingerprint(&top_user, Some("sess"), "chain", Some(0)).unwrap()
+            affinity_fingerprint(&top_user, Some("sess"), "chain", Some(&salt_a)).unwrap()
+        );
+        // The salt is a function of the key material alone:
+        // the same key derives it again (pins survive a
+        // config key-list reorder), a rotated key does not.
+        assert_eq!(salt_a, affinity_client_salt("sk-client-a"));
+        assert_ne!(salt_a, affinity_client_salt("sk-client-a-rotated"));
+    }
+
+    #[test]
+    fn affinity_prompt_cache_key_and_user_salt_caps() {
+        // prompt_cache_key trims like the session header:
+        // padded and bare spellings are one identity, and a
+        // whitespace-only value falls through to the prefix.
+        let system = "s".repeat(1200);
+        let mut body = long_system_body(&system);
+        body["prompt_cache_key"] = serde_json::json!("  pck-1  ");
+        let padded = affinity_fingerprint(&body, None, "chain", None).unwrap();
+        assert_eq!(padded.source, AffinityIdentitySource::PromptCacheKey);
+        body["prompt_cache_key"] = serde_json::json!("pck-1");
+        assert_eq!(
+            padded.marker("chain").split(':').next(),
+            affinity_fingerprint(&body, None, "chain", None)
+                .unwrap()
+                .marker("chain")
+                .split(':')
+                .next()
+        );
+        body["prompt_cache_key"] = serde_json::json!("   ");
+        assert_eq!(
+            affinity_fingerprint(&body, None, "chain", None)
+                .unwrap()
+                .source,
+            AffinityIdentitySource::Prefix,
+            "whitespace-only prompt_cache_key falls through"
+        );
+        // Oversize prompt_cache_key falls through too.
+        body["prompt_cache_key"] = serde_json::json!("k".repeat(AFFINITY_SESSION_MAX_BYTES + 1));
+        assert_eq!(
+            affinity_fingerprint(&body, None, "chain", None)
+                .unwrap()
+                .source,
+            AffinityIdentitySource::Prefix
+        );
+        // An oversize stated user reads as absent (next
+        // carrier tried), never as a giant salt.
+        let mut salted = serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"user_id": "u".repeat(AFFINITY_SESSION_MAX_BYTES + 1)},
+            "user": "user-1",
+        });
+        let mut plain = salted.clone();
+        plain.as_object_mut().unwrap().remove("metadata");
+        assert_eq!(
+            affinity_fingerprint(&salted, Some("sess"), "chain", None).unwrap(),
+            affinity_fingerprint(&plain, Some("sess"), "chain", None).unwrap(),
+            "oversize user_id falls to the top-level user"
+        );
+        salted.as_object_mut().unwrap().remove("user");
+        plain.as_object_mut().unwrap().remove("user");
+        assert_eq!(
+            affinity_fingerprint(&salted, Some("sess"), "chain", None).unwrap(),
+            affinity_fingerprint(&plain, Some("sess"), "chain", None).unwrap(),
+            "oversize user_id alone salts as absent"
         );
     }
 

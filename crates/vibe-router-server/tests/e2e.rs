@@ -4244,6 +4244,20 @@ async fn runtime_secret_references_rejected_and_no_shadowing() {
         .await
         .unwrap();
     assert_eq!(shadow.status(), 403);
+
+    // Reserved provider ids (`auto`, and the `owned_by`
+    // values `combo`/`alias`) reject on create.
+    for reserved in ["auto", "combo", "alias"] {
+        let resp = c
+            .post(format!("{base}/api/providers"))
+            .json(&serde_json::json!({"id":reserved,"base_url":mock.url()}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "provider `{reserved}` must reject");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body.to_string().contains("reserved"), "{reserved}: {body}");
+    }
 }
 
 #[tokio::test]
@@ -11713,6 +11727,22 @@ async fn affinity_promotes_session_to_last_server_and_reports() {
     assert_eq!(route["affinity"]["source"], "session_header");
     assert_eq!(route["affinity"]["promoted_from_index"], 1);
 
+    // The same disposition survives the /api/usage/recent
+    // pick-list (wave 34 audit M1: it used to be stripped,
+    // so the dashboard trail could never show it).
+    let recent: serde_json::Value = c
+        .get(format!("{base}/api/usage/recent?limit=2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent[0]["route"]["affinity"]["outcome"], "promoted");
+    assert_eq!(recent[0]["route"]["affinity"]["source"], "session_header");
+    assert_eq!(recent[0]["route"]["affinity"]["promoted_from_index"], 1);
+    assert_eq!(recent[1]["route"]["affinity"]["outcome"], "miss");
+
     // Header `off` overrides the enabled config: declared
     // order, no affinity header, pin untouched.
     let resp = c
@@ -11759,81 +11789,134 @@ async fn affinity_promotes_session_to_last_server_and_reports() {
 }
 
 #[tokio::test]
-async fn affinity_header_on_enables_when_config_off_and_invalid_is_400() {
+async fn affinity_header_on_needs_operator_override() {
+    // Wave 34 audit: header `on` cannot enable an
+    // operator-off affinity unless allow_header_override is
+    // set; header `off` always opts out; an invalid value
+    // is a 400 only when affinity would engage.
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let cfg = combo_cfg(&mock.url(), &mock.url());
     assert!(!cfg.strategy.affinity.enabled);
-    let (base, _state) = spawn_server(&cfg).await;
+    assert!(!cfg.strategy.affinity.allow_header_override);
+    let (base, state) = spawn_server(&cfg).await;
     let c = client();
+    let ask = |affinity: Option<&str>, session: &str| {
+        let c = c.clone();
+        let base = base.clone();
+        let affinity = affinity.map(str::to_string);
+        let session = session.to_string();
+        async move {
+            let mut req = c
+                .post(format!("{base}/v1/chat/completions"))
+                .header("x-vibe-session", session)
+                .json(&affinity_payload("hi"));
+            if let Some(value) = affinity {
+                req = req.header("x-vibe-affinity", value);
+            }
+            let resp = req.send().await.unwrap();
+            let status = resp.status().as_u16();
+            let outcome = resp
+                .headers()
+                .get("x-vibe-router-affinity")
+                .map(|h| h.to_str().unwrap().to_string());
+            let _ = resp.text().await.unwrap();
+            (status, outcome)
+        }
+    };
 
-    // Config off, no header: affinity does not engage.
-    let resp = c
-        .post(format!("{base}/v1/chat/completions"))
-        .header("x-vibe-session", "sess-beta")
-        .json(&affinity_payload("hi"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
-    let _ = resp.text().await.unwrap();
-
-    // Header `on` opts this session in (Caveman precedent).
-    for expected in ["miss", "hit"] {
-        let resp = c
-            .post(format!("{base}/v1/chat/completions"))
-            .header("x-vibe-session", "sess-beta")
-            .header("x-vibe-affinity", "on")
-            .json(&affinity_payload("hi"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.headers()["x-vibe-router-affinity"], expected);
-        let _ = resp.text().await.unwrap();
-    }
-
-    // Invalid affinity header: 400, upstream untouched.
-    let before = mock.request_count();
-    let resp = c
-        .post(format!("{base}/v1/chat/completions"))
-        .header("x-vibe-affinity", "banana")
-        .json(&affinity_payload("hi"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-    let v: serde_json::Value = resp.json().await.unwrap();
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("x-vibe-affinity"),
-        "{v}"
-    );
-    assert_eq!(mock.request_count(), before);
-
-    // Oversize session id: 400 only when affinity engages;
-    // with it off the same header is inert.
+    // Config off, no override: `on` is ignored, an invalid
+    // value is inert (not a 400), and an oversize session
+    // id does not fail — affinity cannot engage.
+    assert_eq!(ask(None, "sess-beta").await, (200, None));
+    assert_eq!(ask(Some("on"), "sess-beta").await, (200, None));
+    assert_eq!(ask(Some("banana"), "sess-beta").await, (200, None));
     let long_session = "s".repeat(129);
-    let resp = c
-        .post(format!("{base}/v1/chat/completions"))
-        .header("x-vibe-session", &long_session)
-        .header("x-vibe-affinity", "on")
-        .json(&affinity_payload("hi"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-    let resp = c
-        .post(format!("{base}/v1/chat/completions"))
-        .header("x-vibe-session", &long_session)
-        .json(&affinity_payload("hi"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200, "affinity off: long session id is inert");
-    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
-    let _ = resp.text().await.unwrap();
+    assert_eq!(ask(Some("on"), &long_session).await, (200, None));
+
+    // Operator permits the override: `on` opts in, invalid
+    // values and oversize session ids are 400s again.
+    let mut reloaded = cfg.clone();
+    reloaded.strategy.affinity.allow_header_override = true;
+    reloaded.router.strategy.affinity.allow_header_override = true;
+    state.swap_config(&reloaded).expect("reload applies");
+    for expected in ["miss", "hit"] {
+        assert_eq!(
+            ask(Some("on"), "sess-beta").await,
+            (200, Some(expected.to_string()))
+        );
+    }
+    let before = mock.request_count();
+    assert_eq!(ask(Some("banana"), "sess-beta").await.0, 400);
+    assert_eq!(ask(Some("on"), &long_session).await.0, 400);
+    assert_eq!(mock.request_count(), before, "400s never contact upstream");
+    // `off` still opts out with the override permitted.
+    assert_eq!(ask(Some("off"), "sess-beta").await, (200, None));
+}
+
+#[tokio::test]
+async fn affinity_pin_survives_key_reorder_not_key_replacement() {
+    // Wave 34 audit: the affinity salt is a hash of the
+    // presented key material, not its slot index — a
+    // key-list reorder keeps the pin, a different client
+    // taking the slot inherits nothing.
+    let bad = MockUpstream::sequence(vec![
+        Reply::Json(503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+        Reply::Json(200, OK_BODY.to_string()),
+    ])
+    .await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    set_affinity(&mut cfg, true);
+    cfg.server.api_keys = vec!["sk-one".into(), "sk-two".into()];
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let ask = |key: &str| {
+        let c = c.clone();
+        let base = base.clone();
+        let key = key.to_string();
+        async move {
+            let resp = c
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(key)
+                .header("x-vibe-session", "sess-keys")
+                .json(&affinity_payload("hi"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let outcome = resp.headers()["x-vibe-router-affinity"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            let served = resp.headers()["x-vibe-router-served-model"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            let _ = resp.text().await.unwrap();
+            (outcome, served)
+        }
+    };
+
+    // sk-two (slot 1) pins the session to good after bad 503s.
+    assert_eq!(ask("sk-two").await, ("miss".into(), "good/m".into()));
+    // Same session under sk-one is a different tenant: miss,
+    // declared order (bad has recovered and serves).
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(ask("sk-one").await, ("miss".into(), "bad/m".into()));
+
+    // Reorder the key list: sk-two moves to slot 0, its pin
+    // still promotes good.
+    let mut reloaded = cfg.clone();
+    reloaded.server.api_keys = vec!["sk-two".into(), "sk-one".into()];
+    state.swap_config(&reloaded).expect("reorder applies");
+    assert_eq!(ask("sk-two").await, ("promoted".into(), "good/m".into()));
+
+    // Replace sk-two with sk-three in the same slot: the
+    // new client inherits no pin (miss, declared order).
+    let mut replaced = cfg.clone();
+    replaced.server.api_keys = vec!["sk-three".into(), "sk-one".into()];
+    state.swap_config(&replaced).expect("replacement applies");
+    assert_eq!(ask("sk-three").await, ("miss".into(), "bad/m".into()));
 }
 
 #[tokio::test]

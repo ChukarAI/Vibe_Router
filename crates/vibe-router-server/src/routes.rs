@@ -33,7 +33,8 @@ use crate::guard::{
 };
 use crate::sse;
 use crate::state::{
-    declared_body_weight_units, AppState, PerKeyGate, RequestPermit, MAX_REQUEST_BODY_BYTES,
+    declared_body_weight_units, AppState, InferenceIdentity, PerKeyGate, RequestPermit,
+    MAX_REQUEST_BODY_BYTES,
 };
 
 /// Extract the bearer token from an Authorization header value (case-insensitive).
@@ -389,13 +390,14 @@ where
     }
 }
 
-/// The presenting client key's identity, inserted as a
-/// request extension by the auth extractors: `Some(idx)` is
-/// the first matching configured key's slot index (duplicate
-/// configured keys share one identity), `None` is open mode.
+/// The presenting client key's slot, inserted as a request
+/// extension by the auth extractors: `Some(idx)` is the
+/// first matching configured key's slot index (duplicate
+/// configured keys share one slot), `None` is open mode.
 /// The permit extractors read it to apply
-/// `limits.per_api_key` caps to the right slot. The index is
-/// all that ever travels — never the key value.
+/// `limits.per_api_key` caps to the right slot. The index
+/// is all that travels here — never the key value (the
+/// affinity salt rides the auth extractor's identity).
 #[derive(Debug, Clone, Copy)]
 pub struct ClientKeyId(pub Option<usize>);
 
@@ -411,10 +413,11 @@ struct PerKeyGateHandle(Arc<PerKeyGate>);
 /// without the server first reading/parsing up to 32 MiB of body
 /// (which used to answer 413/400 to a caller with no key at all).
 /// Open-auth (no keys configured) passes exactly as before.
-/// On success it carries the key identity (`Option<usize>`)
-/// and records [`ClientKeyId`] + the per-key gate as request
-/// extensions for the permit extractor.
-pub struct InferenceAuth(pub Option<usize>);
+/// On success it carries the key identity
+/// ([`InferenceIdentity`]: slot + affinity salt) and records
+/// [`ClientKeyId`] + the per-key gate as request extensions
+/// for the permit extractor.
+pub struct InferenceAuth(pub InferenceIdentity);
 
 #[async_trait]
 impl FromRequestParts<Arc<AppState>> for InferenceAuth {
@@ -425,10 +428,10 @@ impl FromRequestParts<Arc<AppState>> for InferenceAuth {
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         match check_auth(state, &parts.headers) {
-            Ok((idx, gate)) => {
-                parts.extensions.insert(ClientKeyId(idx));
+            Ok((identity, gate)) => {
+                parts.extensions.insert(ClientKeyId(identity.slot));
                 parts.extensions.insert(PerKeyGateHandle(gate));
-                Ok(InferenceAuth(idx))
+                Ok(InferenceAuth(identity))
             }
             Err(err) => Err(*err),
         }
@@ -437,7 +440,7 @@ impl FromRequestParts<Arc<AppState>> for InferenceAuth {
 
 /// [`InferenceAuth`] with the Anthropic envelope, for
 /// `/v1/messages`.
-pub struct AnthropicAuth(pub Option<usize>);
+pub struct AnthropicAuth(pub InferenceIdentity);
 
 #[async_trait]
 impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
@@ -448,10 +451,10 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         match check_auth_anthropic(state, &parts.headers) {
-            Ok((idx, gate)) => {
-                parts.extensions.insert(ClientKeyId(idx));
+            Ok((identity, gate)) => {
+                parts.extensions.insert(ClientKeyId(identity.slot));
                 parts.extensions.insert(PerKeyGateHandle(gate));
-                Ok(AnthropicAuth(idx))
+                Ok(AnthropicAuth(identity))
             }
             Err(err) => Err(*err),
         }
@@ -1039,42 +1042,59 @@ fn attach_guardrails_headers(
 /// Resolve cache-aware session affinity for one chat
 /// request and derive its internal transport marker, or
 /// `None` when affinity does not engage. The
-/// `x-vibe-affinity: on|off` header overrides
-/// `[strategy.affinity] enabled` either way (`on` may enable
-/// it while the config is off — the Caveman precedent); an
-/// unrecognized value is `Err(message)` for the caller's
-/// surface 400. A judge retry and the cost ladders
-/// `auto/cheap` / `auto/tiered` never engage (affinity must
-/// not spend past a cheaper tier, and a judge retry asked
-/// for a different candidate). The `x-vibe-session` header
-/// is length-capped only when affinity would engage: with
-/// the feature off (the default) a long session id from an
-/// existing client must not start failing. Identity
+/// `x-vibe-affinity: off` header always opts one request
+/// out; `on` opts one in only when `[strategy.affinity]
+/// enabled` is on or the operator set
+/// `allow_header_override` — otherwise it is ignored, so an
+/// inference client cannot switch on an operator-off
+/// routing behaviour (and its combo-cache skip) with one
+/// header (the guardrails gating pattern). An unrecognized
+/// value is `Err(message)` for the caller's surface 400
+/// only when affinity would engage: with the feature off
+/// and not overridable (the default), or on an exempt
+/// request, a stray header value from an existing client
+/// must not start failing. A judge retry and the cost
+/// ladders `auto/cheap` / `auto/tiered` never engage
+/// (affinity must not spend past a cheaper tier, and a
+/// judge retry asked for a different candidate). The
+/// `x-vibe-session` header is length-capped only when
+/// affinity would engage, for the same reason. Identity
 /// derivation itself (header > `prompt_cache_key` > prompt
 /// prefix, salting, hashing) lives in `vibe-router-cache`;
 /// the identity value is never stored or logged here.
 fn resolve_affinity_marker(
     config_enabled: bool,
+    allow_header_override: bool,
     headers: &axum::http::HeaderMap,
     body: &Value,
     effective_model: &str,
-    client_key: Option<usize>,
+    client_salt: Option<&[u8; 16]>,
     judge_retry: bool,
 ) -> Result<Option<String>, String> {
+    let exempt = judge_retry || matches!(effective_model, "auto/cheap" | "auto/tiered");
+    // Affinity could engage on this request at all: the
+    // operator enabled it, or permits the header to.
+    let could_engage = (config_enabled || allow_header_override) && !exempt;
     let enabled = match headers.get("x-vibe-affinity") {
         None => config_enabled,
         Some(value) => {
-            let raw = value
+            let parsed = value
                 .to_str()
-                .map_err(|_| "`x-vibe-affinity` header must be one of off|on".to_string())?;
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "on" => true,
-                "off" => false,
-                _ => return Err("`x-vibe-affinity` header must be one of off|on".to_string()),
+                .ok()
+                .map(|raw| raw.trim().to_ascii_lowercase());
+            match parsed.as_deref() {
+                Some("on") => config_enabled || allow_header_override,
+                Some("off") => false,
+                _ if could_engage => {
+                    return Err("`x-vibe-affinity` header must be one of off|on".to_string())
+                }
+                // Cannot engage anyway: the value is inert,
+                // not a 400.
+                _ => false,
             }
         }
     };
-    if !enabled || judge_retry || matches!(effective_model, "auto/cheap" | "auto/tiered") {
+    if !enabled || exempt {
         return Ok(None);
     }
     let session = match headers.get("x-vibe-session") {
@@ -1093,7 +1113,7 @@ fn resolve_affinity_marker(
         }
     };
     Ok(
-        vibe_router_cache::affinity_fingerprint(body, session, effective_model, client_key)
+        vibe_router_cache::affinity_fingerprint(body, session, effective_model, client_salt)
             .map(|fingerprint| fingerprint.marker(effective_model)),
     )
 }
@@ -1492,10 +1512,11 @@ pub async fn chat_completions(
     // the combo cache get+put for this request.
     let affinity_marker = match resolve_affinity_marker(
         router.policy().affinity_enabled,
+        router.policy().affinity_allow_header_override,
         &headers,
         &body,
         &effective_model,
-        auth.0,
+        auth.0.affinity_salt.as_ref(),
         retry_ordinal.is_some(),
     ) {
         Ok(marker) => marker,
@@ -2084,10 +2105,11 @@ pub async fn anthropic_messages(
     // Caveman/RTK/guardrails), as on the OpenAI route.
     let affinity_marker = match resolve_affinity_marker(
         router.policy().affinity_enabled,
+        router.policy().affinity_allow_header_override,
         &headers,
         &routed_body,
         &effective_model,
-        auth.0,
+        auth.0.affinity_salt.as_ref(),
         retry_ordinal.is_some(),
     ) {
         Ok(marker) => marker,
@@ -2553,10 +2575,11 @@ pub async fn responses(
     // exactly as on the chat surface.
     let affinity_marker = match resolve_affinity_marker(
         router.policy().affinity_enabled,
+        router.policy().affinity_allow_header_override,
         &headers,
         &routed_body,
         &effective_model,
-        auth.0,
+        auth.0.affinity_salt.as_ref(),
         retry_ordinal.is_some(),
     ) {
         Ok(marker) => marker,
@@ -4454,7 +4477,7 @@ fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
 pub(crate) fn check_auth(
     state: &Arc<AppState>,
     headers: &axum::http::HeaderMap,
-) -> Result<(Option<usize>, Arc<PerKeyGate>), Box<Response>> {
+) -> Result<(InferenceIdentity, Arc<PerKeyGate>), Box<Response>> {
     let presented = presented_key(headers);
     match state.identify_inference(presented) {
         Some(identity) => Ok(identity),
@@ -4518,7 +4541,7 @@ pub(crate) fn check_auth_readonly_surface(
 pub(crate) fn check_auth_anthropic(
     state: &Arc<AppState>,
     headers: &axum::http::HeaderMap,
-) -> Result<(Option<usize>, Arc<PerKeyGate>), Box<Response>> {
+) -> Result<(InferenceIdentity, Arc<PerKeyGate>), Box<Response>> {
     let presented = presented_key(headers);
     match state.identify_inference(presented) {
         Some(identity) => Ok(identity),
@@ -5637,6 +5660,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         // hash, no pinned model leaves the store.
         "affinity": {
             "enabled": state.router().policy().affinity_enabled,
+            "allow_header_override": state.router().policy().affinity_allow_header_override,
             "entries": affinity.entries,
             "capacity": affinity.capacity,
             "hits": affinity.hits,
@@ -5989,12 +6013,22 @@ fn validate_runtime_provider(
     if rp.id.is_empty() || rp.id.contains('/') || rp.id.chars().any(char::is_whitespace) {
         return Err("provider id must be non-empty without `/` or whitespace".into());
     }
+    // Reserved ids reject only on create: a provider stored
+    // before the reservation can still be updated/disabled
+    // (config parity — the file loader rejects outright,
+    // since a file declaration is re-authored every load).
     if is_new && rp.id == vibe_router_core::AUTO_MODEL {
         return Err(
             "provider id `auto` is reserved for the generated auto model \
              (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/tiered`); rename the provider"
                 .into(),
         );
+    }
+    if is_new && matches!(rp.id.as_str(), "combo" | "alias") {
+        return Err(format!(
+            "provider id `{}` is reserved for virtual {} entries (`owned_by`); rename the provider",
+            rp.id, rp.id
+        ));
     }
     let url = rp.base_url.trim();
     let rest = url
@@ -6868,6 +6902,15 @@ fn route_explanation_value(stored: Option<&str>) -> Value {
         ],
     );
     if let Value::Object(map) = &mut out {
+        // Affinity disposition (additive in v1): sub-fields
+        // picked like the attempts, so nothing else stored
+        // under `affinity` can ride along. Absent/null on
+        // rows where affinity did not engage.
+        let affinity = match value.get("affinity") {
+            Some(a) if a.is_object() => pick(a, &["outcome", "source", "promoted_from_index"]),
+            _ => Value::Null,
+        };
+        map.insert("affinity".to_string(), affinity);
         map.insert("attempts".to_string(), Value::Array(attempts));
     }
     out

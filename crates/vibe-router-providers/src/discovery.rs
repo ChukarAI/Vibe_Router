@@ -615,6 +615,20 @@ pub fn reconcile(
             );
             continue;
         }
+        // Reserved provider ids (`auto`/`combo`/`alias`)
+        // never register from discovery. Ids are
+        // `vibe-local*` by construction, so this only fires
+        // for a caller-built node — refuse rather than mint
+        // a provider surfaces would filter as virtual. Not
+        // added to `current`: a previously tracked
+        // registration under the id is stale-cleaned below.
+        if vibe_router_core::is_reserved_provider_id(&node.provider_id) {
+            tracing::warn!(
+                provider = %node.provider_id,
+                "discovered node id is reserved; discovery skipping it"
+            );
+            continue;
+        }
         let owned = tracked.contains(&node.provider_id);
         let existing = registry.runtime_provider(&node.provider_id);
         if let Some(existing) = &existing {

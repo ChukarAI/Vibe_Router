@@ -1410,6 +1410,30 @@ fn connect_key_env_name(cfg: &AppConfig) -> Option<String> {
         .cloned()
 }
 
+/// One authenticated inference client's identity: the slot
+/// index of the first matching configured key (per-key caps
+/// key off it; duplicate configured keys share one slot),
+/// plus the session-affinity salt — a truncated hash of the
+/// presented key material, so affinity pins survive a
+/// key-list reorder and a slot's next occupant inherits
+/// nothing. Both `None` in open mode (no client identity;
+/// affinity then shares one namespace by design). The raw
+/// key never travels; `Debug` omits the salt bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InferenceIdentity {
+    pub slot: Option<usize>,
+    pub affinity_salt: Option<[u8; 16]>,
+}
+
+impl std::fmt::Debug for InferenceIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InferenceIdentity")
+            .field("slot", &self.slot)
+            .field("affinity_salt", &self.affinity_salt.map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// Client-facing API key checking.
 ///
 /// `Debug` is manual: `Keys` holds the *resolved* key values, so
@@ -1946,18 +1970,33 @@ impl AppState {
 
     /// Inference identity for a presented key, with the
     /// per-key gate of the same config generation: `None` =
-    /// unauthenticated; `Some((None, _))` = open mode;
-    /// `Some((Some(idx), gate))` = the first matching key's
-    /// slot in `gate`. One lock, so index and slots can never
-    /// come from different generations across a reload.
+    /// unauthenticated; `Some((identity, gate))` with
+    /// `identity.slot` the first matching key's slot in
+    /// `gate` (`None` = open mode) and
+    /// `identity.affinity_salt` the truncated hash of the
+    /// presented material (`None` in open mode). One lock,
+    /// so index and slots can never come from different
+    /// generations across a reload. The salt is derived
+    /// only after a match — an unmatched presented value is
+    /// never hashed into any state.
     pub fn identify_inference(
         &self,
         presented: Option<&str>,
-    ) -> Option<(Option<usize>, Arc<PerKeyGate>)> {
+    ) -> Option<(InferenceIdentity, Arc<PerKeyGate>)> {
         let pair = self.auth_pair.lock();
-        pair.inference
-            .identify(presented)
-            .map(|idx| (idx, pair.per_key.clone()))
+        pair.inference.identify(presented).map(|slot| {
+            let affinity_salt = match (slot, presented) {
+                (Some(_), Some(key)) => Some(vibe_router_cache::affinity_client_salt(key)),
+                _ => None,
+            };
+            (
+                InferenceIdentity {
+                    slot,
+                    affinity_salt,
+                },
+                pair.per_key.clone(),
+            )
+        })
     }
 
     /// `(caps, aggregate rejected_total)` for
@@ -2788,6 +2827,7 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
             .map(Duration::from_millis),
         max_blocked_wait: Duration::from_millis(cfg.strategy.max_blocked_wait_ms),
         affinity_enabled: cfg.strategy.affinity.enabled,
+        affinity_allow_header_override: cfg.strategy.affinity.allow_header_override,
         affinity_ttl: Duration::from_secs(cfg.strategy.affinity.ttl_seconds),
     }
 }

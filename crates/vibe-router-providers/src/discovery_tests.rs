@@ -322,6 +322,30 @@ async fn reconcile_never_overwrites_or_deletes_operator_provider() {
 }
 
 #[tokio::test]
+async fn reconcile_never_registers_reserved_provider_ids() {
+    // Defensive: node ids are `vibe-local*` by construction,
+    // but a caller-built node naming a reserved id
+    // (`auto`/`combo`/`alias`) must not mint a provider
+    // surfaces would filter as a virtual entry.
+    let registry = Registry::from_config(&AppConfig::minimal());
+    let mut tracked = HashSet::new();
+    let nodes: Vec<DiscoveredNode> = ["auto", "combo", "alias"]
+        .iter()
+        .map(|id| node(id, "http://127.0.0.1:20129"))
+        .collect();
+    reconcile(
+        &registry,
+        &nodes,
+        &mut tracked,
+        "VIBE_LOCAL_TOKEN_UNSET_TEST",
+    );
+    for reserved in ["auto", "combo", "alias"] {
+        assert!(registry.provider(reserved).is_none(), "{reserved}");
+        assert!(!tracked.contains(reserved), "{reserved}");
+    }
+}
+
+#[tokio::test]
 async fn reconcile_relinquishes_id_after_operator_takeover() {
     // Discovery registers the node; the operator then overwrites
     // the id with their own credentialed provider. The next pass

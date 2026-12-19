@@ -32,6 +32,21 @@ pub fn is_auto_model(name: &str) -> bool {
     AUTO_MODELS.contains(&name)
 }
 
+/// Provider ids no registration path may mint: `auto` (the
+/// generated auto models' namespace) and `combo` / `alias`,
+/// the `owned_by` values virtual combo/alias entries carry in
+/// the model list. A real provider with either id would be
+/// indistinguishable from a virtual entry wherever surfaces
+/// filter on `owned_by` (metrics, assignment, connect-model
+/// choice), hiding its models. Combo and alias *names* are
+/// unaffected — only provider ids are reserved.
+pub const RESERVED_PROVIDER_IDS: [&str; 3] = [AUTO_MODEL, "combo", "alias"];
+
+/// True when `id` is a [`RESERVED_PROVIDER_IDS`] entry.
+pub fn is_reserved_provider_id(id: &str) -> bool {
+    RESERVED_PROVIDER_IDS.contains(&id)
+}
+
 /// A user-defined ordered list of models.
 ///
 /// Requesting the combo name walks the list: try each candidate, move to the

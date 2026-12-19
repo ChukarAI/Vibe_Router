@@ -2442,12 +2442,18 @@ async fn reserved_and_empty_catalog_entries_do_not_auto_register() {
         serde_json::json!({
             "providers": [
                 {"id":"auto","base_url":"https://93.184.216.40/v1/chat/completions",
-                 "models":[{"id":"coding"}]}
+                 "models":[{"id":"coding"}]},
+                {"id":"combo","base_url":"https://93.184.216.40/v1/chat/completions",
+                 "models":[{"id":"m"}]},
+                {"id":"alias","base_url":"https://93.184.216.40/v1/chat/completions",
+                 "models":[{"id":"m"}]}
             ],
             "providers_catalog": [
                 catalog_entry("daily-free", "truly_free", false, "openai_compat"),
                 catalog_entry("free", "truly_free", false, "openai_compat"),
                 catalog_entry("auto", "truly_free", false, "openai_compat"),
+                catalog_entry("combo", "truly_free", false, "openai_compat"),
+                catalog_entry("alias", "truly_free", false, "openai_compat"),
                 empty
             ]
         }),
@@ -2459,6 +2465,12 @@ async fn reserved_and_empty_catalog_entries_do_not_auto_register() {
         registry.provider("auto").is_none(),
         "reserved id: `auto` belongs to the generated auto models"
     );
+    for reserved in ["combo", "alias"] {
+        assert!(
+            registry.provider(reserved).is_none(),
+            "reserved id: `{reserved}` is a virtual-entry `owned_by` value"
+        );
+    }
     assert!(
         registry.provider("emptyprov").is_none(),
         "no passthrough provider with no stated models"

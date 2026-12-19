@@ -109,11 +109,16 @@ pub const DAILY_FREE_COMBO: &str = "daily-free";
 pub const FREE_ALIAS: &str = "free";
 
 /// Provider ids the catalog must never auto-register: the
-/// catalog's own combo/alias names, plus `auto` — reserved for
-/// the generated auto models, whose slash variants a provider
-/// named `auto` would shadow (see `crate::auto`).
+/// catalog's own combo/alias names, plus the core reserved
+/// ids — `auto` (the generated auto models, whose slash
+/// variants a provider named `auto` would shadow; see
+/// `crate::auto`) and `combo` / `alias` (the `owned_by`
+/// values of virtual entries, which a real provider must
+/// never be mistaken for). Overlaying an operator/file
+/// provider that already owns such an id stays allowed at
+/// the call sites.
 fn reserved_provider_id(id: &str) -> bool {
-    id == DAILY_FREE_COMBO || id == FREE_ALIAS || id == vibe_router_core::AUTO_MODEL
+    id == DAILY_FREE_COMBO || id == FREE_ALIAS || vibe_router_core::is_reserved_provider_id(id)
 }
 
 /// The `Vibe_Radar` catalog feed. Legacy and Radar-native fields coexist so a

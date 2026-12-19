@@ -97,8 +97,12 @@ impl AttemptOutcomeCode {
 
 /// The health verdict booked for a contacted attempt, as a
 /// stable code (`None` on entries that booked no verdict:
-/// blocked, skipped, demoted, malformed, not tried, and local
-/// no-contact refusals).
+/// blocked, skipped, demoted, malformed, not tried, local
+/// no-contact refusals, and a stream that merely opened —
+/// its verdict is the pump's to book when the stream ends,
+/// so a `served` stream entry states `outcome: served`
+/// (opened) with no verdict, never a premature `success`
+/// on a row that may still end 502/499).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictCode {
     Success,
@@ -886,6 +890,20 @@ where
                 }
             };
         }
+        // A merely-blocked pin is kept, not overwritten — and
+        // its TTL refreshes (bounded by the store's total-age
+        // cap), so a pin blocked longer than one TTL still
+        // returns once it can serve. `$served` mirrors
+        // `affinity_finalize!`.
+        macro_rules! affinity_refresh_blocked {
+            ($served:expr) => {
+                if let (Some(store), Some(plan)) = (&self.affinity, &affinity) {
+                    if plan.outcome($served) == AffinityOutcome::Blocked {
+                        store.refresh_blocked(&plan.key, self.policy.affinity_ttl, Instant::now());
+                    }
+                }
+            };
+        }
         // Side-endpoint capability gate (see `route_operation`):
         // keep only candidates whose declaration states the
         // capability. Indices are restamped so `fell_back_past`
@@ -1000,6 +1018,7 @@ where
                     e.failovers = passed.len().saturating_sub(1);
                 }
                 affinity_finalize!(None);
+                affinity_refresh_blocked!(None);
                 return Err(RouterError::BudgetExceeded {
                     requested,
                     detail: "daily spend cap reached and no known-free candidate can serve \
@@ -1376,6 +1395,7 @@ where
                             e.failovers = routed.fell_back_past;
                         }
                         affinity_finalize!(Some(cand.model.as_str()));
+                        affinity_refresh_blocked!(Some(cand.model.as_str()));
                         // Record the pin on success only (a
                         // stream that opened counts: the
                         // provider is serving this session's
@@ -1423,6 +1443,7 @@ where
                             }
                         }
                         affinity_finalize!(None);
+                        affinity_refresh_blocked!(None);
                         return Err(f.err);
                     }
                     Err(f) => {
@@ -1551,6 +1572,7 @@ where
         // contacted and failed). No pin is recorded on total
         // failure.
         affinity_finalize!(None);
+        affinity_refresh_blocked!(None);
         // Terminal failover transitions over the distinct
         // candidates passed over (failed / blocked / demoted /
         // budget-skipped), minus the terminal one. Exact even
@@ -2037,11 +2059,21 @@ where
                         UpstreamResponse::Binary(binary) => Some(binary.status),
                         _ => None,
                     };
+                    // A stream books no verdict at open (the
+                    // pump judges it at end, mirroring the
+                    // health record above): `served` here means
+                    // opened, and the usage row's terminal
+                    // status may still be 502/499.
+                    let verdict = if matches!(response, UpstreamResponse::Stream { .. }) {
+                        None
+                    } else {
+                        Some(VerdictCode::Success)
+                    };
                     let explanation = *entry(
                         AttemptOutcomeCode::Served,
                         served_status,
                         true,
-                        Some(VerdictCode::Success),
+                        verdict,
                         None,
                         None,
                         sends,
