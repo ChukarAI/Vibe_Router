@@ -130,6 +130,13 @@ pub enum Commands {
         #[command(subcommand)]
         command: CacheCommands,
     },
+
+    /// Check whether a newer release is available (never installs)
+    Update {
+        /// Only check and report; this is currently the only mode
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -502,6 +509,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 json,
             } => cmd_cache_stats(endpoint, config, json),
         },
+        Some(Commands::Update { check: _ }) => cmd_update_check(),
         None => cmd_serve(cli.serve_opts),
     }
 }
@@ -3771,6 +3779,71 @@ fn cmd_relay_worker_script() -> Result<()> {
     ))
 }
 
+/// Parse `v1.2.3` / `1.2.3` into a comparable triple. Anything else
+/// (pre-release suffixes included) is `None` — the update check
+/// reports it as unparseable rather than guessing an ordering.
+fn parse_version_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let raw = raw.strip_prefix('v').unwrap_or(raw);
+    let mut parts = raw.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let patch: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// `update --check`: ask GitHub for the latest release tag and compare
+/// with this binary's version. Read-only by design — it prints the
+/// install command instead of replacing the running binary.
+fn cmd_update_check() -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    let url = std::env::var("VIBE_ROUTER_UPDATE_URL").unwrap_or_else(|_| {
+        "https://api.github.com/repos/ChukarAI/Vibe_Router/releases/latest".to_string()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let latest_tag: Option<String> = runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .user_agent(concat!("vibe-router/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let resp = client.get(&url).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok::<Option<String>, anyhow::Error>(None);
+        }
+        let resp = resp.error_for_status()?;
+        let body: serde_json::Value = resp.json().await?;
+        Ok(body
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()))
+    })?;
+    match latest_tag {
+        None => emit(&format!(
+            "vibe-router {current}: no published release found yet.\n"
+        )),
+        Some(tag) => {
+            let latest = tag.strip_prefix('v').unwrap_or(&tag);
+            match (parse_version_triple(current), parse_version_triple(latest)) {
+                (Some(cur), Some(new)) if new > cur => emit(&format!(
+                    "vibe-router {current}: version {latest} is available.\n\
+                     Update: curl -fsSL https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.sh | sh\n"
+                )),
+                (Some(_), Some(_)) => emit(&format!(
+                    "vibe-router {current}: up to date (latest release {latest}).\n"
+                )),
+                _ => emit(&format!(
+                    "vibe-router {current}: latest release tag '{tag}' is not a plain version; \
+                     cannot compare.\n"
+                )),
+            }
+        }
+    }
+}
+
 /// Escape a value for a POSIX-shell double-quoted string: `\`, `"`,
 /// `$`, and backtick would otherwise break out of the quotes or
 /// trigger expansion/command substitution when the operator pastes
@@ -5198,6 +5271,18 @@ async fn execute_mcp_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_triple_parses_plain_versions_only() {
+        assert_eq!(parse_version_triple("1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_version_triple("v0.1.0"), Some((0, 1, 0)));
+        assert!(parse_version_triple("1.0.0") > parse_version_triple("0.1.0"));
+        assert_eq!(parse_version_triple("1.0"), None);
+        assert_eq!(parse_version_triple("1.0.0-rc1"), None);
+        assert_eq!(parse_version_triple("v1.0.0.1"), None);
+        assert_eq!(parse_version_triple("latest"), None);
+        assert_eq!(parse_version_triple(""), None);
+    }
 
     #[test]
     fn reload_watcher_retries_failed_stamp_and_warns_once() {

@@ -62,15 +62,51 @@ up the mock upstreams and the demo database.
 
 ![Vibe Router dashboard on a phone-width viewport, demo instance](docs/assets/dashboard-portrait.png)
 
-Install honesty: today Vibe Router is **build-from-source** (below).
-There are no published release binaries yet; whether/when to ship them
-is an owner decision, so this README does not promise a download.
+---
+
+## Install
+
+**One line (Linux/macOS)** — downloads the prebuilt binary for your
+platform from GitHub Releases, verifies its SHA-256 checksum, and
+installs it to `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.ps1 | iex
+```
+
+**Docker:**
+
+```bash
+docker build -t vibe-router .
+docker run -d --name vibe-router -p 127.0.0.1:20128:20128 \
+  -v vibe-router-data:/data vibe-router
+```
+
+Then `vibe-router serve` and open the dashboard at
+<http://127.0.0.1:20128/>. Check for a newer release any time with
+`vibe-router update --check` (read-only; it prints the update command
+instead of replacing the binary).
+
+Install honesty: the first binary release is **1.0.0** (in
+preparation for the 1 January 2027 introduction). Until that release
+is published, the install scripts have nothing to download and
+building from source (below) is the way in. The release pipeline,
+installers, and checksums are already in the repo and dry-run
+tested, so publishing is a single tag push.
 
 ---
 
 ## Quick Start
 
-### 1. Build from Source
+### 1. Get the Binary
+
+Use the one-line install above, or build from source:
 
 Prerequisites: Rust 1.85+, a C compiler + linker (bundled SQLite is
 compiled from C), and network access for the first build (cargo
