@@ -273,7 +273,14 @@ safety_margin_pct = 90
 [strategy]
 # Total wall-clock budget for one client request across all candidates
 # (bounds getting to first byte; never kills an opened stream).
+# Alias: max_elapsed_ms (set one, not both).
 request_budget_ms = 180000
+# Cap on contacted upstream sends per client request across the whole
+# combo chain, same-candidate retries included (blocked/malformed
+# candidates never contacted do not count). Default 16; 0 is a config
+# error — raise it explicitly for a longer chain. Whichever bound
+# (attempts or wall-clock) hits first ends failover.
+max_attempts = 16
 # Connection / time-to-first-byte timeout per upstream attempt.
 connect_timeout_ms = 60000
 # First streamed chunk timeout (prompt prefill).

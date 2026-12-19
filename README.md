@@ -66,39 +66,51 @@ up the mock upstreams and the demo database.
 
 ## Install
 
-**One line (Linux/macOS)** — downloads the prebuilt binary for your
-platform from GitHub Releases, verifies its SHA-256 checksum, and
-installs it to `~/.local/bin`:
+> **Install honesty, first:** the first binary release is **1.0.0**
+> (in preparation for the 1 January 2027 introduction). Until that
+> release is published, the one-line install scripts below have
+> **nothing to download** — building from source (Quick Start,
+> below) or the Docker image (built from a clone) is the way in
+> today. The release pipeline, installers, and checksums are
+> already in the repo and dry-run tested, so publishing is a
+> single tag push; this section flips to leading with the
+> one-liner once 1.0.0 exists.
+
+**Docker (works today, needs a clone):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.sh | sh
-```
-
-**Windows (PowerShell):**
-
-```powershell
-irm https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.ps1 | iex
-```
-
-**Docker:**
-
-```bash
+git clone https://github.com/ChukarAI/Vibe_Router.git
+cd Vibe_Router
 docker build -t vibe-router .
 docker run -d --name vibe-router -p 127.0.0.1:20128:20128 \
   -v vibe-router-data:/data vibe-router
 ```
 
-Then `vibe-router serve` and open the dashboard at
-<http://127.0.0.1:20128/>. Check for a newer release any time with
-`vibe-router update --check` (read-only; it prints the update command
-instead of replacing the binary).
+The container starts the server itself — open the dashboard at
+<http://127.0.0.1:20128/> (no `vibe-router serve` step). With no
+config mounted it starts with zero providers and the dashboard
+shows the onboarding paths; mount your own config over
+`/data/vibe-router.toml` to configure providers. Keep the
+published port on loopback unless you set `server.api_keys`
+(and `server.admin_keys`).
 
-Install honesty: the first binary release is **1.0.0** (in
-preparation for the 1 January 2027 introduction). Until that release
-is published, the install scripts have nothing to download and
-building from source (below) is the way in. The release pipeline,
-installers, and checksums are already in the repo and dry-run
-tested, so publishing is a single tag push.
+**One line (Linux/macOS, from 1.0.0)** — will download the prebuilt
+binary for your platform from GitHub Releases, verify its SHA-256
+checksum, and install it to `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.sh | sh
+```
+
+**Windows (PowerShell, from 1.0.0):**
+
+```powershell
+irm https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.ps1 | iex
+```
+
+Check for a newer release any time with `vibe-router update
+--check` (read-only; it prints the update command instead of
+replacing the binary).
 
 ---
 
@@ -289,8 +301,8 @@ the combo failed over), alongside `x-vibe-router-cache:` and
 
 ## Key Features
 
-- **Single Lightweight Binary**: One executable, 10.86 MB (10.36 MiB) stripped on x86_64 Linux as measured on the current release build (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
-- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 13.7 MiB, range 9.3–20.6 MiB across 420 one-minute samples on 2026-12-18/19, spanning redeploys; measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
+- **Single Lightweight Binary**: One executable, 12.05 MB (11.49 MiB) stripped on x86_64 Linux as measured on the current release build (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 13.7 MiB, range 9.3–20.6 MiB across 717 one-minute samples on 2026-12-18/19, spanning redeploys; measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~14 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with a periodic atomic flush back to disk (temp snapshot fsynced, then renamed over the database), providing zero flash wear on USB drives. Run only one portable process per database file: if the file changes under a running portable process (a second portable process, or a direct CLI write while it runs), its next flush refuses to overwrite that state instead of clobbering it — stop the other process and restart portable mode to re-hydrate.
@@ -312,7 +324,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - Supports `RoundRobin`, `LeastLoaded`, and `Weighted` selection strategies across multiple API keys per provider. Honesty note: `Weighted` is selectable (`key_strategy = "weighted"`) but currently a no-op — every key is built with weight 1 and there is no config/API surface to set per-key weights yet, so it behaves exactly as round-robin until that surface exists.
   - Upstream 429 rate-limit responses trigger automatic exponential backoff cooldowns and instantly retry the next available healthy key transparently.
   - A 401/403 on a pooled key is treated as a *key* fault, not a request fault: that key is retired for a long auth cooldown (`auth.auth_cooldown_ms`, default 30 minutes, cleared on successful use or config reload) and the request rotates to the next healthy key — on both non-streaming and streaming paths. Only when every key is exhausted does the last 401/403 surface, unchanged and without a candidate-level cooldown wait.
-  - Request-scoped errors (400/404/422 and validation failures) fail fast: they neither rotate keys nor retry.
+  - Request-scoped errors (400/422 and validation failures) fail fast: they neither rotate keys nor retry, and they stop the combo chain — the next provider would see the same bad request. An upstream **404 is a candidate fault, not a client fault**: the router chose that candidate from config/catalog, so a vanished model (JSON `model_not_found` or a bare non-JSON 404 page) fails over to the next chain member and cools briefly instead of stopping the chain as `invalid_request_error` (an explicit `[[error_rules]]` entry for 404 still wins).
 - **High-Capacity In-Memory Prompt & Stream Cache**:
   - Bounded LRU cache (256 MB default; profile-tuned). The key is a SHA-256 over the effective model id plus the **whole request body** (canonicalised, so field order does not matter; absent fields hash differently from explicit `null`) minus a small denylist of non-response-shaping fields — `user`, `metadata`, `store`, `safety_identifier`, `prompt_cache_key`, `stream` (streaming and non-streaming entries live in separate maps; `stream_options` stays in the key), and the router-internal `_vibe_retry`. Anything else forwarded upstream, including fields this build does not know about, keys the entry, so an unknown field costs a miss, never a wrong replay. Cache hits skip the upstream call entirely.
   - Opt-in stream caching (`cache.stream_cache`) buffers and replays only cleanly completed SSE streams — truncated, over-cap, or errored streams are never cached; cache hits are recorded as zero-cost usage rows.
@@ -346,7 +358,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - Runtime-created providers cannot use `env:`/`file:` secret references or shadow config-file provider IDs, and their `base_url`/proxy URLs are SSRF-guarded (loopback, link-local, and RFC1918 targets blocked unless `server.allow_local_upstreams = true`).
 - **Budgets, Ordering & Stated Model Metadata**:
   - `limits.daily_budget_micros` caps daily spend (UTC day, micro-dollars): once reached, routing restricts to known-free models or fails `429 daily_budget_exceeded`. Per-model requests-per-minute limits live under `limits.rate_limits."provider/model"` (the only rate-limit scope implemented).
-  - `server.auto_combos` (default on) generates same-model combos across providers plus five auto models over every declared model — `auto` (known-free first, then stated tier/score and measured reliability), `auto/coding` (known tool-capable/strong first), `auto/fast` (lowest measured/stated latency first, known-unreliable last), `auto/cheap` (known-free/lowest stated price first), and `auto/tiered` (a cost ladder: providers the operator declares `billing = "subscription"` first — already paid, stated price ignored for ordering — then lowest stated price, then unknown/unpriced-paid, known-free last with up to 8 of the 64 cap slots reserved for the best free members) — each a failover chain capped at 64 members, advertised on `GET /v1/models` with its member list, and usable as a request model and a `[roles.*]` model (not as a combo member — members stay concrete `provider/model` ids). Orderings demote, never drop: unknown metadata ranks after known, measured figures need ≥5 samples, and the qualified id breaks ties. The name `auto` is reserved — a new provider/combo/alias named `auto` is rejected on every surface, and generation yields to a pre-existing owner of the name; set `server.auto_combos = false` to remove the generated combos and auto models alike. `server.combo_latency_ordering` (opt-in) orders combo candidates by measured p50 latency — except `auto/cheap` and `auto/tiered`, whose price/billing ladder order it must not spend past (capability demotion and the daily-budget gate still apply to them). `strategy.stream_total_timeout_ms` optionally caps one stream's total lifetime. `strategy.stream_early_commit_ms` (opt-in, off by default) commits a streaming response to `200` SSE with keep-alives when routing outlives the grace period, trading exact terminal status codes (failures after commit arrive as in-stream error frames; the usage row keeps the real status) for bounded time-to-first-byte behind header-timeout proxies. `strategy.max_blocked_wait_ms` (default 2000) caps how long a request sleeps when every candidate is cooling down / rate-limited: a reopen inside the cap waits and retries, beyond it the request fails fast with 429/503 + `Retry-After` (0 = never wait).
+  - `server.auto_combos` (default on) generates same-model combos across providers plus five auto models over every declared model — `auto` (known-free first, then stated tier/score and measured reliability), `auto/coding` (known tool-capable/strong first), `auto/fast` (lowest measured/stated latency first, known-unreliable last), `auto/cheap` (known-free/lowest stated price first), and `auto/tiered` (a cost ladder: providers the operator declares `billing = "subscription"` first — already paid, stated price ignored for ordering — then lowest stated price, then unknown/unpriced-paid, known-free last with up to 8 of the 64 cap slots reserved for the best free members) — each a failover chain capped at 64 members, advertised on `GET /v1/models` with its member list, and usable as a request model and a `[roles.*]` model (not as a combo member — members stay concrete `provider/model` ids). Orderings demote, never drop: unknown metadata ranks after known, measured figures need ≥5 samples, and the qualified id breaks ties. The name `auto` is reserved — a new provider/combo/alias named `auto` is rejected on every surface, and generation yields to a pre-existing owner of the name; set `server.auto_combos = false` to remove the generated combos and auto models alike. `server.combo_latency_ordering` (opt-in) orders combo candidates by measured p50 latency — except `auto/cheap` and `auto/tiered`, whose price/billing ladder order it must not spend past (capability demotion and the daily-budget gate still apply to them). `strategy.stream_total_timeout_ms` optionally caps one stream's total lifetime. `strategy.stream_early_commit_ms` (opt-in, off by default) commits a streaming response to `200` SSE with keep-alives when routing outlives the grace period, trading exact terminal status codes (failures after commit arrive as in-stream error frames; the usage row keeps the real status) for bounded time-to-first-byte behind header-timeout proxies. `strategy.max_blocked_wait_ms` (default 2000) caps how long a request sleeps when every candidate is cooling down / rate-limited: a reopen inside the cap waits and retries, beyond it the request fails fast with 429/503 + `Retry-After` (0 = never wait). **Failover is bounded two ways**: `strategy.max_attempts` (default 16) caps contacted upstream sends per client request across the whole chain, same-candidate retries included (blocked/malformed candidates never contacted do not count; multi-key rotation inside one send counts as that send), and `strategy.request_budget_ms` (default 180000; alias `strategy.max_elapsed_ms` — set one, not both) caps total wall-clock across all candidates, bounding time-to-first-byte and never killing an opened stream. Whichever bound hits first ends the walk with the best failure so far (the attempt cap is named in the terminal detail), so a 64-member auto chain of dead free endpoints fails bounded instead of walking every member. Non-retryable client errors (400/422) still fail fast on the first candidate.
   - Per-model stated metadata — `supports_vision`, `supports_tools`, `free`, `price_micros`, `tier`, `quality_score`, `quality_source` — is advertised on `GET /v1/models` (`null` when unknown, never guessed from the model id), together with live `rpm_used` / `rpm_limit` / `rpm_reset_after_ms` (ms until the RPM window resets; `null` when no finite limit's window is running). `effort_levels` is the exception to the always-present shape: it is **absent when unknown** and present (possibly `[]`, known to accept no explicit effort) only when declared. Only an explicit `supports_vision = false` lets the capability filter skip a model for image requests. On `GET /v1/assignment` / `GET /api/assignment`, each role's `context_window_defaulted` flags whether `context_window` is a documented boss/code fallback default rather than a known model window.
 - **Unified Storage**:
   - Relative `storage.sqlite_path` and `file:` secret references resolve against the config file's directory, not the process working directory, so MCP/TUI/CLI launches from elsewhere open the same database as the server. A single SQLite owner serves both the sync request path and the async admin API under one schema (`providers`, `combos`, `aliases`, `proxies`, `rates`, `usage`, `usage_rollup`, `catalog_snapshot`), so every request is recorded exactly once and priced by tier: a persisted operator rate (`POST /api/rates`, `vibe-router rates set|unset`; zero states free), then a declared `price_micros` (config/catalog/runtime, in-memory only — never seeded into the rates table), then an embedded frontier estimate. `GET /api/rates` / `vibe-router rates list` shows which tier prices each model, with frontier estimates flagged (`~frontier-estimate`) because they also gate the daily budget; they are never advertised as a stated price on `GET /v1/models`. Raw usage rows fold into the per-day rollup after `storage.usage_retention_days` (default 90; `0` keeps forever), keeping aggregates exact without unbounded growth.
@@ -659,21 +671,27 @@ logged, headed, counted by value, or shown.
 
 ## Local Discovery & Remote Catalog
 
-Both features are configured under `[server]` and are off-the-shelf optional:
+Both discovery features are configured under `[server]` and are
+**on by default**; the remote catalog is **off until
+`remote_catalog_url` is set** (uncommented below, as in the
+dashboard onboarding snippet):
 
 ```toml
 [server]
 # Discover Vibe Local worker nodes on this PC and the LAN (UDP 20131 + HTTP 20129).
+# Default true (shown explicitly); set false to disable.
 auto_discover_local = true
 
 # Register host env proxies ($HTTPS_PROXY/$HTTP_PROXY/$ALL_PROXY, first set
 # wins) and probe local VPN ports 10808/10809/7890/2080 at startup.
-# Default true; set false for hermetic/locked-down deployments. Restart-only.
-# auto_discover_proxies = true
+# Default true (shown explicitly); set false for hermetic/locked-down
+# deployments. Restart-only.
+auto_discover_proxies = true
 
 # Sync Vibe_Radar's docs/catalog.json and auto-build "daily-free" (alias "free").
-# Disabled by default; both legacy and Radar-native feed shapes are accepted.
-# remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
+# Disabled until this URL is set; both legacy and Radar-native feed
+# shapes are accepted.
+remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"
 remote_catalog_interval_secs = 900   # 15 minutes; clamped to a 30s floor
 
 # Auto-combos (default true): one generated same-model combo per model
@@ -758,6 +776,7 @@ Commands:
   tui        Live terminal status dashboard (alias: top)
   mcp        Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
   cache      Inspect and purge in-memory prompt cache (stats, purge; both accept --config)
+  update     Check whether a newer release is available (never installs; --check)
 ```
 
 ---

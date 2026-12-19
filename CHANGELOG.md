@@ -6,6 +6,23 @@ such change is called out below.
 
 ## Unreleased
 
+- **Stranger-friction fixes** (wave 31 batch B): an upstream
+  404 (JSON model-not-found or non-JSON error page) is now a
+  candidate fault that fails over and cools, instead of
+  stopping a free/auto chain as `invalid_request_error`
+  (client 400/422 still fail fast; an explicit 404 error rule
+  still wins). Failover is attempt-bounded:
+  `strategy.max_attempts` (default 16 contacted sends per
+  request, retries included) alongside the existing
+  wall-clock `strategy.request_budget_ms` (new alias
+  `max_elapsed_ms`). The demo preflight sets `SO_REUSEADDR`,
+  so back-to-back demo runs no longer false-positive on
+  TIME_WAIT. The dashboard Status/Providers empty states show
+  onboarding next steps (free catalog, config provider,
+  runtime API, zero-key demo) with a copyable config snippet,
+  in English and Persian. README install section leads with
+  the pre-1.0 honesty note until the 1.0.0 release exists.
+
 - **Audit fixes** (wave 31 batch A): guardrails enforcement
   can no longer be bypassed by clients — `x-vibe-guardrails:
   off` is honoured only with the new
