@@ -4175,8 +4175,15 @@ fn validate_runtime_provider(
     if let Some(format) = &rp.format {
         if !format.trim().is_empty() && format.parse::<vibe_router_core::WireFormat>().is_err() {
             return Err(format!(
-                "unknown format `{format}` (expected `openai` or `anthropic`)"
+                "unknown format `{format}` (expected `openai`, `anthropic`, `gemini`, or `ollama`)"
             ));
+        }
+        // Config parity: a Gemini base_url is a prefix, not a
+        // complete endpoint (see the TOML loader).
+        if format.parse::<vibe_router_core::WireFormat>()
+            == Ok(vibe_router_core::WireFormat::Gemini)
+        {
+            vibe_router_core::validate_gemini_base_url(&rp.base_url)?;
         }
     }
     if let Some(scheme) = &rp.auth_scheme {

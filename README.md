@@ -180,7 +180,9 @@ over to local Ollama:
 [[providers]]
 id = "ollama"
 display_name = "Local Ollama"
-base_url = "http://localhost:11434/v1/chat/completions"
+# Native Ollama protocol: the full /api/chat endpoint.
+base_url = "http://localhost:11434/api/chat"
+format = "ollama"
 auth = { secret = "" }
 passthrough = true
 ```
@@ -201,6 +203,24 @@ ollama list            # confirm it is there; the Ollama app/service must be run
 
 If you pulled a different model, change `ollama/llama3.2` in the
 combo to match.
+
+**Native Gemini instead?** Gemini and Ollama are also spoken
+natively as upstreams (`format = "gemini"` / `"ollama"`), not only
+through their OpenAI-compatible endpoints — any client surface
+(OpenAI, Anthropic, Responses) can route to them. For Gemini,
+`base_url` is a prefix and the router appends
+`/models/{model}:generateContent` itself; the key header is
+explicit:
+
+```toml
+[[providers]]
+id = "gemini"
+display_name = "Google Gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+format = "gemini"
+auth = { scheme = { Custom = { header_name = "x-goog-api-key" } }, secret = "env:GEMINI_API_KEY" }
+models = [{ id = "gemini-2.0-flash", context = 1000000 }]
+```
 
 Export the key the config references, then validate (skip the export
 if your config has no Groq provider):

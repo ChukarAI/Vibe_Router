@@ -58,6 +58,10 @@ pub enum Reply {
         header_delay: Duration,
         body_delay: Duration,
     },
+    /// NDJSON stream (Ollama `/api/chat`): `chunks` are exact
+    /// wire payloads framed as chunked-encoding bodies, so a
+    /// test can split one JSON line across transport chunks.
+    Ndjson { chunks: Vec<String> },
     /// Read the request, then hang without answering.
     Hang,
 }
@@ -135,6 +139,11 @@ impl MockUpstream {
             silence: None,
         })
         .await
+    }
+
+    /// An NDJSON stream of `chunks` (each an exact wire payload).
+    pub async fn ndjson(chunks: Vec<String>) -> Self {
+        Self::once(Reply::Ndjson { chunks }).await
     }
 
     /// Headers + `chunks`, then silence instead of closing the stream.
@@ -327,6 +336,19 @@ async fn run_one(mut sock: tokio::net::TcpStream, reply: Reply) -> Vec<u8> {
                 let _ = sock.write_all(b"0\r\n\r\n").await;
             }
         }
+        Reply::Ndjson { chunks } => {
+            let header = b"HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncache-control: no-cache\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n";
+            if sock.write_all(header).await.is_ok() {
+                for c in &chunks {
+                    let frame = format!("{:x}\r\n{}\r\n", c.len(), c);
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        }
         Reply::Hang => {
             // Never respond, never close: the client's timeouts must save it.
             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -454,6 +476,25 @@ mod tests {
         let text = resp.text().await.unwrap();
         assert!(text.contains("data: {\"a\":1}"), "{text}");
         assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+        let _ = m.request_text(0).await;
+    }
+    #[tokio::test]
+    async fn ndjson_reply_streams_lines() {
+        let mut m = MockUpstream::ndjson(vec![
+            "{\"message\":{\"content\":\"Hel\"},\"done\":false}\n".to_string(),
+            "{\"message\":{\"content\":\"lo\"},\"done\":true}\n".to_string(),
+        ])
+        .await;
+        let resp = reqwest::Client::new()
+            .post(m.url())
+            .json(&serde_json::json!({"model": "m1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()["content-type"], "application/x-ndjson");
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("\"content\":\"Hel\""), "{text}");
+        assert!(text.ends_with("\"done\":true}\n"), "{text}");
         let _ = m.request_text(0).await;
     }
 }

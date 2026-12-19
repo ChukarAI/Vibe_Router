@@ -3,7 +3,7 @@
 //! One implementation of [`UpstreamClient`] serves every configured provider.
 //! Providers are *data* (`ProviderConfig` records); this code path knows nothing
 //! about which brand sits at a base URL. It honors the provider's configured
-//! wire format (OpenAI or Anthropic), routes through a sticky tagged proxy when
+//! wire format (OpenAI, Anthropic, Gemini, or Ollama), routes through a sticky tagged proxy when
 //! one is registered, and rotates a multi-key pool on 429.
 //!
 //! Secrets are resolved at request time from their `SecretRef` — an env var is
@@ -45,12 +45,13 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_core::{
-    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, openai_body_usable,
-    Auth, ContactSignal, Fallback, HeaderScheme, Outcome, SecretRef, StreamEvent, TransportError,
-    TransportErrorKind, UpstreamClient, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
+    ollama_body_usable, openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme, Outcome,
+    SecretRef, StreamEvent, TransportError, TransportErrorKind, UpstreamClient, UpstreamRequest,
+    UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
-use vibe_router_translate::SseDecoder;
+use vibe_router_translate::{NdjsonDecoder, SseDecoder};
 
 use crate::pool::InFlightGuard;
 use crate::proxy::{
@@ -560,17 +561,20 @@ impl HttpUpstream {
         // Forward the client's `anthropic-beta` header to
         // Anthropic-shaped upstreams (beta features are opt-in per
         // request through it), unless the provider config already
-        // pins its own value. Never sent to OpenAI-shaped upstreams.
-        if format == WireFormat::Anthropic {
-            if let Some(beta) = &req.anthropic_beta {
-                let configured = t
-                    .headers
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"));
-                if !configured {
-                    builder = set_header(builder, "anthropic-beta", beta)?;
+        // pins its own value. Never sent to other formats.
+        match format {
+            WireFormat::Anthropic => {
+                if let Some(beta) = &req.anthropic_beta {
+                    let configured = t
+                        .headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"));
+                    if !configured {
+                        builder = set_header(builder, "anthropic-beta", beta)?;
+                    }
                 }
             }
+            WireFormat::OpenAi | WireFormat::Gemini | WireFormat::Ollama => {}
         }
         for (name, value) in &t.headers {
             // Header values may carry a secret reference (`env:VAR` / `file:path`)
@@ -756,26 +760,16 @@ impl HttpUpstream {
             // shape-only gate and become fabricated empty successes
             // (booked 200, cached, synthesized into empty Anthropic
             // messages). Require usable payload (core predicate).
-            let shape_ok = usable_json_completion(format, &body);
-            if !shape_ok {
-                return (
-                    UpstreamResponse::Json {
-                        status: 502,
-                        body: serde_json::json!({"error": {
-                            "message": "upstream returned a 2xx response without a usable chat completion",
-                            "type": "upstream_error",
-                        }}),
-                        usage: None,
-                    },
-                    observed,
-                );
+            if !usable_json_completion(format, &body) {
+                return (unusable_json_response(format, &body), observed);
             }
         }
 
-        // A successful Anthropic response is converted to OpenAI shape so the
-        // router's usage extraction and classification stay format-agnostic.
-        if is_success && format == WireFormat::Anthropic {
-            let converted = vibe_router_translate::anthropic_to_openai_response(&body, &req.model);
+        // A successful native-format response is converted to
+        // OpenAI shape so the router's usage extraction and
+        // classification stay format-agnostic.
+        if is_success {
+            let converted = convert_json_response(format, &body, &req.model);
             let usage = extract_usage(&converted);
             return (
                 UpstreamResponse::Json {
@@ -916,38 +910,15 @@ impl HttpUpstream {
                 Ok(v) => v,
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
             };
-            let shape_ok = usable_json_completion(format, &body);
-            if !shape_ok {
-                return (
-                    UpstreamResponse::Json {
-                        status: 502,
-                        body: serde_json::json!({"error": {
-                            "message": "upstream returned a 2xx response without a usable chat completion",
-                            "type": "upstream_error",
-                        }}),
-                        usage: None,
-                    },
-                    observed,
-                );
+            if !usable_json_completion(format, &body) {
+                return (unusable_json_response(format, &body), observed);
             }
-            if format == WireFormat::Anthropic {
-                let converted =
-                    vibe_router_translate::anthropic_to_openai_response(&body, &req.model);
-                let usage = extract_usage(&converted);
-                return (
-                    UpstreamResponse::Json {
-                        status,
-                        body: converted,
-                        usage,
-                    },
-                    observed,
-                );
-            }
-            let usage = extract_usage(&body);
+            let converted = convert_json_response(format, &body, &req.model);
+            let usage = extract_usage(&converted);
             return (
                 UpstreamResponse::Json {
                     status,
-                    body,
+                    body: converted,
                     usage,
                 },
                 observed,
@@ -997,16 +968,83 @@ impl HttpUpstream {
 }
 
 /// A 2xx JSON body is a usable completion only when it carries
-/// payload (core's usable-payload predicate): an OpenAI choice
-/// with real content/tool data, or an Anthropic content array
-/// with a usable block. Shared by the non-streaming path and the
+/// payload (core's usable-payload predicate for the provider's
+/// format). Shared by the non-streaming path and the
 /// stream-request-answered-with-JSON path so the two gates cannot
 /// drift.
 fn usable_json_completion(format: WireFormat, body: &serde_json::Value) -> bool {
-    if format == WireFormat::Anthropic {
-        anthropic_body_usable(body)
-    } else {
-        openai_body_usable(body)
+    match format {
+        WireFormat::OpenAi => openai_body_usable(body),
+        WireFormat::Anthropic => anthropic_body_usable(body),
+        WireFormat::Gemini => gemini_body_usable(body),
+        WireFormat::Ollama => ollama_body_usable(body),
+    }
+}
+
+/// Convert a successful native-format JSON body to OpenAI shape
+/// (identity for OpenAI upstreams).
+fn convert_json_response(
+    format: WireFormat,
+    body: &serde_json::Value,
+    model: &str,
+) -> serde_json::Value {
+    match format {
+        WireFormat::OpenAi => body.clone(),
+        WireFormat::Anthropic => vibe_router_translate::anthropic_to_openai_response(body, model),
+        WireFormat::Gemini => vibe_router_translate::gemini_to_openai_response(body, model),
+        WireFormat::Ollama => vibe_router_translate::ollama_to_openai_response(body, model),
+    }
+}
+
+/// The 502 for a 2xx without usable payload. A Gemini blocked
+/// prompt keeps its block reason (and message) in the error so
+/// the failover verdict is diagnosable; an Ollama `error` body
+/// likewise.
+fn unusable_json_response(format: WireFormat, body: &serde_json::Value) -> UpstreamResponse {
+    let message = match format {
+        WireFormat::Gemini => {
+            let feedback = body.get("promptFeedback");
+            match feedback
+                .and_then(|f| f.get("blockReason"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(reason) => {
+                    let detail = feedback
+                        .and_then(|f| f.get("blockReasonMessage"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    match detail {
+                        Some(detail) => {
+                            format!("upstream Gemini prompt was blocked ({reason}): {detail}")
+                        }
+                        None => format!("upstream Gemini prompt was blocked ({reason})"),
+                    }
+                }
+                None => {
+                    "upstream returned a 2xx response without a usable chat completion".to_string()
+                }
+            }
+        }
+        WireFormat::Ollama => match body
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(error) => format!("upstream Ollama returned an error: {error}"),
+            None => "upstream returned a 2xx response without a usable chat completion".to_string(),
+        },
+        WireFormat::OpenAi | WireFormat::Anthropic => {
+            "upstream returned a 2xx response without a usable chat completion".to_string()
+        }
+    };
+    UpstreamResponse::Json {
+        status: 502,
+        body: serde_json::json!({"error": {
+            "message": message,
+            "type": "upstream_error",
+        }}),
+        usage: None,
     }
 }
 
@@ -1207,35 +1245,76 @@ impl UpstreamClient for HttpUpstream {
         }
 
         // Shape the outgoing body for the provider's wire format.
-        let mut body = if format == WireFormat::Anthropic {
-            match vibe_router_translate::openai_to_anthropic_request(&request_body) {
-                Ok(body) => body,
-                Err(message) => {
-                    // Content this provider's wire format cannot
-                    // express (audio input, unknown part types, …):
-                    // never contacted, no health verdict, and the
-                    // driver fails over to a candidate that can
-                    // serve it instead of sending a mutilated
-                    // request upstream.
-                    return UpstreamResponse::Transport(transport(
-                        TransportErrorKind::NotContacted,
-                        format!("request cannot be expressed in Anthropic shape: {message}"),
-                    ));
-                }
-            }
-        } else {
-            vibe_router_translate::translate_request(
+        // Content a native format cannot express (audio input
+        // toward Anthropic, an http image toward Gemini/Ollama,
+        // …) is never contacted, no health verdict, and the
+        // driver fails over to a candidate that can serve it
+        // instead of sending a mutilated request upstream.
+        let shaped = match format {
+            WireFormat::OpenAi => Ok(vibe_router_translate::translate_request(
                 WireFormat::OpenAi,
                 WireFormat::OpenAi,
                 request_body,
                 req.stream,
-            )
+            )),
+            WireFormat::Anthropic => {
+                vibe_router_translate::openai_to_anthropic_request(&request_body)
+            }
+            WireFormat::Gemini => vibe_router_translate::openai_to_gemini_request(&request_body),
+            WireFormat::Ollama => vibe_router_translate::openai_to_ollama_request(&request_body),
         };
-        if req.stream {
-            body["stream"] = serde_json::Value::Bool(true);
+        let mut body = match shaped {
+            Ok(body) => body,
+            Err(message) => {
+                return UpstreamResponse::Transport(transport(
+                    TransportErrorKind::NotContacted,
+                    format!("request cannot be expressed in {format} shape: {message}"),
+                ));
+            }
+        };
+        // Stream-field ownership is per format: Gemini carries
+        // model/stream in the URL (no body fields), Ollama
+        // streams by default so `stream` is explicit both ways,
+        // OpenAI/Anthropic get `stream: true` when streaming.
+        match format {
+            WireFormat::Gemini => {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("model");
+                    obj.remove("stream");
+                }
+            }
+            WireFormat::Ollama => {
+                body["stream"] = serde_json::Value::Bool(req.stream);
+            }
+            WireFormat::OpenAi | WireFormat::Anthropic => {
+                if req.stream {
+                    body["stream"] = serde_json::Value::Bool(true);
+                }
+            }
         }
         let req = UpstreamRequest { body, ..req };
-        let base_url = provider.transport.base_url.clone();
+        // The effective URL is computed before `route_for` on
+        // both the keyless and pool paths, so a cf-worker relay's
+        // `X-Target-URL` also carries the effective Gemini URL,
+        // never the bare prefix.
+        let base_url = match format {
+            WireFormat::Gemini => match vibe_router_core::gemini_effective_url(
+                &provider.transport.base_url,
+                &req.model,
+                req.stream,
+            ) {
+                Ok(url) => url,
+                Err(message) => {
+                    return UpstreamResponse::Transport(transport(
+                        TransportErrorKind::NotContacted,
+                        message,
+                    ));
+                }
+            },
+            WireFormat::OpenAi | WireFormat::Anthropic | WireFormat::Ollama => {
+                provider.transport.base_url.clone()
+            }
+        };
 
         // No pool (no credential, or an empty one): single attempt, still
         // routed through a sticky proxy when one is registered.
@@ -1624,8 +1703,8 @@ impl HttpUpstream {
     }
 }
 
-/// Copy bytes off the upstream, decode SSE, forward payloads (converting
-/// Anthropic events to OpenAI chunks when the upstream speaks Anthropic).
+/// Copy bytes off the upstream, decode its framing (SSE, or NDJSON
+/// for Ollama), and forward payloads converted to OpenAI chunks.
 /// The wrapper reports the stream's terminal outcome (success, failure, or
 /// client disconnect) through `completion` and releases the key's in-flight
 /// slot on every exit path.
@@ -1691,86 +1770,149 @@ struct StreamVerdict {
 
 impl StreamVerdict {
     fn observe(&mut self, format: WireFormat, event: Option<&str>, data: &str) {
-        if format == WireFormat::Anthropic {
-            // The event kind may ride the SSE `event:` field, the
-            // payload `type`, or both (some Anthropic-shaped
-            // providers send data-only frames). Either source counts
-            // — parsed, never substring-matched, so a `message_stop`
-            // mentioned inside a text delta cannot end the stream.
-            let payload: Option<serde_json::Value> = serde_json::from_str(data).ok();
-            if payload.is_none() {
-                self.malformed_chunks += 1;
+        match format {
+            WireFormat::Anthropic => self.observe_anthropic(event, data),
+            WireFormat::OpenAi => {
+                if data.trim() == "[DONE]" {
+                    self.saw_terminal = true;
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(data) {
+                        Ok(v) => {
+                            if v.get("error").is_some_and(|e| !e.is_null()) {
+                                self.saw_error = true;
+                            } else if openai_body_usable(&v) {
+                                self.usable_chunks += 1;
+                            }
+                        }
+                        Err(_) => self.malformed_chunks += 1,
+                    }
+                }
             }
-            let payload_type = payload
-                .as_ref()
-                .and_then(|v| v.get("type"))
-                .and_then(|t| t.as_str());
-            let kind = match (event, payload_type) {
-                (Some("message_stop"), _) | (_, Some("message_stop")) => Some("message_stop"),
-                (Some("error"), _) | (_, Some("error")) => Some("error"),
-                (Some(e), _) => Some(e),
-                (None, t) => t,
-            };
-            match kind {
-                Some("message_stop") => self.saw_terminal = true,
-                Some("error") => self.saw_error = true,
-                Some("content_block_delta") => {
-                    // Only a delta carrying actual payload counts:
-                    // a garbage/empty delta used to book a shapeless
-                    // stream as a health success with a clean empty
-                    // Anthropic message and a 200 usage row.
-                    let usable = payload
-                        .as_ref()
-                        .and_then(|v| v.get("delta"))
-                        .is_some_and(anthropic_delta_usable);
-                    if usable {
-                        self.usable_chunks += 1;
-                    } else {
-                        self.malformed_chunks += 1;
+            WireFormat::Gemini => {
+                // A blocked prompt or an error object is a
+                // failure however much preceded it; a
+                // `finishReason` chunk is terminal; only a
+                // candidate with usable parts counts as payload
+                // (a finish/usage-only chunk is envelope).
+                match serde_json::from_str::<serde_json::Value>(data) {
+                    Ok(v) => {
+                        if v.get("error").is_some_and(|e| !e.is_null())
+                            || v.get("promptFeedback")
+                                .and_then(|f| f.get("blockReason"))
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            self.saw_error = true;
+                        } else {
+                            if v.get("candidates")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|c| c.first())
+                                .and_then(|c| c.get("finishReason"))
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                            {
+                                self.saw_terminal = true;
+                            }
+                            if gemini_body_usable(&v) {
+                                self.usable_chunks += 1;
+                            }
+                        }
                     }
+                    Err(_) => self.malformed_chunks += 1,
                 }
-                Some("content_block_start") => {
-                    // A block start counts only when the block
-                    // itself carries payload: a named tool_use (the
-                    // whole input may ride the start, with no deltas
-                    // after it), redacted thinking with data, a
-                    // server-tool block, or text/thinking that starts
-                    // non-empty. A nameless tool block or an empty
-                    // text header alone is not a completion.
-                    let usable = payload
-                        .as_ref()
-                        .and_then(|v| v.get("content_block"))
-                        .is_some_and(anthropic_block_usable);
-                    if usable {
-                        self.usable_chunks += 1;
-                    } else if payload
-                        .as_ref()
-                        .and_then(|v| v.get("content_block"))
-                        .is_none()
-                    {
-                        self.malformed_chunks += 1;
-                    }
-                }
-                _ => {}
             }
-        } else if data.trim() == "[DONE]" {
-            self.saw_terminal = true;
-        } else {
-            match serde_json::from_str::<serde_json::Value>(data) {
-                Ok(v) => {
-                    if v.get("error").is_some_and(|e| !e.is_null()) {
-                        self.saw_error = true;
-                    } else if openai_body_usable(&v) {
-                        self.usable_chunks += 1;
+            WireFormat::Ollama => {
+                // An `error` line is a failure; `done: true` is
+                // terminal; only a message with payload counts
+                // (the done/usage envelope alone is not content).
+                match serde_json::from_str::<serde_json::Value>(data) {
+                    Ok(v) => {
+                        if v.get("error")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            self.saw_error = true;
+                        } else {
+                            if v.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
+                                self.saw_terminal = true;
+                            }
+                            if ollama_body_usable(&v) {
+                                self.usable_chunks += 1;
+                            }
+                        }
                     }
+                    Err(_) => self.malformed_chunks += 1,
                 }
-                Err(_) => self.malformed_chunks += 1,
             }
         }
         // Anything else (ping/keepalive/comment-shaped payloads,
         // role/empty/finish-only chunks, usage-only chunks) is
         // neither usable nor terminal: a stream of only those is a
         // dead provider, not a success.
+    }
+
+    fn observe_anthropic(&mut self, event: Option<&str>, data: &str) {
+        // The event kind may ride the SSE `event:` field, the
+        // payload `type`, or both (some Anthropic-shaped
+        // providers send data-only frames). Either source counts
+        // — parsed, never substring-matched, so a `message_stop`
+        // mentioned inside a text delta cannot end the stream.
+        let payload: Option<serde_json::Value> = serde_json::from_str(data).ok();
+        if payload.is_none() {
+            self.malformed_chunks += 1;
+        }
+        let payload_type = payload
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(|t| t.as_str());
+        let kind = match (event, payload_type) {
+            (Some("message_stop"), _) | (_, Some("message_stop")) => Some("message_stop"),
+            (Some("error"), _) | (_, Some("error")) => Some("error"),
+            (Some(e), _) => Some(e),
+            (None, t) => t,
+        };
+        match kind {
+            Some("message_stop") => self.saw_terminal = true,
+            Some("error") => self.saw_error = true,
+            Some("content_block_delta") => {
+                // Only a delta carrying actual payload counts:
+                // a garbage/empty delta used to book a shapeless
+                // stream as a health success with a clean empty
+                // Anthropic message and a 200 usage row.
+                let usable = payload
+                    .as_ref()
+                    .and_then(|v| v.get("delta"))
+                    .is_some_and(anthropic_delta_usable);
+                if usable {
+                    self.usable_chunks += 1;
+                } else {
+                    self.malformed_chunks += 1;
+                }
+            }
+            Some("content_block_start") => {
+                // A block start counts only when the block
+                // itself carries payload: a named tool_use (the
+                // whole input may ride the start, with no deltas
+                // after it), redacted thinking with data, a
+                // server-tool block, or text/thinking that starts
+                // non-empty. A nameless tool block or an empty
+                // text header alone is not a completion.
+                let usable = payload
+                    .as_ref()
+                    .and_then(|v| v.get("content_block"))
+                    .is_some_and(anthropic_block_usable);
+                if usable {
+                    self.usable_chunks += 1;
+                } else if payload
+                    .as_ref()
+                    .and_then(|v| v.get("content_block"))
+                    .is_none()
+                {
+                    self.malformed_chunks += 1;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn is_failure(&self) -> bool {
@@ -1810,6 +1952,194 @@ fn is_error_payload(data: &str) -> bool {
         .is_some_and(|e| !e.is_null())
 }
 
+/// How one upstream frame terminates the stream, per format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameTerminal {
+    /// Not terminal: keep reading.
+    None,
+    /// Clean terminal marker (`[DONE]`, `message_stop`, a Gemini
+    /// `finishReason`, Ollama `done: true`).
+    Finish,
+    /// In-stream error (an error event/object/line, a Gemini
+    /// blocked prompt): terminal failure however much preceded it.
+    Error,
+}
+
+/// Classify one frame's termination for its format. Parsed,
+/// never substring-matched, so a marker mentioned inside content
+/// cannot end the stream.
+fn frame_terminal(format: WireFormat, event: Option<&str>, data: &str) -> FrameTerminal {
+    match format {
+        WireFormat::OpenAi => {
+            if data.trim() == "[DONE]" {
+                FrameTerminal::Finish
+            } else if is_error_payload(data) {
+                FrameTerminal::Error
+            } else {
+                FrameTerminal::None
+            }
+        }
+        WireFormat::Anthropic => match anthropic_event_kind(event, data).as_deref() {
+            Some("message_stop") => FrameTerminal::Finish,
+            Some("error") => FrameTerminal::Error,
+            _ => FrameTerminal::None,
+        },
+        WireFormat::Gemini => {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+                return FrameTerminal::None;
+            };
+            if v.get("error").is_some_and(|e| !e.is_null())
+                || v.get("promptFeedback")
+                    .and_then(|f| f.get("blockReason"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                FrameTerminal::Error
+            } else if v
+                .get("candidates")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("finishReason"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                FrameTerminal::Finish
+            } else {
+                FrameTerminal::None
+            }
+        }
+        WireFormat::Ollama => {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+                return FrameTerminal::None;
+            };
+            if v.get("error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                FrameTerminal::Error
+            } else if v.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
+                FrameTerminal::Finish
+            } else {
+                FrameTerminal::None
+            }
+        }
+    }
+}
+
+/// The frame decoder for a format: SSE for OpenAI/Anthropic/
+/// Gemini (`alt=sse`), NDJSON lines for Ollama.
+enum PumpDecoder {
+    Sse(SseDecoder),
+    Ndjson(NdjsonDecoder),
+}
+
+impl PumpDecoder {
+    fn new(format: WireFormat) -> Self {
+        match format {
+            WireFormat::OpenAi | WireFormat::Anthropic | WireFormat::Gemini => {
+                PumpDecoder::Sse(SseDecoder::default())
+            }
+            WireFormat::Ollama => PumpDecoder::Ndjson(NdjsonDecoder::default()),
+        }
+    }
+
+    /// Feed bytes; return `(event, data)` frames completed.
+    fn push(&mut self, bytes: &[u8]) -> Vec<(Option<String>, String)> {
+        match self {
+            PumpDecoder::Sse(decoder) => decoder
+                .push(bytes)
+                .into_iter()
+                .map(|ev| (ev.event, ev.data))
+                .collect(),
+            PumpDecoder::Ndjson(decoder) => decoder
+                .push(bytes)
+                .into_iter()
+                .map(|line| (None, line))
+                .collect(),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<(Option<String>, String)> {
+        match self {
+            PumpDecoder::Sse(decoder) => decoder
+                .finish()
+                .into_iter()
+                .map(|ev| (ev.event, ev.data))
+                .collect(),
+            PumpDecoder::Ndjson(decoder) => decoder
+                .finish()
+                .into_iter()
+                .map(|line| (None, line))
+                .collect(),
+        }
+    }
+
+    fn overflowed(&self) -> bool {
+        match self {
+            PumpDecoder::Sse(decoder) => decoder.overflowed(),
+            PumpDecoder::Ndjson(decoder) => decoder.overflowed(),
+        }
+    }
+
+    fn failure_message(&self) -> String {
+        match self {
+            PumpDecoder::Sse(decoder) => decoder
+                .failure()
+                .map(|f| f.message().to_string())
+                .unwrap_or_else(|| "upstream SSE stream exceeded the buffer cap".to_string()),
+            PumpDecoder::Ndjson(decoder) => decoder
+                .failure()
+                .map(|f| f.message().to_string())
+                .unwrap_or_else(|| "upstream NDJSON stream exceeded the buffer cap".to_string()),
+        }
+    }
+}
+
+/// The per-format stream converter to OpenAI chunks (identity
+/// for OpenAI upstreams).
+enum UpstreamStream {
+    OpenAi,
+    Anthropic(Box<vibe_router_translate::AnthropicToOpenAiStream>),
+    Gemini(vibe_router_translate::GeminiToOpenAiStream),
+    Ollama(vibe_router_translate::OllamaToOpenAiStream),
+}
+
+impl UpstreamStream {
+    fn new(format: WireFormat, model: String) -> Self {
+        match format {
+            WireFormat::OpenAi => UpstreamStream::OpenAi,
+            WireFormat::Anthropic => UpstreamStream::Anthropic(Box::new(
+                vibe_router_translate::AnthropicToOpenAiStream::new(model),
+            )),
+            WireFormat::Gemini => {
+                UpstreamStream::Gemini(vibe_router_translate::GeminiToOpenAiStream::new(model))
+            }
+            WireFormat::Ollama => {
+                UpstreamStream::Ollama(vibe_router_translate::OllamaToOpenAiStream::new(model))
+            }
+        }
+    }
+
+    fn push(&mut self, data: &str) -> Vec<String> {
+        match self {
+            UpstreamStream::OpenAi => vec![data.to_string()],
+            UpstreamStream::Anthropic(stream) => stream.push(data),
+            UpstreamStream::Gemini(stream) => stream.push(data),
+            UpstreamStream::Ollama(stream) => stream.push(data),
+        }
+    }
+
+    /// Terminal chunks for an EOF without a terminal marker.
+    fn finish(&mut self) -> Vec<String> {
+        match self {
+            UpstreamStream::OpenAi => Vec::new(),
+            UpstreamStream::Anthropic(stream) => stream.finish(),
+            UpstreamStream::Gemini(stream) => stream.finish(),
+            UpstreamStream::Ollama(stream) => stream.finish(),
+        }
+    }
+}
+
 async fn pump_stream_inner(
     mut response: reqwest::Response,
     tx: mpsc::Sender<StreamEvent>,
@@ -1822,14 +2152,13 @@ async fn pump_stream_inner(
         format,
         model,
     } = params;
-    let mut decoder = SseDecoder::default();
-    let mut anth_stream = vibe_router_translate::AnthropicToOpenAiStream::new(model);
+    let mut decoder = PumpDecoder::new(format);
+    let mut converter = UpstreamStream::new(format, model);
     let mut verdict = StreamVerdict::default();
     let mut first = true;
     // One processing loop for transport chunks and the decoder's
-    // EOF flush alike, so a terminal event in the trailing frame
-    // (data-only `message_stop`, an error) terminates exactly like
-    // one mid-stream.
+    // EOF flush alike, so a terminal frame in the trailing bytes
+    // terminates exactly like one mid-stream.
     'read: loop {
         // Per-chunk wait is the phase timeout capped at the
         // total deadline's remainder: a trickling stream that
@@ -1840,7 +2169,7 @@ async fn pump_stream_inner(
             stall_timeout
         });
         let next = tokio::time::timeout(budget, response.chunk()).await;
-        let (events, eof) = match next {
+        let (frames, eof) = match next {
             Err(_) => {
                 if deadline.expired() {
                     return total_timeout_kill(&tx, deadline).await;
@@ -1872,134 +2201,99 @@ async fn pump_stream_inner(
                 (decoder.push(&bytes), false)
             }
         };
-        for ev in events {
-            verdict.observe(format, ev.event.as_deref(), &ev.data);
-            if format == WireFormat::Anthropic {
-                let kind = anthropic_event_kind(ev.event.as_deref(), &ev.data);
-                if kind.as_deref() == Some("message_stop") && verdict.is_failure() {
-                    // Terminal with no usable payload (bare
-                    // message_start+message_stop, or only shapeless
-                    // deltas): the client must get an error, not the
-                    // converted finish/usage chunks + [DONE] + Done
-                    // that used to present an empty success (and a
-                    // 200 usage row) while health booked a failure.
-                    // The converted terminal chunks are not forwarded.
-                    tracing::warn!(
-                        malformed_chunks = verdict.malformed_chunks,
-                        "anthropic stream ended without any usable content"
-                    );
-                    send_terminal(
-                        &tx,
-                        StreamEvent::Error("upstream stream ended without any content".to_string()),
-                        deadline,
-                    )
-                    .await;
-                    return PumpOutcome::Failed { timeout: false };
-                }
-                for openai_chunk in anth_stream.push(&ev.data) {
-                    match forward(&tx, openai_chunk, deadline).await {
-                        Ok(()) => {}
-                        Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
-                        Err(ForwardError::TotalTimeout) => {
-                            return total_timeout_kill(&tx, deadline).await;
-                        }
-                    }
-                }
-                if kind.as_deref() == Some("error") {
-                    // An error event is terminal: deltas after it
-                    // are not forwarded, and the verdict is failure
-                    // however much content preceded it. The client
-                    // already has the converted error payload.
-                    send_terminal(&tx, StreamEvent::Done, deadline).await;
-                    return PumpOutcome::Failed { timeout: false };
-                }
-                if kind.as_deref() == Some("message_stop") {
-                    // `message_stop` is terminal in Anthropic's protocol:
-                    // the stream is complete now, even if the upstream
-                    // keeps the connection open afterwards. (The
-                    // no-usable-payload case returned above as an
-                    // error; reaching here means real content flowed.)
-                    match forward(&tx, "[DONE]".to_string(), deadline).await {
-                        Ok(()) => {}
-                        Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
-                        Err(ForwardError::TotalTimeout) => {
-                            return total_timeout_kill(&tx, deadline).await;
-                        }
-                    }
-                    send_terminal(&tx, StreamEvent::Done, deadline).await;
-                    return PumpOutcome::Done;
-                }
-            } else {
-                if ev.data.trim() == "[DONE]" && verdict.is_failure() {
-                    // Terminal marker over a shapeless stream: do not
-                    // forward [DONE] as a clean empty success. The
-                    // garbage chunks already forwarded stand, but the
-                    // stream ends in an error the relay books as 502
-                    // and never caches. ([DONE] after real content
-                    // forwards as before; an in-stream error returns
-                    // below before any [DONE] is read.)
-                    tracing::warn!(
-                        malformed_chunks = verdict.malformed_chunks,
-                        "openai stream ended without any usable content"
-                    );
-                    send_terminal(
-                        &tx,
-                        StreamEvent::Error("upstream stream ended without any content".to_string()),
-                        deadline,
-                    )
-                    .await;
-                    return PumpOutcome::Failed { timeout: false };
-                }
-                let is_error = is_error_payload(&ev.data);
-                match forward(&tx, ev.data, deadline).await {
+        for (event, data) in frames {
+            verdict.observe(format, event.as_deref(), &data);
+            let terminal = frame_terminal(format, event.as_deref(), &data);
+            if terminal == FrameTerminal::Finish && verdict.is_failure() {
+                // Terminal marker over a shapeless stream: the
+                // converted finish/usage chunks (or a bare
+                // `[DONE]`) must not present an empty success
+                // while health books a failure. The client gets
+                // an error instead; garbage already forwarded
+                // stands.
+                tracing::warn!(
+                    malformed_chunks = verdict.malformed_chunks,
+                    "stream ended without any usable content"
+                );
+                send_terminal(
+                    &tx,
+                    StreamEvent::Error("upstream stream ended without any content".to_string()),
+                    deadline,
+                )
+                .await;
+                return PumpOutcome::Failed { timeout: false };
+            }
+            for chunk in converter.push(&data) {
+                match forward(&tx, chunk, deadline).await {
                     Ok(()) => {}
                     Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
                     Err(ForwardError::TotalTimeout) => {
                         return total_timeout_kill(&tx, deadline).await;
                     }
                 }
-                if is_error {
-                    // Terminal, same as the Anthropic path: nothing
-                    // after an in-stream error is forwarded.
+            }
+            match terminal {
+                FrameTerminal::Error => {
+                    // Terminal: nothing after an in-stream error
+                    // is forwarded, and the verdict is failure
+                    // however much content preceded it. The client
+                    // already has the (converted) error payload.
                     send_terminal(&tx, StreamEvent::Done, deadline).await;
                     return PumpOutcome::Failed { timeout: false };
                 }
+                FrameTerminal::Finish => {
+                    // The stream is complete now, even if the
+                    // upstream keeps the connection open. Native
+                    // formats get the `[DONE]` their converted
+                    // chunks do not carry; an OpenAI `[DONE]`
+                    // already forwarded as itself above.
+                    match format {
+                        WireFormat::Anthropic | WireFormat::Gemini | WireFormat::Ollama => {
+                            match forward(&tx, "[DONE]".to_string(), deadline).await {
+                                Ok(()) => {}
+                                Err(ForwardError::Abandoned) => {
+                                    return PumpOutcome::Abandoned;
+                                }
+                                Err(ForwardError::TotalTimeout) => {
+                                    return total_timeout_kill(&tx, deadline).await;
+                                }
+                            }
+                        }
+                        WireFormat::OpenAi => {}
+                    }
+                    send_terminal(&tx, StreamEvent::Done, deadline).await;
+                    return PumpOutcome::Done;
+                }
+                FrameTerminal::None => {}
             }
         }
         if decoder.overflowed() {
-            send_terminal(
-                &tx,
-                StreamEvent::Error(
-                    decoder
-                        .failure()
-                        .map(|f| f.message().to_string())
-                        .unwrap_or_else(|| {
-                            "upstream SSE stream exceeded the buffer cap".to_string()
-                        }),
-                ),
-                deadline,
-            )
-            .await;
+            send_terminal(&tx, StreamEvent::Error(decoder.failure_message()), deadline).await;
             return PumpOutcome::Failed { timeout: false };
         }
         if eof {
             break 'read;
         }
     }
-    if format == WireFormat::Anthropic && verdict.usable_chunks > 0 && !verdict.saw_error {
-        // The terminal usage chunk is normally emitted on `message_stop`;
-        // when the upstream closes without one, emit it here so the usage
-        // is not silently lost. Skipped for an empty stream: there is
-        // no completion to attach usage to.
-        for openai_chunk in anth_stream.finish() {
-            match forward(&tx, openai_chunk, deadline).await {
-                Ok(()) => {}
-                Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
-                Err(ForwardError::TotalTimeout) => {
-                    return total_timeout_kill(&tx, deadline).await;
+    // EOF without a terminal marker: native-format converters
+    // emit their finish/usage chunks here so usage is not
+    // silently lost. Skipped for an empty/errored stream: there
+    // is no completion to attach them to.
+    match format {
+        WireFormat::Anthropic | WireFormat::Gemini | WireFormat::Ollama => {
+            if verdict.usable_chunks > 0 && !verdict.saw_error {
+                for chunk in converter.finish() {
+                    match forward(&tx, chunk, deadline).await {
+                        Ok(()) => {}
+                        Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                        Err(ForwardError::TotalTimeout) => {
+                            return total_timeout_kill(&tx, deadline).await;
+                        }
+                    }
                 }
             }
         }
+        WireFormat::OpenAi => {}
     }
     if verdict.is_failure() {
         if verdict.usable_chunks == 0 && !verdict.saw_error {
@@ -2010,8 +2304,8 @@ async fn pump_stream_inner(
             );
             // The client received nothing at all: say so, instead of
             // a clean Done over an empty completion. (When an error
-            // event was forwarded verbatim, the client already has
-            // the provider's own error payload; only the health
+            // event was forwarded, the client already has the
+            // provider's own error payload; only the health
             // verdict changes.)
             send_terminal(
                 &tx,
@@ -2803,6 +3097,76 @@ mod tests {
                 ],
             );
             assert!(!v.is_failure(), "usable frame must complete: {}", frame.1);
+        }
+    }
+    #[test]
+    fn gemini_stream_verdict() {
+        // Finish/usage envelope alone is not a completion.
+        let v = verdict(
+            WireFormat::Gemini,
+            &[(
+                None,
+                r#"{"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3}}"#,
+            )],
+        );
+        assert!(
+            v.is_failure() && v.saw_terminal,
+            "finish-only Gemini stream"
+        );
+        // Blocked prompt is an error verdict.
+        let v = verdict(
+            WireFormat::Gemini,
+            &[(None, r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#)],
+        );
+        assert!(v.is_failure() && v.saw_error, "blocked Gemini stream");
+        // Thought/tool-only payload completes.
+        for frame in [
+            r#"{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]},"finishReason":"STOP"}]}"#,
+        ] {
+            let v = verdict(WireFormat::Gemini, &[(None, frame)]);
+            assert!(!v.is_failure(), "usable Gemini frame: {frame}");
+        }
+        // Error after content still fails.
+        let v = verdict(
+            WireFormat::Gemini,
+            &[
+                (
+                    None,
+                    r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+                ),
+                (
+                    None,
+                    r#"{"error":{"message":"boom","status":"UNAVAILABLE"}}"#,
+                ),
+            ],
+        );
+        assert!(v.is_failure() && v.saw_error);
+    }
+
+    #[test]
+    fn ollama_stream_verdict() {
+        // Done/usage envelope alone is not a completion.
+        let v = verdict(
+            WireFormat::Ollama,
+            &[(
+                None,
+                r#"{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":0}"#,
+            )],
+        );
+        assert!(v.is_failure() && v.saw_terminal, "done-only Ollama stream");
+        let v = verdict(
+            WireFormat::Ollama,
+            &[(None, r#"{"error":"model not found"}"#)],
+        );
+        assert!(v.is_failure() && v.saw_error, "Ollama error line");
+        for frame in [
+            r#"{"message":{"content":"hi"},"done":false}"#,
+            r#"{"message":{"content":"","thinking":"hmm"},"done":false}"#,
+            r#"{"message":{"content":"","tool_calls":[{"function":{"name":"f","arguments":{}}}]},"done":true}"#,
+        ] {
+            let v = verdict(WireFormat::Ollama, &[(None, frame)]);
+            assert!(!v.is_failure(), "usable Ollama frame: {frame}");
         }
     }
 }

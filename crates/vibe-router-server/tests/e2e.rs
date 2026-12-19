@@ -8630,3 +8630,267 @@ async fn responses_auth_rejects_and_method_shapes_e2e() {
     let resp = c.get(format!("{base}/v1/nope")).send().await.unwrap();
     assert_eq!(resp.status(), 404);
 }
+
+// ------------------------------------------- wave 29 batch 3: Gemini/Ollama
+
+fn mock_origin_e2e(mock: &MockUpstream) -> String {
+    mock.url()
+        .strip_suffix("/v1/chat/completions")
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn openai_client_to_gemini_upstream_tool_round_trip_and_stream_e2e() {
+    let mut mock = MockUpstream::sequence(vec![
+        Reply::Json(
+            200,
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"f","args":{"x":1}},"thoughtSignature":"sig1"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#
+                .into(),
+        ),
+        Reply::Json(
+            200,
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":1}}"#
+                .into(),
+        ),
+        Reply::Sse {
+            chunks: vec![
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\n\n".into(),
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2}}\n\n".into(),
+            ],
+            silence: None,
+        },
+    ])
+    .await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("gemini".into());
+    cfg.providers[1].base_url = format!("{}/v1beta", mock_origin_e2e(&mock));
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let tools = serde_json::json!([{"type": "function", "function": {
+        "name": "f", "description": "d",
+        "parameters": {"type": "object",
+                       "properties": {"x": {"type": "integer"}}}}}]);
+
+    // Turn 1: Gemini functionCall -> OpenAI tool_calls, with the
+    // thought signature riding extra_content for the round trip.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "call f"}],
+            "tools": tools
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+    let call = &v["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "f");
+    assert_eq!(call["function"]["arguments"], "{\"x\":1}");
+    assert_eq!(
+        call["extra_content"]["google"]["thought_signature"], "sig1",
+        "{v}"
+    );
+    let sent = mock.request_text(0).await;
+    assert!(
+        sent.starts_with("POST /v1beta/models/m:generateContent "),
+        "{sent}"
+    );
+    assert!(!sent.contains("\"model\":\"m\""), "no model field: {sent}");
+    assert!(sent.contains("functionDeclarations"), "{sent}");
+
+    // Turn 2: the client sends the call + result back; Gemini
+    // sees a named functionResponse and the signature restored
+    // on the functionCall part.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [
+                {"role": "user", "content": "call f"},
+                {"role": "assistant", "content": null,
+                 "tool_calls": [call.clone()]},
+                {"role": "tool", "tool_call_id": call["id"],
+                 "content": "{\"ok\":true}"}
+            ],
+            "tools": tools
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "done", "{v}");
+    let sent = mock.request_text(1).await;
+    assert!(sent.contains("\"functionResponse\""), "{sent}");
+    assert!(sent.contains("\"name\":\"f\""), "{sent}");
+    assert!(sent.contains("\"thoughtSignature\":\"sig1\""), "{sent}");
+
+    // Streaming: Gemini SSE (alt=sse) -> OpenAI chunks + [DONE].
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "stream"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Hel") && body.contains("lo"), "{body}");
+    assert!(body.contains("[DONE]"), "{body}");
+    let sent = mock.request_text(2).await;
+    assert!(
+        sent.starts_with("POST /v1beta/models/m:streamGenerateContent?alt=sse "),
+        "{sent}"
+    );
+    assert!(!sent.contains("\"stream\":true"), "no stream field: {sent}");
+}
+
+#[tokio::test]
+async fn anthropic_client_to_ollama_upstream_e2e() {
+    let mut mock = MockUpstream::sequence(vec![
+        Reply::Json(
+            200,
+            r#"{"model":"m","message":{"role":"assistant","content":"hello","thinking":"hmm"},"done":true,"done_reason":"stop","prompt_eval_count":4,"eval_count":2}"#
+                .into(),
+        ),
+        Reply::Ndjson {
+            chunks: vec![
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n".into(),
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":3,\"eval_count\":2}\n".into(),
+            ],
+        },
+    ])
+    .await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("ollama".into());
+    cfg.providers[1].base_url = format!("{}/api/chat", mock_origin_e2e(&mock));
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Non-streaming Anthropic client -> Ollama /api/chat.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 256,
+            "system": "be brief",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "message", "{v}");
+    assert_eq!(v["stop_reason"], "end_turn", "{v}");
+    let blocks = v["content"].as_array().unwrap();
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["type"] == "thinking" && b["thinking"] == "hmm"),
+        "{v}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "hello"),
+        "{v}"
+    );
+    let sent = mock.request_text(0).await;
+    assert!(sent.starts_with("POST /api/chat "), "{sent}");
+    assert!(sent.contains("\"stream\":false"), "explicit stream: {sent}");
+    assert!(sent.contains("be brief"), "{sent}");
+
+    // Streaming Anthropic client -> Ollama NDJSON.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "stream"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("event: message_start"), "{body}");
+    assert!(body.contains("Hel") && body.contains("lo"), "{body}");
+    assert!(body.contains("event: message_stop"), "{body}");
+    let sent = mock.request_text(1).await;
+    assert!(sent.contains("\"stream\":true"), "explicit stream: {sent}");
+}
+
+#[tokio::test]
+async fn untranslatable_native_candidate_fails_over_to_openai_sibling_e2e() {
+    // Gemini primary cannot express an http image URL: refused
+    // locally (never contacted), the OpenAI sibling serves.
+    let gemini = MockUpstream::json(200, "OK", "{}").await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &gemini.url());
+    cfg.providers[0].format = vibe_router_config::schema::WireFormatSerde("gemini".into());
+    cfg.providers[0].base_url = format!("{}/v1beta", mock_origin_e2e(&gemini));
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url",
+                 "image_url": {"url": "https://example.test/x.png"}}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "hello", "{v}");
+    assert_eq!(
+        gemini.request_count(),
+        0,
+        "Gemini candidate never contacted"
+    );
+    assert_eq!(good.request_count(), 1);
+
+    // Ollama primary cannot express a required tool_choice.
+    let ollama = MockUpstream::json(200, "OK", "{}").await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &ollama.url());
+    cfg.providers[0].format = vibe_router_config::schema::WireFormatSerde("ollama".into());
+    cfg.providers[0].base_url = format!("{}/api/chat", mock_origin_e2e(&ollama));
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "call f"}],
+            "tools": [{"type": "function", "function": {
+                "name": "f", "parameters": {"type": "object"}}}],
+            "tool_choice": "required"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "hello", "{v}");
+    assert_eq!(
+        ollama.request_count(),
+        0,
+        "Ollama candidate never contacted"
+    );
+    assert_eq!(good.request_count(), 1);
+}

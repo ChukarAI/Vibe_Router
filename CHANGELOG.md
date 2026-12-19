@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **Gemini + Ollama native upstreams** (wave 29 batch 3):
+  `format = "gemini"` and `format = "ollama"` providers speak
+  the native protocols, translated to/from the canonical
+  OpenAI-shaped body at the transport (upstream-only; no new
+  client surface, no catalog changes). Gemini: `base_url` is a
+  prefix (`https://generativelanguage.googleapis.com/v1beta`)
+  and the router appends `/models/{model}:generateContent`
+  (streaming `:streamGenerateContent?alt=sse`); a complete
+  endpoint, `/chat/completions`, or a query/fragment in the
+  prefix is a config/admin error. The key header is explicit
+  config (`x-goog-api-key` in the examples). System
+  instruction, inline-data media (data URIs only — http images
+  fail over uncontacted), function declarations
+  (`parametersJsonSchema` verbatim), `toolConfig` modes,
+  generation config incl. thinking budget from
+  `reasoning_effort`, thought parts + `thoughtSignature`
+  round-trip (`extra_content.google.thought_signature` /
+  `reasoning_signature`; unsigned reasoning dropped), named
+  `functionResponse` results, finish-reason and usage mapping
+  (completion = candidates + thoughts, cached broken out), and
+  a blocked prompt (`promptFeedback.blockReason`) as a 502
+  with the reason preserved. Ollama: `base_url` is the full
+  `/api/chat` endpoint, NDJSON streaming, `stream` explicit
+  both ways, raw-base64 `images`, argument-object tool calls,
+  `tool_name` results, `options` passthrough with mapped
+  sampling fields winning, `format` from `response_format`,
+  and `think` only when `reasoning_effort` was explicit.
+  Content a native format cannot express (`n != 1`, logit
+  bias, logprobs, legacy `functions`, non-function tools,
+  required/named `tool_choice` toward Ollama, …) refuses
+  locally as not-contacted so combos fail over; shapeless 2xx
+  bodies and empty/error streams book the same 502/failure
+  verdicts as the other formats; Anthropic-only features
+  refuse Gemini/Ollama candidates exactly like OpenAI ones.
+
 - **RTK compression + `auto/tiered`** (wave 29 batch 2): RTK
   (`[rtk]`, `enabled = false` default, `min_bytes = 16384`,
   `head_bytes`/`tail_bytes = 6144`, `dedupe_repeated_lines` and

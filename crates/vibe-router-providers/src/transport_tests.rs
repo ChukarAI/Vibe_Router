@@ -2782,3 +2782,369 @@ async fn rotation_past_unusable_secret_still_honours_canary_gate() {
     );
     assert_eq!(mock.request_count(), 0, "no rotation send past the gate");
 }
+
+// ------------------------------------------- wave 29 batch 3: Gemini/Ollama
+
+fn gemini_provider(prefix: &str) -> ProviderConfig {
+    let mut p = provider("mock", prefix, "gemini-test-key");
+    p.format = vibe_router_config::schema::WireFormatSerde("gemini".into());
+    p.auth.scheme = vibe_router_config::schema::AuthScheme::Custom {
+        header_name: "x-goog-api-key".into(),
+    };
+    p
+}
+
+fn ollama_provider(url: &str) -> ProviderConfig {
+    let mut p = provider("mock", url, "");
+    p.format = vibe_router_config::schema::WireFormatSerde("ollama".into());
+    p
+}
+
+fn mock_origin(mock: &MockUpstream) -> String {
+    mock.url()
+        .strip_suffix("/v1/chat/completions")
+        .unwrap()
+        .to_string()
+}
+
+fn captured_body(text: &str) -> serde_json::Value {
+    let body = text.split("\r\n\r\n").nth(1).expect("captured body");
+    serde_json::from_str(body).expect("captured JSON body")
+}
+
+const GEMINI_OK: &str = r#"{"responseId":"r1","candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"thoughtsTokenCount":2}}"#;
+const OLLAMA_OK: &str = r#"{"model":"m1","message":{"role":"assistant","content":"hi"},"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":1}"#;
+
+#[tokio::test]
+async fn gemini_non_stream_url_header_and_body() {
+    let mut mock = MockUpstream::json(200, "OK", GEMINI_OK).await;
+    let prefix = format!("{}/v1beta", mock_origin(&mock));
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_beta = Some("interleaved-thinking-2025-05-14".into());
+    let resp = HttpUpstream::new(registry_for(gemini_provider(&prefix)))
+        .execute(r)
+        .await;
+    match resp {
+        UpstreamResponse::Json {
+            status,
+            body,
+            usage,
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(body["choices"][0]["message"]["content"], "hi");
+            assert_eq!(body["choices"][0]["finish_reason"], "stop");
+            // Completion includes thought tokens.
+            assert_eq!(usage, Some(Usage::reported(3, 3)));
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+    let text = mock.request_text(0).await;
+    assert!(
+        text.starts_with("POST /v1beta/models/m1:generateContent "),
+        "{text}"
+    );
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("x-goog-api-key: gemini-test-key"), "{text}");
+    assert!(!lower.contains("authorization:"), "{text}");
+    assert!(
+        !lower.contains("anthropic-beta"),
+        "beta must not leak: {text}"
+    );
+    let body = captured_body(&text);
+    assert!(body.get("model").is_none(), "no model field: {body}");
+    assert!(body.get("stream").is_none(), "no stream field: {body}");
+    assert_eq!(body["contents"][0]["parts"][0]["text"], "x");
+}
+
+#[tokio::test]
+async fn gemini_stream_sse_converts_and_terminates() {
+    let mut mock = MockUpstream::sse(vec![
+        // Split one SSE frame across transport chunks.
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\n".into(),
+        "\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{\"x\":1}},\"thoughtSignature\":\"sig\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n".into(),
+    ])
+    .await;
+    let prefix = format!("{}/v1beta/", mock_origin(&mock));
+    let resp = HttpUpstream::new(registry_for(gemini_provider(&prefix)))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let datas = drain_chunks(resp).await;
+    assert!(
+        datas.iter().any(|d| d.contains("\"content\":\"Hel\"")),
+        "{datas:?}"
+    );
+    assert!(datas.iter().any(|d| d.contains("tool_calls")), "{datas:?}");
+    assert!(
+        datas
+            .iter()
+            .any(|d| d.contains("\"finish_reason\":\"tool_calls\"")),
+        "{datas:?}"
+    );
+    assert!(
+        datas.iter().any(|d| d.contains("\"prompt_tokens\":5")),
+        "{datas:?}"
+    );
+    assert_eq!(
+        datas.last().map(String::as_str),
+        Some("[DONE]"),
+        "{datas:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(
+        text.starts_with("POST /v1beta/models/m1:streamGenerateContent?alt=sse "),
+        "{text}"
+    );
+    let body = captured_body(&text);
+    assert!(
+        body.get("model").is_none() && body.get("stream").is_none(),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_relay_target_url_is_effective() {
+    // Keyless and pool paths alike: the cf-worker relay's
+    // X-Target-URL carries the effective model URL, not the
+    // bare prefix.
+    let mut mock = MockUpstream::json(200, "OK", GEMINI_OK).await;
+    for pooled in [false, true] {
+        let mut p = if pooled {
+            let mut p = pooled_provider(
+                "mock",
+                "https://generativelanguage.googleapis.com/v1beta",
+                vec!["k1", "k2"],
+            );
+            p.format = vibe_router_config::schema::WireFormatSerde("gemini".into());
+            p
+        } else {
+            gemini_provider("https://generativelanguage.googleapis.com/v1beta")
+        };
+        p.models[0].id = "m1".into();
+        let registry = registry_for(p);
+        registry
+            .proxies()
+            .add(ProxyEntry::new("relay", mock.url(), ProxyTag::CfWorker));
+        let resp = HttpUpstream::new(registry)
+            .with_allow_local_upstreams(true)
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+            "pooled={pooled}: {resp:?}"
+        );
+        let text = mock
+            .request_text(if pooled { 1 } else { 0 })
+            .await
+            .to_ascii_lowercase();
+        assert!(
+            text.contains(
+                "x-target-url: https://generativelanguage.googleapis.com/v1beta/models/m1:generatecontent"
+            ),
+            "pooled={pooled}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ollama_non_stream_explicit_stream_false() {
+    let mut mock = MockUpstream::json(200, "OK", OLLAMA_OK).await;
+    let url = format!("{}/api/chat", mock_origin(&mock));
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_beta = Some("interleaved-thinking-2025-05-14".into());
+    let resp = HttpUpstream::new(registry_for(ollama_provider(&url)))
+        .execute(r)
+        .await;
+    match resp {
+        UpstreamResponse::Json {
+            status,
+            body,
+            usage,
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(body["choices"][0]["message"]["content"], "hi");
+            assert_eq!(usage, Some(Usage::reported(3, 1)));
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+    let text = mock.request_text(0).await;
+    assert!(text.starts_with("POST /api/chat "), "{text}");
+    assert!(
+        !text.to_ascii_lowercase().contains("anthropic-beta"),
+        "beta must not leak: {text}"
+    );
+    let body = captured_body(&text);
+    assert_eq!(body["model"], "m1");
+    assert_eq!(body["stream"], false, "explicit both ways: {body}");
+    assert_eq!(body["messages"][0]["content"], "x");
+}
+
+#[tokio::test]
+async fn ollama_stream_ndjson_split_lines() {
+    let mut mock = MockUpstream::ndjson(vec![
+        // One JSON line split across transport chunks, then two
+        // lines in a single chunk.
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":fal".into(),
+        "se}\n{\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":false}\n".into(),
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":4,\"eval_count\":2}\n".into(),
+    ])
+    .await;
+    let url = format!("{}/api/chat", mock_origin(&mock));
+    let resp = HttpUpstream::new(registry_for(ollama_provider(&url)))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let datas = drain_chunks(resp).await;
+    assert!(
+        datas.iter().any(|d| d.contains("\"content\":\"Hel\"")),
+        "{datas:?}"
+    );
+    assert!(
+        datas.iter().any(|d| d.contains("\"content\":\"lo\"")),
+        "{datas:?}"
+    );
+    assert!(
+        datas
+            .iter()
+            .any(|d| d.contains("\"finish_reason\":\"stop\"")),
+        "{datas:?}"
+    );
+    assert!(
+        datas.iter().any(|d| d.contains("\"prompt_tokens\":4")),
+        "{datas:?}"
+    );
+    assert_eq!(
+        datas.last().map(String::as_str),
+        Some("[DONE]"),
+        "{datas:?}"
+    );
+    let body = captured_body(&mock.request_text(0).await);
+    assert_eq!(body["stream"], true, "explicit both ways: {body}");
+}
+
+#[tokio::test]
+async fn gemini_and_ollama_shapeless_2xx_is_502() {
+    // Both shape-gate copies (non-streaming, and a stream
+    // request answered with JSON), both formats. A Gemini
+    // blocked prompt keeps its reason in the 502 message.
+    for (format, body, needle) in [
+        ("gemini", "{}", "without a usable"),
+        (
+            "gemini",
+            r#"{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"nope"}}"#,
+            "SAFETY",
+        ),
+        (
+            "gemini",
+            r#"{"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}"#,
+            "without a usable",
+        ),
+        ("ollama", "{}", "without a usable"),
+        (
+            "ollama",
+            r#"{"error":"model not found"}"#,
+            "model not found",
+        ),
+        (
+            "ollama",
+            r#"{"message":{"role":"assistant","content":""},"done":true}"#,
+            "without a usable",
+        ),
+    ] {
+        for stream in [false, true] {
+            let mock = MockUpstream::json(200, "OK", body).await;
+            let p = if format == "gemini" {
+                gemini_provider(&format!("{}/v1beta", mock_origin(&mock)))
+            } else {
+                ollama_provider(&format!("{}/api/chat", mock_origin(&mock)))
+            };
+            let resp = HttpUpstream::new(registry_for(p))
+                .execute(req("mock", stream, Duration::from_secs(5)))
+                .await;
+            match resp {
+                UpstreamResponse::Json { status, body, .. } => {
+                    assert_eq!(status, 502, "{format} stream={stream}");
+                    let message = body["error"]["message"].as_str().unwrap_or_default();
+                    assert!(
+                        message.contains(needle),
+                        "{format} stream={stream}: {message}"
+                    );
+                }
+                other => panic!("{format} stream={stream} must 502, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn require_anthropic_refuses_gemini_and_ollama_uncontacted() {
+    for format in ["gemini", "ollama"] {
+        let mock = MockUpstream::json(200, "OK", "{}").await;
+        let p = if format == "gemini" {
+            gemini_provider(&format!("{}/v1beta", mock_origin(&mock)))
+        } else {
+            ollama_provider(&format!("{}/api/chat", mock_origin(&mock)))
+        };
+        let mut r = req("mock", false, Duration::from_secs(5));
+        r.require_anthropic_format = true;
+        let resp = HttpUpstream::new(registry_for(p)).execute(r).await;
+        match resp {
+            UpstreamResponse::Transport(e) => {
+                assert_eq!(e.kind, TransportErrorKind::FormatMismatch, "{format}");
+            }
+            other => panic!("{format} must refuse, got {other:?}"),
+        }
+        assert_eq!(mock.request_count(), 0, "{format} never contacted");
+    }
+}
+
+#[tokio::test]
+async fn untranslatable_request_to_gemini_and_ollama_is_not_contacted() {
+    // Gemini: an http image URL has no inline-data spelling.
+    let mock = MockUpstream::json(200, "OK", GEMINI_OK).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.body = serde_json::json!({
+        "model": "m1",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url",
+             "image_url": {"url": "https://example.test/x.png"}}
+        ]}]
+    });
+    let resp = HttpUpstream::new(registry_for(gemini_provider(&format!(
+        "{}/v1beta",
+        mock_origin(&mock)
+    ))))
+    .execute(r)
+    .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NotContacted);
+            assert!(e.message.contains("gemini"), "{}", e.message);
+        }
+        other => panic!("expected NotContacted, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0);
+
+    // Ollama: a required tool_choice has no spelling.
+    let mock = MockUpstream::json(200, "OK", OLLAMA_OK).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.body = serde_json::json!({
+        "model": "m1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function",
+                   "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "tool_choice": "required"
+    });
+    let resp = HttpUpstream::new(registry_for(ollama_provider(&format!(
+        "{}/api/chat",
+        mock_origin(&mock)
+    ))))
+    .execute(r)
+    .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NotContacted);
+            assert!(e.message.contains("ollama"), "{}", e.message);
+        }
+        other => panic!("expected NotContacted, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0);
+}

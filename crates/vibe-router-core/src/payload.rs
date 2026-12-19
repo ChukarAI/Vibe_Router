@@ -227,6 +227,87 @@ pub fn anthropic_delta_usable(delta: &Value) -> bool {
         .is_some_and(|c| c.as_object().is_some_and(|o| !o.is_empty()))
 }
 
+/// One Gemini content part: text (thought or plain), a named
+/// function call, or inline/file media with actual data. A bare
+/// `thoughtSignature`, an empty text part, or an unknown part
+/// kind is envelope, not payload.
+fn gemini_part_usable(part: &Value) -> bool {
+    if non_empty_str(part.get("text")) {
+        return true;
+    }
+    if let Some(call) = part.get("functionCall") {
+        if non_empty_str(call.get("name"))
+            || non_empty_str(call.get("id"))
+            || call
+                .get("args")
+                .and_then(Value::as_object)
+                .is_some_and(|args| !args.is_empty())
+        {
+            return true;
+        }
+    }
+    if let Some(inline) = part.get("inlineData") {
+        if non_empty_str(inline.get("data")) {
+            return true;
+        }
+    }
+    if let Some(file) = part.get("fileData") {
+        if non_empty_str(file.get("fileUri")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A Gemini `generateContent` body (or one streamed chunk): the
+/// first candidate — the one conversion reads — carries at least
+/// one usable part. Thought-only and function-call-only answers
+/// are usable; a blocked prompt (`promptFeedback.blockReason`
+/// with no candidate), a finish-reason-only candidate, and a
+/// usage-only chunk are not.
+pub fn gemini_body_usable(body: &Value) -> bool {
+    body.get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|candidates| candidates.first())
+        .and_then(|candidate| candidate.get("content"))
+        .and_then(|content| content.get("parts"))
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(gemini_part_usable))
+}
+
+/// An Ollama `/api/chat` body (or one NDJSON stream line): the
+/// `message` carries non-empty content, thinking, or a tool call
+/// naming its function (or carrying arguments). An `error` line,
+/// a `done: true` envelope with an empty message, and a
+/// usage-only terminal line are not usable.
+pub fn ollama_body_usable(body: &Value) -> bool {
+    if non_empty_str(body.get("error")) {
+        return false;
+    }
+    let Some(message) = body.get("message") else {
+        return false;
+    };
+    if non_empty_str(message.get("content")) || non_empty_str(message.get("thinking")) {
+        return true;
+    }
+    message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| {
+            calls.iter().any(|call| {
+                non_empty_str(call.get("id"))
+                    || call.get("function").is_some_and(|function| {
+                        non_empty_str(function.get("name"))
+                            || function
+                                .get("arguments")
+                                .and_then(Value::as_object)
+                                .is_some_and(|args| !args.is_empty())
+                            || non_empty_str(function.get("arguments"))
+                    })
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +408,83 @@ mod tests {
             json!({"type": "citations_delta", "citation": {"type": "char_location"}}),
         ] {
             assert!(anthropic_delta_usable(&delta), "{delta}");
+        }
+    }
+
+    #[test]
+    fn gemini_shapeless_and_blocked_bodies_are_not_usable() {
+        for body in [
+            json!({}),
+            json!({"candidates": []}),
+            json!({"candidates": [{"content": {"role": "model", "parts": []},
+                                    "finishReason": "STOP"}]}),
+            json!({"candidates": [{"content": {"parts": [{"text": ""}]},
+                                    "finishReason": "STOP"}]}),
+            json!({"candidates": [{"content": {"parts": [
+                {"thoughtSignature": "sig"}]}, "finishReason": "STOP"}]}),
+            json!({"candidates": [{"content": {"parts": [
+                {"functionCall": {"name": "", "args": {}}}]}}]}),
+            // Blocked prompt: feedback, no candidate.
+            json!({"promptFeedback": {"blockReason": "SAFETY"}}),
+            json!({"usageMetadata": {"promptTokenCount": 3,
+                                      "candidatesTokenCount": 0}}),
+            // The second candidate is never read by conversion.
+            json!({"candidates": [
+                {"content": {"parts": []}, "finishReason": "STOP"},
+                {"content": {"parts": [{"text": "hi"}]}}
+            ]}),
+        ] {
+            assert!(!gemini_body_usable(&body), "{body}");
+        }
+    }
+
+    #[test]
+    fn gemini_thought_tool_and_media_parts_are_usable() {
+        for body in [
+            json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}}]}),
+            json!({"candidates": [{"content": {"parts": [
+                {"text": "hmm", "thought": true}]}}]}),
+            json!({"candidates": [{"content": {"parts": [
+                {"functionCall": {"name": "f", "args": {}}}]}}]}),
+            json!({"candidates": [{"content": {"parts": [
+                {"inlineData": {"mimeType": "image/png", "data": "AAAA"}}]}}]}),
+            json!({"candidates": [{"content": {"parts": [
+                {"fileData": {"mimeType": "image/png",
+                              "fileUri": "https://example.test/x.png"}}]}}]}),
+        ] {
+            assert!(gemini_body_usable(&body), "{body}");
+        }
+    }
+
+    #[test]
+    fn ollama_shapeless_and_error_bodies_are_not_usable() {
+        for body in [
+            json!({}),
+            json!({"message": {"role": "assistant", "content": ""}, "done": true,
+                   "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 0}),
+            json!({"message": {"role": "assistant", "content": "",
+                                "tool_calls": [{"function": {"name": "",
+                                                              "arguments": {}}}]}}),
+            json!({"error": "model not found"}),
+            json!({"error": "boom",
+                   "message": {"role": "assistant", "content": "hi"}}),
+            json!({"response": "generate shape, not chat", "done": true}),
+        ] {
+            assert!(!ollama_body_usable(&body), "{body}");
+        }
+    }
+
+    #[test]
+    fn ollama_content_thinking_and_tool_calls_are_usable() {
+        for body in [
+            json!({"message": {"role": "assistant", "content": "hi"}}),
+            json!({"message": {"role": "assistant", "content": "",
+                                "thinking": "hmm"}}),
+            json!({"message": {"role": "assistant", "content": "",
+                                "tool_calls": [{"function": {"name": "f",
+                                                              "arguments": {}}}]}}),
+        ] {
+            assert!(ollama_body_usable(&body), "{body}");
         }
     }
 }

@@ -3,8 +3,9 @@
 //! The routing core carries an OpenAI-shaped body. Anthropic clients
 //! (`/v1/messages`) and OpenAI Responses clients (`/v1/responses`)
 //! are translated into that shape on the way in and back on the way
-//! out; Anthropic-shaped upstreams get the reverse conversion at
-//! the transport. RTK compression (`rtk`) shrinks oversized canonical tool
+//! out; Anthropic-, Gemini-, and Ollama-shaped upstreams get the
+//! reverse conversion at the transport (upstream-only formats —
+//! there is no Gemini or Ollama client surface). RTK compression (`rtk`) shrinks oversized canonical tool
 //! results before routing, dual-writing verbatim Anthropic
 //! `tool_result` blocks so both upstream shapes see the same
 //! text. The Responses surface keeps its echo state
@@ -69,6 +70,9 @@ pub mod caveman;
 mod chat;
 mod common;
 pub mod effort;
+pub mod gemini_upstream;
+pub mod ndjson;
+pub mod ollama_upstream;
 pub mod responses;
 pub mod rtk;
 mod sse;
@@ -87,6 +91,13 @@ pub use chat::{
     strip_canonical_extensions, translate_request, translator_for, Translator, OPENAI_IDENTITY,
 };
 pub use effort::{clamp_reasoning_effort, coerce_reasoning_effort};
+pub use gemini_upstream::{
+    gemini_to_openai_response, openai_to_gemini_request, GeminiToOpenAiStream,
+};
+pub use ndjson::{NdjsonDecoder, NdjsonFailure};
+pub use ollama_upstream::{
+    ollama_to_openai_response, openai_to_ollama_request, OllamaToOpenAiStream,
+};
 pub use responses::{
     openai_chunk_to_responses_events, openai_to_responses_response,
     responses_response_to_stream_events, responses_stream_error_events,

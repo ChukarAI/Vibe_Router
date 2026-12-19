@@ -1,10 +1,10 @@
 //! Request/response translation, and the translator registry shape.
 //!
-//! v0.1 speaks OpenAI format in and out, so both directions are the identity
-//! function. The point of this module is the seam: a `Translator` is a pair of
-//! converters selected by (client format, provider format), and adding
-//! Anthropic or Gemini later means registering a pair here — the router,
-//! server and health layers never learn the names of formats.
+//! The canonical body is OpenAI-shaped, so the OpenAI edge is the
+//! identity function (plus canonical-extension stripping). Native
+//! Anthropic/Gemini/Ollama upstreams convert in their own
+//! `*_upstream` modules at the transport; this module is the
+//! OpenAI-shaped seam.
 
 use serde_json::Value;
 use vibe_router_core::WireFormat;

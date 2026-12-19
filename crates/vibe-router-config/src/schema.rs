@@ -490,9 +490,21 @@ impl RouterConfig {
             // the OpenAI default; anything else must parse.
             if !p.format.0.trim().is_empty() && p.format.0.parse::<WireFormat>().is_err() {
                 return Err(ConfigError::invalid(format!(
-                    "provider `{}` declares unknown format `{}` (expected `openai` or `anthropic`)",
+                    "provider `{}` declares unknown format `{}` (expected `openai`, `anthropic`, `gemini`, or `ollama`)",
                     p.id, p.format.0
                 )));
+            }
+            // A Gemini base_url is a prefix the transport appends
+            // `/models/{model}:generateContent` to; a complete
+            // endpoint or a query/fragment would append onto
+            // itself and 404 at request time.
+            if p.format.0.parse::<WireFormat>() == Ok(WireFormat::Gemini) {
+                if let Err(message) = vibe_router_core::validate_gemini_base_url(&p.base_url) {
+                    return Err(ConfigError::invalid(format!(
+                        "provider `{}` {message}",
+                        p.id
+                    )));
+                }
             }
             // A duplicated model id inside one provider makes the second
             // declaration silently shadow the first (effort levels,
@@ -3150,6 +3162,7 @@ id = "gpt-x"
             "messages",
             "claude",
             " Anthropic ",
+            "ollama",
             "",
         ] {
             let toml =
@@ -3159,6 +3172,54 @@ id = "gpt-x"
         }
         let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).unwrap();
         assert_eq!(cfg.providers[0].transport().format, WireFormat::OpenAi);
+        // Near-miss spellings are typos, not aliases.
+        for bad in ["google", "gemini-chat", "ollama-chat"] {
+            let toml =
+                MINIMAL_PROVIDER.replace("base_url =", &format!("format = \"{bad}\"\nbase_url ="));
+            assert!(RouterConfig::parse_str(&toml).is_err(), "{bad}");
+        }
+        // The error names all four formats.
+        let toml = MINIMAL_PROVIDER.replace("base_url =", "format = \"bogus\"\nbase_url =");
+        let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+        assert!(
+            err.to_string()
+                .contains("`openai`, `anthropic`, `gemini`, or `ollama`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gemini_and_ollama_provider_formats_parse_and_validate() {
+        // Gemini: base_url is the prefix; the transport appends
+        // the model verb. A complete endpoint, the
+        // OpenAI-compatible path, or a query/fragment rejects.
+        let gemini = |base_url: &str| {
+            MINIMAL_PROVIDER.replace(
+                "base_url = \"https://api.openai.com/v1/chat/completions\"",
+                &format!("format = \"gemini\"\nbase_url = \"{base_url}\""),
+            )
+        };
+        let cfg =
+            RouterConfig::parse_str(&gemini("https://generativelanguage.googleapis.com/v1beta"))
+                .expect("gemini prefix parses");
+        assert_eq!(cfg.providers[0].transport().format, WireFormat::Gemini);
+        for bad in [
+            "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "https://generativelanguage.googleapis.com/v1beta?key=x",
+            "https://generativelanguage.googleapis.com/v1beta#frag",
+        ] {
+            let err = RouterConfig::parse_str(&gemini(bad)).expect_err("must reject");
+            assert!(err.to_string().contains("gemini base_url"), "{bad}: {err}");
+        }
+        // Ollama: base_url is the full /api/chat endpoint.
+        let toml = MINIMAL_PROVIDER.replace(
+            "base_url = \"https://api.openai.com/v1/chat/completions\"",
+            "format = \"ollama\"\nbase_url = \"http://localhost:11434/api/chat\"",
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("ollama parses");
+        assert_eq!(cfg.providers[0].transport().format, WireFormat::Ollama);
     }
 
     #[test]

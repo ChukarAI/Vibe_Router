@@ -255,3 +255,181 @@ pub(crate) fn merge_name_fragment(accumulated: &str, fragment: &str, id_resent: 
     }
     merge_identity_fragment(accumulated, fragment)
 }
+
+/// Request fields neither Gemini nor Ollama shape can express:
+/// multiple choices, logit bias, logprobs, and legacy `functions`
+/// definitions. Loud `Err` (the transport treats it as
+/// not-contacted and the combo fails over) instead of silently
+/// changing semantics, mirroring the Anthropic converter. No-op
+/// values (`n: 1`, `logprobs: false`) pass.
+pub(crate) fn reject_inexpressible(openai: &Value, shape: &str) -> Result<(), String> {
+    if let Some(n) = openai.get("n").and_then(Value::as_u64) {
+        if n != 1 {
+            return Err(format!(
+                "`n: {n}` cannot be expressed in {shape} shape (one choice only)"
+            ));
+        }
+    }
+    if openai
+        .get("functions")
+        .and_then(Value::as_array)
+        .is_some_and(|f| !f.is_empty())
+    {
+        return Err(format!(
+            "legacy `functions` cannot be expressed in {shape} shape; use `tools`"
+        ));
+    }
+    if openai.get("logit_bias").is_some_and(|v| !v.is_null()) {
+        return Err(format!("`logit_bias` cannot be expressed in {shape} shape"));
+    }
+    if openai.get("logprobs").and_then(Value::as_bool) == Some(true) {
+        return Err(format!("`logprobs` cannot be expressed in {shape} shape"));
+    }
+    Ok(())
+}
+
+/// The client's explicit reasoning effort, flat
+/// (`reasoning_effort`) or nested (`reasoning.effort`),
+/// normalized. `None` when the client did not ask — callers must
+/// not synthesize a thinking control unprompted.
+pub(crate) fn explicit_reasoning_effort(openai: &Value) -> Option<String> {
+    openai
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            openai
+                .get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(Value::as_str)
+        })
+        .map(|effort| effort.trim().to_ascii_lowercase())
+        .filter(|effort| !effort.is_empty())
+}
+
+/// Split a `data:<media>[;params];base64,<data>` URI into its
+/// normalized media type and base64 payload. `None` for anything
+/// else (http URLs, non-base64 data URIs, a missing media type).
+pub(crate) fn parse_data_uri(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(";base64,")?;
+    let media_type = meta
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if media_type.is_empty() || data.is_empty() {
+        return None;
+    }
+    Some((media_type, data.to_string()))
+}
+
+/// Text of a canonical content value: a plain string, or the
+/// text/input_text/refusal parts of an array joined with `\n`.
+/// `None` when an array carries a non-text part — callers that
+/// cannot express media there reject instead of dropping it.
+pub(crate) fn content_text(content: Option<&Value>) -> Option<String> {
+    match content {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(parts)) => {
+            let mut texts = Vec::new();
+            for part in parts {
+                match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" | "input_text" => {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                texts.push(t.to_string());
+                            }
+                        }
+                    }
+                    "refusal" => {
+                        if let Some(t) = part.get("refusal").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                texts.push(t.to_string());
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(texts.join("\n"))
+        }
+        Some(Value::Null) | None => Some(String::new()),
+        _ => None,
+    }
+}
+
+/// Stop sequences from the canonical `stop` field (a bare string
+/// or an array of strings). A non-string member is a loud error,
+/// not a silent drop.
+pub(crate) fn stop_sequences(openai: &Value, shape: &str) -> Result<Vec<String>, String> {
+    match openai.get("stop") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::Array(items)) => {
+            let mut seqs = Vec::new();
+            for item in items {
+                match item.as_str() {
+                    Some(s) => seqs.push(s.to_string()),
+                    None => return Err(format!("`stop` entries must be strings in {shape} shape")),
+                }
+            }
+            Ok(seqs)
+        }
+        Some(_) => Err(format!("`stop` cannot be expressed in {shape} shape")),
+    }
+}
+
+/// A synthesized stream/response id, unique enough per process
+/// (nanosecond clock, like the Anthropic stream converter).
+pub(crate) fn synthesized_id() -> String {
+    format!(
+        "chatcmpl-{:016x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )
+}
+
+pub(crate) fn now_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One OpenAI chunk JSON string for a streaming converter.
+pub(crate) fn openai_chunk(
+    id: &str,
+    model: &str,
+    delta: Value,
+    finish_reason: Option<&str>,
+) -> String {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "created": now_unix_seconds(),
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+    })
+    .to_string()
+}
+
+/// The terminal usage-only chunk (`choices: []`).
+pub(crate) fn openai_usage_chunk(id: &str, model: &str, usage: Value) -> String {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "created": now_unix_seconds(),
+        "choices": [],
+        "usage": usage
+    })
+    .to_string()
+}
+
+/// An OpenAI-shaped in-stream error payload.
+pub(crate) fn openai_error_payload(message: &str, err_type: &str) -> String {
+    json!({"error": {"message": message, "type": err_type, "code": err_type}}).to_string()
+}

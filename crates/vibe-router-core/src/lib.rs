@@ -30,15 +30,15 @@ pub use candidate::{Candidate, Resolution};
 pub use classify::{ErrorClassifier, RetryHint};
 pub use combo::{is_auto_model, Combo, ComboStrategy, AUTO_MODEL, AUTO_MODELS};
 pub use error::{Fallback, Outcome, RouterError, RouterResult};
-pub use format::WireFormat;
+pub use format::{gemini_effective_url, validate_gemini_base_url, WireFormat};
 pub use identity::canonical_model_identity;
 pub use model::{
     effort_rank, sanitize_effort_levels, Capability, Model, ModelSpec, PriceMicros, QualitySignal,
     QualityTier, StatedLatency, EFFORT_LADDER,
 };
 pub use payload::{
-    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, openai_body_usable,
-    openai_choice_usable,
+    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
+    ollama_body_usable, openai_body_usable, openai_choice_usable,
 };
 pub use provider::{
     parse_secret_reference, redact_url_for_log, Auth, HeaderScheme, KeyPool, KeySelectionStrategy,

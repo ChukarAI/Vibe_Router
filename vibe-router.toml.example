@@ -283,8 +283,10 @@ delay_ms = 2000
 
 # ============================================================================
 # Upstream Providers (generic public examples)
-# Provider keys: id, display_name, base_url, format ("openai" default or
-# "anthropic"; unknown values are a config error), auth, api_keys,
+# Provider keys: id, display_name, base_url, format ("openai" default,
+# "anthropic", "gemini", or "ollama" — the last three are native
+# upstream protocols the router translates to/from; unknown values
+# are a config error), auth, api_keys,
 # key_strategy, headers, models, passthrough, billing.
 # Auth keys: scheme ("Bearer" default, or { Custom = { header_name = "x" } }),
 # secret (single env:/file:/literal, "" = no auth), secrets and api_keys
@@ -355,8 +357,15 @@ models = [
 [[providers]]
 id = "gemini"
 display_name = "Google Gemini"
-base_url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-auth = { scheme = "Bearer", secret = "env:GEMINI_API_KEY" }
+# Native Gemini: base_url is a PREFIX — the router appends
+# /models/{model}:generateContent (streaming:
+# :streamGenerateContent?alt=sse). A complete endpoint, the
+# OpenAI-compatible /chat/completions path, or a query/fragment
+# here is a config error. The key header is explicit:
+# x-goog-api-key, not Bearer.
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+format = "gemini"
+auth = { scheme = { Custom = { header_name = "x-goog-api-key" } }, secret = "env:GEMINI_API_KEY" }
 models = [
     { id = "gemini-2.0-flash", context = 1000000 },
     { id = "gemini-1.5-pro", context = 2000000 }
@@ -377,7 +386,11 @@ models = [
 [[providers]]
 id = "ollama"
 display_name = "Local Ollama"
-base_url = "http://localhost:11434/v1/chat/completions"
+# Native Ollama: base_url is the full /api/chat endpoint
+# (NDJSON streaming; the router sends stream explicitly both
+# ways, since Ollama streams by default).
+base_url = "http://localhost:11434/api/chat"
+format = "ollama"
 auth = { secret = "" }
 passthrough = true
 models = [
