@@ -1169,17 +1169,22 @@ fn affinity_skips_combo_cache(
 }
 
 /// Whether a `models[]` list must skip the prompt cache
-/// because a *fallback* entry resolves to a multi-member
-/// combo whose member order the cache key cannot see
-/// (wave 49 audit): the key hashes the primary combo's
-/// members only, so a generated auto-combo fallback (members
-/// regenerate with measured stats, no identity purge) or a
-/// latency-ordered fallback chain (measured-latency reorder
-/// inside the entry, no `provider.sort` replacing it) could
-/// replay an answer produced under a different member order.
-/// A file/runtime combo fallback without latency ordering
-/// caches as usual: its reorder purges the cache by routing
-/// identity, like the primary's.
+/// because a *fallback* entry's serving member is not in
+/// the cache key (wave 49 audit): the key hashes the
+/// primary combo's members only, so a generated auto-combo
+/// fallback (members regenerate with measured stats, no
+/// identity purge) or a latency-ordered multi-member
+/// fallback chain (measured-latency reorder inside the
+/// entry, no `provider.sort` replacing it) could replay an
+/// answer produced under a different member. A generated
+/// fallback skips regardless of member count (wave 50
+/// audit M2: a single-member generated combo can
+/// regenerate to a *different* member, which is the same
+/// unseen identity change); a latency-ordered chain needs
+/// more than one member to have an order to lose. A
+/// file/runtime combo fallback without latency ordering
+/// caches as usual: its reorder purges the cache by
+/// routing identity, like the primary's.
 fn model_list_skips_cache(
     state: &AppState,
     list: &Option<vibe_router_core::ModelList>,
@@ -1190,11 +1195,13 @@ fn model_list_skips_cache(
     list.entries()[1..].iter().any(|entry| {
         let resolved = state.registry.resolve_alias(entry);
         let generated = resolved == "auto" || resolved.starts_with("auto/");
-        (generated || (combo_latency_ordering && !has_provider_sort))
-            && state
-                .registry
-                .combo(&resolved)
-                .is_some_and(|combo| combo.models.len() > 1)
+        generated
+            || (combo_latency_ordering
+                && !has_provider_sort
+                && state
+                    .registry
+                    .combo(&resolved)
+                    .is_some_and(|combo| combo.models.len() > 1))
     })
 }
 
@@ -1428,7 +1435,9 @@ fn parse_model_list_ingress(
 /// surface as a dropped field) and materialise `model` as
 /// `models[0]` when the client sent only the list, so
 /// translators, the cache key, and echo all see the primary
-/// exactly as if it had been sent directly.
+/// exactly as if it had been sent directly. With no list, a
+/// whitespace `model` still normalizes to its trimmed form
+/// in the body (wave 50 audit L1).
 fn apply_model_list_ingress(body: &mut Value, list: &Option<vibe_router_core::ModelList>) {
     if let Some(obj) = body.as_object_mut() {
         obj.remove("models");
@@ -1444,6 +1453,16 @@ fn apply_model_list_ingress(body: &mut Value, list: &Option<vibe_router_core::Mo
         // the primary, so translators/cache/echo see exactly
         // `models[0]`.
         body["model"] = Value::String(list.primary().to_string());
+    } else if let Some(model) = body.get("model").and_then(Value::as_str) {
+        // A plain whitespace `model` with no list normalizes
+        // to the trimmed id in the body itself (wave 50
+        // audit L1): the requested string was already
+        // trimmed, but the untrimmed body routed, keyed the
+        // cache, and forwarded upstream.
+        let trimmed = model.trim();
+        if trimmed != model {
+            body["model"] = Value::String(trimmed.to_string());
+        }
     }
 }
 
@@ -4328,10 +4347,14 @@ pub async fn images_generations(
 }
 
 /// `POST /v1/audio/transcriptions` — multipart form (`file`,
-/// `model`, plus provider fields verbatim). The form is parsed
-/// (bounded, hand-rolled) so the `model` part can be rewritten
-/// per candidate during failover; parts re-encode at the
-/// transport under a fresh boundary.
+/// `model`, plus provider fields verbatim — except parts
+/// named `models` / `provider`, which are a loud 400: router
+/// routing fields have no multipart spelling and must never
+/// forward for an upstream to reinterpret, wave 50 audit
+/// L2). The form is parsed (bounded, hand-rolled) so the
+/// `model` part can be rewritten per candidate during
+/// failover; parts re-encode at the transport under a fresh
+/// boundary.
 pub async fn audio_transcriptions(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
@@ -4385,6 +4408,29 @@ pub async fn audio_transcriptions(
         Ok(parts) => parts,
         Err(message) => return side_bad_request(message),
     };
+    // Router-enforced routing fields have no multipart
+    // spelling (wave 50 audit L2): a part named `models` or
+    // `provider` used to forward verbatim, where an upstream
+    // could read it as a fallback list / provider preference
+    // the router never enforced. Consistent with the JSON
+    // surfaces (a `models[]` list while the opt-in is off,
+    // an unsupported `provider.*` key), it is a loud 400
+    // naming the part — never forwarded, never silently
+    // stripped. (`response_format` stays a legitimate
+    // transcription field; the price-ceiling header remains
+    // the multipart spelling for caps.)
+    if let Some(part) = parts
+        .iter()
+        .find(|part| part.name == "models" || part.name == "provider")
+    {
+        return side_bad_request(format!(
+            "multipart form part `{}` is not supported on transcriptions: \
+             routing fields have no multipart spelling and are never \
+             forwarded; send a single `model` (the `x-vibe-max-price` \
+             header still caps price)",
+            part.name
+        ));
+    }
     // Exactly one `model` part, and it must be a plain field:
     // a second `model` part hiding behind a filename would
     // forward unscanned and unrewritten (wave 34 audit M4).
@@ -9112,7 +9158,13 @@ pub async fn api_rate_create(
     // The ceiling gate judges the persisted rate from the
     // registry snapshot: refresh it before answering, so
     // the next capped request already sees this rate.
-    state.refresh_persisted_rates();
+    // Refresh bracketed by cache purges (wave 50 audit M1):
+    // a persisted rate is part of the identity a cached
+    // answer was produced under (`sort:price` ordering,
+    // `max_price` eligibility), so — like every other
+    // identity change — no pre-rate answer may replay under
+    // the new rate and no mid-refresh put may survive it.
+    purge_around_publish(|| state.cache.purge(), || state.refresh_persisted_rates());
     tracing::info!(model = %model, "persisted rate set");
     let mut body = json!({
         "model": model,
@@ -9141,7 +9193,11 @@ pub async fn api_rate_delete(
     let _mutation = state.admin_mutations.lock().await;
     match state.backend.delete_rate(&model).await {
         Ok(true) => {
-            state.refresh_persisted_rates();
+            // Bracketed purge like rate creation (wave 50
+            // audit M1): removing a rate changes the
+            // sort:price / max_price identity cached answers
+            // were produced under.
+            purge_around_publish(|| state.cache.purge(), || state.refresh_persisted_rates());
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => not_found_error(format!("no persisted rate for `{model}`")),
@@ -11131,6 +11187,55 @@ mod panic_guard_tests {
             false
         ));
         assert!(!model_list_skips_cache(&state, &None, true, false));
+    }
+
+    #[tokio::test]
+    async fn wave50_plain_model_trim_and_single_member_auto_fallback_cache_skip() {
+        // L1: a plain whitespace `model` with no list routes
+        // trimmed — the body itself normalizes, so cache key,
+        // translators, and upstream all see the trimmed id
+        // (before, only the requested string was trimmed and
+        // the untrimmed body routed).
+        let mut body = json!({"model": " a/m ", "messages": []});
+        let (requested, list) = parse_model_list_ingress(&body).unwrap();
+        assert_eq!(requested, "a/m");
+        assert!(list.is_none());
+        apply_model_list_ingress(&mut body, &list);
+        assert_eq!(body["model"], "a/m", "plain model normalized in body");
+
+        // M2: a generated auto fallback skips the cache
+        // regardless of member count — a single-member
+        // generated combo can regenerate to a different
+        // member with no identity purge. A single-member
+        // latency-ordered file/runtime combo still caches:
+        // one member has no order to reorder.
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "auto/fast",
+                vec!["a/x".into()],
+            ));
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new("chain", vec!["a/x".into()]));
+        let list = |entries: &[&str]| {
+            vibe_router_core::ModelList::parse_body_field(&json!({"models": entries})).unwrap()
+        };
+        assert!(
+            model_list_skips_cache(&state, &list(&["b/y", "auto/fast"]), false, false),
+            "single-member generated fallback skips cache"
+        );
+        assert!(
+            model_list_skips_cache(&state, &list(&["b/y", "auto"]), false, false),
+            "generated fallback skips cache regardless of members"
+        );
+        assert!(
+            !model_list_skips_cache(&state, &list(&["b/y", "chain"]), true, false),
+            "single-member latency combo has no order to lose"
+        );
     }
 
     /// Regression (wave 38 audit): the cache generation was

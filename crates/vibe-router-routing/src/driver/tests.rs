@@ -7153,3 +7153,280 @@ async fn wave49_terminal_wait_is_earliest_stated_across_failures() {
         );
     }
 }
+
+#[tokio::test]
+async fn wave50_count_tokens_head_partitions_and_full_require_parameters() {
+    use super::CountTokensOutcome;
+    // Helper: count head candidate for a two-member chain.
+    async fn head(
+        registry: MapRegistry,
+        body: serde_json::Value,
+        pref: Option<vibe_router_core::ProviderPreference>,
+    ) -> Result<String, vibe_router_core::RouterError> {
+        let r = Router::new(
+            Arc::new(registry),
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+            quick_policy(),
+        );
+        match r
+            .count_tokens(
+                body,
+                None,
+                vibe_router_core::DataPolicyRequirement::default(),
+                true,
+                pref,
+                None,
+            )
+            .await?
+        {
+            CountTokensOutcome::Counted { candidate, .. } => Ok(candidate),
+            other => panic!("expected counted, got {other:?}"),
+        }
+    }
+    fn chain() -> HashMap<String, Vec<String>> {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/y".to_string()],
+        );
+        chains
+    }
+    fn require_pref() -> Option<vibe_router_core::ProviderPreference> {
+        vibe_router_core::ProviderPreference::parse_body_field(
+            &serde_json::json!({"provider": {"require_parameters": true}}),
+        )
+        .unwrap()
+    }
+
+    // Capability partition (no require_parameters): a stated
+    // tool-incapable head is demoted behind the capable
+    // candidate, exactly as the generating walk demotes it.
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let candidate = head(
+        MapRegistry::new(chain()).with_metadata(metadata),
+        serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(candidate, "b/y", "capability partition binds count head");
+
+    // Context partition: a stated window below the estimate
+    // (input + max_tokens reserve) is demoted behind a fit.
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 10u32);
+    contexts.insert("b/y".to_string(), 200_000u32);
+    let candidate = head(
+        MapRegistry::new(chain()).with_contexts(contexts),
+        serde_json::json!({
+            "model": "chain",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "hello there, a longer prompt"}],
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(candidate, "b/y", "context partition binds count head");
+
+    // Full require_parameters — effort: the Anthropic
+    // spelling (`output_config.effort`) and the canonical
+    // spelling both exclude a stated subset without it.
+    for effort_body in [
+        serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {"effort": "high"},
+        }),
+        serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hello"}],
+            "reasoning_effort": "high",
+        }),
+    ] {
+        let mut efforts = HashMap::new();
+        efforts.insert("a/x".to_string(), Some(vec!["low".to_string()]));
+        efforts.insert(
+            "b/y".to_string(),
+            Some(vec!["low".to_string(), "high".to_string()]),
+        );
+        let candidate = head(
+            MapRegistry::new(chain()).with_efforts(efforts),
+            effort_body,
+            require_pref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidate, "b/y", "require_parameters effort binds count");
+    }
+
+    // Full require_parameters — context: excluded, not merely
+    // demoted; every candidate too small is a loud 400.
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 10u32);
+    contexts.insert("b/y".to_string(), 10u32);
+    let err = head(
+        MapRegistry::new(chain()).with_contexts(contexts),
+        serde_json::json!({
+            "model": "chain",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "hello there, a longer prompt"}],
+        }),
+        require_pref(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status(), 400, "{}", err.message());
+    assert!(err.message().contains("context 2"), "{}", err.message());
+
+    // Full require_parameters — response_format: json_object
+    // toward an Anthropic-format head is inexpressible; the
+    // OpenAI-format candidate serves the count head. The
+    // Anthropic spelling (`output_config.format` json_schema
+    // with a non-object schema) likewise excludes native.
+    for format_body in [
+        serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hello"}],
+            "response_format": {"type": "json_object"},
+        }),
+        serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {"format": {"type": "json_schema", "schema": "object"}},
+        }),
+    ] {
+        let mut formats = HashMap::new();
+        formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+        formats.insert("b/y".to_string(), vibe_router_core::WireFormat::OpenAi);
+        let candidate = head(
+            MapRegistry::new(chain()).with_formats(formats),
+            format_body,
+            require_pref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            candidate, "b/y",
+            "require_parameters response_format binds count"
+        );
+    }
+
+    // Sort stays inside demotion tiers: sort:price must not
+    // re-promote a stated tool-incapable cheap head ahead of
+    // the capable candidate (the generating segment key).
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let prices = priced_map(&[("a/x", 1, 1), ("b/y", 9_000_000, 9_000_000)]);
+    let pref = vibe_router_core::ProviderPreference::parse_body_field(
+        &serde_json::json!({"provider": {"sort": "price"}}),
+    )
+    .unwrap();
+    let candidate = head(
+        MapRegistry::new(chain())
+            .with_metadata(metadata)
+            .with_prices(prices),
+        serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+        }),
+        pref,
+    )
+    .await
+    .unwrap();
+    assert_eq!(candidate, "b/y", "sort must not undo capability demotion");
+}
+
+#[tokio::test]
+async fn wave50_terminal_4xx_merges_earliest_blocked_reopen() {
+    // Wave 50 audit M4: the terminal 4xx arm advertised only
+    // its own stated wait (or none), dropping a merely-blocked
+    // candidate's earlier reopen — unlike the 429/504/503 arms.
+    for (second, expected_wait) in [
+        // No stated wait on the 404: the blocked reopen is
+        // the Retry-After.
+        (Script::Json(404, err_body("gone model")), 30),
+        // A longer stated wait on the 404: the earlier
+        // blocked reopen still wins.
+        (
+            Script::JsonRetryAfter(404, err_body("gone model"), Duration::from_secs(90)),
+            30,
+        ),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/y".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![Script::LocalCooling(Duration::from_secs(30))],
+        );
+        scripts.insert("y".to_string(), vec![second]);
+        let r = router_with(chains, scripts, quick_policy());
+        let body = serde_json::json!({"model": "chain", "messages": []});
+        let err = r.route(body).await.unwrap_err();
+        assert_eq!(err.status(), 404, "{}", err.message());
+        let retry = err
+            .retry_after_secs()
+            .expect("blocked reopen advertised on terminal 4xx");
+        assert!(
+            retry <= expected_wait && retry + 10 >= expected_wait,
+            "retry-after {retry}, expected ~{expected_wait}"
+        );
+    }
+}
+
+#[test]
+fn wave50_require_parameters_non_string_response_format_type_is_inexpressible() {
+    // Wave 50 audit L3: `response_format: {"type": 123}` read
+    // as "no type" in the mirror and silently dropped on
+    // native shapes; under require_parameters it is
+    // inexpressible there. OpenAI forwards verbatim (the
+    // upstream judges it) and unknown format states nothing.
+    use super::response_format_inexpressible;
+    use vibe_router_core::WireFormat;
+    for type_value in [
+        serde_json::json!(123),
+        serde_json::json!(null),
+        serde_json::json!(true),
+        serde_json::json!({"kind": "json_object"}),
+    ] {
+        let body = serde_json::json!({"response_format": {"type": type_value}});
+        for format in [
+            WireFormat::Anthropic,
+            WireFormat::Gemini,
+            WireFormat::Ollama,
+        ] {
+            assert!(
+                response_format_inexpressible(&body, Some(format)),
+                "{format:?} cannot express non-string type {type_value}"
+            );
+        }
+        assert!(!response_format_inexpressible(
+            &body,
+            Some(WireFormat::OpenAi)
+        ));
+        assert!(!response_format_inexpressible(&body, None));
+    }
+    // A missing type on an object stays the documented no-op.
+    let body = serde_json::json!({"response_format": {}});
+    for format in [
+        WireFormat::Anthropic,
+        WireFormat::Gemini,
+        WireFormat::Ollama,
+    ] {
+        assert!(!response_format_inexpressible(&body, Some(format)));
+    }
+}

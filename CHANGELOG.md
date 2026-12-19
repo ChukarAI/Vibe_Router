@@ -6,6 +6,35 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 50 audit fixes** (batch A). Setting or deleting a
+  persisted rate (`POST`/`DELETE /api/rates`) now purges the
+  prompt cache bracketed around the rate refresh, like every
+  other identity change: a rate is part of the `sort:price` /
+  `max_price` identity a cached answer was produced under,
+  and the pre-rate answer replayed. A `models[]` request
+  skips the prompt cache for a generated auto-combo fallback
+  regardless of member count (a single-member generated
+  combo can regenerate to a different member unseen by the
+  cache key). `count_tokens` selection mirrors the
+  generating walk's head-shaping stages: the full
+  `require_parameters` checks (tools, vision, effort —
+  including the Anthropic `thinking` / `output_config.effort`
+  spellings — `response_format` / `output_config.format`
+  expressibility, and stated context), then the capability
+  and context demotion partitions, with `provider.sort`
+  ordering only inside demotion tiers. The terminal 4xx
+  verdict merges a merely-blocked candidate's earlier reopen
+  into `Retry-After`, like the 429/504/503 arms. A plain
+  whitespace `model` with no list normalizes to the trimmed
+  id in the body itself. Multipart transcription parts named
+  `models` or `provider` are a loud `400` naming the part —
+  router routing fields have no multipart spelling and are
+  never forwarded for an upstream to reinterpret (nor
+  silently stripped), consistent with the JSON surfaces. A
+  non-string `response_format.type` is inexpressible on
+  native (Anthropic/Gemini/Ollama) shapes under
+  `require_parameters` instead of silently dropping.
+
 - **`provider.data_collection` / `zdr` / `quantizations`**
   (wave 49 batch B). The OpenRouter compat fields join the
   provider-preference subset on chat, Anthropic, Responses,

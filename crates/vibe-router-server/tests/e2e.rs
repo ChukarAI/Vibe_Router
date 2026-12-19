@@ -15129,3 +15129,136 @@ async fn client_model_list_opt_in_and_surfaces_e2e() {
     assert_eq!(status, 200, "{v}");
     assert!(v["input_tokens"].as_u64().is_some(), "{v}");
 }
+
+#[tokio::test]
+async fn wave50_rate_set_and_delete_purge_prompt_cache_e2e() {
+    // Wave 50 audit M1: a persisted rate changes the
+    // sort:price / max_price identity a cached answer was
+    // produced under, but set/delete refreshed the rates
+    // without purging — the next identical request replayed
+    // the pre-rate answer. Both mutations purge (bracketed
+    // like every other identity change).
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = cached_cfg(&mock.url(), &mock.url());
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "rate me"}]
+    });
+    let ask = |c: reqwest::Client, base: String, payload: serde_json::Value| async move {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.headers()
+            .get("x-vr-cache")
+            .map(|h| h.to_str().unwrap().to_string())
+    };
+
+    assert_eq!(
+        ask(c.clone(), base.clone(), payload.clone())
+            .await
+            .as_deref(),
+        Some("MISS")
+    );
+    assert_eq!(
+        ask(c.clone(), base.clone(), payload.clone())
+            .await
+            .as_deref(),
+        Some("HIT"),
+        "second identical call hits"
+    );
+
+    // Setting a rate purges: the identical request misses.
+    let resp = c
+        .post(format!("{base}/api/rates"))
+        .json(
+            &serde_json::json!({"model": "good/m", "prompt_micros": 100, "completion_micros": 200}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        ask(c.clone(), base.clone(), payload.clone())
+            .await
+            .as_deref(),
+        Some("MISS"),
+        "rate set must purge the prompt cache"
+    );
+    assert_eq!(
+        ask(c.clone(), base.clone(), payload.clone())
+            .await
+            .as_deref(),
+        Some("HIT"),
+        "cache rewarms after the purge"
+    );
+
+    // Deleting the rate purges the same way.
+    let resp = c
+        .delete(format!("{base}/api/rates/good/m"))
+        .header("X-Vibe-Admin", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        ask(c.clone(), base.clone(), payload.clone())
+            .await
+            .as_deref(),
+        Some("MISS"),
+        "rate delete must purge the prompt cache"
+    );
+}
+
+#[tokio::test]
+async fn wave50_multipart_models_and_provider_parts_are_loud_400_e2e() {
+    // Wave 50 audit L2: multipart form parts named `models`
+    // or `provider` forwarded verbatim to the upstream,
+    // where they could be read as a fallback list / provider
+    // preference the router never enforced. Like the JSON
+    // surfaces (a list while the opt-in is off, an unsupported
+    // provider key), they are a loud 400 — never forwarded,
+    // never silently stripped.
+    let mock = MockUpstream::json(200, "OK", r#"{"text":"hello"}"#).await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    for (name, value) in [
+        ("models", "[\"stt/m\",\"other/m\"]"),
+        ("provider", "{\"only\":[\"other\"]}"),
+    ] {
+        let boundary = "----wave50-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nBYTES\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n\
+             --{boundary}--\r\n"
+        );
+        let resp = client()
+            .post(format!("{base}/v1/audio/transcriptions"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "multipart `{name}` part rejected");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(name), "400 names the part `{name}`: {v}");
+    }
+    assert_eq!(mock.request_count(), 0, "nothing reached upstream");
+}

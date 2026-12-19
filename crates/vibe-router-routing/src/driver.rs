@@ -960,13 +960,25 @@ where
     /// it and `order` picks the head — never silently
     /// stripped (wave 46 audit). Unknown `only`/`order`
     /// slugs and an empty remainder are loud 400s. `sort`
-    /// (wave 47) orders within each explicit order-rank
-    /// segment before the head is picked, and
-    /// `require_parameters` excludes a candidate stated
-    /// incapable of the body's tools/image content (the
-    /// parameters a count body carries); an empty remainder
-    /// under `require_parameters` is a loud 400, not a silent
-    /// local estimate. A `models[]` list (wave 48, operator
+    /// (wave 47) orders within each (demotion-tier, explicit
+    /// order-rank, list-entry-rank) segment before the head
+    /// is picked. Selection then mirrors the generating
+    /// walk's head-shaping stages (wave 50 audit: it diverged
+    /// here): `require_parameters` excludes a candidate
+    /// stated incapable of any judged parameter — tools,
+    /// image content, explicit effort (the Anthropic
+    /// `thinking` / `output_config.effort` spellings, mapped
+    /// as the translator maps them, beside the canonical
+    /// spelling), `response_format` expressibility (beside
+    /// `output_config.format`), and stated context vs the
+    /// estimate — and an empty remainder under
+    /// `require_parameters` is a loud 400, not a silent local
+    /// estimate. Without it, the capability and context
+    /// partitions still demote stated-incapable /
+    /// stated-too-small candidates behind capable / fitting
+    /// ones (all-incapable / all-too-small keeps the original
+    /// order), so the count head is the generating head. A
+    /// `models[]` list (wave 48, operator
     /// opt-in) concatenates each entry's chain exactly as
     /// the generating walk does, so the selected head is the
     /// candidate a generating request would try first.
@@ -1044,38 +1056,123 @@ where
                 .map_err(RouterError::BadRequest)?,
             None => eligible,
         };
+        // Head-shaping stages, in the generating walk's
+        // order (wave 50 audit M3): require-parameters
+        // exclusion, capability partition, context
+        // partition, then sort inside demotion tiers. The
+        // count head must be the candidate a generating
+        // request would try first — a native count sends
+        // the prompt to that candidate.
+        let needs_tools = request_needs_tools(&body);
+        let has_image = request_has_image(&body);
         if let Some(pref) = &provider_pref {
             if pref.require_parameters == Some(true) {
-                let needs_tools = request_needs_tools(&body);
-                let has_image = request_has_image(&body);
+                let effort = count_explicit_effort(&body);
+                let needed = estimated_request_tokens(&body);
+                // (tools, vision, effort, response_format, context)
                 let total = eligible.len();
-                let mut counts = [0usize; 2];
+                let mut counts = [0usize; 5];
                 eligible.retain(|cand| {
-                    let tools = needs_tools && cand.supports_tools == Some(false);
-                    let vision = has_image && cand.supports_vision == Some(false);
-                    counts[0] += usize::from(tools);
-                    counts[1] += usize::from(vision);
-                    !(tools || vision)
+                    let mut reasons = [false; 5];
+                    reasons[0] = needs_tools && cand.supports_tools == Some(false);
+                    reasons[1] = has_image && cand.supports_vision == Some(false);
+                    reasons[2] = effort.as_ref().is_some_and(|effort| {
+                        cand.effort_levels
+                            .as_ref()
+                            .is_some_and(|levels| !levels.iter().any(|level| level == effort))
+                    });
+                    reasons[3] = count_response_format_inexpressible(
+                        &body,
+                        self.registry.candidate_format(cand),
+                    );
+                    reasons[4] = cand
+                        .context_length
+                        .is_some_and(|window| u64::from(window) < needed);
+                    if reasons.iter().any(|r| *r) {
+                        for (count, reason) in counts.iter_mut().zip(reasons) {
+                            *count += usize::from(reason);
+                        }
+                        false
+                    } else {
+                        true
+                    }
                 });
                 if eligible.is_empty() && total > 0 {
                     return Err(RouterError::BadRequest(format!(
-                        "`provider.require_parameters` excludes every eligible                          candidate: {total} excluded by stated metadata (tools {},                          vision {}); unknown metadata is kept, so declare the                          capability on a candidate that can honor the request, or                          drop `require_parameters`",
-                        counts[0], counts[1],
+                        "`provider.require_parameters` excludes every eligible candidate: \
+                         {total} excluded by stated metadata (tools {}, vision {}, \
+                         reasoning_effort {}, response_format {}, context {}); unknown \
+                         metadata is kept, so declare the capability/effort levels on a \
+                         candidate that can honor the request, or drop \
+                         `require_parameters`",
+                        counts[0], counts[1], counts[2], counts[3], counts[4],
                     )));
                 }
             }
+        }
+        // Capability partition: stated-incapable candidates
+        // demote behind capable ones (all-incapable keeps
+        // the original order), as in the generating walk.
+        let mut capability_demoted_active = false;
+        if needs_tools || has_image {
+            let incapable = |c: &Candidate| {
+                (needs_tools && c.supports_tools == Some(false))
+                    || (has_image && c.supports_vision == Some(false))
+            };
+            let (capable, demoted): (Vec<Candidate>, Vec<Candidate>) =
+                eligible.into_iter().partition(|c| !incapable(c));
+            if capable.is_empty() {
+                eligible = demoted;
+            } else {
+                capability_demoted_active = !demoted.is_empty();
+                eligible = capable.into_iter().chain(demoted).collect();
+            }
+        }
+        // Context partition: stated-too-small candidates
+        // demote behind fitting ones (all-too-small keeps
+        // the original order), as in the generating walk.
+        let mut context_needed: Option<u64> = None;
+        {
+            let needed = estimated_request_tokens(&body);
+            let too_small = |c: &Candidate| {
+                c.context_length
+                    .is_some_and(|window| u64::from(window) < needed)
+            };
+            if eligible.iter().any(&too_small) {
+                let (fits, demoted): (Vec<Candidate>, Vec<Candidate>) =
+                    eligible.into_iter().partition(|c| !too_small(c));
+                if fits.is_empty() {
+                    eligible = demoted;
+                } else {
+                    context_needed = Some(needed);
+                    eligible = fits.into_iter().chain(demoted).collect();
+                }
+            }
+        }
+        if let Some(pref) = &provider_pref {
             if let Some(sort) = pref.sort {
                 if eligible.len() > 1 {
-                    // Sort within (explicit order-rank,
-                    // models[] entry-rank) segments, as in
-                    // the generating walk (wave 49 audit: the
-                    // entry rank was discarded here, so sort
-                    // pulled a later list entry ahead of the
-                    // primary and the count head diverged
-                    // from the generating head).
-                    let order_rank = |c: &Candidate| -> (usize, usize) {
+                    // Sort within (demotion-tier, explicit
+                    // order-rank, models[] entry-rank)
+                    // segments, as in the generating walk
+                    // (wave 49 audit: the entry rank was
+                    // discarded here; wave 50: the demotion
+                    // tier was too, so sort re-promoted a
+                    // demoted candidate to the count head).
+                    let tier_rank = |c: &Candidate| -> u8 {
+                        let too_small = context_needed.is_some_and(|needed| {
+                            c.context_length
+                                .is_some_and(|window| u64::from(window) < needed)
+                        });
+                        let incapable = capability_demoted_active
+                            && ((needs_tools && c.supports_tools == Some(false))
+                                || (has_image && c.supports_vision == Some(false)));
+                        u8::from(too_small) * 2 + u8::from(incapable)
+                    };
+                    let order_rank = |c: &Candidate| -> (u8, usize, usize) {
                         let slug = c.model.split('/').next().unwrap_or(&c.model);
                         (
+                            tier_rank(c),
                             pref.order
                                 .iter()
                                 .position(|s| s == slug)
@@ -1085,7 +1182,7 @@ where
                     };
                     let mut ordered: Vec<Candidate> = Vec::with_capacity(eligible.len());
                     let mut segment: Vec<Candidate> = Vec::new();
-                    let mut segment_rank: Option<(usize, usize)> = None;
+                    let mut segment_rank: Option<(u8, usize, usize)> = None;
                     for cand in eligible {
                         let rank = order_rank(&cand);
                         if segment_rank.is_some_and(|r| r != rank) {
@@ -3133,7 +3230,17 @@ where
                     400..=428 | 430..=499 => RouterError::Upstream {
                         status: best.status,
                         message: best.detail,
-                        retry_after_secs: best.retry_after.map(secs_until),
+                        // Wave 50 audit M4: merge the earliest
+                        // blocked reopen like the 429/504/503
+                        // arms — a merely-blocked candidate
+                        // reopening sooner is the honest
+                        // earliest retry, not this arm's own
+                        // stated wait alone (or none).
+                        retry_after_secs: [best.retry_after, earliest_blocked]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .map(secs_until),
                     },
                     // Propagate a chain-wide timeout as 504 — masking
                     // it as 503 would hide "the upstream never
@@ -4208,6 +4315,22 @@ fn response_format_inexpressible(
     let Some(format_value) = body.get("response_format").filter(|v| !v.is_null()) else {
         return false;
     };
+    // Wave 50 audit L3: a present but non-string `type`
+    // (123, null, an object) read as "no type" here and
+    // silently dropped on native shapes, whose converters
+    // likewise match only string types. Under
+    // `require_parameters` it is inexpressible there; a
+    // *missing* type on an object stays the documented
+    // no-op, and OpenAI forwards verbatim for the upstream
+    // to judge.
+    if format_value.get("type").is_some_and(|t| !t.is_string())
+        && matches!(
+            format,
+            Some(WireFormat::Anthropic | WireFormat::Gemini | WireFormat::Ollama)
+        )
+    {
+        return true;
+    }
     let kind = format_value.get("type").and_then(serde_json::Value::as_str);
     let has_schema_object = format_value
         .get("json_schema")
@@ -4228,6 +4351,92 @@ fn response_format_inexpressible(
         },
         Some(WireFormat::OpenAi) | None => false,
     }
+}
+
+/// The explicit effort a `count_tokens` body carries, in
+/// the spellings a generating Anthropic request would map
+/// to canonical `reasoning_effort` (wave 50 audit M3):
+/// `thinking` enabled+budget maps by budget band, disabled
+/// is explicit none (no effort to judge, and
+/// `output_config.effort` does not override it), adaptive
+/// defaults to high with `output_config.effort` winning,
+/// and otherwise `output_config.effort` (known levels only,
+/// `max` canonicalized to `xhigh`) wins over the canonical
+/// `reasoning_effort` / `reasoning.effort` spelling. This
+/// mirrors the Anthropic translator's mapping; the routing
+/// crate cannot depend on the translate crate (downward
+/// deps), so the bands are restated here.
+fn count_explicit_effort(body: &serde_json::Value) -> Option<String> {
+    let output_effort = || -> Option<String> {
+        let effort = body
+            .get("output_config")
+            .and_then(|c| c.get("effort"))
+            .and_then(serde_json::Value::as_str)?;
+        match effort.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "low" | "medium" | "high" | "xhigh" => {
+                Some(effort.trim().to_ascii_lowercase())
+            }
+            "max" => Some("xhigh".to_string()),
+            _ => None,
+        }
+    };
+    if let Some(thinking) = body.get("thinking").filter(|v| !v.is_null()) {
+        match thinking.get("type").and_then(serde_json::Value::as_str) {
+            Some("disabled") => return None,
+            Some("enabled") => {
+                if let Some(budget) = thinking
+                    .get("budget_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    return Some(
+                        match budget {
+                            0..=1024 => "minimal",
+                            1025..=4096 => "low",
+                            4097..=8192 => "medium",
+                            8193..=16384 => "high",
+                            _ => "xhigh",
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            Some("adaptive") => {
+                return Some(output_effort().unwrap_or_else(|| "high".to_string()));
+            }
+            _ => {}
+        }
+    }
+    output_effort().or_else(|| explicit_effort(body))
+}
+
+/// `response_format` expressibility for a `count_tokens`
+/// body (wave 50 audit M3): the canonical field judged as
+/// in the generating walk, beside the Anthropic spelling
+/// `output_config.format` — which the translator maps to
+/// canonical `response_format: json_schema` only when a
+/// schema is present, so exactly that mapping is judged
+/// here (native shapes need a schema object; OpenAI
+/// forwards the mapped field verbatim).
+fn count_response_format_inexpressible(
+    body: &serde_json::Value,
+    format: Option<vibe_router_core::WireFormat>,
+) -> bool {
+    use vibe_router_core::WireFormat;
+    if let Some(format_config) = body.get("output_config").and_then(|c| c.get("format")) {
+        if format_config
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            == Some("json_schema")
+        {
+            if let Some(schema) = format_config.get("schema") {
+                return matches!(
+                    format,
+                    Some(WireFormat::Anthropic | WireFormat::Gemini | WireFormat::Ollama)
+                ) && !schema.is_object();
+            }
+        }
+    }
+    response_format_inexpressible(body, format)
 }
 
 fn request_needs_tools(body: &serde_json::Value) -> bool {
