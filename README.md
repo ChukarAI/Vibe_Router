@@ -302,8 +302,8 @@ the combo failed over), alongside `x-vibe-router-cache:` and
 
 ## Key Features
 
-- **Single Lightweight Binary**: One executable, 12.88 MB (12.28 MiB; 12,881,528 bytes) stripped on x86_64 Linux as measured on the current release build (wave 46 batch B, 2026-12-19) (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
-- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 13.81 MiB, median 13.48 MiB, range 7.6–20.6 MiB across 1500 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T18:00Z, spanning redeploys, with `GET /v1/assignment` answering 200 on 1500/1500 of those live rows (12 further rows sampled no process, pid 0 / assignment 000); measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
+- **Single Lightweight Binary**: One executable, 12.94 MB (12.34 MiB; 12,938,328 bytes) stripped on x86_64 Linux as measured on the current release build (wave 47 batch B, 2026-12-19) (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 13.76 MiB, median 13.46 MiB, range 7.6–20.6 MiB across 1566 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T19:11Z, spanning redeploys, with `GET /v1/assignment` answering 200 on 1566/1566 of those live rows (13 further rows sampled no process, pid 0 / assignment 000); measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~14 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with a periodic atomic flush back to disk (temp snapshot fsynced, then renamed over the database), providing zero flash wear on USB drives. Run only one portable process per database file: if the file changes under a running portable process (a second portable process, or a direct CLI write while it runs), its next flush refuses to overwrite that state instead of clobbering it — stop the other process and restart portable mode to re-hydrate.
@@ -821,7 +821,11 @@ values — unknown keys, non-numeric, negative, non-finite,
 or absurdly huge figures — are a loud `400` naming the
 problem, never silently ignored. `provider.max_price` is
 stripped before any upstream send (the router enforces it
-itself); other `provider` keys pass through untouched.
+itself), as are the other routing keys
+(`order`/`only`/`ignore`/`allow_fallbacks`/`sort`/
+`require_parameters` — see Provider Preference above);
+any other `provider.*` key is a loud `400`, never passed
+through or silently dropped.
 
 Semantics are fail-closed, like the daily-budget gate:
 

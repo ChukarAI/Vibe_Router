@@ -40,7 +40,12 @@ such change is called out below.
   parameters. Applies on chat/Anthropic/Responses/side
   endpoints and `count_tokens`; sort and
   `require_parameters` ride the canonical preference marker
-  in the prompt-cache key.
+  in the prompt-cache key. Numbers (wave 47, batches A–C):
+  binary 12,938,328 bytes, 1749 tests (1747 pass / 1 sandbox
+  UDP fail / 1 timing flake under load), 47 waves, sampler
+  1566 live samples (mean RSS 13.76 MiB, median 13.46 MiB,
+  assignment 200 on 1566/1566), live catalog 56 entries /
+  tier 18 / latency 39.
 
 - **Effort-leakage audit** (wave 47 batch A). Effort coercion
   against a model's declared `effort_levels` now covers every
