@@ -518,6 +518,14 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
             if supports_vision == Some(true) && !caps.contains(&Capability::Vision) {
                 caps.push(Capability::Vision);
             }
+            // Wave 44 audit B6: explicit false strips a
+            // contradicted positive at ingest.
+            if supports_tools == Some(false) {
+                caps.retain(|c| *c != Capability::Tools);
+            }
+            if supports_vision == Some(false) {
+                caps.retain(|c| *c != Capability::Vision);
+            }
             caps
         },
         effort_levels: entry.get("effort_levels").and_then(|v| {

@@ -5240,3 +5240,318 @@ async fn price_ceiling_judges_persisted_operator_rate() {
         ["skipped_price_ceiling", "skipped_price_ceiling", "served"]
     );
 }
+
+// -- wave 44 audit regressions ----------------------------------------------
+
+#[tokio::test]
+async fn affinity_pin_context_overflow_keeps_pin() {
+    // Wave 44 audit B1: the pin overflowed for THIS request's
+    // size; it is healthy for smaller ones. Both the
+    // failover-to-larger path and the terminal path must
+    // report the pin blocked (kept), never contacted-failed
+    // (overwritten by whoever served).
+    let store = affinity_store_with(Some("a/x"));
+    let (r, _upstream) = overflow_router(
+        &["a/x", "b/y"],
+        &[("a/x", 8_000), ("b/y", 128_000)],
+        vec![
+            (
+                "x",
+                Script::Json(400, err_body("prompt is too long: 9000 > 8000")),
+            ),
+            ("y", Script::Json(200, ok_body("y"))),
+        ],
+        quick_policy(),
+    );
+    let r = r.with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.candidate.model, "b/y");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked,
+        "overflowed pin is blocked for this size, not failed"
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x"),
+        "pin kept for smaller requests"
+    );
+
+    // Terminal path: no larger window remains.
+    let store = affinity_store_with(Some("a/x"));
+    let (r, _upstream) = overflow_router(
+        &["a/x", "b/y"],
+        &[("a/x", 128_000), ("b/y", 8_000)],
+        vec![
+            (
+                "x",
+                Script::Json(400, err_body("prompt is too long: 200000 > 128000")),
+            ),
+            ("y", Script::Json(200, ok_body("y"))),
+        ],
+        quick_policy(),
+    );
+    let r = r.with_affinity_store(store.clone());
+    let mut explain = None;
+    let err = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked,
+        "terminal overflow also keeps the pin"
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x")
+    );
+}
+
+#[tokio::test]
+async fn context_overflow_blocked_larger_waits_or_reports_blocked() {
+    // Wave 44 audit B2: a larger window blocked ahead of the
+    // overflowing candidate was forgotten at the terminal —
+    // the contacted overflow suppressed the wait pass and
+    // the 400 masked a candidate that could serve on reopen.
+    // Short block: bounded wait, then it serves.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_millis(120),
+        Duration::from_secs(60),
+    ));
+    health.record("b/y", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["b/y".to_string(), "a/x".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("b/y".to_string(), 128_000u32);
+    contexts.insert("a/x".to_string(), 8_000u32);
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("prompt is too long: 9000 tokens > 8000 maximum"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        health,
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let routed = r.route(chain_body()).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "b/y",
+        "blocked larger window serves after the bounded wait"
+    );
+
+    // Long block beyond max_blocked_wait: blocked verdict
+    // with Retry-After, not the terminal overflow 400.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("b/y", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["b/y".to_string(), "a/x".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("b/y".to_string(), 128_000u32);
+    contexts.insert("a/x".to_string(), 8_000u32);
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("prompt is too long: 9000 tokens > 8000 maximum"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = Router::new(
+        registry,
+        health,
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let err = r.route(chain_body()).await.unwrap_err();
+    assert_eq!(
+        err.status(),
+        503,
+        "blocked verdict, not overflow 400: {err:?}"
+    );
+    assert!(
+        err.retry_after_secs().is_some_and(|secs| secs > 0),
+        "Retry-After to the larger window's reopen"
+    );
+}
+
+#[tokio::test]
+async fn context_overflow_preserves_auto_ladder_order() {
+    // Wave 44 audit B3: the overflow tail reorder sorted by
+    // window size, breaking the auto ladders' price/billing
+    // order (a fast/expensive 128k ahead of the cheaper 16k
+    // that already fits). Ladder order stands within the
+    // larger-window tier.
+    for ladder in ["auto", "auto/cheap", "auto/tiered"] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            ladder.to_string(),
+            vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+        );
+        let mut contexts = HashMap::new();
+        contexts.insert("a/x".to_string(), 8_000u32);
+        contexts.insert("b/y".to_string(), 16_000u32);
+        contexts.insert("c/z".to_string(), 128_000u32);
+        let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![Script::Json(
+                400,
+                err_body("prompt is too long: 9000 tokens > 8000 maximum"),
+            )],
+        );
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            Arc::new(ScriptedUpstream::new(scripts)),
+            quick_policy(),
+        );
+        let body = serde_json::json!({"model": ladder, "messages": []});
+        let routed = r.route(body).await.unwrap();
+        assert_eq!(
+            routed.candidate.model, "b/y",
+            "{ladder}: next ladder member that fits serves, not the largest window"
+        );
+    }
+}
+
+#[tokio::test]
+async fn context_estimate_counts_nested_input_audio_by_allowance() {
+    // Wave 44 audit B6: canonical input_audio nests the
+    // base64 under `input_audio.data` — the allowance only
+    // matched a direct `data` sibling, so audio payloads
+    // counted at bytes/3 and demoted stated windows.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 8_000u32);
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "transcribe this"},
+            {"type": "input_audio", "input_audio": {
+                "data": "A".repeat(90_000), "format": "wav"}},
+        ]}],
+    });
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "a/x",
+        "stated 8k window fits the audio allowance estimate"
+    );
+}
+
+#[tokio::test]
+async fn vision_and_tool_history_detection_demotes_incapable() {
+    // Wave 44 audit B6: verbatim Anthropic `type: image`
+    // blocks and image-carrying `type: file` parts did not
+    // trigger the vision filter, and tool history without a
+    // `tools` array did not trigger the tools filter — a
+    // stated-incapable candidate burned the first attempt.
+    let run = |metadata: HashMap<String, StatedMetadata>, body: serde_json::Value| async move {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["b/y".to_string(), "a/x".to_string()],
+        );
+        let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            Arc::new(ScriptedUpstream::new(scripts)),
+            quick_policy(),
+        );
+        r.route(body).await.unwrap().candidate.model
+    };
+    let vision_false = |model: &str| {
+        let mut metadata = HashMap::new();
+        metadata.insert(model.to_string(), (None, Some(false), None));
+        metadata
+    };
+    for part in [
+        serde_json::json!({"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": "AAAA"}}),
+        serde_json::json!({"type": "image", "source": {
+            "type": "file", "file_id": "file_1"}}),
+        serde_json::json!({"type": "file", "file": {
+            "file_data": "data:image/png;base64,AAAA", "filename": "x.png"}}),
+        serde_json::json!({"type": "file", "file": {
+            "file_id": "file_1", "filename": "photo.jpg"}}),
+    ] {
+        let body = serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": [part]}],
+        });
+        assert_eq!(
+            run(vision_false("b/y"), body).await,
+            "a/x",
+            "vision-incapable candidate demoted"
+        );
+    }
+    // Tool history, no tools array declared this turn.
+    let mut metadata = HashMap::new();
+    metadata.insert("b/y".to_string(), (Some(false), None, None));
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+            {"role": "user", "content": "thanks"},
+        ],
+    });
+    assert_eq!(
+        run(metadata, body).await,
+        "a/x",
+        "tools-incapable candidate demoted on tool history"
+    );
+}

@@ -454,6 +454,23 @@ impl ModelSpec {
         })
     }
 
+    /// Strip positive capabilities contradicted by an explicit
+    /// stated `false` (wave 44 audit B6). The effective
+    /// tri-state already lets the negative win, but the
+    /// positive left in `capabilities` still advertised the
+    /// model as capable (model list, auto ordering, combo
+    /// intersection). Ingest/merge sites call this so a spec
+    /// never carries both statements; unrelated capabilities
+    /// stay.
+    pub fn strip_contradicted_capabilities(&mut self) {
+        if self.supports_tools == Some(false) {
+            self.capabilities.retain(|c| *c != Capability::Tools);
+        }
+        if self.supports_vision == Some(false) {
+            self.capabilities.retain(|c| *c != Capability::Vision);
+        }
+    }
+
     /// Effective free/paid state. A known price is the most concrete
     /// statement and therefore wins over a separate free flag if sources
     /// conflict; with no known price, only an explicit free statement is

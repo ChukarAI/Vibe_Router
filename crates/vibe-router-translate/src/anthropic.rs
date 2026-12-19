@@ -1878,8 +1878,23 @@ pub fn openai_chunk_to_anthropic_events(
         if read > 0 {
             state.reported_cache_read = sat(read);
         }
-        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-            state.reported_cache_creation = sat(v);
+        // Wave 44 audit B6: a trailing 0 must not overwrite a
+        // stated creation count (the cache-read guard above
+        // already works this way). The OpenAI spelling
+        // `prompt_tokens_details.cache_write_tokens` states
+        // the same quantity.
+        let creation = u
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(
+                u.get("prompt_tokens_details")
+                    .and_then(|d| d.get("cache_write_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+        if creation > 0 {
+            state.reported_cache_creation = sat(creation);
         }
         if let Some(v) = u.get("server_tool_use") {
             state.server_tool_use = Some(v.clone());
@@ -2153,8 +2168,11 @@ pub fn openai_chunk_to_anthropic_events(
     // block closes now, but the terminal message_delta/message_stop
     // defer until the trailing usage chunk (canonical include_usage
     // order: finish, then usage with `choices: []`, then [DONE]) —
-    // unless usage was already reported in this or an earlier chunk,
-    // in which case nothing is left to wait for.
+    // unless this finish chunk itself carried the usage. Wave 44
+    // audit B5: usage from an *earlier* chunk may be partial
+    // (some providers stream running totals), so it must not
+    // defeat the deferral; `[DONE]` / stream end still flush
+    // with the best-known figures if no trailing usage lands.
     if let Some(reason) = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
@@ -2184,7 +2202,7 @@ pub fn openai_chunk_to_anthropic_events(
         };
         flush_pending_tools(state, &mut out);
         close_open_block(state, &mut out);
-        if state.reported_input_tokens.is_some() || state.reported_output_tokens.is_some() {
+        if saw_usage {
             finish_stream(state, &mut out);
         } else {
             state.finish_pending = true;
@@ -3709,6 +3727,60 @@ mod tests {
             .position(|e| e.contains("message_delta"))
             .unwrap();
         assert!(block_stop < delta_pos, "{all:?}");
+    }
+
+    #[test]
+    fn early_partial_usage_still_defers_for_trailing_final_usage() {
+        // Wave 44 audit B5/B6: an early partial usage chunk
+        // used to satisfy the finish check, so the terminal
+        // events flushed on finish_reason with partial figures
+        // and the trailing final usage was dropped. Defer
+        // unless the finish chunk itself carried usage; a
+        // trailing cache_creation 0 must not overwrite the
+        // stated creation count either.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        all.extend(openai_chunk_to_anthropic_events(
+            &json!({
+                "choices": [{"delta": {"content": "hello"}, "finish_reason": null}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 1,
+                          "cache_creation_input_tokens": 5}
+            })
+            .to_string(),
+            &mut state,
+        ));
+        let finish = openai_chunk_to_anthropic_events(
+            &json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}).to_string(),
+            &mut state,
+        );
+        assert!(
+            !finish.iter().any(|e| e.contains("message_delta")),
+            "early partial usage must not defeat deferral: {finish:?}"
+        );
+        all.extend(finish);
+        all.extend(openai_chunk_to_anthropic_events(
+            &json!({
+                "choices": [],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7,
+                          "cache_creation_input_tokens": 0}
+            })
+            .to_string(),
+            &mut state,
+        ));
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let delta = all
+            .iter()
+            .find(|e| e.contains("message_delta"))
+            .expect("message_delta");
+        assert!(
+            delta.contains("\"output_tokens\":7"),
+            "final usage: {delta}"
+        );
+        assert!(
+            delta.contains("\"cache_creation_input_tokens\":5"),
+            "zero must not overwrite stated creation: {delta}"
+        );
+        assert!(delta.contains("\"input_tokens\":6"), "{delta}");
     }
 
     #[test]

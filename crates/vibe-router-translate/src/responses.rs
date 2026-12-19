@@ -1698,6 +1698,7 @@ pub struct ResponsesStreamState {
     prompt_tokens: u64,
     completion_tokens: u64,
     cached_tokens: u64,
+    cache_write_tokens: u64,
     reasoning_tokens: u64,
     retained_bytes: usize,
 }
@@ -1722,6 +1723,7 @@ impl ResponsesStreamState {
             prompt_tokens: 0,
             completion_tokens: 0,
             cached_tokens: 0,
+            cache_write_tokens: 0,
             reasoning_tokens: 0,
             retained_bytes: 0,
         }
@@ -1757,7 +1759,10 @@ impl ResponsesStreamState {
         responses_usage(Some(&json!({
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
-            "prompt_tokens_details": {"cached_tokens": self.cached_tokens},
+            "prompt_tokens_details": {
+                "cached_tokens": self.cached_tokens,
+                "cache_write_tokens": self.cache_write_tokens
+            },
             "completion_tokens_details": {"reasoning_tokens": self.reasoning_tokens}
         })))
     }
@@ -2505,6 +2510,25 @@ pub fn openai_chunk_to_responses_events(
         if cached > 0 {
             state.cached_tokens = cached;
         }
+        // Wave 44 audit B4: cache-write was never captured on
+        // the streaming path, so the terminal usage always
+        // reported `cache_write_tokens: 0`. Both spellings
+        // state the same quantity; a trailing 0 does not
+        // overwrite a stated count.
+        let cache_write = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cache_write_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(
+                usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+        if cache_write > 0 {
+            state.cache_write_tokens = cache_write;
+        }
         if let Some(v) = usage
             .get("completion_tokens_details")
             .and_then(|d| d.get("reasoning_tokens"))
@@ -2617,7 +2641,11 @@ pub fn openai_chunk_to_responses_events(
             &[ItemKind::Reasoning, ItemKind::Message, ItemKind::Tool],
             item_status,
         );
-        if state.usage_reported {
+        // Wave 44 audit B5: only usage carried by this finish
+        // chunk itself is final; an earlier partial usage
+        // chunk must not defeat the trailing-usage deferral
+        // (`[DONE]` / stream end flush with best-known).
+        if saw_usage {
             state.finish_terminal(&mut out);
         } else {
             state.finish_pending = true;
@@ -3493,6 +3521,66 @@ mod tests {
         );
         // No usage reported: honest zeros in the terminal.
         assert_eq!(terminal["response"]["usage"]["total_tokens"], 0);
+    }
+
+    #[test]
+    fn stream_early_partial_usage_defers_and_cache_write_carries() {
+        // Wave 44 audit B4/B5: streaming cache_write_tokens
+        // was always 0 (never captured), and an early partial
+        // usage chunk defeated the trailing-usage deferral,
+        // so the terminal carried partial figures.
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi", "stream": true}));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        frames.extend(openai_chunk_to_responses_events(
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}],"usage":{"prompt_tokens":11,"completion_tokens":1}}"#,
+            &mut state,
+        ));
+        let finish = openai_chunk_to_responses_events(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            &mut state,
+        );
+        assert!(
+            !event_types(&finish)
+                .iter()
+                .any(|t| t == "response.completed"),
+            "early partial usage must not defeat deferral: {finish:?}"
+        );
+        frames.extend(finish);
+        frames.extend(openai_chunk_to_responses_events(
+            r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":5}}}"#,
+            &mut state,
+        ));
+        frames.extend(openai_chunk_to_responses_events("[DONE]", &mut state));
+        let events = parse_events(&frames);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        let usage = &terminal["response"]["usage"];
+        assert_eq!(usage["input_tokens"], 11, "{usage}");
+        assert_eq!(usage["output_tokens"], 7, "final usage: {usage}");
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 3, "{usage}");
+        assert_eq!(
+            usage["input_tokens_details"]["cache_write_tokens"], 5,
+            "cache write carried through the stream: {usage}"
+        );
+
+        // The Anthropic spelling of cache-write carries too.
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi", "stream": true}));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"cache_creation_input_tokens":4}}"#,
+            "[DONE]",
+        ] {
+            frames.extend(openai_chunk_to_responses_events(chunk, &mut state));
+        }
+        let events = parse_events(&frames);
+        assert_eq!(
+            events.last().unwrap()["response"]["usage"]["input_tokens_details"]
+                ["cache_write_tokens"],
+            4
+        );
     }
 
     #[test]

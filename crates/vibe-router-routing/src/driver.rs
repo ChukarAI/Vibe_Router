@@ -400,6 +400,10 @@ struct TerminalFailure {
     budget: bool,
     /// Anthropic-format refusal (see `AttemptFailure`).
     format_mismatch: bool,
+    /// Context-overflow refusal (see `AttemptFailure`): at the
+    /// terminal verdict a still-blocked larger/unknown window
+    /// outranks this 400 (wave 44 audit B2).
+    context_overflow: bool,
 }
 
 /// How informative a terminal status is, most first: 429 (the
@@ -1802,6 +1806,16 @@ where
         // demotion.
         let mut overflow_demoted: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // Wave 44 audit B2: per-candidate blocked records
+        // (rate-limited?, reopen) kept across passes, so a
+        // context overflow can tell whether a *larger or
+        // unknown* window is merely blocked — that candidate
+        // may serve once it reopens, so the walk waits
+        // (bounded) or reports the block with Retry-After
+        // instead of terminal-400ing on the overflow.
+        let mut blocked_records: std::collections::HashMap<String, (bool, Instant)> =
+            std::collections::HashMap::new();
+        let mut overflow_seen = false;
 
         // Bounded wait passes: staggered reopens may need more
         // than one wait (the earliest reopen can move, or a
@@ -1864,6 +1878,7 @@ where
                                 malformed: false,
                                 budget: false,
                                 format_mismatch: false,
+                                context_overflow: false,
                             },
                         );
                     } else {
@@ -1940,6 +1955,7 @@ where
                             malformed: true,
                             budget: false,
                             format_mismatch: false,
+                            context_overflow: false,
                         },
                     );
                     pos += 1;
@@ -1952,6 +1968,7 @@ where
                 match usability {
                     Usability::Ready => {}
                     Usability::Cooldown(t) => {
+                        blocked_records.insert(cand.model.clone(), (false, t));
                         blocked_cooldown = Some(blocked_cooldown.map_or(t, |x| x.min(t)));
                         blocked_this_pass.insert(cand.model.clone());
                         blocked_ever.insert(cand.model.clone());
@@ -1967,6 +1984,7 @@ where
                         continue;
                     }
                     Usability::RateLimited(t) => {
+                        blocked_records.insert(cand.model.clone(), (true, t));
                         blocked_rate_limited = Some(blocked_rate_limited.map_or(t, |x| x.min(t)));
                         blocked_this_pass.insert(cand.model.clone());
                         blocked_ever.insert(cand.model.clone());
@@ -2104,7 +2122,19 @@ where
                             }
                             if let Some(plan) = &mut affinity {
                                 if plan.prior.as_deref() == Some(cand.model.as_str()) {
-                                    plan.prior_contacted_failed = true;
+                                    // Wave 44 audit B1: the pin
+                                    // refusing for context size
+                                    // says nothing about its
+                                    // health for the session's
+                                    // normal turns — merely
+                                    // blocked for this request,
+                                    // never a contacted failure
+                                    // that overwrites the pin.
+                                    if f.context_overflow {
+                                        plan.prior_blocked = true;
+                                    } else {
+                                        plan.prior_contacted_failed = true;
+                                    }
                                 }
                             }
                             affinity_finalize!(None);
@@ -2114,7 +2144,13 @@ where
                         explain_push!((*f.explanation).clone());
                         if let Some(plan) = &mut affinity {
                             if plan.prior.as_deref() == Some(cand.model.as_str()) {
-                                if f.contacted {
+                                if f.context_overflow {
+                                    // Wave 44 audit B1 (failover
+                                    // path): same as the terminal
+                                    // path — size refusal keeps
+                                    // the pin.
+                                    plan.prior_blocked = true;
+                                } else if f.contacted {
                                     plan.prior_contacted_failed = true;
                                 } else if f.blocked_until.is_some() {
                                     // Locally blocked (all keys
@@ -2126,7 +2162,11 @@ where
                         }
                         contacted_any = contacted_any || f.contacted;
                         contacted_ever = contacted_ever || f.contacted;
+                        if f.context_overflow {
+                            overflow_seen = true;
+                        }
                         if let Some(until) = f.blocked_until {
+                            blocked_records.insert(cand.model.clone(), (false, until));
                             blocked_cooldown =
                                 Some(blocked_cooldown.map_or(until, |x| x.min(until)));
                             if !f.contacted {
@@ -2176,6 +2216,7 @@ where
                                     malformed: matches!(f.err, RouterError::ModelNotFound { .. }),
                                     budget: f.budget,
                                     format_mismatch: f.format_mismatch,
+                                    context_overflow: f.context_overflow,
                                 },
                             );
                         }
@@ -2215,6 +2256,25 @@ where
                             // / vision) must not jump ahead of
                             // a capable candidate on window
                             // size alone.
+                            // Wave 44 audit B3: auto ladders
+                            // (`auto`, `auto/cheap`,
+                            // `auto/tiered`, …) are ordered
+                            // by tier/cost/latency on
+                            // purpose; sorting their larger
+                            // windows biggest-first silently
+                            // promoted the most expensive /
+                            // slowest member over the
+                            // ladder's own next choice.
+                            // Ladders keep their order
+                            // within each rank (stable
+                            // sort); explicit chains keep
+                            // largest-first (fewest
+                            // attempts).
+                            let ladder_order = candidates[pos + 1..].iter().any(|c| {
+                                c.combo
+                                    .as_deref()
+                                    .is_some_and(|n| n == "auto" || n.starts_with("auto/"))
+                            });
                             candidates[pos + 1..].sort_by_key(|c| {
                                 let incapable = (needs_tools && c.supports_tools == Some(false))
                                     || (has_image && c.supports_vision == Some(false));
@@ -2226,7 +2286,11 @@ where
                                 (
                                     incapable,
                                     rank,
-                                    std::cmp::Reverse(c.context_length.unwrap_or(0)),
+                                    std::cmp::Reverse(if ladder_order {
+                                        0
+                                    } else {
+                                        c.context_length.unwrap_or(0)
+                                    }),
                                 )
                             });
                             tracing::info!(
@@ -2256,11 +2320,38 @@ where
             // candidate still blocked (keys reopen one by one),
             // and a reopen that already elapsed during the pass
             // retries immediately rather than failing terminally.
-            if !contacted_any && !attempt_cap_hit && pass + 1 < MAX_PASSES {
-                let reopen = [blocked_rate_limited, blocked_cooldown]
-                    .into_iter()
-                    .flatten()
-                    .min();
+            // Wave 44 audit B2: earliest reopen among blocked
+            // candidates whose window is larger than the
+            // overflow floor (or unknown) and that were never
+            // attempted. A blocked smaller/equal window is
+            // proven too small and never resurrects the walk.
+            let blocked_larger = if overflow_seen {
+                candidates
+                    .iter()
+                    .filter(|c| {
+                        !attempted.contains(&c.model)
+                            && c.context_length.is_none_or(|w| w > overflow_floor)
+                    })
+                    .filter_map(|c| blocked_records.get(&c.model).copied())
+                    .min_by_key(|(_, until)| *until)
+            } else {
+                None
+            };
+            if (!contacted_any || blocked_larger.is_some())
+                && !attempt_cap_hit
+                && pass + 1 < MAX_PASSES
+            {
+                let reopen = if contacted_any {
+                    // Contacted only for the overflow: wait
+                    // for the blocked larger window, not for
+                    // any blocked candidate.
+                    blocked_larger.map(|(_, until)| until)
+                } else {
+                    [blocked_rate_limited, blocked_cooldown]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                };
                 if let Some(until) = reopen {
                     let now = Instant::now();
                     if until <= now {
@@ -2327,6 +2418,24 @@ where
                 e.failovers = passed.len().saturating_sub(1);
             }
         }
+        // Wave 44 audit B2 (terminal half): the wait pass was
+        // not possible (reopen beyond the bounded wait, cap, or
+        // deadline) but a larger/unknown window is still merely
+        // blocked — the blocked verdict with Retry-After is the
+        // actionable answer, never the overflow 400, which
+        // would tell the client the request can never fit.
+        let blocked_larger_terminal = if overflow_seen {
+            candidates
+                .iter()
+                .filter(|c| {
+                    !attempted.contains(&c.model)
+                        && c.context_length.is_none_or(|w| w > overflow_floor)
+                })
+                .filter_map(|c| blocked_records.get(&c.model).copied())
+                .min_by_key(|(_, until)| *until)
+        } else {
+            None
+        };
         if let Some(best) = best_failure {
             // Malformed members (or format refusals) plus genuinely
             // blocked members: the block (429/cooldown with
@@ -2335,6 +2444,23 @@ where
             // once it reopens. Fall through to the blocked
             // reporting below.
             let blocked_known = blocked_rate_limited.is_some() || blocked_cooldown.is_some();
+            if best.context_overflow {
+                if let Some((rate_limited, until)) = blocked_larger_terminal {
+                    return Err(if rate_limited {
+                        RouterError::RateLimited {
+                            requested,
+                            retry_after_secs: Some(secs_until(until)),
+                            detail: "a larger-context candidate is rate-limited".to_string(),
+                        }
+                    } else {
+                        RouterError::AllUnavailable {
+                            requested,
+                            detail: "a larger-context candidate is cooling down".to_string(),
+                            retry_after_secs: Some(secs_until(until)),
+                        }
+                    });
+                }
+            }
             if !((all_malformed || all_format_mismatch) && blocked_known) {
                 // Every attempt was a malformed stored member: that is
                 // a configuration/not-found error (404), not an
@@ -3267,6 +3393,9 @@ fn estimated_tokens(body: &serde_json::Value, include_output_reserve: bool) -> u
             .is_some_and(|last| last.eq_ignore_ascii_case("base64"))
     }
     fn estimated_bytes(value: &serde_json::Value) -> u64 {
+        estimated_bytes_in(value, false)
+    }
+    fn estimated_bytes_in(value: &serde_json::Value, media_data_container: bool) -> u64 {
         match value {
             serde_json::Value::String(text) => {
                 if is_base64_data_uri(text) {
@@ -3277,22 +3406,37 @@ fn estimated_tokens(body: &serde_json::Value, include_output_reserve: bool) -> u
                 }
             }
             serde_json::Value::Array(items) => {
-                items.iter().map(estimated_bytes).sum::<u64>() + items.len() as u64 + 2
+                items
+                    .iter()
+                    .map(|item| estimated_bytes_in(item, false))
+                    .sum::<u64>()
+                    + items.len() as u64
+                    + 2
             }
             serde_json::Value::Object(map) => {
                 let raw_base64_data = matches!(
                     map.get("type").and_then(serde_json::Value::as_str),
                     Some("base64" | "input_audio")
                 );
+                // Wave 44 audit B6: the canonical OpenAI audio
+                // part nests the payload —
+                // `{"type":"input_audio","input_audio":
+                // {"data":"…","format":"wav"}}` — so the inner
+                // `data` has no sibling `type` and counted at
+                // bytes/3, demoting every stated window on an
+                // ordinary audio request. The nested object
+                // inherits the media allowance for its `data`.
+                let nested_audio =
+                    map.get("type").and_then(serde_json::Value::as_str) == Some("input_audio");
                 map.iter()
                     .map(|(key, val)| {
-                        let val_bytes = if raw_base64_data
+                        let val_bytes = if (raw_base64_data || media_data_container)
                             && key == "data"
                             && val.as_str().is_some_and(|s| s.len() > 1024)
                         {
                             MEDIA_ALLOWANCE_TOKENS * 3
                         } else {
-                            estimated_bytes(val)
+                            estimated_bytes_in(val, nested_audio && key == "input_audio")
                         };
                         key.len() as u64 + val_bytes + 4
                     })
@@ -3345,6 +3489,36 @@ fn estimate_count_tokens(body: &serde_json::Value) -> u64 {
 }
 
 fn request_needs_tools(body: &serde_json::Value) -> bool {
+    // Wave 44 audit B6: tool *history* needs a tool-capable
+    // candidate even when this turn declares no tools — the
+    // candidate must still parse assistant `tool_calls`, role
+    // `tool` results, and Anthropic tool_use/tool_result
+    // blocks. History also overrides `tool_choice: "none"`:
+    // "none" forbids new calls, it does not make the existing
+    // tool protocol disappear from the prompt.
+    let history = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                matches!(
+                    message.get("role").and_then(|v| v.as_str()),
+                    Some("tool" | "function")
+                ) || message
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|calls| !calls.is_empty())
+                    || message.get("function_call").is_some_and(|v| !v.is_null())
+                    || message.get("tool_call_id").is_some_and(|v| !v.is_null())
+                    || message
+                        .get("content")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|parts| parts.iter().any(part_is_tool_block))
+            })
+        });
+    if history {
+        return true;
+    }
     let choice_none = |v: Option<&serde_json::Value>| match v {
         Some(serde_json::Value::String(s)) => s == "none",
         Some(obj) => obj.get("type").and_then(|t| t.as_str()) == Some("none"),
@@ -3361,11 +3535,74 @@ fn request_needs_tools(body: &serde_json::Value) -> bool {
     non_empty("tools") || non_empty("functions")
 }
 
-/// True when any message carries image content (OpenAI shape:
-/// `messages[].content[]` parts typed `image_url` or `input_image`).
-/// The Anthropic surface converts to this shape before routing, so
-/// one detector covers both.
+fn part_is_tool_block(part: &serde_json::Value) -> bool {
+    matches!(
+        part.get("type").and_then(|v| v.as_str()),
+        Some(
+            "tool_use"
+                | "tool_result"
+                | "server_tool_use"
+                | "web_search_tool_result"
+                | "code_execution_tool_result"
+                | "bash_code_execution_tool_result"
+                | "text_editor_code_execution_tool_result"
+                | "tool_search_tool_result"
+        )
+    ) || part
+        .get("content")
+        .and_then(|v| v.as_array())
+        .is_some_and(|parts| parts.iter().any(part_is_tool_block))
+}
+
+/// True when any message carries image content. OpenAI shapes
+/// (`image_url`, `input_image`), the Anthropic shape
+/// (`type: "image"` with a base64/file source — the Anthropic
+/// surface usually converts before routing, but a verbatim
+/// Anthropic-dialect candidate receives it as-is), and file
+/// parts whose evidence says image (data-URI media type,
+/// stated mime type, or image filename extension; a bare
+/// `file_id` states nothing and is not claimed). Wave 44
+/// audit B6.
 fn request_has_image(body: &serde_json::Value) -> bool {
+    fn file_is_image(obj: &serde_json::Value) -> bool {
+        let image_uri = ["file_data", "image_url", "url", "data"]
+            .iter()
+            .filter_map(|key| obj.get(key).and_then(|v| v.as_str()))
+            .any(|text| {
+                text.get(..11)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("data:image/"))
+            });
+        let image_mime = ["media_type", "mime_type", "content_type"]
+            .iter()
+            .filter_map(|key| obj.get(key).and_then(|v| v.as_str()))
+            .any(|mime| mime.to_ascii_lowercase().starts_with("image/"));
+        let image_name = ["filename", "name"]
+            .iter()
+            .filter_map(|key| obj.get(key).and_then(|v| v.as_str()))
+            .any(|name| {
+                let lower = name.to_ascii_lowercase();
+                [
+                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif",
+                ]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+            });
+        image_uri || image_mime || image_name
+    }
+    fn part_has_image(part: &serde_json::Value) -> bool {
+        match part.get("type").and_then(|v| v.as_str()) {
+            Some("image_url" | "input_image" | "image") => true,
+            Some("file" | "input_file") => {
+                file_is_image(part)
+                    || part.get("file").is_some_and(file_is_image)
+                    || part.get("source").is_some_and(file_is_image)
+            }
+            _ => part
+                .get("content")
+                .and_then(|v| v.as_array())
+                .is_some_and(|parts| parts.iter().any(part_has_image)),
+        }
+    }
     let Some(messages) = body.get("messages").and_then(|v| v.as_array()) else {
         return false;
     };
@@ -3373,14 +3610,7 @@ fn request_has_image(body: &serde_json::Value) -> bool {
         message
             .get("content")
             .and_then(|v| v.as_array())
-            .is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    matches!(
-                        part.get("type").and_then(|v| v.as_str()),
-                        Some("image_url") | Some("input_image")
-                    )
-                })
-            })
+            .is_some_and(|parts| parts.iter().any(part_has_image))
     })
 }
 

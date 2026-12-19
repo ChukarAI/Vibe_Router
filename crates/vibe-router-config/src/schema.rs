@@ -3166,6 +3166,14 @@ impl ProviderConfig {
                     {
                         caps.push(vibe_router_core::Capability::Vision);
                     }
+                    // Wave 44 audit B6: explicit false strips
+                    // a contradicted positive at ingest.
+                    if m.supports_tools == Some(false) {
+                        caps.retain(|c| *c != vibe_router_core::Capability::Tools);
+                    }
+                    if m.supports_vision == Some(false) {
+                        caps.retain(|c| *c != vibe_router_core::Capability::Vision);
+                    }
                     caps
                 },
                 effort_levels: m
@@ -3329,6 +3337,34 @@ id = "gpt-plain"
         assert_eq!(
             cfg.providers[0].model_specs()[0].effort_levels,
             Some(vec!["low".to_string(), "high".to_string()])
+        );
+    }
+
+    #[test]
+    fn contradictory_capability_declaration_strips_positive() {
+        // Wave 44 audit B6: `supports_tools = false` beside
+        // `capabilities = ["tools"]` left the positive in the
+        // advertised capability list (auto ordering, /models)
+        // while the tri-state said incapable. The explicit
+        // false wins at ingest; unrelated capabilities stay.
+        let toml = r#"
+[[providers]]
+id = "openai"
+base_url = "https://api.openai.com/v1/chat/completions"
+[[providers.models]]
+id = "gpt-x"
+supports_tools = false
+supports_vision = false
+capabilities = ["tools", "vision", "embeddings"]
+"#;
+        let cfg = RouterConfig::parse_str(toml).expect("valid config");
+        let specs = cfg.providers[0].model_specs();
+        assert_eq!(specs[0].effective_supports_tools(), Some(false));
+        assert_eq!(specs[0].effective_supports_vision(), Some(false));
+        assert_eq!(
+            specs[0].capabilities,
+            vec![vibe_router_core::Capability::Embeddings],
+            "contradicted positives stripped at ingest"
         );
     }
 

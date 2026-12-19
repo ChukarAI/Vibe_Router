@@ -637,9 +637,10 @@ where
 }
 
 /// Positive capability evidence from stated tri-states plus the
-/// stated capability-name list. A stated `false` records
-/// nothing here — the tri-state fields on the spec carry the
-/// negative; this list is positive evidence only.
+/// stated capability-name list. A stated `false` also strips a
+/// contradicted positive from the name list (wave 44 audit
+/// B6), so the advertised list never claims what the
+/// tri-state denies.
 fn stated_capabilities(
     supports_tools: Option<bool>,
     supports_vision: Option<bool>,
@@ -651,6 +652,14 @@ fn stated_capabilities(
     }
     if supports_vision == Some(true) && !caps.contains(&Capability::Vision) {
         caps.push(Capability::Vision);
+    }
+    // Wave 44 audit B6: an explicit stated false strips a
+    // contradicted positive from the name list at ingest.
+    if supports_tools == Some(false) {
+        caps.retain(|c| *c != Capability::Tools);
+    }
+    if supports_vision == Some(false) {
+        caps.retain(|c| *c != Capability::Vision);
     }
     caps
 }

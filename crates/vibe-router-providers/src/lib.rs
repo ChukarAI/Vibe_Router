@@ -1446,6 +1446,11 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
             declared.capabilities.push(*capability);
         }
     }
+    // Wave 44 audit B6: the merge itself can create the
+    // contradiction (declared false + catalog positive, or a
+    // filled false tri-state beside a declared positive) —
+    // the explicit negative wins over the advertised list.
+    declared.strip_contradicted_capabilities();
 }
 
 /// Minimum over members, present only when every member is known.
