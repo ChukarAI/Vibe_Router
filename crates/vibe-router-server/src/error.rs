@@ -85,6 +85,14 @@ mod tests {
                 504,
             ),
             (RouterError::Overloaded { limit: 32 }, 503),
+            (RouterError::ClientConcurrencyLimit { limit: 2 }, 503),
+            (
+                RouterError::ClientRateLimited {
+                    limit: 60,
+                    retry_after_secs: Some(30),
+                },
+                429,
+            ),
             (RouterError::Internal("x".into()), 500),
         ];
         for (err, want) in cases {
@@ -160,6 +168,35 @@ mod tests {
         let v = err.to_json();
         assert_eq!(v["error"]["code"], "overloaded");
         assert_eq!(v["error"]["type"], "server_error");
+    }
+
+    #[test]
+    fn client_limit_errors_have_distinct_codes_and_retry_after() {
+        let err = RouterError::ClientConcurrencyLimit { limit: 2 };
+        let resp = into_response(&err);
+        assert_eq!(resp.status().as_u16(), 503);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            Some("1")
+        );
+        assert_eq!(err.to_json()["error"]["code"], "client_concurrency_limit");
+
+        let err = RouterError::ClientRateLimited {
+            limit: 60,
+            retry_after_secs: Some(30),
+        };
+        let resp = into_response(&err);
+        assert_eq!(resp.status().as_u16(), 429);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            Some("30")
+        );
+        assert_eq!(err.to_json()["error"]["code"], "client_rate_limit_exceeded");
+        assert_eq!(err.to_json()["error"]["type"], "rate_limit_error");
     }
 
     #[test]

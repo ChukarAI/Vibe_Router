@@ -19,9 +19,9 @@ pub use error::{ConfigError, ConfigResult};
 pub use schema::{
     valid_header_name, valid_header_value, AuthConfig, AuthScheme, CacheConfig, CavemanConfig,
     CavemanLevel, ComboConfig, ErrorRule, ErrorRuleMatch, GuardrailsConfig,
-    GuardrailsInjectionAction, GuardrailsPiiAction, LimitsConfig, ModelConfig, ProviderBilling,
-    ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry, RoleConfig,
-    RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig, StrategyConfig,
+    GuardrailsInjectionAction, GuardrailsPiiAction, LimitsConfig, ModelConfig, PerApiKeyConfig,
+    ProviderBilling, ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry,
+    RoleConfig, RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig, StrategyConfig,
     WireFormatSerde,
 };
 

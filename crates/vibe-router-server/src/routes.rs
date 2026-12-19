@@ -33,7 +33,7 @@ use crate::guard::{
 };
 use crate::sse;
 use crate::state::{
-    declared_body_weight_units, AppState, ConcurrencyPermit, MAX_REQUEST_BODY_BYTES,
+    declared_body_weight_units, AppState, PerKeyGate, RequestPermit, MAX_REQUEST_BODY_BYTES,
 };
 
 /// Extract the bearer token from an Authorization header value (case-insensitive).
@@ -112,7 +112,10 @@ fn anthropic_error_for(err: &RouterError) -> Response {
     // Local saturation is Anthropic's `overloaded_error` (the
     // type clients branch on for backoff), at our 503 — not the
     // generic `api_error` other 503s carry.
-    let err_type = if matches!(err, RouterError::Overloaded { .. }) {
+    let err_type = if matches!(
+        err,
+        RouterError::Overloaded { .. } | RouterError::ClientConcurrencyLimit { .. }
+    ) {
         "overloaded_error"
     } else {
         anthropic_error_type(err.status())
@@ -386,12 +389,32 @@ where
     }
 }
 
+/// The presenting client key's identity, inserted as a
+/// request extension by the auth extractors: `Some(idx)` is
+/// the first matching configured key's slot index (duplicate
+/// configured keys share one identity), `None` is open mode.
+/// The permit extractors read it to apply
+/// `limits.per_api_key` caps to the right slot. The index is
+/// all that ever travels — never the key value.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientKeyId(pub Option<usize>);
+
+/// The per-key gate of the same config generation that
+/// identified the key, carried as an extension so a hot
+/// reload between auth and permit extraction cannot pair an
+/// index with another generation's slots.
+#[derive(Clone)]
+struct PerKeyGateHandle(Arc<PerKeyGate>);
+
 /// Inference auth as a parts extractor: it runs before the JSON
 /// body extractor, so an unauthenticated request is rejected 401
 /// without the server first reading/parsing up to 32 MiB of body
 /// (which used to answer 413/400 to a caller with no key at all).
 /// Open-auth (no keys configured) passes exactly as before.
-pub struct InferenceAuth;
+/// On success it carries the key identity (`Option<usize>`)
+/// and records [`ClientKeyId`] + the per-key gate as request
+/// extensions for the permit extractor.
+pub struct InferenceAuth(pub Option<usize>);
 
 #[async_trait]
 impl FromRequestParts<Arc<AppState>> for InferenceAuth {
@@ -402,15 +425,19 @@ impl FromRequestParts<Arc<AppState>> for InferenceAuth {
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         match check_auth(state, &parts.headers) {
-            Some(err) => Err(err),
-            None => Ok(InferenceAuth),
+            Ok((idx, gate)) => {
+                parts.extensions.insert(ClientKeyId(idx));
+                parts.extensions.insert(PerKeyGateHandle(gate));
+                Ok(InferenceAuth(idx))
+            }
+            Err(err) => Err(*err),
         }
     }
 }
 
 /// [`InferenceAuth`] with the Anthropic envelope, for
 /// `/v1/messages`.
-pub struct AnthropicAuth;
+pub struct AnthropicAuth(pub Option<usize>);
 
 #[async_trait]
 impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
@@ -421,32 +448,73 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         match check_auth_anthropic(state, &parts.headers) {
-            Some(err) => Err(err),
-            None => Ok(AnthropicAuth),
+            Ok((idx, gate)) => {
+                parts.extensions.insert(ClientKeyId(idx));
+                parts.extensions.insert(PerKeyGateHandle(gate));
+                Ok(AnthropicAuth(idx))
+            }
+            Err(err) => Err(*err),
         }
     }
 }
 
-/// Global concurrent-request permit as a parts extractor: runs
+/// Concurrent-request permits as a parts extractor: runs
 /// after [`InferenceAuth`] (an unauthenticated request must not
 /// consume a slot, and saturation must not mask a 401) and
 /// before the JSON body extractor (a rejected request's body —
-/// up to 32 MiB — is never read). The permit is charged
-/// against both gate dimensions: the count cap and the
-/// byte budget over summed declared body sizes
-/// (`server.max_concurrent_body_mb`), weighted by the
-/// request's `Content-Length` — see
-/// [`declared_body_weight_units`] for the cap, the rounding,
-/// and the no-length default. Saturation on either dimension
-/// answers `503` (`overloaded`) + `Retry-After: 1`
-/// immediately; requests are never queued. The handler holds
-/// the permit until the response finishes — moved into the
-/// stream relay/outcome task for streaming, dropped at return
-/// otherwise (cache hits included), and dropped with the
-/// handler task on client disconnect, releasing count and
-/// byte charge together. Only the three inference routes take a
-/// permit; dashboard, models, and admin routes are exempt.
-pub struct InferencePermit(pub ConcurrencyPermit);
+/// up to 32 MiB — is never read).
+///
+/// Acquisition order is load-bearing: per-key concurrency
+/// (`limits.per_api_key`, when configured) first, then the
+/// global gate, then per-key RPM. A concurrency rejection at
+/// either gate therefore never burns the key's RPM budget,
+/// and an RPM rejection releases both concurrency permits by
+/// dropping them. RPM is booked here, at the extractor, so
+/// cache hits count too — the cap bounds client request
+/// rate, not upstream spend (documented in the example TOML).
+///
+/// Both concurrency dimensions charge the declared
+/// `Content-Length` (see [`declared_body_weight_units`]).
+/// Saturation answers `503` + `Retry-After: 1` immediately
+/// (`overloaded` globally, `client_concurrency_limit` per
+/// key); RPM exhaustion answers `429`
+/// (`client_rate_limit_exceeded`) + `Retry-After` to the
+/// window reset. Requests are never queued. The handler
+/// holds the permits until the response finishes — moved
+/// into the stream relay/outcome task for streaming, dropped
+/// at return otherwise (cache hits included), and dropped
+/// with the handler task on client disconnect. Only the
+/// inference routes take permits; dashboard, models, and
+/// admin routes are exempt.
+pub struct InferencePermit(pub RequestPermit);
+
+fn acquire_request_permit(
+    parts: &Parts,
+    state: &Arc<AppState>,
+) -> Result<RequestPermit, RouterError> {
+    let weight = declared_body_weight_units(
+        parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let key = parts.extensions.get::<ClientKeyId>().and_then(|id| id.0);
+    let gate = parts.extensions.get::<PerKeyGateHandle>();
+    // 1. Per-key concurrency (no-op in open mode / no caps
+    //    still tracks the slot for reload preservation).
+    let per_key = match gate {
+        Some(handle) => handle.0.try_acquire_concurrency(key, weight)?,
+        None => None,
+    };
+    // 2. Global gate. On rejection `per_key` drops here.
+    let global = state.concurrency.try_acquire_weighted(weight)?;
+    // 3. Per-key RPM, only once admitted by both gates. On
+    //    rejection both permits drop here.
+    if let Some(handle) = gate {
+        handle.0.check_rpm(key)?;
+    }
+    Ok(RequestPermit::new(global, per_key))
+}
 
 #[async_trait]
 impl FromRequestParts<Arc<AppState>> for InferencePermit {
@@ -456,23 +524,16 @@ impl FromRequestParts<Arc<AppState>> for InferencePermit {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let weight = declared_body_weight_units(
-            parts
-                .headers
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok()),
-        );
-        state
-            .concurrency
-            .try_acquire_weighted(weight)
+        acquire_request_permit(parts, state)
             .map(InferencePermit)
             .map_err(|err| error_response(&err))
     }
 }
 
 /// [`InferencePermit`] with the Anthropic envelope
-/// (`overloaded_error`), for `/v1/messages`.
-pub struct AnthropicPermit(pub ConcurrencyPermit);
+/// (`overloaded_error` / `rate_limit_error`), for
+/// `/v1/messages`.
+pub struct AnthropicPermit(pub RequestPermit);
 
 #[async_trait]
 impl FromRequestParts<Arc<AppState>> for AnthropicPermit {
@@ -482,15 +543,7 @@ impl FromRequestParts<Arc<AppState>> for AnthropicPermit {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let weight = declared_body_weight_units(
-            parts
-                .headers
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok()),
-        );
-        state
-            .concurrency
-            .try_acquire_weighted(weight)
+        acquire_request_permit(parts, state)
             .map(AnthropicPermit)
             .map_err(|err| anthropic_error_for(&err))
     }
@@ -772,13 +825,10 @@ fn resolve_guardrails(
 /// scanned request that matched; a matched value is never
 /// logged. `None` when guardrails do not apply to this
 /// request (no scan, no headers, no counter).
-fn apply_guardrails_config(
-    state: &AppState,
-    body: &mut Value,
-    cfg: Option<&vibe_router_config::GuardrailsConfig>,
-) -> Option<vibe_router_translate::GuardrailsStats> {
-    let cfg = cfg?;
-    let params = vibe_router_translate::GuardrailsConfig {
+fn guardrails_params(
+    cfg: &vibe_router_config::GuardrailsConfig,
+) -> vibe_router_translate::GuardrailsConfig {
+    vibe_router_translate::GuardrailsConfig {
         scan_pii: cfg.scan_pii,
         pii_action: match cfg.pii_action {
             vibe_router_config::GuardrailsPiiAction::Warn => vibe_router_translate::PiiAction::Warn,
@@ -798,9 +848,12 @@ fn apply_guardrails_config(
                 vibe_router_translate::InjectionAction::Block
             }
         },
-    };
-    let stats = vibe_router_translate::apply_guardrails(body, &params);
-    state.record_guardrails(&stats);
+    }
+}
+
+/// Book + log one guardrails scan (counts/kinds only).
+fn record_guardrails_stats(state: &AppState, stats: &vibe_router_translate::GuardrailsStats) {
+    state.record_guardrails(stats);
     if stats.total() > 0 {
         tracing::info!(
             guardrails_action = stats.outcome(),
@@ -809,6 +862,75 @@ fn apply_guardrails_config(
             "guardrails matched"
         );
     }
+}
+
+fn apply_guardrails_config(
+    state: &AppState,
+    body: &mut Value,
+    cfg: Option<&vibe_router_config::GuardrailsConfig>,
+) -> Option<vibe_router_translate::GuardrailsStats> {
+    let cfg = cfg?;
+    let stats = vibe_router_translate::apply_guardrails(body, &guardrails_params(cfg));
+    record_guardrails_stats(state, &stats);
+    Some(stats)
+}
+
+/// Side-endpoint guardrails (wave 32 audit M1): PII only,
+/// over exactly the text each operation sends upstream —
+/// embeddings/moderations `input`, rerank `query` +
+/// `documents`, speech `input` + `instructions`, images
+/// `prompt`, transcription multipart `prompt` parts. The
+/// injection scanner never runs here: side inputs are data
+/// to embed/rank/speak/draw/classify, and a moderations
+/// input carrying an override phrase is the subject matter
+/// being judged — it must reach the classifier. `None` when
+/// guardrails do not apply to this request.
+fn apply_side_guardrails(
+    state: &AppState,
+    body: &mut Value,
+    operation: UpstreamOperation,
+    multipart: Option<&mut Vec<MultipartPart>>,
+    cfg: Option<&vibe_router_config::GuardrailsConfig>,
+) -> Option<vibe_router_translate::GuardrailsStats> {
+    let cfg = cfg?;
+    let params = guardrails_params(cfg);
+    let fields: &[&str] = match operation {
+        UpstreamOperation::Embeddings | UpstreamOperation::Moderations => &["input"],
+        UpstreamOperation::Rerank => &["query", "documents"],
+        UpstreamOperation::AudioSpeech => &["input", "instructions"],
+        UpstreamOperation::ImagesGenerations => &["prompt"],
+        UpstreamOperation::Chat | UpstreamOperation::AudioTranscriptions => &[],
+    };
+    let mut stats = vibe_router_translate::apply_guardrails_fields(body, fields, &params);
+    if operation == UpstreamOperation::AudioTranscriptions {
+        if let Some(parts) = multipart {
+            for part in parts.iter_mut() {
+                if part.name != "prompt" || part.filename.is_some() {
+                    continue;
+                }
+                // Only UTF-8 prompt text is scannable; a
+                // non-UTF-8 part forwards verbatim (the
+                // upstream owns its decoding).
+                let Ok(text) = std::str::from_utf8(&part.data) else {
+                    continue;
+                };
+                let mut text = text.to_string();
+                let part_stats = vibe_router_translate::apply_guardrails_text(&mut text, &params);
+                if part_stats.redacted > 0 {
+                    part.data = text.into_bytes();
+                }
+                stats.email += part_stats.email;
+                stats.phone += part_stats.phone;
+                stats.credit_card += part_stats.credit_card;
+                stats.api_key += part_stats.api_key;
+                stats.iban += part_stats.iban;
+                stats.injection += part_stats.injection;
+                stats.redacted += part_stats.redacted;
+                stats.blocked |= part_stats.blocked;
+            }
+        }
+    }
+    record_guardrails_stats(state, &stats);
     Some(stats)
 }
 
@@ -2650,30 +2772,103 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
     }
 }
 
+/// Allowlisted `Content-Type` for a binary side response
+/// (wave 32 audit M6). The upstream's declared type is
+/// client-visible on our origin, so it is never echoed
+/// blindly: speech may declare `audio/*` or
+/// `application/octet-stream`; transcription may declare
+/// `text/plain`, `text/vtt`, an SRT type, or
+/// `application/octet-stream`. Anything else — including a
+/// missing or malformed type, and binary bodies on other
+/// operations — is served as `application/octet-stream`.
+/// Parameters (`; charset=…`) ride along on an allowed base.
+fn side_binary_content_type(operation: UpstreamOperation, upstream: Option<&str>) -> HeaderValue {
+    let octet = || HeaderValue::from_static("application/octet-stream");
+    let Some(raw) = upstream else {
+        return octet();
+    };
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let allowed = match operation {
+        UpstreamOperation::AudioSpeech => {
+            base == "application/octet-stream"
+                || base.strip_prefix("audio/").is_some_and(|subtype| {
+                    !subtype.is_empty()
+                        && subtype.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(
+                                    b,
+                                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                                )
+                        })
+                })
+        }
+        UpstreamOperation::AudioTranscriptions => matches!(
+            base.as_str(),
+            "text/plain"
+                | "text/vtt"
+                | "application/x-subrip"
+                | "text/srt"
+                | "application/octet-stream"
+        ),
+        _ => false,
+    };
+    if allowed {
+        HeaderValue::from_str(raw.trim()).unwrap_or_else(|_| octet())
+    } else {
+        octet()
+    }
+}
+
 /// Shared side-endpoint routing + accounting: alias resolution,
 /// budget refresh, disconnect booking, usage record, telemetry
-/// headers — the chat surface's discipline, minus cache,
-/// Caveman/RTK/guardrails (message-text transforms with no
-/// meaning on these shapes).
+/// headers — the chat surface's discipline, minus cache and
+/// Caveman/RTK (message-text transforms with no meaning on
+/// these shapes). Guardrails apply PII-only over each
+/// operation's outbound text (see `apply_side_guardrails`).
 #[allow(clippy::too_many_arguments)]
 async fn side_route(
     state: Arc<AppState>,
-    permit: ConcurrencyPermit,
+    permit: RequestPermit,
     headers: &axum::http::HeaderMap,
     requested_model: String,
     mut body: Value,
     operation: UpstreamOperation,
-    multipart: Option<Vec<MultipartPart>>,
+    mut multipart: Option<Vec<MultipartPart>>,
+    guardrails: Option<vibe_router_config::GuardrailsConfig>,
 ) -> Response {
     // Held until the response is built, exactly like chat.
     let _permit = permit;
     let started = Instant::now();
+    // PII-only guardrails over the outbound text, before
+    // routing: a block refuses locally, no upstream contact.
+    let guardrails_stats = apply_side_guardrails(
+        &state,
+        &mut body,
+        operation,
+        multipart.as_mut(),
+        guardrails.as_ref(),
+    );
+    if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
+        let mut resp = side_bad_request(guardrails_blocked_message(
+            &stats,
+            guardrails.as_ref().is_some_and(|c| c.allow_header_override),
+        ));
+        attach_guardrails_headers(&mut resp, guardrails_stats);
+        return resp;
+    }
     let role = match capped_role(headers) {
         Ok(role) => role,
         Err(()) => {
-            return side_bad_request(format!(
+            let mut resp = side_bad_request(format!(
                 "`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"
             ));
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            return resp;
         }
     };
     // Router-internal markers never forward on side surfaces
@@ -2751,12 +2946,10 @@ async fn side_route(
                         ..
                     } = *binary;
                     let mut resp = Response::new(Body::from(bytes));
-                    let content_type = content_type
-                        .as_deref()
-                        .and_then(|value| HeaderValue::from_str(value).ok())
-                        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
-                    resp.headers_mut()
-                        .insert(header::CONTENT_TYPE, content_type);
+                    resp.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        side_binary_content_type(operation, content_type.as_deref()),
+                    );
                     resp
                 }
                 UpstreamResponse::Stream { .. } | UpstreamResponse::Transport(_) => {
@@ -2770,6 +2963,14 @@ async fn side_route(
             };
             attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
             attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            // Side success bodies are upstream-shaped bytes
+            // (audio, transcript text, JSON): never let a
+            // browser sniff them into another type.
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
             resp
         }
         Err(err) => {
@@ -2791,6 +2992,7 @@ async fn side_route(
             disconnect_guard.disarm();
             let mut resp = error_response(&err);
             attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            attach_guardrails_headers(&mut resp, guardrails_stats);
             resp
         }
     }
@@ -2800,11 +3002,20 @@ async fn side_route(
 /// handler below pins its operation.
 async fn side_json(
     state: Arc<AppState>,
-    permit: ConcurrencyPermit,
+    permit: RequestPermit,
     headers: axum::http::HeaderMap,
     body: Value,
     operation: UpstreamOperation,
 ) -> Response {
+    // An invalid guardrails header is a 400 on side surfaces
+    // exactly as on chat (resolved before shape checks so the
+    // verdict never depends on which error came first).
+    let guardrails = match resolve_guardrails(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return side_bad_request("`x-vibe-guardrails` header must be one of off|on".into());
+        }
+    };
     let requested_model = body
         .get("model")
         .and_then(Value::as_str)
@@ -2827,6 +3038,7 @@ async fn side_json(
         body,
         operation,
         None,
+        guardrails,
     )
     .await
 }
@@ -2900,6 +3112,12 @@ pub async fn audio_transcriptions(
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
+    let guardrails = match resolve_guardrails(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return side_bad_request("`x-vibe-guardrails` header must be one of off|on".into());
+        }
+    };
     let boundary = match multipart_boundary(req.headers()) {
         Some(boundary) => boundary,
         None => {
@@ -2967,6 +3185,7 @@ pub async fn audio_transcriptions(
         json!({"model": requested_model}),
         UpstreamOperation::AudioTranscriptions,
         Some(parts),
+        guardrails,
     )
     .await
 }
@@ -3440,7 +3659,7 @@ fn openai_committed_stream(
     started: Instant,
     stream_cache_key: Option<String>,
     cache_generation: u64,
-    permit: ConcurrencyPermit,
+    permit: RequestPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
@@ -3631,7 +3850,7 @@ fn anthropic_committed_stream(
     requested_stops: Vec<String>,
     role: Option<String>,
     started: Instant,
-    permit: ConcurrencyPermit,
+    permit: RequestPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
@@ -3804,7 +4023,7 @@ fn responses_committed_stream(
     ctx: vibe_router_translate::ResponsesContext,
     role: Option<String>,
     started: Instant,
-    permit: ConcurrencyPermit,
+    permit: RequestPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
@@ -3976,15 +4195,16 @@ fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
 pub(crate) fn check_auth(
     state: &Arc<AppState>,
     headers: &axum::http::HeaderMap,
-) -> Option<Response> {
+) -> Result<(Option<usize>, Arc<PerKeyGate>), Box<Response>> {
     let presented = presented_key(headers);
-    if state.verify_inference_auth(presented) {
-        None
-    } else {
-        state.note_failed_auth("inference");
-        Some(error_response(&RouterError::Unauthorized(
-            "Missing or invalid API key".into(),
-        )))
+    match state.identify_inference(presented) {
+        Some(identity) => Ok(identity),
+        None => {
+            state.note_failed_auth("inference");
+            Err(Box::new(error_response(&RouterError::Unauthorized(
+                "Missing or invalid API key".into(),
+            ))))
+        }
     }
 }
 
@@ -4039,17 +4259,18 @@ pub(crate) fn check_auth_readonly_surface(
 pub(crate) fn check_auth_anthropic(
     state: &Arc<AppState>,
     headers: &axum::http::HeaderMap,
-) -> Option<Response> {
+) -> Result<(Option<usize>, Arc<PerKeyGate>), Box<Response>> {
     let presented = presented_key(headers);
-    if state.verify_inference_auth(presented) {
-        None
-    } else {
-        state.note_failed_auth("anthropic");
-        Some(anthropic_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "Missing or invalid API key",
-        ))
+    match state.identify_inference(presented) {
+        Some(identity) => Ok(identity),
+        None => {
+            state.note_failed_auth("anthropic");
+            Err(Box::new(anthropic_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Missing or invalid API key",
+            )))
+        }
     }
 }
 
@@ -4899,6 +5120,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let (concurrency_limit, concurrency_in_flight, concurrency_rejected) =
         state.concurrency.snapshot();
     let (connections_limit, connections_open, connections_rejected) = state.connections.snapshot();
+    let (per_api_key_caps, per_api_key_rejected) = state.per_api_key_snapshot();
     // Totals are TTL-cached but invalidated by every recorded
     // usage row (cache hits included), so this payload's live
     // cache counters and its totals cannot disagree about
@@ -5002,6 +5224,17 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "open": connections_open,
             "rejected_total": connections_rejected,
         },
+        // Per-client-key fairness caps (`limits.per_api_key`):
+        // the configured caps (null per unset dimension) plus
+        // the aggregate rejection count across all keys. Null
+        // when the table is absent. Aggregate only — a per-key
+        // breakdown would fingerprint which key is busy.
+        "per_api_key": per_api_key_caps.map(|caps| json!({
+            "max_concurrent_requests": caps.max_concurrent_requests,
+            "max_concurrent_body_mb": caps.max_concurrent_body_mb,
+            "requests_per_minute": caps.requests_per_minute,
+            "rejected_total": per_api_key_rejected,
+        })),
         // Daily spend cap snapshot (read-only; the poll never
         // triggers a budget refresh). Null when no cap is
         // configured; spend/remaining null when no same-day

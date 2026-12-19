@@ -237,6 +237,34 @@ predicate under one mutex (`in_flight < limit && (held == 0
 || held + weight <= budget)`), which replaced the earlier
 semaphore + shrink-debt emulation of the count-only case.
 
+Fairness between client keys is the same mechanism one level
+in: `[limits.per_api_key]` gives every configured inference
+key its own slot — a `ConcurrencyGate` (count and/or byte
+caps, lone-request rule included) plus an exact fixed-window
+RPM counter (100% margin; an operator fairness policy, not an
+upstream quota). Identity is the first matching configured
+key, found by constant-time comparison against every key with
+no early exit (duplicate keys share one slot); slots are
+bounded by the key count, never keyed by presented strings,
+so probing cannot mint state. The gate rides inside the auth
+pair, so identity index and slot vector always come from one
+config generation across a hot reload; resizing reuses
+surviving slots, preserving held permits and the RPM window
+(`set_limit`, never a refund), and the aggregate rejection
+counter carries over. Acquisition order in the permit
+extractor is per-key concurrency → global gate → per-key RPM,
+so a concurrency rejection never burns RPM budget, while RPM
+itself is booked at the extractor and therefore counts cache
+hits (client request rate, not upstream spend). Rejections
+are distinct from the global verdicts — `503`
+`client_concurrency_limit` (Anthropic `overloaded_error`) and
+`429` `client_rate_limit_exceeded` (Anthropic
+`rate_limit_error`) — because other keys still serve.
+`GET /api/status` reports the caps plus aggregate
+`rejected_total` only. No per-key spend cap exists: keys are
+anonymous slots, and spend attribution is deferred until
+there is a named-client identity model.
+
 Accepted connections are bounded one layer below that, by
 `server.max_connections` (absent = hardware-profile default:
 VPS 128, Portable 256, Workstation 512, the same pattern;

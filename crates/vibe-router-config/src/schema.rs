@@ -1101,6 +1101,69 @@ impl RouterConfig {
                 "limits.daily_budget_micros must be > 0 when set (omit it to disable the cap)",
             ));
         }
+        // Per-key fairness caps: an empty table caps nothing
+        // while reading as protection; a zero is a typo for
+        // "omit the field"; and with no client keys configured
+        // there is nobody to apply the caps to (open mode has
+        // no key identity), so the table would silently do
+        // nothing. Ceilings mirror the global gate's typo
+        // guards; the RPM ceiling keeps the fixed window exact
+        // (its effective limit caps below the unbounded
+        // sentinel, so `u32::MAX` would silently shrink).
+        if let Some(per_key) = &l.per_api_key {
+            if per_key.is_empty() {
+                return Err(ConfigError::invalid(
+                    "limits.per_api_key sets no caps (set at least one of \
+                     max_concurrent_requests, max_concurrent_body_mb, \
+                     requests_per_minute, or remove the table)",
+                ));
+            }
+            if self.server.api_keys.is_empty() && self.server.api_key_env.is_empty() {
+                return Err(ConfigError::invalid(
+                    "limits.per_api_key requires client keys (set server.api_keys \
+                     or server.api_key_env; in open mode there is no key identity \
+                     to cap)",
+                ));
+            }
+            for (name, v, max) in [
+                (
+                    "limits.per_api_key.max_concurrent_requests",
+                    per_key.max_concurrent_requests.unwrap_or(0) as u64,
+                    100_000u64,
+                ),
+                (
+                    "limits.per_api_key.max_concurrent_body_mb",
+                    per_key.max_concurrent_body_mb.unwrap_or(0) as u64,
+                    65_536,
+                ),
+                (
+                    "limits.per_api_key.requests_per_minute",
+                    u64::from(per_key.requests_per_minute.unwrap_or(0)),
+                    u64::from(u32::MAX - 1),
+                ),
+            ] {
+                let set = match name {
+                    "limits.per_api_key.max_concurrent_requests" => {
+                        per_key.max_concurrent_requests.is_some()
+                    }
+                    "limits.per_api_key.max_concurrent_body_mb" => {
+                        per_key.max_concurrent_body_mb.is_some()
+                    }
+                    _ => per_key.requests_per_minute.is_some(),
+                };
+                if set && v == 0 {
+                    return Err(ConfigError::invalid(format!(
+                        "{name} must be > 0 when set (omit it to leave that \
+                         dimension uncapped per key)"
+                    )));
+                }
+                if v > max {
+                    return Err(ConfigError::invalid(format!(
+                        "{name} {v} exceeds the maximum {max}"
+                    )));
+                }
+            }
+        }
         // Combo model strings must resolve to a known provider/model,
         // otherwise a typo only surfaces at request time. Providers that
         // declare no model list are gateways: any model passes validation.
@@ -2013,6 +2076,60 @@ pub struct LimitsConfig {
     /// removing paid providers is for).
     #[serde(default)]
     pub daily_budget_micros: Option<u64>,
+    /// Uniform fairness caps applied to *every* configured
+    /// client API key (`server.api_keys` / `server.api_key_env`)
+    /// individually: one noisy key cannot consume the whole
+    /// global concurrency gate or burn unbounded request rate
+    /// while other keys starve. Absent = no per-key caps (the
+    /// global gate still applies). There is deliberately no
+    /// per-key spend cap here: keys are anonymous slots, not
+    /// named clients, and spend attribution needs a client
+    /// identity model first (deferred, not approximated).
+    #[serde(default)]
+    pub per_api_key: Option<PerApiKeyConfig>,
+}
+
+/// `[limits.per_api_key]` — uniform per-client-key fairness
+/// caps. Every field is optional; at least one must be set
+/// (an empty table is a typo, rejected at load), zero is
+/// rejected (omit the field to leave that dimension uncapped),
+/// and the table itself is rejected when no client keys are
+/// configured — caps with nobody to apply to would silently
+/// do nothing while reading as protection.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PerApiKeyConfig {
+    /// Max concurrently served inference requests per key
+    /// (count dimension, held until the response stream ends,
+    /// exactly like the global gate). Excess answers `503`
+    /// (`client_concurrency_limit`) + `Retry-After: 1`, never
+    /// queued.
+    #[serde(default)]
+    pub max_concurrent_requests: Option<usize>,
+    /// Budget in MiB on the summed declared request-body
+    /// sizes in flight per key (byte dimension of the same
+    /// gate, same charging and lone-request rule as the
+    /// global `server.max_concurrent_body_mb`).
+    #[serde(default)]
+    pub max_concurrent_body_mb: Option<usize>,
+    /// Fixed-window requests-per-minute cap per key, exact
+    /// (no safety margin: this is the operator's own fairness
+    /// policy, not an upstream quota to stay under). Counted
+    /// at the permit extractor, so cache hits count too — the
+    /// cap bounds client request rate, not upstream spend.
+    /// Excess answers `429` (`client_rate_limit_exceeded`) +
+    /// `Retry-After` to the window reset.
+    #[serde(default)]
+    pub requests_per_minute: Option<u32>,
+}
+
+impl PerApiKeyConfig {
+    /// True when no dimension is capped (the empty table).
+    pub fn is_empty(&self) -> bool {
+        self.max_concurrent_requests.is_none()
+            && self.max_concurrent_body_mb.is_none()
+            && self.requests_per_minute.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -3127,6 +3244,80 @@ id = "gpt-plain:free"
         let toml = format!("[storage]\nusage_retention_days = 36501\n{MINIMAL_PROVIDER}");
         let err = RouterConfig::parse_str(&toml).expect_err("century-plus retention is a typo");
         assert!(err.to_string().contains("usage_retention_days"), "{err}");
+    }
+
+    #[test]
+    fn per_api_key_caps_parse_and_default_absent() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(cfg.limits.per_api_key, None, "absent = no per-key caps");
+        let toml = format!(
+            "[server]\napi_keys = [\"sk-a\", \"sk-b\"]\n\
+             [limits.per_api_key]\nmax_concurrent_requests = 4\n\
+             max_concurrent_body_mb = 16\nrequests_per_minute = 60\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        let caps = cfg.limits.per_api_key.expect("caps present");
+        assert_eq!(caps.max_concurrent_requests, Some(4));
+        assert_eq!(caps.max_concurrent_body_mb, Some(16));
+        assert_eq!(caps.requests_per_minute, Some(60));
+        // Each dimension is independently optional; api_key_env
+        // alone also satisfies the key requirement.
+        let toml = format!(
+            "[server]\napi_key_env = [\"VIBE_TEST_KEY\"]\n\
+             [limits.per_api_key]\nrequests_per_minute = 5\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("rpm-only caps");
+        assert_eq!(
+            cfg.limits.per_api_key.unwrap().max_concurrent_requests,
+            None
+        );
+    }
+
+    #[test]
+    fn per_api_key_invalid_tables_are_rejected() {
+        let keys = "[server]\napi_keys = [\"sk-a\"]\n";
+        for (toml, needle) in [
+            // Empty table caps nothing.
+            (
+                format!("{keys}[limits.per_api_key]\n{MINIMAL_PROVIDER}"),
+                "limits.per_api_key sets no caps",
+            ),
+            // Zero in any dimension is a typo for "omit it".
+            (
+                format!("{keys}[limits.per_api_key]\nmax_concurrent_requests = 0\n{MINIMAL_PROVIDER}"),
+                "limits.per_api_key.max_concurrent_requests must be > 0",
+            ),
+            (
+                format!("{keys}[limits.per_api_key]\nmax_concurrent_body_mb = 0\n{MINIMAL_PROVIDER}"),
+                "limits.per_api_key.max_concurrent_body_mb must be > 0",
+            ),
+            (
+                format!("{keys}[limits.per_api_key]\nrequests_per_minute = 0\n{MINIMAL_PROVIDER}"),
+                "limits.per_api_key.requests_per_minute must be > 0",
+            ),
+            // Ceilings mirror the global gate's typo guards.
+            (
+                format!("{keys}[limits.per_api_key]\nmax_concurrent_requests = 100001\n{MINIMAL_PROVIDER}"),
+                "limits.per_api_key.max_concurrent_requests",
+            ),
+            (
+                format!("{keys}[limits.per_api_key]\nmax_concurrent_body_mb = 65537\n{MINIMAL_PROVIDER}"),
+                "limits.per_api_key.max_concurrent_body_mb",
+            ),
+            // No client keys: nobody to cap (open mode).
+            (
+                format!("[limits.per_api_key]\nrequests_per_minute = 5\n{MINIMAL_PROVIDER}"),
+                "limits.per_api_key requires client keys",
+            ),
+        ] {
+            let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+            assert!(err.to_string().contains(needle), "{toml}: {err}");
+        }
+        // Unknown field rejects (deny_unknown_fields): no
+        // per-key spend knob exists to approximate with.
+        let toml =
+            format!("{keys}[limits.per_api_key]\ndaily_budget_micros = 100\n{MINIMAL_PROVIDER}");
+        assert!(RouterConfig::parse_str(&toml).is_err());
     }
 
     #[test]

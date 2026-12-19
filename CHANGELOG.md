@@ -6,6 +6,46 @@ such change is called out below.
 
 ## Unreleased
 
+- **Per-API-key fairness caps + deferred audit fixes** (wave 32
+  batch C): `[limits.per_api_key]` applies uniform caps to each
+  configured client key individually —
+  `max_concurrent_requests` / `max_concurrent_body_mb` (a
+  per-key concurrency gate with the global gate's charging and
+  lone-request rule) and exact fixed-window
+  `requests_per_minute` — each optional, at least one required,
+  zero rejected, and the table rejected when no client keys are
+  configured. Identity is the first matching key (constant-time
+  against every key, duplicates share a slot); slots are
+  bounded by the key count and ride inside the auth pair, so a
+  hot reload resizes them atomically with the keys, preserving
+  held permits, the RPM window, and the aggregate rejection
+  counter. Acquisition order is per-key concurrency → global
+  gate → per-key RPM (a concurrency rejection never burns RPM;
+  RPM counts at the extractor, cache hits included). New
+  errors: `503` `client_concurrency_limit` (Anthropic
+  `overloaded_error`) and `429` `client_rate_limit_exceeded`
+  (Anthropic `rate_limit_error`), other keys unaffected.
+  `GET /api/status` gains `per_api_key` (caps + aggregate
+  `rejected_total`, or `null`). No per-key spend cap: keys are
+  anonymous slots, spend attribution awaits named clients.
+  Audit M1: guardrails now scan tool/function definitions
+  (injection included; redact dual-writes
+  `_vibe_anthropic_tool`) and side endpoints PII-only over
+  their outbound text (embeddings/moderations `input`, rerank
+  `query`+`documents`, speech `input`+`instructions`, images
+  `prompt`, transcription multipart `prompt`) — moderations
+  injection text passes to the classifier; invalid
+  `x-vibe-guardrails` is a 400 on side surfaces too, with
+  transparency headers on side success/error. Audit M6:
+  binary side responses carry an allowlisted `Content-Type`
+  (speech `audio/*`/`application/octet-stream`; transcription
+  `text/plain`/`text/vtt`/SRT/`application/octet-stream`; else
+  octet-stream) and `X-Content-Type-Options: nosniff` on every
+  side success. Audit M5: Responses reasoning items carry
+  `x-vibe-reasoning-source: verbatim_upstream_reasoning` (JSON
+  and stream) — the summary text is upstream reasoning
+  verbatim, not a Router-produced summary.
+
 - **Route explanation surface** (wave 32 batch B): the routing
   driver fills a `RouteExplanation` sink progressively on every
   return (success, client error, terminal failure, and the

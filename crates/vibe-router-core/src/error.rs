@@ -67,6 +67,24 @@ pub enum RouterError {
     /// body was read, and retrying shortly is the whole remedy —
     /// hence the fixed 1s `Retry-After`.
     Overloaded { limit: usize },
+    /// 503 — the presenting client API key is at its own
+    /// per-key concurrency cap (`limits.per_api_key`), count or
+    /// byte dimension. Distinct from [`Self::Overloaded`]
+    /// (the global gate: the router is full for everyone):
+    /// other keys still serve, and the remedy is this key
+    /// finishing or slowing its own in-flight requests.
+    /// `limit` carries the per-key count cap when one is set,
+    /// else the byte budget in MiB.
+    ClientConcurrencyLimit { limit: usize },
+    /// 429 — the presenting client API key exhausted its
+    /// per-key fixed-window requests-per-minute cap
+    /// (`limits.per_api_key.requests_per_minute`). Distinct
+    /// from [`Self::RateLimited`] (a model's upstream quota):
+    /// other keys and models are unaffected.
+    ClientRateLimited {
+        limit: u32,
+        retry_after_secs: Option<u32>,
+    },
     /// 500 — an internal invariant was violated.
     Internal(String),
     /// An upstream 4xx that is the *client's* problem: passed through with
@@ -89,6 +107,8 @@ impl RouterError {
             RouterError::AllUnavailable { .. } => 503,
             RouterError::Timeout { .. } => 504,
             RouterError::Overloaded { .. } => 503,
+            RouterError::ClientConcurrencyLimit { .. } => 503,
+            RouterError::ClientRateLimited { .. } => 429,
             RouterError::Internal(_) => 500,
             RouterError::Upstream { status, .. } => *status,
         }
@@ -106,6 +126,8 @@ impl RouterError {
             RouterError::BadGateway { .. } => "server_error",
             RouterError::AllUnavailable { .. } => "server_error",
             RouterError::Overloaded { .. } => "server_error",
+            RouterError::ClientConcurrencyLimit { .. } => "server_error",
+            RouterError::ClientRateLimited { .. } => "rate_limit_error",
             RouterError::Timeout { .. } => "server_error",
             RouterError::Internal(_) => "server_error",
             RouterError::Upstream { status, .. } => {
@@ -130,6 +152,8 @@ impl RouterError {
             RouterError::BadGateway { .. } => "bad_gateway",
             RouterError::AllUnavailable { .. } => "service_unavailable",
             RouterError::Overloaded { .. } => "overloaded",
+            RouterError::ClientConcurrencyLimit { .. } => "client_concurrency_limit",
+            RouterError::ClientRateLimited { .. } => "client_rate_limit_exceeded",
             RouterError::Timeout { .. } => "gateway_timeout",
             RouterError::Internal(_) => "internal_server_error",
             RouterError::Upstream { .. } => "upstream_error",
@@ -168,6 +192,14 @@ impl RouterError {
                 "Server is at its concurrency limit ({limit} concurrent \
                  requests max, request-body byte budget included); retry shortly"
             ),
+            RouterError::ClientConcurrencyLimit { limit } => format!(
+                "Your API key is at its per-key concurrency limit ({limit}); \
+                 other keys are unaffected — retry shortly"
+            ),
+            RouterError::ClientRateLimited { limit, .. } => format!(
+                "Your API key exceeded its per-key rate limit \
+                 ({limit} requests per minute); other keys are unaffected"
+            ),
             RouterError::Internal(m) => m.clone(),
             RouterError::Upstream { message, .. } => message.clone(),
         }
@@ -194,6 +226,12 @@ impl RouterError {
             // Saturation drains as in-flight requests finish; 1s
             // is the honest fixed hint (no queue to estimate).
             RouterError::Overloaded { .. } => Some(1),
+            // Per-key saturation drains as this key's in-flight
+            // requests finish; same honest fixed 1s hint.
+            RouterError::ClientConcurrencyLimit { .. } => Some(1),
+            RouterError::ClientRateLimited {
+                retry_after_secs, ..
+            } => retry_after_secs.map(|s| s.clamp(1, 86_400)),
             RouterError::BudgetExceeded {
                 retry_after_secs, ..
             } => {

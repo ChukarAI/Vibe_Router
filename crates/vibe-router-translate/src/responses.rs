@@ -1489,11 +1489,20 @@ fn canonical_tool_calls(message: &Value) -> Vec<(String, String, String)> {
 /// `reasoning.encrypted_content`, the item carries
 /// `encrypted_content: null`: requested, answered in-band,
 /// never silently dropped (wave 31 M4).
+///
+/// Honesty marker (wave 32 audit M5): the `summary_text` is
+/// the upstream's reasoning text **verbatim**, not a summary
+/// the Router produced — the canonical upstream gives raw
+/// reasoning, and relabelling it a summary without saying so
+/// would overclaim. Every reasoning item (JSON, stream
+/// added/done, terminal snapshot) therefore carries
+/// `x-vibe-reasoning-source: verbatim_upstream_reasoning`.
 fn reasoning_item(ctx: &ResponsesContext, id: String, summary: Value) -> Value {
     let mut item = json!({
         "id": id,
         "type": "reasoning",
-        "summary": summary
+        "summary": summary,
+        "x-vibe-reasoning-source": "verbatim_upstream_reasoning"
     });
     if ctx.include_encrypted_reasoning {
         item["encrypted_content"] = Value::Null;
@@ -3272,6 +3281,12 @@ mod tests {
         assert_eq!(output.len(), 3, "{resp}");
         assert_eq!(output[0]["type"], "reasoning");
         assert_eq!(output[0]["summary"][0]["text"], "plan");
+        // M5 honesty marker: verbatim upstream reasoning,
+        // not a Router-produced summary.
+        assert_eq!(
+            output[0]["x-vibe-reasoning-source"],
+            "verbatim_upstream_reasoning"
+        );
         assert_eq!(output[1]["type"], "custom_tool_call");
         assert_eq!(output[1]["call_id"], "call_1");
         assert_eq!(output[1]["input"], "*** Begin Patch");
@@ -3407,6 +3422,19 @@ mod tests {
         let output = completed["response"]["output"].as_array().unwrap();
         assert_eq!(output.len(), 3);
         assert_eq!(output[0]["summary"][0]["text"], "plan");
+        assert_eq!(
+            output[0]["x-vibe-reasoning-source"],
+            "verbatim_upstream_reasoning"
+        );
+        // The marker rides the streamed added/done items too.
+        for event in &events {
+            if event["item"]["type"] == "reasoning" {
+                assert_eq!(
+                    event["item"]["x-vibe-reasoning-source"], "verbatim_upstream_reasoning",
+                    "{event}"
+                );
+            }
+        }
         assert_eq!(output[1]["content"][0]["text"], "Patching");
         assert_eq!(output[2]["type"], "custom_tool_call");
         assert_eq!(output[2]["call_id"], "call_1");

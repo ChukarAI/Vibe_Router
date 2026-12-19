@@ -186,6 +186,7 @@ mod tests {
             },
             rate_limits: Default::default(),
             daily_budget_micros: None,
+            per_api_key: None,
         }
     }
 

@@ -24,11 +24,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::{Mutex, RwLock};
 use vibe_router_config::connect::KeyRef;
 use vibe_router_config::{
-    AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier, GuardrailsConfig, ProviderBilling,
-    RtkConfig,
+    AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier, GuardrailsConfig, PerApiKeyConfig,
+    ProviderBilling, RtkConfig,
 };
 use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
-use vibe_router_health::HealthState;
+use vibe_router_health::{FixedWindowRpm, HealthState, RateLimiter, Usability};
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyOrigin, ProxyTag, Registry};
 use vibe_router_routing::{BudgetGate, Policy, Router};
 use vibe_router_storage::{
@@ -380,6 +380,31 @@ impl Drop for ConcurrencyPermit {
     }
 }
 
+/// One inference request's held slots: the global gate permit
+/// plus the presenting key's per-key permit (`None` in open
+/// mode). Held until the response finishes — moved into the
+/// stream relay/outcome task for streaming, dropped at return
+/// otherwise — releasing both dimensions together.
+pub struct RequestPermit {
+    _global: ConcurrencyPermit,
+    _per_key: Option<ConcurrencyPermit>,
+}
+
+impl RequestPermit {
+    pub fn new(global: ConcurrencyPermit, per_key: Option<ConcurrencyPermit>) -> Self {
+        Self {
+            _global: global,
+            _per_key: per_key,
+        }
+    }
+}
+
+impl std::fmt::Debug for RequestPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestPermit").finish_non_exhaustive()
+    }
+}
+
 impl ConcurrencyGate {
     /// Count-only gate (accepted connections).
     pub fn new(limit: usize) -> Arc<Self> {
@@ -419,6 +444,27 @@ impl ConcurrencyGate {
         self: &Arc<Self>,
         weight_units: usize,
     ) -> Result<ConcurrencyPermit, RouterError> {
+        self.try_acquire_inner(weight_units, None)
+    }
+
+    /// [`Self::try_acquire_weighted`] for a per-client-key
+    /// gate: saturation is [`RouterError::ClientConcurrencyLimit`]
+    /// (this key is full; others still serve), carrying
+    /// `error_limit` — the configured per-key count cap, or
+    /// the byte budget in MiB when only that dimension is set.
+    pub fn try_acquire_weighted_client(
+        self: &Arc<Self>,
+        weight_units: usize,
+        error_limit: usize,
+    ) -> Result<ConcurrencyPermit, RouterError> {
+        self.try_acquire_inner(weight_units, Some(error_limit))
+    }
+
+    fn try_acquire_inner(
+        self: &Arc<Self>,
+        weight_units: usize,
+        client_error_limit: Option<usize>,
+    ) -> Result<ConcurrencyPermit, RouterError> {
         let mut inner = self.inner.lock();
         let count_ok = inner.in_flight < inner.limit;
         let byte_ok = match inner.byte_limit_units {
@@ -439,7 +485,10 @@ impl ConcurrencyGate {
             })
         } else {
             self.rejected.fetch_add(1, Ordering::Relaxed);
-            Err(RouterError::Overloaded { limit: inner.limit })
+            Err(match client_error_limit {
+                Some(limit) => RouterError::ClientConcurrencyLimit { limit },
+                None => RouterError::Overloaded { limit: inner.limit },
+            })
         }
     }
 
@@ -454,6 +503,13 @@ impl ConcurrencyGate {
     /// charges are never revoked; see the type docs.
     pub fn resize_byte_limit(&self, byte_limit_units: usize) {
         self.inner.lock().byte_limit_units = Some(byte_limit_units.max(1));
+    }
+
+    /// Apply a reloaded optional byte budget in place (`None`
+    /// removes the byte dimension; the per-key gate's caps are
+    /// each optional). Held charges are never revoked.
+    pub fn set_byte_limit(&self, byte_limit_units: Option<usize>) {
+        self.inner.lock().byte_limit_units = byte_limit_units.map(|b| b.max(1));
     }
 
     /// `(limit, in_flight, rejected_total)` for
@@ -513,6 +569,206 @@ fn effective_max_connections(cfg: &AppConfig, profile: &HardwareProfile) -> usiz
     cfg.server
         .max_connections
         .unwrap_or(profile.max_connections)
+}
+
+/// Uniform per-client-key fairness gate (`limits.per_api_key`):
+/// one slot per configured inference key, bounded by the key
+/// count — never keyed by presented strings, so probing with
+/// invented keys cannot mint state. Each slot is its own
+/// [`ConcurrencyGate`] (count + byte dimensions, lone-request
+/// rule included) plus an exact fixed-window RPM counter
+/// (100% margin: the operator's fairness policy, not an
+/// upstream quota). Slots exist even when no caps are
+/// configured (count uncapped, no byte budget, no RPM), so a
+/// hot reload that adds caps resizes the very gates in-flight
+/// permits already hold instead of starting accounting from
+/// zero; likewise a reload that changes caps preserves held
+/// permits and the current RPM window (`set_limit`, never a
+/// fresh window — tweaking a cap must not refund the minute).
+///
+/// The gate rides inside the auth pair (see
+/// `AppState::auth_pair`): identity index and slot vector
+/// always come from the same config generation, so a reload
+/// can never pair a new key list with the previous slot count.
+/// Rejections aggregate into one counter shared across reload
+/// generations; per-key breakdowns are deliberately not
+/// reported (`GET /api/status` shows caps + aggregate only —
+/// a per-key counter would fingerprint which key is busy).
+pub struct PerKeyGate {
+    caps: Option<PerApiKeyConfig>,
+    slots: Vec<Arc<PerKeySlot>>,
+    rejected: Arc<AtomicU64>,
+}
+
+struct PerKeySlot {
+    gate: Arc<ConcurrencyGate>,
+    rpm: Mutex<Option<FixedWindowRpm>>,
+}
+
+/// Byte budget in gate units for a per-key MiB cap.
+fn per_key_byte_units(caps: Option<&PerApiKeyConfig>) -> Option<usize> {
+    caps.and_then(|c| c.max_concurrent_body_mb)
+        .map(|mb| mb.saturating_mul(1024 * 1024 / BODY_WEIGHT_UNIT_BYTES))
+}
+
+/// Count cap for a per-key slot: the configured cap, else
+/// effectively unbounded (the global gate still bounds).
+fn per_key_count_cap(caps: Option<&PerApiKeyConfig>) -> usize {
+    caps.and_then(|c| c.max_concurrent_requests)
+        .unwrap_or(usize::MAX)
+}
+
+impl PerKeyGate {
+    /// Fresh gate for `key_count` configured keys.
+    pub fn new(caps: Option<PerApiKeyConfig>, key_count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            slots: (0..key_count)
+                .map(|_| {
+                    Arc::new(PerKeySlot {
+                        gate: ConcurrencyGate::with_byte_limit(
+                            per_key_count_cap(caps.as_ref()),
+                            per_key_byte_units(caps.as_ref()),
+                        ),
+                        rpm: Mutex::new(
+                            caps.and_then(|c| c.requests_per_minute)
+                                .map(|limit| FixedWindowRpm::with_margin(limit, 100)),
+                        ),
+                    })
+                })
+                .collect(),
+            caps,
+            rejected: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// The next config generation's gate: slots for surviving
+    /// indices are reused (held permits and RPM windows
+    /// preserved, caps resized in place), new indices get
+    /// fresh slots, removed indices drop (held permits keep
+    /// their gate alive until they finish). The aggregate
+    /// rejection counter carries over.
+    pub fn resized(&self, caps: Option<PerApiKeyConfig>, key_count: usize) -> Arc<Self> {
+        let slots = (0..key_count)
+            .map(|idx| match self.slots.get(idx) {
+                Some(slot) => {
+                    slot.gate.resize(per_key_count_cap(caps.as_ref()));
+                    slot.gate.set_byte_limit(per_key_byte_units(caps.as_ref()));
+                    let mut rpm = slot.rpm.lock();
+                    match (rpm.as_mut(), caps.and_then(|c| c.requests_per_minute)) {
+                        // Preserve the window; only the limit moves.
+                        (Some(window), Some(limit)) => window.set_limit(limit, 100),
+                        (None, Some(limit)) => {
+                            *rpm = Some(FixedWindowRpm::with_margin(limit, 100));
+                        }
+                        (Some(_), None) => *rpm = None,
+                        (None, None) => {}
+                    }
+                    slot.clone()
+                }
+                None => Arc::new(PerKeySlot {
+                    gate: ConcurrencyGate::with_byte_limit(
+                        per_key_count_cap(caps.as_ref()),
+                        per_key_byte_units(caps.as_ref()),
+                    ),
+                    rpm: Mutex::new(
+                        caps.and_then(|c| c.requests_per_minute)
+                            .map(|limit| FixedWindowRpm::with_margin(limit, 100)),
+                    ),
+                }),
+            })
+            .collect();
+        Arc::new(Self {
+            caps,
+            slots,
+            rejected: self.rejected.clone(),
+        })
+    }
+
+    /// Take this key's concurrency slot (count + byte charge).
+    /// `None` key = open mode, no slot. Acquisition order is
+    /// the caller's contract: per-key concurrency, then the
+    /// global gate, then per-key RPM — so a concurrency
+    /// rejection (either gate) never burns RPM budget.
+    pub fn try_acquire_concurrency(
+        &self,
+        key: Option<usize>,
+        weight_units: usize,
+    ) -> Result<Option<ConcurrencyPermit>, RouterError> {
+        let Some(idx) = key else {
+            return Ok(None);
+        };
+        let Some(slot) = self.slots.get(idx) else {
+            // Identity and slots come from one auth-pair
+            // snapshot, so this is unreachable; fail closed
+            // rather than serve uncapped if it ever happens.
+            debug_assert!(false, "per-key index {idx} beyond slot count");
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(RouterError::ClientConcurrencyLimit {
+                limit: self.error_limit(),
+            });
+        };
+        match slot
+            .gate
+            .try_acquire_weighted_client(weight_units, self.error_limit())
+        {
+            Ok(permit) => Ok(Some(permit)),
+            Err(err) => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+
+    /// Book one request against this key's RPM window, exact.
+    /// Called only after both concurrency gates admitted, at
+    /// the permit extractor — cache hits count (the cap bounds
+    /// client request rate, not upstream spend).
+    pub fn check_rpm(&self, key: Option<usize>) -> Result<(), RouterError> {
+        let Some(idx) = key else {
+            return Ok(());
+        };
+        let Some(slot) = self.slots.get(idx) else {
+            debug_assert!(false, "per-key index {idx} beyond slot count");
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(RouterError::ClientRateLimited {
+                limit: self.caps.and_then(|c| c.requests_per_minute).unwrap_or(0),
+                retry_after_secs: Some(1),
+            });
+        };
+        let mut rpm = slot.rpm.lock();
+        let Some(window) = rpm.as_mut() else {
+            return Ok(());
+        };
+        match window.reserve().0 {
+            Usability::Ready => Ok(()),
+            Usability::RateLimited(until) | Usability::Cooldown(until) => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                let secs = until
+                    .checked_duration_since(Instant::now())
+                    .map(|d| d.as_secs().saturating_add(1))
+                    .unwrap_or(1);
+                Err(RouterError::ClientRateLimited {
+                    limit: window.limit(),
+                    retry_after_secs: Some(u32::try_from(secs).unwrap_or(u32::MAX)),
+                })
+            }
+        }
+    }
+
+    /// The limit figure a concurrency rejection reports: the
+    /// count cap when set, else the byte budget in MiB.
+    fn error_limit(&self) -> usize {
+        self.caps
+            .and_then(|c| c.max_concurrent_requests.or(c.max_concurrent_body_mb))
+            .unwrap_or(0)
+    }
+
+    /// `(caps, aggregate rejected_total)` for
+    /// `GET /api/status`; `None` caps = feature off. Aggregate
+    /// only — never a per-key breakdown.
+    pub fn snapshot(&self) -> (Option<PerApiKeyConfig>, u64) {
+        (self.caps, self.rejected.load(Ordering::Relaxed))
+    }
 }
 
 /// Warn when the effective connection cap cannot hold the
@@ -1098,6 +1354,10 @@ struct AuthPair {
     /// variable name. The admin key names are deliberately absent:
     /// snippets authenticate inference only.
     connect_key_env: Option<String>,
+    /// Per-client-key fairness gate for this config
+    /// generation, sized to the inference key count and
+    /// swapped atomically with the keys it indexes.
+    per_key: Arc<PerKeyGate>,
 }
 
 /// First valid `server.api_key_env` name (the snippet reference).
@@ -1206,21 +1466,39 @@ impl Auth {
         matches!(self, Auth::Keys(_))
     }
 
-    /// Constant-time check against configured keys.
-    pub fn verify(&self, presented: Option<&str>) -> bool {
+    /// Number of configured keys (the per-key gate's bound).
+    pub fn key_count(&self) -> usize {
+        match self {
+            Auth::Open => 0,
+            Auth::Keys(keys) => keys.len(),
+        }
+    }
+
+    /// Identify the presenting key: `Some(Some(idx))` for the
+    /// first configured key that matches, `Some(None)` in open
+    /// mode (authenticated, no key identity), `None` for a
+    /// missing/invalid key. Constant-time discipline: every
+    /// configured key is compared with `ct_eq` and there is no
+    /// early exit on a match — the first match wins (duplicate
+    /// configured keys share one identity/slot), but timing
+    /// does not reveal which position matched.
+    pub fn identify(&self, presented: Option<&str>) -> Option<Option<usize>> {
         let Auth::Keys(keys) = self else {
-            return true; // open mode
+            return Some(None); // open mode
         };
-        let Some(presented) = presented else {
-            return false;
-        };
-        let mut matched = false;
-        for key in keys {
-            if ct_eq(key.as_bytes(), presented.as_bytes()) {
-                matched = true;
+        let presented = presented?;
+        let mut matched: Option<usize> = None;
+        for (idx, key) in keys.iter().enumerate() {
+            if ct_eq(key.as_bytes(), presented.as_bytes()) && matched.is_none() {
+                matched = Some(idx);
             }
         }
-        matched
+        matched.map(Some)
+    }
+
+    /// Constant-time check against configured keys.
+    pub fn verify(&self, presented: Option<&str>) -> bool {
+        self.identify(presented).is_some()
     }
 }
 
@@ -1462,6 +1740,7 @@ impl AppState {
             Duration::from_secs(cfg.cache.ttl_seconds),
         ));
 
+        let per_key = PerKeyGate::new(cfg.limits.per_api_key, auth.key_count());
         let state = Self {
             router: RwLock::new(router),
             registry,
@@ -1473,6 +1752,7 @@ impl AppState {
                 inference: auth,
                 admin: admin_auth,
                 connect_key_env: connect_key_env_name(cfg),
+                per_key,
             }),
             declared_rates_refresh: Mutex::new(()),
             bind_addr: cfg.bind_addr(),
@@ -1618,6 +1898,29 @@ impl AppState {
     /// Inference-surface verdict for a presented key.
     pub fn verify_inference_auth(&self, presented: Option<&str>) -> bool {
         self.auth_pair.lock().inference.verify(presented)
+    }
+
+    /// Inference identity for a presented key, with the
+    /// per-key gate of the same config generation: `None` =
+    /// unauthenticated; `Some((None, _))` = open mode;
+    /// `Some((Some(idx), gate))` = the first matching key's
+    /// slot in `gate`. One lock, so index and slots can never
+    /// come from different generations across a reload.
+    pub fn identify_inference(
+        &self,
+        presented: Option<&str>,
+    ) -> Option<(Option<usize>, Arc<PerKeyGate>)> {
+        let pair = self.auth_pair.lock();
+        pair.inference
+            .identify(presented)
+            .map(|idx| (idx, pair.per_key.clone()))
+    }
+
+    /// `(caps, aggregate rejected_total)` for
+    /// `limits.per_api_key`, for `GET /api/status`. Caps are
+    /// `None` when the table is absent. Aggregate only.
+    pub fn per_api_key_snapshot(&self) -> (Option<PerApiKeyConfig>, u64) {
+        self.auth_pair.lock().per_key.snapshot()
     }
 
     /// Admin-surface verdict: the admin keys when configured,
@@ -2220,11 +2523,22 @@ impl AppState {
         // Everything below is infallible.
         // One lock, one assignment: no request can observe the
         // new inference keys paired with the old admin keys.
-        *self.auth_pair.lock() = AuthPair {
-            inference: auth,
-            admin: admin_auth,
-            connect_key_env: connect_key_env_name(cfg),
-        };
+        {
+            // Resize under the same lock that swaps the pair:
+            // identity indices and per-key slots change
+            // generation atomically, while surviving slots keep
+            // their held permits and RPM windows.
+            let mut pair = self.auth_pair.lock();
+            let per_key = pair
+                .per_key
+                .resized(cfg.limits.per_api_key, auth.key_count());
+            *pair = AuthPair {
+                inference: auth,
+                admin: admin_auth,
+                connect_key_env: connect_key_env_name(cfg),
+                per_key,
+            };
+        }
         apply_rate_limits(&self.health, cfg);
         // Cooldown bounds apply live, both halves: the classifier
         // swapped with the rebuilt router above, and the health
@@ -2725,6 +3039,107 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("restoring"), "{err}");
+    }
+
+    #[test]
+    fn auth_identify_first_match_open_and_invalid() {
+        let auth = Auth::Keys(vec!["sk-a".into(), "sk-b".into(), "sk-a".into()]);
+        assert_eq!(
+            auth.identify(Some("sk-a")),
+            Some(Some(0)),
+            "first match wins"
+        );
+        assert_eq!(auth.identify(Some("sk-b")), Some(Some(1)));
+        assert_eq!(auth.identify(Some("sk-nope")), None);
+        assert_eq!(auth.identify(None), None);
+        assert_eq!(auth.key_count(), 3);
+        assert_eq!(Auth::Open.identify(None), Some(None), "open: no identity");
+        assert_eq!(Auth::Open.identify(Some("anything")), Some(None));
+        assert_eq!(Auth::Open.key_count(), 0);
+    }
+
+    fn per_key_caps(
+        count: Option<usize>,
+        body_mb: Option<usize>,
+        rpm: Option<u32>,
+    ) -> Option<PerApiKeyConfig> {
+        Some(PerApiKeyConfig {
+            max_concurrent_requests: count,
+            max_concurrent_body_mb: body_mb,
+            requests_per_minute: rpm,
+        })
+    }
+
+    #[test]
+    fn per_key_gate_isolates_keys_and_counts_rejections() {
+        let gate = PerKeyGate::new(per_key_caps(Some(1), None, None), 2);
+        let _held = gate.try_acquire_concurrency(Some(0), 1).unwrap();
+        // Same key saturated: client error, not global overload.
+        let err = gate.try_acquire_concurrency(Some(0), 1).unwrap_err();
+        assert_eq!(err, RouterError::ClientConcurrencyLimit { limit: 1 });
+        assert_eq!(err.status(), 503);
+        assert_eq!(err.code(), "client_concurrency_limit");
+        // Other key unaffected; open mode has no slot.
+        let _other = gate.try_acquire_concurrency(Some(1), 1).unwrap();
+        assert!(gate.try_acquire_concurrency(None, 1).unwrap().is_none());
+        let (caps, rejected) = gate.snapshot();
+        assert_eq!(caps, per_key_caps(Some(1), None, None));
+        assert_eq!(rejected, 1, "aggregate rejection count");
+    }
+
+    #[test]
+    fn per_key_byte_gate_keeps_lone_request_rule() {
+        // 1 MiB budget = 16 units; a lone oversize charge is
+        // admitted, a second while it is held is not.
+        let gate = PerKeyGate::new(per_key_caps(None, Some(1), None), 1);
+        let _held = gate.try_acquire_concurrency(Some(0), 512).unwrap();
+        let err = gate.try_acquire_concurrency(Some(0), 1).unwrap_err();
+        assert_eq!(
+            err,
+            RouterError::ClientConcurrencyLimit { limit: 1 },
+            "byte-only caps report the MiB budget"
+        );
+    }
+
+    #[test]
+    fn per_key_rpm_is_exact_and_isolated() {
+        let gate = PerKeyGate::new(per_key_caps(None, None, Some(2)), 2);
+        gate.check_rpm(Some(0)).unwrap();
+        gate.check_rpm(Some(0)).unwrap();
+        let err = gate.check_rpm(Some(0)).unwrap_err();
+        assert_eq!(err.status(), 429);
+        assert_eq!(err.code(), "client_rate_limit_exceeded");
+        assert!(err
+            .retry_after_secs()
+            .is_some_and(|s| (1..=60).contains(&s)));
+        // Other key's window is untouched; open mode uncapped.
+        gate.check_rpm(Some(1)).unwrap();
+        gate.check_rpm(None).unwrap();
+        assert_eq!(gate.snapshot().1, 1);
+    }
+
+    #[test]
+    fn per_key_resize_preserves_permits_window_and_counter() {
+        let gate = PerKeyGate::new(per_key_caps(Some(1), None, Some(1)), 1);
+        let held = gate.try_acquire_concurrency(Some(0), 1).unwrap();
+        gate.check_rpm(Some(0)).unwrap();
+        assert!(gate.check_rpm(Some(0)).is_err(), "window full");
+        // Reload: same caps, plus a second key. The held
+        // permit still occupies the slot and the RPM window
+        // is not refunded by the resize.
+        let gate2 = gate.resized(per_key_caps(Some(1), None, Some(1)), 2);
+        assert!(gate2.try_acquire_concurrency(Some(0), 1).is_err());
+        assert!(gate2.check_rpm(Some(0)).is_err(), "window preserved");
+        gate2.check_rpm(Some(1)).unwrap();
+        assert_eq!(gate2.snapshot().1, 3, "rejections carry across generations");
+        drop(held);
+        let _again = gate2.try_acquire_concurrency(Some(0), 1).unwrap();
+        // Raising the RPM limit in place admits against the
+        // same window (count preserved, limit moved).
+        let gate3 = gate2.resized(per_key_caps(Some(1), None, Some(3)), 2);
+        gate3.check_rpm(Some(0)).unwrap();
+        gate3.check_rpm(Some(0)).unwrap();
+        assert!(gate3.check_rpm(Some(0)).is_err(), "exact at the new limit");
     }
 
     #[test]

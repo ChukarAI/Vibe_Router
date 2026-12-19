@@ -212,8 +212,13 @@ keep_latest = true
 
 [guardrails]
 # Opt-in scanning of outbound request text on every surface
-# (OpenAI chat, Anthropic messages, Responses), after Caveman/
-# RTK and before the cache key. Default off. PII/secret patterns:
+# (OpenAI chat, Anthropic messages, Responses — messages plus
+# tool/function definitions), after Caveman/RTK and before the
+# cache key. Side endpoints (embeddings, moderations, rerank,
+# speech, images, transcription prompt) scan PII only over
+# their outbound text: injection phrases there are data to
+# classify/embed, not instructions, and moderations input must
+# reach the classifier. Default off. PII/secret patterns:
 # email, phone, Luhn-valid card-like numbers, well-known
 # API-key prefixes (sk-..., ghp_..., AKIA...), mod-97 IBANs.
 # Prompt-injection heuristics: conservative override phrases
@@ -244,6 +249,36 @@ allow_header_override = false
 # usage. Once reached, routing restricts to known-free models; with none
 # available the request fails 429 daily_budget_exceeded. Omit = disabled.
 # daily_budget_micros = 5000000
+
+# Uniform fairness caps applied to EACH configured client API key
+# (server.api_keys / server.api_key_env) individually, so one noisy
+# key cannot consume the whole global gate while other keys starve.
+# Every field is optional (at least one required; 0 rejected; the
+# table is rejected when no client keys are configured — open mode
+# has no key identity to cap). Duplicate configured keys share one
+# identity. There is no per-key spend cap: keys are anonymous slots,
+# not named clients, and spend attribution needs a client identity
+# model first (deferred, not approximated).
+# [limits.per_api_key]
+# Max concurrently served inference requests per key (held until the
+# response stream ends). Excess: 503 client_concurrency_limit
+# (Anthropic overloaded_error) + Retry-After: 1, never queued; other
+# keys still serve.
+# max_concurrent_requests = 8
+# Budget in MiB on summed declared request-body sizes in flight per
+# key (same charging + lone-request rule as the global byte gate).
+# max_concurrent_body_mb = 32
+# Exact fixed-window requests-per-minute per key (no safety margin).
+# Counted at the permit extractor, so cache hits count too — this
+# bounds client request rate, not upstream spend. A concurrency
+# rejection (per-key or global) never burns RPM budget: acquisition
+# order is per-key concurrency, then global, then per-key RPM.
+# Excess: 429 client_rate_limit_exceeded (Anthropic
+# rate_limit_error) + Retry-After to the window reset.
+# requests_per_minute = 120
+# GET /api/status reports per_api_key caps + aggregate
+# rejected_total only (no per-key breakdown). Hot-reloadable:
+# resizing preserves held permits and the current RPM window.
 
 [limits.cooldown]
 # Cooldown applied to a candidate that failed without a rule-specific one.
