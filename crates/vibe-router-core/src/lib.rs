@@ -38,7 +38,7 @@ pub use identity::canonical_model_identity;
 pub use model::{
     effort_rank, sanitize_capabilities, sanitize_effort_levels, Capability, Model, ModelSpec,
     MonthlyEstimate, MonthlyEstimateBasis, PriceMicros, QualitySignal, QualityTier, StatedLatency,
-    StatedLimits, EFFORT_LADDER, MONTHLY_ESTIMATE_DAYS,
+    StatedLimits, EFFORT_LADDER, MAX_PRICE_MICROS, MONTHLY_ESTIMATE_DAYS,
 };
 pub use payload::{
     anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,

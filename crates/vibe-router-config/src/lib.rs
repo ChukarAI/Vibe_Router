@@ -143,9 +143,33 @@ impl AppConfig {
     /// without reapplying, the restart-only check compared the
     /// file's host/port against the overridden built bind and
     /// warned `server.host/port` on every reload.
-    pub fn apply_host_port_overrides(&mut self, host: Option<&str>, port: Option<u16>) {
+    pub fn apply_host_port_overrides(
+        &mut self,
+        host: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<(), String> {
+        // CLI overrides get the same validation as the config
+        // file: `--port 0` used to bind ephemeral while
+        // /api/status advertised port 0, and a padded or
+        // bracketed-non-IPv6 `--host` failed later with a raw
+        // bind error instead of naming the flag.
+        if let Some(port) = port {
+            if port == 0 {
+                return Err("--port 0 is not allowed (it would bind an ephemeral port \
+                     the advertised endpoint cannot name); pass a real port"
+                    .to_string());
+            }
+        }
+        let host = host.map(schema::normalize_host_value);
+        if let Some(host) = &host {
+            if !schema::valid_bind_host(host) {
+                return Err(format!(
+                    "--host `{host}` is not a valid IP address or hostname \
+                     (no surrounding whitespace; IPv6 may be bare or [bracketed])"
+                ));
+            }
+        }
         if let Some(host) = host {
-            let host = schema::normalize_host_value(host);
             self.server.host = host.clone();
             self.router.server.host = host;
         }
@@ -153,6 +177,7 @@ impl AppConfig {
             self.server.port = port;
             self.router.server.port = port;
         }
+        Ok(())
     }
 }
 
@@ -233,7 +258,8 @@ mod tests {
         // Startup shape: file says 127.0.0.1:20128, flags override.
         let mut cfg = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\nport = 20128\n")
             .expect("valid config");
-        cfg.apply_host_port_overrides(Some("[::1]"), Some(20140));
+        cfg.apply_host_port_overrides(Some("[::1]"), Some(20140))
+            .unwrap();
         assert_eq!(cfg.server.host, "::1");
         assert_eq!(cfg.router.server.host, "::1");
         assert_eq!(cfg.server.port, 20140);
@@ -245,13 +271,15 @@ mod tests {
         // spurious restart-only warning.
         let mut fresh = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\nport = 20128\n")
             .expect("valid config");
-        fresh.apply_host_port_overrides(Some("[::1]"), Some(20140));
+        fresh
+            .apply_host_port_overrides(Some("[::1]"), Some(20140))
+            .unwrap();
         assert_eq!(fresh.bind_addr(), cfg.bind_addr());
 
         // Absent flags leave the file values alone.
         let mut plain = AppConfig::minimal();
         let before = plain.bind_addr();
-        plain.apply_host_port_overrides(None, None);
+        plain.apply_host_port_overrides(None, None).unwrap();
         assert_eq!(plain.bind_addr(), before);
     }
 }

@@ -91,6 +91,25 @@ pub(crate) fn normalize_host_value(host: &str) -> String {
     host.to_string()
 }
 
+/// True when a bind host is a valid IP or plausible hostname:
+/// no surrounding whitespace, all-numeric dotted strings must
+/// be real IPv4, bracketed IPv6 must already be normalized to
+/// the bare form. Shared by config validation and the CLI
+/// `--host` override, which used to bypass it entirely.
+pub fn valid_bind_host(host: &str) -> bool {
+    let numeric_dotted = !host.is_empty() && host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    host == host.trim()
+        && if numeric_dotted {
+            host.parse::<std::net::Ipv4Addr>().is_ok()
+        } else {
+            host.parse::<std::net::IpAddr>().is_ok()
+                || (!host.is_empty()
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
+        }
+}
+
 /// Canonical form of one CORS origin, or `None` when the value
 /// is not a bare `http(s)://host[:port]` origin. Shared by
 /// config normalization/validation and the server's request
@@ -497,19 +516,7 @@ impl RouterConfig {
             // than the one bound). Reject it like provider ids.
             // Bracketed IPv6 was normalized to the bare form at
             // load; anything still bracketed here is not IPv6.
-            let host = self.server.host.as_str();
-            let numeric_dotted =
-                !host.is_empty() && host.chars().all(|c| c.is_ascii_digit() || c == '.');
-            let valid = host == host.trim()
-                && if numeric_dotted {
-                    host.parse::<std::net::Ipv4Addr>().is_ok()
-                } else {
-                    host.parse::<std::net::IpAddr>().is_ok()
-                        || (!host.is_empty()
-                            && host
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
-                };
+            let valid = valid_bind_host(&self.server.host);
             if !valid {
                 return Err(ConfigError::invalid(format!(
                     "server.host `{}` is not a valid IP address or hostname \
@@ -593,6 +600,27 @@ impl RouterConfig {
                         "provider `{}` base_url `{}` is not a valid http(s) URL",
                         p.id, p.base_url
                     )));
+                }
+            }
+            // Declared prices obey the same ceiling the
+            // runtime-provider API enforces: over-ceiling
+            // config prices were advertised raw on /v1/models
+            // while charging clamped, so stated != charged.
+            for m in &p.models {
+                if let Some(price) = m.price_micros {
+                    for (field, value) in
+                        [("prompt", price.prompt), ("completion", price.completion)]
+                    {
+                        if value > vibe_router_core::MAX_PRICE_MICROS {
+                            return Err(ConfigError::invalid(format!(
+                                "provider `{}` model `{}` price_micros.{field} {value} \
+                                 exceeds the maximum {} micro-dollars per 1M tokens",
+                                p.id,
+                                m.id,
+                                vibe_router_core::MAX_PRICE_MICROS
+                            )));
+                        }
+                    }
                 }
             }
             // A key_strategy typo must not silently become round-robin.
@@ -3329,6 +3357,27 @@ id = "gpt-plain:free"
             RouterConfig::parse_str(&toml).is_err(),
             "duplicate rejected"
         );
+    }
+
+    #[test]
+    fn price_micros_over_ceiling_rejected() {
+        // Wave 36 audit L3: stated price must not exceed the
+        // charging ceiling (advertised raw, charged clamped).
+        let over = vibe_router_core::MAX_PRICE_MICROS + 1;
+        let toml = format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             price_micros = {{ prompt = {over}, completion = 1 }}\n"
+        );
+        let err = RouterConfig::parse_str(&toml).expect_err("over ceiling rejected");
+        assert!(err.to_string().contains("price_micros.prompt"), "{err}");
+        let at = vibe_router_core::MAX_PRICE_MICROS;
+        let toml = format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             price_micros = {{ prompt = {at}, completion = {at} }}\n"
+        );
+        RouterConfig::parse_str(&toml).expect("boundary passes");
     }
 
     #[test]

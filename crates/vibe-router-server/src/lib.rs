@@ -89,8 +89,7 @@ pub async fn serve(
     if !state.inference_auth_enabled() {
         // Open mode on anything but loopback is a live footgun: anyone on
         // the network can spend inference quota. Say so loudly at startup.
-        let host = bind.split(':').next().unwrap_or("");
-        if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        if !crate::state::bind_is_loopback(bind) {
             tracing::warn!(
                 "server is open (no API keys configured) on non-loopback address {bind}: \
                  anyone on the network can use it — set server.api_keys"

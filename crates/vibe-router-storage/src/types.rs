@@ -615,6 +615,8 @@ pub struct Rates {
 /// stored above it (or negative, from a pre-ceiling wrap) clamp
 /// to it on load so they price astronomically and trip the
 /// budget instead of disabling it.
+// Same value as core's MAX_PRICE_MICROS (storage does not
+// depend on core); config validation enforces that side.
 pub const MAX_RATE_MICROS: u64 = 1_000_000_000_000;
 
 impl Rates {

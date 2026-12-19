@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 36 batch C; no HIGH found). CLI
+  `--host`/`--port` overrides now get config-file validation
+  (`--port 0` refused instead of binding ephemeral while
+  `/api/status` advertised port 0; padded/bracketed-non-IPv6
+  hosts named at startup). Open-mode loopback warning uses
+  the real loopback predicate (`::1`, `127.0.0.2` no longer
+  false-warn). `config validate` checks `file:` secret
+  references readable/non-empty. Config `price_micros` over
+  the charging ceiling is rejected (stated price can no
+  longer disagree with charged). `update --check` sanitizes
+  the server-supplied tag; top-level `-c` before `update`
+  refuses instead of silently ignoring. Cache-hit usage rows
+  record measured latency, not synthetic zero. Boolean usage
+  aggregates count `!= 0` consistently, so corrupt non-binary
+  rows cannot inflate estimated/streamed counts.
+
 - **Per-credential daily budget design**
   (`docs/design/per-credential-daily-budget.md`, wave 36
   batch B; design only, nothing ships). Demand research

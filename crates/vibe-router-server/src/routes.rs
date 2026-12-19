@@ -1570,7 +1570,14 @@ pub async fn chat_completions(
     if let Some(key) = &cache_key {
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "cache HIT");
-            record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
+            record_cache_hit(
+                &state,
+                &requested_model,
+                false,
+                hit.usage,
+                role.clone(),
+                started.elapsed(),
+            );
             // Cached bodies are stored serialized; serve as-is.
             let mut resp = Response::new(Body::from(hit.body));
             *resp.status_mut() = StatusCode::OK;
@@ -1590,7 +1597,14 @@ pub async fn chat_completions(
     if let Some(key) = &stream_cache_key {
         if let Some(hit) = state.cache.get_stream(key) {
             tracing::info!(model = %requested_model, "stream cache HIT");
-            record_cache_hit(&state, &requested_model, true, hit.usage, role.clone());
+            record_cache_hit(
+                &state,
+                &requested_model,
+                true,
+                hit.usage,
+                role.clone(),
+                started.elapsed(),
+            );
             let stream = futures_util::stream::iter(
                 hit.frames
                     .into_iter()
@@ -2160,7 +2174,14 @@ pub async fn anthropic_messages(
     if let Some(key) = &cache_key {
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "Anthropic cache HIT");
-            record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
+            record_cache_hit(
+                &state,
+                &requested_model,
+                false,
+                hit.usage,
+                role.clone(),
+                started.elapsed(),
+            );
             // Cached bodies are stored serialized; parse for translation.
             let hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
@@ -2618,7 +2639,14 @@ pub async fn responses(
     if let Some(key) = &cache_key {
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "Responses cache HIT");
-            record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
+            record_cache_hit(
+                &state,
+                &requested_model,
+                false,
+                hit.usage,
+                role.clone(),
+                started.elapsed(),
+            );
             // Cached bodies are stored serialized; parse for translation.
             let hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
@@ -4568,6 +4596,7 @@ fn record_cache_hit(
     streamed: bool,
     usage: Option<vibe_router_core::Usage>,
     role: Option<String>,
+    latency: std::time::Duration,
 ) {
     let usage = usage.unwrap_or_default();
     let rec = vibe_router_storage::UsageRecord {
@@ -4582,6 +4611,10 @@ fn record_cache_hit(
         cache_creation_input_tokens: usage.cache_creation_input_tokens,
         usage_estimated: usage.estimated,
         cached: true,
+        // Measured hit latency, not synthetic zero: zero rows
+        // dragged avg/p50 latency aggregates toward a 0ms
+        // bucket no request was measured in.
+        latency,
         role,
         ..vibe_router_storage::UsageRecord::default()
     };

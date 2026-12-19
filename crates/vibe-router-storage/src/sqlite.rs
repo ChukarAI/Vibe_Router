@@ -2127,7 +2127,7 @@ fn totals_conn(conn: &rusqlite::Connection) -> BackendResult<Totals> {
                        COALESCE(total(status >= 400 AND status != 499), 0) AS failed,
                        COALESCE(total(prompt_tokens), 0) AS prompt_tokens,
                        COALESCE(total(completion_tokens), 0) AS completion_tokens,
-                       COALESCE(total(usage_estimated), 0) AS estimated_sum,
+                       COALESCE(total(usage_estimated != 0), 0) AS estimated_sum,
                        {usage_read} AS cache_read_input_tokens,
                        {usage_creation} AS cache_creation_input_tokens
                 FROM usage
@@ -3698,8 +3698,8 @@ fn usage_metrics_sql(cache: bool) -> String {
                    COALESCE(total(completion_tokens), 0) AS completion_tokens,
                    COALESCE(total(CASE WHEN cost_micros > 0
                                        THEN cost_micros ELSE 0 END), 0) AS cost_micros,
-                   COALESCE(total(usage_estimated), 0) AS estimated_sum,
-                   COALESCE(total(streamed), 0) AS streamed_sum,
+                   COALESCE(total(usage_estimated != 0), 0) AS estimated_sum,
+                   COALESCE(total(streamed != 0), 0) AS streamed_sum,
                    COALESCE(total(failovers), 0) AS failovers,
                    COALESCE(total(MAX(latency_ms, 0)), 0) AS latency_sum_ms,
                    COUNT(*) AS raw_requests,
@@ -3947,10 +3947,10 @@ fn prune_fold_sql() -> String {
         cost_micros = sat("cost_micros"),
         priced_cost_micros = sat("CASE WHEN cost_micros > 0 \
                  THEN cost_micros ELSE 0 END"),
-        estimated_sum = sat("usage_estimated"),
+        estimated_sum = sat("usage_estimated != 0"),
         estimated_rows = sat("usage_estimated != 0"),
         unpriced_rows = sat("unpriced != 0"),
-        streamed_sum = sat("streamed"),
+        streamed_sum = sat("streamed != 0"),
         failovers = sat("failovers"),
         latency_sum_ms = sat("MAX(latency_ms, 0)"),
     )

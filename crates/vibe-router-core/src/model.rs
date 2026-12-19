@@ -1,5 +1,14 @@
 //! Model identity and static metadata.
 
+/// Ceiling for one side of a stated price, micro-dollars per
+/// 1M tokens ($1,000,000 per 1M tokens — orders above any
+/// real price). One shared constant so config validation,
+/// the runtime-provider API, and storage charging all refuse
+/// or clamp at the same bound: an over-ceiling config price
+/// used to be advertised raw on `/v1/models` while charging
+/// clamped, so stated and charged prices disagreed.
+pub const MAX_PRICE_MICROS: u64 = 1_000_000_000_000;
+
 /// Stated per-million-token price, in micro-dollars.
 ///
 /// This is an advertised fact, not an estimate: it is present only when a

@@ -435,7 +435,12 @@ fn check_top_level_serve_flags(cli: &Cli) -> Result<()> {
     let config_ignored = opts.config != Path::new(DEFAULT_CONFIG)
         && matches!(
             cli.command,
-            Some(Commands::Serve(_) | Commands::Cache { .. } | Commands::Relay { .. })
+            Some(
+                Commands::Serve(_)
+                    | Commands::Cache { .. }
+                    | Commands::Relay { .. }
+                    | Commands::Update { .. },
+            )
         );
     if config_ignored {
         present.push("--config/-c");
@@ -791,8 +796,9 @@ fn resolve_endpoint(explicit: Option<String>, cfg: &AppConfig) -> String {
 /// compared the file's host/port against the overridden built
 /// bind and warned `server.host/port` on every reload (and a
 /// bracketed `--host [::1]` never matched the normalized form).
-fn apply_serve_overrides(cfg: &mut AppConfig, host: Option<&str>, port: Option<u16>) {
-    cfg.apply_host_port_overrides(host, port);
+fn apply_serve_overrides(cfg: &mut AppConfig, host: Option<&str>, port: Option<u16>) -> Result<()> {
+    cfg.apply_host_port_overrides(host, port)
+        .map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Render the serve banner box sized to its widest line (the
@@ -1090,7 +1096,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     // same overrides over each fresh file load.
     let serve_host = args.host.clone();
     let serve_port = args.port;
-    apply_serve_overrides(&mut cfg, serve_host.as_deref(), serve_port);
+    apply_serve_overrides(&mut cfg, serve_host.as_deref(), serve_port)?;
 
     let bind_addr = cfg.bind_addr();
     let config_path = if args.config.exists() {
@@ -1274,7 +1280,9 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                         // the server was built with
                                         // instead of warning
                                         // server.host/port every reload.
-                                        apply_serve_overrides(
+                                        // Validated at startup; the
+                                        // same flags cannot fail here.
+                                        let _ = apply_serve_overrides(
                                             &mut fresh,
                                             reload_host.as_deref(),
                                             reload_port,
@@ -1914,6 +1922,61 @@ fn validate_env_secrets(
     }
 }
 
+/// Every `file:` secret reference in the config, as
+/// `(where, path)`. Paths were resolved against the config
+/// directory at load, so they are checked as written here.
+fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
+    let mut refs = Vec::new();
+    let mut push_ref = |where_: String, value: &str| {
+        if let Some(vibe_router_core::SecretRef::File(path)) =
+            vibe_router_core::parse_secret_reference(value)
+        {
+            refs.push((where_, path));
+        }
+    };
+    for p in &cfg.providers {
+        push_ref(format!("provider `{}` auth.secret", p.id), &p.auth.secret);
+        for v in &p.auth.secrets {
+            push_ref(format!("provider `{}` auth.secrets", p.id), v);
+        }
+        for v in &p.auth.api_keys {
+            push_ref(format!("provider `{}` auth.api_keys", p.id), v);
+        }
+        for v in &p.api_keys {
+            push_ref(format!("provider `{}` api_keys", p.id), v);
+        }
+        for (name, value) in &p.headers {
+            push_ref(format!("provider `{}` header `{name}`", p.id), value);
+        }
+    }
+    refs
+}
+
+/// Check every `file:` secret reference is readable and
+/// non-empty after trim, without printing contents.
+/// `config validate` used to pass a missing key file and
+/// every request then failed locally at resolve time.
+fn validate_file_secrets(cfg: &AppConfig) -> Result<usize> {
+    let refs = file_secret_refs(cfg);
+    let mut problems = Vec::new();
+    for (where_, path) in &refs {
+        let where_ = sanitize_terminal(where_);
+        let path_shown = sanitize_terminal(path);
+        match std::fs::read_to_string(path) {
+            Ok(contents) if !contents.trim().is_empty() => {}
+            Ok(_) => problems.push(format!("{where_} names `{path_shown}`, which is empty")),
+            Err(_) => problems.push(format!(
+                "{where_} names `{path_shown}`, which cannot be read"
+            )),
+        }
+    }
+    if problems.is_empty() {
+        Ok(refs.len())
+    } else {
+        anyhow::bail!("unresolved file secrets:\n  - {}", problems.join("\n  - "))
+    }
+}
+
 fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     reject_json(&args, "config validate")?;
     let mut cfg = AppConfig::load(config_path_str(&args.config)?)
@@ -1923,7 +1986,9 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     let hardware = vibe_router_core::HardwareProfile::detect(None);
     cfg.storage.sqlite_path = expand_config_path(&hardware, &args.config, &cfg.storage.sqlite_path);
     let resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
-        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
+        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?
+        + validate_file_secrets(&cfg)
+            .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
 
     // Names/paths are config-supplied: sanitize before they hit
     // the terminal, and build one string so a closed pipe is a
@@ -3909,8 +3974,9 @@ fn cmd_update_check() -> Result<()> {
                     "vibe-router {current}: up to date (latest release {latest}).\n"
                 )),
                 _ => emit(&format!(
-                    "vibe-router {current}: latest release tag '{tag}' is not a plain version; \
-                     cannot compare.\n"
+                    "vibe-router {current}: latest release tag '{}' is not a plain version; \
+                     cannot compare.\n",
+                    sanitize_terminal(&tag)
                 )),
             }
         }
@@ -5870,20 +5936,37 @@ id = "m"
         // File values, then the startup override application.
         let mut cfg = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\nport = 20128\n")
             .expect("valid config");
-        apply_serve_overrides(&mut cfg, Some("[::1]"), Some(20140));
+        apply_serve_overrides(&mut cfg, Some("[::1]"), Some(20140)).unwrap();
         assert_eq!(cfg.bind_addr(), "::1:20140");
         // A reload loads the raw file again; reapplying the same
         // flags lands on the built bind exactly (bracketed IPv6
         // normalized the same way), so no restart-only warning.
         let mut fresh = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\nport = 20128\n")
             .expect("valid config");
-        apply_serve_overrides(&mut fresh, Some("[::1]"), Some(20140));
+        apply_serve_overrides(&mut fresh, Some("[::1]"), Some(20140)).unwrap();
         assert_eq!(fresh.bind_addr(), cfg.bind_addr());
         // No flags: file values stand.
         let mut plain = AppConfig::minimal();
         let before = plain.bind_addr();
-        apply_serve_overrides(&mut plain, None, None);
+        apply_serve_overrides(&mut plain, None, None).unwrap();
         assert_eq!(plain.bind_addr(), before);
+        // Wave 36 audit M1: overrides are validated like the
+        // config file — port 0 and bad hosts refuse loudly
+        // instead of binding ephemeral / failing raw at bind.
+        let mut bad = AppConfig::minimal();
+        assert!(apply_serve_overrides(&mut bad, None, Some(0)).is_err());
+        for host in ["", " 127.0.0.1 ", "[not-ipv6]", "bad host"] {
+            assert!(
+                apply_serve_overrides(&mut bad, Some(host), None).is_err(),
+                "{host:?} rejected"
+            );
+        }
+        for host in ["127.0.0.1", "localhost", "::1", "[::1]"] {
+            assert!(
+                apply_serve_overrides(&mut bad, Some(host), None).is_ok(),
+                "{host:?} accepted"
+            );
+        }
     }
 
     #[test]
@@ -5940,6 +6023,29 @@ id = "m"
         assert!(err.to_string().contains("not set"), "{err}");
         let empty = |_: &str| Some("  ".to_string());
         assert!(validate_env_secrets(&cfg, empty).is_err());
+    }
+
+    #[test]
+    fn file_secret_validation_checks_readable_nonempty() {
+        // Wave 36 audit L2: config validate used to pass a
+        // missing file: key; every request then failed locally.
+        let dir = std::env::temp_dir().join(format!("vr-file-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("k.key");
+        std::fs::write(&key, "  sk-file\n").unwrap();
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\"]\n",
+            key.display()
+        ))
+        .unwrap();
+        assert_eq!(validate_file_secrets(&cfg).unwrap(), 1);
+        std::fs::write(&key, "   \n").unwrap();
+        assert!(validate_file_secrets(&cfg).is_err(), "empty file fails");
+        std::fs::remove_file(&key).unwrap();
+        let err = validate_file_secrets(&cfg).unwrap_err();
+        assert!(err.to_string().contains("cannot be read"), "{err}");
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
