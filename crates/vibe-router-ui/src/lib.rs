@@ -425,6 +425,45 @@ mod tests {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
         assert!(html.contains("id=\"per-api-key-strip\""));
+        // Wave 40 batch C data-policy dashboard: summary card
+        // + per-provider declaration cards from /api/status.
+        // Unrestricted is neutral (never green-by-absence),
+        // unknown is stated as unknown (never no-training),
+        // declarations are operator-declared, not verified,
+        // provenance is not proof, eligibility is null (—)
+        // when not judged, and a failed poll clears the counts
+        // and cards instead of leaving them stale.
+        for needle in [
+            "statusData.data_policy",
+            "providers_declared",
+            "providers_unknown",
+            "providers_eligible",
+            "providers_ineligible",
+            "data_policy_eligible",
+            "renderDataPolicy(statusData)",
+            "renderDataPolicyUnavailable()",
+            "No requirement — unrestricted",
+            "absence of a restriction, not a privacy guarantee",
+            "operator-declared, not verified",
+            "can only tighten the operator requirement, never loosen it",
+            "Unknown is never read as no-training, zero retention, or unrestricted",
+            "provenance, not proof",
+            "stat-data-policy-declared",
+            "stat-data-policy-eligible",
+            "data-policy-badge",
+            "data-policy-grid",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(html.contains("data-i18n=\"data_policy_card\">Data Policy (operator-declared)"));
+        assert!(html.contains("id=\"data-policy-badge\""));
+        assert!(html.contains("id=\"data-policy-detail\""));
+        assert!(html.contains("id=\"stat-data-policy-declared\""));
+        assert!(html.contains("id=\"stat-data-policy-unknown\""));
+        assert!(html.contains("id=\"stat-data-policy-eligible\""));
+        assert!(html.contains("id=\"stat-data-policy-ineligible\""));
+        assert!(html.contains("id=\"data-policy-grid\""));
+        assert!(html.contains("not verified"));
 
         let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
         assert!(

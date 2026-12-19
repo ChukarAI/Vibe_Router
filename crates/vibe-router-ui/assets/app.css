@@ -437,6 +437,21 @@ h3 {
 
 .budget-strip .quota-line { font-size: 13px; }
 
+/* Data-policy card (wave 40 batch C): stat cells + per-provider
+   declaration cards inside the summary card, reusing the quota
+   grid/cards. Inner cards sit on the page background like the
+   cache card's, so the nesting reads at phone width. */
+/* Four small counts: 2x2 at phone width instead of four
+   full-width rows (the shared 180px floor cannot pair up
+   inside the padded summary card at 390px). */
+.data-policy-card .cards {
+  margin-bottom: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+}
+.data-policy-card .card { background: var(--bg); }
+.data-policy-card .quota-grid { margin-top: 14px; }
+.data-policy-card .quota-card { background: var(--bg); }
+
 /* Roles Allocation Cards */
 .roles-grid {
   display: grid;

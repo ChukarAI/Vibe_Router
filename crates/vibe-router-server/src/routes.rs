@@ -6122,12 +6122,32 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let mut providers = Vec::new();
     let mut data_policy_declared = 0usize;
     let mut data_policy_unknown = 0usize;
+    // Eligibility is judged only against a configured operator
+    // requirement: with none set there is nothing to judge, so
+    // the counts (and the per-provider flag) stay null rather
+    // than reading as "everyone eligible" — absence of a
+    // restriction is not a privacy verdict. The dashboard
+    // renders these; the check itself is the routing gate's.
+    let data_policy_requirement = state.router().policy().data_policy_requirement.clone();
+    let data_policy_judged = !data_policy_requirement.is_empty();
+    let mut data_policy_eligible = 0usize;
+    let mut data_policy_ineligible = 0usize;
     for id in registry.provider_ids() {
         if let Some(p) = registry.provider(&id) {
             if p.data_policy.is_some() {
                 data_policy_declared += 1;
             } else {
                 data_policy_unknown += 1;
+            }
+            let eligible = data_policy_judged.then(|| {
+                data_policy_requirement
+                    .check(p.data_policy.as_deref())
+                    .is_ok()
+            });
+            match eligible {
+                Some(true) => data_policy_eligible += 1,
+                Some(false) => data_policy_ineligible += 1,
+                None => {}
             }
             providers.push(json!({
                 "id": p.id,
@@ -6137,6 +6157,10 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
                 "passthrough": p.passthrough,
                 "billing": p.billing.map(|b| b.as_str()),
                 "data_policy": p.data_policy.as_ref().map(|policy| policy.to_json()),
+                // Null when no operator requirement is set (not
+                // judged); otherwise whether this provider's
+                // declaration satisfies it.
+                "data_policy_eligible": eligible,
                 "from_file": registry.is_file_provider(&p.id),
             }));
         }
@@ -6308,15 +6332,20 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         },
         // Data-policy routing (`[strategy.data_policy]`): the
         // operator requirement (null = no restriction) plus
-        // declared/unknown provider counts. Declarations are
+        // declared/unknown provider counts and, only when a
+        // requirement is set, eligible/ineligible counts judged
+        // by the routing gate's own check (null = not judged,
+        // never "everyone eligible"). Declarations are
         // operator-declared, not verified; unknown providers
         // are ineligible under any requirement. A per-request
         // `x-vibe-data-policy` header can only tighten this.
         "data_policy": {
-            "requirement": (!state.router().policy().data_policy_requirement.is_empty())
-                .then(|| state.router().policy().data_policy_requirement.to_json()),
+            "requirement": data_policy_judged
+                .then(|| data_policy_requirement.to_json()),
             "providers_declared": data_policy_declared,
             "providers_unknown": data_policy_unknown,
+            "providers_eligible": data_policy_judged.then_some(data_policy_eligible),
+            "providers_ineligible": data_policy_judged.then_some(data_policy_ineligible),
         },
         // Price ceiling (`strategy.max_price_*_per_mtok`):
         // the operator floor in dollars per 1M tokens (null
@@ -12221,5 +12250,78 @@ mod wave28_quota_tests {
         assert_eq!(budget["spent_today_micros"], 250_000, "{body}");
         assert_eq!(budget["remaining_micros"], 750_000, "{body}");
         assert!(budget["spend_as_of_age_ms"].as_u64().is_some(), "{body}");
+    }
+
+    /// Wave 40 batch C: `/api/status` data-policy counts for
+    /// the dashboard card. Eligibility is judged only when an
+    /// operator requirement is set — unrestricted reads null
+    /// (not judged), never "everyone eligible"; under a
+    /// requirement the counts and the per-provider flag come
+    /// from the routing gate's own check, so unknown and
+    /// declared-but-failing providers are both ineligible.
+    #[tokio::test]
+    async fn status_data_policy_counts_judged_only_under_requirement() {
+        let providers = "[[providers]]\nid = \"good\"\n\
+            base_url = \"https://93.184.216.34/v1\"\n\
+            [providers.data_policy]\ntraining = false\nretention = \"zero\"\n\
+            [[providers.models]]\nid = \"m\"\n\
+            [[providers]]\nid = \"trains\"\n\
+            base_url = \"https://93.184.216.35/v1\"\n\
+            [providers.data_policy]\ntraining = true\n\
+            [[providers.models]]\nid = \"m\"\n\
+            [[providers]]\nid = \"silent\"\n\
+            base_url = \"https://93.184.216.36/v1\"\n\
+            [[providers.models]]\nid = \"m\"\n";
+        let unrestricted = format!("[storage]\nsqlite_path = \"\"\n{providers}");
+        let state = state_from(&unrestricted).await;
+        let body = body_json(api_status(State(state)).await).await;
+        let policy = &body["data_policy"];
+        assert_eq!(policy["requirement"], Value::Null, "{body}");
+        assert_eq!(policy["providers_declared"], 2, "{body}");
+        assert_eq!(policy["providers_unknown"], 1, "{body}");
+        assert_eq!(
+            policy["providers_eligible"],
+            Value::Null,
+            "unrestricted is not judged, not all-eligible: {body}"
+        );
+        assert_eq!(policy["providers_ineligible"], Value::Null, "{body}");
+        assert_eq!(
+            find(&body["providers"], "id", "good")["data_policy_eligible"],
+            Value::Null,
+            "{body}"
+        );
+
+        let restricted = format!(
+            "[storage]\nsqlite_path = \"\"\n\
+             [strategy.data_policy]\nrequire_no_training = true\n\
+             max_retention = \"zero\"\n{providers}"
+        );
+        let state = state_from(&restricted).await;
+        let body = body_json(api_status(State(state)).await).await;
+        let policy = &body["data_policy"];
+        assert_eq!(policy["requirement"]["require_no_training"], true, "{body}");
+        assert_eq!(policy["requirement"]["max_retention"], "zero", "{body}");
+        assert_eq!(policy["providers_declared"], 2, "{body}");
+        assert_eq!(policy["providers_unknown"], 1, "{body}");
+        assert_eq!(policy["providers_eligible"], 1, "{body}");
+        assert_eq!(
+            policy["providers_ineligible"], 2,
+            "trains + unknown are both ineligible: {body}"
+        );
+        assert_eq!(
+            find(&body["providers"], "id", "good")["data_policy_eligible"],
+            true,
+            "{body}"
+        );
+        assert_eq!(
+            find(&body["providers"], "id", "trains")["data_policy_eligible"],
+            false,
+            "{body}"
+        );
+        assert_eq!(
+            find(&body["providers"], "id", "silent")["data_policy_eligible"],
+            false,
+            "unknown is ineligible under a requirement: {body}"
+        );
     }
 }

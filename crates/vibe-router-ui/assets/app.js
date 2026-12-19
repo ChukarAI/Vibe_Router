@@ -137,6 +137,39 @@ const I18N_EN = {
   guardrails_redacted: "Redacted Matches",
   guardrails_kinds: "email {email} · phone {phone} · card {card} · api key {api} · iban {iban} · injection {injection}",
   guardrails_hint: "Optional scanning of outbound request text. Off unless [guardrails] is enabled in the config or a request sends x-vibe-guardrails: on. Counts and kinds only — a matched value is never shown or logged.",
+  data_policy_card: "Data Policy (operator-declared)",
+  data_policy_unrestricted: "No requirement — unrestricted",
+  data_policy_req_no_train: "no training",
+  data_policy_req_retention_zero: "zero retention (ZDR)",
+  data_policy_req_retention: "retention ≤ {retention}",
+  data_policy_req_regions: "regions: {regions}",
+  data_policy_retention_zero: "zero",
+  data_policy_retention_safety_only: "safety only",
+  data_policy_retention_retained: "retained",
+  data_policy_retention_days: "retained, {days} days",
+  data_policy_detail_unrestricted: "No operator requirement is configured ([strategy.data_policy] absent): every provider may serve, declared or not. That is absence of a restriction, not a privacy guarantee — eligibility is not judged, so those counts read —.",
+  data_policy_detail_requirement: "Operator requirement from [strategy.data_policy]: {requirement}. A provider that does not satisfy it — including one whose declaration is unknown — never serves.",
+  data_policy_declared: "Providers Declared",
+  data_policy_unknown_count: "Providers Unknown",
+  data_policy_eligible: "Eligible Under Requirement",
+  data_policy_ineligible: "Ineligible Under Requirement",
+  data_policy_hint: "Declarations are operator-declared, not verified — the router enforces what the operator wrote and cannot check what an upstream actually does. A per-request x-vibe-data-policy header (no-train, zdr) can only tighten the operator requirement, never loosen it. Unknown means not stated, never no-training or unrestricted.",
+  data_policy_badge_declared: "declared (operator)",
+  data_policy_badge_eligible: "eligible",
+  data_policy_badge_ineligible: "ineligible",
+  data_policy_no_declaration: "No declaration — training, retention and regions are unknown / not stated. Unknown is never read as no-training, zero retention, or unrestricted.",
+  data_policy_training_no: "Training: declared no training",
+  data_policy_training_yes: "Training: declared trains on request data",
+  data_policy_training_unknown: "Training: unknown / not stated",
+  data_policy_retention_line: "Retention: {retention}",
+  data_policy_regions_line: "Regions: {regions}",
+  data_policy_regions_unknown: "Regions: unknown / not stated",
+  data_policy_declared_by: "Declared by {by}",
+  data_policy_declared_by_operator: "operator",
+  data_policy_source: "source: {source}",
+  data_policy_as_of: "as of {date}",
+  data_policy_provenance_note: "provenance, not proof",
+  data_policy_no_providers: "No providers registered — nothing declared, nothing to judge.",
   quota_health_title: "Provider Quota & Health",
   quota_basis: "Quota shows the lowest remaining reported by any model of the provider — reported figures are never summed across models or keys, and no headers seen means unknown, not zero. Measured success is trailing-24h recorded outcomes; the configured RPM is the router’s own cap, separate from provider quota.",
   roles_preview_title: "Active Orchestration Roles",
@@ -557,6 +590,39 @@ const I18N_FA = {
   guardrails_redacted: "موردهای پنهان‌شده",
   guardrails_kinds: "ایمیل {email} · تلفن {phone} · کارت {card} · کلید API {api} · IBAN {iban} · تزریق {injection}",
   guardrails_hint: "اسکن اختیاری متن درخواست‌های خروجی. خاموش است مگر اینکه [guardrails] در تنظیمات فعال شود یا درخواست هدر x-vibe-guardrails: on بفرستد. فقط شمارش و نوع نشان داده می‌شود — مقدار پیدا‌شده هرگز نشان داده یا ثبت نمی‌شود.",
+  data_policy_card: "سیاست داده (اعلام‌شده توسط اپراتور)",
+  data_policy_unrestricted: "الزامی نیست — بدون محدودیت",
+  data_policy_req_no_train: "بدون آموزش روی داده",
+  data_policy_req_retention_zero: "نگهداری صفر (ZDR)",
+  data_policy_req_retention: "نگهداری حداکثر {retention}",
+  data_policy_req_regions: "منطقه‌ها: {regions}",
+  data_policy_retention_zero: "صفر",
+  data_policy_retention_safety_only: "فقط برای بررسی ایمنی",
+  data_policy_retention_retained: "نگهداری می‌شود",
+  data_policy_retention_days: "نگهداری می‌شود، {days} روز",
+  data_policy_detail_unrestricted: "هیچ الزامی از طرف اپراتور تنظیم نشده است ([strategy.data_policy] وجود ندارد): هر ارائه‌دهنده‌ای می‌تواند پاسخ بدهد، چه اعلام کرده باشد چه نه. این نبودِ محدودیت است، نه تضمین حریم خصوصی — واجد شرایط بودن سنجیده نمی‌شود، برای همین آن شمارش‌ها — نشان داده می‌شوند.",
+  data_policy_detail_requirement: "الزام اپراتور از [strategy.data_policy]: {requirement}. ارائه‌دهنده‌ای که این الزام را برآورده نکند — از جمله آنکه اعلامش نامعلوم است — هرگز پاسخ نمی‌دهد.",
+  data_policy_declared: "ارائه‌دهنده‌های اعلام‌شده",
+  data_policy_unknown_count: "ارائه‌دهنده‌های نامعلوم",
+  data_policy_eligible: "واجد شرایط طبق الزام",
+  data_policy_ineligible: "فاقد شرایط طبق الزام",
+  data_policy_hint: "اعلام‌ها را اپراتور اعلام کرده و راستی‌آزمایی نشده‌اند — روتر همان چیزی را اجرا می‌کند که اپراتور نوشته و نمی‌تواند بررسی کند بالادست واقعاً چه می‌کند. هدر x-vibe-data-policy در هر درخواست (no-train، zdr) فقط می‌تواند الزام اپراتور را سخت‌تر کند، هرگز شل‌تر نمی‌کند. نامعلوم یعنی اعلام‌نشده، هرگز به معنای بدون آموزش یا بدون محدودیت نیست.",
+  data_policy_badge_declared: "اعلام‌شده (اپراتور)",
+  data_policy_badge_eligible: "واجد شرایط",
+  data_policy_badge_ineligible: "فاقد شرایط",
+  data_policy_no_declaration: "اعلامی نیست — آموزش روی داده، نگهداری و منطقه‌ها نامعلوم / اعلام‌نشده‌اند. نامعلوم هرگز به معنای بدون آموزش، نگهداری صفر یا بدون محدودیت خوانده نمی‌شود.",
+  data_policy_training_no: "آموزش روی داده: اعلام شده که آموزش نمی‌دهد",
+  data_policy_training_yes: "آموزش روی داده: اعلام شده که روی داده درخواست آموزش می‌دهد",
+  data_policy_training_unknown: "آموزش روی داده: نامعلوم / اعلام‌نشده",
+  data_policy_retention_line: "نگهداری داده: {retention}",
+  data_policy_regions_line: "منطقه‌های پردازش: {regions}",
+  data_policy_regions_unknown: "منطقه‌های پردازش: نامعلوم / اعلام‌نشده",
+  data_policy_declared_by: "اعلام‌کننده: {by}",
+  data_policy_declared_by_operator: "اپراتور",
+  data_policy_source: "منبع: {source}",
+  data_policy_as_of: "تاریخ بررسی: {date}",
+  data_policy_provenance_note: "این منشأ اعلام است، نه اثبات",
+  data_policy_no_providers: "ارائه‌دهنده‌ای ثبت نشده است — چیزی اعلام نشده و چیزی برای سنجیدن نیست.",
   quota_health_title: "سهمیه و سلامت ارائه‌دهنده‌ها",
   quota_basis: "سهمیه، کمترین مقدار باقی‌مانده‌ای است که هر یک از مدل‌های ارائه‌دهنده گزارش کرده — ارقام گزارش‌شده هرگز بین مدل‌ها یا کلیدها با هم جمع نمی‌شوند و نبودن هدر یعنی نامعلوم، نه صفر. موفقیت اندازه‌گیری‌شده بر اساس نتایج ثبت‌شده ۲۴ ساعت گذشته است؛ RPM تنظیم‌شده سقف خود روتر است و از سهمیه ارائه‌دهنده جداست.",
   roles_preview_title: "نقش‌های فعال ارکستراسیون",
@@ -1208,6 +1274,171 @@ function fmtTime(tsMs) {
 // response can never overwrite a newer one with staler data.
 let statusLoadInFlight = false;
 
+// ---------------------------------------------------------------- DATA POLICY
+//
+// Operator-declared data-policy surface (wave 40 batch C),
+// fed by /api/status `data_policy` + providers[].data_policy.
+// Declarations are operator-declared, not verified; a null
+// field is unknown / not stated and is never rendered as
+// no-training, zero retention, or unrestricted. Eligibility
+// is judged server-side by the routing gate's own check and
+// stays null (—) when no operator requirement is configured:
+// absence of a restriction is not a privacy verdict, so the
+// unrestricted badge is neutral, never green.
+
+function dataPolicyRetentionWord(retention, days) {
+  switch (retention) {
+    case "zero": return t("data_policy_retention_zero");
+    case "safety_only": return t("data_policy_retention_safety_only");
+    case "retained":
+      return days != null
+        ? t("data_policy_retention_days", { days })
+        : t("data_policy_retention_retained");
+    default: return t("unknown_not_stated");
+  }
+}
+
+function dataPolicyRequirementParts(requirement) {
+  const parts = [];
+  if (requirement.require_no_training) {
+    parts.push(t("data_policy_req_no_train"));
+  }
+  if (requirement.max_retention === "zero") {
+    parts.push(t("data_policy_req_retention_zero"));
+  } else if (requirement.max_retention) {
+    parts.push(t("data_policy_req_retention", {
+      retention: dataPolicyRetentionWord(requirement.max_retention, null),
+    }));
+  }
+  if (Array.isArray(requirement.regions)) {
+    parts.push(t("data_policy_req_regions", {
+      regions: ltr(requirement.regions.length ? requirement.regions.join(", ") : "∅"),
+    }));
+  }
+  return parts;
+}
+
+function renderDataPolicyCard(p) {
+  const card = el("div", "quota-card");
+  const head = el("div", "quota-head");
+  const title = el("div");
+  title.appendChild(el("span", "quota-provider", p.id));
+  if (p.display_name && p.display_name !== p.id) {
+    title.appendChild(el("div", "quota-display", p.display_name));
+  }
+  head.appendChild(title);
+  const policy = p.data_policy || null;
+  if (p.data_policy_eligible === true) {
+    head.appendChild(badge(t("data_policy_badge_eligible"), "ok"));
+  } else if (p.data_policy_eligible === false) {
+    head.appendChild(badge(t("data_policy_badge_ineligible"), "err"));
+  } else if (policy) {
+    head.appendChild(badge(t("data_policy_badge_declared"), ""));
+  } else {
+    head.appendChild(badge(t("unknown"), ""));
+  }
+  card.appendChild(head);
+
+  if (!policy) {
+    card.appendChild(el("div", "quota-unknown", t("data_policy_no_declaration")));
+    return card;
+  }
+  card.appendChild(el("div", "quota-line",
+    policy.training === false
+      ? t("data_policy_training_no")
+      : policy.training === true
+        ? t("data_policy_training_yes")
+        : t("data_policy_training_unknown")));
+  card.appendChild(el("div", "quota-line", t("data_policy_retention_line", {
+    retention: dataPolicyRetentionWord(policy.retention, policy.retention_days),
+  })));
+  card.appendChild(el("div", "quota-line",
+    Array.isArray(policy.regions) && policy.regions.length
+      ? t("data_policy_regions_line", { regions: ltr(policy.regions.join(", ")) })
+      : t("data_policy_regions_unknown")));
+  // Provenance, not proof: who declared it, where they read
+  // it, and when — each unknown when not stated.
+  const provenance = [
+    t("data_policy_declared_by", {
+      // The server's honesty label is the fixed word
+      // "operator"; localize it, keep any other value verbatim.
+      by: policy.declared_by === "operator"
+        ? t("data_policy_declared_by_operator")
+        : ltr(policy.declared_by || t("unknown_not_stated")),
+    }),
+    t("data_policy_source", { source: ltr(policy.source || t("unknown_not_stated")) }),
+    t("data_policy_as_of", { date: ltr(policy.as_of || t("unknown_not_stated")) }),
+    t("data_policy_provenance_note"),
+  ];
+  card.appendChild(el("div", "quota-unknown", provenance.join(" · ")));
+  return card;
+}
+
+function renderDataPolicy(statusData) {
+  const summary = statusData.data_policy || {};
+  const requirement = summary.requirement || null;
+  const parts = requirement ? dataPolicyRequirementParts(requirement) : [];
+  const policyBadge = $("data-policy-badge");
+  // A requirement object with no restricting part restricts
+  // nothing: render it as unrestricted, never as an empty
+  // badge over a "requirement: ." detail line.
+  if (parts.length === 0) {
+    // Unrestricted is the absence of a restriction, never a
+    // green verdict.
+    policyBadge.textContent = t("data_policy_unrestricted");
+    policyBadge.className = "badge";
+    $("data-policy-detail").textContent = t("data_policy_detail_unrestricted");
+  } else {
+    policyBadge.textContent = parts.join(" · ");
+    // Green only when at least one provider is eligible under
+    // the requirement; zero eligible is the loud state (every
+    // constrained request 403s), unknown counts stay neutral.
+    policyBadge.className = `badge ${
+      summary.providers_eligible === 0 ? "err" : summary.providers_eligible > 0 ? "ok" : ""
+    }`;
+    $("data-policy-detail").textContent = t("data_policy_detail_requirement", {
+      requirement: parts.join(" · "),
+    });
+  }
+  // Provider counts are exact small integers: fmtCount keeps
+  // them exact (no 1.0k rounding) and in Persian digits in fa.
+  const count = (value) => (value == null ? t("unavailable") : fmtCount(value));
+  $("stat-data-policy-declared").textContent = count(summary.providers_declared);
+  $("stat-data-policy-unknown").textContent = count(summary.providers_unknown);
+  // Null eligibility = not judged (no requirement), shown as
+  // —, never as an all-eligible count.
+  $("stat-data-policy-eligible").textContent =
+    summary.providers_eligible == null ? "—" : fmtCount(summary.providers_eligible);
+  $("stat-data-policy-ineligible").textContent =
+    summary.providers_ineligible == null ? "—" : fmtCount(summary.providers_ineligible);
+  const grid = $("data-policy-grid");
+  const providers = statusData.providers || [];
+  grid.replaceChildren(...providers.map((p) => renderDataPolicyCard(p)));
+  if (providers.length === 0) {
+    grid.appendChild(el("div", "quota-unknown", t("data_policy_no_providers")));
+  }
+}
+
+// A failed poll must not leave stale counts or provider cards
+// standing as current.
+function renderDataPolicyUnavailable() {
+  const grid = $("data-policy-grid");
+  if (grid) grid.replaceChildren();
+  const policyBadge = $("data-policy-badge");
+  if (policyBadge) {
+    policyBadge.textContent = t("unavailable_stale");
+    policyBadge.className = "badge err";
+  }
+  for (const id of [
+    "data-policy-detail",
+    "stat-data-policy-declared", "stat-data-policy-unknown",
+    "stat-data-policy-eligible", "stat-data-policy-ineligible",
+  ]) {
+    const node = $(id);
+    if (node) node.textContent = t("unavailable");
+  }
+}
+
 async function loadStatus() {
   if (statusLoadInFlight) return;
   statusLoadInFlight = true;
@@ -1374,6 +1605,10 @@ async function loadStatus() {
       injection: guardrailsCounters.injection || 0,
     });
 
+    // Data-policy summary + per-provider declaration cards,
+    // from the same status payload.
+    renderDataPolicy(statusData);
+
     // Quota/health cards + daily-budget strip. Countdowns and
     // ages are server-computed durations anchored at fetch
     // time (see fmtCountdown), refreshed by this 5s poll.
@@ -1384,6 +1619,8 @@ async function loadStatus() {
     console.error("Failed to load status:", e);
     // Stale quota cards must not stand as current.
     renderQuotaUnavailable();
+    // Same for data-policy counts and declaration cards.
+    renderDataPolicyUnavailable();
     const circuitBadge = $("circuit-summary-badge");
     if (circuitBadge) {
       circuitBadge.textContent = t("status_unavailable_stale");
@@ -1404,13 +1641,16 @@ async function loadStatus() {
       "stat-guardrails-scanned", "stat-guardrails-matches",
       "stat-guardrails-blocked", "stat-guardrails-redacted",
       "guardrails-actions", "guardrails-kinds",
+      "data-policy-detail",
+      "stat-data-policy-declared", "stat-data-policy-unknown",
+      "stat-data-policy-eligible", "stat-data-policy-ineligible",
     ]) {
       const node = $(id);
       if (node) node.textContent = t("unavailable");
     }
     // The badges fed by this fetch must not keep their last
     // (possibly green) verdict standing as if it were current.
-    for (const id of ["token-ratio-badge", "cache-badge", "guardrails-badge"]) {
+    for (const id of ["token-ratio-badge", "cache-badge", "guardrails-badge", "data-policy-badge"]) {
       const node = $(id);
       if (node) {
         node.textContent = t("unavailable_stale");

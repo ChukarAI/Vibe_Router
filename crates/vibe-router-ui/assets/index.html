@@ -167,6 +167,34 @@
       <p class="font-xs muted" data-i18n="guardrails_hint">Optional scanning of outbound request text. Off unless [guardrails] is enabled in the config or a request sends x-vibe-guardrails: on. Counts and kinds only — a matched value is never shown or logged.</p>
     </div>
 
+    <div class="token-counter-card data-policy-card">
+      <div class="token-counter-header">
+        <span class="label-accent" data-i18n="data_policy_card">Data Policy (operator-declared)</span>
+        <span class="badge" id="data-policy-badge" data-i18n="loading">loading…</span>
+      </div>
+      <p class="font-xs muted" id="data-policy-detail">—</p>
+      <div class="cards">
+        <div class="card">
+          <span class="label" data-i18n="data_policy_declared">Providers Declared</span>
+          <span id="stat-data-policy-declared" class="value">—</span>
+        </div>
+        <div class="card">
+          <span class="label" data-i18n="data_policy_unknown_count">Providers Unknown</span>
+          <span id="stat-data-policy-unknown" class="value">—</span>
+        </div>
+        <div class="card">
+          <span class="label" data-i18n="data_policy_eligible">Eligible Under Requirement</span>
+          <span id="stat-data-policy-eligible" class="value">—</span>
+        </div>
+        <div class="card">
+          <span class="label" data-i18n="data_policy_ineligible">Ineligible Under Requirement</span>
+          <span id="stat-data-policy-ineligible" class="value">—</span>
+        </div>
+      </div>
+      <p class="font-xs muted" data-i18n="data_policy_hint">Declarations are operator-declared, not verified — the router enforces what the operator wrote and cannot check what an upstream actually does. A per-request x-vibe-data-policy header (no-train, zdr) can only tighten the operator requirement, never loosen it. Unknown means not stated, never no-training or unrestricted.</p>
+      <div id="data-policy-grid" class="quota-grid"></div>
+    </div>
+
     <div class="section-head" style="margin-top: 28px;">
       <h2 data-i18n="quota_health_title">Provider Quota &amp; Health</h2>
       <span class="badge" id="quota-note" data-i18n="loading">loading…</span>
