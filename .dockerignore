@@ -1,0 +1,9 @@
+.git
+.github
+target
+dist
+*.db
+*.db-shm
+*.db-wal
+vibe-router.toml
+docs/assets
