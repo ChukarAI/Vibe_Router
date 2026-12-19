@@ -50,6 +50,7 @@ fn provider(id: &str, url: &str) -> ProviderConfig {
         }],
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
     }
 }
 
@@ -2245,6 +2246,7 @@ async fn provider_key_pool_rotates_and_survives_429() {
         }],
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
     }];
     cfg.router.providers = cfg.providers.clone();
 
@@ -2531,6 +2533,7 @@ async fn provider_api_exposes_key_counts() {
         }],
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
     }];
     cfg.router.providers = cfg.providers.clone();
 
@@ -4121,6 +4124,7 @@ fn pooled_cfg(url: &str, keys: Vec<&str>) -> AppConfig {
         }],
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
     }];
     cfg.router.providers = cfg.providers.clone();
     cfg
@@ -8333,6 +8337,90 @@ async fn guardrails_warn_off_invalid_and_clean_on_openai() {
 }
 
 #[tokio::test]
+async fn guardrails_header_off_cannot_bypass_block_or_redact() {
+    // Wave 31 H1: an inference client must not disable operator
+    // block/redact guardrails with `x-vibe-guardrails: off`.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-guardrails", "off")
+        .json(&guardrails_chat_payload("mail jane@company.com"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "off must not bypass block");
+    assert_eq!(mock.request_count(), 0);
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains("x-vibe-guardrails: off"),
+        "blocked message must not teach the bypass: {body}"
+    );
+
+    // Redact likewise still applies under `off`.
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Redact,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-guardrails", "off")
+        .json(&guardrails_chat_payload("mail jane@company.com"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let upstream = mock.request_text(0).await;
+    assert!(upstream.contains("[REDACTED:email]"), "{upstream}");
+    assert!(!upstream.contains("jane@company.com"), "{upstream}");
+
+    // Operator opt-in (`allow_header_override = true`): `off`
+    // disables even block, and the blocked message may say so.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    cfg.guardrails.allow_header_override = true;
+    cfg.router.guardrails = cfg.guardrails.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-guardrails", "off")
+        .json(&guardrails_chat_payload("mail jane@company.com"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "operator-allowed override");
+    assert!(resp.headers().get("x-vibe-guardrails-action").is_none());
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&guardrails_chat_payload("mail jane@company.com"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("x-vibe-guardrails: off"), "{body}");
+}
+
+#[tokio::test]
 async fn guardrails_redact_and_block_on_openai() {
     // Redact: the upstream sees markers, never the values.
     let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
@@ -8600,7 +8688,8 @@ async fn guardrails_cache_identity_status_and_reload() {
         .await
         .contains("mail [REDACTED:email] please"));
 
-    // Header `off` is a different cache identity again.
+    // Header `off` cannot bypass redact (wave 31 H1): same
+    // redacted cache identity, still scanned.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-guardrails", "off")
@@ -8608,12 +8697,15 @@ async fn guardrails_cache_identity_status_and_reload() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.headers().get("x-vr-cache").unwrap(), "MISS");
-    assert!(resp.headers().get("x-vibe-guardrails-action").is_none());
-    assert_eq!(mock.request_count(), 2);
+    assert_eq!(resp.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert_eq!(
+        resp.headers().get("x-vibe-guardrails-action").unwrap(),
+        "redact"
+    );
+    assert_eq!(mock.request_count(), 1);
 
     // Status block: config plus cumulative counters (the
-    // header-off request was not scanned).
+    // header-off request was scanned like the rest).
     let status: serde_json::Value = c
         .get(format!("{base}/api/status"))
         .send()
@@ -8627,11 +8719,12 @@ async fn guardrails_cache_identity_status_and_reload() {
     assert_eq!(status["guardrails"]["pii_action"], "redact");
     assert_eq!(status["guardrails"]["scan_injection"], true);
     assert_eq!(status["guardrails"]["injection_action"], "warn");
-    assert_eq!(status["guardrails"]["counters"]["requests_scanned"], 3);
-    assert_eq!(status["guardrails"]["counters"]["requests_with_matches"], 3);
+    assert_eq!(status["guardrails"]["allow_header_override"], false);
+    assert_eq!(status["guardrails"]["counters"]["requests_scanned"], 4);
+    assert_eq!(status["guardrails"]["counters"]["requests_with_matches"], 4);
     assert_eq!(status["guardrails"]["counters"]["blocked_requests"], 0);
-    assert_eq!(status["guardrails"]["counters"]["redacted_total"], 3);
-    assert_eq!(status["guardrails"]["counters"]["email"], 3);
+    assert_eq!(status["guardrails"]["counters"]["redacted_total"], 4);
+    assert_eq!(status["guardrails"]["counters"]["email"], 4);
     assert_eq!(status["guardrails"]["counters"]["injection"], 0);
 
     // Hot-reload disables: status and requests follow, and
@@ -8682,9 +8775,9 @@ async fn guardrails_cache_identity_status_and_reload() {
         .unwrap();
     assert_eq!(status["guardrails"]["enabled"], true);
     assert_eq!(status["guardrails"]["pii_action"], "block");
-    assert_eq!(status["guardrails"]["counters"]["requests_scanned"], 4);
+    assert_eq!(status["guardrails"]["counters"]["requests_scanned"], 5);
     assert_eq!(status["guardrails"]["counters"]["blocked_requests"], 1);
-    assert_eq!(status["guardrails"]["counters"]["email"], 4);
+    assert_eq!(status["guardrails"]["counters"]["email"], 5);
 }
 
 #[tokio::test]

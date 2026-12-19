@@ -943,14 +943,21 @@ impl GeminiToOpenAiStream {
         out
     }
 
-    /// Emit the terminal chunks when the upstream closes
-    /// without a `finishReason`. Idempotent.
+    /// The upstream closed without a `finishReason`: the
+    /// stream is truncated, so this emits an error payload —
+    /// never a fabricated `finish_reason: "stop"` over a
+    /// partial answer (wave 31 M2). Idempotent; a stream that
+    /// already terminated (finishReason/error/block) emits
+    /// nothing.
     pub fn finish(&mut self) -> Vec<String> {
         if self.finished {
             return Vec::new();
         }
         self.finished = true;
-        self.terminal_chunks()
+        vec![openai_error_payload(
+            "upstream Gemini stream truncated: connection closed without finishReason",
+            "api_error",
+        )]
     }
 
     /// Convert one Gemini SSE `data:` payload into zero or more
@@ -1516,6 +1523,23 @@ mod tests {
     }
 
     #[test]
+    fn stream_eof_without_finish_reason_is_truncation_error() {
+        // Wave 31 M2: EOF without finishReason must not fake stop.
+        let mut s = GeminiToOpenAiStream::new("m");
+        s.push(&json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}}]}).to_string());
+        let tail = s.finish();
+        assert!(
+            tail.iter().all(|c| !c.contains("finish_reason")),
+            "no fake finish: {tail:?}"
+        );
+        assert!(
+            tail.iter()
+                .any(|c| c.contains("\"error\"") && c.contains("truncated")),
+            "truncation error expected: {tail:?}"
+        );
+    }
+
+    #[test]
     fn stream_eof_finish_and_error_and_block() {
         let mut s = GeminiToOpenAiStream::new("m");
         s.push(
@@ -1524,10 +1548,11 @@ mod tests {
                                       "candidatesTokenCount": 1}})
             .to_string(),
         );
+        // EOF without finishReason is truncation (wave 31 M2):
+        // one error payload, no fabricated stop/usage terminal.
         let tail = s.finish();
-        assert_eq!(tail.len(), 2, "{tail:?}");
-        assert!(tail[0].contains("\"finish_reason\":\"stop\""), "{tail:?}");
-        assert!(tail[1].contains("\"prompt_tokens\":2"), "{tail:?}");
+        assert_eq!(tail.len(), 1, "{tail:?}");
+        assert!(tail[0].contains("truncated"), "{tail:?}");
         assert!(s.finish().is_empty());
 
         let mut s = GeminiToOpenAiStream::new("m");

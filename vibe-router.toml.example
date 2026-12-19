@@ -223,8 +223,11 @@ keep_latest = true
 # with [REDACTED:<kind>]; the redacted form is cached and sent)
 # | block (local 400, no upstream contact). injection_action =
 # warn (default) | block. A per-request `x-vibe-guardrails:
-# off|on` header overrides this section either way (invalid =
-# 400). Scanned responses carry x-vibe-guardrails-action /
+# on` header opts a request in; `off` disables scanning only
+# with allow_header_override = true below (default false),
+# or when every action is warn — clients cannot bypass
+# operator block/redact (invalid value = 400). Scanned
+# responses carry x-vibe-guardrails-action /
 # -matches / -kinds (counts and kinds only, plus x-vr- aliases);
 # a matched value is never logged or reported. GET /api/status
 # reports the config plus cumulative counters; the dashboard
@@ -234,6 +237,7 @@ scan_pii = true
 pii_action = "warn"
 scan_injection = true
 injection_action = "warn"
+allow_header_override = false
 
 [limits]
 # Daily spend cap in micro-dollars (1000000 = $1), UTC day, from recorded
@@ -435,6 +439,11 @@ base_url = "http://localhost:11434/api/chat"
 format = "ollama"
 auth = { secret = "" }
 passthrough = true
+# Client keep_alive and resource options (num_ctx, num_gpu,
+# num_thread, use_mlock, ...) are stripped by default —
+# they pin/resize models on this host. Benign sampling
+# options always pass. Uncomment only for trusted clients:
+# allow_ollama_client_options = true
 models = [
     { id = "llama3.2" },
     { id = "qwen2.5-coder:7b" }

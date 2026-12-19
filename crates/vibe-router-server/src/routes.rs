@@ -720,13 +720,26 @@ fn attach_rtk_headers(resp: &mut Response, saved_bytes: usize) {
     }
 }
 
-/// Resolve guardrails for one request: the
-/// `x-vibe-guardrails` header (`off|on`) overrides
-/// `[guardrails]` either way; absent, the config decides. An
-/// unrecognized value is `Err(())` — the caller answers its
-/// surface's 400 rather than silently serving a scanned (or
-/// unscanned) body the client did not ask for. Returns the
-/// effective config when guardrails apply.
+/// Whether this config enforces anything a client could
+/// bypass: a `block`/`redact` action on an enabled scanner.
+/// Warn-only configs enforce nothing.
+fn guardrails_enforcing(cfg: &vibe_router_config::GuardrailsConfig) -> bool {
+    (cfg.scan_pii && cfg.pii_action != vibe_router_config::GuardrailsPiiAction::Warn)
+        || (cfg.scan_injection
+            && cfg.injection_action != vibe_router_config::GuardrailsInjectionAction::Warn)
+}
+
+/// Resolve guardrails for one request. Absent header: the
+/// config decides. `on` always opts in (stricter). `off`
+/// disables scanning only when the operator set
+/// `allow_header_override`, or when nothing is enforced
+/// (warn-only: disabling costs reporting only) — otherwise
+/// an inference client could switch off operator
+/// block/redact with one header (wave 31 H1), so the
+/// enabled config applies as if the header were absent.
+/// An unrecognized value is `Err(())` — the caller answers
+/// its surface's 400. Returns the effective config when
+/// guardrails apply.
 fn resolve_guardrails(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -737,7 +750,13 @@ fn resolve_guardrails(
         Some(value) => {
             let raw = value.to_str().map_err(|_| ())?;
             match raw.trim().to_ascii_lowercase().as_str() {
-                "off" => Ok(None),
+                "off" => {
+                    if cfg.allow_header_override || !guardrails_enforcing(&cfg) {
+                        Ok(None)
+                    } else {
+                        Ok(cfg.enabled.then_some(cfg))
+                    }
+                }
                 "on" => Ok(Some(cfg)),
                 _ => Err(()),
             }
@@ -794,12 +813,25 @@ fn apply_guardrails_config(
 }
 
 /// Local 400 message for a guardrails-blocked request: counts
-/// and kinds only, never a matched value.
-fn guardrails_blocked_message(stats: &vibe_router_translate::GuardrailsStats) -> String {
-    format!(
-        "guardrails blocked this request locally ({}); no upstream was contacted.          Remove the flagged content or send `x-vibe-guardrails: off` if your          deployment allows it",
-        stats.kinds_summary()
-    )
+/// and kinds only, never a matched value. The `off` header
+/// is mentioned only when the operator allows the override —
+/// otherwise the message would teach the bypass it refuses
+/// (wave 31 H1).
+fn guardrails_blocked_message(
+    stats: &vibe_router_translate::GuardrailsStats,
+    allow_header_override: bool,
+) -> String {
+    if allow_header_override {
+        format!(
+            "guardrails blocked this request locally ({}); no upstream was contacted. Remove the flagged content or send `x-vibe-guardrails: off` if your deployment allows it",
+            stats.kinds_summary()
+        )
+    } else {
+        format!(
+            "guardrails blocked this request locally ({}); no upstream was contacted. Remove the flagged content",
+            stats.kinds_summary()
+        )
+    }
 }
 
 /// Transparency headers for a scanned request, on success,
@@ -939,8 +971,8 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
 /// handler's contract identical to the other surfaces (shape
 /// first, translation second) and catches the fields whose
 /// wrong type would otherwise be read as absent. Unknown
-/// top-level fields stay allowed (forward compatibility).
-/// Returns `(message, param)`.
+/// top-level fields reject in the translator (allowlist,
+/// wave 31 M4). Returns `(message, param)`.
 fn validate_responses_shape(body: &Value) -> Option<(String, &'static str)> {
     if !body.is_object() {
         return Some(("request body must be a JSON object".into(), ""));
@@ -1114,7 +1146,8 @@ pub async fn chat_completions(
     };
     let rtk_stats = apply_rtk_config(&state, &mut body, rtk.as_ref());
 
-    // Guardrails: resolve (header overrides `[guardrails]`)
+    // Guardrails: resolve (header `on` opts in; `off` only
+    // where the operator allows it — see resolve_guardrails)
     // and scan BEFORE the cache key below, after RTK. A block
     // refuses locally — no cache lookup, no upstream contact,
     // no usage row (like an invalid header value).
@@ -1128,7 +1161,10 @@ pub async fn chat_completions(
     };
     let guardrails_stats = apply_guardrails_config(&state, &mut body, guardrails.as_ref());
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
-        let mut resp = error_response(&RouterError::BadRequest(guardrails_blocked_message(&stats)));
+        let mut resp = error_response(&RouterError::BadRequest(guardrails_blocked_message(
+            &stats,
+            guardrails.as_ref().is_some_and(|c| c.allow_header_override),
+        )));
         attach_guardrails_headers(&mut resp, guardrails_stats);
         return resp;
     }
@@ -1648,7 +1684,10 @@ pub async fn anthropic_messages(
         let mut resp = anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            &guardrails_blocked_message(&stats),
+            &guardrails_blocked_message(
+                &stats,
+                guardrails.as_ref().is_some_and(|c| c.allow_header_override),
+            ),
         );
         attach_guardrails_headers(&mut resp, guardrails_stats);
         return resp;
@@ -2071,7 +2110,10 @@ pub async fn responses(
     let guardrails_stats = apply_guardrails_config(&state, &mut routed_body, guardrails.as_ref());
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = responses_error(&vibe_router_translate::ResponsesError {
-            message: guardrails_blocked_message(&stats),
+            message: guardrails_blocked_message(
+                &stats,
+                guardrails.as_ref().is_some_and(|c| c.allow_header_override),
+            ),
             param: None,
             code: Some("guardrails_blocked".into()),
         });
@@ -4722,16 +4764,15 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "saved_bytes_total": state.rtk_saved_total(),
         },
         // Guardrails (`[guardrails]`): config state plus
-        // cumulative counters since process start. A
-        // per-request `x-vibe-guardrails` header can still
-        // override the config either way. Counts and kinds
-        // only — a matched value is never reported.
+        // cumulative counters since process start. Counts
+        // and kinds only — a matched value is never reported.
         "guardrails": {
             "enabled": state.guardrails_snapshot().enabled,
             "scan_pii": state.guardrails_snapshot().scan_pii,
             "pii_action": state.guardrails_snapshot().pii_action.as_str(),
             "scan_injection": state.guardrails_snapshot().scan_injection,
             "injection_action": state.guardrails_snapshot().injection_action.as_str(),
+            "allow_header_override": state.guardrails_snapshot().allow_header_override,
             "counters": {
                 "requests_scanned": state.guardrails_counters().requests_scanned,
                 "requests_with_matches": state.guardrails_counters().requests_with_matches,

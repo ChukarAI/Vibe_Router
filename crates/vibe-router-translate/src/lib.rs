@@ -103,7 +103,8 @@ pub use guardrails::{
 };
 pub use ndjson::{NdjsonDecoder, NdjsonFailure};
 pub use ollama_upstream::{
-    ollama_to_openai_response, openai_to_ollama_request, OllamaToOpenAiStream,
+    ollama_to_openai_response, openai_to_ollama_request,
+    openai_to_ollama_request_with_client_options, OllamaToOpenAiStream,
 };
 pub use responses::{
     openai_chunk_to_responses_events, openai_to_responses_response,

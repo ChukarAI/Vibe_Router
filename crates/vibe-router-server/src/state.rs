@@ -2424,6 +2424,9 @@ pub fn provider_from_runtime(
             Some("subscription") => Some(ProviderBilling::Subscription),
             _ => None,
         },
+        // File-config opt-in only: a runtime-registered
+        // provider never lets clients shape Ollama resources.
+        allow_ollama_client_options: false,
     }
 }
 
@@ -3504,6 +3507,7 @@ mod tests {
             }],
             passthrough: false,
             billing: None,
+            allow_ollama_client_options: false,
         }];
         c.router.providers = c.providers.clone();
         let state = AppState::build(&c, None).await.unwrap();

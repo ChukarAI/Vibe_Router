@@ -20,9 +20,16 @@
 //! execute them and must not pretend the client can), unknown or
 //! server input item types, and Files-API `file_id`-only image/file
 //! parts (the id is meaningless outside OpenAI's namespace).
-//! `store`/`include` are accepted and ignored (`store` echoes
-//! `false`: nothing is stored), `truncation: "auto"` is accepted
-//! and echoes `"disabled"` (the Router never truncates input).
+//! `store` is accepted and echoes `false` (nothing is
+//! stored), `truncation: "auto"` is accepted and echoes
+//! `"disabled"` (the Router never truncates input). Unknown
+//! top-level fields are a loud `400` naming the field — never
+//! a silent drop (wave 31 M4); `include` accepts only
+//! `reasoning.encrypted_content` (surfaced as
+//! `encrypted_content: null` on reasoning items: the Router
+//! has no encrypted reasoning to give, and says so in-band
+//! rather than dropping the request), and `top_logprobs > 0`
+//! rejects, since no logprobs are produced.
 //!
 //! Custom tools (Codex's `apply_patch` is the load-bearing one)
 //! become canonical function tools with a single required string
@@ -117,6 +124,9 @@ pub struct ResponsesContext {
     /// Names declared as `custom` tools: their canonical calls
     /// unwrap back into `custom_tool_call` items.
     pub custom_tool_names: HashSet<String>,
+    /// `include: ["reasoning.encrypted_content"]` was sent:
+    /// reasoning items carry `encrypted_content: null`.
+    pub include_encrypted_reasoning: bool,
 }
 
 impl ResponsesContext {
@@ -177,6 +187,47 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         code: Some("invalid_request".to_string()),
     })?;
 
+    // Top-level allowlist (wave 31 M4): a field this surface
+    // does not interpret must not be silently dropped — the
+    // client believes it took effect. Loud 400 naming it.
+    const KNOWN_FIELDS: &[&str] = &[
+        "background",
+        "conversation",
+        "include",
+        "input",
+        "instructions",
+        "max_output_tokens",
+        "metadata",
+        "model",
+        "parallel_tool_calls",
+        "previous_response_id",
+        "prompt",
+        "prompt_cache_key",
+        "reasoning",
+        "safety_identifier",
+        "service_tier",
+        "store",
+        "stream",
+        "temperature",
+        "text",
+        "tool_choice",
+        "tools",
+        "top_logprobs",
+        "top_p",
+        "truncation",
+    ];
+    for field in obj.keys() {
+        if !KNOWN_FIELDS.contains(&field.as_str()) {
+            return Err(ResponsesError::new(
+                format!(
+                    "unknown field `{field}` is not supported on this surface; \
+                     remove it rather than having it silently ignored"
+                ),
+                field.clone(),
+            ));
+        }
+    }
+
     // Server-side state the Router does not keep. Each is a loud
     // 400 naming the parameter: silently ignoring
     // `previous_response_id` would answer without the history the
@@ -207,23 +258,68 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
             ));
         }
     }
-    // Accepted and ignored: nothing is stored (`store` echoes
-    // false) and no extra output fields are produced (`include`).
+    // `store` echoes false: nothing is stored.
     if obj
         .get("store")
         .is_some_and(|v| !v.is_boolean() && !v.is_null())
     {
         return Err(ResponsesError::new("`store` must be a boolean", "store"));
     }
+    // `include`: only `reasoning.encrypted_content` is
+    // handled (reasoning items then carry
+    // `encrypted_content: null` — no encrypted reasoning
+    // exists to give, surfaced in-band instead of dropped).
+    // Every other include names output this surface cannot
+    // produce (server-tool results, …): loud 400.
+    let mut include_encrypted_reasoning = false;
     if let Some(include) = obj.get("include").filter(|v| !v.is_null()) {
-        let valid = include
-            .as_array()
-            .is_some_and(|items| items.iter().all(Value::is_string));
-        if !valid {
+        let Some(items) = include.as_array() else {
             return Err(ResponsesError::new(
                 "`include` must be an array of strings",
                 "include",
             ));
+        };
+        for item in items {
+            match item.as_str() {
+                Some("reasoning.encrypted_content") => {
+                    include_encrypted_reasoning = true;
+                }
+                Some(other) => {
+                    return Err(ResponsesError::new(
+                        format!(
+                            "`include` value `{other}` is not supported: \
+                             this surface cannot produce it"
+                        ),
+                        "include",
+                    ));
+                }
+                None => {
+                    return Err(ResponsesError::new(
+                        "`include` must be an array of strings",
+                        "include",
+                    ));
+                }
+            }
+        }
+    }
+    // `top_logprobs`: no logprobs are produced, so a positive
+    // request rejects loudly instead of echoing 0 over a
+    // silently dropped knob. `0`/absent is the echo default.
+    if let Some(top_logprobs) = obj.get("top_logprobs").filter(|v| !v.is_null()) {
+        match top_logprobs.as_u64() {
+            Some(0) => {}
+            Some(_) => {
+                return Err(ResponsesError::new(
+                    "`top_logprobs` is not supported: this surface produces no logprobs",
+                    "top_logprobs",
+                ));
+            }
+            None => {
+                return Err(ResponsesError::new(
+                    "`top_logprobs` must be a non-negative integer",
+                    "top_logprobs",
+                ));
+            }
         }
     }
     // `truncation: "auto"` is accepted; the echo is always
@@ -266,6 +362,7 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         prompt_cache_key: None,
         safety_identifier: None,
         custom_tool_names: HashSet::new(),
+        include_encrypted_reasoning,
     };
 
     let mut messages: Vec<Value> = Vec::new();
@@ -1196,7 +1293,7 @@ fn responses_usage(usage: Option<&Value>) -> Value {
         "input_tokens_details": {"cached_tokens": cached},
         "output_tokens": output,
         "output_tokens_details": {"reasoning_tokens": reasoning},
-        "total_tokens": input + output
+        "total_tokens": input.saturating_add(output)
     })
 }
 
@@ -1388,6 +1485,22 @@ fn canonical_tool_calls(message: &Value) -> Vec<(String, String, String)> {
     calls
 }
 
+/// A reasoning output item. When the client included
+/// `reasoning.encrypted_content`, the item carries
+/// `encrypted_content: null`: requested, answered in-band,
+/// never silently dropped (wave 31 M4).
+fn reasoning_item(ctx: &ResponsesContext, id: String, summary: Value) -> Value {
+    let mut item = json!({
+        "id": id,
+        "type": "reasoning",
+        "summary": summary
+    });
+    if ctx.include_encrypted_reasoning {
+        item["encrypted_content"] = Value::Null;
+    }
+    item
+}
+
 /// Convert a canonical (OpenAI chat) response body to a Responses
 /// response object. `finish_reason: "length"` / `"content_filter"`
 /// become `status: "incomplete"` with the matching
@@ -1416,11 +1529,11 @@ pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> V
     let mut output: Vec<Value> = Vec::new();
     if ctx.summary_requested {
         if let Some(reasoning) = reasoning_text(&message).filter(|t| !t.is_empty()) {
-            output.push(json!({
-                "id": format!("rs_{}", output.len()),
-                "type": "reasoning",
-                "summary": [{"type": "summary_text", "text": reasoning}]
-            }));
+            output.push(reasoning_item(
+                ctx,
+                format!("rs_{}", output.len()),
+                json!([{"type": "summary_text", "text": reasoning}]),
+            ));
         }
     }
     let (text, refusal) = message_text_and_refusal(&message);
@@ -1626,11 +1739,11 @@ impl ResponsesStreamState {
     /// terminal response's `output`.
     fn item_final(&self, item: &StreamItem, status: &str) -> Value {
         match item.kind {
-            ItemKind::Reasoning => json!({
-                "id": item.id,
-                "type": "reasoning",
-                "summary": [{"type": "summary_text", "text": item.text}]
-            }),
+            ItemKind::Reasoning => reasoning_item(
+                &self.ctx,
+                item.id.clone(),
+                json!([{"type": "summary_text", "text": item.text}]),
+            ),
             ItemKind::Message => {
                 let mut value = message_item(item.output_index, &item.text, &item.refusal, status);
                 value["id"] = json!(item.id);
@@ -1686,9 +1799,7 @@ impl ResponsesStreamState {
             }
         };
         let added = match item.kind {
-            ItemKind::Reasoning => json!({
-                "id": item.id, "type": "reasoning", "summary": []
-            }),
+            ItemKind::Reasoning => reasoning_item(&self.ctx, item.id.clone(), json!([])),
             ItemKind::Message => json!({
                 "id": item.id, "type": "message", "status": "in_progress",
                 "role": "assistant", "content": []
@@ -2541,15 +2652,27 @@ pub fn responses_stream_error_events_typed(
     out
 }
 
-/// Flush the deferred terminal event at stream end (channel
-/// closed without `[DONE]`): best-known usage, no fabricated
-/// content. No-op once a terminal event went out.
+/// Flush the terminal event at stream end (channel closed
+/// without `[DONE]`). Only a stream that saw a
+/// `finish_reason` (deferred for its usage chunk) completes;
+/// anything else was truncated mid-answer and ends in
+/// `response.failed` — never a fabricated
+/// `response.completed` (wave 31 M2). No-op once a terminal
+/// event went out.
 pub fn responses_stream_finish_events(state: &mut ResponsesStreamState) -> Vec<String> {
     let mut out = Vec::new();
-    if !state.finished {
-        state.finish_terminal(&mut out);
+    if state.finished {
+        return out;
     }
-    out
+    if state.finish_reason.is_some() {
+        state.finish_terminal(&mut out);
+        out
+    } else {
+        responses_stream_error_events(
+            state,
+            "upstream stream truncated: connection closed without a finish reason",
+        )
+    }
 }
 
 /// Synthesize a well-formed Responses SSE sequence from a
@@ -3355,7 +3478,9 @@ mod tests {
         assert_eq!(events[2]["code"], "rate_limit");
         assert_eq!(events[3]["response"]["error"]["code"], "rate_limit");
 
-        // Channel closed mid-stream: finish flushes a terminal.
+        // Channel closed mid-stream without a finish_reason:
+        // truncated — response.failed, never response.completed
+        // (wave 31 M2).
         let mut state = ResponsesStreamState::new(ctx);
         let mut frames = openai_chunk_to_responses_events(
             r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
@@ -3364,8 +3489,65 @@ mod tests {
         frames.extend(responses_stream_finish_events(&mut state));
         assert_eq!(
             event_types(&frames).last().map(String::as_str),
-            Some("response.completed")
+            Some("response.failed")
         );
+        assert!(state.errored && state.finished);
+    }
+
+    #[test]
+    fn unknown_top_level_fields_and_unsupported_knobs_reject() {
+        // Wave 31 M4: unknown top-level fields are a loud 400
+        // naming the field, not a silent drop.
+        let err = reject(json!({
+            "model": "m", "input": "hi", "banana_field": 1
+        }));
+        assert_eq!(err.param.as_deref(), Some("banana_field"), "{err}");
+        assert!(err.message.contains("banana_field"), "{err}");
+        // top_logprobs > 0 cannot be honoured: loud, param named.
+        let err = reject(json!({
+            "model": "m", "input": "hi", "top_logprobs": 5
+        }));
+        assert_eq!(err.param.as_deref(), Some("top_logprobs"), "{err}");
+        // top_logprobs: 0 is the echo default and passes.
+        translate(json!({"model": "m", "input": "hi", "top_logprobs": 0}));
+        // Unsupported include values reject; the Codex-shaped
+        // reasoning.encrypted_content is handled (null, below).
+        let err = reject(json!({
+            "model": "m", "input": "hi",
+            "include": ["file_search_call.results"]
+        }));
+        assert_eq!(err.param.as_deref(), Some("include"), "{err}");
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "reasoning": {"summary": "auto"},
+            "include": ["reasoning.encrypted_content"]
+        }));
+        let resp = openai_to_responses_response(
+            &json!({"choices": [{"message": {
+                "role": "assistant", "content": "go",
+                "reasoning_content": "plan"}, "finish_reason": "stop"}]}),
+            &ctx,
+        );
+        assert_eq!(resp["output"][0]["type"], "reasoning", "{resp}");
+        assert!(
+            resp["output"][0]
+                .get("encrypted_content")
+                .is_some_and(Value::is_null),
+            "requested encrypted_content surfaces as null, not dropped: {resp}"
+        );
+    }
+
+    #[test]
+    fn usage_total_saturates_instead_of_overflowing() {
+        // Wave 31 L4.
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi"}));
+        let resp = openai_to_responses_response(
+            &json!({"choices": [{"message": {"role": "assistant", "content": "x"},
+                                  "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 5}}),
+            &ctx,
+        );
+        assert_eq!(resp["usage"]["total_tokens"], u64::MAX, "{resp}");
     }
 
     #[test]

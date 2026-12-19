@@ -29,10 +29,30 @@ use crate::common::{
 };
 
 /// Convert an OpenAI chat-completions request to an Ollama
-/// `/api/chat` request body. `stream` is always present
-/// (explicit both ways); the transport overwrites it with the
-/// request's actual streaming mode.
+/// `/api/chat` request body, with client `keep_alive` and
+/// resource-shaping `options` stripped (the safe default;
+/// see [`openai_to_ollama_request_with_client_options`]).
 pub fn openai_to_ollama_request(openai: &Value) -> Result<Value, String> {
+    openai_to_ollama_request_with_client_options(openai, false)
+}
+
+/// [`openai_to_ollama_request`] with the operator's
+/// `allow_ollama_client_options` decision. `stream` is
+/// always present (explicit both ways); the transport
+/// overwrites it with the request's actual streaming mode.
+///
+/// Client control boundary (wave 31 M7): `keep_alive` pins a
+/// model in VRAM (`-1` forever) and resource `options`
+/// (`num_ctx`, `num_gpu`, `num_thread`, `use_mlock`, …)
+/// resize allocation on the operator's host, so both are
+/// stripped unless the operator allowed them for this
+/// provider. Benign sampling options (temperature, top_k,
+/// seed, penalties, …) always pass; mapped OpenAI sampling
+/// fields win over the client's `options` either way.
+pub fn openai_to_ollama_request_with_client_options(
+    openai: &Value,
+    allow_client_options: bool,
+) -> Result<Value, String> {
     reject_inexpressible(openai, "Ollama")?;
     let model = openai
         .get("model")
@@ -114,15 +134,20 @@ pub fn openai_to_ollama_request(openai: &Value) -> Result<Value, String> {
         req["tools"] = tools.unwrap();
     }
 
-    let options = ollama_options(openai)?;
+    let options = ollama_options(openai, allow_client_options)?;
     if !options.as_object().is_some_and(|o| o.is_empty()) {
         req["options"] = options;
     }
-    if let Some(keep_alive) = openai.get("keep_alive") {
-        if keep_alive.is_string() || keep_alive.is_number() {
-            req["keep_alive"] = keep_alive.clone();
-        } else if !keep_alive.is_null() {
-            return Err("`keep_alive` cannot be expressed in Ollama shape".to_string());
+    // `keep_alive` is operator territory (VRAM pinning):
+    // stripped unless allowed, in which case it validates
+    // as before.
+    if allow_client_options {
+        if let Some(keep_alive) = openai.get("keep_alive") {
+            if keep_alive.is_string() || keep_alive.is_number() {
+                req["keep_alive"] = keep_alive.clone();
+            } else if !keep_alive.is_null() {
+                return Err("`keep_alive` cannot be expressed in Ollama shape".to_string());
+            }
         }
     }
     if let Some(format) = openai.get("response_format") {
@@ -414,11 +439,39 @@ fn ollama_tools(openai: &Value) -> Result<Option<Value>, String> {
     }
 }
 
+/// Client `options` keys that only shape sampling, never
+/// host resources. Everything else (`num_ctx`, `num_gpu`,
+/// `main_gpu`, `num_thread`, `num_batch`, `num_keep`,
+/// `num_predict`, `numa`, `low_vram`, `f16_kv`, `use_mmap`,
+/// `use_mlock`, `embedding_only`, rope scaling, …) is
+/// stripped unless the operator allowed client options for
+/// the provider. An allowlist, so a future Ollama resource
+/// knob is stripped by default too.
+const BENIGN_OLLAMA_OPTIONS: &[&str] = &[
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "typical_p",
+    "tfs_z",
+    "repeat_penalty",
+    "repeat_last_n",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+    "stop",
+    "mirostat",
+    "mirostat_tau",
+    "mirostat_eta",
+    "penalize_newline",
+];
+
 /// Ollama `options`: a client-sent `options` object passes
-/// through loosely validated (scalar/array values only — it is
-/// Ollama's own knob bag), and the mapped OpenAI sampling
-/// fields win over it.
-fn ollama_options(openai: &Value) -> Result<Value, String> {
+/// loosely validated (scalar/array values only), filtered to
+/// [`BENIGN_OLLAMA_OPTIONS`] unless the operator allowed
+/// client options wholesale; the mapped OpenAI sampling
+/// fields win over it either way.
+fn ollama_options(openai: &Value, allow_client_options: bool) -> Result<Value, String> {
     let mut options = json!({});
     if let Some(client) = openai.get("options") {
         let Some(client) = client.as_object() else {
@@ -428,10 +481,16 @@ fn ollama_options(openai: &Value) -> Result<Value, String> {
             if key.starts_with("_vibe_") {
                 continue;
             }
+            // Malformed values reject even when the key itself
+            // would be stripped: a nested object is a client
+            // bug, not a knob to silently drop.
             if value.is_object() {
                 return Err(format!(
                     "`options.{key}` cannot be expressed in Ollama shape"
                 ));
+            }
+            if !allow_client_options && !BENIGN_OLLAMA_OPTIONS.contains(&key.as_str()) {
+                continue;
             }
             options[key] = value.clone();
         }
@@ -607,14 +666,20 @@ impl OllamaToOpenAiStream {
         out
     }
 
-    /// Emit the terminal chunks when the upstream closes
-    /// without `done: true`. Idempotent.
+    /// The upstream closed without `done: true`: the stream
+    /// is truncated, so this emits an error payload — never a
+    /// fabricated `finish_reason: "stop"` over a partial
+    /// answer (wave 31 M2). Idempotent; a stream that already
+    /// terminated (`done: true`/error) emits nothing.
     pub fn finish(&mut self) -> Vec<String> {
         if self.finished {
             return Vec::new();
         }
         self.finished = true;
-        self.terminal_chunks()
+        vec![openai_error_payload(
+            "upstream Ollama stream truncated: connection closed without done:true",
+            "api_error",
+        )]
     }
 
     /// Convert one NDJSON line into zero or more OpenAI chunk
@@ -765,7 +830,10 @@ mod tests {
         assert!(function.get("strict").is_none(), "{function}");
         assert!(out["tools"][0].get("cache_control").is_none(), "{out}");
         let options = &out["options"];
-        assert_eq!(options["num_ctx"], 8192, "client options pass: {out}");
+        assert!(
+            options.get("num_ctx").is_none(),
+            "resource options stripped by default: {out}"
+        );
         assert_eq!(options["temperature"], 0.5, "mapped fields win: {out}");
         assert_eq!(options["top_p"], 0.9);
         assert_eq!(options["top_k"], 40);
@@ -774,7 +842,21 @@ mod tests {
         assert_eq!(options["presence_penalty"], 0.1);
         assert_eq!(options["frequency_penalty"], -0.2);
         assert_eq!(options["num_predict"], 128);
-        assert_eq!(out["keep_alive"], "5m");
+        assert!(out.get("keep_alive").is_none(), "stripped: {out}");
+        // Operator-allowed: keep_alive and resource options pass.
+        let allowed = openai_to_ollama_request_with_client_options(
+            &json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "keep_alive": "5m",
+                "options": {"num_ctx": 8192, "num_gpu": 10}
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(allowed["keep_alive"], "5m");
+        assert_eq!(allowed["options"]["num_ctx"], 8192);
+        assert_eq!(allowed["options"]["num_gpu"], 10);
         assert_eq!(out["format"], "json");
         // No think synthesized unprompted.
         assert!(out.get("think").is_none(), "{out}");
@@ -888,6 +970,55 @@ mod tests {
     }
 
     #[test]
+    fn stream_eof_without_done_is_truncation_error() {
+        // Wave 31 M2: EOF without done:true must not fake stop.
+        let mut s = OllamaToOpenAiStream::new("m");
+        s.push(&json!({"message": {"content": "hi"}, "done": false}).to_string());
+        let tail = s.finish();
+        assert!(
+            tail.iter().all(|c| !c.contains("finish_reason")),
+            "no fake finish: {tail:?}"
+        );
+        assert!(
+            tail.iter()
+                .any(|c| c.contains("\"error\"") && c.contains("truncated")),
+            "truncation error expected: {tail:?}"
+        );
+    }
+
+    #[test]
+    fn client_keep_alive_and_dangerous_options_are_stripped() {
+        // Wave 31 M7: keep_alive / resource options are the
+        // operator's, not the inference client's; benign sampling
+        // options still pass.
+        let out = request(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "keep_alive": -1,
+            "options": {
+                "num_ctx": 1048576, "num_gpu": 999, "num_thread": 64,
+                "num_batch": 8192, "use_mlock": true, "numa": true,
+                "temperature": 0.7, "top_k": 20, "seed": 3
+            }
+        }));
+        assert!(out.get("keep_alive").is_none(), "{out}");
+        let options = &out["options"];
+        for key in [
+            "num_ctx",
+            "num_gpu",
+            "num_thread",
+            "num_batch",
+            "use_mlock",
+            "numa",
+        ] {
+            assert!(options.get(key).is_none(), "{key} stripped: {out}");
+        }
+        assert_eq!(options["temperature"], 0.7);
+        assert_eq!(options["top_k"], 20);
+        assert_eq!(options["seed"], 3);
+    }
+
+    #[test]
     fn stream_deltas_done_and_error() {
         let mut s = OllamaToOpenAiStream::new("m");
         let first = s.push(
@@ -921,7 +1052,8 @@ mod tests {
             .push(&json!({"message": {"content": "late"}, "done": false}).to_string())
             .is_empty());
 
-        // EOF without done: finish() emits finish + usage seen.
+        // EOF without done is truncation (wave 31 M2): one
+        // error payload, no fabricated stop.
         let mut s = OllamaToOpenAiStream::new("m");
         s.push(
             &json!({"message": {"content": "hi"}, "done": false,
@@ -929,8 +1061,8 @@ mod tests {
             .to_string(),
         );
         let tail = s.finish();
-        assert_eq!(tail.len(), 2, "{tail:?}");
-        assert!(tail[0].contains("\"finish_reason\":\"stop\""), "{tail:?}");
+        assert_eq!(tail.len(), 1, "{tail:?}");
+        assert!(tail[0].contains("truncated"), "{tail:?}");
 
         let mut s = OllamaToOpenAiStream::new("m");
         let out = s.push(&json!({"error": "model not found"}).to_string());

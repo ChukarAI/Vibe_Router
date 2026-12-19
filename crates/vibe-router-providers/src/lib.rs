@@ -83,6 +83,12 @@ pub struct ConfigProvider {
     /// into `auto/tiered` member ordering. `None` = undeclared;
     /// never inferred.
     pub billing: Option<ProviderBilling>,
+    /// Operator opt-in (`allow_ollama_client_options` in
+    /// config): inference clients may set Ollama `keep_alive`
+    /// and resource `options` on this provider. Default
+    /// `false` everywhere (config, runtime, catalog,
+    /// discovery) — stripped at translation (wave 31 M7).
+    pub allow_ollama_client_options: bool,
     /// Rotation/cooldown state for this provider's API keys. Shared across
     /// clones, so a 429 on one in-flight request cools the key for every
     /// later one.
@@ -1394,6 +1400,7 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
         models: p.model_specs(),
         passthrough: p.passthrough,
         billing: p.billing,
+        allow_ollama_client_options: p.allow_ollama_client_options,
         key_pool: Arc::new(key_pool),
         discovery_claim_base: None,
     }
@@ -1747,6 +1754,7 @@ mod tests {
                 .collect(),
             passthrough,
             billing: None,
+            allow_ollama_client_options: false,
         }
     }
 

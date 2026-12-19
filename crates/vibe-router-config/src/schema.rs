@@ -1915,8 +1915,13 @@ impl GuardrailsInjectionAction {
 /// IBANs) and conservative prompt-injection override phrases
 /// (see `vibe-router-translate::guardrails` for the matchers
 /// and their false-positive safeguards). Off by default; a
-/// per-request `x-vibe-guardrails` header (`off|on`) overrides
-/// this section either way. Transparency is counts and kinds
+/// per-request `x-vibe-guardrails: on` header opts a request
+/// in, but `off` is honoured only when
+/// `allow_header_override` is set — or when every action is
+/// `warn`, where disabling costs reporting only. An inference
+/// client must not be able to switch off operator
+/// block/redact enforcement (wave 31 H1). Transparency is
+/// counts and kinds
 /// only — a matched value is never logged, headed, or counted
 /// anywhere. Applied after Caveman/RTK and before the cache
 /// key, so what is scanned (and, under `redact`, cached) is
@@ -1943,6 +1948,15 @@ pub struct GuardrailsConfig {
     /// `block`.
     #[serde(default)]
     pub injection_action: GuardrailsInjectionAction,
+    /// Let a per-request `x-vibe-guardrails: off` header
+    /// disable scanning even when an action is `block` or
+    /// `redact`. Default `false`: enforcement is the
+    /// operator's, and any inference client could otherwise
+    /// bypass it with one header. Warn-only configs always
+    /// honour `off` (nothing is enforced to bypass), and
+    /// `on` is always honoured (opting in is stricter).
+    #[serde(default)]
+    pub allow_header_override: bool,
 }
 
 impl Default for GuardrailsConfig {
@@ -1953,6 +1967,7 @@ impl Default for GuardrailsConfig {
             pii_action: GuardrailsPiiAction::default(),
             scan_injection: true,
             injection_action: GuardrailsInjectionAction::default(),
+            allow_header_override: false,
         }
     }
 }
@@ -2289,6 +2304,17 @@ pub struct ProviderConfig {
     /// config parse error, never a silent default.
     #[serde(default)]
     pub billing: Option<ProviderBilling>,
+    /// Ollama (`format = "ollama"`) only: let inference
+    /// clients set `keep_alive` and resource-shaping
+    /// `options` (`num_ctx`, `num_gpu`, `num_thread`, …) on
+    /// this provider. Default `false` — those knobs pin
+    /// models in VRAM and resize context/GPU allocation on
+    /// the operator's host, so client values are stripped
+    /// (benign sampling options always pass). Set only for a
+    /// provider whose clients are trusted to shape it
+    /// (wave 31 M7).
+    #[serde(default)]
+    pub allow_ollama_client_options: bool,
 }
 
 /// Provider billing shape (`billing = "subscription"`). One
@@ -2626,6 +2652,7 @@ mod tests {
             models: Vec::new(),
             passthrough: false,
             billing: None,
+            allow_ollama_client_options: false,
         });
         for dbg in [
             format!("{cfg:?}"),
@@ -3225,6 +3252,10 @@ id = "gpt-x"
     fn guardrails_config_defaults_and_parse() {
         let cfg = RouterConfig::parse_str("").unwrap();
         assert!(!cfg.guardrails.enabled, "off by default");
+        assert!(
+            !cfg.guardrails.allow_header_override,
+            "header cannot bypass enforcement by default"
+        );
         assert!(cfg.guardrails.scan_pii);
         assert_eq!(cfg.guardrails.pii_action, GuardrailsPiiAction::Warn);
         assert!(cfg.guardrails.scan_injection);
@@ -3234,7 +3265,7 @@ id = "gpt-x"
         );
 
         let cfg = RouterConfig::parse_str(
-            "[guardrails]\nenabled = true\npii_action = \"redact\"\ninjection_action = \"block\"\n",
+            "[guardrails]\nenabled = true\npii_action = \"redact\"\ninjection_action = \"block\"\nallow_header_override = true\n",
         )
         .unwrap();
         assert!(cfg.guardrails.enabled);
@@ -3245,6 +3276,7 @@ id = "gpt-x"
             GuardrailsInjectionAction::Block
         );
         assert_eq!(cfg.guardrails.injection_action.as_str(), "block");
+        assert!(cfg.guardrails.allow_header_override);
 
         let cfg = RouterConfig::parse_str(
             "[guardrails]\nenabled = true\nscan_pii = false\npii_action = \"block\"\n",

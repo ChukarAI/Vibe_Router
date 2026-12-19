@@ -6,6 +6,31 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 31 batch A): guardrails enforcement
+  can no longer be bypassed by clients — `x-vibe-guardrails:
+  off` is honoured only with the new
+  `[guardrails] allow_header_override = true` (default
+  `false`) or when every action is `warn`, and the blocked
+  message no longer teaches the bypass; private-key
+  redaction now removes the whole PEM block (through the END
+  line, bounded; truncated blocks lose their body lines),
+  not just the BEGIN header. Truncated Gemini/Ollama streams
+  (EOF without `finishReason` / `done: true`) are failures
+  with an error terminal — no fabricated `stop`, and
+  Responses ends `response.failed`, never
+  `response.completed`, for a truncated stream. Generated
+  auto chains exclude side-only models (stated capabilities
+  non-empty with no chat-adjacent capability). Responses
+  rejects unknown top-level fields, unsupported `include`
+  values, and `top_logprobs > 0` with a loud `400` +
+  `param` (`reasoning.encrypted_content` surfaces as
+  `encrypted_content: null`); usage totals saturate instead
+  of overflowing. Ollama client `keep_alive` and
+  resource-shaping `options` (`num_ctx`, `num_gpu`, …) are
+  stripped unless the provider sets
+  `allow_ollama_client_options = true`; benign sampling
+  options still pass.
+
 - **Side endpoints with stated-capability gating** (wave 30
   batch 4): `POST /v1/embeddings`, `POST /v1/rerank` (the
   Cohere/Jina shape; OpenAI has no rerank endpoint),

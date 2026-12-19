@@ -1409,7 +1409,10 @@ impl UpstreamClient for HttpUpstream {
                     vibe_router_translate::openai_to_gemini_request(&request_body)
                 }
                 WireFormat::Ollama => {
-                    vibe_router_translate::openai_to_ollama_request(&request_body)
+                    vibe_router_translate::openai_to_ollama_request_with_client_options(
+                        &request_body,
+                        provider.allow_ollama_client_options,
+                    )
                 }
             };
             let mut body = match shaped {
@@ -1901,14 +1904,21 @@ async fn pump_stream(
 ///     content is a failure by the same rule (the terminal-only
 ///     precedent), not a clean empty success;
 ///   * some usable chunks then EOF without a terminal marker is
-///     `Done`: several OpenAI-shaped providers simply close after
-///     the last chunk, and punishing that would cool healthy
-///     providers for a wire quirk. The client already has the
-///     content either way. Stray malformed chunks beside real
-///     content are tolerated the same way — counted for logging,
-///     never fatal on their own.
+///     `Done` for OpenAI/Anthropic shapes: several such
+///     providers simply close after the last chunk, and
+///     punishing that would cool healthy providers for a wire
+///     quirk. Stray malformed chunks beside real content are
+///     tolerated the same way — counted for logging, never
+///     fatal on their own;
+///   * Gemini/Ollama are the exception (wave 31 M2): both
+///     protocols define an explicit terminal marker
+///     (`finishReason` / `done: true`) on every complete
+///     stream, so EOF without it is truncation — a failure
+///     verdict, and the client gets an error, never a
+///     fabricated `stop` (or `response.completed`).
 #[derive(Default)]
 struct StreamVerdict {
+    format: Option<WireFormat>,
     usable_chunks: usize,
     malformed_chunks: usize,
     saw_terminal: bool,
@@ -1917,6 +1927,7 @@ struct StreamVerdict {
 
 impl StreamVerdict {
     fn observe(&mut self, format: WireFormat, event: Option<&str>, data: &str) {
+        self.format = Some(format);
         match format {
             WireFormat::Anthropic => self.observe_anthropic(event, data),
             WireFormat::OpenAi => {
@@ -2062,13 +2073,23 @@ impl StreamVerdict {
         }
     }
 
+    /// Gemini/Ollama EOF without the native terminal marker:
+    /// truncation (see the struct docs). Meaningful only at
+    /// EOF — mid-stream the marker simply has not arrived yet.
+    fn is_truncated(&self) -> bool {
+        matches!(self.format, Some(WireFormat::Gemini | WireFormat::Ollama))
+            && !self.saw_terminal
+            && !self.saw_error
+    }
+
     fn is_failure(&self) -> bool {
         // Zero usable payload is failure even with a terminal
         // marker: a bare `[DONE]` / `message_stop` stream — or one
         // padded with shapeless chunks — delivered no completion,
         // and booking it as success poisons health and the stream
-        // cache.
-        self.saw_error || self.usable_chunks == 0
+        // cache. A truncated Gemini/Ollama stream (usable
+        // content, no terminal marker) is failure too.
+        self.saw_error || self.usable_chunks == 0 || self.is_truncated()
     }
 }
 
@@ -2422,25 +2443,50 @@ async fn pump_stream_inner(
             break 'read;
         }
     }
-    // EOF without a terminal marker: native-format converters
-    // emit their finish/usage chunks here so usage is not
-    // silently lost. Skipped for an empty/errored stream: there
-    // is no completion to attach them to.
-    match format {
-        WireFormat::Anthropic | WireFormat::Gemini | WireFormat::Ollama => {
-            if verdict.usable_chunks > 0 && !verdict.saw_error {
-                for chunk in converter.finish() {
-                    match forward(&tx, chunk, deadline).await {
-                        Ok(()) => {}
-                        Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
-                        Err(ForwardError::TotalTimeout) => {
-                            return total_timeout_kill(&tx, deadline).await;
-                        }
-                    }
+    // EOF without a terminal marker. Anthropic: the converter
+    // emits its finish/usage chunks so usage is not silently
+    // lost (skipped for an empty/errored stream: there is no
+    // completion to attach them to). Gemini/Ollama: EOF
+    // without `finishReason`/`done: true` is truncation
+    // (wave 31 M2) — forward the converter's error payload,
+    // then a terminal Error so every client surface ends in
+    // failure (Responses: `response.failed`, never
+    // `response.completed`), and book the health failure.
+    if verdict.is_truncated() && verdict.usable_chunks > 0 {
+        tracing::warn!(
+            format = %format,
+            usable_chunks = verdict.usable_chunks,
+            "upstream stream truncated: EOF without terminal marker"
+        );
+        for chunk in converter.finish() {
+            match forward(&tx, chunk, deadline).await {
+                Ok(()) => {}
+                Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                Err(ForwardError::TotalTimeout) => {
+                    return total_timeout_kill(&tx, deadline).await;
                 }
             }
         }
-        WireFormat::OpenAi => {}
+        send_terminal(
+            &tx,
+            StreamEvent::Error(format!(
+                "upstream {format} stream truncated: connection closed without a terminal marker"
+            )),
+            deadline,
+        )
+        .await;
+        return PumpOutcome::Failed { timeout: false };
+    }
+    if format == WireFormat::Anthropic && verdict.usable_chunks > 0 && !verdict.saw_error {
+        for chunk in converter.finish() {
+            match forward(&tx, chunk, deadline).await {
+                Ok(()) => {}
+                Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                Err(ForwardError::TotalTimeout) => {
+                    return total_timeout_kill(&tx, deadline).await;
+                }
+            }
+        }
     }
     if verdict.is_failure() {
         if verdict.usable_chunks == 0 && !verdict.saw_error {
@@ -3438,9 +3484,10 @@ mod tests {
             &[(None, r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#)],
         );
         assert!(v.is_failure() && v.saw_error, "blocked Gemini stream");
-        // Thought/tool-only payload completes.
+        // Thought/tool-only payload completes (with the
+        // terminal marker; without it the stream is truncated).
         for frame in [
-            r#"{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true}]},"finishReason":"STOP"}]}"#,
             r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]},"finishReason":"STOP"}]}"#,
         ] {
             let v = verdict(WireFormat::Gemini, &[(None, frame)]);
@@ -3464,6 +3511,39 @@ mod tests {
     }
 
     #[test]
+    fn truncated_gemini_and_ollama_streams_are_failures() {
+        // Wave 31 M2: usable content then EOF without the native
+        // terminal marker is truncation, not success.
+        let v = verdict(
+            WireFormat::Gemini,
+            &[(
+                None,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+            )],
+        );
+        assert!(v.is_failure(), "Gemini EOF without finishReason");
+        let v = verdict(
+            WireFormat::Ollama,
+            &[(None, r#"{"message":{"content":"hi"},"done":false}"#)],
+        );
+        assert!(v.is_failure(), "Ollama EOF without done:true");
+        // With terminal markers both complete.
+        let v = verdict(
+            WireFormat::Gemini,
+            &[(
+                None,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#,
+            )],
+        );
+        assert!(!v.is_failure());
+        let v = verdict(
+            WireFormat::Ollama,
+            &[(None, r#"{"message":{"content":"hi"},"done":true}"#)],
+        );
+        assert!(!v.is_failure());
+    }
+
+    #[test]
     fn ollama_stream_verdict() {
         // Done/usage envelope alone is not a completion.
         let v = verdict(
@@ -3480,8 +3560,8 @@ mod tests {
         );
         assert!(v.is_failure() && v.saw_error, "Ollama error line");
         for frame in [
-            r#"{"message":{"content":"hi"},"done":false}"#,
-            r#"{"message":{"content":"","thinking":"hmm"},"done":false}"#,
+            r#"{"message":{"content":"hi"},"done":true}"#,
+            r#"{"message":{"content":"","thinking":"hmm"},"done":true}"#,
             r#"{"message":{"content":"","tool_calls":[{"function":{"name":"f","arguments":{}}}]},"done":true}"#,
         ] {
             let v = verdict(WireFormat::Ollama, &[(None, frame)]);

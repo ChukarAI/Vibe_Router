@@ -1016,23 +1016,111 @@ fn find_api_keys(text: &str, out: &mut Vec<Match>) {
             });
         }
     }
-    // Private-key headers: the header alone proves a secret
-    // is being pasted, whatever follows it.
-    for header in [
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    // Private-key blocks: the header alone proves a secret is
+    // being pasted, and the match spans the WHOLE PEM block —
+    // redacting only the BEGIN header left the base64 key
+    // body in the outbound text (wave 31 H2).
+    for (header, footer) in [
+        ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+        ),
+        (
+            "-----BEGIN EC PRIVATE KEY-----",
+            "-----END EC PRIVATE KEY-----",
+        ),
+        (
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----END OPENSSH PRIVATE KEY-----",
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+            "-----END PGP PRIVATE KEY BLOCK-----",
+        ),
     ] {
         for (start, _) in text.match_indices(header) {
             out.push(Match {
                 start,
-                end: start + header.len(),
+                end: pem_block_end(text, start, header, footer),
                 kind: GuardrailKind::ApiKey,
             });
         }
     }
+}
+
+/// End (exclusive) of the PEM block starting at `start`:
+/// through the matching END footer when it appears within a
+/// bounded window (a real key block is a few KiB; 64 KiB is
+/// generous and keeps a stray BEGIN header from swallowing a
+/// whole document). With no footer in bounds — a truncated
+/// paste — the following PEM body lines (base64, plus legacy
+/// `Key: value` header lines and one blank separator) are
+/// consumed instead, so the key material still goes; the
+/// first prose line stops the span.
+fn pem_block_end(text: &str, start: usize, header: &str, footer: &str) -> usize {
+    const MAX_PEM_BYTES: usize = 64 * 1024;
+    let body_start = start + header.len();
+    let mut bound = (start + MAX_PEM_BYTES).min(text.len());
+    while bound > body_start && !text.is_char_boundary(bound) {
+        bound -= 1;
+    }
+    // `bound` may split a UTF-8 char; the footer is ASCII, so
+    // searching the byte window is exact.
+    if let Some(rel) = text.as_bytes()[body_start..]
+        .windows(footer.len())
+        .take(bound.saturating_sub(body_start))
+        .position(|w| w == footer.as_bytes())
+    {
+        return body_start + rel + footer.len();
+    }
+    // Skip the newline ending the BEGIN line itself; it is
+    // not a blank separator line.
+    let scan_start = if text[body_start..].starts_with("\r\n") {
+        body_start + 2
+    } else if text[body_start..].starts_with('\n') {
+        body_start + 1
+    } else {
+        body_start
+    };
+    let mut end = scan_start;
+    let mut blank_seen = false;
+    for line in text[scan_start..bound].split_inclusive('\n') {
+        let trimmed = line.trim();
+        let is_body = !trimmed.is_empty()
+            && trimmed.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+            });
+        // Legacy PEM header (`Proc-Type: 4,ENCRYPTED`): a
+        // dash-word key and a spaceless value — prose with a
+        // colon (`note: rotate it`) is not a header line.
+        let is_header_line = trimmed.split_once(": ").is_some_and(|(key, value)| {
+            !key.is_empty()
+                && key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+                && !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_graphic())
+        });
+        if is_body || is_header_line {
+            end += line.len();
+            blank_seen = false;
+        } else if trimmed.is_empty() && !blank_seen && end > scan_start {
+            // One blank separator (after legacy PEM headers)
+            // rides along; a second blank line ends the block.
+            blank_seen = true;
+            end += line.len();
+        } else {
+            break;
+        }
+    }
+    // Do not swallow trailing blank lines into the span.
+    while end > body_start && matches!(text.as_bytes()[end - 1], b'\n' | b'\r') {
+        // Keep the newline that ends the last body line only
+        // when more text follows the span is irrelevant; the
+        // redaction marker replaces the span either way, and
+        // trimming keeps surrounding prose spacing intact.
+        end -= 1;
+    }
+    end.max(body_start)
 }
 
 fn key_boundary_before(text: &str, start: usize) -> bool {
@@ -1700,6 +1788,30 @@ mod tests {
                                          "arguments": "{\"to\": \"jane@company.com\"}"}}]}]});
         let stats = apply_guardrails(&mut body, &GuardrailsConfig::default());
         assert_eq!(stats.email, 1);
+    }
+
+    #[test]
+    fn private_key_redaction_removes_whole_pem_block() {
+        // Wave 31 H2: redacting only the BEGIN header left the
+        // base64 key body in the outbound text.
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbodylineone\nsecretbodylinetwo0123456789\n-----END RSA PRIVATE KEY-----";
+        let mut body = json!({"messages": [{"role": "user",
+            "content": format!("key:\n{pem}\nafter")}]});
+        let stats = apply_guardrails(&mut body, &cfg(PiiAction::Redact, InjectionAction::Warn));
+        assert_eq!(stats.api_key, 1, "{stats:?}");
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(content, "key:\n[REDACTED:api_key]\nafter", "{content}");
+        assert!(!content.contains("secretbody"), "{content}");
+
+        // Truncated PEM (no END line): the body lines still go.
+        let mut body = json!({"messages": [{"role": "user",
+            "content": "-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbody\nmoreSecretBody0123\nplease rotate it"}]});
+        let stats = apply_guardrails(&mut body, &cfg(PiiAction::Redact, InjectionAction::Warn));
+        assert_eq!(stats.api_key, 1, "{stats:?}");
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!content.contains("secretbody"), "{content}");
+        assert!(!content.contains("moreSecretBody"), "{content}");
+        assert!(content.contains("please rotate it"), "{content}");
     }
 
     #[test]

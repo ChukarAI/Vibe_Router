@@ -44,6 +44,7 @@ fn provider(id: &str, base_url: &str, secret: &str) -> ProviderConfig {
         }],
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
     }
 }
 
@@ -81,6 +82,7 @@ fn pooled_provider(id: &str, base_url: &str, keys: Vec<&str>) -> ProviderConfig 
         }],
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
     }
 }
 
@@ -230,6 +232,7 @@ async fn bearer_scheme_with_empty_pool_is_no_credential_not_connect() {
         models: vec![],
         passthrough: true,
         billing: None,
+        allow_ollama_client_options: false,
         key_pool: Arc::new(ProviderKeyPool::empty()),
         discovery_claim_base: None,
     });
@@ -265,6 +268,7 @@ async fn allow_local_upstreams_shared_atomic_is_read_live() {
         models: vec![],
         passthrough: true,
         billing: None,
+        allow_ollama_client_options: false,
         key_pool: Arc::new(ProviderKeyPool::empty()),
         discovery_claim_base: None,
     });

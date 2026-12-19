@@ -34,8 +34,11 @@
 //! The five auto models ([`vibe_router_core::AUTO_MODELS`]) are
 //! generated alongside, gated by the same `server.auto_combos`
 //! switch and stored in the same lowest-precedence layer:
-//!   * Members are **every declared concrete `provider/model`**,
-//!     deduplicated by qualified id, capped at
+//!   * Members are **every declared concrete `provider/model`**
+//!     that can serve chat — a model whose stated capabilities
+//!     are non-empty and side-only (embeddings/TTS/…) is
+//!     excluded, unknown capabilities stay — deduplicated by
+//!     qualified id, capped at
 //!     [`AUTO_MODEL_MEMBER_CAP`] after ordering. Passthrough /
 //!     model-list-less providers contribute nothing — there is no
 //!     declared model to name. With no declared models at all, the
@@ -88,8 +91,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vibe_router_core::{
-    Combo, MeasuredStats, ModelSpec, PriceMicros, QualityTier, StatedLatency, AUTO_MODEL,
-    AUTO_MODELS,
+    Capability, Combo, MeasuredStats, ModelSpec, PriceMicros, QualityTier, StatedLatency,
+    AUTO_MODEL, AUTO_MODELS,
 };
 
 /// Member cap for each generated auto model. The chain is a
@@ -132,6 +135,12 @@ pub struct AutoMember {
     /// "subscription"` (flat, already paid). Only `auto/tiered`
     /// reads this; every other ordering ignores it.
     pub subscription: bool,
+    /// Stated capabilities (positive evidence only; empty =
+    /// unknown). A member whose stated capabilities are
+    /// non-empty and side-only (embeddings/rerank/TTS/…)
+    /// cannot serve chat and is excluded from every
+    /// generated chain (wave 31 M3).
+    pub capabilities: Vec<Capability>,
 }
 
 impl AutoMember {
@@ -151,7 +160,31 @@ impl AutoMember {
             price_micros: spec.price_micros,
             stated_latency: spec.stated_latency,
             subscription,
+            capabilities: spec.capabilities.clone(),
         }
+    }
+
+    /// Can this member serve chat, as far as stated evidence
+    /// goes? Unknown (no stated capabilities) stays — absence
+    /// is not a negative. Stated capabilities that are all
+    /// side-endpoint variants (embeddings, rerank,
+    /// moderations, audio speech/transcriptions, image
+    /// generations) with no chat-adjacent capability (tools,
+    /// vision, audio/video input, pdf) mark a side-only
+    /// model: routing chat to it can only fail or bill a
+    /// wrong-shaped call.
+    fn chat_capable(&self) -> bool {
+        self.capabilities.is_empty()
+            || self.capabilities.iter().any(|cap| {
+                matches!(
+                    cap,
+                    Capability::Tools
+                        | Capability::Vision
+                        | Capability::AudioInput
+                        | Capability::VideoInput
+                        | Capability::Pdf
+                )
+            })
     }
 }
 
@@ -171,7 +204,7 @@ pub fn generate_auto_combos(
 ) -> (Vec<Combo>, Vec<String>) {
     let mut groups: BTreeMap<&str, Vec<&AutoMember>> = BTreeMap::new();
     let mut others: Vec<&AutoMember> = Vec::new();
-    for member in members {
+    for member in members.iter().filter(|m| m.chat_capable()) {
         match &member.identity {
             Some(identity) => groups.entry(identity.as_str()).or_default().push(member),
             None if member.free == Some(true) => others.push(member),
@@ -250,6 +283,7 @@ fn generate_auto_models(
     let mut seen: HashSet<&str> = HashSet::new();
     let declared: Vec<&AutoMember> = members
         .iter()
+        .filter(|m| m.chat_capable())
         .filter(|m| seen.insert(m.qualified.as_str()))
         .collect();
     if declared.is_empty() {
@@ -693,6 +727,66 @@ mod tests {
             latency_p50_ms: p50,
             samples,
             success_samples: success,
+        }
+    }
+
+    #[test]
+    fn side_only_models_are_excluded_from_auto_chains() {
+        // Wave 31 M3: a model whose stated capabilities are only
+        // side endpoints (embeddings/tts/...) cannot serve chat
+        // and must not ride the auto failover chains. Unknown
+        // (empty) and chat-adjacent (tools) capabilities stay.
+        fn capped(
+            provider: &str,
+            model: &str,
+            caps: Vec<vibe_router_core::Capability>,
+        ) -> AutoMember {
+            let spec = ModelSpec {
+                id: model.into(),
+                name: None,
+                context: None,
+                max_output: None,
+                capabilities: caps,
+                effort_levels: None,
+                supports_tools: None,
+                supports_vision: None,
+                free: None,
+                price_micros: None,
+                quality: None,
+                stated_latency: None,
+                stated_limits: None,
+            };
+            AutoMember::from_spec(provider, false, &spec)
+        }
+        use vibe_router_core::Capability::*;
+        let members = vec![
+            member("openai", "gpt-4o"),
+            capped("openai", "text-embedding-3", vec![Embeddings]),
+            capped("acme", "voice-1", vec![AudioSpeech, AudioTranscriptions]),
+            capped("acme", "chat-tools", vec![Tools, Embeddings]),
+            capped("acme", "vision-chat", vec![Vision]),
+        ];
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        for name in AUTO_MODELS {
+            let models = &combo(&combos, name).models;
+            assert!(
+                !models
+                    .iter()
+                    .any(|m| m.contains("embedding") || m.contains("voice")),
+                "{name} must exclude side-only models: {models:?}"
+            );
+            assert!(
+                models.iter().any(|m| m == "openai/gpt-4o"),
+                "{name}: {models:?}"
+            );
+            assert!(
+                models.iter().any(|m| m == "acme/chat-tools"),
+                "{name}: {models:?}"
+            );
+            assert!(
+                models.iter().any(|m| m == "acme/vision-chat"),
+                "{name}: {models:?}"
+            );
         }
     }
 

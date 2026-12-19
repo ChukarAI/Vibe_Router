@@ -282,6 +282,7 @@ fn operator_provider(id: &str) -> ConfigProvider {
         models: vec![],
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
         key_pool: Arc::new(ProviderKeyPool::new(
             vec![secret],
             KeySelectionStrategy::RoundRobin,

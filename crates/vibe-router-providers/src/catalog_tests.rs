@@ -50,6 +50,7 @@ fn file_provider(id: &str, base_url: &str, secret: &str, models: Vec<&str>) -> P
             .collect(),
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
     }
 }
 
@@ -4024,6 +4025,7 @@ async fn operator_takeover_and_disabled_id_survive_replay() {
         models: Vec::new(),
         passthrough: false,
         billing: None,
+        allow_ollama_client_options: false,
         key_pool: std::sync::Arc::new(crate::pool::ProviderKeyPool::new(
             vec![SecretRef::Literal("operator-key".to_string())],
             vibe_router_core::KeySelectionStrategy::RoundRobin,
