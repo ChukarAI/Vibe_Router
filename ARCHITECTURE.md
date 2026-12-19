@@ -634,7 +634,7 @@ the routing driver at startup.
 - Usage logging (prompt/completion tokens, model, latency, status, cost)
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 10.82 MB / 10.32 MiB stripped x86_64 as measured, ~14 MiB typical live RSS)
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 10.86 MB / 10.36 MiB stripped x86_64 as measured, ~14 MiB typical live RSS)
 
 ### Explicitly postponed (and why)
 

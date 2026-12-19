@@ -233,7 +233,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
 
 ## Key Features
 
-- **Single Lightweight Binary**: One executable, 10.82 MB (10.32 MiB) stripped on x86_64 Linux as measured on the current release build (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Single Lightweight Binary**: One executable, 10.86 MB (10.36 MiB) stripped on x86_64 Linux as measured on the current release build (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
 - **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 13.7 MiB, range 9.3–20.6 MiB across 420 one-minute samples on 2026-12-18/19, spanning redeploys; measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~14 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
