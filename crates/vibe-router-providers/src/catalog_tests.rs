@@ -730,6 +730,88 @@ async fn skipped_keyless_endpoint_still_reserves_its_slug_id() {
 }
 
 #[tokio::test]
+async fn keyless_survivor_keeps_id_when_bare_sibling_leaves() {
+    // Sorted assignment alone renumbered the survivor: with
+    // both endpoints present the .27 endpoint is
+    // radar-foo-bar-2; when the bare-id .20 endpoint leaves
+    // the feed it became radar-foo-bar, silently retargeting
+    // combos/aliases. Tracked assignments keep it on -2, an
+    // absent collection retains the map, and the sibling's
+    // return reclaims the bare id.
+    let both = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":["a"]},
+            {"name":"Foo-Bar","base_url":"https://93.184.216.20/v1","models":["b"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let survivor_only = serde_json::json!({
+        "keyless_endpoints": [
+            {"name":"Foo Bar","base_url":"https://93.184.216.27/v1","models":["a"]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    // Keyless collection absent entirely: assignments retained.
+    let absent = serde_json::json!({ "daily_free_chain": ["nowhere/model"] }).to_string();
+    let mock = MockUpstream::sequence(vec![
+        Reply::Json(200, both.clone()),
+        Reply::Json(200, survivor_only.clone()),
+        Reply::Json(200, absent),
+        Reply::Json(200, survivor_only),
+        Reply::Json(200, both),
+    ])
+    .await;
+    let client = reqwest::Client::new();
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    let models = |registry: &Registry, id: &str| {
+        registry
+            .provider(id)
+            .map(|p| p.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("both sync");
+    assert_eq!(models(&registry, "radar-foo-bar"), vec!["b".to_string()]);
+    assert_eq!(models(&registry, "radar-foo-bar-2"), vec!["a".to_string()]);
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("survivor sync");
+    assert_eq!(
+        models(&registry, "radar-foo-bar-2"),
+        vec!["a".to_string()],
+        "survivor must not renumber to the bare id"
+    );
+    assert!(
+        registry.provider("radar-foo-bar").is_none(),
+        "departed sibling deregistered, bare id left vacant"
+    );
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("absent-collection sync");
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("survivor again sync");
+    assert_eq!(
+        models(&registry, "radar-foo-bar-2"),
+        vec!["a".to_string()],
+        "absent collection retains assignments"
+    );
+
+    sync_remote_catalog(&client, &registry, &mock.url(), &mut tracked)
+        .await
+        .expect("sibling returns sync");
+    assert_eq!(models(&registry, "radar-foo-bar"), vec!["b".to_string()]);
+    assert_eq!(models(&registry, "radar-foo-bar-2"), vec!["a".to_string()]);
+}
+
+#[tokio::test]
 async fn malformed_colliding_keyless_endpoint_keeps_suffixed_registration() {
     // Malformed != delisting, including for the suffixed member
     // of a slug collision: protection used to reconstruct only

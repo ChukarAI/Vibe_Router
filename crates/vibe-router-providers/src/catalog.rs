@@ -757,6 +757,20 @@ pub struct CatalogTracked {
     daily_chain: Vec<String>,
     daily_provider_models: Vec<String>,
     daily_keyless: Vec<String>,
+    /// Keyless id assignments from applied syncs, keyed by
+    /// `(name, base_url)` exactly as the feed stated them.
+    /// Sorted assignment alone renumbered a survivor when its
+    /// bare-id sibling left the feed (`radar-foo-bar-2` became
+    /// `radar-foo-bar`, retargeting combos/aliases); consulting
+    /// this map first keeps an endpoint on its previous id
+    /// while that id is still free. In-memory only — a restart
+    /// re-derives from the retained snapshot feed, which lists
+    /// the same endpoints, so ids are stable across restarts
+    /// too unless the snapshot itself shrank. Merged (never
+    /// replaced) on applied syncs, so absent/truncated/
+    /// malformed collections retain their assignments; capped
+    /// at twice the feed cap.
+    keyless_id_assignments: HashMap<(String, String), String>,
     daily_catalog: Vec<String>,
     /// True while the runtime `daily-free` combo is this sync's
     /// own writing. The combo is not persisted, so a restart
@@ -847,6 +861,7 @@ impl CatalogTracked {
             || !self.daily_provider_models.is_empty()
             || !self.daily_keyless.is_empty()
             || !self.daily_catalog.is_empty()
+            || !self.keyless_id_assignments.is_empty()
             || self.daily_free_owned
     }
 
@@ -1411,9 +1426,17 @@ struct CatalogUrlSafety {
 /// this sync already registered from another collection, which a
 /// keyless endpoint must not reuse. Registration still runs in
 /// feed order, so daily-free candidate order is unchanged.
+///
+/// `previous` (the tracked assignments from earlier applied
+/// syncs) is consulted first: an endpoint keeps its previous
+/// id while that id is still free and not in `avoid`, so a
+/// survivor is not renumbered when its bare-id sibling leaves
+/// the feed. Only endpoints with no usable previous id take a
+/// fresh sorted-order suffix.
 fn assign_keyless_ids(
     endpoints: &[RadarKeylessEndpoint],
     avoid: &HashSet<String>,
+    previous: &HashMap<(String, String), String>,
 ) -> Vec<Option<String>> {
     let mut assigned: Vec<Option<String>> = vec![None; endpoints.len()];
     let slugs: Vec<Option<String>> = endpoints
@@ -1431,7 +1454,28 @@ fn assign_keyless_ids(
             .then_with(|| ea.name.cmp(&eb.name))
     });
     let mut used_radar_ids: HashSet<String> = HashSet::new();
+    // Previous assignments first, in the same sorted order, so
+    // a returning endpoint reclaims its id before a newcomer
+    // can take it as a fresh suffix.
+    for &index in &order {
+        let endpoint = &endpoints[index];
+        let Some(previous_id) = previous.get(&(endpoint.name.clone(), endpoint.base_url.clone()))
+        else {
+            continue;
+        };
+        let slug = slugs[index].as_deref().unwrap_or_default();
+        if keyless_id_matches_slug(previous_id, slug)
+            && !used_radar_ids.contains(previous_id)
+            && !avoid.contains(previous_id)
+        {
+            used_radar_ids.insert(previous_id.clone());
+            assigned[index] = Some(previous_id.clone());
+        }
+    }
     for index in order {
+        if assigned[index].is_some() {
+            continue;
+        }
         let base_id = format!("radar-{}", slugs[index].as_deref().unwrap_or_default());
         let mut id = base_id.clone();
         let mut n = 2;
@@ -1443,6 +1487,52 @@ fn assign_keyless_ids(
         assigned[index] = Some(id);
     }
     assigned
+}
+
+/// Merge one applied sync's keyless assignments into the
+/// tracked map. Merge, never replace: assignments for
+/// endpoints absent from this feed (delisted, in a truncated
+/// tail, or malformed this sync) are retained so a returning
+/// endpoint reclaims its id. Bounded at twice the feed cap —
+/// a full head plus a full retained tail — evicting
+/// not-in-this-feed keys first (deterministic order); the
+/// current feed alone can never exceed the cap, so eviction
+/// always reaches it.
+fn merge_keyless_id_assignments(
+    tracked: &mut CatalogTracked,
+    endpoints: &[RadarKeylessEndpoint],
+    assigned: &[Option<String>],
+) {
+    let mut current_keys: HashSet<(String, String)> = HashSet::new();
+    for (endpoint, id) in endpoints.iter().zip(assigned) {
+        let Some(id) = id else { continue };
+        let key = (endpoint.name.clone(), endpoint.base_url.clone());
+        // Duplicate (name, base_url) entries in one feed get
+        // distinct ids but share a key; the first (sorted-order
+        // winner) is the one a later sync should reclaim.
+        if current_keys.insert(key.clone()) {
+            tracked.keyless_id_assignments.insert(key, id.clone());
+        }
+    }
+    let cap = 2 * MAX_FEED_PROVIDERS;
+    if tracked.keyless_id_assignments.len() > cap {
+        let mut evictable: Vec<(String, String)> = tracked
+            .keyless_id_assignments
+            .keys()
+            .filter(|key| !current_keys.contains(*key))
+            .cloned()
+            .collect();
+        evictable.sort();
+        let excess = tracked.keyless_id_assignments.len() - cap;
+        for key in evictable.into_iter().take(excess) {
+            tracked.keyless_id_assignments.remove(&key);
+        }
+        tracing::warn!(
+            retained = tracked.keyless_id_assignments.len(),
+            cap,
+            "keyless id assignments capped; oldest retained assignments evicted"
+        );
+    }
 }
 
 /// Run every SSRF/DNS check the reconcile batch will need
@@ -1564,7 +1654,11 @@ where
         safety.catalog[index] = Some(check(base_url).await);
     }
 
-    let assigned = assign_keyless_ids(&catalog.keyless_endpoints, &HashSet::new());
+    let assigned = assign_keyless_ids(
+        &catalog.keyless_endpoints,
+        &HashSet::new(),
+        &tracked.keyless_id_assignments,
+    );
     for (index, endpoint) in catalog.keyless_endpoints.iter().enumerate() {
         let Some(id) = &assigned[index] else {
             continue;
@@ -2658,6 +2752,7 @@ async fn apply_catalog_doc(
             .union(&current_catalog_runtime)
             .cloned()
             .collect(),
+        &tracked.keyless_id_assignments,
     );
     let mut seen_keyless_ids: HashSet<String> = HashSet::new();
     for (endpoint_index, endpoint) in catalog.keyless_endpoints.iter().enumerate() {
@@ -3286,6 +3381,14 @@ async fn apply_catalog_doc(
                 .last_feed_generated_at
                 .map_or(clamped, |last| last.max(clamped)),
         );
+    }
+    // This sync applied: record its keyless assignments for
+    // the next sync's stability check. Only a present
+    // collection merges; an absent one retains the map
+    // verbatim, and the merge itself retains assignments for
+    // truncated-tail / malformed endpoints it did not see.
+    if keyless_present {
+        merge_keyless_id_assignments(tracked, &catalog.keyless_endpoints, &assigned_keyless_ids);
     }
     // Retain this feed's present collections for the persisted
     // snapshot, per collection: an absent collection keeps its
