@@ -6,6 +6,19 @@ such change is called out below.
 
 ## Unreleased
 
+- **Per-credential daily budget design**
+  (`docs/design/per-credential-daily-budget.md`, wave 36
+  batch B; design only, nothing ships). Demand research
+  ranked a declared daily token allowance per upstream
+  credential — skip-and-failover instead of learning
+  exhaustion from a 429 — as the top gateway gap. The doc
+  specifies named credentials inside a provider (identity
+  survives reorder/rotation, duplicates rejected),
+  tokens-first accounting over usage rows with flagged
+  estimates, tripwire overshoot stated plainly, three
+  distinct budget error codes, and six open decisions for
+  the owner before implementation.
+
 - **Opt-in exact-origin CORS** (wave 36; OmniRoute/9Router
   browser-client demand). `server.cors_allowed_origins`
   (default empty = off, no `Access-Control-*` headers at
