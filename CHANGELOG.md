@@ -6,6 +6,20 @@ such change is called out below.
 
 ## Unreleased
 
+- **Docs/intro accuracy pass** (wave 39 batch C). README and
+  ARCHITECTURE binary/RSS figures synced to the current build
+  (12,597,432 bytes = 12.60 MB / 12.01 MiB, wave 39 batch B;
+  sampler recount: 1161 live one-minute samples,
+  2026-12-18T15:05Z–2026-12-19T12:14Z, mean 13.80 MiB,
+  median 13.45 MiB, range 7.6–20.6 MiB, assignment 200 on
+  1161/1161 live rows); data-policy routing added to the
+  README key-features list and ARCHITECTURE operational list;
+  introduction brief/demo numbers corrected to the live
+  recount (56 entries, 18 with stated tier/quality, 38 with
+  a latency figure — feed-dependent), 1627 tests, 39 launch
+  waves, and an honest offline data-policy demo beat. No
+  code or behavior change.
+
 - **Data-policy routing v1** (wave 39 batch B, operator-declared).
   Providers may declare `[providers.data_policy]` (`training`,
   `retention = "zero"|"safety_only"|"retained"`, `retention_days`
