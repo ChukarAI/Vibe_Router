@@ -6,6 +6,12 @@ such change is called out below.
 
 ## Unreleased
 
+- **Docs: named-client spend caps design + 1.0.0 release
+  rehearsal** (wave 33 batch C). `docs/design/
+  named-client-spend-caps.md` records the design (not implemented;
+  eight open decisions await owner approval) and
+  `docs/release-1.0.0.md` the prep-only release checklist, notes
+  draft, and changelog move plan. No behavior change.
 - **Audit fixes: guardrails carriers, classifier boundaries,
   unpriced cost, failover count, tool_choice** (wave 33
   batch B). Guardrails now scan every forwarded text carrier,
