@@ -6,6 +6,28 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 51 numbers + round-robin demo/intro sync**
+  (batch C). The zero-key demo gains a third mock upstream
+  (healthy `mock-peer`, `VIBE_DEMO_PEER_PORT`) and a
+  `demo-round-robin` combo (`strategy = "round_robin"`,
+  `sticky_limit = 1`): beat 10 sends four distinct prompts
+  (identical repeats could cache-hit, and cache hits never
+  consume the sticky batch) and asserts the provider
+  alternates backup/peer/backup/peer with
+  `x-vibe-router-combo-strategy: round_robin` on every
+  response — rotation as stated strategy between two
+  healthy members, not failover. Embeddings/dashboard
+  beats renumber to 11/12; all 12 beats asserted against
+  the deployed wave-51 binary. README/ARCHITECTURE and
+  the introduction brief/demo script sync to wave 51.
+  Numbers (wave 51, batches A–C): binary 13,038,360 bytes
+  (13.04 MB / 12.43 MiB), 1823 tests (1822 pass / 1
+  sandbox UDP fail), 51 waves, sampler 1744 live samples
+  (mean RSS 13.83 MiB, median 13.48 MiB, range
+  7.6–20.6 MiB, assignment 200 on 1743/1744 live rows,
+  15 pid-0 rows), live catalog 56 entries / tier 18 /
+  latency 39.
+
 - **Combo round-robin strategy with sticky batch**
   (wave 51 batch B). A declared combo can now state
   `strategy = "round_robin"` (default remains the fallback

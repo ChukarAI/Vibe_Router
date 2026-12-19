@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Vibe Router zero-key demo: mock primary (always 503) -> mock backup
-# (healthy), one "demo" combo, no API keys, loopback only.
+# (healthy) failover combo, plus a round-robin combo alternating the
+# backup with a healthy mock peer. No API keys, loopback only.
 #
 # Usage:
 #   examples/demo/demo.sh [path-to-vibe-router-binary]
 #
 # With no argument the binary is taken from target/release/vibe-router
 # at the repository root (build it first: cargo build --release).
-# Ports: router 20150 (override with VIBE_DEMO_PORT), mocks 20151/20152
-# (override with VIBE_DEMO_PRIMARY_PORT / VIBE_DEMO_BACKUP_PORT; the
-# generated demo config is rewritten to match).
+# Ports: router 20150 (override with VIBE_DEMO_PORT), mocks
+# 20151/20152/20153 (override with VIBE_DEMO_PRIMARY_PORT /
+# VIBE_DEMO_BACKUP_PORT / VIBE_DEMO_PEER_PORT; the generated demo
+# config is rewritten to match).
 # Set DEMO_KEEP_RUNNING=1 to leave the demo up at the end (dashboard
 # inspection); Ctrl+C then cleans up. Everything started here is
 # killed on exit either way, and the demo database is removed.
@@ -21,6 +23,7 @@ BIN="${1:-$REPO_ROOT/target/release/vibe-router}"
 PORT="${VIBE_DEMO_PORT:-20150}"
 PRIMARY_PORT="${VIBE_DEMO_PRIMARY_PORT:-20151}"
 BACKUP_PORT="${VIBE_DEMO_BACKUP_PORT:-20152}"
+PEER_PORT="${VIBE_DEMO_PEER_PORT:-20153}"
 BASE="http://127.0.0.1:$PORT"
 # Generated config: the checked-in vibe-router.toml with the mock
 # ports rewritten to the (possibly overridden) values above. It
@@ -28,8 +31,11 @@ BASE="http://127.0.0.1:$PORT"
 # resolved against the config directory) lands there too.
 TMP_DIR="$(mktemp -d)"
 CONFIG="$TMP_DIR/vibe-router.toml"
-sed -e "s/:20151\//:__PRIMARY__\//" -e "s/:20152\//:$BACKUP_PORT\//" \
+sed -e "s/:20151\//:__PRIMARY__\//" -e "s/:20152\//:__BACKUP__\//" \
+    -e "s/:20153\//:__PEER__\//" \
     -e "s/:__PRIMARY__\//:$PRIMARY_PORT\//" \
+    -e "s/:__BACKUP__\//:$BACKUP_PORT\//" \
+    -e "s/:__PEER__\//:$PEER_PORT\//" \
     "$SCRIPT_DIR/vibe-router.toml" > "$CONFIG"
 DB="$TMP_DIR/vibe-router-demo.db"
 
@@ -92,14 +98,16 @@ check_port_free() { # $1 = port, $2 = override env var, $3 = what it is for
     fi
 }
 if [ "$PORT" = "$PRIMARY_PORT" ] || [ "$PORT" = "$BACKUP_PORT" ] || \
-   [ "$PRIMARY_PORT" = "$BACKUP_PORT" ]; then
-    echo "error: demo ports must be distinct (router $PORT, primary $PRIMARY_PORT, backup $BACKUP_PORT)." >&2
-    echo "Override with VIBE_DEMO_PORT / VIBE_DEMO_PRIMARY_PORT / VIBE_DEMO_BACKUP_PORT." >&2
+   [ "$PORT" = "$PEER_PORT" ] || [ "$PRIMARY_PORT" = "$BACKUP_PORT" ] || \
+   [ "$PRIMARY_PORT" = "$PEER_PORT" ] || [ "$BACKUP_PORT" = "$PEER_PORT" ]; then
+    echo "error: demo ports must be distinct (router $PORT, primary $PRIMARY_PORT, backup $BACKUP_PORT, peer $PEER_PORT)." >&2
+    echo "Override with VIBE_DEMO_PORT / VIBE_DEMO_PRIMARY_PORT / VIBE_DEMO_BACKUP_PORT / VIBE_DEMO_PEER_PORT." >&2
     exit 1
 fi
 check_port_free "$PORT" VIBE_DEMO_PORT "demo router"
 check_port_free "$PRIMARY_PORT" VIBE_DEMO_PRIMARY_PORT "mock primary upstream"
 check_port_free "$BACKUP_PORT" VIBE_DEMO_BACKUP_PORT "mock backup upstream"
+check_port_free "$PEER_PORT" VIBE_DEMO_PEER_PORT "mock peer upstream"
 
 # Identity checks: a readiness answer only counts if it is OUR
 # process answering with OUR payload — the child must still be
@@ -119,8 +127,10 @@ router_ready() {
 import json, sys
 ids = [m["id"] for m in json.load(sys.stdin)["data"]]
 assert "demo" in ids, ids
+assert "demo-round-robin" in ids, ids
 assert "mock-primary/demo-model" in ids, ids
 assert "mock-backup/demo-model" in ids, ids
+assert "mock-peer/demo-model" in ids, ids
 ' >/dev/null 2>&1
 }
 
@@ -130,16 +140,17 @@ rm -f "$DB" "$DB-wal" "$DB-shm"
 beat "1. Validate the demo config (no keys to resolve)"
 "$BIN" config validate -c "$CONFIG"
 
-beat "2. Start mock upstreams (primary :$PRIMARY_PORT always 503, backup :$BACKUP_PORT healthy)"
-python3 "$SCRIPT_DIR/mock_upstream.py" "$PRIMARY_PORT" "$BACKUP_PORT" &
+beat "2. Start mock upstreams (primary :$PRIMARY_PORT always 503, backup :$BACKUP_PORT + peer :$PEER_PORT healthy)"
+python3 "$SCRIPT_DIR/mock_upstream.py" "$PRIMARY_PORT" "$BACKUP_PORT" "$PEER_PORT" &
 MOCK_PID=$!
 for _ in $(seq 1 50); do
-    if mock_ready "$BACKUP_PORT" mock-backup && mock_ready "$PRIMARY_PORT" mock-primary; then break; fi
+    if mock_ready "$BACKUP_PORT" mock-backup && mock_ready "$PRIMARY_PORT" mock-primary && mock_ready "$PEER_PORT" mock-peer; then break; fi
     kill -0 "$MOCK_PID" 2>/dev/null || fail "mock upstream exited during startup (ports $PRIMARY_PORT/$BACKUP_PORT busy?)"
     sleep 0.2
 done
 mock_ready "$BACKUP_PORT" mock-backup || fail "mock backup upstream did not come up as itself on port $BACKUP_PORT"
 mock_ready "$PRIMARY_PORT" mock-primary || fail "mock primary upstream did not come up as itself on port $PRIMARY_PORT"
+mock_ready "$PEER_PORT" mock-peer || fail "mock peer upstream did not come up as itself on port $PEER_PORT"
 
 beat "3. Start Vibe Router on $BASE"
 "$BIN" serve -c "$CONFIG" --port "$PORT" &
@@ -163,6 +174,11 @@ completion() { # $1 = model, $2 = header dump file
     curl -fsS -D "$2" "$BASE/v1/chat/completions" \
         -H 'Content-Type: application/json' \
         -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}]}"
+}
+completion_msg() { # $1 = model, $2 = header dump file, $3 = message text
+    curl -fsS -D "$2" "$BASE/v1/chat/completions" \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"$3\"}]}"
 }
 header() { grep -i "^x-vibe-router-$1:" "$2" | tr -d '\r' | awk '{print $2}'; }
 content_of() {
@@ -235,7 +251,24 @@ assert resp.get("type") == "message", resp
 assert "mock-backup" in text, text
 '
 
-beat "10. Side endpoint: POST /v1/embeddings via the same combo (stated capability, priced usage)"
+beat "10. Round-robin combo \"demo-round-robin\": backup and peer alternate per success (sticky_limit = 1)"
+# Distinct message per request: an identical repeat could answer from
+# the prompt cache, and cache hits never consume the sticky batch --
+# rotation is counted on served successes only, so vary the prompt.
+EXPECTED="mock-backup mock-peer mock-backup mock-peer"
+SEEN=""
+for i in 1 2 3 4; do
+    BODY="$(completion_msg demo-round-robin "$HDRS" "Say hello, round-robin request $i")"
+    echo "  request $i: provider: $(header provider "$HDRS")   combo-strategy: $(header combo-strategy "$HDRS")   cache: $(header cache "$HDRS")"
+    [ "$(header combo-strategy "$HDRS")" = "round_robin" ] || fail "round-robin combo must state x-vibe-router-combo-strategy: round_robin"
+    [ "$(header cache "$HDRS")" = "MISS" ] || fail "distinct prompts must not cache-hit during the rotation beat"
+    SEEN="$SEEN $(header provider "$HDRS")"
+done
+[ "$SEEN" = " $EXPECTED" ] || fail "expected rotation $EXPECTED, saw:$SEEN"
+echo "  Rotation is the stated strategy, not failover: both members are"
+echo "  healthy, each success advances the cursor (sticky_limit = 1)."
+
+beat "11. Side endpoint: POST /v1/embeddings via the same combo (stated capability, priced usage)"
 curl -fsS -D "$HDRS" "$BASE/v1/embeddings" \
     -H 'Content-Type: application/json' \
     -d '{"model":"demo","input":"hello"}' \
@@ -251,13 +284,13 @@ print("  embedding:", resp["data"][0]["embedding"], " usage.cost_micros:", resp[
 echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
 
-beat "11. Dashboard"
+beat "12. Dashboard"
 curl -fsS "$BASE/" | grep -q "Vibe Router" || fail "dashboard did not serve"
 echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
 echo "  Counters now show this run: failovers served by mock-backup,"
 echo "  one cache hit, zero spend (mock models are declared free)."
 
-beat "Demo complete: failover, cache honesty, streaming, Anthropic surface, embeddings"
+beat "Demo complete: failover, cache honesty, streaming, Anthropic surface, round-robin, embeddings"
 if [ "${DEMO_KEEP_RUNNING:-}" = "1" ]; then
     echo "DEMO_KEEP_RUNNING=1: leaving the demo up at $BASE/ — Ctrl+C to stop and clean up."
     wait "$ROUTER_PID"

@@ -5,9 +5,10 @@ Stdlib only, no keys, no network beyond loopback:
 
   127.0.0.1:20151  mock-primary  -- always answers 503
   127.0.0.1:20152  mock-backup   -- healthy JSON + SSE streaming
+  127.0.0.1:20153  mock-peer     -- healthy; second round-robin member
 
 Handles POST */chat/completions, POST */embeddings, and GET */models. Run directly, or
-let demo.sh start it. Optional argv: primary_port backup_port.
+let demo.sh start it. Optional argv: primary_port backup_port peer_port.
 """
 import json
 import sys
@@ -15,7 +16,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-TEXT = "Hello from the mock-backup upstream, routed by Vibe Router."
+def text_for(name):
+    return f"Hello from the {name} upstream, routed by Vibe Router."
 
 # Demo requests are tiny; anything larger is a client bug (or a
 # probe). Reject instead of buffering unbounded input.
@@ -77,7 +79,7 @@ def make_handler(name, healthy):
                                  "usage": {"prompt_tokens": 3,
                                            "total_tokens": 3}})
                 return
-            words = TEXT.split(" ")
+            words = text_for(name).split(" ")
             usage = {"prompt_tokens": 12, "completion_tokens": len(words),
                      "total_tokens": 12 + len(words)}
             if req.get("stream"):
@@ -116,7 +118,7 @@ def make_handler(name, healthy):
                                  "choices": [{"index": 0,
                                               "finish_reason": "stop",
                                               "message": {"role": "assistant",
-                                                          "content": TEXT}}],
+                                                          "content": text_for(name)}}],
                                  "usage": usage})
 
     return Handler
@@ -125,8 +127,10 @@ def make_handler(name, healthy):
 if __name__ == "__main__":
     primary_port = int(sys.argv[1]) if len(sys.argv) > 1 else 20151
     backup_port = int(sys.argv[2]) if len(sys.argv) > 2 else 20152
+    peer_port = int(sys.argv[3]) if len(sys.argv) > 3 else 20153
     for port, name, healthy in [(primary_port, "mock-primary", False),
-                                (backup_port, "mock-backup", True)]:
+                                (backup_port, "mock-backup", True),
+                                (peer_port, "mock-peer", True)]:
         server = ThreadingHTTPServer(("127.0.0.1", port),
                                      make_handler(name, healthy))
         threading.Thread(target=server.serve_forever, daemon=True).start()

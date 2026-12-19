@@ -11,9 +11,10 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`), Anthropic (`/v1/me
 ## Try It With Zero Keys
 
 No provider account handy? [`examples/demo/`](examples/demo/) runs the
-whole story against two loopback mock upstreams — a primary that always
-answers 503 and a healthy backup — so failover, cache behavior,
-streaming, and the Anthropic surface are all visible with no API keys
+whole story against three loopback mock upstreams — a primary that
+always answers 503, a healthy backup, and a healthy peer — so
+failover, cache behavior, streaming, round-robin rotation, and the
+Anthropic surface are all visible with no API keys
 and nothing leaving 127.0.0.1.
 
 **Prerequisites, before you run anything:**
@@ -46,7 +47,8 @@ Run those from the repository root. The script validates the demo
 config, starts the mocks and the router on spare ports, walks the
 beats with assertions (combo failover to the backup, why a repeated
 combo request is still a cache MISS while a direct repeat HITs, a
-complete stream, `POST /v1/messages`, and a stated-capability
+complete stream, `POST /v1/messages`, a round-robin combo alternating
+the backup and peer per success, and a stated-capability
 `POST /v1/embeddings` through the same combo with its priced
 `usage.cost_micros`), and cleans up after itself —
 including its demo database.
@@ -304,8 +306,8 @@ the combo failed over), alongside `x-vibe-router-cache:` and
 
 ## Key Features
 
-- **Single Lightweight Binary**: One executable, 12.99 MB (12.38 MiB; 12,985,272 bytes) stripped on x86_64 Linux as measured on the current release build (wave 50, 2026-12-19) (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
-- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 13.83 MiB, median 13.49 MiB, range 7.6–20.6 MiB across 1712 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T21:41Z, spanning redeploys, with `GET /v1/assignment` answering 200 on 1712/1712 of those live rows (14 further rows sampled no process, pid 0 / assignment 000); measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
+- **Single Lightweight Binary**: One executable, 13.04 MB (12.43 MiB; 13,038,360 bytes) stripped on x86_64 Linux as measured on the current release build (wave 51, 2026-12-19) (dynamically linked against glibc — not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 13.83 MiB, median 13.48 MiB, range 7.6–20.6 MiB across 1744 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T22:16Z, spanning redeploys, with `GET /v1/assignment` answering 200 on 1743/1744 of those live rows (15 further rows sampled no process, pid 0 / assignment 000, across redeploys and VM restarts); measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~14 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with a periodic atomic flush back to disk (temp snapshot fsynced, then renamed over the database), providing zero flash wear on USB drives. Run only one portable process per database file: if the file changes under a running portable process (a second portable process, or a direct CLI write while it runs), its next flush refuses to overwrite that state instead of clobbering it — stop the other process and restart portable mode to re-hydrate.

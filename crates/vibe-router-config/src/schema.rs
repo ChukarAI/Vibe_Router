@@ -4845,8 +4845,13 @@ id = "gpt-x"
         // examples/demo/demo.sh.
         let raw = include_str!("../../../examples/demo/vibe-router.toml");
         let cfg = RouterConfig::parse_str(raw).expect("demo config must parse");
-        assert_eq!(cfg.providers.len(), 2);
-        assert_eq!(cfg.combos.len(), 1);
+        assert_eq!(cfg.providers.len(), 3);
+        assert_eq!(cfg.combos.len(), 2);
+        assert_eq!(
+            cfg.combos[1].combo_strategy(),
+            Ok(vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 1 }),
+            "demo round-robin combo must parse as stated"
+        );
         assert!(cfg.server.api_keys.is_empty(), "demo is zero-key");
     }
 

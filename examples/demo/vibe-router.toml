@@ -1,8 +1,9 @@
 # Vibe Router zero-key demo config.
 #
-# Two mock upstreams on loopback (see mock_upstream.py): the primary
-# always answers 503, the backup is healthy. The "demo" combo lists
-# primary first, so every combo request visibly fails over.
+# Three mock upstreams on loopback (see mock_upstream.py): the primary
+# always answers 503, the backup and peer are healthy. The "demo" combo
+# lists primary first, so every combo request visibly fails over; the
+# "demo-round-robin" combo rotates between the two healthy mocks.
 # No API keys, no discovery, no catalog sync, nothing leaves 127.0.0.1.
 # Models state an explicit zero price, so the dashboard shows $0 spend
 # as priced-free rather than "unpriced".
@@ -45,7 +46,21 @@ base_url = "http://127.0.0.1:20152/v1/chat/completions"
 auth = { secret = "" }
 models = [{ id = "demo-model", free = true, price_micros = { prompt = 0, completion = 0 }, capabilities = ["embeddings"] }]
 
+[[providers]]
+id = "mock-peer"
+display_name = "Mock Peer (healthy)"
+base_url = "http://127.0.0.1:20153/v1/chat/completions"
+auth = { secret = "" }
+models = [{ id = "demo-model", free = true, price_micros = { prompt = 0, completion = 0 }, capabilities = ["embeddings"] }]
+
 [[combos]]
 name = "demo"
 description = "Failover demo: primary 503s, backup answers"
 models = ["mock-primary/demo-model", "mock-backup/demo-model"]
+
+[[combos]]
+name = "demo-round-robin"
+description = "Round-robin demo: backup and peer alternate per success"
+models = ["mock-backup/demo-model", "mock-peer/demo-model"]
+strategy = "round_robin"
+sticky_limit = 1
