@@ -1025,7 +1025,29 @@ impl ConfigStamp {
                 hash: 0,
             });
         }
-        let bytes = std::fs::read(path).ok()?;
+        // Capped read (wave 40 audit A2): the metadata gate
+        // above is a TOCTOU — a file growing past the cap
+        // between metadata and read was slurped unbounded
+        // every poll. Read at most cap+1; over-cap (grown
+        // since the metadata) stamps from a fresh metadata
+        // alone, exactly like the static over-cap case.
+        let bytes = {
+            use std::io::Read;
+            let file = std::fs::File::open(path).ok()?;
+            let mut bytes = Vec::new();
+            file.take(vibe_router_config::MAX_CONFIG_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            bytes
+        };
+        if bytes.len() as u64 > vibe_router_config::MAX_CONFIG_BYTES {
+            let metadata = std::fs::metadata(path).ok()?;
+            return Some(Self {
+                modified: metadata.modified().ok(),
+                len: metadata.len(),
+                hash: 0,
+            });
+        }
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
@@ -5546,6 +5568,25 @@ mod tests {
         let stamp = ConfigStamp::read(&path).expect("oversized still stamps");
         assert_eq!(stamp.len, 4 * 1024 * 1024 + 1);
         assert_eq!(stamp.hash, 0, "no content read, no hash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_stamp_hashes_exactly_at_cap() {
+        // Boundary of the capped read (wave 40 audit A2): a
+        // file of exactly MAX_CONFIG_BYTES still stamps from
+        // content; one byte over stamps metadata-only (the
+        // oversized test above). The read itself is capped at
+        // cap+1, so a file growing past the cap between the
+        // metadata gate and the read cannot be slurped whole.
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-stamp-at-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vibe-router.toml");
+        std::fs::write(&path, "x".repeat(4 * 1024 * 1024)).unwrap();
+        let stamp = ConfigStamp::read(&path).expect("at-cap stamps");
+        assert_eq!(stamp.len, 4 * 1024 * 1024);
+        assert_ne!(stamp.hash, 0, "content read at exactly the cap");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

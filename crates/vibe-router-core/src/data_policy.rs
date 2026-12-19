@@ -125,7 +125,18 @@ fn valid_date(raw: &str) -> bool {
     let digits = |range: std::ops::Range<usize>| raw.get(range).and_then(|s| s.parse::<u32>().ok());
     match (digits(0..4), digits(5..7), digits(8..10)) {
         (Some(year), Some(month), Some(day)) => {
-            (1970..=9999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+            // Real calendar dates only (wave 40 audit A2:
+            // 2026-02-31 used to validate): month lengths and
+            // the Gregorian leap rule.
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            let days_in_month = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => return false,
+            };
+            (1970..=9999).contains(&year) && (1..=days_in_month).contains(&day)
         }
         _ => false,
     }
@@ -154,7 +165,31 @@ impl DataPolicy {
 
     /// Structural validation shared by the TOML loader and
     /// the provider API, so both reject the same declarations.
+    /// True when the declaration states at least one
+    /// routing-relevant field (training / retention /
+    /// regions). Provenance (`source` / `as_of`) alone states
+    /// nothing routing can use.
+    fn has_routing_field(&self) -> bool {
+        self.training.is_some()
+            || self.retention.is_some()
+            || self.regions.as_ref().is_some_and(|r| !r.is_empty())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        // An empty or provenance-only declaration is not a
+        // declaration (wave 40 audit A2): it counted as
+        // declared (providers_declared, `declared_by:
+        // operator`) while stating nothing. Rejecting here
+        // covers TOML, the provider API, and stored-restore
+        // (which reads an invalid stored payload as unknown).
+        if !self.has_routing_field() {
+            return Err(
+                "data_policy must state at least one of training, retention, or regions \
+                 (source/as_of alone is provenance, not a declaration; omit data_policy \
+                 entirely for unknown)"
+                    .into(),
+            );
+        }
         if self.retention_days.is_some() && self.retention != Some(Retention::Retained) {
             return Err(
                 "data_policy.retention_days is only valid with retention = \"retained\"".into(),
@@ -518,14 +553,18 @@ pub fn combo_data_policy(members: &[Option<&DataPolicy>]) -> Option<DataPolicy> 
     } else {
         None
     };
-    Some(DataPolicy {
+    let aggregated = DataPolicy {
         training,
         retention,
         retention_days,
         regions,
         source: None,
         as_of: None,
-    })
+    };
+    // Disjoint partials can aggregate to a policy stating
+    // nothing; that is unknown, not an operator declaration
+    // with every field null (wave 40 audit A2).
+    aggregated.has_routing_field().then_some(aggregated)
 }
 
 #[cfg(test)]
@@ -684,6 +723,71 @@ mod tests {
         assert!(p.validate().is_err());
         p.as_of = Some("2026-12-19".into());
         assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn empty_or_provenance_only_declaration_is_rejected() {
+        // Wave 40 audit A2: `data_policy = {}` or a source-only
+        // declaration counted as "declared" (providers_declared,
+        // declared_by: operator) while stating nothing routing
+        // can use. A declaration must state at least one
+        // routing-relevant field; provenance alone is not a
+        // declaration. Rejecting at validate() covers TOML, the
+        // provider API, and stored-restore (reads as unknown).
+        assert!(DataPolicy::default().validate().is_err());
+        let source_only = DataPolicy {
+            source: Some("https://example.test/dpa".into()),
+            as_of: Some("2026-12-19".into()),
+            ..DataPolicy::default()
+        };
+        let err = source_only.validate().unwrap_err();
+        assert!(err.contains("training"), "{err}");
+        // Any single routing-relevant field is a declaration.
+        assert_eq!(policy(Some(true), None).validate(), Ok(()));
+        assert_eq!(policy(None, Some(Retention::Retained)).validate(), Ok(()));
+        let regions_only = DataPolicy {
+            regions: Some(vec!["eu".into()]),
+            ..DataPolicy::default()
+        };
+        assert_eq!(regions_only.validate(), Ok(()));
+    }
+
+    #[test]
+    fn as_of_must_be_a_real_calendar_date() {
+        // Wave 40 audit A2: 2026-02-31 validated. Month lengths
+        // and leap years are real calendar rules.
+        let mut p = policy(Some(false), None);
+        for bad in [
+            "2026-02-31",
+            "2026-02-29",
+            "2026-04-31",
+            "2026-11-31",
+            "2100-02-29",
+        ] {
+            p.as_of = Some(bad.into());
+            assert!(p.validate().is_err(), "{bad} is not a real date");
+        }
+        for good in [
+            "2024-02-29",
+            "2000-02-29",
+            "2026-02-28",
+            "2026-04-30",
+            "2026-12-31",
+        ] {
+            p.as_of = Some(good.into());
+            assert_eq!(p.validate(), Ok(()), "{good} is a real date");
+        }
+    }
+
+    #[test]
+    fn combo_of_disjoint_partials_guarantees_nothing() {
+        // Members each stating a different single field
+        // aggregate to a policy stating nothing: that must read
+        // as unknown (None), not as an operator declaration
+        // with every field null.
+        let a = policy(Some(false), None);
+        let b = policy(None, Some(Retention::Zero));
+        assert_eq!(combo_data_policy(&[Some(&a), Some(&b)]), None);
     }
 
     #[test]

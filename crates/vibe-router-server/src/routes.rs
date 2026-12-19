@@ -33,8 +33,8 @@ use crate::guard::{
 };
 use crate::sse;
 use crate::state::{
-    declared_body_weight_units, AppState, InferenceIdentity, PerKeyGate, RequestPermit,
-    MAX_REQUEST_BODY_BYTES,
+    declared_body_weight_units, purge_around_publish, AppState, InferenceIdentity, PerKeyGate,
+    RequestPermit, MAX_REQUEST_BODY_BYTES,
 };
 
 /// Extract the bearer token from an Authorization header value (case-insensitive).
@@ -1208,15 +1208,22 @@ fn resolve_data_policy_marker(
     operator_requirement: &vibe_router_core::DataPolicyRequirement,
     headers: &axum::http::HeaderMap,
 ) -> Result<Option<String>, String> {
-    let header_requirement = match headers.get("x-vibe-data-policy") {
-        None => vibe_router_core::DataPolicyRequirement::default(),
-        Some(value) => {
-            let raw = value
-                .to_str()
-                .map_err(|_| "`x-vibe-data-policy` header must be valid UTF-8".to_string())?;
-            vibe_router_core::DataPolicyRequirement::parse_header(raw)?
-        }
-    };
+    // Merge EVERY `x-vibe-data-policy` value (wave 40 audit
+    // A2): honouring only the first silently dropped the
+    // protections named in later header lines — a client (or
+    // an intermediary splitting tokens across lines) asking
+    // for no-train AND zdr got only the first. tightened()
+    // only ever strengthens, so merging cannot weaken the
+    // operator floor, and an unknown token in any value is
+    // still the loud 400.
+    let mut header_requirement = vibe_router_core::DataPolicyRequirement::default();
+    for value in headers.get_all("x-vibe-data-policy") {
+        let raw = value
+            .to_str()
+            .map_err(|_| "`x-vibe-data-policy` header must be valid UTF-8".to_string())?;
+        let parsed = vibe_router_core::DataPolicyRequirement::parse_header(raw)?;
+        header_requirement = header_requirement.tightened(&parsed);
+    }
     let effective = operator_requirement.tightened(&header_requirement);
     Ok((!effective.is_empty()).then(|| effective.canonical()))
 }
@@ -6998,23 +7005,30 @@ pub async fn api_provider_create(
     // A disabled provider is stored but never registered: it must
     // not route or be advertised until re-enabled. Disabling a
     // live provider deregisters it immediately.
-    if enabled {
-        // Clear any remembered disable first, or the registry
-        // guard would hide the registration being restored.
-        state.registry.set_provider_disabled(&id, false);
-        let p_cfg = crate::state::provider_from_runtime(&rp);
-        let config_provider = vibe_router_providers::build_provider(&p_cfg);
-        state.registry.set_runtime_provider(config_provider);
-    } else {
-        // Remember the disable, not just the deregistration: a
-        // later catalog sync / discovery pass must not re-register
-        // this id anonymously.
-        state.registry.set_provider_disabled(&id, true);
-        state.registry.remove_runtime_provider(&id);
-    }
-    // Runtime declarations may state prices; pricing must see them.
-    state.refresh_declared_rates();
-    state.cache.purge();
+    // Publish bracketed by cache purges (wave 40 audit A2):
+    // no request may hit a pre-change answer under the new
+    // routing, and no mid-publish put may survive it.
+    purge_around_publish(
+        || state.cache.purge(),
+        || {
+            if enabled {
+                // Clear any remembered disable first, or the registry
+                // guard would hide the registration being restored.
+                state.registry.set_provider_disabled(&id, false);
+                let p_cfg = crate::state::provider_from_runtime(&rp);
+                let config_provider = vibe_router_providers::build_provider(&p_cfg);
+                state.registry.set_runtime_provider(config_provider);
+            } else {
+                // Remember the disable, not just the deregistration: a
+                // later catalog sync / discovery pass must not re-register
+                // this id anonymously.
+                state.registry.set_provider_disabled(&id, true);
+                state.registry.remove_runtime_provider(&id);
+            }
+            // Runtime declarations may state prices; pricing must see them.
+            state.refresh_declared_rates();
+        },
+    );
     tracing::info!(provider = %id, enabled, "runtime provider saved");
     (
         StatusCode::CREATED,
@@ -7093,16 +7107,20 @@ pub async fn api_provider_delete(
         Ok(false) => return not_found_error(format!("no provider `{id}`")),
         Err(e) => return persistence_error(&e.to_string()),
     }
-    state.registry.remove_runtime_provider(&id);
-    // The stored provider is gone, so its disable is forgotten too:
-    // the id is free for catalog/discovery registration again.
-    // (Only on this stored-delete path — never for a 409 above.)
-    state.registry.set_provider_disabled(&id, false);
-    // A removed provider's declared prices stop pricing with it.
-    state.refresh_declared_rates();
     // Routing changed: a cached answer for a now-removed model must not
-    // survive.
-    state.cache.purge();
+    // survive — publish bracketed by purges (wave 40 audit A2).
+    purge_around_publish(
+        || state.cache.purge(),
+        || {
+            state.registry.remove_runtime_provider(&id);
+            // The stored provider is gone, so its disable is forgotten too:
+            // the id is free for catalog/discovery registration again.
+            // (Only on this stored-delete path — never for a 409 above.)
+            state.registry.set_provider_disabled(&id, false);
+            // A removed provider's declared prices stop pricing with it.
+            state.refresh_declared_rates();
+        },
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -7235,13 +7253,17 @@ pub async fn api_combo_create(
     {
         return persistence_error(&e.to_string());
     }
-    registry.set_runtime_combo(vibe_router_core::Combo {
-        name: name.clone(),
-        description: description.clone(),
-        models: input.models.clone(),
-        strategy: Default::default(),
-    });
-    state.cache.purge();
+    purge_around_publish(
+        || state.cache.purge(),
+        || {
+            registry.set_runtime_combo(vibe_router_core::Combo {
+                name: name.clone(),
+                description: description.clone(),
+                models: input.models.clone(),
+                strategy: Default::default(),
+            });
+        },
+    );
     tracing::info!(combo = %name, "runtime combo saved");
     // Echo the effective state, including whether this runtime
     // combo shadows a file combo of the same name.
@@ -7300,10 +7322,12 @@ pub async fn api_combo_delete(
     // combo stays live and the error surfaces.
     match state.store.delete_combo(&name) {
         Ok(true) => {
-            state.registry.remove_runtime_combo(&name);
             // Routing changed: drop cached answers so a deleted combo
-            // stops serving.
-            state.cache.purge();
+            // stops serving — bracketed purges (wave 40 audit A2).
+            purge_around_publish(
+                || state.cache.purge(),
+                || state.registry.remove_runtime_combo(&name),
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => not_found_error(format!("no combo `{name}`")),
@@ -8706,8 +8730,10 @@ pub async fn api_alias_create(
     if let Err(e) = state.backend.save_alias(&alias, &target).await {
         return persistence_error(&e.to_string());
     }
-    state.registry.set_alias(alias.clone(), target.clone());
-    state.cache.purge();
+    purge_around_publish(
+        || state.cache.purge(),
+        || state.registry.set_alias(alias.clone(), target.clone()),
+    );
     tracing::info!(alias = %alias, target = %target, "alias registered");
     (
         StatusCode::CREATED,
@@ -8726,8 +8752,12 @@ pub async fn api_alias_delete(
     let _mutation = state.admin_mutations.lock().await;
     match state.backend.delete_alias(&alias).await {
         Ok(true) => {
-            state.registry.remove_alias(&alias);
-            state.cache.purge();
+            purge_around_publish(
+                || state.cache.purge(),
+                || {
+                    state.registry.remove_alias(&alias);
+                },
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => {
@@ -9472,6 +9502,38 @@ mod panic_guard_tests {
                 .any(|v| v.trim().eq_ignore_ascii_case("origin")),
             "Vary must name Origin: {vary}"
         );
+    }
+
+    #[test]
+    fn duplicate_data_policy_headers_merge_never_weaken() {
+        // Wave 40 audit A2: only the first `x-vibe-data-policy`
+        // header was honoured, so a client (or an intermediary
+        // splitting tokens across header lines) asking for
+        // no-train AND zdr got only the first protection,
+        // silently. Every value must merge via tightened(), and
+        // an unknown token in ANY value stays a loud error.
+        let floor = vibe_router_core::DataPolicyRequirement::default();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-vibe-data-policy", "no-train".parse().unwrap());
+        headers.append("x-vibe-data-policy", "zdr".parse().unwrap());
+        let marker = resolve_data_policy_marker(&floor, &headers).expect("both known");
+        assert_eq!(
+            marker.as_deref(),
+            Some("no-train;retention<=zero"),
+            "both protections survive"
+        );
+        // Order does not matter; duplicates are idempotent.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-vibe-data-policy", "zdr".parse().unwrap());
+        headers.append("x-vibe-data-policy", "no-train,zdr".parse().unwrap());
+        let marker = resolve_data_policy_marker(&floor, &headers).expect("both known");
+        assert_eq!(marker.as_deref(), Some("no-train;retention<=zero"));
+        // Unknown token in the second value: loud, not dropped.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-vibe-data-policy", "no-train".parse().unwrap());
+        headers.append("x-vibe-data-policy", "private".parse().unwrap());
+        let err = resolve_data_policy_marker(&floor, &headers).expect_err("unknown token");
+        assert!(err.contains("`private`"), "{err}");
     }
 
     /// Regression (wave 38 audit): the cache generation was

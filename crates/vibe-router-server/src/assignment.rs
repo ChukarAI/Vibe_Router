@@ -13,7 +13,13 @@
 //! proven either (a `last_error` may still be reported). There is
 //! no active probing behind it: evidence accrues from real
 //! traffic only, and `status` / `offline_fallback_recommended`
-//! semantics are unchanged by its presence.
+//! semantics are unchanged by its presence. The operator
+//! data-policy floor (`[strategy.data_policy]`) binds here
+//! exactly as in the driver: only floor-eligible members
+//! count toward status/readiness, unconfigured picks rank
+//! eligible entries only, and a configured role with no
+//! eligible member is `unavailable` with readiness basis
+//! `data_policy_ineligible` — never `ready`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,7 +30,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
-use vibe_router_core::{ModelInfo, ModelRegistry, QualityTier};
+use vibe_router_core::{DataPolicy, DataPolicyRequirement, ModelInfo, ModelRegistry, QualityTier};
 use vibe_router_health::{ReadinessEvidence, Usability};
 use vibe_router_storage::ModelUsageAggregate;
 
@@ -85,6 +91,69 @@ fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
+/// Resolvable concrete members behind a model string: an
+/// alias resolves to its target first, a combo expands to
+/// its resolvable members (unresolvable members ignored), a
+/// concrete model is itself. Empty = nothing resolvable.
+fn resolvable_members(model_str: &str, state: &AppState) -> Vec<String> {
+    let resolved = state.registry.resolve_alias(model_str);
+    if let Some(combo) = state.registry.combo(&resolved) {
+        combo
+            .models
+            .iter()
+            .filter(|m| state.registry.resolve(m).is_ok())
+            .cloned()
+            .collect()
+    } else if state.registry.resolve(&resolved).is_ok() {
+        vec![resolved]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Split resolvable members into (all, floor-eligible) under
+/// the operator data-policy floor (wave 40 audit A2: the
+/// assignment endpoint ignored the floor, reporting roles
+/// "ready" on providers the driver would never route to).
+/// Eligibility is member-level, exactly like the driver's
+/// candidate partition: a combo serves through its eligible
+/// members, so one eligible member makes the role eligible
+/// even when the combo's guarantee aggregation states
+/// nothing. `policies` is the registry list's declared
+/// policy per model id (`None` = unknown = ineligible under
+/// any floor that needs the field).
+fn floor_members(
+    model_str: &str,
+    state: &AppState,
+    floor: &DataPolicyRequirement,
+    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
+) -> (Vec<String>, Vec<String>) {
+    let members = resolvable_members(model_str, state);
+    let eligible = members
+        .iter()
+        .filter(|m| {
+            let target = state.registry.resolve_alias(m);
+            let policy = policies.get(&target).and_then(|p| p.as_deref());
+            floor.check(policy).is_ok()
+        })
+        .cloned()
+        .collect();
+    (members, eligible)
+}
+
+/// True when some resolvable member may serve under the
+/// floor. An unresolvable model is not eligible.
+fn floor_eligible_model(
+    model_str: &str,
+    state: &AppState,
+    floor: &DataPolicyRequirement,
+    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
+) -> bool {
+    !floor_members(model_str, state, floor, policies)
+        .1
+        .is_empty()
+}
+
 /// Query the live health status of a model (either a combo or a single model)
 /// without consuming rate-limit tokens (uses `health.peek`).
 ///
@@ -94,48 +163,31 @@ fn is_leap_year(year: i64) -> bool {
 /// member whose provider is gone) would otherwise fabricate a
 /// "ready" assignment. Combo members that do not resolve are
 /// ignored; a combo with no resolvable member is unavailable.
-pub fn get_model_status(model_str: &str, state: &AppState) -> String {
-    // An alias has no health of its own; report its target's.
-    let resolved = state.registry.resolve_alias(model_str);
-    let model_str = resolved.as_str();
-    if let Some(combo) = state.registry.combo(model_str) {
-        let mut any_ready = false;
-        let mut any_rate_limited = false;
-        let mut any_cooling = false;
-        for m in &combo.models {
-            if state.registry.resolve(m).is_err() {
-                continue;
-            }
-            match state.health.peek(m) {
-                Usability::Ready => {
-                    any_ready = true;
-                    break;
-                }
-                Usability::RateLimited(_) => {
-                    any_rate_limited = true;
-                }
-                Usability::Cooldown(_) => {
-                    any_cooling = true;
-                }
-            }
+/// The operator data-policy floor applies the same way: only
+/// floor-eligible members count, and a model whose members
+/// are all floor-ineligible is unavailable, never ready.
+pub fn get_model_status(
+    model_str: &str,
+    state: &AppState,
+    floor: &DataPolicyRequirement,
+    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
+) -> String {
+    let (_members, eligible) = floor_members(model_str, state, floor, policies);
+    let mut any_rate_limited = false;
+    let mut any_cooling = false;
+    for m in &eligible {
+        match state.health.peek(m) {
+            Usability::Ready => return "ready".to_string(),
+            Usability::RateLimited(_) => any_rate_limited = true,
+            Usability::Cooldown(_) => any_cooling = true,
         }
-        if any_ready {
-            "ready".to_string()
-        } else if any_rate_limited {
-            "rate_limited".to_string()
-        } else if any_cooling {
-            "cooling".to_string()
-        } else {
-            "unavailable".to_string()
-        }
-    } else if state.registry.resolve(model_str).is_err() {
-        "unavailable".to_string()
+    }
+    if any_rate_limited {
+        "rate_limited".to_string()
+    } else if any_cooling {
+        "cooling".to_string()
     } else {
-        match state.health.peek(model_str) {
-            Usability::Ready => "ready".to_string(),
-            Usability::Cooldown(_) => "cooling".to_string(),
-            Usability::RateLimited(_) => "rate_limited".to_string(),
-        }
+        "unavailable".to_string()
     }
 }
 
@@ -149,24 +201,26 @@ pub fn get_model_status(model_str: &str, state: &AppState) -> String {
 /// error is the freshest across resolvable members. Unknowns are
 /// null, never zero. An unresolvable model/combo is
 /// `unavailable` with every field null.
-pub fn get_model_readiness(model_str: &str, state: &AppState) -> serde_json::Value {
-    let resolved = state.registry.resolve_alias(model_str);
-    let model_str = resolved.as_str();
-    let members: Vec<String> = if let Some(combo) = state.registry.combo(model_str) {
-        combo
-            .models
-            .iter()
-            .filter(|m| state.registry.resolve(m).is_ok())
-            .cloned()
-            .collect()
-    } else if state.registry.resolve(model_str).is_ok() {
-        vec![model_str.to_string()]
-    } else {
-        Vec::new()
-    };
+pub fn get_model_readiness(
+    model_str: &str,
+    state: &AppState,
+    floor: &DataPolicyRequirement,
+    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
+) -> serde_json::Value {
+    let (members, eligible) = floor_members(model_str, state, floor, policies);
     if members.is_empty() {
         return readiness_json("unavailable", None, None, None);
     }
+    if eligible.is_empty() {
+        // Resolvable but every member is excluded by the
+        // operator data-policy floor: a distinct honest
+        // basis, so an orchestrator can tell "fix the
+        // declaration/floor" from "provider down". Evidence
+        // from ineligible members is not reported — that
+        // route will never serve under the floor.
+        return readiness_json("data_policy_ineligible", None, None, None);
+    }
+    let members = eligible;
     let evidence: Vec<ReadinessEvidence> =
         members.iter().map(|m| state.health.evidence(m)).collect();
     let ready: Vec<&ReadinessEvidence> = evidence
@@ -303,6 +357,34 @@ pub async fn get_assignment(
 
     let roles_cfg = state.roles.read().clone();
     let models_list = state.registry.list();
+    // Operator data-policy floor snapshot (wave 40 audit A2):
+    // statuses, readiness, and unconfigured picks all judge
+    // against the same floor the driver partitions candidates
+    // on, read from the live router generation.
+    let floor = state.router().policy().data_policy_requirement.clone();
+    let policies: HashMap<String, Option<Arc<DataPolicy>>> = models_list
+        .iter()
+        .map(|m| (m.id.clone(), m.data_policy.clone()))
+        .collect();
+    // Ranked picks rank only floor-eligible entries (a combo
+    // entry's advertised policy is its guarantee aggregation,
+    // so a combo whose guarantee states nothing is not
+    // ranked — its eligible members rank as themselves).
+    // No floor: rank the list as-is, no clone.
+    let eligible_infos: Vec<ModelInfo> = if floor.is_empty() {
+        Vec::new()
+    } else {
+        models_list
+            .iter()
+            .filter(|m| floor.check(m.data_policy.as_deref()).is_ok())
+            .cloned()
+            .collect()
+    };
+    let ranked_infos: &[ModelInfo] = if floor.is_empty() {
+        &models_list
+    } else {
+        &eligible_infos
+    };
     let all_ids: Vec<&str> = models_list.iter().map(|m| m.id.as_str()).collect();
 
     // Measured aggregates feed the ranked picks below. Fetched only
@@ -358,7 +440,7 @@ pub async fn get_assignment(
         if let Some(cached) = status_snapshot.borrow().get(id) {
             return cached.clone();
         }
-        let status = get_model_status(id, &state);
+        let status = get_model_status(id, &state, &floor, &policies);
         status_snapshot
             .borrow_mut()
             .insert(id.to_string(), status.clone());
@@ -377,11 +459,32 @@ pub async fn get_assignment(
         if let Some(cached) = readiness_snapshot.borrow().get(model) {
             return cached.clone();
         }
-        let readiness = get_model_readiness(model, &state);
+        let readiness = get_model_readiness(model, &state, &floor, &policies);
         readiness_snapshot
             .borrow_mut()
             .insert(model.to_string(), readiness.clone());
         readiness
+    };
+    // Unconfigured pick: ranked over floor-eligible entries;
+    // the name heuristic only when it is itself floor-eligible
+    // (a heuristic combo with an eligible member qualifies);
+    // else the first eligible concrete entry. When nothing is
+    // eligible the heuristic name stands and its status says
+    // unavailable / data_policy_ineligible — never a silent
+    // ready on a provider the floor excludes.
+    let pick_unconfigured = |role: Role, heuristic: String| -> String {
+        ranked_pick(role, ranked_infos, &aggregates, &ready, &heuristic)
+            .or_else(|| {
+                floor_eligible_model(&heuristic, &state, &floor, &policies)
+                    .then(|| heuristic.clone())
+            })
+            .or_else(|| {
+                ranked_infos
+                    .iter()
+                    .find(|m| m.owned_by != "alias" && !vibe_router_core::is_auto_model(&m.id))
+                    .map(|m| m.id.clone())
+            })
+            .unwrap_or(heuristic)
     };
 
     // 1. Boss role (flagship)
@@ -389,11 +492,7 @@ pub async fn get_assignment(
     let boss_model = boss_cfg
         .as_ref()
         .map(|c| c.model.clone())
-        .unwrap_or_else(|| {
-            let heuristic = pick_boss_model(&all_ids, &state);
-            ranked_pick(Role::Boss, &models_list, &aggregates, &ready, &heuristic)
-                .unwrap_or(heuristic)
-        });
+        .unwrap_or_else(|| pick_unconfigured(Role::Boss, pick_boss_model(&all_ids, &state)));
     let boss_class = boss_cfg
         .as_ref()
         .and_then(|c| c.class.clone())
@@ -416,9 +515,7 @@ pub async fn get_assignment(
         .as_ref()
         .map(|c| c.model.clone())
         .unwrap_or_else(|| {
-            let heuristic = pick_code_model(&all_ids, &boss_model, &state);
-            ranked_pick(Role::Code, &models_list, &aggregates, &ready, &heuristic)
-                .unwrap_or(heuristic)
+            pick_unconfigured(Role::Code, pick_code_model(&all_ids, &boss_model, &state))
         });
     let code_class = code_cfg
         .as_ref()
@@ -441,9 +538,7 @@ pub async fn get_assignment(
         .as_ref()
         .map(|c| c.model.clone())
         .unwrap_or_else(|| {
-            let heuristic = pick_debug_model(&all_ids, &boss_model, &state);
-            ranked_pick(Role::Debug, &models_list, &aggregates, &ready, &heuristic)
-                .unwrap_or(heuristic)
+            pick_unconfigured(Role::Debug, pick_debug_model(&all_ids, &boss_model, &state))
         });
     let debug_class = debug_cfg
         .as_ref()
@@ -457,9 +552,7 @@ pub async fn get_assignment(
         .as_ref()
         .map(|c| c.model.clone())
         .unwrap_or_else(|| {
-            let heuristic = pick_chat_model(&all_ids, &boss_model, &state);
-            ranked_pick(Role::Chat, &models_list, &aggregates, &ready, &heuristic)
-                .unwrap_or(heuristic)
+            pick_unconfigured(Role::Chat, pick_chat_model(&all_ids, &boss_model, &state))
         });
     let chat_class = chat_cfg
         .as_ref()
@@ -1365,6 +1458,68 @@ mod tests {
         assert_eq!(r["basis"], "cooling", "{r}");
         let retry = r["retry_after_secs"].as_u64().expect("retry-after");
         assert!((1..=5).contains(&retry), "soonest member reopening: {r}");
+    }
+
+    const FLOOR_TOML: &str = "[storage]\nsqlite_path = \"\"\n\
+        [strategy.data_policy]\nrequire_no_training = true\n\
+        [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+        [[providers.models]]\nid = \"m\"\ntier = \"strong\"\n\
+        [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+        [providers.data_policy]\ntraining = false\n\
+        [[providers.models]]\nid = \"m\"\ntier = \"weak\"\n\
+        [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n";
+
+    #[tokio::test]
+    async fn assignment_respects_operator_data_policy_floor() {
+        // Wave 40 audit A2: /v1/assignment ignored the operator
+        // data-policy floor — a configured role on an ineligible
+        // provider reported "ready" though the driver would
+        // never route to it under the floor, and ranked picks
+        // could choose ineligible models. Configured ineligible
+        // roles are unavailable with a distinct honest basis; a
+        // combo with an eligible member still serves through it.
+        let cfg = vibe_router_config::AppConfig::parse_str(&format!(
+            "{FLOOR_TOML}\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"q/m\"\n\
+             [roles.debug]\nmodel = \"chain\"\n\
+             [roles.chat]\nmodel = \"p/m\"\n"
+        ))
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["model"], "p/m", "configured name kept");
+        assert_eq!(v["roles"]["boss"]["status"], "unavailable", "{v}");
+        let r = &v["roles"]["boss"]["readiness"];
+        assert_eq!(r["basis"], "data_policy_ineligible", "{r}");
+        assert!(r["last_success_age_secs"].is_null(), "{r}");
+        assert!(r["retry_after_secs"].is_null(), "{r}");
+        assert_eq!(v["roles"]["chat"]["status"], "unavailable", "{v}");
+        assert_eq!(
+            v["roles"]["chat"]["readiness"]["basis"], "data_policy_ineligible",
+            "{v}"
+        );
+        // Eligible configured role and mixed combo (eligible
+        // member q/m) are ready as before.
+        assert_eq!(v["roles"]["code"]["status"], "ready", "{v}");
+        assert_eq!(v["roles"]["debug"]["status"], "ready", "{v}");
+        assert_eq!(v["offline_fallback_recommended"], false, "{v}");
+    }
+
+    #[tokio::test]
+    async fn assignment_ranked_pick_never_chooses_floor_ineligible() {
+        // Unconfigured roles: p/m is stated-strong but has no
+        // declaration (unknown = ineligible under the floor);
+        // the ranked boss pick must land on eligible q/m, and
+        // no role may report an ineligible model as ready.
+        let cfg = vibe_router_config::AppConfig::parse_str(FLOOR_TOML).expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["model"], "q/m", "{v}");
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_ne!(v["roles"][role]["model"], "p/m", "{role}: {v}");
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+        }
     }
 
     #[tokio::test]

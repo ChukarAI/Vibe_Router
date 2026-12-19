@@ -424,9 +424,13 @@ fn generate_auto_models(
         all_declared.len(),
     );
     let free_only_note = if free_only {
+        // Count only this filter's own exclusions (wave 40
+        // audit A2): `all - declared` also charged the
+        // data-policy exclusions to free-only, so the two
+        // notes summed past the declared total.
         format!(
             "{FREE_ONLY_NOTE}; {} of {} declared models excluded as paid/unknown",
-            all_declared.len() - declared.len(),
+            all_declared.iter().filter(|m| !unmetered(m)).count(),
             all_declared.len()
         )
     } else {
@@ -1713,6 +1717,53 @@ mod tests {
         // No requirement: today's chains, unknown included.
         let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
         assert_eq!(combo(&combos, "auto").models.len(), 3);
+    }
+
+    #[test]
+    fn free_only_and_policy_counts_do_not_double_count() {
+        // Wave 40 audit A2: with free-only AND a data-policy
+        // requirement both on, the free-only note counted every
+        // model missing from the chain (all - declared),
+        // including policy exclusions — the two notes summed
+        // past the declared total. Each note counts only its
+        // own filter: paid/unknown for free-only,
+        // ineligible/unknown for the policy.
+        let declared_policy = Some(std::sync::Arc::new(vibe_router_core::DataPolicy {
+            training: Some(false),
+            ..Default::default()
+        }));
+        let mut free_declared = free_member("freeco", "m");
+        free_declared.data_policy = declared_policy.clone();
+        let free_unknown = free_member("mystery", "m");
+        let mut paid_declared = member("paidco", "m");
+        paid_declared.free = Some(false);
+        paid_declared.data_policy = declared_policy;
+        let mut paid_unknown = member("darkco", "m");
+        paid_unknown.free = Some(false);
+        let members = vec![free_declared, free_unknown, paid_declared, paid_unknown];
+        let requirement = vibe_router_core::DataPolicyRequirement {
+            require_no_training: true,
+            ..Default::default()
+        };
+        let (combos, _) = generate_auto_combos(
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            true,
+            &requirement,
+        );
+        for name in AUTO_MODELS {
+            let description = combo(&combos, name).description.as_deref().unwrap();
+            assert!(
+                description.contains("2 of 4 declared models excluded as paid/unknown"),
+                "{name} free-only count is its own filter only: {description}"
+            );
+            assert!(
+                description.contains("2 of 4 declared models excluded as ineligible/unknown"),
+                "{name} policy count is its own filter only: {description}"
+            );
+        }
     }
 
     #[test]

@@ -160,7 +160,8 @@ pub(crate) fn admin_auth_failure(
 const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
     x-api-key, anthropic-version, anthropic-beta, openai-beta, \
     openai-organization, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
-    x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry";
+    x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry, \
+    x-vibe-data-policy";
 
 /// Response headers browser JS may read cross-origin: the
 /// router's own transparency headers (long names, the short
@@ -630,6 +631,35 @@ fn embedded_v4(hi: u16, lo: u16) -> std::net::Ipv4Addr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cors_allow_headers_cover_every_supported_vibe_request_header() {
+        // Every `x-vibe-*` request header the /v1 surface reads
+        // must survive a CORS preflight, or browser clients
+        // silently lose the feature cross-origin (wave 40 audit
+        // A2: `x-vibe-data-policy` was read but not allowlisted,
+        // so a browser could never tighten data policy). Adding
+        // a new supported header means adding it here AND to
+        // CORS_ALLOW_HEADERS. `x-vibe-admin` is deliberately
+        // absent: CORS covers /v1 only, never the admin surface.
+        let supported = [
+            "x-vibe-session",
+            "x-vibe-affinity",
+            "x-vibe-rtk",
+            "x-vibe-caveman",
+            "x-vibe-guardrails",
+            "x-vibe-role",
+            "x-vibe-retry",
+            "x-vibe-data-policy",
+        ];
+        let allowed: Vec<&str> = CORS_ALLOW_HEADERS.split(',').map(|h| h.trim()).collect();
+        for header in supported {
+            assert!(
+                allowed.contains(&header),
+                "{header} is read by the server but missing from CORS_ALLOW_HEADERS"
+            );
+        }
+    }
 
     #[test]
     fn bearer_is_case_insensitive() {

@@ -1727,20 +1727,27 @@ impl GuardrailsCounterAtomics {
     }
 }
 
-/// Swap the router generation, THEN purge the prompt cache
-/// (wave 39 audit L7). The old order — purge, then swap —
-/// left a window where a request captured the post-purge
-/// cache generation and then snapshotted the OLD router: it
-/// routed under the old identity and its answer was put into
-/// the post-purge cache, surviving the invalidation. Swap
-/// first and every interleaving is safe: a request capturing
-/// the generation before the purge has its put discarded by
-/// the purge (a lost put, never a polluted entry), and a
-/// request capturing after the purge necessarily snapshots
-/// the new router. Factored over closures so the ordering
-/// itself is unit-testable, like the routes-side capture.
-fn swap_router_then_purge(swap: impl FnOnce(), purge: impl FnOnce()) {
-    swap();
+/// Publish a routing-identity change bracketed by cache
+/// purges: purge, publish, purge (wave 40 audit A2).
+///
+/// Publish-then-purge alone (the wave 39 L7 order) left a
+/// stale-hit window: a request starting after publication
+/// but before the purge snapshotted the NEW identity and
+/// could still hit an answer cached under the OLD one.
+/// Purge-first alone leaves the mirror window L7 fixed: a
+/// request capturing the post-purge generation and then the
+/// old identity puts an old-identity answer into the
+/// post-purge cache. Bracketing closes both as far as
+/// ordering can: the first purge (generation bump first)
+/// empties the cache before the new identity is visible, so
+/// no post-publication request can hit a pre-change entry;
+/// the second purge discards any put captured mid-publish
+/// under the old identity. The cost is one extra purge of
+/// an already-empty cache. Factored over closures so the
+/// ordering itself is unit-testable.
+pub(crate) fn purge_around_publish(mut purge: impl FnMut(), publish: impl FnOnce()) {
+    purge();
+    publish();
     purge();
 }
 
@@ -2761,17 +2768,21 @@ impl AppState {
                 "cache ttl_seconds/max_memory_mb changed on reload: restart-only, keeping built values"
             );
         }
-        self.registry.reload(cfg);
-        self.refresh_declared_rates();
         // Routing may have changed under every cached answer
         // (provider endpoints, combo members, credentials): a
         // successful reload always invalidates the cache. (A
         // rejected one returned above, before any mutation, and
-        // must not purge.) Swap first, purge after (wave 39
-        // audit L7): purge-first let a request pair the
-        // post-purge generation with the old router and put an
-        // old-identity answer into the post-purge cache.
-        swap_router_then_purge(|| *self.router.write() = router, || self.cache.purge());
+        // must not purge.) Purge brackets publication (wave 40
+        // audit A2, see purge_around_publish): registry reload
+        // and router swap publish together between the purges.
+        purge_around_publish(
+            || self.cache.purge(),
+            || {
+                self.registry.reload(cfg);
+                self.refresh_declared_rates();
+                *self.router.write() = router;
+            },
+        );
         Ok(())
     }
 }
@@ -3030,41 +3041,44 @@ mod tests {
     }
 
     #[test]
-    fn reload_swaps_router_before_purging_cache() {
-        // Wave 39 audit L7: purge-before-swap let a request
-        // capture the post-purge generation, snapshot the old
-        // router, and put an old-identity answer into the
-        // post-purge cache. Swap-then-purge: a generation
-        // captured at swap time (mid-reload) is invalidated
-        // by the purge that follows, and only post-reload
-        // captures can put.
+    fn publish_is_bracketed_by_cache_purges() {
+        // Wave 40 audit A2: publish-then-purge let a request
+        // starting after publication hit a pre-change cached
+        // answer under the new identity; purge-then-publish
+        // (the pre-L7 order) let a mid-publish capture put an
+        // old-identity answer past the purge. Bracketed: at
+        // publish time the stale entry is already gone, and a
+        // generation captured mid-publish cannot put after.
         let cache = vibe_router_cache::PromptCache::new(1 << 20, Duration::from_secs(60));
-        let order = std::cell::RefCell::new(Vec::new());
-        let captured_mid_reload = std::cell::Cell::new(0u64);
-        swap_router_then_purge(
-            || {
-                order.borrow_mut().push("swap");
-                // A request starting here captures the
-                // generation before the purge lands.
-                captured_mid_reload.set(cache.generation());
-            },
-            || {
-                order.borrow_mut().push("purge");
-                cache.purge();
-            },
-        );
-        assert_eq!(*order.borrow(), vec!["swap", "purge"]);
         let body = serde_json::json!({
             "id": "c1",
             "choices": [{"message": {"role": "assistant", "content": "old identity"}}]
         });
+        assert!(cache.put("k".into(), body.clone(), None));
+        let order = std::cell::RefCell::new(Vec::new());
+        let captured_mid_publish = std::cell::Cell::new(0u64);
+        purge_around_publish(
+            || {
+                order.borrow_mut().push("purge");
+                cache.purge();
+            },
+            || {
+                order.borrow_mut().push("publish");
+                // A request starting the instant the new
+                // identity is visible must not hit the
+                // pre-change entry.
+                assert!(cache.get("k").is_none(), "stale hit after publication");
+                captured_mid_publish.set(cache.generation());
+            },
+        );
+        assert_eq!(*order.borrow(), vec!["purge", "publish", "purge"]);
         assert!(
-            !cache.put_if_generation(captured_mid_reload.get(), "k".into(), body.clone(), None),
-            "mid-reload capture must not put past the purge"
+            !cache.put_if_generation(captured_mid_publish.get(), "k".into(), body.clone(), None),
+            "mid-publish capture must not put past the second purge"
         );
         assert!(
             cache.put_if_generation(cache.generation(), "k".into(), body, None),
-            "post-reload capture puts normally"
+            "post-publish capture puts normally"
         );
     }
 
