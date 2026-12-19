@@ -6,6 +6,18 @@ such change is called out below.
 
 ## Unreleased
 
+- **Docs/intro accuracy pass** (wave 43 batch C). README,
+  ARCHITECTURE, introduction brief and demo script synced:
+  binary 12,733,944 bytes (12.73 MB / 12.14 MiB, wave 43
+  batch B), sampler 1387 live one-minute samples
+  (2026-12-18T15:05Z-2026-12-19T16:06Z, mean 13.86 MiB,
+  median 13.51 MiB, assignment 200 on 1387/1387 live rows),
+  1702 tests, 43 launch waves, live catalog 56 entries /
+  tier 18 / latency 39 (feed-dependent); README/ARCHITECTURE
+  gain the context-window eligibility + overflow-retry
+  description and the `demoted_context`/`context_overflow`
+  route-explanation codes. No code change.
+
 - **Audit fixes** (wave 43 batch B). Latency ordering and
   affinity promotion now stay inside the context-demotion
   tier as they already did the capability tier: a fast or
