@@ -20,6 +20,7 @@
     <button class="tab" data-page="connect">Connect</button>
     <button class="tab" data-page="assignment">Roles</button>
     <button class="tab" data-page="providers">Providers</button>
+    <button class="tab" data-page="free-tiers">Free Tiers</button>
     <button class="tab" data-page="combos">Combos</button>
     <button class="tab" data-page="aliases">Aliases</button>
     <button class="tab" data-page="proxies">Proxies & Relay</button>
@@ -215,6 +216,29 @@
     <p id="provider-note" class="muted" hidden>
       No providers configured. Define providers in <code>vibe-router.toml</code> or add them via <code>POST /api/providers</code>.
     </p>
+  </section>
+
+  <!-- FREE TIERS PAGE: catalog-stated free quota only.
+       Unknown is stated as unknown; identical stated limit
+       sets are shown once, never multiplied by model count;
+       totals sum stated-only estimates with the unknown
+       provider count beside them. -->
+  <section id="page-free-tiers" class="page" hidden>
+    <div class="section-head">
+      <h2>Free Tiers — Stated Quota</h2>
+      <button class="btn-refresh" id="btn-refresh-free-tiers" title="Refresh stated limits">⟳ Refresh</button>
+    </div>
+    <p class="section-desc">
+      Documented free quota from catalog-stated limits only. A dimension no source stated is
+      <b>unknown / not stated</b> — never unlimited and never zero. Identical stated limits across a
+      provider&rsquo;s models are shown once and never multiplied by model count (the catalog does not
+      say whether quota is shared per account or per model). Monthly estimates come only from stated
+      daily limits (×30 days) and/or stated monthly limits; totals sum stated-only estimates and name
+      how many providers have no stated estimate.
+    </p>
+    <div id="free-tiers-totals" class="budget-strip" hidden></div>
+    <p id="free-tiers-note" class="muted">loading…</p>
+    <div id="free-tiers-grid" class="quota-grid"></div>
   </section>
 
   <!-- COMBOS PAGE -->

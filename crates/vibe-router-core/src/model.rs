@@ -175,6 +175,205 @@ impl StatedLatency {
     }
 }
 
+/// Free-tier quota limits stated by a catalog source (Vibe
+/// Radar's `limits` object), as opposed to limits the router
+/// observes from rate-limit headers at runtime or caps the
+/// operator configures. Every field is optional and
+/// independently absent: `None` means the source did not state
+/// that dimension, never "unlimited" and never zero.
+///
+/// The feed states these per model, but in practice repeats one
+/// identical set across a provider's models, and it does not
+/// say whether the quota is shared per account or granted per
+/// model. Consumers must therefore never multiply a stated set
+/// by a model count (see the free-tiers aggregation in the
+/// server): identical sets are one stated quota, shown once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatedLimits {
+    /// Requests per minute, when stated.
+    pub rpm: Option<u64>,
+    /// Requests per day, when stated.
+    pub rpd: Option<u64>,
+    /// Requests per week, when stated.
+    pub rpw: Option<u64>,
+    /// Requests per month, when stated.
+    pub rpmo: Option<u64>,
+    /// Tokens per minute, when stated.
+    pub tpm: Option<u64>,
+    /// Tokens per day, when stated.
+    pub tpd: Option<u64>,
+    /// Tokens per week, when stated.
+    pub tpw: Option<u64>,
+    /// Tokens per month, when stated.
+    pub tpmo: Option<u64>,
+    /// Concurrent requests, when stated.
+    pub concurrency: Option<u64>,
+    /// What the limit counts (`requests` / `tokens` / `both` /
+    /// `credits` / `unknown`, verbatim from the source).
+    pub basis: Option<String>,
+    /// When the window resets (`daily 00:00 UTC`, `rolling`, …,
+    /// verbatim from the source).
+    pub reset_window: Option<String>,
+    /// Where the statement came from (`docs` / `reported` /
+    /// `measured`, verbatim from the source).
+    pub source: Option<String>,
+}
+
+/// How a monthly estimate was derived from stated limits. The
+/// estimate is arithmetic on stated figures only; the basis
+/// travels with it so no surface presents it as a stated
+/// monthly quota when it is not one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonthlyEstimateBasis {
+    /// The source stated a monthly limit; the estimate is it.
+    StatedMonthly,
+    /// No monthly limit stated: stated daily limit × 30 days.
+    StatedDailyTimes30,
+    /// Both stated and they disagree: the smaller of
+    /// daily × 30 and the stated monthly limit, since the
+    /// effective monthly cap cannot exceed either.
+    MinOfDailyTimes30AndStatedMonthly,
+}
+
+impl MonthlyEstimateBasis {
+    /// Wire name for API/dashboard consumers.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::StatedMonthly => "stated_monthly",
+            Self::StatedDailyTimes30 => "stated_daily_x30",
+            Self::MinOfDailyTimes30AndStatedMonthly => "min(stated_daily_x30, stated_monthly)",
+        }
+    }
+}
+
+/// A monthly quota estimate derived only from stated daily
+/// and/or monthly limits (see [`MonthlyEstimateBasis`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonthlyEstimate {
+    pub value: u64,
+    pub basis: MonthlyEstimateBasis,
+}
+
+/// Days in the nominal month a daily limit is scaled by.
+/// Stated as an assumption wherever the estimate is shown.
+pub const MONTHLY_ESTIMATE_DAYS: u64 = 30;
+
+impl StatedLimits {
+    /// Build from stated parts, fail-closed like
+    /// [`StatedLatency::stated`]: a stated zero is a placeholder
+    /// for "unknown", never a real quota of nothing, so it
+    /// drops. Returns `None` when nothing at all was stated
+    /// (no figure and no basis/reset/source note).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stated(
+        rpm: Option<u64>,
+        rpd: Option<u64>,
+        rpw: Option<u64>,
+        rpmo: Option<u64>,
+        tpm: Option<u64>,
+        tpd: Option<u64>,
+        tpw: Option<u64>,
+        tpmo: Option<u64>,
+        concurrency: Option<u64>,
+        basis: Option<String>,
+        reset_window: Option<String>,
+        source: Option<String>,
+    ) -> Option<Self> {
+        fn nonzero(value: Option<u64>) -> Option<u64> {
+            value.filter(|&v| v > 0)
+        }
+        fn nonempty(value: Option<String>) -> Option<String> {
+            value.filter(|s| !s.trim().is_empty())
+        }
+        let limits = Self {
+            rpm: nonzero(rpm),
+            rpd: nonzero(rpd),
+            rpw: nonzero(rpw),
+            rpmo: nonzero(rpmo),
+            tpm: nonzero(tpm),
+            tpd: nonzero(tpd),
+            tpw: nonzero(tpw),
+            tpmo: nonzero(tpmo),
+            concurrency: nonzero(concurrency),
+            basis: nonempty(basis),
+            reset_window: nonempty(reset_window),
+            source: nonempty(source),
+        };
+        (limits.has_quota()
+            || limits.basis.is_some()
+            || limits.reset_window.is_some()
+            || limits.source.is_some())
+        .then_some(limits)
+    }
+
+    /// True when at least one numeric quota dimension was
+    /// stated. A basis/reset/source note alone states no quota.
+    pub fn has_quota(&self) -> bool {
+        [
+            self.rpm,
+            self.rpd,
+            self.rpw,
+            self.rpmo,
+            self.tpm,
+            self.tpd,
+            self.tpw,
+            self.tpmo,
+            self.concurrency,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+
+    /// Monthly requests estimate from the stated daily and/or
+    /// monthly request limits only. Minute/weekly limits never
+    /// scale into a monthly figure (a weekly cap does not state
+    /// how many weeks of it a month grants), and overflow is
+    /// unknown, never a wrapped or clamped number.
+    pub fn monthly_requests_estimate(&self) -> Option<MonthlyEstimate> {
+        monthly_estimate(self.rpd, self.rpmo)
+    }
+
+    /// Monthly tokens estimate; [`Self::monthly_requests_estimate`]
+    /// for the token dimensions.
+    pub fn monthly_tokens_estimate(&self) -> Option<MonthlyEstimate> {
+        monthly_estimate(self.tpd, self.tpmo)
+    }
+}
+
+fn monthly_estimate(daily: Option<u64>, monthly: Option<u64>) -> Option<MonthlyEstimate> {
+    match (daily, monthly) {
+        (None, None) => None,
+        (None, Some(value)) => Some(MonthlyEstimate {
+            value,
+            basis: MonthlyEstimateBasis::StatedMonthly,
+        }),
+        (Some(daily), None) => {
+            daily
+                .checked_mul(MONTHLY_ESTIMATE_DAYS)
+                .map(|value| MonthlyEstimate {
+                    value,
+                    basis: MonthlyEstimateBasis::StatedDailyTimes30,
+                })
+        }
+        (Some(daily), Some(monthly)) => {
+            // Overflow on the daily side means daily × 30 exceeds
+            // any representable monthly cap, so the stated
+            // monthly limit is the binding one.
+            let scaled = daily.checked_mul(MONTHLY_ESTIMATE_DAYS);
+            Some(match scaled {
+                Some(scaled) if scaled < monthly => MonthlyEstimate {
+                    value: scaled,
+                    basis: MonthlyEstimateBasis::MinOfDailyTimes30AndStatedMonthly,
+                },
+                _ => MonthlyEstimate {
+                    value: monthly,
+                    basis: MonthlyEstimateBasis::MinOfDailyTimes30AndStatedMonthly,
+                },
+            })
+        }
+    }
+}
+
 /// A model as declared by a provider in configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -218,6 +417,9 @@ pub struct ModelSpec {
     /// Advertised only until the router measures its own samples;
     /// never merged field-by-field with measured aggregates.
     pub stated_latency: Option<StatedLatency>,
+    /// Free-tier quota limits stated by a catalog source, when
+    /// it stated any. `None` is "not stated", never unlimited.
+    pub stated_limits: Option<StatedLimits>,
 }
 
 impl ModelSpec {
@@ -426,6 +628,7 @@ mod tests {
             price_micros: None,
             quality: None,
             stated_latency: None,
+            stated_limits: None,
         };
         // A `:free` suffix and missing capability are not evidence.
         assert_eq!(spec.effective_supports_tools(), None);
@@ -506,6 +709,138 @@ mod tests {
         assert_eq!(s.success_rate(), Some(0.9));
         // Samples alone state no figure.
         assert_eq!(StatedLatency::stated(None, None, Some(40)), None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn limits(
+        rpm: Option<u64>,
+        rpd: Option<u64>,
+        rpw: Option<u64>,
+        rpmo: Option<u64>,
+        tpm: Option<u64>,
+        tpd: Option<u64>,
+        tpw: Option<u64>,
+        tpmo: Option<u64>,
+    ) -> Option<StatedLimits> {
+        StatedLimits::stated(
+            rpm, rpd, rpw, rpmo, tpm, tpd, tpw, tpmo, None, None, None, None,
+        )
+    }
+
+    #[test]
+    fn stated_limits_fail_closed() {
+        // Nothing stated at all: no struct, quota unknown.
+        assert_eq!(limits(None, None, None, None, None, None, None, None), None);
+        // Zero is a placeholder for unknown, never a quota of 0.
+        assert_eq!(
+            limits(Some(0), Some(0), None, None, None, None, None, None),
+            None
+        );
+        let s = limits(Some(0), Some(50), None, None, None, None, None, None).unwrap();
+        assert_eq!(s.rpm, None);
+        assert_eq!(s.rpd, Some(50));
+        assert!(s.has_quota());
+        // A note alone (basis/reset/source) states no quota.
+        let note = StatedLimits::stated(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("credits".into()),
+            Some("  ".into()),
+            None,
+        )
+        .unwrap();
+        assert!(!note.has_quota());
+        assert_eq!(note.basis.as_deref(), Some("credits"));
+        assert_eq!(note.reset_window, None, "blank note drops");
+        assert_eq!(note.monthly_requests_estimate(), None);
+    }
+
+    #[test]
+    fn monthly_estimate_only_from_daily_or_monthly() {
+        // Daily only: ×30, labelled as the daily scaling.
+        let s = limits(
+            Some(20),
+            Some(50),
+            None,
+            None,
+            None,
+            Some(1_000_000),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            s.monthly_requests_estimate(),
+            Some(MonthlyEstimate {
+                value: 1_500,
+                basis: MonthlyEstimateBasis::StatedDailyTimes30,
+            })
+        );
+        assert_eq!(s.monthly_tokens_estimate().unwrap().value, 30_000_000);
+        // Monthly only: the stated figure itself.
+        let s = limits(
+            None,
+            None,
+            None,
+            Some(900),
+            None,
+            None,
+            None,
+            Some(5_000_000),
+        )
+        .unwrap();
+        assert_eq!(
+            s.monthly_requests_estimate(),
+            Some(MonthlyEstimate {
+                value: 900,
+                basis: MonthlyEstimateBasis::StatedMonthly,
+            })
+        );
+        assert_eq!(s.monthly_tokens_estimate().unwrap().value, 5_000_000);
+        // Both stated: the binding (smaller) cap wins, either way.
+        let s = limits(None, Some(50), None, Some(900), None, None, None, None).unwrap();
+        assert_eq!(
+            s.monthly_requests_estimate(),
+            Some(MonthlyEstimate {
+                value: 900,
+                basis: MonthlyEstimateBasis::MinOfDailyTimes30AndStatedMonthly,
+            }),
+            "monthly cap below daily x30 binds"
+        );
+        let s = limits(None, Some(10), None, Some(900), None, None, None, None).unwrap();
+        assert_eq!(s.monthly_requests_estimate().unwrap().value, 300);
+        // Minute/weekly/concurrency alone never scale to a month.
+        let s = StatedLimits::stated(
+            Some(300),
+            None,
+            Some(700),
+            None,
+            Some(8_000),
+            None,
+            Some(9_000_000),
+            None,
+            Some(2),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(s.has_quota());
+        assert_eq!(s.monthly_requests_estimate(), None);
+        assert_eq!(s.monthly_tokens_estimate(), None);
+        // Overflow is unknown, not a wrapped/clamped figure —
+        // unless a stated monthly cap binds below it anyway.
+        let s = limits(None, Some(u64::MAX), None, None, None, None, None, None).unwrap();
+        assert_eq!(s.monthly_requests_estimate(), None);
+        let s = limits(None, Some(u64::MAX), None, Some(42), None, None, None, None).unwrap();
+        assert_eq!(s.monthly_requests_estimate().unwrap().value, 42);
     }
 
     #[test]

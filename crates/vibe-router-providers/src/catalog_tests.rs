@@ -2091,6 +2091,7 @@ fn operator_takeover(registry: &Registry, id: &str, base_url: &str, model_id: &s
         price_micros: None,
         quality: None,
         stated_latency: None,
+        stated_limits: None,
     }];
     registry.set_runtime_provider(p);
 }
@@ -2676,6 +2677,140 @@ async fn integer_price_micros_and_stated_latency_ingest_in_all_shapes() {
     assert_eq!(tf.free, Some(true));
     assert_eq!(tf.stated_latency_p50_ms, Some(150));
     assert_eq!(tf.stated_samples, Some(9));
+}
+
+#[tokio::test]
+async fn stated_limits_ingest_in_all_shapes_and_survive_snapshot() {
+    // Radar states free-tier `limits` per model across every
+    // collection. They must land on the model spec verbatim
+    // (absent dimension = not stated), malformed shapes degrade
+    // to unknown without skipping the entry, and a snapshot
+    // replay must re-derive the same stated limits.
+    let mut cfg = AppConfig::minimal();
+    cfg.providers = vec![file_provider(
+        "openrouter",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "env:OPENROUTER_API_KEY",
+        vec!["vendor/free:free", "vendor/junk"],
+    )];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"legacy","base_url":"https://93.184.216.16/v1/chat/completions",
+                 "models":[{"id":"legacy-model",
+                            "limits":{"rpm":5,"tpd":200000,"limit_basis":"both",
+                                      "reset_window":"daily","limit_source":"reported"}}]}
+            ],
+            "provider_models": [
+                {"id":"vendor/free:free","deal_type":"free",
+                 "limits":{"limit_basis":"requests","rpm":20,"rpd":50,"rpw":null,
+                           "rpmo":null,"tpm":null,"tpd":null,"tpw":null,"tpmo":null,
+                           "concurrency":null,"reset_window":"daily 00:00 UTC",
+                           "limit_source":"docs"}},
+                {"id":"vendor/junk","limits":"unlimited"},
+                {"id":"vendor/zero:free","deal_type":"free",
+                 "limits":{"rpm":0,"rpd":-3,"limit_basis":42}}
+            ],
+            "keyless_endpoints": [
+                {"name":"Keyless One","base_url":"https://93.184.216.30/v1",
+                 "models":[{"id":"keyless-model",
+                            "limits":{"rpd":100,"concurrency":1,
+                                      "limit_basis":"requests",
+                                      "limit_source":"docs"}}]}
+            ],
+            "providers_catalog": [
+                {"provider_id":"trulyfree","name":"trulyfree",
+                 "base_url":"https://93.184.216.18/v1",
+                 "access_section":"truly_free","requires_key":false,
+                 "wire_format":"openai_compat",
+                 "models":[{"id":"tf-model",
+                            "limits":{"rpm":10,"rpd":100,"tpm":8000,"tpd":200000,
+                                      "limit_basis":"both","reset_window":"daily",
+                                      "limit_source":"docs"}}]},
+                {"provider_id":"openrouter","name":"openrouter",
+                 "base_url":"https://openrouter.ai/api/v1",
+                 "access_section":"truly_free","requires_key":true,
+                 "wire_format":"openai_compat",
+                 "models":[{"id":"vendor/free:free",
+                            "limits":{"rpm":20,"rpd":50,"limit_basis":"requests",
+                                      "reset_window":"daily 00:00 UTC",
+                                      "limit_source":"docs"}}]}
+            ]
+        }),
+    )
+    .await;
+
+    let limits_of = |registry: &Registry, provider: &str, model: &str| {
+        registry
+            .provider(provider)
+            .unwrap_or_else(|| panic!("{provider} registered"))
+            .models
+            .iter()
+            .find(|m| m.id == model)
+            .unwrap_or_else(|| panic!("{provider}/{model} declared"))
+            .stated_limits
+            .clone()
+    };
+
+    let free = limits_of(&registry, "openrouter", "vendor/free:free")
+        .expect("provider_models limits overlay onto the file provider");
+    assert_eq!(free.rpm, Some(20));
+    assert_eq!(free.rpd, Some(50));
+    assert_eq!(free.tpd, None, "absent dimension stays not stated");
+    assert_eq!(free.basis.as_deref(), Some("requests"));
+    assert_eq!(free.reset_window.as_deref(), Some("daily 00:00 UTC"));
+    assert_eq!(free.source.as_deref(), Some("docs"));
+    assert_eq!(free.monthly_requests_estimate().unwrap().value, 1_500);
+
+    assert_eq!(
+        limits_of(&registry, "openrouter", "vendor/junk"),
+        None,
+        "malformed limits shape is unknown, entry kept"
+    );
+    assert_eq!(
+        limits_of(&registry, "openrouter", "vendor/zero:free"),
+        None,
+        "zero/negative figures and a non-string basis state nothing"
+    );
+
+    let legacy = limits_of(&registry, "legacy", "legacy-model").expect("legacy limits");
+    assert_eq!(legacy.rpm, Some(5));
+    assert_eq!(legacy.tpd, Some(200_000));
+    assert_eq!(legacy.monthly_tokens_estimate().unwrap().value, 6_000_000);
+
+    let keyless =
+        limits_of(&registry, "radar-keyless-one", "keyless-model").expect("keyless limits");
+    assert_eq!(keyless.rpd, Some(100));
+    assert_eq!(keyless.concurrency, Some(1));
+
+    let tf = limits_of(&registry, "trulyfree", "tf-model").expect("catalog limits");
+    assert_eq!(tf.tpm, Some(8_000));
+    assert_eq!(tf.monthly_requests_estimate().unwrap().value, 3_000);
+
+    // Snapshot replay re-derives identical stated limits.
+    let payload = tracked
+        .snapshot_payload("https://93.184.216.25/catalog.json")
+        .expect("snapshot after sync");
+    let fresh = Registry::from_config(&cfg);
+    let mut fresh_tracked = CatalogTracked::default();
+    crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut fresh_tracked,
+        &payload,
+        "https://93.184.216.25/catalog.json",
+    )
+    .await
+    .expect("replay ok");
+    assert_eq!(
+        limits_of(&fresh, "openrouter", "vendor/free:free"),
+        Some(free),
+        "limits survive snapshot replay"
+    );
+    assert_eq!(limits_of(&fresh, "trulyfree", "tf-model"), Some(tf));
 }
 
 // ---------------------------------------------------------- daily-free ownership

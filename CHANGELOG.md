@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Honest free-tiers dashboard** (wave 30 batch 1): catalog
+  stated free-tier limits (`limits` object: rpm/rpd/rpw/rpmo/
+  tpm/tpd/tpw/tpmo/concurrency + basis/reset/source) now
+  ingest in every feed shape (legacy, `provider_models`,
+  keyless detailed, `providers_catalog`, discovery entries),
+  tolerant per-dimension (malformed/zero = not stated, entry
+  kept), survive snapshot replay, and fill declared models
+  through the catalog overlay. New `GET /api/free-tiers`
+  (admin-guarded) and dashboard Free Tiers tab show, per
+  registered provider, stated limits exactly as stated —
+  unstated dimensions are unknown, never unlimited or zero.
+  Identical stated sets across a provider's models collapse
+  to one set and are never multiplied by model count (the
+  feed does not say whether quota is shared per account or
+  per model); a provider monthly estimate exists only for a
+  single stated set and derives only from stated daily
+  (×30) and/or stated monthly limits. Totals are labelled
+  sum-of-stated-only, count only providers whose set covers
+  known-free models exclusively, name how many providers
+  have no stated estimate, deduplicate identical
+  endpoint+limits registrations, and are `null` (unknown)
+  when nothing stated contributes — never a fabricated zero.
+
 - **Gemini + Ollama native upstreams** (wave 29 batch 3):
   `format = "gemini"` and `format = "ollama"` providers speak
   the native protocols, translated to/from the canonical

@@ -516,6 +516,9 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
             entry.get("success_rate").and_then(|v| v.as_f64()),
             entry.get("samples").and_then(crate::catalog::parse_opt_u64),
         ),
+        stated_limits: entry
+            .get("limits")
+            .and_then(crate::catalog::parse_stated_limits),
     })
 }
 

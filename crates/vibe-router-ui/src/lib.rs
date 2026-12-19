@@ -335,6 +335,35 @@ mod tests {
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
+        // Wave 30 free-tiers page: stated-only quota, unknown
+        // stated as unknown, identical sets never multiplied,
+        // totals labelled sum-of-stated-only with the unknown
+        // provider count, duplicates named, failure visible.
+        for needle in [
+            "/api/free-tiers",
+            "loadFreeTiers",
+            "Could not load free tiers (unavailable)",
+            "Free quota unknown — no stated limits in the catalog.",
+            "quota unknown / not stated",
+            "shown once, never multiplied",
+            "Monthly estimate unknown — no stated daily or monthly limit.",
+            "Sum of stated-only monthly requests estimate:",
+            "Sum of stated-only monthly tokens estimate:",
+            "have no stated monthly requests estimate (unknown, not zero)",
+            "duplicate registrations counted once:",
+            "Multiple distinct stated limit sets",
+            "monthly_requests_estimate_stated_only",
+            "providers_unknown_quota",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(html.contains("data-page=\"free-tiers\""));
+        assert!(html.contains("id=\"page-free-tiers\""));
+        assert!(html.contains("id=\"free-tiers-grid\""));
+        assert!(html.contains("id=\"free-tiers-totals\""));
+        assert!(html.contains("Free Tiers — Stated Quota"));
+        assert!(html.contains("unknown / not stated"));
+        assert!(html.contains("never multiplied by model count"));
         assert!(html.contains("data-page=\"connect\""));
         assert!(html.contains("id=\"page-connect\""));
         assert!(html.contains("id=\"connect-list\""));

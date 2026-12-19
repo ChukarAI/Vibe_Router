@@ -8894,3 +8894,45 @@ async fn untranslatable_native_candidate_fails_over_to_openai_sibling_e2e() {
     );
     assert_eq!(good.request_count(), 1);
 }
+
+#[tokio::test]
+async fn free_tiers_endpoint_states_unknown_without_catalog_limits() {
+    // No catalog sync in this config: every provider's free
+    // quota is unknown / not stated, and the headline totals
+    // are null — never a fabricated zero or an invented sum.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .get(format!("{base}/api/free-tiers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["generated_from"], "catalog_stated_limits");
+    assert_eq!(v["monthly_estimate_days"], 30);
+    let providers = v["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2);
+    for p in providers {
+        assert_eq!(p["models_with_stated_quota"], 0);
+        assert_eq!(p["models_unknown_quota"], 1);
+        assert_eq!(p["limit_sets"].as_array().unwrap().len(), 0);
+        assert!(p["monthly_requests_estimate"].is_null());
+        assert!(p["monthly_tokens_estimate"].is_null());
+        assert_eq!(p["counted_in_totals"]["requests"], false);
+    }
+    let totals = &v["totals"];
+    assert_eq!(totals["providers_total"], 2);
+    assert_eq!(totals["providers_with_stated_quota"], 0);
+    assert_eq!(totals["providers_unknown_quota"], 2);
+    assert!(totals["monthly_requests_estimate_stated_only"].is_null());
+    assert!(totals["monthly_tokens_estimate_stated_only"].is_null());
+    assert!(
+        v["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("never multiplied")),
+        "honesty notes ride the payload: {v}"
+    );
+}

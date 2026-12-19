@@ -2384,6 +2384,7 @@ impl ProviderConfig {
                 // Config declares no latency figures; stated latency
                 // arrives via the catalog overlay only.
                 stated_latency: None,
+                stated_limits: None,
             })
             .collect()
     }

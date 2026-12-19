@@ -661,6 +661,7 @@ mod tests {
             price_micros: None,
             quality: None,
             stated_latency: None,
+            stated_limits: None,
         };
         AutoMember::from_spec(provider, false, &spec)
     }

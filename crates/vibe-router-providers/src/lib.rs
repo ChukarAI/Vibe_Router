@@ -1267,6 +1267,9 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
     if declared.stated_latency.is_none() {
         declared.stated_latency = catalog.stated_latency;
     }
+    if declared.stated_limits.is_none() {
+        declared.stated_limits = catalog.stated_limits.clone();
+    }
     for capability in &catalog.capabilities {
         if !declared.capabilities.contains(capability) {
             declared.capabilities.push(*capability);
@@ -3188,6 +3191,7 @@ mod tests {
                 .map(|(prompt, completion)| vibe_router_core::PriceMicros { prompt, completion }),
             quality: None,
             stated_latency: None,
+            stated_limits: None,
         }
     }
 

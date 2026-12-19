@@ -163,6 +163,7 @@ function showPage(name) {
   if (name === "connect") loadConnect();
   if (name === "assignment") loadAssignment();
   if (name === "providers") loadProviders();
+  if (name === "free-tiers") loadFreeTiers();
   if (name === "combos") loadCombos();
   if (name === "aliases") loadAliases();
   if (name === "proxies") loadProxies();
@@ -1455,6 +1456,214 @@ $("btn-run-test")?.addEventListener("click", async () => {
   }
 });
 
+// ---------------------------------------------------------------- FREE TIERS
+//
+// Catalog-stated free quota only (/api/free-tiers). Unknown is
+// rendered as unknown / not stated — never unlimited, never
+// zero. Identical stated limit sets arrive collapsed from the
+// server and are shown once, never multiplied by model count.
+// Totals are labelled sum-of-stated-only with the count of
+// providers that have no stated estimate beside them.
+
+const LIMIT_DIMENSIONS = [
+  ["rpm", "requests/min"],
+  ["rpd", "requests/day"],
+  ["rpw", "requests/week"],
+  ["rpmo", "requests/month"],
+  ["tpm", "tokens/min"],
+  ["tpd", "tokens/day"],
+  ["tpw", "tokens/week"],
+  ["tpmo", "tokens/month"],
+  ["concurrency", "concurrent"],
+];
+
+function fmtCount(n) {
+  return Number(n).toLocaleString("en-US");
+}
+
+function estimateText(estimate, unit) {
+  if (!estimate) return null;
+  const basis =
+    estimate.basis === "stated_monthly"
+      ? "stated monthly limit"
+      : estimate.basis === "stated_daily_x30"
+        ? "stated daily limit × 30 days"
+        : "smaller of stated daily × 30 and stated monthly limit";
+  return `≈ ${fmtCount(estimate.value)} ${unit}/month (${basis})`;
+}
+
+function renderFreeTierCard(p) {
+  const card = el("div", "quota-card");
+  const head = el("div", "quota-head");
+  const title = el("div");
+  title.appendChild(el("span", "quota-provider", p.id));
+  if (p.display_name && p.display_name !== p.id) {
+    title.appendChild(el("div", "quota-display", p.display_name));
+  }
+  head.appendChild(title);
+  head.appendChild(
+    p.models_with_stated_quota > 0
+      ? badge("stated limits", "ok")
+      : badge("quota unknown", "warn", "No catalog source stated a free-tier limit")
+  );
+  card.appendChild(head);
+
+  card.appendChild(el("div", "quota-line", p.base_url || "endpoint unknown"));
+  const freeParts = [];
+  if (p.free_models > 0) freeParts.push(`${p.free_models} known-free`);
+  if (p.paid_models > 0) freeParts.push(`${p.paid_models} known-paid`);
+  if (p.unknown_free_models > 0) freeParts.push(`${p.unknown_free_models} free/paid unknown`);
+  card.appendChild(
+    el(
+      "div",
+      "quota-line",
+      `models: ${p.models_total} · ${p.models_with_stated_quota} with stated quota · ` +
+        `${p.models_unknown_quota} quota unknown / not stated` +
+        (freeParts.length ? ` · ${freeParts.join(" · ")}` : "")
+    )
+  );
+  if (p.billing) {
+    card.appendChild(el("div", "quota-line", `billing: ${p.billing} (operator-declared)`));
+  }
+  if (p.duplicate_of) {
+    card.appendChild(
+      el(
+        "div",
+        "quota-unknown",
+        `Duplicate registration of ${p.duplicate_of} (identical endpoint + stated limits) — counted once in totals.`
+      )
+    );
+  }
+
+  const sets = Array.isArray(p.limit_sets) ? p.limit_sets : [];
+  if (sets.length === 0) {
+    card.appendChild(
+      el("div", "quota-unknown", "Free quota unknown — no stated limits in the catalog.")
+    );
+  }
+  for (const set of sets) {
+    const limits = set.limits || {};
+    const stated = LIMIT_DIMENSIONS.filter(([key]) => limits[key] != null).map(
+      ([key, label]) => `${fmtCount(limits[key])} ${label}`
+    );
+    card.appendChild(
+      el(
+        "div",
+        "quota-line",
+        stated.length
+          ? `Stated: ${stated.join(" · ")}`
+          : "Stated: no numeric quota (note only) — quota unknown"
+      )
+    );
+    const meta = [];
+    if (limits.basis) meta.push(`basis ${limits.basis}`);
+    if (limits.reset_window) meta.push(`resets ${limits.reset_window}`);
+    if (limits.source) meta.push(`source ${limits.source}`);
+    if (meta.length) card.appendChild(el("div", "quota-line", meta.join(" · ")));
+    const modelNames = Array.isArray(set.models) ? set.models : [];
+    const shown = modelNames.slice(0, 4).join(", ");
+    card.appendChild(
+      el(
+        "div",
+        "quota-line",
+        `stated identically for ${set.model_count} model${set.model_count === 1 ? "" : "s"}` +
+          (shown ? `: ${shown}` : "") +
+          (modelNames.length > 4 ? ` +${modelNames.length - 4} more` : "") +
+          " — shown once, never multiplied (sharing per account vs per model is not stated)"
+      )
+    );
+    const estimates = [
+      estimateText(set.monthly_requests_estimate, "requests"),
+      estimateText(set.monthly_tokens_estimate, "tokens"),
+    ].filter(Boolean);
+    card.appendChild(
+      el(
+        "div",
+        estimates.length ? "quota-line" : "quota-unknown",
+        estimates.length
+          ? `Monthly estimate: ${estimates.join(" · ")}`
+          : "Monthly estimate unknown — no stated daily or monthly limit."
+      )
+    );
+  }
+  if (sets.length > 1) {
+    card.appendChild(
+      el(
+        "div",
+        "quota-unknown",
+        "Multiple distinct stated limit sets — no provider monthly estimate (sets are not summed; sharing is unknown)."
+      )
+    );
+  }
+  return card;
+}
+
+async function loadFreeTiers() {
+  const grid = $("free-tiers-grid");
+  const note = $("free-tiers-note");
+  const totalsBox = $("free-tiers-totals");
+  try {
+    const data = await api("/api/free-tiers");
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const totals = data.totals || {};
+    grid.replaceChildren(...providers.map(renderFreeTierCard));
+    note.hidden = providers.length > 0;
+    if (providers.length === 0) {
+      note.textContent = "No registered providers — free quota unknown.";
+    }
+    totalsBox.replaceChildren();
+    const reqTotal = totals.monthly_requests_estimate_stated_only;
+    const tokTotal = totals.monthly_tokens_estimate_stated_only;
+    totalsBox.appendChild(
+      el(
+        "div",
+        "quota-line",
+        reqTotal != null
+          ? `Sum of stated-only monthly requests estimate: ≈ ${fmtCount(reqTotal)} requests/month ` +
+              `from ${totals.providers_counted_in_requests_total} provider(s); ` +
+              `${totals.providers_without_monthly_requests_estimate} of ${totals.providers_total} ` +
+              `providers have no stated monthly requests estimate (unknown, not zero).`
+          : `Monthly requests total unknown — no provider has a stated daily/monthly requests ` +
+              `limit on known-free models (${totals.providers_without_monthly_requests_estimate} of ` +
+              `${totals.providers_total} providers without a stated estimate).`
+      )
+    );
+    totalsBox.appendChild(
+      el(
+        "div",
+        "quota-line",
+        tokTotal != null
+          ? `Sum of stated-only monthly tokens estimate: ≈ ${fmtCount(tokTotal)} tokens/month ` +
+              `from ${totals.providers_counted_in_tokens_total} provider(s); ` +
+              `${totals.providers_without_monthly_tokens_estimate} of ${totals.providers_total} ` +
+              `providers have no stated monthly tokens estimate (unknown, not zero).`
+          : `Monthly tokens total unknown — no provider has a stated daily/monthly tokens ` +
+              `limit on known-free models (${totals.providers_without_monthly_tokens_estimate} of ` +
+              `${totals.providers_total} providers without a stated estimate).`
+      )
+    );
+    totalsBox.appendChild(
+      el(
+        "div",
+        "quota-line",
+        `Providers with stated quota: ${totals.providers_with_stated_quota} · ` +
+          `quota unknown / not stated: ${totals.providers_unknown_quota}` +
+          (Array.isArray(totals.duplicate_registrations_excluded) &&
+          totals.duplicate_registrations_excluded.length
+            ? ` · duplicate registrations counted once: ${totals.duplicate_registrations_excluded.join(", ")}`
+            : "")
+      )
+    );
+    totalsBox.hidden = false;
+  } catch (e) {
+    grid.replaceChildren();
+    totalsBox.hidden = true;
+    totalsBox.replaceChildren();
+    note.hidden = false;
+    note.textContent = `Could not load free tiers (unavailable): ${e.message}`;
+  }
+}
+
 // ---------------------------------------------------------------- CONNECT
 
 // Tool order matches the server renderer's presentation order.
@@ -1568,4 +1777,5 @@ initKeyUI();
 loadStatus();
 $("btn-refresh-status")?.addEventListener("click", loadStatus);
 $("btn-refresh-connect")?.addEventListener("click", loadConnect);
+$("btn-refresh-free-tiers")?.addEventListener("click", loadFreeTiers);
 setInterval(loadStatus, 5000);

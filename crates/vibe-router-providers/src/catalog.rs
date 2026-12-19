@@ -69,8 +69,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use vibe_router_core::{
-    Auth, Capability, Combo, ModelRegistry, ModelSpec, PriceMicros, StatedLatency, Transport,
-    WireFormat,
+    Auth, Capability, Combo, ModelRegistry, ModelSpec, PriceMicros, StatedLatency, StatedLimits,
+    Transport, WireFormat,
 };
 
 use crate::pool::ProviderKeyPool;
@@ -192,7 +192,8 @@ impl RadarCatalogProvider {
 }
 
 /// One model inside a `providers_catalog[]` entry. Extra feed fields
-/// (`role_hint`, `billing`, `limits`, …) are ignored tolerantly.
+/// (`role_hint`, `billing`, …) are ignored tolerantly; `limits`
+/// is consumed as the stated free-tier quota (see [`FeedLimits`]).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RadarCatalogModel {
     pub id: String,
@@ -228,6 +229,9 @@ pub struct RadarCatalogModel {
     /// Stated success fraction, 0.0..=1.0.
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub success_rate: Option<f64>,
+    /// Stated free-tier quota limits. Absent = not stated.
+    #[serde(default, deserialize_with = "de_limits")]
+    pub limits: Option<FeedLimits>,
 }
 
 /// A catalog model id that can be addressed as `provider/model`:
@@ -278,6 +282,7 @@ impl RadarCatalogModel {
                 self.samples,
                 self.success_rate,
             ),
+            stated_limits: self.limits.as_ref().and_then(FeedLimits::to_stated),
         })
     }
 }
@@ -344,6 +349,9 @@ pub struct CatalogModel {
     /// Stated success fraction, 0.0..=1.0.
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub success_rate: Option<f64>,
+    /// Stated free-tier quota limits. Absent = not stated.
+    #[serde(default, deserialize_with = "de_limits")]
+    pub limits: Option<FeedLimits>,
 }
 
 impl CatalogModel {
@@ -374,6 +382,7 @@ impl CatalogModel {
                 self.samples,
                 self.success_rate,
             ),
+            stated_limits: self.limits.as_ref().and_then(FeedLimits::to_stated),
         })
     }
 }
@@ -486,6 +495,94 @@ fn stated_latency(
     StatedLatency::stated(latency_p50_ms.or(latency_ms), success_rate, samples)
 }
 
+/// The feed's stated free-tier `limits` object, retained as
+/// stated so a snapshot replay re-derives the same
+/// [`StatedLimits`]. Every dimension is independently optional;
+/// absent/null/malformed is "not stated", never unlimited.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FeedLimits {
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub rpm: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub rpd: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub rpw: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub rpmo: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub tpm: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub tpd: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub tpw: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub tpmo: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub concurrency: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub limit_basis: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub reset_window: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub limit_source: Option<String>,
+}
+
+/// Tolerant string: strings pass, anything else is unknown.
+/// Never errors — one malformed note must not drop the stated
+/// figures beside it.
+fn de_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(|v| v.as_str()).map(str::to_string))
+}
+
+impl FeedLimits {
+    fn to_stated(&self) -> Option<StatedLimits> {
+        StatedLimits::stated(
+            self.rpm,
+            self.rpd,
+            self.rpw,
+            self.rpmo,
+            self.tpm,
+            self.tpd,
+            self.tpw,
+            self.tpmo,
+            self.concurrency,
+            self.limit_basis.clone(),
+            self.reset_window.clone(),
+            self.limit_source.clone(),
+        )
+    }
+}
+
+/// Tolerant `limits` parsing: an object parses field-by-field
+/// (each dimension independently tolerant, see [`de_opt_u64`]),
+/// anything else — string, number, array — is unknown. Never
+/// errors, so a limits shape the router does not understand
+/// degrades to "not stated" instead of skipping the entry.
+fn de_limits<'de, D>(deserializer: D) -> Result<Option<FeedLimits>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(parse_feed_limits))
+}
+
+pub(crate) fn parse_feed_limits(value: &serde_json::Value) -> Option<FeedLimits> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// Stated limits from a raw feed `limits` value (discovery
+/// entries carry the same shape as catalog models).
+pub(crate) fn parse_stated_limits(value: &serde_json::Value) -> Option<StatedLimits> {
+    parse_feed_limits(value).and_then(|limits| limits.to_stated())
+}
+
 /// Positive capability evidence from stated tri-states. A stated
 /// `false` records nothing here — the tri-state fields on the spec
 /// carry the negative; this list is positive evidence only.
@@ -558,6 +655,9 @@ pub struct RadarProviderModel {
     /// Stated success fraction, 0.0..=1.0.
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub success_rate: Option<f64>,
+    /// Stated free-tier quota limits. Absent = not stated.
+    #[serde(default, deserialize_with = "de_limits")]
+    pub limits: Option<FeedLimits>,
 }
 
 impl RadarProviderModel {
@@ -604,6 +704,7 @@ impl RadarProviderModel {
                 self.samples,
                 self.success_rate,
             ),
+            stated_limits: self.limits.as_ref().and_then(FeedLimits::to_stated),
         })
     }
 }
@@ -623,48 +724,57 @@ pub struct RadarKeylessEndpoint {
 #[serde(untagged)]
 pub enum KeylessModel {
     Id(String),
-    Detailed {
-        id: String,
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        tier: Option<String>,
-        #[serde(default)]
-        quality_score: Option<f64>,
-        #[serde(default)]
-        quality_source: Option<String>,
-        #[serde(default)]
-        supports_tools: Option<bool>,
-        #[serde(default)]
-        supports_vision: Option<bool>,
-        #[serde(default)]
-        context: Option<u32>,
-        #[serde(default)]
-        max_output: Option<u32>,
-        /// Stated price, canonical `{prompt, completion}` or a bare
-        /// number (see [`parse_price_micros`]).
-        #[serde(default, deserialize_with = "de_price_micros")]
-        price_micros: Option<PriceMicros>,
-        /// Stated probe latency in milliseconds.
-        #[serde(default, deserialize_with = "de_opt_u64")]
-        latency_ms: Option<u64>,
-        /// Stated median latency in milliseconds.
-        #[serde(default, deserialize_with = "de_opt_u64")]
-        latency_p50_ms: Option<u64>,
-        /// Samples behind the stated latency/success figures.
-        #[serde(default, deserialize_with = "de_opt_u64")]
-        samples: Option<u64>,
-        /// Stated success fraction, 0.0..=1.0.
-        #[serde(default, deserialize_with = "de_opt_f64")]
-        success_rate: Option<f64>,
-    },
+    /// Boxed: the detailed shape is large beside the bare-id
+    /// variant (clippy::large_enum_variant).
+    Detailed(Box<KeylessModelDetailed>),
 }
 
+/// The object form of a keyless-endpoint model (see
+/// [`KeylessModel`]).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct KeylessModelDetailed {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f64>,
+    #[serde(default)]
+    pub quality_source: Option<String>,
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
+    #[serde(default)]
+    pub context: Option<u32>,
+    #[serde(default)]
+    pub max_output: Option<u32>,
+    /// Stated price, canonical `{prompt, completion}` or a bare
+    /// number (see [`parse_price_micros`]).
+    #[serde(default, deserialize_with = "de_price_micros")]
+    pub price_micros: Option<PriceMicros>,
+    /// Stated probe latency in milliseconds.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub latency_ms: Option<u64>,
+    /// Stated median latency in milliseconds.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    latency_p50_ms: Option<u64>,
+    /// Samples behind the stated latency/success figures.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub samples: Option<u64>,
+    /// Stated success fraction, 0.0..=1.0.
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub success_rate: Option<f64>,
+    /// Stated free-tier quota limits. Absent = not stated.
+    #[serde(default, deserialize_with = "de_limits")]
+    pub limits: Option<FeedLimits>,
+}
 impl KeylessModel {
     pub fn id(&self) -> &str {
         match self {
             Self::Id(id) => id,
-            Self::Detailed { id, .. } => id,
+            Self::Detailed(detailed) => &detailed.id,
         }
     }
 
@@ -689,40 +799,34 @@ impl KeylessModel {
                 price_micros: None,
                 quality: None,
                 stated_latency: None,
+                stated_limits: None,
             },
-            Self::Detailed {
-                id,
-                name,
-                tier,
-                quality_score,
-                quality_source,
-                supports_tools,
-                supports_vision,
-                context,
-                max_output,
-                price_micros,
-                latency_ms,
-                latency_p50_ms,
-                samples,
-                success_rate,
-            } => ModelSpec {
-                id: id.clone(),
-                name: name.clone(),
-                context: nonzero_limit(*context),
-                max_output: nonzero_limit(*max_output),
-                capabilities: stated_capabilities(*supports_tools, *supports_vision),
-                effort_levels: None,
-                supports_tools: *supports_tools,
-                supports_vision: *supports_vision,
-                free: Some(true),
-                price_micros: *price_micros,
-                quality: stated_quality(tier, *quality_score, quality_source),
-                stated_latency: stated_latency(
-                    *latency_ms,
-                    *latency_p50_ms,
-                    *samples,
-                    *success_rate,
+            Self::Detailed(detailed) => ModelSpec {
+                id: detailed.id.clone(),
+                name: detailed.name.clone(),
+                context: nonzero_limit(detailed.context),
+                max_output: nonzero_limit(detailed.max_output),
+                capabilities: stated_capabilities(
+                    detailed.supports_tools,
+                    detailed.supports_vision,
                 ),
+                effort_levels: None,
+                supports_tools: detailed.supports_tools,
+                supports_vision: detailed.supports_vision,
+                free: Some(true),
+                price_micros: detailed.price_micros,
+                quality: stated_quality(
+                    &detailed.tier,
+                    detailed.quality_score,
+                    &detailed.quality_source,
+                ),
+                stated_latency: stated_latency(
+                    detailed.latency_ms,
+                    detailed.latency_p50_ms,
+                    detailed.samples,
+                    detailed.success_rate,
+                ),
+                stated_limits: detailed.limits.as_ref().and_then(FeedLimits::to_stated),
             },
         })
     }

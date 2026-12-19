@@ -174,6 +174,7 @@ async fn reconcile_registers_passthrough_openai_provider() {
             price_micros: None,
             quality: None,
             stated_latency: None,
+            stated_limits: None,
         }],
     };
     let mut tracked = HashSet::new();
@@ -569,6 +570,7 @@ fn model_spec(id: &str) -> ModelSpec {
         price_micros: None,
         quality: None,
         stated_latency: None,
+        stated_limits: None,
     }
 }
 

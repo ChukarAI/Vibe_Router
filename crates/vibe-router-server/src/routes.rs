@@ -5585,6 +5585,534 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
+/// One registered provider's seed for the free-tiers view:
+/// identity plus its declared model specs (catalog overlays
+/// already merged by the registry).
+struct FreeTierSeed {
+    id: String,
+    display_name: String,
+    /// Redacted endpoint (see `redact_url_for_log`): shown to
+    /// the operator and used as the duplicate-registration key,
+    /// so a credentialed URL never reaches the wire.
+    base_url: String,
+    billing: Option<String>,
+    models: Vec<vibe_router_core::ModelSpec>,
+}
+
+fn stated_limits_json(limits: &vibe_router_core::StatedLimits) -> Value {
+    json!({
+        "rpm": limits.rpm,
+        "rpd": limits.rpd,
+        "rpw": limits.rpw,
+        "rpmo": limits.rpmo,
+        "tpm": limits.tpm,
+        "tpd": limits.tpd,
+        "tpw": limits.tpw,
+        "tpmo": limits.tpmo,
+        "concurrency": limits.concurrency,
+        "basis": limits.basis,
+        "reset_window": limits.reset_window,
+        "source": limits.source,
+    })
+}
+
+fn monthly_estimate_json(estimate: Option<vibe_router_core::MonthlyEstimate>) -> Value {
+    match estimate {
+        Some(estimate) => json!({
+            "value": estimate.value,
+            "basis": estimate.basis.as_str(),
+        }),
+        None => Value::Null,
+    }
+}
+
+/// Build the `GET /api/free-tiers` payload from registered
+/// providers. Honesty rules, in order:
+///
+/// * Only catalog-stated limits appear. A dimension no source
+///   stated is `null` (unknown) — never unlimited, never zero,
+///   never derived from another dimension.
+/// * Identical stated limit sets across a provider's models
+///   collapse into one set, shown once and never multiplied by
+///   the model count: the feed states limits per model but
+///   does not say whether the quota is shared per account or
+///   granted per model, and multiplying would invent capacity.
+/// * A provider-level monthly estimate exists only when the
+///   provider has exactly one stated limit set; several
+///   distinct sets are not summed (their sharing is unknown).
+///   Estimates derive only from stated daily (×30) and/or
+///   stated monthly limits.
+/// * Headline totals sum stated-only estimates, and only from
+///   providers whose single limit set covers known-free models
+///   exclusively — a stated limit on a known-paid or
+///   free-unknown model is not free quota. Providers without
+///   a stated estimate are counted beside the total, never
+///   folded into it as zero or as a guess.
+/// * Duplicate registrations (identical redacted endpoint and
+///   identical stated limits) count once in the totals: the
+///   same account registered three times is one quota. The
+///   same account reached through different endpoints can
+///   still double-count, and distinct accounts sharing one
+///   endpoint undercount — both stated in `notes`.
+fn free_tiers_json(seeds: &[FreeTierSeed]) -> Value {
+    // Per-provider aggregation first; totals need every
+    // provider's estimate and duplicate verdict.
+    struct ProviderView {
+        json: Value,
+        has_stated_quota: bool,
+        requests_estimate: Option<u64>,
+        tokens_estimate: Option<u64>,
+        counted_requests: bool,
+        counted_tokens: bool,
+        duplicate_of: Option<String>,
+    }
+    let mut views: Vec<ProviderView> = Vec::new();
+    // (redacted base_url, stated limits) -> first provider id,
+    // for duplicate-registration detection.
+    let mut seen_sets: Vec<(&str, &vibe_router_core::StatedLimits, &str)> = Vec::new();
+
+    for seed in seeds {
+        // Group models by identical stated limit set. Models
+        // with no stated quota (no limits, or a note-only set)
+        // count as unknown-quota; a note-only set still shows
+        // as a set so its basis/source statement is visible.
+        let mut sets: Vec<(
+            &vibe_router_core::StatedLimits,
+            Vec<&vibe_router_core::ModelSpec>,
+        )> = Vec::new();
+        let mut models_with_stated_quota = 0usize;
+        for model in &seed.models {
+            if let Some(limits) = &model.stated_limits {
+                if limits.has_quota() {
+                    models_with_stated_quota += 1;
+                }
+                match sets.iter_mut().find(|(known, _)| *known == limits) {
+                    Some((_, members)) => members.push(model),
+                    None => sets.push((limits, vec![model])),
+                }
+            }
+        }
+        // Deterministic order: by first member model id.
+        for (_, members) in &mut sets {
+            members.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        sets.sort_by(|a, b| a.1[0].id.cmp(&b.1[0].id));
+
+        let free_count = |models: &[&vibe_router_core::ModelSpec]| {
+            let mut free = 0usize;
+            let mut paid = 0usize;
+            for model in models {
+                match model.effective_free() {
+                    Some(true) => free += 1,
+                    Some(false) => paid += 1,
+                    None => {}
+                }
+            }
+            (free, paid, models.len() - free - paid)
+        };
+        let all_models: Vec<&vibe_router_core::ModelSpec> = seed.models.iter().collect();
+        let (free_models, paid_models, unknown_free_models) = free_count(&all_models);
+
+        let sets_json: Vec<Value> = sets
+            .iter()
+            .map(|(limits, members)| {
+                let (free, paid, unknown) = free_count(members);
+                json!({
+                    "limits": stated_limits_json(limits),
+                    "models": members.iter().map(|m| &m.id).collect::<Vec<_>>(),
+                    "model_count": members.len(),
+                    "free_models": free,
+                    "paid_models": paid,
+                    "unknown_free_models": unknown,
+                    "monthly_requests_estimate":
+                        monthly_estimate_json(limits.monthly_requests_estimate()),
+                    "monthly_tokens_estimate":
+                        monthly_estimate_json(limits.monthly_tokens_estimate()),
+                })
+            })
+            .collect();
+
+        // Provider-level estimate: single stated set only.
+        let single = (sets.len() == 1).then(|| sets[0].0);
+        let requests = single.and_then(|l| l.monthly_requests_estimate());
+        let tokens = single.and_then(|l| l.monthly_tokens_estimate());
+        // Counted in totals only when the set is stated for
+        // known-free models exclusively.
+        let set_all_free = single.is_some_and(|_| {
+            let (_, members) = &sets[0];
+            free_count(members).0 == members.len()
+        });
+        // Duplicate registration: identical endpoint + limits
+        // as an earlier provider (seeds arrive id-sorted).
+        let duplicate_of = single.and_then(|limits| {
+            seen_sets
+                .iter()
+                .find(|(url, known, _)| *url == seed.base_url && *known == limits)
+                .map(|(_, _, id)| (*id).to_string())
+        });
+        if let Some(limits) = single {
+            if duplicate_of.is_none() {
+                seen_sets.push((&seed.base_url, limits, &seed.id));
+            }
+        }
+        let counted_requests = requests.is_some() && set_all_free && duplicate_of.is_none();
+        let counted_tokens = tokens.is_some() && set_all_free && duplicate_of.is_none();
+
+        views.push(ProviderView {
+            json: json!({
+                "id": seed.id,
+                "display_name": seed.display_name,
+                "base_url": seed.base_url,
+                "billing": seed.billing,
+                "models_total": seed.models.len(),
+                "models_with_stated_quota": models_with_stated_quota,
+                "models_unknown_quota": seed.models.len() - models_with_stated_quota,
+                "free_models": free_models,
+                "paid_models": paid_models,
+                "unknown_free_models": unknown_free_models,
+                "limit_sets": sets_json,
+                "monthly_requests_estimate": monthly_estimate_json(requests),
+                "monthly_tokens_estimate": monthly_estimate_json(tokens),
+                "counted_in_totals": {
+                    "requests": counted_requests,
+                    "tokens": counted_tokens,
+                },
+                "duplicate_of": duplicate_of,
+            }),
+            has_stated_quota: models_with_stated_quota > 0,
+            requests_estimate: requests.map(|e| e.value),
+            tokens_estimate: tokens.map(|e| e.value),
+            counted_requests,
+            counted_tokens,
+            duplicate_of,
+        });
+    }
+
+    // Totals: sum of stated-only counted estimates. No counted
+    // provider (or an overflowing sum) is `null` — unknown,
+    // never a fabricated zero.
+    let total = |counted: &[Option<u64>]| -> Option<u64> {
+        let mut sum: Option<u64> = None;
+        for value in counted.iter().flatten() {
+            sum = Some(match sum {
+                None => *value,
+                Some(acc) => acc.checked_add(*value)?,
+            });
+        }
+        sum
+    };
+    let counted_requests: Vec<Option<u64>> = views
+        .iter()
+        .map(|v| v.counted_requests.then_some(v.requests_estimate).flatten())
+        .collect();
+    let counted_tokens: Vec<Option<u64>> = views
+        .iter()
+        .map(|v| v.counted_tokens.then_some(v.tokens_estimate).flatten())
+        .collect();
+    let with_requests = views
+        .iter()
+        .filter(|v| v.requests_estimate.is_some())
+        .count();
+    let with_tokens = views.iter().filter(|v| v.tokens_estimate.is_some()).count();
+    let with_quota = views.iter().filter(|v| v.has_stated_quota).count();
+
+    json!({
+        "generated_from": "catalog_stated_limits",
+        "monthly_estimate_days": vibe_router_core::MONTHLY_ESTIMATE_DAYS,
+        "notes": [
+            "Stated limits only: a dimension no catalog source stated is null (unknown), never unlimited or zero.",
+            "Identical stated limit sets across a provider's models are shown once and never multiplied by model count: the feed does not say whether quota is shared per account or per model.",
+            "Monthly estimates derive only from stated daily (x30) and/or stated monthly limits; minute and weekly limits never scale to a month.",
+            "Totals sum stated-only monthly estimates from providers whose single stated limit set covers known-free models only; providers without a stated estimate are counted beside the total, not assumed.",
+            "Registrations with identical endpoint and identical stated limits count once in totals; the same upstream account reached through different endpoints can still double-count, and multiple accounts on one endpoint undercount.",
+            "Only registered providers appear; catalog providers the router has no route to are not listed.",
+        ],
+        "totals": {
+            "providers_total": views.len(),
+            "providers_with_stated_quota": with_quota,
+            "providers_unknown_quota": views.len() - with_quota,
+            "providers_with_monthly_requests_estimate": with_requests,
+            "providers_without_monthly_requests_estimate": views.len() - with_requests,
+            "providers_with_monthly_tokens_estimate": with_tokens,
+            "providers_without_monthly_tokens_estimate": views.len() - with_tokens,
+            "providers_counted_in_requests_total":
+                views.iter().filter(|v| v.counted_requests).count(),
+            "providers_counted_in_tokens_total":
+                views.iter().filter(|v| v.counted_tokens).count(),
+            "monthly_requests_estimate_stated_only": total(&counted_requests),
+            "monthly_tokens_estimate_stated_only": total(&counted_tokens),
+            "duplicate_registrations_excluded": views
+                .iter()
+                .filter(|v| v.duplicate_of.is_some())
+                .map(|v| v.json["id"].clone())
+                .collect::<Vec<_>>(),
+        },
+        "providers": views.into_iter().map(|v| v.json).collect::<Vec<_>>(),
+    })
+}
+
+/// `GET /api/free-tiers` — documented free quota per registered
+/// provider, from catalog-stated limits only (see
+/// [`free_tiers_json`] for the honesty rules). Unknown quota is
+/// stated as unknown; nothing here is measured, observed, or
+/// invented.
+pub async fn api_free_tiers(State(state): State<Arc<AppState>>) -> Response {
+    let registry = state.registry.clone();
+    let mut seeds = Vec::new();
+    for id in registry.provider_ids() {
+        if let Some(p) = registry.provider(&id) {
+            seeds.push(FreeTierSeed {
+                id: p.id.clone(),
+                display_name: p.display_name.clone(),
+                base_url: vibe_router_providers::redact_url_for_log(&p.transport.base_url),
+                billing: p.billing.map(|b| b.as_str().to_string()),
+                models: p.models.clone(),
+            });
+        }
+    }
+    Json(free_tiers_json(&seeds)).into_response()
+}
+
+#[cfg(test)]
+mod free_tiers_tests {
+    use super::*;
+    use vibe_router_core::{ModelSpec, StatedLimits};
+
+    fn spec(id: &str, free: Option<bool>, limits: Option<StatedLimits>) -> ModelSpec {
+        ModelSpec {
+            id: id.into(),
+            name: None,
+            context: None,
+            max_output: None,
+            capabilities: Vec::new(),
+            effort_levels: None,
+            supports_tools: None,
+            supports_vision: None,
+            free,
+            price_micros: None,
+            quality: None,
+            stated_latency: None,
+            stated_limits: limits,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn limits(
+        rpm: Option<u64>,
+        rpd: Option<u64>,
+        rpmo: Option<u64>,
+        tpd: Option<u64>,
+        tpmo: Option<u64>,
+    ) -> Option<StatedLimits> {
+        StatedLimits::stated(
+            rpm,
+            rpd,
+            None,
+            rpmo,
+            None,
+            tpd,
+            None,
+            tpmo,
+            None,
+            Some("requests".into()),
+            Some("daily 00:00 UTC".into()),
+            Some("docs".into()),
+        )
+    }
+
+    fn seed(id: &str, base_url: &str, models: Vec<ModelSpec>) -> FreeTierSeed {
+        FreeTierSeed {
+            id: id.into(),
+            display_name: id.into(),
+            base_url: base_url.into(),
+            billing: None,
+            models,
+        }
+    }
+
+    #[test]
+    fn unknown_quota_is_unknown_not_zero() {
+        let v = free_tiers_json(&[seed(
+            "kilo",
+            "https://api.kilo.ai/gateway",
+            vec![spec("m1", Some(true), None), spec("m2", None, None)],
+        )]);
+        let p = &v["providers"][0];
+        assert_eq!(p["models_with_stated_quota"], 0);
+        assert_eq!(p["models_unknown_quota"], 2);
+        assert_eq!(p["limit_sets"].as_array().unwrap().len(), 0);
+        assert!(p["monthly_requests_estimate"].is_null());
+        assert!(p["monthly_tokens_estimate"].is_null());
+        let t = &v["totals"];
+        assert_eq!(t["providers_total"], 1);
+        assert_eq!(t["providers_with_stated_quota"], 0);
+        assert_eq!(t["providers_unknown_quota"], 1);
+        // No stated estimate anywhere: totals are null, not 0.
+        assert!(t["monthly_requests_estimate_stated_only"].is_null());
+        assert!(t["monthly_tokens_estimate_stated_only"].is_null());
+    }
+
+    #[test]
+    fn identical_sets_collapse_and_never_multiply() {
+        // Seven models, one identical stated set (the live
+        // OpenRouter shape): one set, estimate 50x30 once —
+        // never 7x.
+        let models: Vec<ModelSpec> = (0..7)
+            .map(|i| {
+                spec(
+                    &format!("m{i}:free"),
+                    Some(true),
+                    limits(Some(20), Some(50), None, None, None),
+                )
+            })
+            .collect();
+        let v = free_tiers_json(&[seed("openrouter", "https://openrouter.ai/api/v1", models)]);
+        let p = &v["providers"][0];
+        assert_eq!(p["models_with_stated_quota"], 7);
+        assert_eq!(p["limit_sets"].as_array().unwrap().len(), 1);
+        assert_eq!(p["limit_sets"][0]["model_count"], 7);
+        assert_eq!(p["limit_sets"][0]["limits"]["rpm"], 20);
+        assert_eq!(p["limit_sets"][0]["limits"]["rpd"], 50);
+        assert!(p["limit_sets"][0]["limits"]["tpd"].is_null());
+        assert_eq!(p["monthly_requests_estimate"]["value"], 1_500);
+        assert_eq!(p["monthly_requests_estimate"]["basis"], "stated_daily_x30");
+        assert!(p["monthly_tokens_estimate"].is_null());
+        assert_eq!(p["counted_in_totals"]["requests"], true);
+        assert_eq!(v["totals"]["monthly_requests_estimate_stated_only"], 1_500);
+        assert_eq!(v["totals"]["providers_counted_in_requests_total"], 1);
+    }
+
+    #[test]
+    fn distinct_sets_are_not_summed_at_provider_level() {
+        let v = free_tiers_json(&[seed(
+            "mixed",
+            "https://mixed.example/v1",
+            vec![
+                spec("a", Some(true), limits(None, Some(50), None, None, None)),
+                spec("b", Some(true), limits(None, Some(100), None, None, None)),
+            ],
+        )]);
+        let p = &v["providers"][0];
+        assert_eq!(p["limit_sets"].as_array().unwrap().len(), 2);
+        // Per-set estimates exist; the provider estimate does
+        // not (sharing between sets is unknown).
+        assert_eq!(
+            p["limit_sets"][0]["monthly_requests_estimate"]["value"],
+            1_500
+        );
+        assert!(p["monthly_requests_estimate"].is_null());
+        assert!(v["totals"]["monthly_requests_estimate_stated_only"].is_null());
+        assert_eq!(
+            v["totals"]["providers_without_monthly_requests_estimate"],
+            1
+        );
+        assert_eq!(v["totals"]["providers_with_stated_quota"], 1);
+    }
+
+    #[test]
+    fn paid_or_unknown_free_models_keep_estimates_out_of_totals() {
+        let v = free_tiers_json(&[
+            seed(
+                "paid",
+                "https://paid.example/v1",
+                vec![spec(
+                    "m",
+                    Some(false),
+                    limits(None, None, None, Some(1_000_000), None),
+                )],
+            ),
+            seed(
+                "unknownfree",
+                "https://unknown.example/v1",
+                vec![spec("m", None, limits(None, Some(10), None, None, None))],
+            ),
+        ]);
+        // Estimates are shown per provider…
+        assert_eq!(
+            v["providers"][0]["monthly_tokens_estimate"]["value"],
+            30_000_000
+        );
+        assert_eq!(v["providers"][1]["monthly_requests_estimate"]["value"], 300);
+        // …but neither is free quota, so neither counts.
+        assert_eq!(v["providers"][0]["counted_in_totals"]["tokens"], false);
+        assert_eq!(v["providers"][1]["counted_in_totals"]["requests"], false);
+        assert!(v["totals"]["monthly_tokens_estimate_stated_only"].is_null());
+        assert!(v["totals"]["monthly_requests_estimate_stated_only"].is_null());
+        assert_eq!(v["totals"]["providers_with_stated_quota"], 2);
+    }
+
+    #[test]
+    fn duplicate_registrations_count_once() {
+        // Same endpoint + identical stated limits registered
+        // three times (the live pollinations shape).
+        let make = |id: &str| {
+            seed(
+                id,
+                "https://text.pollinations.ai/openai",
+                vec![spec(
+                    "openai-fast",
+                    Some(true),
+                    limits(None, Some(100), None, None, None),
+                )],
+            )
+        };
+        let v = free_tiers_json(&[
+            make("pollinations"),
+            make("pollinations-live"),
+            make("radar-pollinations-text"),
+            seed(
+                "other",
+                "https://other.example/v1",
+                vec![spec(
+                    "m",
+                    Some(true),
+                    limits(None, None, Some(900), None, None),
+                )],
+            ),
+        ]);
+        assert!(v["providers"][0]["duplicate_of"].is_null());
+        assert_eq!(v["providers"][1]["duplicate_of"], "pollinations");
+        assert_eq!(v["providers"][2]["duplicate_of"], "pollinations");
+        assert_eq!(
+            v["totals"]["duplicate_registrations_excluded"],
+            json!(["pollinations-live", "radar-pollinations-text"])
+        );
+        // 100x30 once + stated-monthly 900, never 3x3000+900.
+        assert_eq!(v["totals"]["monthly_requests_estimate_stated_only"], 3_900);
+        assert_eq!(v["totals"]["providers_counted_in_requests_total"], 2);
+    }
+
+    #[test]
+    fn note_only_limits_state_no_quota() {
+        let note = StatedLimits::stated(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("credits".into()),
+            None,
+            Some("docs".into()),
+        );
+        let v = free_tiers_json(&[seed(
+            "credits",
+            "https://credits.example/v1",
+            vec![spec("m", Some(true), note)],
+        )]);
+        let p = &v["providers"][0];
+        assert_eq!(p["models_with_stated_quota"], 0);
+        assert_eq!(p["models_unknown_quota"], 1);
+        assert_eq!(p["limit_sets"].as_array().unwrap().len(), 1);
+        assert_eq!(p["limit_sets"][0]["limits"]["basis"], "credits");
+        assert!(p["monthly_requests_estimate"].is_null());
+        assert_eq!(v["totals"]["providers_unknown_quota"], 1);
+    }
+}
+
 /// `GET /api/aliases` — list all model aliases.
 pub async fn api_aliases_list(State(state): State<Arc<AppState>>) -> Response {
     let aliases = state.registry.aliases();
@@ -6225,6 +6753,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/rates", get(api_rates).post(api_rate_create))
         .route("/rates/*model", delete(api_rate_delete))
         .route("/health", get(api_health))
+        .route("/free-tiers", get(api_free_tiers))
         .route("/usage/recent", get(api_usage_recent))
         .route("/usage/totals", get(api_usage_totals))
         .route("/cache/stats", get(api_cache_stats))
