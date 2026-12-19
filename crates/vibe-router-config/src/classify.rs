@@ -22,8 +22,13 @@
 //!      is transient. Same for a 400 whose wording/code clearly
 //!      names an invalid/unknown model or alias (a stale catalog
 //!      alias, e.g. "Invalid model or alias: …"): candidate fault,
-//!      fall over + cool. Any other 400 is the client's and stops
-//!      the chain. An explicit operator rule still wins.
+//!      fall over + cool. A 400/413 whose wording clearly names a
+//!      context-window overflow ("context_length_exceeded",
+//!      "prompt is too long", …) is candidate-scoped too: fall
+//!      over preferring a larger stated window, without cooling
+//!      (the candidate is healthy for smaller requests). Any
+//!      other 400 is the client's and stops the chain. An
+//!      explicit operator rule still wins.
 //!
 //! The classifier returns an [`Outcome`] carrying the cooldown and backoff
 //! level it decided, so the routing loop passes one value to health accounting
@@ -120,13 +125,31 @@ impl ConfigClassifier {
         // The router chose this candidate, so the next member
         // may serve; cool briefly like 404 so a gone model is
         // not hammered every request. Narrow wording only —
-        // a generic 400 (bad params, context length, …) stays
-        // a client error below.
+        // a generic 400 (bad params, …) stays a client error
+        // below.
         if status == 400 && is_invalid_model_wording(lower) {
             return Outcome::Fallback(
                 Fallback::new(status)
                     .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
             );
+        }
+        // Context-window overflow (400, or 413 from gateways
+        // that phrase it as payload-too-large) is scoped to
+        // this candidate's window, not to the request: a
+        // chain member with a larger stated window may serve
+        // it, so the driver fails over preferring larger
+        // windows instead of handing the client a terminal
+        // 400 while one remains. No cooldown — the candidate
+        // is healthy for smaller requests. Narrow wording
+        // only: a rate-limit "request too large … tokens per
+        // minute" (429, or 413 without overflow wording) and
+        // a parameter error mentioning `context_length` stay
+        // what they were. The driver still answers the
+        // honest terminal 400 when no larger (or unknown)
+        // window remains, so this never makes a genuinely
+        // oversized request retry pointlessly.
+        if matches!(status, 400 | 413) && is_context_overflow_wording(lower) {
+            return Outcome::ContextOverflow { status };
         }
         if (400..500).contains(&status) && !matches!(status, 402 | 429) {
             return Outcome::ClientError { status };
@@ -189,6 +212,47 @@ fn is_invalid_model_wording(lower: &str) -> bool {
         "unknown_alias",
     ];
     PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower)
+}
+
+/// Narrow context-overflow wording for an upstream 400/413
+/// (already lowercased, message plus `(code: …)` when the
+/// transport extracted one). Phrase-shaped like the
+/// invalid-model list, token-bounded the same way: a bare
+/// "too many tokens" or "capacity exceeded" is not enough
+/// (rate-limit and parameter errors say those too), and a
+/// parameter-shaped continuation ("context length exceeded
+/// parameter …") stays a client error.
+fn is_context_overflow_wording(lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        // Machine codes (error.code, appended by the driver).
+        "context_length_exceeded",
+        "context_window_exceeded",
+        // OpenAI / OpenRouter / vLLM: "This model's maximum
+        // context length is N tokens. However, …".
+        "maximum context length",
+        "context length exceeded",
+        // OpenAI: "Your input exceeds the context window of
+        // this model. Please adjust your input and try again."
+        "exceeds the context window",
+        "exceed the context window",
+        "context window exceeded",
+        // Anthropic: "prompt is too long: N tokens > M maximum".
+        "prompt is too long",
+        // Gemini: "The input token count (N) exceeds the
+        // maximum number of tokens allowed (M)."
+        "exceeds the maximum number of tokens",
+        "maximum number of tokens allowed",
+        // OpenAI / Groq / vLLM remediation wording.
+        "reduce the length of the messages",
+        "reduce the length of the input",
+        // llama.cpp: "the request exceeds the available
+        // context size, try increasing it".
+        "exceeds the available context size",
+        "available context size exceeded",
+        // Bedrock: "Input is too long for requested model".
+        "input is too long for",
+    ];
+    PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase))
 }
 
 /// Words that turn a model phrase into a parameter error:
@@ -611,7 +675,6 @@ mod tests {
             "unsupported model parameter: temperature",
             "model parameter is not supported",
             "model field is required",
-            "context length exceeded",
             "bad params",
             "invalid request: messages must not be empty",
         ] {
@@ -645,6 +708,84 @@ mod tests {
         assert_eq!(
             c.classify(422, "unknown model", 0),
             Outcome::ClientError { status: 422 }
+        );
+    }
+
+    #[test]
+    fn context_overflow_400_fails_over_to_larger_window_generic_400_stops() {
+        // Wave 43 batch A: overflow wording is scoped to the
+        // candidate's window — the driver fails over preferring
+        // a larger stated window, without cooling. Generic
+        // client 400s (including near-miss wording) stay
+        // terminal, and an explicit operator rule still wins.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for body in [
+            "This model's maximum context length is 8192 tokens. However, your messages resulted in 9000 tokens. Please reduce the length of the messages.",
+            "request failed (code: context_length_exceeded)",
+            "Your input exceeds the context window of this model. Please adjust your input and try again.",
+            "prompt is too long: 213462 tokens > 200000 maximum",
+            "The input token count (1234567) exceeds the maximum number of tokens allowed (1048576).",
+            "This endpoint's maximum context length is 32768 tokens. However, you requested about 40000 tokens",
+            "the request exceeds the available context size, try increasing it",
+            "context length exceeded",
+        ] {
+            assert_eq!(
+                c.classify(400, body, 0),
+                Outcome::ContextOverflow { status: 400 },
+                "overflow wording fails over: {body}"
+            );
+        }
+        // 413 phrasing of the same verdict, from gateways that
+        // call it payload-too-large.
+        assert_eq!(
+            c.classify(413, "prompt is too long: 9000 tokens > 8192 maximum", 0),
+            Outcome::ContextOverflow { status: 413 }
+        );
+        for (status, body) in [
+            (400, "invalid parameter: temperature"),
+            (400, "context_length must be a positive integer"),
+            (400, "context capacity exceeded: too many tokens"),
+            (400, "max_tokens is too large: 100000. This model supports at most 4096 completion tokens"),
+            (400, "request failed (code: context_length_exceeded_parameter)"),
+            // Rate-limit size wording is not overflow: 429
+            // keeps its backoff rule, bare 413 stays client.
+            (413, "Request too large for model x on tokens per minute (TPM): Limit 30000, Requested 40000"),
+            // Wording on other statuses does not widen.
+            (422, "prompt is too long"),
+            (404, "prompt is too long"),
+        ] {
+            let o = c.classify(status, body, 0);
+            assert_ne!(
+                o,
+                Outcome::ContextOverflow { status },
+                "{status} near-miss is not overflow: {body}"
+            );
+            if status != 404 {
+                assert_eq!(
+                    o,
+                    Outcome::ClientError { status },
+                    "{status} near-miss stays terminal: {body}"
+                );
+            }
+        }
+        // Defaults replaced: the builtin agrees.
+        let c = classifier(vec![]);
+        assert_eq!(
+            c.classify(400, "prompt is too long: 9 > 8", 0),
+            Outcome::ContextOverflow { status: 400 }
+        );
+        // An explicit operator 400 rule still wins.
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(400),
+            fallback: false,
+            backoff: false,
+            cooldown_ms: None,
+            failover_without_cooldown: false,
+        }]);
+        assert_eq!(
+            c.classify(400, "prompt is too long: 9 > 8", 0),
+            Outcome::ClientError { status: 400 }
         );
     }
 

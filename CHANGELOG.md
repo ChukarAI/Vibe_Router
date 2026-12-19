@@ -6,6 +6,26 @@ such change is called out below.
 
 ## Unreleased
 
+- **Context-overflow retry to a larger window** (wave 43
+  batch A). An upstream 400/413 whose wording clearly names
+  a context-window overflow (`context_length_exceeded`,
+  "prompt is too long", "maximum context length", …) is
+  now candidate-scoped instead of a terminal client error:
+  the chain fails over preferring larger stated
+  `context_length` windows (largest first, unknown windows
+  next, stated at-or-below the proven-too-small floor
+  demoted to last resort with a `demoted_context`
+  explanation entry), bounded by the existing attempt cap
+  and request deadline. No cooldown — the candidate is
+  healthy for smaller requests. With no larger or unknown
+  window left, the upstream's own 400 answers terminally
+  without burning attempts on ruled-out windows; genuine
+  client errors and near-miss wording (rate-limit size
+  errors, `context_length` parameter errors) stay terminal,
+  and an explicit operator error rule still wins. Route
+  explanations gain `context_overflow` (dashboard fa/en
+  included).
+
 - **Docs/intro accuracy pass** (wave 42 batch C). README,
   ARCHITECTURE, introduction brief and demo script synced:
   binary 12,714,744 bytes (12.71 MB / 12.13 MiB, wave 42

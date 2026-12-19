@@ -274,11 +274,17 @@ impl UpstreamClient for ScriptedUpstream {
 // -- mock classifier -------------------------------------------------------
 
 /// Default table: 400/404 are client errors; 429 and 5xx fall back; 502 also
-/// retries once at 1ms.
+/// retries once at 1ms. Context-overflow wording on 400 mirrors the
+/// config classifier's builtin (wave 43 batch A).
 pub struct TestClassifier;
 
 impl ErrorClassifier for TestClassifier {
-    fn classify(&self, status: u16, _body: &str, _prev: u32) -> Outcome {
+    fn classify(&self, status: u16, body: &str, _prev: u32) -> Outcome {
+        if status == 400
+            && (body.contains("context_length_exceeded") || body.contains("prompt is too long"))
+        {
+            return Outcome::ContextOverflow { status };
+        }
         match status {
             400 | 404 => Outcome::ClientError { status },
             _ => Outcome::fallback(status),
@@ -2989,6 +2995,191 @@ async fn context_filter_demotes_stated_too_small_only() {
     );
     let (routed, _e) = explained(&r, chain_body()).await;
     assert_eq!(routed.unwrap().candidate.model, "a/x");
+}
+
+fn overflow_router(
+    chain: &[&str],
+    contexts: &[(&str, u32)],
+    scripts: Vec<(&str, Script)>,
+    policy: Policy,
+) -> (
+    Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream>,
+    Arc<ScriptedUpstream>,
+) {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        chain.iter().map(|m| m.to_string()).collect(),
+    );
+    let contexts: HashMap<String, u32> =
+        contexts.iter().map(|(m, w)| (m.to_string(), *w)).collect();
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let scripts: HashMap<String, Vec<Script>> = scripts
+        .into_iter()
+        .map(|(m, s)| (m.to_string(), vec![s]))
+        .collect();
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        policy,
+    );
+    (r, upstream)
+}
+
+#[tokio::test]
+async fn context_overflow_fails_over_to_larger_window_first() {
+    // Wave 43 batch A: a/x refuses for size; the untried tail
+    // reorders larger-stated-first (c/z 128k before b/y 16k,
+    // even though b/y stood ahead), the stated-too-small d/w
+    // is demoted with an explanation entry, and c/z serves
+    // without b/y or d/w being contacted.
+    let (r, upstream) = overflow_router(
+        &["a/x", "b/y", "c/z", "d/w"],
+        &[
+            ("a/x", 8_000),
+            ("b/y", 16_000),
+            ("c/z", 128_000),
+            ("d/w", 4_000),
+        ],
+        vec![
+            (
+                "x",
+                Script::Json(
+                    400,
+                    err_body("prompt is too long: 9000 tokens > 8000 maximum"),
+                ),
+            ),
+            ("y", Script::Json(200, ok_body("y"))),
+            ("z", Script::Json(200, ok_body("z"))),
+            ("w", Script::Json(200, ok_body("w"))),
+        ],
+        quick_policy(),
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    let routed = routed.unwrap();
+    assert_eq!(routed.candidate.model, "c/z");
+    assert_eq!(
+        outcomes(&e),
+        ["context_overflow", "demoted_context", "served"]
+    );
+    assert_eq!(e.attempts[0].status, Some(400));
+    assert_eq!(e.attempts[0].verdict, Some(VerdictCode::ContextOverflow));
+    assert_eq!(e.attempts[1].candidate, "d/w");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn context_overflow_terminal_without_larger_window() {
+    // No larger (or unknown) window remains — equal and
+    // smaller stated windows are already ruled out by the
+    // overflow evidence, so the honest terminal 400 answers
+    // immediately instead of burning attempts on them.
+    let (r, upstream) = overflow_router(
+        &["a/x", "b/y", "c/z"],
+        &[("a/x", 128_000), ("b/y", 8_000), ("c/z", 128_000)],
+        vec![
+            (
+                "x",
+                Script::Json(
+                    400,
+                    err_body("prompt is too long: 200000 tokens > 128000 maximum"),
+                ),
+            ),
+            ("y", Script::Json(200, ok_body("y"))),
+            ("z", Script::Json(200, ok_body("z"))),
+        ],
+        quick_policy(),
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    let err = routed.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert_eq!(
+        err.message(),
+        "prompt is too long: 200000 tokens > 128000 maximum"
+    );
+    assert_eq!(outcomes(&e), ["context_overflow"]);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn context_overflow_unknown_window_tried_and_floor_holds() {
+    // An unknown window may be larger, so b/y is tried after
+    // a/x overflows; when b/y overflows too, the proven floor
+    // (a/x's stated 128k) still rules out c/z's stated 8k —
+    // terminal 400, c/z never contacted.
+    let (r, upstream) = overflow_router(
+        &["a/x", "b/y", "c/z"],
+        &[("a/x", 128_000), ("c/z", 8_000)],
+        vec![
+            (
+                "x",
+                Script::Json(400, err_body("prompt is too long: 200000 > 128000")),
+            ),
+            (
+                "y",
+                Script::Json(400, err_body("prompt is too long: 200000 > 100000")),
+            ),
+            ("z", Script::Json(200, ok_body("z"))),
+        ],
+        quick_policy(),
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    let err = routed.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert_eq!(err.message(), "prompt is too long: 200000 > 100000");
+    assert_eq!(
+        outcomes(&e),
+        ["context_overflow", "demoted_context", "context_overflow"]
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn context_overflow_bounded_by_attempt_cap() {
+    // Each overflow would prefer the next larger window, but
+    // the existing attempt cap bounds the walk exactly as it
+    // bounds any other failover. c/z's window is unknown, so
+    // it remains a candidate after both overflows — only the
+    // cap stops the walk.
+    let (r, upstream) = overflow_router(
+        &["a/x", "b/y", "c/z"],
+        &[("a/x", 8_000), ("b/y", 128_000)],
+        vec![
+            (
+                "x",
+                Script::Json(400, err_body("prompt is too long: 9 > 8")),
+            ),
+            (
+                "y",
+                Script::Json(400, err_body("prompt is too long: 200000 > 128000")),
+            ),
+            ("z", Script::Json(200, ok_body("z"))),
+        ],
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    let err = routed.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(
+        err.message().contains("attempt cap 2 reached"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(
+        outcomes(&e),
+        [
+            "context_overflow",
+            "context_overflow",
+            "not_tried_attempt_cap"
+        ]
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

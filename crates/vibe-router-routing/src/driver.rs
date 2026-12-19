@@ -64,6 +64,7 @@ pub enum AttemptOutcomeCode {
     Served,
     Failed,
     ClientError,
+    ContextOverflow,
     BlockedCooldown,
     BlockedRateLimited,
     DemotedCapability,
@@ -85,6 +86,7 @@ impl AttemptOutcomeCode {
             Self::Served => "served",
             Self::Failed => "failed",
             Self::ClientError => "client_error",
+            Self::ContextOverflow => "context_overflow",
             Self::BlockedCooldown => "blocked_cooldown",
             Self::BlockedRateLimited => "blocked_rate_limited",
             Self::DemotedCapability => "demoted_capability",
@@ -121,7 +123,7 @@ impl AttemptOutcomeCode {
             | Self::SkippedPriceCeiling => 1,
             Self::Malformed | Self::FormatMismatch => 2,
             Self::BlockedCooldown | Self::BlockedRateLimited | Self::BudgetBlocked => 3,
-            Self::Failed | Self::ClientError => 4,
+            Self::Failed | Self::ClientError | Self::ContextOverflow => 4,
             Self::Served => 5,
         }
     }
@@ -141,6 +143,7 @@ pub enum VerdictCode {
     Fallback,
     ClientError,
     FailoverNoCooldown,
+    ContextOverflow,
     TimedOut,
 }
 
@@ -151,6 +154,7 @@ impl VerdictCode {
             Self::Fallback => "fallback",
             Self::ClientError => "client_error",
             Self::FailoverNoCooldown => "failover_no_cooldown",
+            Self::ContextOverflow => "context_overflow",
             Self::TimedOut => "timed_out",
         }
     }
@@ -328,6 +332,13 @@ struct AttemptFailure {
     /// Anthropic-format. Terminal selection surfaces a chain of
     /// only such refusals as a 400, not a 503.
     format_mismatch: bool,
+    /// The upstream refused because the request exceeds this
+    /// candidate's context window (classifier verdict). The
+    /// chain fails over preferring a larger stated window
+    /// while one (or an unknown window) remains; with none
+    /// left it is the honest terminal 400, like a client
+    /// error.
+    context_overflow: bool,
     /// This attempt's explanation entry, built where the
     /// verdict/status/sends are known; the driver pushes it
     /// into the sink verbatim.
@@ -1582,6 +1593,20 @@ where
         // do not count.
         let mut attempts_used = 0u32;
         let mut attempt_cap_hit = false;
+        // Largest stated window an upstream has already
+        // refused this request for context overflow (0 = no
+        // overflow evidence yet). A remaining candidate stated
+        // at or below it is proven too small for this request
+        // and is demoted behind larger/unknown windows; the
+        // floor only rises, so a later overflow on an
+        // unknown-window candidate cannot resurrect a
+        // stated-too-small one ahead of the evidence.
+        let mut overflow_floor = 0u32;
+        // Candidates already explained as overflow-demoted, so
+        // repeated overflows do not re-explain the same
+        // demotion.
+        let mut overflow_demoted: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         // Bounded wait passes: staggered reopens may need more
         // than one wait (the earliest reopen can move, or a
@@ -1613,7 +1638,14 @@ where
             let mut seen_this_pass: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
 
-            for (pos, cand) in candidates.iter().enumerate() {
+            // Index walk, not an iterator: a context-overflow
+            // failure reorders the untried tail in place
+            // (larger stated windows first), which an iterator
+            // borrow would forbid. Every `continue` below
+            // advances `pos` first.
+            let mut pos = 0usize;
+            while pos < candidates.len() {
+                let cand = candidates[pos].clone();
                 if Instant::now() >= deadline {
                     explain_remainder!(
                         pos,
@@ -1681,9 +1713,11 @@ where
                 // one pass either. Blocked candidates are not in
                 // `attempted`, so the wait pass still retries them.
                 if attempted.contains(&cand.model) {
+                    pos += 1;
                     continue;
                 }
                 if !seen_this_pass.insert(cand.model.clone()) {
+                    pos += 1;
                     continue;
                 }
                 // A malformed candidate (stored combo member that
@@ -1694,7 +1728,7 @@ where
                 if split_model(&cand.model).is_none() {
                     attempted.insert(cand.model.clone());
                     passed_over.insert(cand.model.clone());
-                    let mut entry = explain_entry(cand, AttemptOutcomeCode::Malformed);
+                    let mut entry = explain_entry(&cand, AttemptOutcomeCode::Malformed);
                     entry.status = Some(404);
                     explain_push!(entry);
                     record_failure(
@@ -1713,19 +1747,20 @@ where
                             format_mismatch: false,
                         },
                     );
+                    pos += 1;
                     continue;
                 }
                 // Lazy reservation: a slot is consumed only when we are about
                 // to execute this candidate, never upfront for the whole chain.
                 let attempt_started = Instant::now();
-                let (usability, reservation) = self.health.reserve_claim(cand);
+                let (usability, reservation) = self.health.reserve_claim(&cand);
                 match usability {
                     Usability::Ready => {}
                     Usability::Cooldown(t) => {
                         blocked_cooldown = Some(blocked_cooldown.map_or(t, |x| x.min(t)));
                         blocked_this_pass.insert(cand.model.clone());
                         blocked_ever.insert(cand.model.clone());
-                        let mut entry = explain_entry(cand, AttemptOutcomeCode::BlockedCooldown);
+                        let mut entry = explain_entry(&cand, AttemptOutcomeCode::BlockedCooldown);
                         entry.blocked_for_ms = Some(ms_until(t));
                         explain_push!(entry);
                         if let Some(plan) = &mut affinity {
@@ -1733,13 +1768,15 @@ where
                                 plan.prior_blocked = true;
                             }
                         }
+                        pos += 1;
                         continue;
                     }
                     Usability::RateLimited(t) => {
                         blocked_rate_limited = Some(blocked_rate_limited.map_or(t, |x| x.min(t)));
                         blocked_this_pass.insert(cand.model.clone());
                         blocked_ever.insert(cand.model.clone());
-                        let mut entry = explain_entry(cand, AttemptOutcomeCode::BlockedRateLimited);
+                        let mut entry =
+                            explain_entry(&cand, AttemptOutcomeCode::BlockedRateLimited);
                         entry.blocked_for_ms = Some(ms_until(t));
                         explain_push!(entry);
                         if let Some(plan) = &mut affinity {
@@ -1747,6 +1784,7 @@ where
                                 plan.prior_blocked = true;
                             }
                         }
+                        pos += 1;
                         continue;
                     }
                 }
@@ -1754,7 +1792,7 @@ where
                 attempted.insert(cand.model.clone());
                 match self
                     .attempt(
-                        cand,
+                        &cand,
                         &body,
                         operation,
                         multipart.as_deref(),
@@ -1811,40 +1849,62 @@ where
                         }
                         return Ok(routed);
                     }
-                    // A client error stops the chain: the next provider would
-                    // see the same bad request, so do not punish them for it.
-                    Err(f) if matches!(f.err, RouterError::Upstream { .. }) => {
-                        explain_push!(*f.explanation);
-                        // Parity with the success path (wave 33
-                        // audit M3): only demoted/budget-skipped
-                        // candidates that stood *ahead* of the
-                        // terminal candidate were passed over;
-                        // one behind it was never reached.
-                        let passed: std::collections::HashSet<&str> = passed_over
-                            .iter()
-                            .chain(blocked_ever.iter())
-                            .map(String::as_str)
-                            .chain(
-                                pre_skipped
-                                    .iter()
-                                    .filter(|(index, _)| *index < cand.index)
-                                    .map(|(_, m)| m.as_str()),
-                            )
-                            .chain(std::iter::once(cand.model.as_str()))
-                            .collect();
-                        if let Some(e) = explain.as_mut() {
-                            e.failovers = passed.len().saturating_sub(1);
-                        }
-                        if let Some(plan) = &mut affinity {
-                            if plan.prior.as_deref() == Some(cand.model.as_str()) {
-                                plan.prior_contacted_failed = true;
-                            }
-                        }
-                        affinity_finalize!(None);
-                        affinity_refresh_blocked!(None);
-                        return Err(f.err);
-                    }
                     Err(f) => {
+                        // A client error stops the chain: the next
+                        // provider would see the same bad request,
+                        // so do not punish them for it. Context
+                        // overflow is the exception while a larger
+                        // stated window (or an unknown window,
+                        // which may be larger) remains untried:
+                        // that candidate may serve the very
+                        // request this one refused for size. With
+                        // none left, the overflow is terminal
+                        // exactly like a client error — burning
+                        // attempts on windows the overflow
+                        // evidence already rules out would only
+                        // mask the honest 400.
+                        let overflow_floor_now = if f.context_overflow {
+                            overflow_floor.max(cand.context_length.unwrap_or(0))
+                        } else {
+                            overflow_floor
+                        };
+                        let larger_remains = f.context_overflow
+                            && candidates[pos + 1..].iter().any(|c| {
+                                !attempted.contains(&c.model)
+                                    && !seen_this_pass.contains(&c.model)
+                                    && c.context_length.is_none_or(|w| w > overflow_floor_now)
+                            });
+                        if matches!(f.err, RouterError::Upstream { .. }) && !larger_remains {
+                            explain_push!(*f.explanation);
+                            // Parity with the success path (wave 33
+                            // audit M3): only demoted/budget-skipped
+                            // candidates that stood *ahead* of the
+                            // terminal candidate were passed over;
+                            // one behind it was never reached.
+                            let passed: std::collections::HashSet<&str> = passed_over
+                                .iter()
+                                .chain(blocked_ever.iter())
+                                .map(String::as_str)
+                                .chain(
+                                    pre_skipped
+                                        .iter()
+                                        .filter(|(index, _)| *index < cand.index)
+                                        .map(|(_, m)| m.as_str()),
+                                )
+                                .chain(std::iter::once(cand.model.as_str()))
+                                .collect();
+                            if let Some(e) = explain.as_mut() {
+                                e.failovers = passed.len().saturating_sub(1);
+                            }
+                            if let Some(plan) = &mut affinity {
+                                if plan.prior.as_deref() == Some(cand.model.as_str()) {
+                                    plan.prior_contacted_failed = true;
+                                }
+                            }
+                            affinity_finalize!(None);
+                            affinity_refresh_blocked!(None);
+                            return Err(f.err);
+                        }
                         explain_push!((*f.explanation).clone());
                         if let Some(plan) = &mut affinity {
                             if plan.prior.as_deref() == Some(cand.model.as_str()) {
@@ -1913,6 +1973,51 @@ where
                                 },
                             );
                         }
+                        if f.context_overflow {
+                            // Fail over preferring a larger
+                            // window: raise the proven-too-small
+                            // floor and reorder the untried tail
+                            // — larger stated windows first
+                            // (largest first, fewest attempts),
+                            // unknown windows next (never
+                            // demoted on absence of evidence),
+                            // stated at-or-below the floor last
+                            // as a last resort if the larger
+                            // candidates fail some other way.
+                            // Bounded by the same attempt cap
+                            // and deadline checked at the top of
+                            // the walk; the reorder itself
+                            // contacts nobody.
+                            overflow_floor = overflow_floor_now;
+                            let floor = overflow_floor;
+                            for rest in &candidates[pos + 1..] {
+                                if rest.context_length.is_some_and(|w| w <= floor)
+                                    && !attempted.contains(&rest.model)
+                                    && !seen_this_pass.contains(&rest.model)
+                                    && overflow_demoted.insert(rest.model.clone())
+                                {
+                                    explain_push!(explain_entry(
+                                        rest,
+                                        AttemptOutcomeCode::DemotedContext
+                                    ));
+                                    pre_skipped.push((rest.index, rest.model.clone()));
+                                }
+                            }
+                            candidates[pos + 1..].sort_by_key(|c| {
+                                let rank = match c.context_length {
+                                    Some(w) if w > floor => 0u8,
+                                    None => 1,
+                                    Some(_) => 2,
+                                };
+                                (rank, std::cmp::Reverse(c.context_length.unwrap_or(0)))
+                            });
+                            tracing::info!(
+                                candidate = %cand,
+                                floor,
+                                "context overflow; remaining chain reordered larger-window first"
+                            );
+                        }
+                        pos += 1;
                     }
                 }
             }
@@ -2179,6 +2284,7 @@ where
                     },
                     budget: false,
                     format_mismatch: false,
+                    context_overflow: false,
                     contacted: false,
                     blocked_until: None,
                     explanation: entry(
@@ -2323,6 +2429,7 @@ where
                         },
                         budget: false,
                         format_mismatch: false,
+                        context_overflow: false,
                         contacted: false,
                         blocked_until: None,
                         explanation: entry(
@@ -2367,6 +2474,7 @@ where
                             },
                             budget: true,
                             format_mismatch: false,
+                            context_overflow: false,
                             contacted: false,
                             blocked_until: None,
                             explanation: entry(
@@ -2611,6 +2719,7 @@ where
                             contacted: false,
                             blocked_until: retry_after.map(|d| instant_plus(Instant::now(), d)),
                             format_mismatch,
+                            context_overflow: false,
                             explanation,
                         });
                     }
@@ -2686,6 +2795,7 @@ where
             ),
             Outcome::ClientError { .. } => (Some(VerdictCode::ClientError), None),
             Outcome::FailoverNoCooldown { .. } => (Some(VerdictCode::FailoverNoCooldown), None),
+            Outcome::ContextOverflow { .. } => (Some(VerdictCode::ContextOverflow), None),
             Outcome::TimedOut => (Some(VerdictCode::TimedOut), None),
         };
         let blocked_for_ms = blocked_until.map(ms_until);
@@ -2700,6 +2810,7 @@ where
                 },
                 budget: true,
                 format_mismatch: false,
+                context_overflow: false,
                 contacted: true,
                 blocked_until,
                 explanation: entry(
@@ -2723,10 +2834,39 @@ where
                 },
                 budget: false,
                 format_mismatch: false,
+                context_overflow: false,
                 contacted: true,
                 blocked_until,
                 explanation: entry(
                     AttemptOutcomeCode::ClientError,
+                    Some(status),
+                    true,
+                    verdict,
+                    cooldown_ms,
+                    blocked_for_ms,
+                    sends,
+                ),
+            }),
+            // Candidate-scoped overflow: the error shape matches
+            // a client error's (the upstream's own status and
+            // wording), but the flag lets the chain fail over
+            // to a larger stated window while one remains —
+            // and answer this same error terminally when none
+            // does, instead of burning attempts on windows the
+            // overflow evidence already rules out.
+            Outcome::ContextOverflow { status } => Err(AttemptFailure {
+                status,
+                err: RouterError::Upstream {
+                    status,
+                    message: truncate(&detail),
+                },
+                budget: false,
+                format_mismatch: false,
+                context_overflow: true,
+                contacted: true,
+                blocked_until,
+                explanation: entry(
+                    AttemptOutcomeCode::ContextOverflow,
                     Some(status),
                     true,
                     verdict,
@@ -2743,6 +2883,7 @@ where
                 },
                 budget: false,
                 format_mismatch: false,
+                context_overflow: false,
                 contacted: true,
                 blocked_until,
                 explanation: entry(
@@ -2772,6 +2913,7 @@ where
                 },
                 budget: false,
                 format_mismatch: false,
+                context_overflow: false,
                 contacted: true,
                 blocked_until,
                 explanation: entry(
@@ -2801,6 +2943,7 @@ where
                 },
                 budget: false,
                 format_mismatch: false,
+                context_overflow: false,
                 contacted: true,
                 blocked_until,
                 explanation: entry(
@@ -2823,6 +2966,7 @@ where
                 },
                 budget: false,
                 format_mismatch: false,
+                context_overflow: false,
                 contacted: true,
                 blocked_until,
                 explanation: entry(

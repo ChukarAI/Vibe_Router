@@ -325,6 +325,17 @@ pub enum Outcome {
     /// healthy keys. Distinct from [`Outcome::ClientError`],
     /// which stops the chain because the *request* is bad.
     FailoverNoCooldown { status: u16 },
+    /// Candidate-scoped context overflow: the request exceeds
+    /// this candidate's context window (400/413 wording), so a
+    /// candidate with a larger stated window may serve it.
+    /// Fail over preferring larger windows; do NOT cool this
+    /// candidate — it is healthy for smaller requests, and
+    /// the fault is neither the provider's nor, while a larger
+    /// window remains in the chain, the client's. Distinct
+    /// from [`Outcome::ClientError`], which stops the chain
+    /// because no other candidate could serve the request
+    /// either.
+    ContextOverflow { status: u16 },
     /// No usable response within the timeout budget.
     TimedOut,
 }
@@ -377,6 +388,7 @@ impl Outcome {
             Outcome::Fallback(f) => f.status,
             Outcome::ClientError { status } => *status,
             Outcome::FailoverNoCooldown { status } => *status,
+            Outcome::ContextOverflow { status } => *status,
             Outcome::TimedOut => 504,
         }
     }

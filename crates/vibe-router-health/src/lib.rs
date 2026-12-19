@@ -1507,7 +1507,12 @@ impl HealthState {
                     });
                 }
             }
-            Outcome::ClientError { status } => {
+            // Client error and context overflow alike: the
+            // provider is not at fault (the request was bad, or
+            // too big for this candidate's window), so no
+            // cooldown and no backoff change — the candidate
+            // stays in rotation for requests it can serve.
+            Outcome::ClientError { status } | Outcome::ContextOverflow { status } => {
                 if !fresher_error {
                     e.last_error = Some(LastError {
                         status,

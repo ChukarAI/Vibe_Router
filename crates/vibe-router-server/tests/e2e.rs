@@ -819,13 +819,15 @@ async fn all_candidates_failing_is_503_with_openai_envelope() {
 
 #[tokio::test]
 async fn client_4xx_stops_the_chain_and_passes_through() {
-    // A 400 is the client's fault: the chain must NOT try the next provider,
-    // and the upstream's own message must come through untouched.
+    // A genuine client 400 is the client's fault: the chain must NOT try
+    // the next provider, and the upstream's own message must come
+    // through untouched. (Context-overflow wording is the exception —
+    // see the next test.)
     let good = MockUpstream::json(200, "OK", OK_BODY).await;
     let strict = MockUpstream::json(
         400,
         "Bad Request",
-        r#"{"error":{"message":"context length exceeded"}}"#,
+        r#"{"error":{"message":"invalid parameter: temperature"}}"#,
     )
     .await;
     let (base, _state) = spawn_server(&combo_cfg(&good.url(), &strict.url())).await;
@@ -838,9 +840,34 @@ async fn client_4xx_stops_the_chain_and_passes_through() {
         .unwrap();
     assert_eq!(resp.status(), 400);
     let v: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(v["error"]["message"], "context length exceeded");
+    assert_eq!(v["error"]["message"], "invalid parameter: temperature");
     // The good provider was never contacted.
     assert_eq!(good.request_count(), 0);
+}
+
+#[tokio::test]
+async fn context_overflow_400_fails_over_to_next_candidate() {
+    // Wave 43 batch A: overflow wording is scoped to the first
+    // candidate's window, so the chain fails over instead of
+    // handing the client a terminal 400 while another candidate
+    // remains.
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let strict = MockUpstream::json(
+        400,
+        "Bad Request",
+        r#"{"error":{"message":"context length exceeded","code":"context_length_exceeded"}}"#,
+    )
+    .await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &strict.url())).await;
+
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(good.request_count(), 1);
 }
 
 // ---------------------------------------------------------------- auth
