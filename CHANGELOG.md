@@ -22,7 +22,12 @@ such change is called out below.
   object like Ollama), and the effort judge canonicalizes the
   `max` alias to `xhigh` like coercion does. A terminal 504
   preserves an upstream-stated `Retry-After`, like the
-  429/402/503 arms.
+  429/402/503 arms. Numbers (wave 48, batches A–C):
+  binary 12,959,928 bytes, 1766 tests (1764 pass / 1 sandbox
+  UDP fail / 1 timing flake under load), 48 waves, sampler
+  1630 live samples (mean RSS 13.82 MiB, median 13.49 MiB,
+  assignment 200 on 1630/1630), live catalog 56 entries /
+  tier 18 / latency 39.
 
 - **Client `models[]` fallback list** (wave 48 batch B).
   OpenRouter-style ordered `models: ["a/model", "b/model"]`
