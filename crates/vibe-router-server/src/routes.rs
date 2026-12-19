@@ -2107,6 +2107,7 @@ pub async fn chat_completions(
         role: role.clone(),
         started,
         streamed: streaming,
+        operation: "chat",
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -2130,6 +2131,7 @@ pub async fn chat_completions(
                         role: role.clone(),
                         started,
                         streamed: true,
+                        operation: "chat",
                     },
                 )
                 .await
@@ -2141,6 +2143,7 @@ pub async fn chat_completions(
                             role: role.clone(),
                             started,
                             streamed: true,
+                            operation: "chat",
                         });
                         explain = filled;
                         routed
@@ -2775,6 +2778,7 @@ pub async fn anthropic_messages(
         role: role.clone(),
         started,
         streamed: streaming,
+        operation: "chat",
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -2794,6 +2798,7 @@ pub async fn anthropic_messages(
                         role: role.clone(),
                         started,
                         streamed: true,
+                        operation: "chat",
                     },
                 )
                 .await
@@ -2805,6 +2810,7 @@ pub async fn anthropic_messages(
                             role: role.clone(),
                             started,
                             streamed: true,
+                            operation: "chat",
                         });
                         explain = filled;
                         routed
@@ -3510,6 +3516,7 @@ pub async fn responses(
         role: role.clone(),
         started,
         streamed: streaming,
+        operation: "chat",
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -3529,6 +3536,7 @@ pub async fn responses(
                         role: role.clone(),
                         started,
                         streamed: true,
+                        operation: "chat",
                     },
                 )
                 .await
@@ -3540,6 +3548,7 @@ pub async fn responses(
                             role: role.clone(),
                             started,
                             streamed: true,
+                            operation: "chat",
                         });
                         explain = filled;
                         routed
@@ -4130,6 +4139,7 @@ async fn side_route(
         role: role.clone(),
         started,
         streamed: false,
+        operation: operation.name(),
     });
     state.refresh_budget().await;
     let mut explain = None;
@@ -4160,6 +4170,7 @@ async fn side_route(
                 role,
             );
             rec.route_explanation = explanation_json(&explain);
+            rec.operation = operation.name().to_string();
             let cost = state.record_usage(rec).await;
             disconnect_guard.disarm();
             state
@@ -4233,6 +4244,7 @@ async fn side_route(
             );
             rec.error_code = Some(err.code().to_string());
             rec.route_explanation = explanation_json(&explain);
+            rec.operation = operation.name().to_string();
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = error_response(&err);
@@ -4649,6 +4661,10 @@ struct DisconnectBooking {
     role: Option<String>,
     started: Instant,
     streamed: bool,
+    /// Surface name for the usage row (`chat`, or the side
+    /// operation's name) — a side disconnect must not book
+    /// as chat traffic.
+    operation: &'static str,
 }
 
 impl DisconnectBooking {
@@ -4674,6 +4690,7 @@ impl DisconnectBooking {
                 self.role,
                 self.started,
                 self.streamed,
+                self.operation,
             );
         }
     }
@@ -4881,6 +4898,7 @@ fn record_committed_disconnect(
     role: Option<String>,
     started: Instant,
     streamed: bool,
+    operation: &str,
 ) {
     let mut rec = record_for(
         requested_model,
@@ -4894,6 +4912,7 @@ fn record_committed_disconnect(
         role,
     );
     rec.error_code = Some("client_disconnected".to_string());
+    rec.operation = operation.to_string();
     state.record_usage_deferred(rec);
 }
 
@@ -4953,7 +4972,7 @@ fn openai_committed_stream(
         let _permit = permit;
         let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started, true);
+                record_committed_disconnect(&state, &requested_model, role, started, true, "chat");
                 return;
             }
             CommittedWait::Routed(boxed) => *boxed,
@@ -5171,7 +5190,7 @@ fn anthropic_committed_stream(
         let _permit = permit;
         let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started, true);
+                record_committed_disconnect(&state, &requested_model, role, started, true, "chat");
                 return;
             }
             CommittedWait::Routed(boxed) => *boxed,
@@ -5365,7 +5384,7 @@ fn responses_committed_stream(
         let _permit = permit;
         let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started, true);
+                record_committed_disconnect(&state, &requested_model, role, started, true, "chat");
                 return;
             }
             CommittedWait::Routed(boxed) => *boxed,
@@ -9003,6 +9022,9 @@ pub async fn api_usage_recent(
                         "failovers": r.record.failovers,
                         "error_code": r.record.error_code,
                         "cached": r.record.cached,
+                        // Surface that served the row: `chat`
+                        // or the side operation's name.
+                        "operation": r.record.operation,
                         // Route explanation object, or null for
                         // cache hits / disconnects / pre-v4 rows.
                         "route": route_explanation_value(
@@ -12636,6 +12658,7 @@ mod early_commit_guard_tests {
             role: None,
             started: Instant::now(),
             streamed: false,
+            operation: "chat",
         }
     }
 

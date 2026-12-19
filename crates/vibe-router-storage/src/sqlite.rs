@@ -168,7 +168,8 @@ CREATE TABLE IF NOT EXISTS usage (
     cached             INTEGER NOT NULL DEFAULT 0,
     error_code         TEXT,
     unpriced           INTEGER NOT NULL DEFAULT 0,
-    route_explanation  TEXT
+    route_explanation  TEXT,
+    operation          TEXT NOT NULL DEFAULT 'chat'
 );
 CREATE TABLE IF NOT EXISTS usage_rollup (
     day                INTEGER NOT NULL,
@@ -258,14 +259,19 @@ CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 /// recorded. Version 4 adds the nullable `usage.route_explanation`
 /// column (additive, usage table only — the rollup never carries
 /// per-request trails); pre-existing rows read as NULL, which is
-/// exactly what they recorded. Bump when a future migration
+/// exactly what they recorded. Version 5 adds
+/// `usage.operation` (`TEXT NOT NULL DEFAULT 'chat'`, additive,
+/// usage table only): pre-existing rows read as `chat`, which
+/// is what they recorded — side-endpoint rows written before
+/// it are indistinguishable and are not relabelled. Bump when
+/// a future migration
 /// must run once. (The
 /// `catalog_snapshot` table is additive `CREATE TABLE IF NOT
 /// EXISTS` in SCHEMA with no backfill, so it deliberately does
 /// not bump the version: an older build opening a newer file
 /// ignores the extra table, and this build creates it on any
 /// database it opens.)
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Default raw-usage retention: rows older than this are folded
 /// into the rollup by the writer thread.
@@ -2735,7 +2741,7 @@ impl UsageStore for SqliteStore {
                         status, streamed, prompt_tokens, completion_tokens,
                         usage_estimated, latency_ms, failovers, cost_micros, role, cached,
                         error_code, unpriced, cache_read_input_tokens,
-                        cache_creation_input_tokens, route_explanation
+                        cache_creation_input_tokens, route_explanation, operation
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
@@ -4306,6 +4312,7 @@ const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
                 "INTEGER",
             ),
             ("route_explanation", "TEXT", "TEXT"),
+            ("operation", "TEXT NOT NULL DEFAULT 'chat'", "TEXT"),
         ],
     ),
     (
@@ -4656,8 +4663,8 @@ fn write_usage(
                             streamed, prompt_tokens, completion_tokens, usage_estimated,
                             latency_ms, failovers, cost_micros, role, cached, error_code, unpriced,
                             cache_read_input_tokens, cache_creation_input_tokens,
-                            route_explanation)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                            route_explanation, operation)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -4682,6 +4689,13 @@ fn write_usage(
             // over-cap value stores NULL, never a truncated
             // (invalid-JSON) prefix.
             crate::types::capped_route_explanation(&record.route_explanation),
+            // An empty operation is no operation stated: store
+            // the chat default rather than a blank surface.
+            if record.operation.trim().is_empty() {
+                "chat"
+            } else {
+                record.operation.as_str()
+            },
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -4722,6 +4736,15 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
             .ok()
             .flatten()
             .filter(|v| v.len() <= crate::types::MAX_ROUTE_EXPLANATION_BYTES),
+        // Pre-v5 rows migrate in as 'chat' (the column
+        // default); a NULL/blank corrupt value reads the
+        // same, never an empty surface name.
+        operation: r
+            .get::<_, Option<String>>(21)
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "chat".to_string()),
     };
     Ok(StoredUsage {
         id: r.get(0)?,
@@ -8748,7 +8771,7 @@ mod tests {
     async fn v3_database_migrates_route_explanation_column() {
         // Fixture: a version-3 database (usage table without
         // `route_explanation`, stamped 3) with one old row.
-        // Opening migrates to 4, the old row reads null, new
+        // Opening migrates to the current version, the old row reads null, new
         // rows round-trip, and the rollup never gains the column.
         let (path, dir) = temp_db("route-explanation-v3");
         {
@@ -8773,8 +8796,7 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(version, SCHEMA_VERSION);
         let rollup_cols = table_columns(&store.conn.lock(), "usage_rollup").unwrap();
         assert!(
             !rollup_cols.iter().any(|c| c.name == "route_explanation"),
@@ -8802,6 +8824,52 @@ mod tests {
             rows[1].record.route_explanation.as_deref(),
             Some(explanation)
         );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn v4_database_migrates_operation_column() {
+        // Fixture: a version-4 database (usage table without
+        // `operation`, stamped 4) with one old row. Opening
+        // migrates to 5, the old row reads `chat` (what it
+        // recorded — side rows from before the column are not
+        // relabelled), and a side-operation row round-trips.
+        let (path, dir) = temp_db("operation-v4");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            {
+                let conn = store.conn.lock();
+                conn.execute_batch(
+                    "ALTER TABLE usage DROP COLUMN operation;
+                 INSERT INTO usage (ts, requested_model, served_model, provider, combo,
+                    status, streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros)
+                 VALUES (1700000001, 'chain', 'a/x', 'a', 'chain', 200, 0, 10, 5, 0, 42, 1, 0);
+                 PRAGMA user_version = 4;",
+                )
+                .unwrap();
+            }
+            store.flush().await.unwrap();
+        }
+        let store = SqliteStore::open(&path).await.unwrap();
+        let version: i64 = store
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        assert_eq!(SCHEMA_VERSION, 5);
+        let rows = store.recent(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].record.operation, "chat", "pre-v5 row reads chat");
+
+        let mut rec = record("emb/m");
+        rec.operation = "embeddings".to_string();
+        store.append(rec);
+        store.flush().await.unwrap();
+        let rows = store.recent(10).unwrap();
+        assert_eq!(rows[0].record.operation, "embeddings");
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }

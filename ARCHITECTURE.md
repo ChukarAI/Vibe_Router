@@ -804,7 +804,16 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - Side endpoints, stated-capability gated: `POST /v1/embeddings`,
   `/v1/rerank`, `/v1/moderations`, `/v1/audio/speech`,
   `/v1/audio/transcriptions`, `/v1/images/generations` — capability is
-  stated in config/catalog, never inferred from the model id
+  stated in config/catalog, never inferred from the model id. Side
+  pricing is token-count-only through the chat rate table: embeddings/
+  moderations from stated `usage` tokens, rerank also from Cohere
+  `meta.billed_units`/`meta.tokens` input/output tokens, transcriptions
+  and images only when token usage is stated; speech (binary, no
+  usage), duration-billed transcription, per-image billing, and
+  search-units-only rerank book unpriced, never a fabricated `0`.
+  Every usage row records `operation` (`chat` default, else the side
+  operation's name; schema v5 additive `usage.operation` column,
+  pre-existing rows read `chat`), surfaced on `GET /api/usage/recent`
 - `GET /v1/models`, `GET /v1/assignment` (+ `GET /api/assignment`)
 - `GET /api/*` admin surface (status, providers, combos, usage, costs,
   free-tiers, connect, metrics, …) behind admin auth
@@ -846,7 +855,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - `GET /v1/models` query filters (AND-combined over stated fields: `capability`, `min_context`, `max_price_micros` + per-side variants, `free`/`tools`/`vision`; unknown never satisfies a stated-value filter in either direction; unknown/duplicate/malformed parameter is a loud 400) and streaming `usage.cost` on all three surfaces (held terminal usage chunk/event); per-request provider preference `provider: {order, only, ignore, allow_fallbacks, sort, require_parameters, data_collection, zdr, quantizations}` applied after the data-policy/price-ceiling hard gates on chat/Anthropic/Responses/side endpoints and `count_tokens` (narrow/reorder only, `order` a segment boundary for latency/affinity, unknown slugs and unsupported keys loud 400; `sort` price/latency stated-data-only within (tier, order-rank) segments, unknown last, throughput loud 400, default partition `none` — documented divergence from OpenRouter's `model`; `require_parameters` excludes stated-incapable candidates for tools/vision/effort/context/`response_format`-expressibility, unknown kept, empty remainder loud 400 with reason counts; both in the cache key via the canonical preference marker; `data_collection: "deny"`/`zdr: true` tighten the data-policy hard gate itself — declared no-training / declared zero retention, unknown ineligible, empty remainder loud 403 — merging with the `x-vibe-data-policy` header and operator floor by tightening only, `"allow"`/`zdr: false` never loosening, all in the canonical marker; non-empty `quantizations` is a loud 400, no stated quantization data exists to filter by and none is guessed from a model id, null/[] unset); client `models[]` fallback list behind operator opt-in `strategy.allow_client_model_lists` (default off — while off a list is a loud 400 naming the switch, checked pre-cache and in the driver; while on, entries resolve uniformly like direct requests, chains concatenate deduplicated, all gates apply per candidate, unknown/empty entries are loud 400s naming the entry, cap 16, `model` must equal `models[0]`, list order is a segment boundary for sort/latency/affinity/spill, list in the cache key via the `_vibe_models` marker, explanation label `models[0] (+N fallback)`; chat/Anthropic/Responses/JSON side endpoints/count_tokens, multipart transcriptions excepted)
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.97 MB / 12.36 MiB (12,965,592 bytes) stripped x86_64 as measured 2026-12-19 (wave 49), ~14 MiB typical live RSS — mean 13.81 MiB, median 13.50 MiB, range 7.6–20.6 MiB over 1662 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T20:50Z, assignment 200 on 1662/1662 live rows (14 further pid-0 rows))
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.99 MB / 12.38 MiB (12,985,272 bytes) stripped x86_64 as measured 2026-12-19 (wave 50), ~14 MiB typical live RSS — mean 13.83 MiB, median 13.49 MiB, range 7.6–20.6 MiB over 1712 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T21:41Z, assignment 200 on 1712/1712 live rows (14 further pid-0 rows))
 
 ### Explicitly postponed (and why)
 

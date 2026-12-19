@@ -36,14 +36,14 @@ id = "mock-primary"
 display_name = "Mock Primary (always 503)"
 base_url = "http://127.0.0.1:20151/v1/chat/completions"
 auth = { secret = "" }
-models = [{ id = "demo-model", free = true, price_micros = { prompt = 0, completion = 0 } }]
+models = [{ id = "demo-model", free = true, price_micros = { prompt = 0, completion = 0 }, capabilities = ["embeddings"] }]
 
 [[providers]]
 id = "mock-backup"
 display_name = "Mock Backup (healthy)"
 base_url = "http://127.0.0.1:20152/v1/chat/completions"
 auth = { secret = "" }
-models = [{ id = "demo-model", free = true, price_micros = { prompt = 0, completion = 0 } }]
+models = [{ id = "demo-model", free = true, price_micros = { prompt = 0, completion = 0 }, capabilities = ["embeddings"] }]
 
 [[combos]]
 name = "demo"

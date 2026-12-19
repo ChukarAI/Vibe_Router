@@ -13977,7 +13977,7 @@ async fn usage_cost_embeddings_gains_cost_e2e() {
         completion: 1_000_000,
     });
     let cfg = side_cfg(vec![emb], vec![]);
-    let (base, _state) = spawn_server(&cfg).await;
+    let (base, state) = spawn_server(&cfg).await;
     let resp = client()
         .post(format!("{base}/v1/embeddings"))
         .json(&serde_json::json!({"model": "emb/m", "input": "hello"}))
@@ -13988,6 +13988,138 @@ async fn usage_cost_embeddings_gains_cost_e2e() {
     assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "3");
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_body_usage_cost(&v, 3);
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows[0].record.operation, "embeddings");
+    assert_eq!(rows[0].record.cost_micros, 3, "stored cost matches body");
+}
+
+#[tokio::test]
+async fn usage_cost_rerank_cohere_meta_prices_and_records_operation_e2e() {
+    // Cohere-shape rerank carries no `usage` object: token
+    // counts under `meta.billed_units` price the row (40
+    // input + 2 output at $1/M = 42 micros), the header
+    // carries the figure, no `usage` object is synthesized
+    // into the body to carry it, and the row records its
+    // operation — stored and on `/api/usage/recent`.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"r1","results":[{"index":0,"relevance_score":0.9}],"meta":{"billed_units":{"search_units":1,"input_tokens":40,"output_tokens":2},"tokens":{"input_tokens":40,"output_tokens":2}}}"#,
+    )
+    .await;
+    let mut rr = capable_provider("rr", &mock.url(), &["rerank"]);
+    rr.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    let cfg = side_cfg(vec![rr], vec![]);
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/rerank"))
+        .json(&serde_json::json!({
+            "model": "rr/m", "query": "q", "documents": ["d0"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "42");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v.get("usage").is_none(), "no usage synthesized: {v}");
+
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), 1, "exactly one usage row");
+    assert_eq!(rows[0].record.operation, "rerank");
+    assert_eq!(rows[0].record.prompt_tokens, 40);
+    assert_eq!(rows[0].record.completion_tokens, 2);
+    assert_eq!(rows[0].record.cost_micros, 42, "stored cost matches header");
+    assert!(!rows[0].record.unpriced);
+
+    let recent: serde_json::Value = client()
+        .get(format!("{base}/api/usage/recent?limit=5"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent[0]["operation"], "rerank", "{recent}");
+}
+
+#[tokio::test]
+async fn usage_cost_rerank_search_units_only_stays_unpriced_e2e() {
+    // A search-units-only bill states no token count the
+    // per-token rate table can price: even with a declared
+    // price the cost is unknown — no header, unpriced row,
+    // never a fabricated token figure or a $0.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"r1","results":[{"index":0,"relevance_score":0.9}],"meta":{"billed_units":{"search_units":1}}}"#,
+    )
+    .await;
+    let mut rr = capable_provider("rr", &mock.url(), &["rerank"]);
+    rr.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    let cfg = side_cfg(vec![rr], vec![]);
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/rerank"))
+        .json(&serde_json::json!({
+            "model": "rr/m", "query": "q", "documents": ["d0"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("x-vibe-router-cost-micros").is_none(),
+        "search-units-only cost is unknown, no header"
+    );
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.operation, "rerank");
+    assert!(rows[0].record.unpriced, "search-units-only row is unpriced");
+}
+
+#[tokio::test]
+async fn usage_cost_speech_unpriced_no_fabricated_zero_e2e() {
+    // Speech answers binary audio with no usage: per-character
+    // TTS pricing is not modelled, so even a priced model
+    // books unknown cost — no cost header in either spelling,
+    // an unpriced row naming its operation, never a $0.
+    let audio = vec![0xff, 0xfb, 0x90, 0x00, 1, 2, 3, 4];
+    let mock = MockUpstream::bytes(200, "audio/mpeg", audio.clone()).await;
+    let mut tts = capable_provider("tts", &mock.url(), &["audio_speech"]);
+    tts.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    let cfg = side_cfg(vec![tts], vec![]);
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/audio/speech"))
+        .json(&serde_json::json!({"model": "tts/m", "input": "hello", "voice": "alloy"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("x-vibe-router-cost-micros").is_none(),
+        "TTS cost unknown: no header, never 0"
+    );
+    assert!(resp.headers().get("x-vr-cost-micros").is_none());
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), audio.as_slice());
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.operation, "audio/speech");
+    assert!(rows[0].record.unpriced, "TTS row is unpriced");
 }
 
 fn streamed_cost_chunks() -> Vec<String> {

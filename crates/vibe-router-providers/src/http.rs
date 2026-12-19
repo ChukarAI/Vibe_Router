@@ -3042,13 +3042,50 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
     Ok(secret)
 }
 
+/// Cohere-shape rerank usage: the answer carries no `usage`
+/// object; token counts live under `meta.billed_units`
+/// (`input_tokens` / `output_tokens`, the billed spelling,
+/// preferred) or `meta.tokens` (same field names). A
+/// `search_units`-only bill states no token count the
+/// per-token rate table can price, so it stays unpriced
+/// (`None`) rather than inventing a token figure from a
+/// search unit.
+fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
+    let meta = body.get("meta")?;
+    for section in ["billed_units", "tokens"] {
+        let Some(units) = meta.get(section) else {
+            continue;
+        };
+        let p = units
+            .get("input_tokens")
+            .and_then(serde_json::Value::as_u64);
+        let c = units
+            .get("output_tokens")
+            .and_then(serde_json::Value::as_u64);
+        if p.is_none() && c.is_none() {
+            continue;
+        }
+        let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        return Some(Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0))));
+    }
+    None
+}
+
 fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> Option<Usage> {
     // count_tokens is not usage: its `input_tokens` is a count
     // of a request that never generated, never a billable row.
     if operation == UpstreamOperation::CountTokens {
         return None;
     }
-    let u = body.get("usage")?;
+    // Rerank upstreams in the Cohere shape state usage only
+    // under `meta` (see `extract_rerank_meta_usage`); a stated
+    // `usage` object (the Jina/OpenAI-compatible spelling)
+    // still wins when present and usable below.
+    let Some(u) = body.get("usage") else {
+        return (operation == UpstreamOperation::Rerank)
+            .then(|| extract_rerank_meta_usage(body))
+            .flatten();
+    };
     // Partial usage is real usage: the old code required *both* token
     // fields and dropped the whole object when one was missing, and it
     // truncated u64 values into u32 with `as` (a >4B-token response
@@ -3114,7 +3151,9 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
                 .unwrap_or(0),
         );
     if p.is_none() && c.is_none() && creation == 0 && read_anthropic == 0 && read_openai == 0 {
-        return None;
+        return (operation == UpstreamOperation::Rerank)
+            .then(|| extract_rerank_meta_usage(body))
+            .flatten();
     }
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
     Some(Usage::reported_with_cache(
@@ -3621,6 +3660,47 @@ mod tests {
             "test-key-value"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rerank_cohere_meta_usage_extraction() {
+        // Billed units are the priced spelling and win over
+        // the raw token counts when both are stated.
+        let billed = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "meta": {
+                "billed_units": {"search_units": 1, "input_tokens": 40, "output_tokens": 2},
+                "tokens": {"input_tokens": 99, "output_tokens": 99}
+            }
+        });
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &billed).unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
+        assert!(!usage.estimated);
+        // `meta.tokens` alone prices too.
+        let tokens = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "meta": {"tokens": {"input_tokens": 12, "output_tokens": 3}}
+        });
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &tokens).unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (12, 3));
+        // Search-units-only states no token count: unpriced,
+        // never a fabricated token figure.
+        let search_only = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "meta": {"billed_units": {"search_units": 1}}
+        });
+        assert!(extract_usage_for(UpstreamOperation::Rerank, &search_only).is_none());
+        // The meta shape is rerank-only: a chat body carrying
+        // it gains no usage from it.
+        assert!(extract_usage_for(UpstreamOperation::Chat, &billed).is_none());
+        // A stated `usage` object still wins over `meta`.
+        let both = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "usage": {"prompt_tokens": 5, "total_tokens": 5},
+            "meta": {"billed_units": {"input_tokens": 40}}
+        });
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &both).unwrap();
+        assert_eq!(usage.prompt_tokens, 5);
     }
 
     #[test]

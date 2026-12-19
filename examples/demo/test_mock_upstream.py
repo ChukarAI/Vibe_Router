@@ -72,6 +72,22 @@ class MockUpstreamBoundsTest(unittest.TestCase):
         self.assertEqual(resp.status, 200)
         self.assertIn("choices", body)
 
+    def test_embeddings_request_served_with_usage(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        payload = json.dumps({"model": "demo-model", "input": "hello"})
+        conn.request(
+            "POST",
+            "/v1/embeddings",
+            body=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        body = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(body["data"][0]["embedding"], [0.1, 0.2, 0.3])
+        self.assertEqual(body["usage"]["prompt_tokens"], 3)
+
     def test_handler_has_socket_timeout(self):
         handler = make_handler("mock-backup", True)
         self.assertIsNotNone(handler.timeout)

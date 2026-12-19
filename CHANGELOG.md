@@ -6,6 +6,35 @@ such change is called out below.
 
 ## Unreleased
 
+- **Side-operation pricing honesty** (wave 50 batch C).
+  Cohere-shape rerank answers now price: token counts are
+  read from `meta.billed_units.input_tokens` /
+  `output_tokens` (the billed spelling, preferred) or
+  `meta.tokens.*` when no usable `usage` object is stated,
+  through the same per-token rate table as chat. A
+  `search_units`-only bill still books unpriced — search-unit
+  billing has no per-token rate and no token figure is
+  invented from it. The README gains the honesty table for
+  every side operation: embeddings/moderations price from
+  stated `usage` tokens, transcriptions/images only from
+  stated token usage, and speech (binary audio, no usage;
+  per-character pricing is not modelled), duration-billed
+  transcription, and per-image billing always book unpriced
+  (unknown cost, never a fabricated `0`). Every usage row
+  now records its `operation` (`chat` by default, else the
+  side operation's name; schema v5 additive
+  `usage.operation TEXT NOT NULL DEFAULT 'chat'` migration,
+  pre-existing rows read `chat` and are not relabelled),
+  set on side success, error, and disconnect rows and
+  returned on each `GET /api/usage/recent` row. The zero-key
+  demo gains an embeddings beat through the demo combo
+  (stated capability, priced `usage.cost_micros`).
+  Numbers (wave 50, batches A–C): binary 12,985,272 bytes,
+  1795 tests (1794 pass / 1 sandbox UDP fail), 50 waves,
+  sampler 1712 live samples (mean RSS 13.83 MiB, median
+  13.49 MiB, assignment 200 on 1712/1712), live catalog
+  56 entries / tier 18 / latency 39.
+
 - **Per-member retry budget opt-ins + `Retry-After`
   floor** (wave 50 batch B). Two opt-in bounds refine
   failover (absent = today's behaviour):

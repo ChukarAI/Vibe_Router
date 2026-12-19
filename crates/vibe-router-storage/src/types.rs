@@ -320,6 +320,19 @@ pub struct UsageRecord {
     /// exceeding the cap.
     #[serde(default)]
     pub route_explanation: Option<String>,
+    /// Which surface served the request: `chat` (the default —
+    /// every row written before this field existed, and every
+    /// chat/Anthropic/Responses row) or the side operation's
+    /// name (`embeddings`, `rerank`, `moderations`,
+    /// `audio/speech`, `audio/transcriptions`,
+    /// `images/generations`). Additive: old payloads read as
+    /// `chat`, exactly what they recorded.
+    #[serde(default = "default_operation")]
+    pub operation: String,
+}
+
+fn default_operation() -> String {
+    "chat".to_string()
 }
 
 /// Byte cap on a stored route explanation. The server pops
@@ -397,6 +410,7 @@ impl Default for UsageRecord {
             error_code: None,
             unpriced: false,
             route_explanation: None,
+            operation: default_operation(),
         }
     }
 }
@@ -1240,5 +1254,9 @@ mod tests {
         .expect("old payload parses");
         assert_eq!(record.cache_read_input_tokens, 0);
         assert_eq!(record.cache_creation_input_tokens, 0);
+        assert_eq!(
+            record.operation, "chat",
+            "pre-operation payloads read as chat"
+        );
     }
 }

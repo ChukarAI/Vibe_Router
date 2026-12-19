@@ -235,13 +235,29 @@ assert resp.get("type") == "message", resp
 assert "mock-backup" in text, text
 '
 
-beat "10. Dashboard"
+beat "10. Side endpoint: POST /v1/embeddings via the same combo (stated capability, priced usage)"
+curl -fsS -D "$HDRS" "$BASE/v1/embeddings" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"demo","input":"hello"}' \
+    | python3 -c '
+import json, sys
+resp = json.load(sys.stdin)
+assert resp["data"][0]["embedding"] == [0.1, 0.2, 0.3], resp
+# The mock model states a zero price, so the recorded cost is a
+# priced true 0 injected into usage — not unknown/unpriced.
+assert resp["usage"]["cost_micros"] == 0, resp
+print("  embedding:", resp["data"][0]["embedding"], " usage.cost_micros:", resp["usage"]["cost_micros"])
+'
+echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
+[ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
+
+beat "11. Dashboard"
 curl -fsS "$BASE/" | grep -q "Vibe Router" || fail "dashboard did not serve"
 echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
 echo "  Counters now show this run: failovers served by mock-backup,"
 echo "  one cache hit, zero spend (mock models are declared free)."
 
-beat "Demo complete: failover, cache honesty, streaming, Anthropic surface"
+beat "Demo complete: failover, cache honesty, streaming, Anthropic surface, embeddings"
 if [ "${DEMO_KEEP_RUNNING:-}" = "1" ]; then
     echo "DEMO_KEEP_RUNNING=1: leaving the demo up at $BASE/ — Ctrl+C to stop and clean up."
     wait "$ROUTER_PID"

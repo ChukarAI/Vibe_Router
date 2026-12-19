@@ -6,7 +6,7 @@ Stdlib only, no keys, no network beyond loopback:
   127.0.0.1:20151  mock-primary  -- always answers 503
   127.0.0.1:20152  mock-backup   -- healthy JSON + SSE streaming
 
-Handles POST */chat/completions and GET */models. Run directly, or
+Handles POST */chat/completions, POST */embeddings, and GET */models. Run directly, or
 let demo.sh start it. Optional argv: primary_port backup_port.
 """
 import json
@@ -70,6 +70,13 @@ def make_handler(name, healthy):
                     "type": "server_error", "code": "overloaded"}})
                 return
             model = req.get("model", "demo-model")
+            if self.path.endswith("/embeddings"):
+                self._json(200, {"object": "list", "model": model,
+                                 "data": [{"object": "embedding", "index": 0,
+                                           "embedding": [0.1, 0.2, 0.3]}],
+                                 "usage": {"prompt_tokens": 3,
+                                           "total_tokens": 3}})
+                return
             words = TEXT.split(" ")
             usage = {"prompt_tokens": 12, "completion_tokens": len(words),
                      "total_tokens": 12 + len(words)}
