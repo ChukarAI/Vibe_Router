@@ -101,14 +101,33 @@ fn ip_is_local(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// A claimed base is local when its host is `localhost` or a
-/// loopback/private/link-local IP literal. Public hostnames never qualify:
-/// discovery is a LAN mechanism, and the node token rides on this check.
-fn claimed_base_is_local(base: &str) -> bool {
+/// A claimed base is loopback when its host is `localhost` or
+/// a loopback IP literal (127.0.0.0/8, `::1`, and the
+/// IPv4-mapped spelling of a loopback address). This — not
+/// merely "local" — is what the node token rides on
+/// (wave 37 audit): a UDP reply is unauthenticated, so any
+/// LAN host can answer a probe and claim its own address;
+/// sending `VIBE_LOCAL_TOKEN` to that claim handed the
+/// shared secret to whichever LAN device answered first.
+/// LAN nodes are therefore discovered and registered
+/// **without** the token: discovery's trust boundary is the
+/// trusted LAN itself (a discovered LAN node receives the
+/// prompts routed to it — see README), and the token only
+/// authenticates the node on this machine.
+fn claimed_base_is_loopback(base: &str) -> bool {
     match parse_claimed_base(base) {
         Some(url) => {
             let host = claimed_host(&url);
-            host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(ip_is_local)
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+                    ip.is_loopback()
+                        || match ip {
+                            std::net::IpAddr::V6(v6) => {
+                                v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                            }
+                            std::net::IpAddr::V4(_) => false,
+                        }
+                })
         }
         None => false,
     }
@@ -380,10 +399,13 @@ async fn fetch_node(
 ) -> Option<DiscoveredNode> {
     let models_url = parse_claimed_base(base)?.join("/v1/models").ok()?;
     let mut req = client.get(models_url).timeout(http_timeout);
-    // The shared token only ever goes to a validated local base —
-    // never to a public or userinfo-carrying URL.
+    // The shared token only ever goes to a loopback base
+    // (wave 37 audit): a UDP-discovered LAN claim is
+    // unauthenticated, so a LAN base — however local — never
+    // receives it, on the probe or (see `reconcile`) on
+    // routed requests.
     if let Some(t) = token {
-        if claimed_base_is_local(base) {
+        if claimed_base_is_loopback(base) {
             req = req
                 .header("Authorization", format!("Bearer {t}"))
                 .header("X-Vibe-Local-Token", t);
@@ -658,7 +680,11 @@ pub fn reconcile(
             current.insert(node.provider_id.clone());
             continue;
         }
-        let (auth, fresh_pool, headers) = if token_set {
+        // The token authenticates only the loopback node
+        // (wave 37 audit): a LAN node's registration carries
+        // no auth, so routed requests never send
+        // `VIBE_LOCAL_TOKEN` to a UDP-discovered address.
+        let (auth, fresh_pool, headers) = if token_set && claimed_base_is_loopback(&node.base_url) {
             let secret = SecretRef::Env(token_env.to_string());
             (
                 Auth::Bearer {
@@ -790,7 +816,7 @@ fn provider_id_for(base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        claimed_base_is_local, claimed_base_is_local_peer, fnv1a_16, model_spec_from_entry,
+        claimed_base_is_local_peer, claimed_base_is_loopback, fnv1a_16, model_spec_from_entry,
         parse_claimed_base, provider_id_for, select_bases,
     };
 
@@ -883,8 +909,8 @@ mod tests {
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
         assert!(claimed_base_is_local_peer("http://localhost:20129", lo));
         assert!(!claimed_base_is_local_peer("http://localhost:20129", peer));
-        assert!(claimed_base_is_local("http://10.0.0.5:20129"));
-        assert!(!claimed_base_is_local("https://api.example.com"));
+        assert!(!claimed_base_is_loopback("http://10.0.0.5:20129"));
+        assert!(!claimed_base_is_loopback("https://api.example.com"));
     }
     #[test]
     fn claimed_base_validation_rejects_bad_ports_and_shapes() {
@@ -903,9 +929,38 @@ mod tests {
         ] {
             assert!(parse_claimed_base(bad).is_none(), "{bad}");
         }
-        // IPv6 loopback without a port is local (the old string
-        // split mangled it).
-        assert!(claimed_base_is_local("http://[::1]"));
+        // IPv6 loopback without a port is loopback (the old
+        // string split mangled it).
+        assert!(claimed_base_is_loopback("http://[::1]"));
+    }
+
+    #[test]
+    fn token_gate_is_loopback_only() {
+        // Wave 37 audit: the node token rides only to
+        // loopback bases; every LAN spelling is out.
+        for base in [
+            "http://127.0.0.1:20129",
+            "http://127.5.0.9:20129",
+            "http://localhost:20129",
+            "http://LOCALHOST:20129",
+            "http://[::1]:20129",
+            "http://[::ffff:127.0.0.1]:20129",
+        ] {
+            assert!(claimed_base_is_loopback(base), "{base}");
+        }
+        for base in [
+            "http://192.168.1.50:20129",
+            "http://10.0.0.5:20129",
+            "http://172.16.0.5:20129",
+            "http://169.254.1.5:20129",
+            "http://[fe80::1]:20129",
+            "http://[fd00::1]:20129",
+            "http://pocket.worker.lan:20129",
+            "https://api.example.com",
+            "http://user:pass@127.0.0.1:20129",
+        ] {
+            assert!(!claimed_base_is_loopback(base), "{base}");
+        }
     }
 
     #[test]

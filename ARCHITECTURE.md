@@ -206,7 +206,7 @@ failure. The `x-vibe-affinity: on` header cannot enable an
 operator-off affinity unless
 `strategy.affinity.allow_header_override` is set. Affinity-active
 multi-member combo requests skip the combo prompt cache, and the
-outcome (`hit|promoted|miss|blocked`) rides the response headers and
+outcome (`hit|promoted|failed|miss|blocked`) rides the response headers and
 the route explanation.
 
 On the client edge, request-body collection (the three strict-JSON
@@ -839,6 +839,9 @@ split was designed to guarantee. The original design notes are kept below.
 their model lists, and reconciles them into the registry as passthrough OpenAI
 runtime providers, removing nodes that stop responding. Gated by
 `server.auto_discover_local`; probe targets are injectable for hermetic tests.
+`VIBE_LOCAL_TOKEN` rides only to loopback bases (probe and registration): a UDP
+reply is unauthenticated, so LAN nodes register without auth and discovery's
+trust boundary is the trusted LAN itself.
 
 **Original design (not built as sketched):** a `discover_models()` hook on the trait. The shipped trait has no such method; discovery is a registry-level reconciler instead.
 

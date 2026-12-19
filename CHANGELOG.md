@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 37 batch A). Guardrails opaque-media
+  exemption is path-aware: a media-shaped object
+  (`{"type":"base64","data":…}`, data-URI `file_data`,
+  thinking `signature`, …) exempts only at a recognized
+  content-part position; the same shape under `metadata`,
+  tool definitions, unknown fields, or side bodies scans
+  and redacts. Transcriptions require exactly one `file`
+  part (duplicates rejected at ingress, dropped by the
+  transport encoder) instead of riding guardrails-exempt.
+  CORS: Private Network Access grant only to an allowlisted
+  origin that requested it, `Vary: Origin` on every
+  Origin-bearing `/v1/*` response while CORS is enabled,
+  `cache-control` in allow-headers, guardrails + `x-vr-*`
+  headers exposed. Side validation counts nested input
+  arrays recursively against the char cap, rejects
+  non-boolean `stream`, and caps rerank query+documents
+  together. `VIBE_LOCAL_TOKEN` is sent only to loopback
+  discovery bases — LAN nodes register without auth on the
+  trusted-LAN boundary. Guardrails `redacted` counts actual
+  replacements (verbatim dual-writes included); affinity
+  reports a new `failed` outcome when the pin was contacted
+  and failed instead of inflating hit/promoted.
+
 - **Audit fixes** (wave 36 batch C; no HIGH found). CLI
   `--host`/`--port` overrides now get config-file validation
   (`--port 0` refused instead of binding ephemeral while

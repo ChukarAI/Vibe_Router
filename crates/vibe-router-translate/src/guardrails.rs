@@ -213,8 +213,11 @@ pub struct GuardrailsStats {
     pub api_key: usize,
     pub iban: usize,
     pub injection: usize,
-    /// PII matches actually replaced (redact action, not
-    /// blocked). Zero under warn/block.
+    /// Replacements actually made (redact action, not
+    /// blocked): every rewritten copy counts, including a
+    /// verbatim dual-write of a deduplicated match and a
+    /// renamed PII key, so this can exceed `pii_total()`.
+    /// Zero under warn/block.
     pub redacted: usize,
     /// The request must be refused locally: a block action
     /// matched. The body is unchanged in that case.
@@ -307,16 +310,19 @@ const RESTORED_CARRIERS: &[&str] = &[
 enum ScanMode {
     /// Canonical `messages`: identifier fields (`name`, `id`,
     /// `tool_call_id`, …) are forwarded strings and scan
-    /// (wave 34 audit M5); only opaque media at exact known
-    /// paths and thinking signatures are exempt.
+    /// (wave 34 audit M5); only opaque media at a recognized
+    /// content-part position (see [`ScanCtx`]) and thinking
+    /// signatures in their recognized shapes are exempt.
     Canonical,
     /// A forwarded carrier with no canonical shape of its own:
     /// tool definitions, `metadata`, unknown top-level fields,
     /// restored Anthropic carriers, side-endpoint bodies.
-    /// Nothing is skipped by key name (wave 34 audit H2) —
-    /// a `url`/`id`/`data`/`signature` value here is client
-    /// data — except opaque media at exact known paths, and
-    /// numeric values scan by lexeme (wave 34 audit L7).
+    /// Nothing is skipped by key name or shape (wave 34 audit
+    /// H2, wave 37 audit — a `{"type":"base64","data":…}`
+    /// object under `metadata` is client data, not media):
+    /// a `url`/`id`/`data`/`signature`/`file_data` value here
+    /// always scans, and numeric values scan by lexeme
+    /// (wave 34 audit L7).
     Carrier,
     /// Verbatim Anthropic blocks (`_vibe_anthropic_blocks`,
     /// `_vibe_system_blocks`, `_vibe_anthropic_tool`): scanned
@@ -329,6 +335,47 @@ enum ScanMode {
     /// full, so block refuses and redact triggers on
     /// verbatim-only text. Redaction always dual-writes here.
     Verbatim,
+}
+
+/// Where one subtree sits in the request shape — the path
+/// half of the opaque-media exemption (wave 37 audit). The
+/// exemption is path-aware, never shape-only: a media-shaped
+/// object exempts only at a recognized content-part position
+/// reached from a canonical message's `content`, a verbatim
+/// block list, or a `tool_result`/`search_result`/document
+/// `content` nested inside one. The identical shape under
+/// `metadata`, `tools`, a side-endpoint body, or any other
+/// generic carrier scans in full. Any step off a recognized
+/// path drops back to [`ScanCtx::Generic`] and never returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanCtx {
+    /// No recognized position: everything scans.
+    Generic,
+    /// A content value (canonical message `content`, verbatim
+    /// block list, nested `tool_result` content): a string is
+    /// text, an array's items are content parts, a lone object
+    /// is one part.
+    Content,
+    /// One content part / Anthropic block object; its `type`
+    /// field decides which child positions are recognized.
+    Part,
+    /// The `image_url` object of an `image_url` part.
+    ImageUrl,
+    /// The `input_audio` object of an `input_audio` part.
+    InputAudio,
+    /// The `file` object of a `file` part.
+    FileObj,
+    /// The `source` object of an `image`/`document` block.
+    Source,
+    /// The `_vibe_thinking_blocks` array on a canonical
+    /// message: items are thinking blocks.
+    ThinkingBlocks,
+    /// The top-level `tools`/`functions` array: items are
+    /// tool definitions (the one place a nested
+    /// `_vibe_anthropic_tool` is the verbatim twin).
+    Tools,
+    /// One tool definition object.
+    Tool,
 }
 
 /// One match found by a scan pass. The matched text is kept
@@ -467,23 +514,47 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
                         }
                     }
                     // Malformed shape: still forwarded text.
-                    None => scan_value(value, cfg, true, ScanMode::Carrier, None, &mut found),
+                    None => scan_value(
+                        value,
+                        cfg,
+                        true,
+                        ScanMode::Carrier,
+                        ScanCtx::Generic,
+                        &mut found,
+                    ),
                 },
                 // Tool definitions are client-supplied
                 // instruction text: descriptions and schema
                 // strings reach the model exactly like message
                 // text, so both scanners apply.
-                TopClass::Tools => {
-                    scan_value(value, cfg, true, ScanMode::Carrier, None, &mut found)
-                }
+                TopClass::Tools => scan_value(
+                    value,
+                    cfg,
+                    true,
+                    ScanMode::Carrier,
+                    ScanCtx::Tools,
+                    &mut found,
+                ),
                 TopClass::VerbatimSystem => {
                     // System text: PII scans, injection is the
                     // operator's own (canonical system parity).
-                    scan_value(value, cfg, false, ScanMode::Verbatim, None, &mut found)
+                    scan_value(
+                        value,
+                        cfg,
+                        false,
+                        ScanMode::Verbatim,
+                        ScanCtx::Content,
+                        &mut found,
+                    )
                 }
-                TopClass::Carrier { injection } => {
-                    scan_value(value, cfg, injection, ScanMode::Carrier, None, &mut found)
-                }
+                TopClass::Carrier { injection } => scan_value(
+                    value,
+                    cfg,
+                    injection,
+                    ScanMode::Carrier,
+                    ScanCtx::Generic,
+                    &mut found,
+                ),
                 TopClass::Model | TopClass::Internal => {}
             }
         }
@@ -496,22 +567,34 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
         && cfg.pii_action == PiiAction::Redact
         && found.iter().any(|item| item.kind.is_pii())
     {
-        stats.redacted = stats.pii_total();
         if let Some(obj) = body.as_object_mut() {
+            // `redacted` counts replacements actually made,
+            // verbatim dual-writes included — not the
+            // deduplicated match count (wave 37 audit).
+            let mut redacted = 0usize;
             for (key, value) in obj.iter_mut() {
-                let mode = match top_class(key) {
-                    TopClass::Messages => Some(ScanMode::Canonical),
-                    TopClass::Tools | TopClass::Carrier { .. } => Some(ScanMode::Carrier),
-                    TopClass::VerbatimSystem => Some(ScanMode::Verbatim),
-                    TopClass::Model | TopClass::Internal => None,
+                redacted += match top_class(key) {
+                    TopClass::Messages => match value.as_array_mut() {
+                        Some(messages) => messages
+                            .iter_mut()
+                            .map(|msg| redact_message(msg, cfg))
+                            .sum(),
+                        None => redact_value(value, cfg, ScanMode::Carrier, ScanCtx::Generic),
+                    },
+                    TopClass::Tools => redact_value(value, cfg, ScanMode::Carrier, ScanCtx::Tools),
+                    TopClass::Carrier { .. } => {
+                        redact_value(value, cfg, ScanMode::Carrier, ScanCtx::Generic)
+                    }
+                    TopClass::VerbatimSystem => {
+                        redact_value(value, cfg, ScanMode::Verbatim, ScanCtx::Content)
+                    }
+                    TopClass::Model | TopClass::Internal => 0,
                 };
-                if let Some(mode) = mode {
-                    redact_value(value, cfg, mode, None);
-                }
             }
-            rename_redacted_keys(obj, cfg, |key| {
+            redacted += rename_redacted_keys(obj, cfg, |key| {
                 matches!(top_class(key), TopClass::Carrier { .. })
             });
+            stats.redacted = redacted;
         }
     }
     stats
@@ -524,7 +607,7 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
 /// assistant, anything else replays as user upstream).
 fn scan_message(msg: &Value, cfg: &GuardrailsConfig, found: &mut Vec<Found>) {
     let Some(map) = msg.as_object() else {
-        scan_value(msg, cfg, true, ScanMode::Canonical, None, found);
+        scan_value(msg, cfg, true, ScanMode::Canonical, ScanCtx::Generic, found);
         return;
     };
     let role = map.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -535,27 +618,66 @@ fn scan_message(msg: &Value, cfg: &GuardrailsConfig, found: &mut Vec<Found>) {
         None => injection_allowed,
     };
     for (key, value) in map {
-        if key == "_vibe_anthropic_blocks" {
-            scan_value(
+        match key.as_str() {
+            // The verbatim twin, recognized only at message
+            // level: the same key nested in a carrier is
+            // ordinary client data and scans counted.
+            "_vibe_anthropic_blocks" => scan_value(
                 value,
                 cfg,
                 verbatim_injection,
                 ScanMode::Verbatim,
-                Some(key),
+                ScanCtx::Content,
                 found,
-            );
-        } else {
-            scan_text_into(key, cfg, injection_allowed, false, found);
-            scan_value(
-                value,
-                cfg,
-                injection_allowed,
-                ScanMode::Canonical,
-                Some(key),
-                found,
-            );
+            ),
+            _ => {
+                scan_text_into(key, cfg, injection_allowed, false, found);
+                // A message-level thinking signature is opaque
+                // at exactly this position; the same key
+                // anywhere else scans.
+                if key == "reasoning_signature" && value.is_string() {
+                    continue;
+                }
+                let ctx = match key.as_str() {
+                    "content" => ScanCtx::Content,
+                    "_vibe_thinking_blocks" => ScanCtx::ThinkingBlocks,
+                    _ => ScanCtx::Generic,
+                };
+                scan_value(
+                    value,
+                    cfg,
+                    injection_allowed,
+                    ScanMode::Canonical,
+                    ctx,
+                    found,
+                );
+            }
         }
     }
+}
+
+/// Redact one canonical message, mirroring [`scan_message`]'s
+/// positions exactly. Returns replacements made.
+fn redact_message(msg: &mut Value, cfg: &GuardrailsConfig) -> usize {
+    let Some(map) = msg.as_object_mut() else {
+        return redact_value(msg, cfg, ScanMode::Canonical, ScanCtx::Generic);
+    };
+    let mut redacted = 0usize;
+    for (key, value) in map.iter_mut() {
+        redacted += match key.as_str() {
+            "_vibe_anthropic_blocks" => {
+                redact_value(value, cfg, ScanMode::Verbatim, ScanCtx::Content)
+            }
+            "reasoning_signature" if value.is_string() => 0,
+            "content" => redact_value(value, cfg, ScanMode::Canonical, ScanCtx::Content),
+            "_vibe_thinking_blocks" => {
+                redact_value(value, cfg, ScanMode::Canonical, ScanCtx::ThinkingBlocks)
+            }
+            _ => redact_value(value, cfg, ScanMode::Canonical, ScanCtx::Generic),
+        };
+    }
+    redacted += rename_redacted_keys(map, cfg, |_| true);
+    redacted
 }
 
 /// Side-endpoint variant (embeddings / moderations / rerank /
@@ -586,7 +708,14 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
                 continue;
             }
             scan_text_into(key, cfg, false, false, &mut found);
-            scan_value(value, cfg, false, ScanMode::Carrier, None, &mut found);
+            scan_value(
+                value,
+                cfg,
+                false,
+                ScanMode::Carrier,
+                ScanCtx::Generic,
+                &mut found,
+            );
         }
     }
     let mut stats = collect_stats(&found);
@@ -596,15 +725,17 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
         && cfg.pii_action == PiiAction::Redact
         && found.iter().any(|item| item.kind.is_pii())
     {
-        stats.redacted = stats.pii_total();
         if let Some(obj) = body.as_object_mut() {
+            let mut redacted = 0usize;
             for (key, value) in obj.iter_mut() {
                 if key == "model" || key.starts_with("_vibe_") {
                     continue;
                 }
-                redact_value(value, cfg, ScanMode::Carrier, None);
+                redacted += redact_value(value, cfg, ScanMode::Carrier, ScanCtx::Generic);
             }
-            rename_redacted_keys(obj, cfg, |key| key != "model" && !key.starts_with("_vibe_"));
+            redacted +=
+                rename_redacted_keys(obj, cfg, |key| key != "model" && !key.starts_with("_vibe_"));
+            stats.redacted = redacted;
         }
     }
     stats
@@ -624,11 +755,9 @@ pub fn apply_guardrails_text(text: &mut String, cfg: &GuardrailsConfig) -> Guard
     }
     stats.blocked = cfg.pii_action == PiiAction::Block && stats.pii_total() > 0;
     if !stats.blocked && cfg.scan_pii && cfg.pii_action == PiiAction::Redact {
-        stats.redacted = stats.pii_total();
-        if stats.redacted > 0 {
-            if let Some(redacted) = redact_text(text, cfg) {
-                *text = redacted;
-            }
+        if let Some((redacted, count)) = redact_text(text, cfg) {
+            *text = redacted;
+            stats.redacted = count;
         }
     }
     stats
@@ -659,52 +788,69 @@ pub fn apply_guardrails_bytes(data: &mut Vec<u8>, cfg: &GuardrailsConfig) -> Gua
         stats.add(m.kind);
     }
     stats.blocked = cfg.pii_action == PiiAction::Block && stats.pii_total() > 0;
-    if !stats.blocked && cfg.scan_pii && cfg.pii_action == PiiAction::Redact {
-        stats.redacted = stats.pii_total();
-        if !matches.is_empty() {
-            let mut out: Vec<u8> = Vec::with_capacity(data.len());
-            let mut cursor = 0;
-            for m in &matches {
-                out.extend_from_slice(&data[cursor..m.start]);
-                out.extend_from_slice(format!("[REDACTED:{}]", m.kind.as_str()).as_bytes());
-                cursor = m.end;
-            }
-            out.extend_from_slice(&data[cursor..]);
-            *data = out;
+    if !stats.blocked && cfg.scan_pii && cfg.pii_action == PiiAction::Redact && !matches.is_empty()
+    {
+        stats.redacted = matches.len();
+        let mut out: Vec<u8> = Vec::with_capacity(data.len());
+        let mut cursor = 0;
+        for m in &matches {
+            out.extend_from_slice(&data[cursor..m.start]);
+            out.extend_from_slice(format!("[REDACTED:{}]", m.kind.as_str()).as_bytes());
+            cursor = m.end;
         }
+        out.extend_from_slice(&data[cursor..]);
+        *data = out;
     }
     stats
 }
 
-/// A string value that is opaque media at an exact known
-/// path, never request text: a data-URI `image_url.url`, a
-/// base64 `source.data` (a `text` source's `data` IS text and
-/// scans), `redacted_thinking` data, `input_audio` data, a
-/// data-URI `file_data`, and thinking signatures in canonical
-/// / verbatim shapes. Everything else scans, whatever its
-/// key is called (wave 34 audits H2/M5) — in a carrier even a
-/// `signature` value is client data and scans.
+/// A string value that is opaque media at a recognized
+/// content-part position, never request text (wave 37 audit:
+/// path-aware, not shape-only). `ctx` is the position of the
+/// containing object, reached only from a canonical message
+/// or verbatim block list — in a carrier (`metadata`, tool
+/// definitions, side bodies, unknown fields) nothing is
+/// opaque, whatever shape it mimics: `{"type":"base64",
+/// "data":"jane@company.com"}` under `metadata` scans.
+/// Recognized shapes: a data-URI `image_url.url` in an
+/// `image_url` part, `input_audio.data`, a data-URI
+/// `file.file_data` / flat `input_file.file_data`, a data-URI
+/// flat `input_image.image_url`, base64 `source.data` of an
+/// `image`/`document` block (a `text` source's `data` IS
+/// text and scans), `redacted_thinking` data, and a
+/// `thinking` block's signature.
 fn opaque_value(
     map: &serde_json::Map<String, Value>,
     key: &str,
     value: &Value,
     mode: ScanMode,
-    parent_key: Option<&str>,
+    ctx: ScanCtx,
 ) -> bool {
+    if mode == ScanMode::Carrier {
+        return false;
+    }
     let Some(text) = value.as_str() else {
         return false;
     };
-    match key {
-        "signature" | "reasoning_signature" => mode != ScanMode::Carrier,
-        "data" => {
-            matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("base64" | "redacted_thinking")
-            ) || parent_key == Some("input_audio")
+    match ctx {
+        ScanCtx::ImageUrl => key == "url" && is_data_uri(text),
+        ScanCtx::InputAudio => key == "data",
+        ScanCtx::FileObj => key == "file_data" && is_data_uri(text),
+        ScanCtx::Source => {
+            key == "data" && map.get("type").and_then(Value::as_str) == Some("base64")
         }
-        "url" => parent_key == Some("image_url") && is_data_uri(text),
-        "file_data" => is_data_uri(text),
-        _ => false,
+        ScanCtx::Part => match (map.get("type").and_then(Value::as_str), key) {
+            (Some("redacted_thinking"), "data") => true,
+            (Some("thinking"), "signature") => true,
+            (Some("input_image"), "image_url") => is_data_uri(text),
+            (Some("input_file"), "file_data") => is_data_uri(text),
+            _ => false,
+        },
+        ScanCtx::Generic
+        | ScanCtx::Content
+        | ScanCtx::ThinkingBlocks
+        | ScanCtx::Tools
+        | ScanCtx::Tool => false,
     }
 }
 
@@ -713,21 +859,58 @@ fn is_data_uri(text: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case("data:"))
 }
 
-/// The mode a child subtree scans/redacts in: the known
-/// verbatim carriers switch to the verbatim bucket wherever
-/// they nest; everything else inherits. Nested `_vibe_*`
-/// fields outside those carriers are forwarded strings and
-/// scan in the inherited mode (wave 34 audit M5).
-fn child_mode(key: &str, mode: ScanMode) -> ScanMode {
-    if mode != ScanMode::Verbatim
-        && matches!(
-            key,
-            "_vibe_anthropic_blocks" | "_vibe_system_blocks" | "_vibe_anthropic_tool"
-        )
-    {
-        ScanMode::Verbatim
+/// The (mode, position) a child subtree scans/redacts in.
+/// Recognized positions are entered only from their parent
+/// position — a `content` array under `metadata` is not
+/// message content, an `_vibe_anthropic_tool` buried in a
+/// schema is not the verbatim twin, and a nested
+/// `_vibe_anthropic_blocks` outside a message is ordinary
+/// counted client data (wave 37 audit). Everything else
+/// inherits the mode at [`ScanCtx::Generic`].
+fn child_position(
+    ctx: ScanCtx,
+    mode: ScanMode,
+    key: &str,
+    map: &serde_json::Map<String, Value>,
+) -> (ScanMode, ScanCtx) {
+    let part_type = map.get("type").and_then(Value::as_str);
+    let child_ctx = match (ctx, part_type, key) {
+        (ScanCtx::Part, Some("image_url"), "image_url") => ScanCtx::ImageUrl,
+        (ScanCtx::Part, Some("input_audio"), "input_audio") => ScanCtx::InputAudio,
+        (ScanCtx::Part, Some("file"), "file") => ScanCtx::FileObj,
+        (ScanCtx::Part, Some("image" | "document"), "source") => ScanCtx::Source,
+        (ScanCtx::Part, Some("tool_result" | "search_result"), "content") => ScanCtx::Content,
+        (ScanCtx::Source, Some("content"), "content") => ScanCtx::Content,
+        _ => ScanCtx::Generic,
+    };
+    if ctx == ScanCtx::Tool && key == "_vibe_anthropic_tool" && mode != ScanMode::Verbatim {
+        (ScanMode::Verbatim, ScanCtx::Generic)
     } else {
-        mode
+        (mode, child_ctx)
+    }
+}
+
+/// The position of an array's items: content/thinking arrays
+/// hold parts, the tools array holds tool definitions, and
+/// every other array's items are generic — a part shape
+/// nested one array too deep is not at a part position.
+fn item_ctx(ctx: ScanCtx) -> ScanCtx {
+    match ctx {
+        ScanCtx::Content | ScanCtx::ThinkingBlocks => ScanCtx::Part,
+        ScanCtx::Tools => ScanCtx::Tool,
+        _ => ScanCtx::Generic,
+    }
+}
+
+/// The position an object value itself occupies: a lone
+/// object where content was expected is one part; an object
+/// where the tools array was expected is malformed and
+/// generic (only array items are tool definitions).
+fn object_ctx(ctx: ScanCtx) -> ScanCtx {
+    match ctx {
+        ScanCtx::Content | ScanCtx::ThinkingBlocks => ScanCtx::Part,
+        ScanCtx::Tools => ScanCtx::Generic,
+        other => other,
     }
 }
 
@@ -736,31 +919,26 @@ fn scan_value(
     cfg: &GuardrailsConfig,
     injection_allowed: bool,
     mode: ScanMode,
-    parent_key: Option<&str>,
+    ctx: ScanCtx,
     found: &mut Vec<Found>,
 ) {
     match value {
         Value::Object(map) => {
+            let ctx = object_ctx(ctx);
             for (key, val) in map {
                 let verbatim = mode == ScanMode::Verbatim;
                 // Keys are forwarded strings too (a metadata or
                 // schema property name can carry the PII).
                 scan_text_into(key, cfg, injection_allowed, verbatim, found);
-                if !opaque_value(map, key, val, mode, parent_key) {
-                    scan_value(
-                        val,
-                        cfg,
-                        injection_allowed,
-                        child_mode(key, mode),
-                        Some(key),
-                        found,
-                    );
+                if !opaque_value(map, key, val, mode, ctx) {
+                    let (child_mode, child_ctx) = child_position(ctx, mode, key, map);
+                    scan_value(val, cfg, injection_allowed, child_mode, child_ctx, found);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                scan_value(item, cfg, injection_allowed, mode, parent_key, found);
+                scan_value(item, cfg, injection_allowed, mode, item_ctx(ctx), found);
             }
         }
         Value::String(text) => {
@@ -792,66 +970,79 @@ fn scan_value(
 /// exemptions exactly and dual-writing the verbatim Anthropic
 /// blocks. A PII-bearing key is renamed to its redacted form,
 /// suffixed on collision so no entry is lost. A matching
-/// carrier number becomes the redacted string.
-fn redact_value(
-    value: &mut Value,
-    cfg: &GuardrailsConfig,
-    mode: ScanMode,
-    parent_key: Option<&str>,
-) {
+/// carrier number becomes the redacted string. Returns the
+/// number of replacements actually made (wave 37 audit:
+/// `stats.redacted` is this, not the deduplicated match
+/// count — a verbatim dual-write is a second replacement).
+fn redact_value(value: &mut Value, cfg: &GuardrailsConfig, mode: ScanMode, ctx: ScanCtx) -> usize {
     if let Value::Number(number) = value {
         if mode != ScanMode::Canonical {
-            if let Some(redacted) = redact_text(&number.to_string(), cfg) {
+            if let Some((redacted, count)) = redact_text(&number.to_string(), cfg) {
                 *value = Value::String(redacted);
+                return count;
             }
         }
-        return;
+        return 0;
     }
     match value {
         Value::Object(map) => {
-            // Opaque checks need the sibling `type`; collect
-            // the verdicts before mutating values.
-            let opaque: Vec<bool> = map
+            let ctx = object_ctx(ctx);
+            // Opaque checks and child positions need the
+            // sibling `type`; collect the verdicts before
+            // mutating values.
+            let plan: Vec<Option<(ScanMode, ScanCtx)>> = map
                 .iter()
-                .map(|(key, val)| opaque_value(map, key, val, mode, parent_key))
+                .map(|(key, val)| {
+                    if opaque_value(map, key, val, mode, ctx) {
+                        None
+                    } else {
+                        Some(child_position(ctx, mode, key, map))
+                    }
+                })
                 .collect();
-            for ((key, val), opaque) in map.iter_mut().zip(opaque) {
-                if !opaque {
-                    redact_value(val, cfg, child_mode(key, mode), Some(key));
+            let mut redacted = 0usize;
+            for ((_, val), step) in map.iter_mut().zip(plan) {
+                if let Some((child_mode, child_ctx)) = step {
+                    redacted += redact_value(val, cfg, child_mode, child_ctx);
                 }
             }
-            rename_redacted_keys(map, cfg, |_| true);
+            redacted += rename_redacted_keys(map, cfg, |_| true);
+            redacted
         }
-        Value::Array(items) => {
-            for item in items {
-                redact_value(item, cfg, mode, parent_key);
-            }
-        }
-        Value::String(text) => {
-            if let Some(redacted) = redact_text(text, cfg) {
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|item| redact_value(item, cfg, mode, item_ctx(ctx)))
+            .sum(),
+        Value::String(text) => match redact_text(text, cfg) {
+            Some((redacted, count)) => {
                 *text = redacted;
+                count
             }
-        }
-        _ => {}
+            None => 0,
+        },
+        _ => 0,
     }
 }
 
 /// Rename every key `eligible` accepts whose name carries a
 /// PII match to its redacted form, suffixed on collision.
+/// Returns replacements made across the renamed keys.
 fn rename_redacted_keys(
     map: &mut serde_json::Map<String, Value>,
     cfg: &GuardrailsConfig,
     eligible: impl Fn(&str) -> bool,
-) {
+) -> usize {
     let mut renamed: Vec<(String, Value)> = Vec::new();
+    let mut redacted = 0usize;
     let keys: Vec<String> = map.keys().cloned().collect();
     for key in keys {
         if !eligible(&key) {
             continue;
         }
-        if let Some(redacted) = redact_text(&key, cfg) {
+        if let Some((new_key, count)) = redact_text(&key, cfg) {
             if let Some(val) = map.remove(&key) {
-                renamed.push((redacted, val));
+                redacted += count;
+                renamed.push((new_key, val));
             }
         }
     }
@@ -864,9 +1055,12 @@ fn rename_redacted_keys(
         }
         map.insert(candidate, val);
     }
+    redacted
 }
 
-fn redact_text(text: &str, cfg: &GuardrailsConfig) -> Option<String> {
+/// Replace every PII match in `text`, returning the rewritten
+/// string and the replacement count; `None` when clean.
+fn redact_text(text: &str, cfg: &GuardrailsConfig) -> Option<(String, usize)> {
     let matches: Vec<Match> = find_matches(text, cfg, false)
         .into_iter()
         .filter(|m| m.kind.is_pii())
@@ -874,6 +1068,7 @@ fn redact_text(text: &str, cfg: &GuardrailsConfig) -> Option<String> {
     if matches.is_empty() {
         return None;
     }
+    let count = matches.len();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     for m in matches {
@@ -884,7 +1079,7 @@ fn redact_text(text: &str, cfg: &GuardrailsConfig) -> Option<String> {
         cursor = m.end;
     }
     out.push_str(&text[cursor..]);
-    Some(out)
+    Some((out, count))
 }
 
 // ---------------------------------------------------------------------------
@@ -2255,7 +2450,10 @@ mod tests {
         // outbound copy and counts (wave 34 audit H1).
         assert_eq!(stats.email, 2);
         assert_eq!(stats.api_key, 1);
-        assert_eq!(stats.redacted, 3);
+        // Actual replacements: 3 email copies + 1 key, even
+        // though one email copy deduped in the match count
+        // (wave 37 audit).
+        assert_eq!(stats.redacted, 4);
         assert_eq!(stats.outcome(), "redact");
         let rendered = body.to_string();
         assert!(!rendered.contains("jane@company.com"), "{rendered}");
@@ -2395,7 +2593,9 @@ mod tests {
             stats.email, 1,
             "verbatim copy not double-counted: {stats:?}"
         );
-        assert_eq!(stats.redacted, 1);
+        // Both copies were rewritten: redacted counts actual
+        // replacements, not deduplicated matches.
+        assert_eq!(stats.redacted, 2);
         assert_eq!(
             body["tools"][0]["function"]["description"],
             "mail [REDACTED:email]"
@@ -2742,6 +2942,106 @@ mod tests {
             let mut body = body;
             let stats = apply_guardrails(&mut body, &GuardrailsConfig::default());
             assert_eq!(stats.total(), 0, "opaque media {body} -> {stats:?}");
+        }
+    }
+
+    #[test]
+    fn opaque_exemption_is_path_aware_not_shape_only() {
+        // Wave 37 audit: the opaque-media exemption used to
+        // key on shape alone, so `metadata {"type":"base64",
+        // "data":"jane@company.com"}` rode exempt. Only a
+        // recognized content-part position exempts; the same
+        // shapes under metadata, tool definitions, unknown
+        // fields, and side bodies scan and redact.
+        let fake_key = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345_pqr678");
+        let email = "jane.doe@company.co.uk";
+        let media = format!("data:image/png;base64,{email}");
+        let shapes = [
+            json!({"type": "base64", "media_type": "image/png", "data": email}),
+            json!({"type": "redacted_thinking", "data": email}),
+            json!({"type": "thinking", "thinking": "x", "signature": fake_key}),
+            json!({"type": "image_url", "image_url": {"url": media}}),
+            json!({"type": "input_audio",
+                   "input_audio": {"data": email, "format": "wav"}}),
+            json!({"type": "file", "file": {"file_data": media}}),
+            json!({"type": "input_file", "file_data": media}),
+            json!({"type": "input_image", "image_url": media}),
+            json!({"type": "image",
+                   "source": {"type": "base64", "data": email}}),
+            json!({"reasoning_signature": fake_key}),
+            json!({"signature": fake_key}),
+            json!({"file_data": media}),
+            // A whole fake content array / verbatim carrier
+            // nested in a carrier is still a carrier.
+            json!({"content": [{"type": "image_url",
+                                "image_url": {"url": media}}]}),
+            json!({"_vibe_anthropic_blocks": [
+                {"type": "image",
+                 "source": {"type": "base64", "data": email}}]}),
+        ];
+        for shape in &shapes {
+            for carrier in [
+                json!({"model": "m",
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "metadata": shape}),
+                json!({"model": "m",
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "unknown_field": shape}),
+                json!({"model": "m",
+                       "messages": [{"role": "user", "content": "hi"}],
+                       "tools": [{"type": "function", "function": {
+                           "name": "lookup",
+                           "parameters": {"type": "object",
+                                          "properties": {"q": shape}}}}]}),
+            ] {
+                let mut body = carrier.clone();
+                let stats =
+                    apply_guardrails(&mut body, &cfg(PiiAction::Block, InjectionAction::Warn));
+                assert_eq!(stats.pii_total(), 1, "carrier {carrier} -> {stats:?}");
+                assert!(stats.blocked, "carrier {carrier} blocks");
+                let mut body = carrier;
+                let stats =
+                    apply_guardrails(&mut body, &cfg(PiiAction::Redact, InjectionAction::Warn));
+                assert_eq!(stats.redacted, 1, "{body} -> {stats:?}");
+                let rendered = body.to_string();
+                assert!(!rendered.contains(email), "redacted: {rendered}");
+                assert!(!rendered.contains(&fake_key), "redacted: {rendered}");
+            }
+            // Side bodies are generic carriers too.
+            let mut body = json!({"model": "m", "input": "hi", "metadata": shape});
+            let stats =
+                apply_guardrails_side(&mut body, &cfg(PiiAction::Block, InjectionAction::Warn));
+            assert_eq!(stats.pii_total(), 1, "side {shape} -> {stats:?}");
+            assert!(stats.blocked, "side {shape} blocks");
+        }
+
+        // The recognized positions still exempt: canonical
+        // content parts, nested tool_result parts, verbatim
+        // blocks, thinking blocks, message signature.
+        for body in [
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"file_data": media}},
+                {"type": "input_file", "file_data": media},
+                {"type": "input_image", "image_url": media},
+                {"type": "document",
+                 "source": {"type": "base64",
+                            "media_type": "application/pdf",
+                            "data": email}}]}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1",
+                 "content": [{"type": "image",
+                              "source": {"type": "base64",
+                                         "data": email}}]}]}]}),
+            json!({"messages": [{"role": "assistant", "content": "hi",
+                                 "reasoning_signature": fake_key,
+                                 "_vibe_thinking_blocks": [
+                                     {"type": "thinking",
+                                      "thinking": "clean",
+                                      "signature": fake_key}]}]}),
+        ] {
+            let mut body = body;
+            let stats = apply_guardrails(&mut body, &GuardrailsConfig::default());
+            assert_eq!(stats.total(), 0, "recognized position {body} -> {stats:?}");
         }
     }
 

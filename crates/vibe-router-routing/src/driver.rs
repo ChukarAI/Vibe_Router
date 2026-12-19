@@ -503,20 +503,15 @@ impl AffinityPlan {
             // (combo edited, direct request for another
             // model): no usable pin, like a miss.
             Some(_) if !self.prior_in_chain => AffinityOutcome::Miss,
-            Some(_) if self.prior_blocked && !self.prior_contacted_failed => {
-                AffinityOutcome::Blocked
-            }
-            // The pin was contacted and failed, or stood
-            // promoted but the walk ended before it: affinity
-            // acted, and the served-model header / attempt
-            // trail say what happened next.
-            Some(_) => {
-                if self.moved_from.is_some() {
-                    AffinityOutcome::Promoted
-                } else {
-                    AffinityOutcome::Hit
-                }
-            }
+            // Contacted and failed: never a hit/promoted,
+            // however it was positioned (wave 37 audit).
+            Some(_) if self.prior_contacted_failed => AffinityOutcome::Failed,
+            Some(_) if self.prior_blocked => AffinityOutcome::Blocked,
+            // The walk ended before the pin was reached
+            // (attempt cap, deadline, an earlier tier
+            // serving): the pin was not honoured and is
+            // kept, like a blocked pin — never a hit.
+            Some(_) => AffinityOutcome::Blocked,
         }
     }
 
@@ -1598,10 +1593,10 @@ where
         }
 
         // Nothing served: finalize the affinity outcome
-        // (blocked when the pin was merely blocked, miss with
-        // no usable pin, hit/promoted when the pin was
-        // contacted and failed). No pin is recorded on total
-        // failure.
+        // (blocked when the pin was merely blocked or never
+        // reached, miss with no usable pin, failed when the
+        // pin was contacted and failed). No pin is recorded
+        // on total failure.
         affinity_finalize!(None);
         affinity_refresh_blocked!(None);
         // Terminal failover transitions over the distinct

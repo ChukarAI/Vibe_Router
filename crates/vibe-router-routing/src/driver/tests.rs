@@ -3313,10 +3313,13 @@ async fn affinity_contacted_failure_repins_to_server() {
         .await
         .unwrap();
     assert_eq!(routed.provider, "a", "failover after the pin failed");
-    assert_eq!(
-        explain.unwrap().affinity.unwrap().outcome,
-        AffinityOutcome::Promoted
-    );
+    // Wave 37 audit: a contacted-and-failed pin reports
+    // `failed`, never the promoted it used to claim.
+    let affinity = explain.unwrap().affinity.unwrap();
+    assert_eq!(affinity.outcome, AffinityOutcome::Failed);
+    assert_eq!(affinity.promoted_from_index, Some(1));
+    assert_eq!(store.counters().failed, 1);
+    assert_eq!(store.counters().promoted, 0);
     assert_eq!(
         store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
         Some("a/x"),
@@ -3588,9 +3591,11 @@ async fn affinity_no_record_on_client_error_or_total_failure() {
         .await
         .unwrap_err();
     assert_eq!(err.status(), 400);
+    // Contacted and failed (client error): `failed`, and
+    // with nothing served the pin is kept.
     assert_eq!(
         explain.unwrap().affinity.unwrap().outcome,
-        AffinityOutcome::Promoted
+        AffinityOutcome::Failed
     );
     assert_eq!(
         store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),

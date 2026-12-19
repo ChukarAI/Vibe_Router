@@ -156,6 +156,54 @@ async fn token_headers_attach_to_probe_and_registry() {
 }
 
 #[tokio::test]
+async fn token_never_registers_on_a_lan_node() {
+    // Wave 37 audit: a UDP reply is unauthenticated, so the
+    // shared token must not ride to a LAN claim — not on the
+    // probe (loopback-gated in `fetch_node`) and not in the
+    // registration routed requests use. The loopback node
+    // still authenticates.
+    let token_env = "VIBE_LOCAL_TOKEN_LAN_TEST";
+    std::env::set_var(token_env, "node-secret-lan");
+    let registry = Registry::from_config(&AppConfig::minimal());
+    let node = |id: &str, base: &str| DiscoveredNode {
+        provider_id: id.to_string(),
+        base_url: base.to_string(),
+        models: vec![],
+    };
+    let mut tracked = HashSet::new();
+    reconcile(
+        &registry,
+        &[
+            node("vibe-local-192-168-1-50", "http://192.168.1.50:20129"),
+            node("vibe-local", "http://127.0.0.1:20129"),
+        ],
+        &mut tracked,
+        token_env,
+    );
+    let lan = registry
+        .provider("vibe-local-192-168-1-50")
+        .expect("lan registered");
+    assert!(
+        matches!(lan.auth, Auth::None),
+        "LAN node carries no token auth: {:?}",
+        lan.auth
+    );
+    assert!(
+        lan.transport.headers.is_empty(),
+        "LAN node carries no token header: {:?}",
+        lan.transport.headers
+    );
+    let local = registry
+        .provider("vibe-local")
+        .expect("loopback registered");
+    assert!(
+        matches!(local.auth, Auth::Bearer { .. }),
+        "loopback node still authenticates"
+    );
+    std::env::remove_var(token_env);
+}
+
+#[tokio::test]
 async fn reconcile_registers_passthrough_openai_provider() {
     let registry = Registry::from_config(&AppConfig::minimal());
     let node = DiscoveredNode {

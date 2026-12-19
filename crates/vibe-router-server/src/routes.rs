@@ -944,6 +944,7 @@ fn apply_side_guardrails(
     if operation == UpstreamOperation::AudioTranscriptions {
         if let Some(parts) = multipart {
             let mut seen_model = false;
+            let mut seen_file = false;
             for part in parts.iter_mut() {
                 // Classify on the original name/filename: a
                 // redaction below must not reclassify the part.
@@ -951,7 +952,14 @@ fn apply_side_guardrails(
                 if part.name == "model" && part.filename.is_none() {
                     seen_model = true;
                 }
-                let is_file = part.name == "file";
+                // Only the first `file` part is audio bytes;
+                // ingress rejects duplicates outright (wave 37
+                // audit), and a duplicate reaching here scans
+                // like any other text part.
+                let is_file = part.name == "file" && !seen_file;
+                if part.name == "file" {
+                    seen_file = true;
+                }
                 // Name, filename, and content-type ride the
                 // part headers upstream: scan all three.
                 merge_guardrails_stats(
@@ -1156,7 +1164,7 @@ fn inject_affinity_marker(routed_body: &mut Value, marker: &Option<String>) {
 /// Transparency headers for an affinity-active routed
 /// response (with the short `x-vr-` alias, like the other
 /// telemetry headers): what affinity did — `hit`, `promoted`,
-/// `miss`, or `blocked`. Absent when affinity did not
+/// `failed`, `miss`, or `blocked`. Absent when affinity did not
 /// engage, on cache hits (no routing happened), and on
 /// early-committed streams (the outcome is unknown when
 /// headers are sent; the usage row's explanation still
@@ -2957,43 +2965,55 @@ fn side_bad_request(message: String) -> Response {
 /// the fields the router itself relies on (`model`, the primary
 /// input) must be present and bounded, and `stream: true` is
 /// rejected rather than silently ignored (these surfaces do not
-/// stream through the router).
+/// stream through the router). A non-boolean `stream` is
+/// rejected too (wave 37 audit): `"stream": "true"` used to
+/// pass validation and forward a shape neither side agreed on.
 fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<String> {
     if !body.is_object() {
         return Some("request body must be a JSON object".into());
     }
-    if body.get("stream").and_then(Value::as_bool) == Some(true) {
-        return Some(format!(
-            "streaming is not supported on POST /v1/{}",
-            operation.name()
-        ));
+    match body.get("stream") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Some(format!(
+                "streaming is not supported on POST /v1/{}",
+                operation.name()
+            ));
+        }
+        Some(_) => return Some("`stream` must be a boolean".into()),
     }
-    let text_len = |value: &Value| -> Option<usize> {
+    // Recursive (wave 37 audit): a nested array used to count
+    // as its length, so `[[<2M-char string>]]` defeated the
+    // char cap. Strings count chars and numbers count one
+    // (token-id arrays, nested or not) at any depth; any
+    // other element shape rejects. Saturating: the cap check
+    // only needs "over", never an exact overflowed total.
+    fn text_len(value: &Value) -> Option<usize> {
         match value {
             Value::String(s) => Some(s.chars().count()),
+            Value::Number(_) => Some(1),
             Value::Array(items) => {
                 let mut total = 0usize;
                 for item in items {
-                    match item {
-                        Value::String(s) => total += s.chars().count(),
-                        // Token-id arrays (embeddings input) and
-                        // nested token arrays count one per token.
-                        Value::Number(_) => total += 1,
-                        Value::Array(inner) => total += inner.len(),
-                        _ => return None,
-                    }
+                    total = total.saturating_add(text_len(item)?);
                 }
                 Some(total)
             }
             _ => None,
         }
-    };
+    }
     match operation {
         UpstreamOperation::Embeddings | UpstreamOperation::Moderations => {
             let Some(input) = body.get("input") else {
                 return Some("`input` is required".into());
             };
-            match text_len(input) {
+            // Top level is a string or an array (of strings /
+            // token ids); a bare number is not an input.
+            let counted = match input {
+                Value::String(_) | Value::Array(_) => text_len(input),
+                _ => None,
+            };
+            match counted {
                 Some(0) | None => {
                     Some("`input` must be a non-empty string or array of strings".into())
                 }
@@ -3004,13 +3024,17 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             }
         }
         UpstreamOperation::Rerank => {
-            let query_ok = body
+            let Some(query) = body
                 .get("query")
                 .and_then(Value::as_str)
-                .is_some_and(|q| !q.is_empty() && q.chars().count() <= MAX_SIDE_INPUT_CHARS);
-            if !query_ok {
+                .filter(|q| !q.is_empty())
+            else {
                 return Some("`query` is required and must be a non-empty string".into());
-            }
+            };
+            // One coherent cap (wave 37 audit): query +
+            // documents together, like every other side
+            // input — not 1M of query plus 1M of documents.
+            let mut total = query.chars().count();
             let Some(documents) = body.get("documents").and_then(Value::as_array) else {
                 return Some("`documents` is required and must be an array".into());
             };
@@ -3019,7 +3043,6 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             }
             // Documents are strings, or objects carrying `text`
             // (the Cohere shape); either way the text is bounded.
-            let mut total = 0usize;
             for doc in documents {
                 let text = match doc {
                     Value::String(s) => Some(s.as_str()),
@@ -3027,7 +3050,7 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
                     _ => None,
                 };
                 match text {
-                    Some(t) => total += t.chars().count(),
+                    Some(t) => total = total.saturating_add(t.chars().count()),
                     None => {
                         return Some(
                             "each document must be a string or an object with a `text` string"
@@ -3038,7 +3061,7 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             }
             if total > MAX_SIDE_INPUT_CHARS {
                 return Some(format!(
-                    "`documents` exceeds {MAX_SIDE_INPUT_CHARS} characters in total"
+                    "`query` and `documents` exceed {MAX_SIDE_INPUT_CHARS} characters in total"
                 ));
             }
             None
@@ -3480,11 +3503,15 @@ pub async fn audio_transcriptions(
     if requested_model.is_empty() || requested_model.len() > MAX_MODEL_NAME_BYTES {
         return side_bad_request("`model` is required and must be a non-empty string".into());
     }
-    let has_file = parts
-        .iter()
-        .any(|part| part.name == "file" && !part.data.is_empty());
-    if !has_file {
-        return side_bad_request("a non-empty `file` form part is required".into());
+    // Exactly one `file` part (wave 37 audit): a duplicate
+    // used to ride guardrails-exempt as "audio bytes" while
+    // the upstream picked whichever copy it liked — the
+    // unscanned second file was the bypass. Reject at
+    // ingress; the transport encoder drops duplicates as
+    // the second lock.
+    let file_parts: Vec<&MultipartPart> = parts.iter().filter(|part| part.name == "file").collect();
+    if file_parts.len() != 1 || file_parts[0].data.is_empty() {
+        return side_bad_request("exactly one non-empty `file` form part is required".into());
     }
     side_route(
         state,
@@ -5744,6 +5771,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "capacity": affinity.capacity,
             "hits": affinity.hits,
             "promoted": affinity.promoted,
+            "failed": affinity.failed,
             "misses": affinity.misses,
             "blocked": affinity.blocked,
             "records": affinity.records,

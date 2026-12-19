@@ -157,18 +157,27 @@ pub(crate) fn admin_auth_failure(
 /// `Access-Control-Request-Headers`: echoing would bless
 /// headers this server never reads (including future admin
 /// headers) for any allowlisted origin.
-const CORS_ALLOW_HEADERS: &str = "authorization, content-type, x-api-key, \
-    anthropic-version, anthropic-beta, openai-beta, openai-organization, \
-    x-vibe-session, x-vibe-affinity, x-vibe-rtk, x-vibe-caveman, \
-    x-vibe-guardrails, x-vibe-role, x-vibe-retry";
+const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
+    x-api-key, anthropic-version, anthropic-beta, openai-beta, \
+    openai-organization, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
+    x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry";
 
 /// Response headers browser JS may read cross-origin: the
-/// router's own transparency headers plus `Retry-After`.
+/// router's own transparency headers (long names, the short
+/// `x-vr-` aliases, and the guardrails trio) plus
+/// `Retry-After` (wave 37 audit: the aliases and guardrails
+/// headers were set but unreadable cross-origin).
 const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-router-provider, \
     x-vibe-router-served-model, x-vibe-router-failovers, \
     x-vibe-router-latency-ms, x-vibe-router-cache, \
     x-vibe-router-cost-micros, x-vibe-router-affinity, \
-    x-vibe-router-caveman, x-vibe-router-rtk-saved-bytes";
+    x-vibe-router-caveman, x-vibe-router-rtk-saved-bytes, \
+    x-vibe-guardrails-action, x-vibe-guardrails-matches, \
+    x-vibe-guardrails-kinds, x-vr-provider, x-vr-served-model, \
+    x-vr-failovers, x-vr-latency-ms, x-vr-cache, x-vr-cost-micros, \
+    x-vr-affinity, x-vr-caveman, x-vr-rtk-saved-bytes, \
+    x-vr-guardrails-action, x-vr-guardrails-matches, \
+    x-vr-guardrails-kinds";
 
 /// Opt-in CORS for `/v1/*` (`server.cors_allowed_origins`).
 ///
@@ -185,14 +194,27 @@ const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-router-provider, \
 /// preflights without credentials; the actual request still
 /// passes host guard and auth unchanged. A preflight from
 /// any other origin falls through to the ordinary routing
-/// verdict (405), revealing nothing. `Vary: Origin` on every
-/// CORS answer keeps shared caches from serving one origin's
-/// grant to another.
+/// verdict (405), revealing nothing.
+///
+/// Private Network Access (wave 37 audit): a public origin
+/// calling this loopback/LAN server preflights with
+/// `Access-Control-Request-Private-Network: true`, and
+/// Chrome blocks the request without an
+/// `Access-Control-Allow-Private-Network: true` grant. The
+/// grant is issued only on a preflight from an allowlisted
+/// origin that actually sent that request header — never to
+/// an unlisted origin, never unsolicited.
+///
+/// `Vary: Origin` rides every response to a request that
+/// carried an `Origin` while CORS is enabled — grant or no
+/// grant (wave 37 audit) — so a shared cache can never serve
+/// one origin's grant (or refusal) to another.
 pub async fn cors(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let allowed = state.cors_allowed_origins();
     if allowed.is_empty() || surface_of(req.uri().path()) != Surface::OpenAi {
         return next.run(req).await;
     }
+    let origin_present = req.headers().contains_key(header::ORIGIN);
     let origin = req
         .headers()
         .get(header::ORIGIN)
@@ -200,13 +222,22 @@ pub async fn cors(State(state): State<Arc<AppState>>, req: Request, next: Next) 
         .and_then(vibe_router_config::normalize_cors_origin)
         .filter(|origin| allowed.iter().any(|entry| entry == origin));
     let Some(origin) = origin else {
-        return next.run(req).await;
+        let mut resp = next.run(req).await;
+        if origin_present {
+            vary_origin(&mut resp);
+        }
+        return resp;
     };
     let is_preflight = req.method() == Method::OPTIONS
         && req
             .headers()
             .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
     if is_preflight {
+        let private_network_requested = req
+            .headers()
+            .get("access-control-request-private-network")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
         let mut resp = StatusCode::NO_CONTENT.into_response();
         let headers = resp.headers_mut();
         headers.insert(
@@ -225,7 +256,20 @@ pub async fn cors(State(state): State<Arc<AppState>>, req: Request, next: Next) 
             header::ACCESS_CONTROL_MAX_AGE,
             "600".parse().expect("static header"),
         );
-        headers.insert(header::VARY, "Origin".parse().expect("static header"));
+        if private_network_requested {
+            headers.insert(
+                "access-control-allow-private-network",
+                "true".parse().expect("static header"),
+            );
+        }
+        headers.insert(
+            header::VARY,
+            "Origin, Access-Control-Request-Method, \
+             Access-Control-Request-Headers, \
+             Access-Control-Request-Private-Network"
+                .parse()
+                .expect("static header"),
+        );
         return resp;
     }
     let mut resp = next.run(req).await;
@@ -238,7 +282,14 @@ pub async fn cors(State(state): State<Arc<AppState>>, req: Request, next: Next) 
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         CORS_EXPOSE_HEADERS.parse().expect("static header"),
     );
-    // Append to any existing Vary rather than replacing it.
+    vary_origin(&mut resp);
+    resp
+}
+
+/// Append `Origin` to the response `Vary`, preserving any
+/// existing entries.
+fn vary_origin(resp: &mut Response) {
+    let headers = resp.headers_mut();
     match headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
         Some(existing)
             if !existing
@@ -255,7 +306,6 @@ pub async fn cors(State(state): State<Arc<AppState>>, req: Request, next: Next) 
             headers.insert(header::VARY, "Origin".parse().expect("static header"));
         }
     }
-    resp
 }
 
 /// DNS-rebinding guard, mounted over the whole router

@@ -3043,6 +3043,7 @@ fn encode_multipart(parts: &[MultipartPart], model: &str) -> (String, Vec<u8>) {
     let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
     let mut out: Vec<u8> = Vec::new();
     let mut wrote_model = false;
+    let mut wrote_file = false;
     for part in parts {
         if part.name.contains(['\r', '\n']) {
             continue;
@@ -3054,6 +3055,16 @@ fn encode_multipart(parts: &[MultipartPart], model: &str) -> (String, Vec<u8>) {
         // server rejects these, this is the second lock).
         if part.name == "model" && (part.filename.is_some() || wrote_model) {
             continue;
+        }
+        // Only the first `file` part forwards (wave 37 audit):
+        // a duplicate file rode guardrails-exempt as audio
+        // bytes while the upstream chose its copy. Ingress
+        // rejects duplicates; this is the second lock.
+        if part.name == "file" {
+            if wrote_file {
+                continue;
+            }
+            wrote_file = true;
         }
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         let mut disposition = format!(
@@ -3221,6 +3232,9 @@ mod tests {
             part("model", None, "second"),
             part("prompt", Some("p.txt"), "hello"),
             part("file", Some("a.mp3"), "BYTES"),
+            // Wave 37 audit: a duplicate file part must not
+            // forward (it rode guardrails-exempt as audio).
+            part("file", Some("b.mp3"), "SMUGGLED-BYTES"),
         ];
         let (_content_type, bytes) = encode_multipart(&parts, "upstream/model");
         let text = String::from_utf8_lossy(&bytes);
@@ -3230,6 +3244,9 @@ mod tests {
         assert!(!text.contains("second"), "{text}");
         assert_eq!(text.matches("name=\"model\"").count(), 1, "{text}");
         assert!(text.contains("hello"), "{text}");
+        assert!(text.contains("BYTES"), "{text}");
+        assert!(!text.contains("SMUGGLED-BYTES"), "{text}");
+        assert_eq!(text.matches("name=\"file\"").count(), 1, "{text}");
     }
 
     #[tokio::test]

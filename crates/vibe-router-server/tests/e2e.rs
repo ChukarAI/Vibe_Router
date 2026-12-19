@@ -10375,6 +10375,82 @@ async fn side_validation_and_auth_gate_before_upstream() {
 }
 
 #[tokio::test]
+async fn side_validation_nested_arrays_stream_type_and_rerank_cap() {
+    // Wave 37 audit: nested arrays defeated the char cap, a
+    // non-boolean `stream` forwarded, and rerank allowed
+    // 1M query + 1M documents under a 1M cap.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","data":[{"embedding":[0.0]}]}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![
+            capable_provider("emb", &mock.url(), &["embeddings"]),
+            capable_provider("rr", &mock.url(), &["rerank"]),
+        ],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let big = "x".repeat(1_000_001);
+    for (path, body) in [
+        // Nested string arrays count recursively.
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": "emb/m", "input": [[big.clone()]]}),
+        ),
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": "emb/m", "input": [[[big.clone()]]]}),
+        ),
+        // Non-boolean stream rejects on every side surface.
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": "emb/m", "input": "x", "stream": "true"}),
+        ),
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": "emb/m", "input": "x", "stream": 1}),
+        ),
+        (
+            "/v1/rerank",
+            serde_json::json!({"model": "rr/m", "query": "q",
+                               "documents": ["d"], "stream": "false"}),
+        ),
+        // Rerank: query + documents share the one cap
+        // (600k + 600k > 1M, each alone under it).
+        (
+            "/v1/rerank",
+            serde_json::json!({"model": "rr/m",
+                               "query": "q".repeat(600_000),
+                               "documents": ["d".repeat(600_000)]}),
+        ),
+    ] {
+        let resp = client()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{path} {body:.80}");
+    }
+    assert_eq!(mock.request_count(), 0, "nothing reached upstream");
+
+    // Under-cap shapes still pass: nested token arrays and
+    // stream:false are legitimate.
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "emb/m",
+                                  "input": [[1, 2, 3], [4, 5]],
+                                  "stream": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
 async fn side_unusable_upstream_and_malformed_multipart_are_honest() {
     // 2xx without usable payload is a failover verdict (502 at
     // the transport, terminal 503 with no candidate left — the
@@ -10426,6 +10502,25 @@ async fn side_unusable_upstream_and_malformed_multipart_are_honest() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400, "garbage body");
+
+    // Wave 37 audit: exactly one `file` part — a duplicate
+    // rode guardrails-exempt as audio bytes while the
+    // upstream chose its copy.
+    let before = mock.request_count();
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", "multipart/form-data; boundary=abc")
+        .body(
+            "--abc\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+             --abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nBYTES\r\n\
+             --abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.wav\"\r\n\r\nSMUGGLED\r\n\
+             --abc--\r\n",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "duplicate file part rejected");
+    assert_eq!(mock.request_count(), before, "nothing reached upstream");
 }
 
 #[tokio::test]
@@ -12384,9 +12479,38 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         .to_string();
     assert!(allow_headers.contains("authorization"));
     assert!(
+        allow_headers.contains("cache-control"),
+        "cache-control allowed: {allow_headers}"
+    );
+    assert!(
         !allow_headers.contains("x-evil"),
         "no echo: {allow_headers}"
     );
+    // No Private Network Access request, no grant.
+    assert!(resp
+        .headers()
+        .get("access-control-allow-private-network")
+        .is_none());
+
+    // Wave 37 audit: PNA grant only to an allowlisted origin
+    // that sent Access-Control-Request-Private-Network: true.
+    let resp = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/v1/chat/completions"),
+        )
+        .header("Origin", "https://app.example.com")
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Private-Network", "true")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        resp.headers()["access-control-allow-private-network"],
+        "true"
+    );
+    assert!(resp.headers()["vary"].to_str().unwrap().contains("Origin"));
 
     // Actual request from the allowlisted origin carries the grant.
     let resp = c
@@ -12401,8 +12525,35 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         "https://app.example.com"
     );
     assert!(resp.headers()["vary"].to_str().unwrap().contains("Origin"));
+    // Expose list covers the guardrails trio and the x-vr-*
+    // aliases browser JS reads (wave 37 audit).
+    let expose = resp.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    for name in [
+        "x-vibe-guardrails-action",
+        "x-vibe-guardrails-matches",
+        "x-vibe-guardrails-kinds",
+        "x-vr-provider",
+        "x-vr-served-model",
+        "x-vr-failovers",
+        "x-vr-latency-ms",
+        "x-vr-cache",
+        "x-vr-cost-micros",
+        "x-vr-affinity",
+        "x-vr-caveman",
+        "x-vr-rtk-saved-bytes",
+        "x-vr-guardrails-action",
+        "x-vr-guardrails-matches",
+        "x-vr-guardrails-kinds",
+    ] {
+        assert!(expose.contains(name), "expose missing {name}: {expose}");
+    }
 
-    // Other origins get nothing; admin surface never covered.
+    // Other origins get no grant — but Vary: Origin still
+    // rides, so caches cannot replay a grant across origins.
+    // Admin surface never covered.
     let resp = c
         .get(format!("{base}/v1/models"))
         .header("Origin", "https://evil.example")
@@ -12410,6 +12561,10 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         .await
         .unwrap();
     assert!(resp.headers().get("access-control-allow-origin").is_none());
+    assert!(
+        resp.headers()["vary"].to_str().unwrap().contains("Origin"),
+        "Vary: Origin even without a grant"
+    );
     let resp = c
         .get(format!("{base}/api/status"))
         .header("Origin", "https://app.example.com")
@@ -12424,8 +12579,20 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         )
         .header("Origin", "https://evil.example")
         .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Private-Network", "true")
         .send()
         .await
         .unwrap();
     assert_ne!(resp.status(), 204, "foreign preflight not granted");
+    assert!(resp.headers().get("access-control-allow-origin").is_none());
+    assert!(
+        resp.headers()
+            .get("access-control-allow-private-network")
+            .is_none(),
+        "PNA grant never to an unlisted origin"
+    );
+    assert!(
+        resp.headers()["vary"].to_str().unwrap().contains("Origin"),
+        "Vary: Origin on the refused preflight too"
+    );
 }

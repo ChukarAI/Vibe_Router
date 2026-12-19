@@ -53,7 +53,9 @@ auto_discover_proxies = false
 # HTTP 127.0.0.1:20129, registering responding nodes as passthrough
 # OpenAI providers. Built-in default is true; disabled here so the
 # example config never probes the network. Set VIBE_LOCAL_TOKEN in the
-# environment to authenticate against secured nodes.
+# environment to authenticate against the secured loopback node; the
+# token is never sent to UDP-discovered LAN nodes (unauthenticated
+# replies), which register without auth on the trusted-LAN boundary.
 auto_discover_local = false
 # Remote model catalog (Vibe_Radar docs/catalog.json). Accepts legacy
 # providers + daily_free_chain, native provider_models + keyless_endpoints,

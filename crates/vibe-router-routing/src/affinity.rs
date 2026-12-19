@@ -60,12 +60,16 @@ impl AffinitySource {
 /// What affinity did on one request, as a stable code for the
 /// response header and the route explanation.
 ///
-/// * `Hit` — a prior pin existed and already stood at the
-///   front of its capability tier (or served after a wait).
+/// * `Hit` — a prior pin existed, already stood at the
+///   front of its capability tier (or served after a wait),
+///   and served.
 /// * `Promoted` — a prior pin was moved to the front of its
-///   capability tier. The pinned candidate may still have
-///   failed on contact; the served-model header says who
-///   actually served.
+///   capability tier and served.
+/// * `Failed` — a prior pin was contacted and failed this
+///   request (wave 37 audit: this used to report hit/
+///   promoted, inflating the warm-cache success rate). The
+///   pin is overwritten by whoever served, if anyone; the
+///   served-model header says who that was.
 /// * `Miss` — no usable prior pin (none recorded, expired, or
 ///   the pinned model is no longer in the chain).
 /// * `Blocked` — a prior pin exists in the chain but could
@@ -78,6 +82,7 @@ impl AffinitySource {
 pub enum AffinityOutcome {
     Hit,
     Promoted,
+    Failed,
     Miss,
     Blocked,
 }
@@ -87,6 +92,7 @@ impl AffinityOutcome {
         match self {
             Self::Hit => "hit",
             Self::Promoted => "promoted",
+            Self::Failed => "failed",
             Self::Miss => "miss",
             Self::Blocked => "blocked",
         }
@@ -117,6 +123,7 @@ pub struct AffinityCounters {
     pub capacity: usize,
     pub hits: u64,
     pub promoted: u64,
+    pub failed: u64,
     pub misses: u64,
     pub blocked: u64,
     /// Pins written (first record or overwrite/refresh).
@@ -171,6 +178,7 @@ struct Inner {
     next_seq: u64,
     hits: u64,
     promoted: u64,
+    failed: u64,
     misses: u64,
     blocked: u64,
     records: u64,
@@ -253,6 +261,7 @@ impl AffinityStore {
                 next_seq: 0,
                 hits: 0,
                 promoted: 0,
+                failed: 0,
                 misses: 0,
                 blocked: 0,
                 records: 0,
@@ -365,6 +374,7 @@ impl AffinityStore {
         let counter = match outcome {
             AffinityOutcome::Hit => &mut inner.hits,
             AffinityOutcome::Promoted => &mut inner.promoted,
+            AffinityOutcome::Failed => &mut inner.failed,
             AffinityOutcome::Miss => &mut inner.misses,
             AffinityOutcome::Blocked => &mut inner.blocked,
         };
@@ -378,6 +388,7 @@ impl AffinityStore {
             capacity: inner.capacity,
             hits: inner.hits,
             promoted: inner.promoted,
+            failed: inner.failed,
             misses: inner.misses,
             blocked: inner.blocked,
             records: inner.records,
@@ -576,15 +587,17 @@ mod tests {
         store.note_outcome(AffinityOutcome::Promoted);
         store.note_outcome(AffinityOutcome::Miss);
         store.note_outcome(AffinityOutcome::Blocked);
+        store.note_outcome(AffinityOutcome::Failed);
         let counters = store.counters();
         assert_eq!(
             (
                 counters.hits,
                 counters.promoted,
                 counters.misses,
-                counters.blocked
+                counters.blocked,
+                counters.failed
             ),
-            (1, 1, 1, 1)
+            (1, 1, 1, 1, 1)
         );
         let debug = format!("{store:?}");
         assert!(!debug.contains("secret-model"), "{debug}");

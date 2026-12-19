@@ -274,10 +274,11 @@ async fn render(state: &Arc<AppState>) -> String {
     let affinity = state.affinity.counters();
     enc.counter(
         "vibe_router_affinity_outcomes_total",
-        "Chat requests where session affinity engaged, by outcome          (hit/promoted/miss/blocked) since process start. Aggregate          only: no session identity or pinned model is ever labelled.",
+        "Chat requests where session affinity engaged, by outcome          (hit/promoted/failed/miss/blocked) since process start. Aggregate          only: no session identity or pinned model is ever labelled.",
         &[
             (&[("outcome", "hit")], affinity.hits),
             (&[("outcome", "promoted")], affinity.promoted),
+            (&[("outcome", "failed")], affinity.failed),
             (&[("outcome", "miss")], affinity.misses),
             (&[("outcome", "blocked")], affinity.blocked),
         ],
