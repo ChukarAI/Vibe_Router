@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- **Terminal-error fidelity, dropped-fields signalling,
+  docs/intro** (wave 46 batches B–C). An exhausted failover
+  chain now surfaces the most meaningful upstream refusal
+  (429 > auth > billing > timeout > explicit candidate-scoped
+  4xx), never masked by a later empty/generic fallback, and
+  an upstream-stated `Retry-After` is preserved as stated.
+  Successes toward native Anthropic/Gemini/Ollama candidates
+  name unexpressible dropped top-level fields in
+  `x-vibe-dropped-fields` (names only, capped at 16; absent
+  on early-committed streams, cache hits, routed errors).
+  A client `models[]` fallback list is not interpreted yet
+  (design in `docs/design/models-fallback-list.md`).
+  Numbers: binary 12,881,528 bytes, 1735 tests (1734 pass /
+  1 sandbox UDP fail), 46 waves, sampler 1500 live samples
+  (mean RSS 13.81 MiB, assignment 200 on 1500/1500).
+
 - **Audit fixes** (wave 46 batch A). `count_tokens` now
   honours the provider preference (selection after the
   data-policy gate; unknown slugs and unsupported
