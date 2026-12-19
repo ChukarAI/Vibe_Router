@@ -6,6 +6,64 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 52 numbers + exact-cache honesty** (batch C).
+  The prompt cache was audited against exact-match
+  honesty criteria and found already correct in
+  mechanism (whole-body key, HIT/MISS header, weak-200
+  and fallback-served answers never stored, purge on
+  identity change, `Cache-Control: no-cache`/`no-store`
+  bypass): no new cache feature. The semantics are now
+  stated plainly in the README and pinned by test —
+  exact repeats replay verbatim including
+  `temperature > 0` and tool-call answers, and the cache
+  is shared across client keys/roles (partition before
+  multi-tenancy). README/ARCHITECTURE and the
+  introduction brief/demo script sync to wave 52.
+  Numbers (wave 52, batches A–C): binary 13,054,552
+  bytes (13.05 MB / 12.45 MiB), 1830 tests (1829 pass /
+  1 sandbox UDP fail), 52 waves, sampler 1787
+  assignment-200 one-minute samples (mean RSS
+  13.82 MiB, median 13.48 MiB, range 7.6–20.6 MiB,
+  2026-12-18T15:05Z–2026-12-19T23:01Z; 2
+  redeploy-moment 000 rows, 15 pid-0 rows), live
+  catalog 55 entries / tier 17 / latency 38
+  (feed-dependent).
+
+- **Dashboard combo strategy picker** (wave 52 batch B).
+  The combo list badges each declared combo's strategy
+  (`round-robin ×N` or `fallback`, English/Persian);
+  Edit populates name/description/models/strategy/sticky
+  — file combos included, with a shadows-file warning —
+  and the editor gains a fallback/round-robin select
+  with the sticky-batch number disabled under fallback.
+  Saving sends the strategy explicitly (fallback sends
+  nulls, clearing any stored round-robin). The usage
+  log names each row's operation and, for round-robin
+  serves, its combo strategy (`route.combo_strategy`/
+  `sticky_limit` now pass through `/api/usage/recent`);
+  `vibe-router combos` gains a STRATEGY column.
+  Portrait 390px QA in both languages.
+
+- **Wave 52 audit fixes** (batch A). Rerank
+  `meta.billed_units` is authoritative when present: a
+  search-units bill (search-only, or zero tokens beside
+  a search unit) stays unpriced even when `meta.tokens`
+  states counts. Runtime-combo preserve-on-omit falls
+  back to the effective file combo being shadowed, and
+  an explicit fallback/null strategy drops a
+  merely-preserved sticky batch instead of 400ing
+  (explicit fallback + explicit sticky stays loud).
+  Side-operation usage derives a missing side from
+  `total_tokens` by saturating subtraction (total alone
+  stays prompt-side; chat unchanged). Duplicate stored
+  round-robin members dedupe order-preserving for
+  rotation. The identity fingerprint includes combo
+  strategy + sticky batch. Cache hits on a round-robin
+  combo carry `x-vibe-router-combo-strategy` like a
+  routed serve, and deleting a runtime combo drops its
+  rotation cursor. Side operations share the chat
+  rotation cursor (documented).
+
 - **Wave 51 numbers + round-robin demo/intro sync**
   (batch C). The zero-key demo gains a third mock upstream
   (healthy `mock-peer`, `VIBE_DEMO_PEER_PORT`) and a

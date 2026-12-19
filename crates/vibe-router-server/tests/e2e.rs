@@ -15720,3 +15720,78 @@ async fn cache_hit_on_round_robin_combo_carries_strategy_header() {
     }
     assert_eq!(cache_headers, ["MISS", "HIT"]);
 }
+
+#[tokio::test]
+async fn exact_cache_semantics_are_pinned() {
+    // Wave 52 cache honesty audit: the prompt cache is an
+    // exact-match cache by design. This pins the stated
+    // semantics instead of changing them silently:
+    //  - HIT/MISS is stated on every routed answer
+    //    (`x-vibe-router-cache` + alias);
+    //  - a temperature > 0 request replays on an exact
+    //    repeat (temperature keys the entry; sampling
+    //    variation is the caller's to force with
+    //    `Cache-Control: no-cache` or by disabling the
+    //    cache — absent temperature is also a sampling
+    //    default upstream, so replay cannot key on it);
+    //  - a tool-call answer replays on an exact repeat
+    //    (identical body = identical agent state; a retry
+    //    gets the same call, never a second upstream
+    //    generation);
+    //  - `Cache-Control: no-cache` bypasses the replay.
+    // The cache is shared across client keys/roles: keys
+    // are anonymous slots in a single-operator deployment,
+    // and the key carries no caller identity (documented
+    // in README; partition before multi-tenancy).
+    let tool_body = r#"{"id":"c2","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"x\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":4}}"#;
+    let mock = MockUpstream::json(200, "OK", tool_body).await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "look it up"}],
+        "temperature": 0.9,
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    });
+    let mut cache_headers = Vec::new();
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("x-vr-cache").unwrap(),
+            resp.headers().get("x-vibe-router-cache").unwrap(),
+            "alias states the same verdict"
+        );
+        cache_headers.push(
+            resp.headers()
+                .get("x-vibe-router-cache")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            v["choices"][0]["message"]["tool_calls"][0]["id"], "call_1",
+            "tool-call answer replays verbatim: {v}"
+        );
+    }
+    assert_eq!(cache_headers, ["MISS", "HIT"]);
+    assert_eq!(mock.request_count(), 1, "exact repeat never re-generates");
+    // no-cache forces a fresh generation.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("cache-control", "no-cache")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vibe-router-cache").unwrap(), "MISS");
+    assert_eq!(mock.request_count(), 2);
+}
