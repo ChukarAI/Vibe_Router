@@ -17,6 +17,7 @@
   </div>
   <nav>
     <button class="tab active" data-page="status">Status</button>
+    <button class="tab" data-page="connect">Connect</button>
     <button class="tab" data-page="assignment">Roles</button>
     <button class="tab" data-page="providers">Providers</button>
     <button class="tab" data-page="combos">Combos</button>
@@ -163,6 +164,21 @@
   </section>
 
   <!-- ROLES / ASSIGNMENT PAGE -->
+  <!-- CONNECT PAGE -->
+  <section id="page-connect" class="page" hidden>
+    <div class="section-head">
+      <h2>Connect a Tool</h2>
+      <button class="btn-refresh" id="btn-refresh-connect" title="Refresh snippets">⟳ Refresh</button>
+    </div>
+    <p class="section-desc">
+      Ready-to-paste connection snippets for this Router, rendered by the server
+      (same text as <code>vibe-router env &lt;tool&gt;</code>). Keys are referenced
+      by environment-variable name or placeholder — a literal key is never shown.
+    </p>
+    <p class="muted" id="connect-note" hidden></p>
+    <div id="connect-list" class="connect-list"></div>
+  </section>
+
   <section id="page-assignment" class="page" hidden>
     <div class="section-head">
       <h2>Vibe Assembly Role Assignments</h2>

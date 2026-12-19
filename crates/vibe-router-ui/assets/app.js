@@ -160,6 +160,7 @@ function showPage(name) {
   document.querySelectorAll(".page").forEach((p) => {
     p.hidden = p.id !== "page-" + name;
   });
+  if (name === "connect") loadConnect();
   if (name === "assignment") loadAssignment();
   if (name === "providers") loadProviders();
   if (name === "combos") loadCombos();
@@ -1454,6 +1455,55 @@ $("btn-run-test")?.addEventListener("click", async () => {
   }
 });
 
+// ---------------------------------------------------------------- CONNECT
+
+// Tool order matches the server renderer's presentation order.
+const CONNECT_TOOLS = ["claude-code", "codex", "cursor", "cline", "opencode", "openai"];
+
+async function loadConnect() {
+  const list = $("connect-list");
+  const note = $("connect-note");
+  try {
+    const data = await api("/api/connect");
+    list.replaceChildren();
+    note.hidden = true;
+    for (const id of CONNECT_TOOLS) {
+      const tool = data.tools?.[id];
+      if (!tool) continue;
+      const card = el("div", "connect-card");
+      const head = el("div", "connect-head");
+      head.appendChild(el("h3", null, tool.title || id));
+      const copyBtn = el("button", "btn-primary font-xs", "Copy");
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(tool.snippet);
+          copyBtn.textContent = "✓ Copied";
+        } catch {
+          copyBtn.textContent = "Copy failed — select manually";
+        }
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 2500);
+      });
+      head.appendChild(copyBtn);
+      card.appendChild(head);
+      for (const warning of tool.warnings || []) {
+        card.appendChild(el("p", "connect-warning", "⚠ " + warning));
+      }
+      // Snippet text is server-rendered but still inserted with
+      // textContent only, like every dynamic value here.
+      card.appendChild(el("pre", "connect-snippet mono", tool.snippet));
+      list.appendChild(card);
+    }
+    if (list.childElementCount === 0) {
+      note.hidden = false;
+      note.textContent = "No snippets returned by the server.";
+    }
+  } catch (e) {
+    list.replaceChildren();
+    note.hidden = false;
+    note.textContent = `Could not load connection snippets: ${e.message}`;
+  }
+}
+
 // ---------------------------------------------------------------- USAGE LOG
 
 async function loadUsage() {
@@ -1517,4 +1567,5 @@ initTheme();
 initKeyUI();
 loadStatus();
 $("btn-refresh-status")?.addEventListener("click", loadStatus);
+$("btn-refresh-connect")?.addEventListener("click", loadConnect);
 setInterval(loadStatus, 5000);

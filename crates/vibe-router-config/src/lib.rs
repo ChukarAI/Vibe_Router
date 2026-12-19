@@ -10,16 +10,17 @@
 #![forbid(unsafe_code)]
 
 mod classify;
+pub mod connect;
 mod error;
 pub mod schema;
 
 pub use classify::ConfigClassifier;
 pub use error::{ConfigError, ConfigResult};
 pub use schema::{
-    valid_header_name, valid_header_value, AuthConfig, AuthScheme, CacheConfig, ComboConfig,
-    ErrorRule, ErrorRuleMatch, LimitsConfig, ModelConfig, ProviderConfig, RateLimitConfig,
-    RateLimitScope, RetryConfig, RetryEntry, RoleConfig, RolesConfig, RouterConfig, ServerConfig,
-    StorageConfig, StrategyConfig, WireFormatSerde,
+    valid_header_name, valid_header_value, AuthConfig, AuthScheme, CacheConfig, CavemanConfig,
+    CavemanLevel, ComboConfig, ErrorRule, ErrorRuleMatch, LimitsConfig, ModelConfig,
+    ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry, RoleConfig,
+    RolesConfig, RouterConfig, ServerConfig, StorageConfig, StrategyConfig, WireFormatSerde,
 };
 
 /// A fully loaded, validated configuration plus the secret environment.
@@ -36,6 +37,7 @@ pub struct AppConfig {
     pub limits: LimitsConfig,
     pub strategy: StrategyConfig,
     pub cache: CacheConfig,
+    pub caveman: CavemanConfig,
     pub providers: Vec<ProviderConfig>,
     pub combos: Vec<ComboConfig>,
     pub roles: Option<RolesConfig>,
@@ -55,6 +57,7 @@ impl AppConfig {
             limits: router.limits.clone(),
             strategy: router.strategy.clone(),
             cache: router.cache.clone(),
+            caveman: router.caveman.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
             roles: router.roles.clone(),
@@ -72,6 +75,7 @@ impl AppConfig {
             limits: router.limits.clone(),
             strategy: router.strategy.clone(),
             cache: router.cache.clone(),
+            caveman: router.caveman.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
             roles: router.roles.clone(),
@@ -89,6 +93,7 @@ impl AppConfig {
             limits: LimitsConfig::default(),
             strategy: StrategyConfig::default(),
             cache: CacheConfig::default(),
+            caveman: CavemanConfig::default(),
             providers: Vec::new(),
             combos: Vec::new(),
             roles: None,
@@ -150,6 +155,7 @@ impl std::fmt::Debug for AppConfig {
             .field("limits", &self.limits)
             .field("strategy", &self.strategy)
             .field("cache", &self.cache)
+            .field("caveman", &self.caveman)
             .field("providers", &self.providers)
             .field("combos", &self.combos)
             .field("roles", &self.roles)

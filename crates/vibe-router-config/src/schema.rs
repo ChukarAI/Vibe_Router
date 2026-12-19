@@ -40,6 +40,9 @@ pub struct RouterConfig {
     /// In-memory prompt & response LRU cache.
     #[serde(default)]
     pub cache: CacheConfig,
+    /// Caveman mode: an opt-in terse-style system directive.
+    #[serde(default)]
+    pub caveman: CavemanConfig,
     /// When true, custom `error_rules` fully replace the built-in defaults.
     /// When false (default), custom rules are merged ahead of the defaults so
     /// the baseline classification still applies to anything not overridden.
@@ -61,6 +64,7 @@ impl Default for RouterConfig {
             error_rules: default_error_rules(),
             roles: None,
             cache: CacheConfig::default(),
+            caveman: CavemanConfig::default(),
             replace_default_error_rules: false,
         }
     }
@@ -122,6 +126,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("error_rules", &self.error_rules)
             .field("roles", &self.roles)
             .field("cache", &self.cache)
+            .field("caveman", &self.caveman)
             .field(
                 "replace_default_error_rules",
                 &self.replace_default_error_rules,
@@ -868,6 +873,29 @@ impl RouterConfig {
                 "cache.ttl_seconds must be > 0 (set cache.enabled = false to disable the cache)",
             ));
         }
+        // Caveman prompt override: it is appended verbatim to the
+        // system prompt of every affected request, so it is capped
+        // and control characters (which could smuggle terminal
+        // escapes into logs that echo prompts, or break the
+        // directive's own framing) are refused at load. An
+        // empty/whitespace override is a typo, not a directive.
+        if let Some(prompt) = &self.caveman.prompt {
+            if prompt.trim().is_empty() {
+                return Err(ConfigError::invalid(
+                    "caveman.prompt must not be empty (omit it for the built-in directive)",
+                ));
+            }
+            if prompt.len() > CAVEMAN_PROMPT_MAX_BYTES {
+                return Err(ConfigError::invalid(format!(
+                    "caveman.prompt exceeds {CAVEMAN_PROMPT_MAX_BYTES} bytes"
+                )));
+            }
+            if prompt.chars().any(char::is_control) {
+                return Err(ConfigError::invalid(
+                    "caveman.prompt must not contain control characters",
+                ));
+            }
+        }
         // A catalog URL typo otherwise fails every sync forever
         // with a fetch error instead of failing config load.
         if let Some(url) = &self.server.remote_catalog_url {
@@ -1555,6 +1583,101 @@ impl Default for CacheConfig {
             ttl_seconds: default_cache_ttl_secs(),
             stream_cache: false,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Caveman: opt-in terse-style system directive
+// ---------------------------------------------------------------------------
+
+/// Cap on a `caveman.prompt` override, in bytes. The directive is
+/// appended to the system prompt, so an unbounded override would
+/// tax every request; 2 KiB is far beyond a style instruction.
+pub const CAVEMAN_PROMPT_MAX_BYTES: usize = 2048;
+
+/// How terse Caveman mode asks the model to be. Serialized as
+/// `light` / `medium` / `full`; an unknown level is a config parse
+/// error, never a silent default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CavemanLevel {
+    Light,
+    #[default]
+    Medium,
+    Full,
+}
+
+impl CavemanLevel {
+    /// Wire/log spelling (`light` / `medium` / `full`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CavemanLevel::Light => "light",
+            CavemanLevel::Medium => "medium",
+            CavemanLevel::Full => "full",
+        }
+    }
+
+    /// Parse a level spelling (the `x-vibe-caveman` header values
+    /// `light` / `medium` / `full`; `off` is handled by the
+    /// caller). Case-insensitive, surrounding whitespace ignored.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(CavemanLevel::Light),
+            "medium" => Some(CavemanLevel::Medium),
+            "full" => Some(CavemanLevel::Full),
+            _ => None,
+        }
+    }
+}
+
+/// `[caveman]` — append a terse-style directive to the system
+/// prompt. Off by default; a per-request `x-vibe-caveman` header
+/// (`off|light|medium|full`) overrides this section either way.
+/// No token-savings figure is claimed anywhere: the directive asks
+/// for terse prose, and whether a given model complies (and what
+/// that does to output length) is the model's behaviour, not a
+/// measured Router property.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CavemanConfig {
+    /// Master switch for requests without an `x-vibe-caveman`
+    /// header. Default `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Directive strength when enabled. Default `medium`.
+    #[serde(default)]
+    pub level: CavemanLevel,
+    /// Optional directive override, replacing the built-in text
+    /// for every level. Capped at [`CAVEMAN_PROMPT_MAX_BYTES`]
+    /// bytes, no control characters (validated at load).
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+impl CavemanConfig {
+    /// The directive text to append at `level`: the operator
+    /// override when set, else the built-in for the level. Every
+    /// built-in carries the same guardrails — code, JSON, tool
+    /// arguments, errors, and numbers stay exact; only prose gets
+    /// terse.
+    pub fn directive(&self, level: CavemanLevel) -> String {
+        if let Some(prompt) = &self.prompt {
+            return prompt.trim().to_string();
+        }
+        let style = match level {
+            CavemanLevel::Light => {
+                "Answer tersely: cut filler, hedging, and repetition; prefer                  short sentences, and fragments where clarity allows. Lead                  with the answer."
+            }
+            CavemanLevel::Medium => {
+                "Answer in a terse, telegraphic style: drop articles, filler,                  and pleasantries; use fragments and short lines. Lead with                  the answer."
+            }
+            CavemanLevel::Full => {
+                "Answer in maximally terse caveman style: fragments only, no                  articles, no filler, no pleasantries, minimal words per                  line. Lead with the answer."
+            }
+        };
+        format!(
+            "{style} Keep code, JSON, tool arguments, error messages, file              paths, commands, and numbers exact and complete; never              abbreviate or alter them. Do not drop required detail,              warnings, or caveats that affect correctness or safety."
+        )
     }
 }
 
@@ -2654,6 +2777,58 @@ id = "gpt-x"
         );
         let err = RouterConfig::parse_str(&toml).expect_err("must reject");
         assert!(err.to_string().contains("duplicate combo name"), "{err}");
+    }
+
+    #[test]
+    fn caveman_config_defaults_parse_and_directive() {
+        // Absent section: off, medium, no override.
+        let cfg = RouterConfig::parse_str("").unwrap();
+        assert!(!cfg.caveman.enabled);
+        assert_eq!(cfg.caveman.level, CavemanLevel::Medium);
+        assert!(cfg.caveman.prompt.is_none());
+        // Explicit section.
+        let cfg = RouterConfig::parse_str("[caveman]\nenabled = true\nlevel = \"full\"\n").unwrap();
+        assert!(cfg.caveman.enabled);
+        assert_eq!(cfg.caveman.level, CavemanLevel::Full);
+        // Built-in directives carry the exactness guardrails at
+        // every level and make no savings claim.
+        for level in [
+            CavemanLevel::Light,
+            CavemanLevel::Medium,
+            CavemanLevel::Full,
+        ] {
+            let d = cfg.caveman.directive(level);
+            assert!(d.contains("code, JSON, tool arguments"), "{d}");
+            assert!(d.contains("numbers exact"), "{d}");
+            assert!(!d.contains('%'), "no savings claim: {d}");
+        }
+        // Override replaces the built-in at every level.
+        let cfg =
+            RouterConfig::parse_str("[caveman]\nenabled = true\nprompt = \"Be brief.\"\n").unwrap();
+        assert_eq!(cfg.caveman.directive(CavemanLevel::Light), "Be brief.");
+        assert_eq!(cfg.caveman.directive(CavemanLevel::Full), "Be brief.");
+    }
+
+    #[test]
+    fn caveman_invalid_level_and_prompt_are_rejected() {
+        // Unknown level: parse error, never a silent default.
+        let err = RouterConfig::parse_str("[caveman]\nlevel = \"extreme\"\n")
+            .expect_err("unknown level must reject");
+        assert!(err.to_string().contains("extreme"), "{err}");
+        // Empty / control-char / over-cap overrides reject by field.
+        for toml in [
+            "[caveman]\nprompt = \"  \"\n".to_string(),
+            "[caveman]\nprompt = \"bad\\u0007bell\"\n".to_string(),
+            format!(
+                "[caveman]\nprompt = \"{}\"\n",
+                "x".repeat(CAVEMAN_PROMPT_MAX_BYTES + 1)
+            ),
+        ] {
+            let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+            assert!(err.to_string().contains("caveman.prompt"), "{err}");
+        }
+        // Unknown key in the section rejects (deny_unknown_fields).
+        assert!(RouterConfig::parse_str("[caveman]\nsavings = 65\n").is_err());
     }
 
     #[test]

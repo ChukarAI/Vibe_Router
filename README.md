@@ -276,8 +276,10 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with a periodic atomic flush back to disk (temp snapshot fsynced, then renamed over the database), providing zero flash wear on USB drives. Run only one portable process per database file: if the file changes under a running portable process (a second portable process, or a direct CLI write while it runs), its next flush refuses to overwrite that state instead of clobbering it — stop the other process and restart portable mode to re-hydrate.
   - **Drive-Letter Independence**: Normalizes paths with `{{PORTABLE_ROOT}}` so changing USB drive letters on Windows never breaks the configuration.
 - **Universal Client Compatibility**:
-  - **OpenAI Compatible**: OpenAI-compatible endpoint for the OpenAI SDK and tools that speak the OpenAI chat API (Cursor, Cline, OpenCode, local agents) at `http://localhost:20128/v1`.
+  - **OpenAI Compatible**: OpenAI-compatible endpoint for the OpenAI SDK and tools that speak the OpenAI chat API (Cline, OpenCode, local agents) at `http://localhost:20128/v1`. Cursor is the exception: it proxies custom-endpoint requests through Cursor's own servers, so it cannot reach a loopback/LAN/plain-HTTP Router — it needs the Router exposed over public HTTPS (see Integration Guides).
   - **Claude Code (`/v1/messages`)**: Native Anthropic protocol adapter supporting both JSON completions and real-time SSE streaming. Run `vibe-router env claude-code` to connect Claude CLI in seconds.
+  - **Tool Connection Snippets**: `vibe-router env <tool>` (`claude-code`, `codex`, `cursor`, `cline`, `opencode`, `openai`) and the dashboard Connect tab (`GET /api/connect`, admin-guarded) render the same server-side snippet for your endpoint, key reference, and first combo/model. Keys are referenced by `$ENV_NAME` or placeholder — a literal configured key (and never the admin key) is never printed. Codex is explicitly blocked: it needs the OpenAI Responses API (`/v1/responses`), which the Router does not expose yet, and its snippet says so instead of claiming to work.
+  - **Caveman Mode (opt-in)**: `[caveman] enabled = true` with `level = "light" | "medium" | "full"` appends a terse-style directive to the system prompt on both surfaces (before the cache key, so caveman and plain answers never share a cache entry); a per-request `x-vibe-caveman: off|light|medium|full` header overrides the config either way, and an invalid value is a 400. Applied responses carry `x-vibe-router-caveman: <level>` (plus `x-vr-caveman` alias) on success, stream, and cache hit; `GET /api/status` reports `caveman.{enabled,level}`; hot reload applies live. The directive keeps code, JSON, tool arguments, errors, and numbers exact — and no token-savings figure is claimed anywhere: compliance is the model's behaviour, not a measured Router property.
 - **Native `Vibe-Link` Synergy Protocol (with Vibe Assembly)**:
   - Telemetry response headers: `X-Vibe-Router-Cost-Micros`, `X-Vibe-Router-Latency-Ms`, `X-Vibe-Router-Cache`, and `X-Vibe-Router-Provider`, each also sent under a short alias (`x-vr-cost-micros`, `x-vr-latency-ms`, `x-vr-cache`, `x-vr-provider`) with the same value.
   - Inbound role tracking (`X-Vibe-Role: boss | code | debug | judge | chat | hermes`) with per-role token & spend accounting.
@@ -368,6 +370,54 @@ already knows your port, auth, and combo name:
 claude
 ```
 
+The same snippets are on the dashboard's **Connect** tab
+(server-rendered by `GET /api/connect`). Every `env` command
+knows your port, auth mode, and first combo/model; keys print as
+a `$ENV_NAME` reference or a `<your-configured-api-key>`
+placeholder, never literally.
+
+### Cline
+
+```bash
+./target/release/vibe-router env cline
+# Settings -> API Provider -> "OpenAI Compatible", then paste the
+# printed Base URL / API Key / Model ID fields. Cline runs
+# locally, so a loopback Router endpoint works.
+```
+
+### OpenCode
+
+```bash
+./target/release/vibe-router env opencode
+# merge the printed provider block into opencode.jsonc (v2 shape;
+# a labelled v1 fallback is included for older installs), then
+# select the model as vibe-router/<model>.
+```
+
+### Cursor
+
+```bash
+./target/release/vibe-router env cursor
+```
+
+Cursor sends custom-endpoint requests **through Cursor's own
+servers**, so it cannot reach `localhost`, a LAN address, or a
+plain-HTTP endpoint. Expose the Router over **public HTTPS with
+a real API key** first, then follow the printed GUI steps
+(Settings -> Models -> Override OpenAI Base URL, paste the key,
+add the model name explicitly). Pointing Cursor at
+`http://localhost:20128/v1` will not work, however the Router is
+configured.
+
+### Codex — blocked
+
+Codex speaks the OpenAI **Responses API** (`/v1/responses`),
+which Vibe Router does not expose yet (it serves
+`/v1/chat/completions` and `/v1/messages`). `vibe-router env
+codex` prints the `config.toml` provider shape for when that
+endpoint exists, with an explicit blocked warning — it does not
+work today.
+
 ### OpenAI SDK
 
 ```python
@@ -403,6 +453,41 @@ To connect Vibe Router as an MCP tool server for Claude Desktop, Cursor, or Herm
   }
 }
 ```
+
+---
+
+## Caveman Mode
+
+Opt-in terse answers. Enable in config (hot-reloadable) or per
+request:
+
+```toml
+[caveman]
+enabled = true
+level = "medium"   # light | medium | full
+# prompt = "..."   # optional directive override (<= 2048 bytes)
+```
+
+```bash
+curl http://localhost:20128/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'x-vibe-caveman: full' \
+  -d '{"model":"smart-fallback","messages":[{"role":"user","content":"Explain TCP."}]}'
+```
+
+The directive is appended to the last leading system/developer
+message (inserted when there is none; Anthropic verbatim system
+blocks get it too), before the cache key — caveman and plain
+answers cache separately. User/tool messages, tool definitions,
+and `response_format` are never touched, and the built-in
+directives keep code, JSON, tool arguments, error messages, and
+numbers exact. `x-vibe-caveman: off` disables it for one request
+even when the config enables it; an invalid value is a 400 on
+both surfaces. Responses that applied it carry
+`x-vibe-router-caveman: <level>` (alias `x-vr-caveman`), and
+`GET /api/status` reports `caveman.{enabled,level}`. No
+token-savings percentage is claimed: how terse the output gets
+is the model's compliance, not a measured Router property.
 
 ---
 

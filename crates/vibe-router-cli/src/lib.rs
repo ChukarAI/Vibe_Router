@@ -19,6 +19,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
+use vibe_router_config::connect::{valid_env_name as is_valid_env_name, ConnectTool};
 use vibe_router_config::AppConfig;
 use vibe_router_server::state::AppState;
 use vibe_router_storage::StorageBackend;
@@ -112,7 +113,7 @@ pub enum Commands {
         command: RelayCommands,
     },
 
-    /// Print client environment variables (claude-code)
+    /// Print a client connection snippet (claude-code, codex, cursor, cline, opencode, openai)
     Env {
         #[command(subcommand)]
         command: EnvCommands,
@@ -145,6 +146,46 @@ pub enum EnvCommands {
     ClaudeCode {
         /// Base URL of the running Vibe Router server
         /// (default: http://<server.host>:<server.port> from the config)
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+    /// Print a Codex config.toml snippet (blocked: Codex needs /v1/responses)
+    Codex {
+        /// Base URL of the running Vibe Router server
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+    /// Print Cursor GUI setup steps (needs a public HTTPS endpoint)
+    Cursor {
+        /// Base URL of the running Vibe Router server
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+    /// Print Cline OpenAI Compatible provider fields
+    Cline {
+        /// Base URL of the running Vibe Router server
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+    /// Print an OpenCode provider config snippet (v2, v1 fallback)
+    Opencode {
+        /// Base URL of the running Vibe Router server
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: CommonArgs,
+    },
+    /// Print OpenAI-compatible environment exports
+    Openai {
+        /// Base URL of the running Vibe Router server
         #[arg(long)]
         endpoint: Option<String>,
         #[command(flatten)]
@@ -497,7 +538,24 @@ fn dispatch(cli: Cli) -> Result<()> {
             RelayCommands::WorkerScript => cmd_relay_worker_script(),
         },
         Some(Commands::Env { command }) => match command {
-            EnvCommands::ClaudeCode { endpoint, args } => cmd_env_claude_code(endpoint, args),
+            EnvCommands::ClaudeCode { endpoint, args } => {
+                cmd_env_tool(ConnectTool::ClaudeCode, endpoint, args)
+            }
+            EnvCommands::Codex { endpoint, args } => {
+                cmd_env_tool(ConnectTool::Codex, endpoint, args)
+            }
+            EnvCommands::Cursor { endpoint, args } => {
+                cmd_env_tool(ConnectTool::Cursor, endpoint, args)
+            }
+            EnvCommands::Cline { endpoint, args } => {
+                cmd_env_tool(ConnectTool::Cline, endpoint, args)
+            }
+            EnvCommands::Opencode { endpoint, args } => {
+                cmd_env_tool(ConnectTool::OpenCode, endpoint, args)
+            }
+            EnvCommands::Openai { endpoint, args } => {
+                cmd_env_tool(ConnectTool::OpenAi, endpoint, args)
+            }
         },
         Some(Commands::Tui(args)) => cmd_tui(args),
         Some(Commands::Mcp(args)) => cmd_mcp(args),
@@ -3844,152 +3902,35 @@ fn cmd_update_check() -> Result<()> {
     }
 }
 
-/// Escape a value for a POSIX-shell double-quoted string: `\`, `"`,
-/// `$`, and backtick would otherwise break out of the quotes or
-/// trigger expansion/command substitution when the operator pastes
-/// the emitted `export` line.
-fn sh_dq_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        if matches!(c, '\\' | '"' | '$' | '`') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// Escape a value for a PowerShell double-quoted string, where the
-/// escape character is the backtick and `$` starts expansion.
-fn ps_dq_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        if matches!(c, '`' | '"' | '$') {
-            out.push('`');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// A name safe to interpolate as `$NAME` / `$env:NAME`: anything
-/// else could smuggle shell syntax through `server.api_key_env`.
-fn is_valid_env_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Render the Claude Code export block. Pure (env lookup
-/// injected) so the key/model matrix is unit-testable without
-/// mutating process env.
+/// Render one tool's connection snippet from config, via the
+/// shared pure renderer in `vibe-router-config::connect` (the
+/// dashboard's `GET /api/connect` renders the same text). Pure
+/// (env lookup injected) so the key/model matrix is unit-testable
+/// without mutating process env.
 ///
-/// Key choice, in order:
-/// * a valid `server.api_key_env` name (the first *valid* one —
-///   an invalid earlier name is skipped with a warning, not
-///   allowed to shadow a usable later one) is referenced as
-///   `$NAME` / `$env:NAME` **whether or not it is set in the
-///   invoking shell**: the exports are pasted into the shell
-///   that runs `claude`, which is where the variable must live.
-///   The old code resolved the key through `Auth::from_config`,
-///   which errors when the variable is unset here, so the one
-///   command meant to wire up a fresh shell failed in exactly
-///   that shell. An unset/empty variable earns a warning, not
-///   a failure, and the literal secret is never printed.
-/// * literal `server.api_keys` only: a placeholder the operator
-///   substitutes (the secret itself is never echoed).
-/// * neither: open mode, any placeholder value works.
+/// Key choice, in order (see `connect::resolve_key_ref`): a valid
+/// `server.api_key_env` name referenced as `$NAME` whether or not
+/// it is set in the invoking shell (an unset variable earns a
+/// warning, not a failure, and the literal secret is never
+/// printed); literal `server.api_keys` only: a placeholder; auth
+/// configured but unusable: placeholder plus a misconfiguration
+/// warning; neither: open mode.
 ///
 /// Model choice: first combo with members, else first declared
-/// provider/model. With neither, `ANTHROPIC_MODEL` is omitted
-/// *with a warning* (Claude Code's `claude-*` names will not
-/// resolve) instead of silently emitting an incomplete block.
-fn render_env_claude_code(
+/// provider/model. With neither, the model is omitted *with a
+/// warning* instead of silently emitting an incomplete snippet.
+fn render_env_tool(
+    tool: ConnectTool,
     cfg: &AppConfig,
     endpoint: &str,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<(String, Vec<String>)> {
-    let clean_endpoint = endpoint.trim_end_matches('/');
-    // The endpoint/model are interpolated into shell lines the
-    // operator pastes: control characters (a newline above all)
-    // cannot be escaped inside double quotes, so refuse them.
-    if clean_endpoint.chars().any(char::is_control) {
-        anyhow::bail!("endpoint contains control characters; refusing to emit shell exports");
-    }
-    let mut warnings: Vec<String> = Vec::new();
-    if clean_endpoint.contains('@') || clean_endpoint.contains('?') || clean_endpoint.contains('#')
-    {
-        warnings.push(
-            "endpoint embeds userinfo/query/fragment; it is emitted verbatim into the \
-             exports below — check nothing secret is in it before sharing this output"
-                .to_string(),
-        );
-    }
-
-    let env_names = &cfg.server.api_key_env;
-    let valid_env_name = env_names.iter().find(|name| is_valid_env_name(name));
-    let invalid_env_names = env_names.iter().filter(|n| !is_valid_env_name(n)).count();
-    if invalid_env_names > 0 {
-        // Names are config-supplied and may carry control
-        // characters: count them, never echo them.
-        warnings.push(format!(
-            "{invalid_env_names} server.api_key_env name(s) are not valid environment \
-             variable names and were skipped"
-        ));
-    }
     let has_literal_key = cfg.server.api_keys.iter().any(|k| !k.trim().is_empty());
-
-    let (bash_key, ps_key, note) = if let Some(envname) = valid_env_name {
-        match env_lookup(envname) {
-            Some(v) if !v.trim().is_empty() => {}
-            _ => warnings.push(format!(
-                "{envname} is not set (or empty) in this shell; the exports reference \
-                 ${envname}, so set it in the shell that runs `claude` (and the server) \
-                 before use"
-            )),
-        }
-        (
-            format!("${envname}"),
-            format!("$env:{envname}"),
-            "Using the configured server.api_key_env reference.".to_string(),
-        )
-    } else if has_literal_key {
-        (
-            "<your-configured-api-key>".to_string(),
-            "<your-configured-api-key>".to_string(),
-            "Server requires a key: substitute a configured server.api_keys value \
-             (not printed here)."
-                .to_string(),
-        )
-    } else if !env_names.is_empty() {
-        // Auth is configured but every env name is unusable and
-        // there is no literal key: the server itself would fail
-        // to start, so say that instead of claiming open mode.
-        warnings.push(
-            "server.api_key_env names no valid variable and no literal \
-             server.api_keys are configured; the server will refuse to start \
-             until this is fixed"
-                .to_string(),
-        );
-        (
-            "<your-configured-api-key>".to_string(),
-            "<your-configured-api-key>".to_string(),
-            "Server auth is misconfigured (see warning); substitute a key once fixed.".to_string(),
-        )
-    } else {
-        (
-            "vibe-router".to_string(),
-            "vibe-router".to_string(),
-            "Server is open (no API key required); any value works.".to_string(),
-        )
-    };
-
-    // Claude Code asks for claude-* model names; without ANTHROPIC_MODEL
-    // (or an alias for those names) requests 404. Point it at the first
-    // configured combo, else the first declared provider/model.
+    let (key, mut warnings) = vibe_router_config::connect::resolve_key_ref(
+        &cfg.server.api_key_env,
+        has_literal_key,
+        env_lookup,
+    );
     let model = cfg
         .combos
         .iter()
@@ -4000,61 +3941,47 @@ fn render_env_claude_code(
                 .iter()
                 .find_map(|p| p.models.first().map(|m| format!("{}/{}", p.id, m.id)))
         });
-    if model.is_none() {
-        warnings.push(
-            "no combo or declared provider model exists, so ANTHROPIC_MODEL is \
-             omitted: Claude Code's claude-* model names will not resolve until \
-             you configure a provider/combo (or set ANTHROPIC_MODEL yourself)"
-                .to_string(),
-        );
+    let (mut out, render_warnings) =
+        vibe_router_config::connect::render_connect_snippet(tool, endpoint, &key, model.as_deref())
+            .map_err(|e| anyhow::anyhow!(e.0))?;
+    // Key-resolution warnings (invalid/unset env names,
+    // misconfigured auth) belong in the snippet text too, not
+    // only on stderr: a copied snippet must carry them. Splice
+    // them into the header block, before its blank line.
+    if !warnings.is_empty() {
+        let comment = match tool {
+            ConnectTool::Cursor | ConnectTool::Cline => "",
+            ConnectTool::OpenCode => "// ",
+            _ => "# ",
+        };
+        let splice: String = warnings
+            .iter()
+            .map(|w| format!("{comment}WARNING: {w}\n"))
+            .collect();
+        if let Some(pos) = out.find("\n\n") {
+            out.insert_str(pos + 1, &splice);
+        }
     }
-    if model
-        .as_deref()
-        .is_some_and(|m| m.chars().any(char::is_control))
-    {
-        anyhow::bail!("model name contains control characters; refusing to emit shell exports");
-    }
-
-    let mut out = String::new();
-    out.push_str("# Vibe Router Environment for Claude Code\n");
-    out.push_str(&format!("# {note}\n"));
-    for warning in &warnings {
-        out.push_str(&format!("# WARNING: {warning}\n"));
-    }
-    out.push_str("# Run these commands in your shell before starting `claude`:\n\n");
-    out.push_str("# Bash / Zsh\n");
-    out.push_str(&format!(
-        "export ANTHROPIC_BASE_URL=\"{}\"\n",
-        sh_dq_escape(clean_endpoint)
-    ));
-    out.push_str(&format!("export ANTHROPIC_API_KEY=\"{bash_key}\"\n"));
-    if let Some(model) = &model {
-        out.push_str(&format!(
-            "export ANTHROPIC_MODEL=\"{}\"\n",
-            sh_dq_escape(model)
-        ));
-    }
-    out.push('\n');
-    out.push_str("# Windows PowerShell\n");
-    out.push_str(&format!(
-        "$env:ANTHROPIC_BASE_URL = \"{}\"\n",
-        ps_dq_escape(clean_endpoint)
-    ));
-    out.push_str(&format!("$env:ANTHROPIC_API_KEY = \"{ps_key}\"\n"));
-    if let Some(model) = &model {
-        out.push_str(&format!(
-            "$env:ANTHROPIC_MODEL = \"{}\"\n",
-            ps_dq_escape(model)
-        ));
-    }
+    warnings.extend(render_warnings);
     Ok((out, warnings))
 }
 
-fn cmd_env_claude_code(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
-    reject_json(&args, "env claude-code")?;
+/// Claude Code rendering, kept as the named entry the key/model
+/// matrix tests exercise.
+#[cfg(test)]
+fn render_env_claude_code(
+    cfg: &AppConfig,
+    endpoint: &str,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(String, Vec<String>)> {
+    render_env_tool(ConnectTool::ClaudeCode, cfg, endpoint, env_lookup)
+}
+
+fn cmd_env_tool(tool: ConnectTool, endpoint: Option<String>, args: CommonArgs) -> Result<()> {
+    reject_json(&args, &format!("env {}", tool.id()))?;
     let cfg = load_cli_config(&args.config)?.cfg;
     let endpoint = resolve_endpoint(endpoint, &cfg);
-    let (out, warnings) = render_env_claude_code(&cfg, &endpoint, |name| std::env::var(name).ok())?;
+    let (out, warnings) = render_env_tool(tool, &cfg, &endpoint, |name| std::env::var(name).ok())?;
     for warning in &warnings {
         warn_line(&format!("warning: {warning}"));
     }
@@ -5600,6 +5527,7 @@ id = "m"
     /// double-quoted shell exports.
     #[test]
     fn env_export_escaping_neutralizes_hostile_values() {
+        use vibe_router_config::connect::{ps_dq_escape, sh_dq_escape};
         let hostile = r#"https://x.test/$(touch pwned)`id`" ; rm -rf ~ #\"#;
         let sh = sh_dq_escape(hostile);
         assert!(!sh.contains("/$("), "unescaped expansion: {sh}");
@@ -7192,6 +7120,41 @@ models = ["deepseek/deepseek-chat"]
         .unwrap();
         let (out, _) = render_env_claude_code(&cfg, "http://127.0.0.1:20128", |_| None).unwrap();
         assert!(out.contains("export ANTHROPIC_MODEL=\"good/m\""), "{out}");
+    }
+
+    #[test]
+    fn env_subcommands_parse_and_render_every_tool() {
+        use clap::Parser as _;
+        // Every tool parses as `env <tool>` and rejects --json by name.
+        for tool in [
+            "claude-code",
+            "codex",
+            "cursor",
+            "cline",
+            "opencode",
+            "openai",
+        ] {
+            let cli = Cli::try_parse_from(["vibe-router", "env", tool])
+                .unwrap_or_else(|e| panic!("env {tool} must parse: {e}"));
+            assert!(matches!(cli.command, Some(Commands::Env { .. })), "{tool}");
+            let cli = Cli::try_parse_from(["vibe-router", "env", tool, "--json"]).unwrap();
+            let err = dispatch(cli).unwrap_err();
+            assert!(
+                err.to_string().contains("--json is not supported"),
+                "{tool}: {err}"
+            );
+        }
+        // Rendering from a literal-key config never prints the key,
+        // for any tool.
+        let mut cfg = AppConfig::minimal();
+        cfg.server.api_keys = vec!["literal-secret".into()];
+        cfg.server.admin_keys = vec!["admin-secret".into()];
+        for tool in ConnectTool::ALL {
+            let (out, _) = render_env_tool(tool, &cfg, "http://127.0.0.1:20128", |_| None).unwrap();
+            assert!(!out.contains("literal-secret"), "{tool:?}: {out}");
+            assert!(!out.contains("admin-secret"), "{tool:?}: {out}");
+            assert!(out.contains("<your-configured-api-key>"), "{tool:?}: {out}");
+        }
     }
 
     #[test]

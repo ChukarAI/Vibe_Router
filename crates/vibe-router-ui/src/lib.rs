@@ -324,6 +324,21 @@ mod tests {
             !js.contains(".innerHTML"),
             "dashboard must never assign innerHTML"
         );
+        // Wave 28 batch 3 Connect tab: server-rendered snippets
+        // from /api/connect, copy buttons, failure stated.
+        for needle in [
+            "/api/connect",
+            "loadConnect",
+            "Could not load connection snippets",
+            "navigator.clipboard.writeText(tool.snippet)",
+            "connect-warning",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(html.contains("data-page=\"connect\""));
+        assert!(html.contains("id=\"page-connect\""));
+        assert!(html.contains("id=\"connect-list\""));
+        assert!(html.contains("Connect a Tool"));
         assert!(html.contains("Provider Quota &amp; Health"));
         assert!(html.contains("never summed across models or keys"));
         assert!(html.contains("id=\"quota-grid\""));

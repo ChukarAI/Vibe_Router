@@ -589,6 +589,62 @@ fn request_cache_key(
     }
 }
 
+/// Resolve Caveman mode for one request: the `x-vibe-caveman`
+/// header (`off|light|medium|full`) overrides `[caveman]` either
+/// way; absent, the config decides. An unrecognized value is
+/// `Err(())` — the caller answers its surface's 400 rather than
+/// silently serving a style the client did not ask for.
+fn resolve_caveman(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<vibe_router_config::CavemanLevel>, ()> {
+    match headers.get("x-vibe-caveman") {
+        None => {
+            let (enabled, level) = state.caveman_snapshot();
+            Ok(enabled.then_some(level))
+        }
+        Some(value) => {
+            let raw = value.to_str().map_err(|_| ())?;
+            if raw.trim().eq_ignore_ascii_case("off") {
+                Ok(None)
+            } else {
+                vibe_router_config::CavemanLevel::parse(raw)
+                    .map(Some)
+                    .ok_or(())
+            }
+        }
+    }
+}
+
+/// Apply the Caveman directive for `level` to a canonical body.
+/// Called before the cache key on both surfaces, so caveman and
+/// non-caveman answers never share a cache entry. Logs the level
+/// only — never the directive text.
+fn apply_caveman_level(
+    state: &AppState,
+    body: &mut Value,
+    level: Option<vibe_router_config::CavemanLevel>,
+) {
+    if let Some(level) = level {
+        let directive = state.caveman_directive(level);
+        vibe_router_translate::apply_caveman(body, &directive);
+        tracing::info!(caveman = level.as_str(), "caveman directive applied");
+    }
+}
+
+/// Transparency headers for an applied Caveman level, on success,
+/// stream, and cache-hit responses of both surfaces (with the
+/// short `x-vr-` alias, like the other telemetry headers). Absent
+/// when Caveman did not apply.
+fn attach_caveman_headers(resp: &mut Response, level: Option<vibe_router_config::CavemanLevel>) {
+    if let Some(level) = level {
+        let value = HeaderValue::from_static(level.as_str());
+        resp.headers_mut()
+            .insert("x-vibe-router-caveman", value.clone());
+        resp.headers_mut().insert("x-vr-caveman", value);
+    }
+}
+
 /// `Cache-Control: no-cache` / `no-store` bypasses the prompt
 /// cache. It is NOT a judge retry: it must not rotate
 /// candidates past the primary.
@@ -732,6 +788,19 @@ pub async fn chat_completions(
     let mut body = body;
     vibe_router_translate::strip_canonical_extensions(&mut body);
 
+    // Caveman mode: resolve (header overrides `[caveman]`) and
+    // inject BEFORE the cache key below, so the directive is part
+    // of the cached request identity.
+    let caveman = match resolve_caveman(&state, &headers) {
+        Ok(level) => level,
+        Err(()) => {
+            return error_response(&RouterError::BadRequest(
+                "`x-vibe-caveman` header must be one of off|light|medium|full".into(),
+            ));
+        }
+    };
+    apply_caveman_level(&state, &mut body, caveman);
+
     let router = state.router();
 
     // Vibe-Link context headers
@@ -806,6 +875,7 @@ pub async fn chat_completions(
                 HeaderValue::from_static("application/json"),
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_caveman_headers(&mut resp, caveman);
             return resp;
         }
     }
@@ -822,6 +892,7 @@ pub async fn chat_completions(
             let mut resp = Response::new(Body::from_stream(stream));
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_caveman_headers(&mut resp, caveman);
             return resp;
         }
     }
@@ -907,6 +978,7 @@ pub async fn chat_completions(
                             stream_cache_key,
                             cache_generation,
                             permit,
+                            caveman,
                         )
                     }
                 }
@@ -993,6 +1065,7 @@ pub async fn chat_completions(
                 let latency_ms = started.elapsed().as_millis() as u64;
                 let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                attach_caveman_headers(&mut resp, caveman);
                 return resp;
             }
 
@@ -1081,6 +1154,7 @@ pub async fn chat_completions(
             let mut resp = Response::new(body);
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+            attach_caveman_headers(&mut resp, caveman);
             resp
         }
         Err(err) => {
@@ -1155,6 +1229,17 @@ pub async fn anthropic_messages(
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
     }
 
+    let caveman = match resolve_caveman(&state, &headers) {
+        Ok(level) => level,
+        Err(()) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "`x-vibe-caveman` header must be one of off|light|medium|full",
+            );
+        }
+    };
+
     let openai_body = match vibe_router_translate::anthropic_to_openai_request(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -1176,6 +1261,9 @@ pub async fn anthropic_messages(
     // included) — that order is load-bearing for key identity,
     // so only the clone goes, not the sequencing.
     let mut routed_body = openai_body;
+    // Caveman injection on the canonical body (verbatim system
+    // blocks included), before the cache key below.
+    apply_caveman_level(&state, &mut routed_body, caveman);
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
@@ -1254,6 +1342,7 @@ pub async fn anthropic_messages(
             );
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_caveman_headers(&mut resp, caveman);
             return resp;
         }
     }
@@ -1308,6 +1397,7 @@ pub async fn anthropic_messages(
                             role,
                             started,
                             permit,
+                            caveman,
                         )
                     }
                 }
@@ -1374,6 +1464,7 @@ pub async fn anthropic_messages(
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                    attach_caveman_headers(&mut resp, caveman);
                     resp
                 }
                 UpstreamResponse::Stream { events, .. } => {
@@ -1428,6 +1519,7 @@ pub async fn anthropic_messages(
                     let mut resp = Response::new(Body::from_stream(stream));
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+                    attach_caveman_headers(&mut resp, caveman);
                     resp
                 }
                 UpstreamResponse::Transport(e) => {
@@ -1738,6 +1830,7 @@ fn openai_committed_stream(
     stream_cache_key: Option<String>,
     cache_generation: u64,
     permit: ConcurrencyPermit,
+    caveman: Option<vibe_router_config::CavemanLevel>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -1878,6 +1971,7 @@ fn openai_committed_stream(
     let stream = tokio_stream_from_receiver(rx);
     let mut resp = Response::new(Body::from_stream(stream));
     attach_sse_headers(&mut resp, "text/event-stream");
+    attach_caveman_headers(&mut resp, caveman);
     resp
 }
 
@@ -1885,6 +1979,7 @@ fn openai_committed_stream(
 /// same contract as [`openai_committed_stream`], with the
 /// terminal failure as an Anthropic `error` event followed by
 /// `message_stop`.
+#[allow(clippy::too_many_arguments)]
 fn anthropic_committed_stream(
     state: Arc<AppState>,
     mut task: RouteTask,
@@ -1893,6 +1988,7 @@ fn anthropic_committed_stream(
     role: Option<String>,
     started: Instant,
     permit: ConcurrencyPermit,
+    caveman: Option<vibe_router_config::CavemanLevel>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -2031,6 +2127,7 @@ fn anthropic_committed_stream(
     let stream = tokio_stream_from_receiver(rx);
     let mut resp = Response::new(Body::from_stream(stream));
     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
+    attach_caveman_headers(&mut resp, caveman);
     resp
 }
 
@@ -2857,6 +2954,88 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         "auth": {
             "failed_total": state.failed_auth_total(),
         },
+        // Caveman mode (`[caveman]`): config state only — a
+        // per-request `x-vibe-caveman` header can still override
+        // it either way. No savings figure is reported.
+        "caveman": {
+            "enabled": state.caveman_snapshot().0,
+            "level": state.caveman_snapshot().1.as_str(),
+        },
+    }))
+    .into_response()
+}
+
+/// The model connection snippets name: the first operator combo
+/// with members, else a generated auto model, else the first
+/// concrete provider/model, else `None` (snippets omit the model
+/// with a warning). Registry list order is sorted, so the choice
+/// is deterministic across calls.
+fn connect_model(state: &Arc<AppState>) -> Option<String> {
+    let list = state.registry.list();
+    let auto: std::collections::HashSet<String> =
+        state.registry.auto_combo_names().into_iter().collect();
+    let combo = |want_auto: bool| {
+        list.iter()
+            .find(|m| {
+                m.owned_by == "combo"
+                    && m.models.as_ref().is_some_and(|members| !members.is_empty())
+                    && auto.contains(&m.id) == want_auto
+            })
+            .map(|m| m.id.clone())
+    };
+    combo(false).or_else(|| combo(true)).or_else(|| {
+        list.iter()
+            .find(|m| m.owned_by != "combo" && m.owned_by != "alias")
+            .map(|m| m.id.clone())
+    })
+}
+
+/// `GET /api/connect` — server-rendered tool connection snippets
+/// for the dashboard's Connect tab, from the same pure renderer
+/// the CLI's `env` commands use. Admin-guarded like every `/api/*`
+/// route. Snippets reference the inference key by env-var name or
+/// placeholder; no literal key — and never the admin key — is in
+/// the payload.
+pub async fn api_connect(State(state): State<Arc<AppState>>) -> Response {
+    let root = state
+        .endpoint_url
+        .strip_suffix("/v1")
+        .unwrap_or(&state.endpoint_url)
+        .to_string();
+    let key = state.connect_key_ref();
+    let model = connect_model(&state);
+    let mut tools = serde_json::Map::new();
+    for tool in vibe_router_config::connect::ConnectTool::ALL {
+        match vibe_router_config::connect::render_connect_snippet(
+            tool,
+            &root,
+            &key,
+            model.as_deref(),
+        ) {
+            Ok((snippet, warnings)) => {
+                tools.insert(
+                    tool.id().to_string(),
+                    json!({
+                        "title": tool.title(),
+                        "snippet": snippet,
+                        "warnings": warnings,
+                    }),
+                );
+            }
+            Err(e) => {
+                return admin_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &e.0,
+                    "server_error",
+                    "internal_error",
+                );
+            }
+        }
+    }
+    Json(json!({
+        "endpoint": root,
+        "model": model,
+        "tools": tools,
     }))
     .into_response()
 }
@@ -5121,6 +5300,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/assignment", get(get_assignment))
         .route("/status", get(api_status))
+        .route("/connect", get(api_connect))
         .route("/providers", get(api_providers).post(api_provider_create))
         .route("/providers/:id", delete(api_provider_delete))
         .route("/combos", get(api_combos).post(api_combo_create))

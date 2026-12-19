@@ -59,6 +59,7 @@
 
 pub mod anthropic;
 pub mod anthropic_upstream;
+pub mod caveman;
 mod chat;
 mod common;
 pub mod effort;
@@ -73,6 +74,7 @@ pub use anthropic::{
 pub use anthropic_upstream::{
     anthropic_to_openai_response, openai_to_anthropic_request, AnthropicToOpenAiStream,
 };
+pub use caveman::apply_caveman;
 pub use chat::{
     strip_canonical_extensions, translate_request, translator_for, Translator, OPENAI_IDENTITY,
 };

@@ -6,6 +6,34 @@ such change is called out below.
 
 ## Unreleased
 
+- **Tool connection snippets + Caveman mode** (wave 28 batch 3):
+  one shared pure snippet renderer (`vibe-router-config::connect`)
+  behind `vibe-router env <tool>` (`claude-code` — now also
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL` — `codex`, `cursor`, `cline`,
+  `opencode`, `openai`) and the dashboard Connect tab
+  (`GET /api/connect`, admin-guarded, `{endpoint, model, tools:
+  {<tool>: {title, snippet, warnings}}}`). Snippets reference the
+  inference key by `$api_key_env` name (OpenCode `{env:NAME}`),
+  a placeholder for literal keys, or `vibe-router` in open mode;
+  no literal key — and never the admin key — is printed. Codex's
+  snippet carries an explicit blocked warning (it needs
+  `/v1/responses`, not yet exposed); Cursor's warns that it
+  proxies through Cursor's servers and needs public HTTPS, so a
+  loopback/LAN/plain-HTTP Router cannot work from Cursor.
+  Caveman mode: `[caveman]` (`enabled = false` default,
+  `level = light|medium|full`, optional capped `prompt`
+  override), hot-reloadable, with a per-request
+  `x-vibe-caveman: off|light|medium|full` override (invalid =
+  400 on both surfaces). The directive appends to the last
+  leading system/developer message (array content gets a text
+  part without `cache_control`; Anthropic verbatim system blocks
+  get it too), idempotently, before the cache key, never
+  touching user/tool messages or `response_format`. Applied
+  responses carry `x-vibe-router-caveman: <level>` (+
+  `x-vr-caveman`) on success/stream/cache-hit on both surfaces;
+  `GET /api/status` gains `caveman.{enabled,level}`. No
+  token-savings claim is made anywhere.
+
 - **Quota/health dashboard cards** (wave 28 batch 2):
   `GET /api/health` gains per-model `provider`,
   `cooling_until_ms`, `rpm_reset_after_ms`, `rpm_remaining`

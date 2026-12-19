@@ -7526,3 +7526,406 @@ async fn live_stream_omits_unknown_cost_and_error_row_is_streamed() {
     let row = row.expect("error row recorded");
     assert_eq!(row["streamed"], true, "streaming error row: {row}");
 }
+
+// ---------------------------------------------------------------- caveman + connect (wave 28 batch 3)
+
+fn set_caveman(cfg: &mut AppConfig, enabled: bool, level: vibe_router_config::CavemanLevel) {
+    cfg.caveman.enabled = enabled;
+    cfg.caveman.level = level;
+    cfg.router.caveman = cfg.caveman.clone();
+}
+
+#[tokio::test]
+async fn caveman_openai_surface_directive_header_and_override() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_caveman(&mut cfg, true, vibe_router_config::CavemanLevel::Medium);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+
+    // Config-enabled: directive reaches the upstream, level is
+    // reported on both header spellings.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-router-caveman").unwrap(),
+        "medium"
+    );
+    assert_eq!(resp.headers().get("x-vr-caveman").unwrap(), "medium");
+    let upstream = mock.request_text(0).await;
+    assert!(
+        upstream.contains("telegraphic"),
+        "directive captured: {upstream}"
+    );
+    assert!(upstream.contains("You are helpful."), "{upstream}");
+
+    // Header `off` overrides the enabled config: no directive, no
+    // transparency header.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-caveman", "off")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-caveman").is_none());
+    let upstream = mock.request_text(1).await;
+    assert!(!upstream.contains("telegraphic"), "{upstream}");
+
+    // Header level overrides the config level.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-caveman", "full")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers().get("x-vibe-router-caveman").unwrap(), "full");
+    let upstream = mock.request_text(2).await;
+    assert!(upstream.contains("caveman style"), "{upstream}");
+
+    // Invalid header value: 400, upstream untouched.
+    let before = mock.request_count();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-caveman", "extreme")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(mock.request_count(), before);
+}
+
+#[tokio::test]
+async fn caveman_anthropic_surface_directive_header_and_invalid() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = combo_cfg(&mock.url(), &mock.url());
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Config disabled, header enables: directive injected into the
+    // translated canonical system message.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-caveman", "light")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 16,
+            "system": "You are helpful.",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-router-caveman").unwrap(),
+        "light"
+    );
+    assert_eq!(resp.headers().get("x-vr-caveman").unwrap(), "light");
+    let upstream = mock.request_text(0).await;
+    assert!(
+        upstream.contains("Answer tersely"),
+        "directive captured: {upstream}"
+    );
+
+    // System blocks with cache_control: directive appended as its
+    // own part, breakpoint untouched (canonical copy; the verbatim
+    // copy is unit-tested in the translate crate).
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-caveman", "medium")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "cached sys",
+                        "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let upstream = mock.request_text(1).await;
+    assert!(upstream.contains("telegraphic"), "{upstream}");
+    assert!(upstream.contains("cache_control"), "{upstream}");
+
+    // Invalid header: Anthropic-envelope 400.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-caveman", "banana")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error");
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn caveman_stream_response_carries_header() {
+    let mock = MockUpstream::sse(sse_chunks()).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_caveman(&mut cfg, true, vibe_router_config::CavemanLevel::Light);
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-router-caveman").unwrap(),
+        "light"
+    );
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("Hel"), "{text}");
+}
+
+#[tokio::test]
+async fn caveman_cache_entries_are_separated_on_off() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = cached_cfg(&mock.url(), &mock.url());
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "cache separation"}],
+        "temperature": 0.0
+    });
+
+    // Plain: MISS, then HIT.
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers().get("x-vr-cache").unwrap(), "MISS");
+    assert!(r.headers().get("x-vibe-router-caveman").is_none());
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert_eq!(mock.request_count(), 1);
+
+    // Same payload with caveman: a different cache identity, so
+    // MISS (never the plain answer replayed), then its own HIT
+    // carrying the caveman header.
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-caveman", "full")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers().get("x-vr-cache").unwrap(), "MISS");
+    assert_eq!(r.headers().get("x-vibe-router-caveman").unwrap(), "full");
+    assert_eq!(mock.request_count(), 2);
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-caveman", "full")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert_eq!(r.headers().get("x-vibe-router-caveman").unwrap(), "full");
+    assert_eq!(mock.request_count(), 2);
+
+    // Plain again: still the plain entry, no caveman header.
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert!(r.headers().get("x-vibe-router-caveman").is_none());
+    assert_eq!(mock.request_count(), 2);
+}
+
+#[tokio::test]
+async fn caveman_reload_toggle_applies_live_and_status_reports() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.storage.sqlite_path = String::new();
+    cfg.router.storage.sqlite_path = String::new();
+    cfg.server.auto_discover_proxies = false;
+    cfg.router.server.auto_discover_proxies = false;
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["caveman"]["enabled"], false);
+    assert_eq!(status["caveman"]["level"], "medium");
+
+    // Hot-reload enables caveman at full: status and requests
+    // follow without a restart.
+    let mut reloaded = cfg.clone();
+    set_caveman(&mut reloaded, true, vibe_router_config::CavemanLevel::Full);
+    state.swap_config(&reloaded).expect("reload applies");
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["caveman"]["enabled"], true);
+    assert_eq!(status["caveman"]["level"], "full");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers().get("x-vibe-router-caveman").unwrap(), "full");
+
+    // Reload back off: header gone again.
+    state.swap_config(&cfg).expect("reload back applies");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get("x-vibe-router-caveman").is_none());
+}
+
+#[tokio::test]
+async fn api_connect_admin_auth_and_no_literal_keys() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["infer-secret-value".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    cfg.server.admin_keys = vec!["admin-secret-value".into()];
+    cfg.router.server.admin_keys = cfg.server.admin_keys.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // No key and inference-only key are both refused on the admin
+    // surface.
+    let resp = c.get(format!("{base}/api/connect")).send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+    let resp = c
+        .get(format!("{base}/api/connect"))
+        .header("authorization", "Bearer infer-secret-value")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+
+    let resp = c
+        .get(format!("{base}/api/connect"))
+        .header("authorization", "Bearer admin-secret-value")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains("infer-secret-value"), "inference key leaked");
+    assert!(!text.contains("admin-secret-value"), "admin key leaked");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    // Operator combo wins over generated auto models.
+    assert_eq!(v["model"], "resilient");
+    for tool in [
+        "claude-code",
+        "codex",
+        "cursor",
+        "cline",
+        "opencode",
+        "openai",
+    ] {
+        let entry = &v["tools"][tool];
+        assert!(
+            entry["snippet"].as_str().is_some_and(|s| !s.is_empty()),
+            "{tool}: {v}"
+        );
+        assert!(entry["warnings"].is_array(), "{tool}: {v}");
+        assert!(
+            entry["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("<your-configured-api-key>"),
+            "{tool} placeholder: {v}"
+        );
+    }
+    // Honesty warnings ride along: Codex blocked, Cursor cannot
+    // reach the loopback endpoint.
+    let codex_warnings = v["tools"]["codex"]["warnings"].to_string();
+    assert!(codex_warnings.contains("BLOCKED"), "{codex_warnings}");
+    let cursor_warnings = v["tools"]["cursor"]["warnings"].to_string();
+    assert!(cursor_warnings.contains("Cursor"), "{cursor_warnings}");
+}
+
+#[tokio::test]
+async fn api_connect_references_api_key_env_name_only() {
+    std::env::set_var("VR_CONNECT_TEST_KEY", "env-secret-value");
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_key_env = vec!["VR_CONNECT_TEST_KEY".into()];
+    cfg.router.server.api_key_env = cfg.server.api_key_env.clone();
+    cfg.server.admin_keys = vec!["admin-secret-value".into()];
+    cfg.router.server.admin_keys = cfg.server.admin_keys.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .get(format!("{base}/api/connect"))
+        .header("authorization", "Bearer admin-secret-value")
+        .send()
+        .await
+        .unwrap();
+    std::env::remove_var("VR_CONNECT_TEST_KEY");
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(
+        text.contains("$VR_CONNECT_TEST_KEY"),
+        "env reference present"
+    );
+    assert!(
+        text.contains("{env:VR_CONNECT_TEST_KEY}"),
+        "opencode env form"
+    );
+    assert!(!text.contains("env-secret-value"), "resolved key leaked");
+    assert!(!text.contains("admin-secret-value"), "admin key leaked");
+}

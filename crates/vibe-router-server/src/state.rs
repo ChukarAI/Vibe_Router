@@ -17,12 +17,13 @@
 //! world, not about the config file.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
-use vibe_router_config::{AppConfig, ConfigClassifier};
+use vibe_router_config::connect::KeyRef;
+use vibe_router_config::{AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier};
 use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
 use vibe_router_health::HealthState;
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyOrigin, ProxyTag, Registry};
@@ -88,6 +89,13 @@ pub struct AppState {
     cache_enabled: AtomicBool,
     /// Whether streaming responses may be cached (`[cache] stream_cache = true`).
     stream_cache_enabled: AtomicBool,
+    /// Caveman mode (`[caveman]`), reload-updated. Enabled flag and
+    /// level pack into one atomic (level code 0/1/2 = light/medium/
+    /// full, plus bit 2 for enabled) so a request can never pair a
+    /// reloaded enabled flag with the previous level.
+    caveman_state: AtomicU8,
+    /// Caveman directive override (`caveman.prompt`), reload-updated.
+    caveman_prompt: RwLock<Option<String>>,
     /// Opt-in pre-header stream early-commit grace
     /// (`strategy.stream_early_commit_ms`), reload-updated.
     /// `0` = disabled (config validation rejects an explicit 0,
@@ -1063,6 +1071,22 @@ struct AuthPair {
     /// keys (with a startup warning), preserving the single-key
     /// dashboard setup.
     admin: Option<Auth>,
+    /// First valid `server.api_key_env` name, for connection
+    /// snippets (`GET /api/connect`): snippets reference `$NAME`,
+    /// never the resolved value. Rides in the auth pair so a
+    /// reload cannot pair new keys with the previous config's
+    /// variable name. The admin key names are deliberately absent:
+    /// snippets authenticate inference only.
+    connect_key_env: Option<String>,
+}
+
+/// First valid `server.api_key_env` name (the snippet reference).
+fn connect_key_env_name(cfg: &AppConfig) -> Option<String> {
+    cfg.server
+        .api_key_env
+        .iter()
+        .find(|name| vibe_router_config::connect::valid_env_name(name))
+        .cloned()
 }
 
 /// Client-facing API key checking.
@@ -1306,6 +1330,7 @@ impl AppState {
             auth_pair: Mutex::new(AuthPair {
                 inference: auth,
                 admin: admin_auth,
+                connect_key_env: connect_key_env_name(cfg),
             }),
             declared_rates_refresh: Mutex::new(()),
             bind_addr: cfg.bind_addr(),
@@ -1315,6 +1340,8 @@ impl AppState {
             cache,
             cache_enabled: AtomicBool::new(cfg.cache.enabled),
             stream_cache_enabled: AtomicBool::new(cfg.cache.stream_cache),
+            caveman_state: AtomicU8::new(pack_caveman(&cfg.caveman)),
+            caveman_prompt: RwLock::new(cfg.caveman.prompt.clone()),
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
@@ -1406,6 +1433,17 @@ async fn restore_runtime_state(
     Ok(())
 }
 
+/// Pack `[caveman]` enabled+level into one byte (see
+/// `AppState::caveman_state`).
+fn pack_caveman(cfg: &CavemanConfig) -> u8 {
+    let level = match cfg.level {
+        CavemanLevel::Light => 0,
+        CavemanLevel::Medium => 1,
+        CavemanLevel::Full => 2,
+    };
+    level | if cfg.enabled { 0b100 } else { 0 }
+}
+
 impl AppState {
     pub fn with_config_path(mut self, path: Option<String>) -> Self {
         self.config_path = path;
@@ -1475,6 +1513,42 @@ impl AppState {
     /// (`[cache] stream_cache`, reload-updated).
     pub fn stream_cache_enabled(&self) -> bool {
         self.stream_cache_enabled.load(Ordering::Relaxed)
+    }
+
+    /// `(enabled, level)` from `[caveman]`, one atomic load so the
+    /// pair always comes from a single config generation.
+    pub fn caveman_snapshot(&self) -> (bool, CavemanLevel) {
+        let packed = self.caveman_state.load(Ordering::Relaxed);
+        let level = match packed & 0b011 {
+            0 => CavemanLevel::Light,
+            2 => CavemanLevel::Full,
+            _ => CavemanLevel::Medium,
+        };
+        (packed & 0b100 != 0, level)
+    }
+
+    /// The directive text for `level`: the reloaded
+    /// `caveman.prompt` override when set, else the built-in.
+    pub fn caveman_directive(&self, level: CavemanLevel) -> String {
+        CavemanConfig {
+            enabled: true,
+            level,
+            prompt: self.caveman_prompt.read().clone(),
+        }
+        .directive(level)
+    }
+
+    /// How connection snippets refer to the inference key: the
+    /// configured `api_key_env` reference when one exists, a
+    /// placeholder when literal keys are configured, open mode
+    /// otherwise. Never a literal secret, never the admin key.
+    pub fn connect_key_ref(&self) -> KeyRef {
+        let pair = self.auth_pair.lock();
+        match &pair.connect_key_env {
+            Some(name) => KeyRef::Env(name.clone()),
+            None if pair.inference.enabled() => KeyRef::Placeholder,
+            None => KeyRef::Open,
+        }
     }
 
     /// Pre-header stream early-commit grace, when opted in
@@ -1954,6 +2028,7 @@ impl AppState {
         *self.auth_pair.lock() = AuthPair {
             inference: auth,
             admin: admin_auth,
+            connect_key_env: connect_key_env_name(cfg),
         };
         apply_rate_limits(&self.health, cfg);
         // Cooldown bounds apply live, both halves: the classifier
@@ -1988,6 +2063,13 @@ impl AppState {
             .store(cfg.cache.enabled, Ordering::Relaxed);
         self.stream_cache_enabled
             .store(cfg.cache.stream_cache, Ordering::Relaxed);
+        // Caveman applies on reload like the cache flags: toggling
+        // `[caveman]` in the TOML takes effect without a restart.
+        // Prompt first, then the packed enabled+level, so a request
+        // that sees the new state also sees the new directive.
+        *self.caveman_prompt.write() = cfg.caveman.prompt.clone();
+        self.caveman_state
+            .store(pack_caveman(&cfg.caveman), Ordering::Relaxed);
         self.stream_early_commit_ms.store(
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             Ordering::Relaxed,

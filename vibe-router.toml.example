@@ -168,6 +168,22 @@ ttl_seconds = 1800
 # Also cache complete streamed responses for replay. Default false.
 stream_cache = false
 
+[caveman]
+# Opt-in terse-style system directive appended to chat/messages
+# requests (both surfaces, before the cache key). Default off.
+# A per-request `x-vibe-caveman: off|light|medium|full` header
+# overrides this section either way; applied responses carry
+# `x-vibe-router-caveman: <level>`. Hot-reload applies live.
+# No token-savings figure is claimed: the directive asks for
+# terse prose while keeping code/JSON/tool args/errors/numbers
+# exact; compliance is the model's behaviour.
+enabled = false
+# Directive strength when enabled: light | medium | full.
+level = "medium"
+# Optional directive override replacing the built-in text at
+# every level (max 2048 bytes, no control characters).
+# prompt = "Answer tersely. Keep code and numbers exact."
+
 [limits]
 # Daily spend cap in micro-dollars (1000000 = $1), UTC day, from recorded
 # usage. Once reached, routing restricts to known-free models; with none
