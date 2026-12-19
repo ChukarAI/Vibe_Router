@@ -6,6 +6,24 @@ such change is called out below.
 
 ## Unreleased
 
+- **Streaming cost, provider preference, cache-write
+  recording** (wave 45). Anthropic/Responses streams carry
+  the recorded `usage.cost`/`cost_micros` in their held
+  terminal event (`message_delta` / `response.completed`),
+  early-committed and JSON-after-commit included, exactly
+  one usage row. OpenRouter-compatible per-request
+  `provider: {order, only, ignore, allow_fallbacks}` on
+  chat/Anthropic/Responses/side endpoints: narrow/reorder
+  only, applied after the data-policy and price-ceiling
+  hard gates; unknown `only`/`order` slugs, contradictory
+  lists, and unsupported `provider.*` keys are loud 400s.
+  Cache-write tokens (`prompt_tokens_details.cache_write_tokens`
+  and friends) are now recorded into
+  `cache_creation_input_tokens` on stream and non-stream
+  paths, so stored cost no longer understates the write.
+  Numbers: binary 12,841,400 bytes, 1720 tests, 45 waves,
+  sampler 1465 live samples (mean RSS 13.82 MiB).
+
 - **Docs/intro accuracy pass** (wave 43 batch C). README,
   ARCHITECTURE, introduction brief and demo script synced:
   binary 12,733,944 bytes (12.73 MB / 12.14 MiB, wave 43

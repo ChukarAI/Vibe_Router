@@ -440,10 +440,36 @@ impl UsageAccumulator {
             if read > 0 {
                 self.cache_read = sat(read);
             }
-            if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-                if v > 0 {
-                    self.cache_creation = sat(v);
-                }
+            // Cache-write spellings: Anthropic
+            // `cache_creation_input_tokens`, OpenAI
+            // `prompt_tokens_details.cache_write_tokens`
+            // (Responses: `input_tokens_details`), or a
+            // top-level `cache_write_tokens`. Displayed to
+            // clients since wave 44 — record it too, or the
+            // stored row and its cost understate the write.
+            let creation = u
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .max(
+                    u.get("prompt_tokens_details")
+                        .and_then(|d| d.get("cache_write_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                )
+                .max(
+                    u.get("input_tokens_details")
+                        .and_then(|d| d.get("cache_write_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                )
+                .max(
+                    u.get("cache_write_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+            if creation > 0 {
+                self.cache_creation = sat(creation);
             }
         }
     }
@@ -726,6 +752,17 @@ mod tests {
         assert_eq!(usage.cache_read_input_tokens, 40);
         assert_eq!(usage.cache_creation_input_tokens, 10);
         assert!(!usage.estimated);
+
+        // OpenAI cache-write spelling records the same field.
+        let mut acc = UsageAccumulator::new();
+        acc.observe(
+            &json!({"choices": [], "usage": {
+                "prompt_tokens": 100, "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 25}
+            }})
+            .to_string(),
+        );
+        assert_eq!(acc.finish().cache_creation_input_tokens, 25);
     }
 
     #[test]

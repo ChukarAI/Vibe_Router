@@ -2994,10 +2994,31 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
         .get("completion_tokens")
         .and_then(serde_json::Value::as_u64)
         .or_else(|| u.get("output_tokens").and_then(serde_json::Value::as_u64));
+    // Cache-write spellings, as in the stream accumulator:
+    // Anthropic `cache_creation_input_tokens`, OpenAI
+    // `prompt_tokens_details.cache_write_tokens` (Responses:
+    // `input_tokens_details`), top-level `cache_write_tokens`.
     let creation = u
         .get("cache_creation_input_tokens")
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(
+            u.get("prompt_tokens_details")
+                .and_then(|d| d.get("cache_write_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        )
+        .max(
+            u.get("input_tokens_details")
+                .and_then(|d| d.get("cache_write_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        )
+        .max(
+            u.get("cache_write_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
     let read_anthropic = u
         .get("cache_read_input_tokens")
         .and_then(serde_json::Value::as_u64)
