@@ -6,6 +6,33 @@ such change is called out below.
 
 ## Unreleased
 
+- **Side endpoints with stated-capability gating** (wave 30
+  batch 4): `POST /v1/embeddings`, `POST /v1/rerank` (the
+  Cohere/Jina shape; OpenAI has no rerank endpoint),
+  `POST /v1/moderations`, `POST /v1/audio/speech`,
+  `POST /v1/audio/transcriptions` (multipart, hand-rolled
+  parser, 26 MiB bound), and `POST /v1/images/generations`
+  route through the same auth, concurrency permit, failover,
+  health, budget, and usage accounting as chat. A candidate
+  may serve a side endpoint only when its declaration *states*
+  the matching capability — `capabilities = ["embeddings"]`
+  in config (unknown names are a config error), the admin
+  API, or a `capabilities` array in any catalog/discovery
+  feed shape (tolerant: unknown/malformed states nothing) —
+  never inferred from the model id. Combos skip incapable
+  members; when nothing states the capability the answer is
+  an honest 404 before any upstream contact. Bodies forward
+  verbatim (model rewritten per candidate, multipart `model`
+  part included) to OpenAI-format providers only, deriving
+  the URL from the configured endpoint (`.../chat/completions`
+  → `.../embeddings`, or a bare `.../v1` base); a 2xx without
+  usable payload for the operation fails over instead of
+  fabricating success. Usage records stated
+  prompt/input/output/total tokens where the upstream reports
+  them, estimated-zero otherwise. `GET /v1/models` and the
+  CLI model list gain a `capabilities` array (combo =
+  member intersection). No dashboard change.
+
 - **Guardrails** (wave 30 batch 3): opt-in `[guardrails]`
   (`enabled = false` default; `scan_pii`/`scan_injection`
   default on, both-off is a config error) scans outbound

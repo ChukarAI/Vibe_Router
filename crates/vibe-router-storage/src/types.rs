@@ -173,6 +173,10 @@ pub struct ModelRecord {
     pub quality_score: Option<f64>,
     #[serde(default)]
     pub quality_source: Option<String>,
+    /// Stated capability names (side-endpoint gating); absent
+    /// in older stored JSON reads back as none stated.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 impl ModelRecord {
@@ -190,6 +194,7 @@ impl ModelRecord {
             tier: None,
             quality_score: None,
             quality_source: None,
+            capabilities: Vec::new(),
         }
     }
 }

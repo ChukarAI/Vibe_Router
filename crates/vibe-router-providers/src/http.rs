@@ -46,9 +46,9 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_core::{
     anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
-    ollama_body_usable, openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme, Outcome,
-    SecretRef, StreamEvent, TransportError, TransportErrorKind, UpstreamClient, UpstreamRequest,
-    UpstreamResponse, Usage, WireFormat,
+    ollama_body_usable, openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme,
+    MultipartPart, Outcome, SecretRef, StreamEvent, TransportError, TransportErrorKind,
+    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS};
 use vibe_router_translate::{NdjsonDecoder, SseDecoder};
@@ -557,7 +557,22 @@ impl HttpUpstream {
         format: WireFormat,
     ) -> Result<reqwest::RequestBuilder, TransportError> {
         let t = &provider.transport;
-        let mut builder = client.post(url).json(&req.body);
+        // Multipart (transcriptions): re-encode the parsed parts
+        // under a fresh boundary with this candidate's model id.
+        // The transport owns Content-Type here — a configured
+        // static value would not carry the boundary and the
+        // upstream could not parse the form — so the header loop
+        // below skips a configured `content-type` for multipart.
+        let mut builder = match &req.multipart {
+            Some(parts) => {
+                let (content_type, bytes) = encode_multipart(parts, &req.model);
+                client
+                    .post(url)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .body(bytes)
+            }
+            None => client.post(url).json(&req.body),
+        };
         // Forward the client's `anthropic-beta` header to
         // Anthropic-shaped upstreams (beta features are opt-in per
         // request through it), unless the provider config already
@@ -577,6 +592,9 @@ impl HttpUpstream {
             WireFormat::OpenAi | WireFormat::Gemini | WireFormat::Ollama => {}
         }
         for (name, value) in &t.headers {
+            if req.multipart.is_some() && name.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
             // Header values may carry a secret reference (`env:VAR` / `file:path`)
             // resolved at request time, so a credential is never stored literally
             // in the registry. The shared parser trims and matches
@@ -703,11 +721,16 @@ impl HttpUpstream {
         // the body is consumed.
         let observed = self.observe_headers(req, response.headers());
         let is_success = (200..300).contains(&status);
+        let response_content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let body_budget = budget.saturating_sub(started.elapsed());
-        let text = if is_success {
+        let bytes = if is_success {
             match tokio::time::timeout(
                 body_budget,
-                read_capped_text(response, MAX_UPSTREAM_JSON_BYTES),
+                read_capped_bytes(response, MAX_UPSTREAM_JSON_BYTES),
             )
             .await
             {
@@ -742,8 +765,51 @@ impl HttpUpstream {
             // happened. The body is capped/truncated and whatever
             // arrived within the budget is kept; status and the
             // already-observed headers carry the verdict.
-            read_error_body(response, body_budget).await
+            read_error_body(response, body_budget).await.into_bytes()
         };
+        // Side-endpoint success shapes: synthesized audio is
+        // bytes, a plain-text transcription is bytes, everything
+        // else must be usable JSON for its operation (below).
+        // An empty audio body is a broken upstream, not a silent
+        // success; a JSON body where audio was asked for is the
+        // same. Both surface as 502 so the driver fails over.
+        if is_success && req.operation != UpstreamOperation::Chat {
+            let content_type = response_content_type
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_json =
+                content_type.contains("application/json") || content_type.contains("+json");
+            if req.operation.expects_binary() {
+                if bytes.is_empty() || is_json {
+                    return (unusable_side_response(req.operation), observed);
+                }
+                return (
+                    UpstreamResponse::Binary(Box::new(vibe_router_core::BinaryResponse {
+                        status,
+                        content_type: response_content_type,
+                        body: bytes,
+                        usage: None,
+                    })),
+                    observed,
+                );
+            }
+            if req.operation == UpstreamOperation::AudioTranscriptions && !is_json {
+                if bytes.is_empty() {
+                    return (unusable_side_response(req.operation), observed);
+                }
+                return (
+                    UpstreamResponse::Binary(Box::new(vibe_router_core::BinaryResponse {
+                        status,
+                        content_type: response_content_type,
+                        body: bytes,
+                        usage: None,
+                    })),
+                    observed,
+                );
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes);
         let body: serde_json::Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(_) => serde_json::Value::String(truncate_text(&text)),
@@ -760,8 +826,12 @@ impl HttpUpstream {
             // shape-only gate and become fabricated empty successes
             // (booked 200, cached, synthesized into empty Anthropic
             // messages). Require usable payload (core predicate).
-            if !usable_json_completion(format, &body) {
-                return (unusable_json_response(format, &body), observed);
+            if req.operation == UpstreamOperation::Chat {
+                if !usable_json_completion(format, &body) {
+                    return (unusable_json_response(format, &body), observed);
+                }
+            } else if !usable_side_json(req.operation, &body) {
+                return (unusable_side_response(req.operation), observed);
             }
         }
 
@@ -769,8 +839,12 @@ impl HttpUpstream {
         // OpenAI shape so the router's usage extraction and
         // classification stay format-agnostic.
         if is_success {
-            let converted = convert_json_response(format, &body, &req.model);
-            let usage = extract_usage(&converted);
+            let converted = if req.operation == UpstreamOperation::Chat {
+                convert_json_response(format, &body, &req.model)
+            } else {
+                body.clone()
+            };
+            let usage = extract_usage_for(req.operation, &converted);
             return (
                 UpstreamResponse::Json {
                     status,
@@ -781,7 +855,7 @@ impl HttpUpstream {
             );
         }
 
-        let usage = extract_usage(&body);
+        let usage = extract_usage_for(req.operation, &body);
         (
             UpstreamResponse::Json {
                 status,
@@ -910,11 +984,19 @@ impl HttpUpstream {
                 Ok(v) => v,
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
             };
-            if !usable_json_completion(format, &body) {
-                return (unusable_json_response(format, &body), observed);
+            if req.operation == UpstreamOperation::Chat {
+                if !usable_json_completion(format, &body) {
+                    return (unusable_json_response(format, &body), observed);
+                }
+            } else if !usable_side_json(req.operation, &body) {
+                return (unusable_side_response(req.operation), observed);
             }
-            let converted = convert_json_response(format, &body, &req.model);
-            let usage = extract_usage(&converted);
+            let converted = if req.operation == UpstreamOperation::Chat {
+                convert_json_response(format, &body, &req.model)
+            } else {
+                body.clone()
+            };
+            let usage = extract_usage_for(req.operation, &converted);
             return (
                 UpstreamResponse::Json {
                     status,
@@ -1060,6 +1142,7 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
 fn is_success(resp: &UpstreamResponse) -> bool {
     match resp {
         UpstreamResponse::Json { status, .. } => (200..300).contains(status),
+        UpstreamResponse::Binary(binary) => (200..300).contains(&binary.status),
         UpstreamResponse::Stream { .. } => true,
         UpstreamResponse::Transport(_) => false,
     }
@@ -1170,6 +1253,43 @@ impl UpstreamClient for HttpUpstream {
             ));
         }
 
+        // Side endpoints: OpenAI-format providers only, and the
+        // executing generation's declaration must still state
+        // the capability (the candidate was resolved against an
+        // earlier generation; a reload/sync may have withdrawn
+        // the statement). Refusal is local — no contact, no
+        // health verdict — and the driver fails over; a chain
+        // with no OpenAI-format candidate surfaces as a 400.
+        if let Some(required) = req.operation.required_capability() {
+            if format != WireFormat::OpenAi {
+                return UpstreamResponse::Transport(transport(
+                    TransportErrorKind::FormatMismatch,
+                    format!(
+                        "execution refused for `{}/{}`: POST /v1/{} is served                          only by OpenAI-format providers and this candidate                          is {format}-format",
+                        req.provider_id,
+                        req.model,
+                        req.operation.name()
+                    ),
+                ));
+            }
+            let stated = provider
+                .models
+                .iter()
+                .find(|m| m.id == req.model)
+                .is_some_and(|m| m.capabilities.contains(&required));
+            if !stated {
+                return UpstreamResponse::Transport(transport(
+                    TransportErrorKind::NotContacted,
+                    format!(
+                        "execution refused for `{}/{}`: this generation no                          longer states the `{}` capability",
+                        req.provider_id,
+                        req.model,
+                        required.as_str()
+                    ),
+                ));
+            }
+        }
+
         // Execution-time re-validation against this generation:
         // the candidate was resolved (free/tools/vision filtered)
         // against an earlier registry generation, and the
@@ -1235,86 +1355,113 @@ impl UpstreamClient for HttpUpstream {
         // otherwise sit alive (a full extra Value tree) for the
         // whole send.
         let mut request_body = std::mem::replace(&mut req.body, serde_json::Value::Null);
-        if let Some(levels) = provider
-            .models
-            .iter()
-            .find(|m| m.id == req.model)
-            .and_then(|m| m.effort_levels.as_ref())
-        {
-            vibe_router_translate::coerce_reasoning_effort(&mut request_body, levels);
-        }
+        // Side bodies forward verbatim (model already rewritten
+        // by the driver): no effort clamping, no chat
+        // translation, no stream-field ownership — only the
+        // derived endpoint URL differs. Everything below (SSRF
+        // already checked, key pool rotation, RPM accounting,
+        // health verdicts) is the shared attempt machinery.
+        let (body, base_url) = if req.operation != UpstreamOperation::Chat {
+            let url = match side_endpoint_url(&provider.transport.base_url, req.operation) {
+                Some(url) => url,
+                None => {
+                    return UpstreamResponse::Transport(transport(
+                        TransportErrorKind::FormatMismatch,
+                        format!(
+                            "execution refused for `{}/{}`: cannot derive a \
+                             /v1/{} URL from the configured base_url (expected \
+                             a `.../chat/completions` endpoint or a `.../v1` base)",
+                            req.provider_id,
+                            req.model,
+                            req.operation.name()
+                        ),
+                    ));
+                }
+            };
+            (request_body, url)
+        } else {
+            if let Some(levels) = provider
+                .models
+                .iter()
+                .find(|m| m.id == req.model)
+                .and_then(|m| m.effort_levels.as_ref())
+            {
+                vibe_router_translate::coerce_reasoning_effort(&mut request_body, levels);
+            }
 
-        // Shape the outgoing body for the provider's wire format.
-        // Content a native format cannot express (audio input
-        // toward Anthropic, an http image toward Gemini/Ollama,
-        // …) is never contacted, no health verdict, and the
-        // driver fails over to a candidate that can serve it
-        // instead of sending a mutilated request upstream.
-        let shaped = match format {
-            WireFormat::OpenAi => Ok(vibe_router_translate::translate_request(
-                WireFormat::OpenAi,
-                WireFormat::OpenAi,
-                request_body,
-                req.stream,
-            )),
-            WireFormat::Anthropic => {
-                vibe_router_translate::openai_to_anthropic_request(&request_body)
-            }
-            WireFormat::Gemini => vibe_router_translate::openai_to_gemini_request(&request_body),
-            WireFormat::Ollama => vibe_router_translate::openai_to_ollama_request(&request_body),
-        };
-        let mut body = match shaped {
-            Ok(body) => body,
-            Err(message) => {
-                return UpstreamResponse::Transport(transport(
-                    TransportErrorKind::NotContacted,
-                    format!("request cannot be expressed in {format} shape: {message}"),
-                ));
-            }
-        };
-        // Stream-field ownership is per format: Gemini carries
-        // model/stream in the URL (no body fields), Ollama
-        // streams by default so `stream` is explicit both ways,
-        // OpenAI/Anthropic get `stream: true` when streaming.
-        match format {
-            WireFormat::Gemini => {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("model");
-                    obj.remove("stream");
+            // Shape the outgoing body for the provider's wire format.
+            // Content a native format cannot express (audio input
+            // toward Anthropic, an http image toward Gemini/Ollama,
+            // …) is never contacted, no health verdict, and the
+            // driver fails over to a candidate that can serve it
+            // instead of sending a mutilated request upstream.
+            let shaped = match format {
+                WireFormat::OpenAi => Ok(vibe_router_translate::translate_request(
+                    WireFormat::OpenAi,
+                    WireFormat::OpenAi,
+                    request_body,
+                    req.stream,
+                )),
+                WireFormat::Anthropic => {
+                    vibe_router_translate::openai_to_anthropic_request(&request_body)
                 }
-            }
-            WireFormat::Ollama => {
-                body["stream"] = serde_json::Value::Bool(req.stream);
-            }
-            WireFormat::OpenAi | WireFormat::Anthropic => {
-                if req.stream {
-                    body["stream"] = serde_json::Value::Bool(true);
+                WireFormat::Gemini => {
+                    vibe_router_translate::openai_to_gemini_request(&request_body)
                 }
-            }
-        }
-        let req = UpstreamRequest { body, ..req };
-        // The effective URL is computed before `route_for` on
-        // both the keyless and pool paths, so a cf-worker relay's
-        // `X-Target-URL` also carries the effective Gemini URL,
-        // never the bare prefix.
-        let base_url = match format {
-            WireFormat::Gemini => match vibe_router_core::gemini_effective_url(
-                &provider.transport.base_url,
-                &req.model,
-                req.stream,
-            ) {
-                Ok(url) => url,
+                WireFormat::Ollama => {
+                    vibe_router_translate::openai_to_ollama_request(&request_body)
+                }
+            };
+            let mut body = match shaped {
+                Ok(body) => body,
                 Err(message) => {
                     return UpstreamResponse::Transport(transport(
                         TransportErrorKind::NotContacted,
-                        message,
+                        format!("request cannot be expressed in {format} shape: {message}"),
                     ));
                 }
-            },
-            WireFormat::OpenAi | WireFormat::Anthropic | WireFormat::Ollama => {
-                provider.transport.base_url.clone()
+            };
+            // Stream-field ownership is per format: Gemini carries
+            // model/stream in the URL (no body fields), Ollama
+            // streams by default so `stream` is explicit both ways,
+            // OpenAI/Anthropic get `stream: true` when streaming.
+            match format {
+                WireFormat::Gemini => {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("model");
+                        obj.remove("stream");
+                    }
+                }
+                WireFormat::Ollama => {
+                    body["stream"] = serde_json::Value::Bool(req.stream);
+                }
+                WireFormat::OpenAi | WireFormat::Anthropic => {
+                    if req.stream {
+                        body["stream"] = serde_json::Value::Bool(true);
+                    }
+                }
             }
+            let base_url = match format {
+                WireFormat::Gemini => match vibe_router_core::gemini_effective_url(
+                    &provider.transport.base_url,
+                    &req.model,
+                    req.stream,
+                ) {
+                    Ok(url) => url,
+                    Err(message) => {
+                        return UpstreamResponse::Transport(transport(
+                            TransportErrorKind::NotContacted,
+                            message,
+                        ));
+                    }
+                },
+                WireFormat::OpenAi | WireFormat::Anthropic | WireFormat::Ollama => {
+                    provider.transport.base_url.clone()
+                }
+            };
+            (body, base_url)
         };
+        let req = UpstreamRequest { body, ..req };
 
         // No pool (no credential, or an empty one): single attempt, still
         // routed through a sticky proxy when one is registered.
@@ -2551,16 +2698,32 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
     Ok(secret)
 }
 
-fn extract_usage(body: &serde_json::Value) -> Option<Usage> {
+fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> Option<Usage> {
     let u = body.get("usage")?;
     // Partial usage is real usage: the old code required *both* token
     // fields and dropped the whole object when one was missing, and it
     // truncated u64 values into u32 with `as` (a >4B-token response
     // wrapped to a small number).
-    let p = u.get("prompt_tokens").and_then(serde_json::Value::as_u64);
+    // Side endpoints report usage in their own vocabulary:
+    // transcriptions/images use `input_tokens`/`output_tokens`,
+    // embeddings/moderations often only `prompt_tokens` +
+    // `total_tokens`. Map stated fields only — a total with no
+    // split counts as prompt-side input for side operations
+    // (that is what an embeddings total is), while chat keeps
+    // its established prompt/completion-only reading.
+    let p = u
+        .get("prompt_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| u.get("input_tokens").and_then(serde_json::Value::as_u64))
+        .or_else(|| {
+            (operation != UpstreamOperation::Chat)
+                .then(|| u.get("total_tokens").and_then(serde_json::Value::as_u64))
+                .flatten()
+        });
     let c = u
         .get("completion_tokens")
-        .and_then(serde_json::Value::as_u64);
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| u.get("output_tokens").and_then(serde_json::Value::as_u64));
     let creation = u
         .get("cache_creation_input_tokens")
         .and_then(serde_json::Value::as_u64)
@@ -2702,10 +2865,10 @@ enum ReadBodyError {
 /// Read a response body as text with a byte cap, mirroring the catalog
 /// fetch pattern: the counter is checked per chunk, so a huge body is cut
 /// off early instead of being read whole and then discarded.
-async fn read_capped_text(
+async fn read_capped_bytes(
     response: reqwest::Response,
     cap: usize,
-) -> Result<String, ReadBodyError> {
+) -> Result<Vec<u8>, ReadBodyError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -2715,7 +2878,163 @@ async fn read_capped_text(
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
+}
+
+async fn read_capped_text(
+    response: reqwest::Response,
+    cap: usize,
+) -> Result<String, ReadBodyError> {
+    Ok(String::from_utf8_lossy(&read_capped_bytes(response, cap).await?).into_owned())
+}
+
+/// Derive a side-endpoint URL from the provider's configured
+/// chat endpoint: `…/v1/chat/completions` → `…/v1/embeddings`
+/// (any prefix before `chat/completions` is preserved, so
+/// `…/openai/v1/chat/completions` → `…/openai/v1/embeddings`),
+/// and a bare `…/v1` base gains the suffix. Anything else — a
+/// custom path the router cannot interpret — is `None`: the
+/// attempt refuses locally and fails over rather than guessing
+/// a URL the operator never stated. A query string on the
+/// configured endpoint is preserved.
+pub(crate) fn side_endpoint_url(base_url: &str, operation: UpstreamOperation) -> Option<String> {
+    let suffix = operation.path_suffix()?;
+    let mut url = url::Url::parse(base_url.trim()).ok()?;
+    let path = url.path().trim_end_matches('/').to_string();
+    let prefix = if let Some(prefix) = path.strip_suffix("/chat/completions") {
+        prefix.to_string()
+    } else if path.ends_with("/v1") {
+        path
+    } else {
+        return None;
+    };
+    url.set_path(&format!("{prefix}/{suffix}"));
+    Some(url.to_string())
+}
+
+/// A 2xx side-endpoint answer carries usable payload for its
+/// operation: embeddings/images a non-empty `data` array,
+/// rerank/moderations a non-empty `results` array (rerank also
+/// accepts the `data` spelling some upstreams state),
+/// transcriptions a `text` string (possibly empty for silence)
+/// or `segments`. Anything else is a broken upstream (502,
+/// fail over), never a fabricated empty success.
+fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> bool {
+    let non_empty_array = |key: &str| {
+        body.get(key)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    match operation {
+        UpstreamOperation::Chat => false,
+        UpstreamOperation::Embeddings | UpstreamOperation::ImagesGenerations => {
+            non_empty_array("data")
+        }
+        UpstreamOperation::Rerank => non_empty_array("results") || non_empty_array("data"),
+        UpstreamOperation::Moderations => non_empty_array("results"),
+        UpstreamOperation::AudioTranscriptions => {
+            body.get("text").is_some_and(serde_json::Value::is_string)
+                || body
+                    .get("segments")
+                    .is_some_and(serde_json::Value::is_array)
+        }
+        // Speech success is bytes; JSON here is unusable.
+        UpstreamOperation::AudioSpeech => false,
+    }
+}
+
+/// The 502 for a 2xx side-endpoint answer without usable
+/// payload (see `usable_side_json`).
+fn unusable_side_response(operation: UpstreamOperation) -> UpstreamResponse {
+    UpstreamResponse::Json {
+        status: 502,
+        body: serde_json::json!({"error": {
+            "message": format!(
+                "upstream returned a 2xx response without a usable {} result",
+                operation.name()
+            ),
+            "type": "upstream_error",
+        }}),
+        usage: None,
+    }
+}
+
+/// Encode parsed multipart parts for one attempt, rewriting
+/// the `model` part to this candidate's upstream id (inserting
+/// it when the client omitted it — the server requires it, so
+/// insertion is defense only). Part names/filenames are
+/// quote-escaped; a part whose name carries CR/LF cannot be
+/// represented and is dropped rather than smuggling headers —
+/// the server's parser already rejects such names, so this is
+/// the second lock. The boundary is derived from the payload
+/// length and a process-unique counter: it only has to not
+/// occur inside the parts, and the length term makes an
+/// accidental collision in a same-length replay negligible;
+/// the counter advances until the boundary occurs in no part.
+fn encode_multipart(parts: &[MultipartPart], model: &str) -> (String, Vec<u8>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let total: usize = parts.iter().map(|part| part.data.len()).sum();
+    // The boundary must not occur inside any part; advance the
+    // counter until it does not (a part containing the first
+    // candidate is exactly the adversarial case).
+    let boundary = loop {
+        let candidate = format!(
+            "----vibe-router-{}-{}",
+            total,
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let needle = candidate.as_bytes();
+        let collides = parts.iter().any(|part| {
+            part.data
+                .windows(needle.len())
+                .any(|window| window == needle)
+        });
+        if !collides {
+            break candidate;
+        }
+    };
+    let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out: Vec<u8> = Vec::new();
+    let mut wrote_model = false;
+    for part in parts {
+        if part.name.contains(['\r', '\n']) {
+            continue;
+        }
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        let mut disposition = format!(
+            "Content-Disposition: form-data; name=\"{}\"",
+            escape(&part.name)
+        );
+        if let Some(filename) = &part.filename {
+            if !filename.contains(['\r', '\n']) {
+                disposition.push_str(&format!("; filename=\"{}\"", escape(filename)));
+            }
+        }
+        out.extend_from_slice(disposition.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        if let Some(content_type) = &part.content_type {
+            if !content_type.contains(['\r', '\n']) {
+                out.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+        if part.name == "model" && part.filename.is_none() {
+            out.extend_from_slice(model.as_bytes());
+            wrote_model = true;
+        } else {
+            out.extend_from_slice(&part.data);
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    if !wrote_model {
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        out.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+        out.extend_from_slice(model.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), out)
 }
 
 /// Read an *error* body best-effort under the byte cap and the

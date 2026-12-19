@@ -232,6 +232,14 @@ pub struct RadarCatalogModel {
     /// Stated free-tier quota limits. Absent = not stated.
     #[serde(default, deserialize_with = "de_limits")]
     pub limits: Option<FeedLimits>,
+    /// Stated capability names (`embeddings`, `rerank`,
+    /// `moderations`, `audio_speech`, `audio_transcriptions`,
+    /// `images_generations`, …). Positive evidence only: this
+    /// is the sole catalog signal that lets a side endpoint
+    /// route to the model; absent/malformed = none stated,
+    /// never inferred from the id.
+    #[serde(default, deserialize_with = "de_capabilities")]
+    pub capabilities: Vec<String>,
 }
 
 /// A catalog model id that can be addressed as `provider/model`:
@@ -257,7 +265,11 @@ impl RadarCatalogModel {
             name: None,
             context: nonzero_context_length(self.context_length),
             max_output: nonzero_limit(self.max_output),
-            capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
+            capabilities: stated_capabilities(
+                self.supports_tools,
+                self.supports_vision,
+                &self.capabilities,
+            ),
             effort_levels: None,
             supports_tools: self.supports_tools,
             supports_vision: self.supports_vision,
@@ -352,6 +364,14 @@ pub struct CatalogModel {
     /// Stated free-tier quota limits. Absent = not stated.
     #[serde(default, deserialize_with = "de_limits")]
     pub limits: Option<FeedLimits>,
+    /// Stated capability names (`embeddings`, `rerank`,
+    /// `moderations`, `audio_speech`, `audio_transcriptions`,
+    /// `images_generations`, …). Positive evidence only: this
+    /// is the sole catalog signal that lets a side endpoint
+    /// route to the model; absent/malformed = none stated,
+    /// never inferred from the id.
+    #[serde(default, deserialize_with = "de_capabilities")]
+    pub capabilities: Vec<String>,
 }
 
 impl CatalogModel {
@@ -364,7 +384,11 @@ impl CatalogModel {
             name: self.name.clone(),
             context: nonzero_limit(self.context),
             max_output: nonzero_limit(self.max_output),
-            capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
+            capabilities: stated_capabilities(
+                self.supports_tools,
+                self.supports_vision,
+                &self.capabilities,
+            ),
             // Unknown level strings are dropped fail-closed: the router
             // never advertises a level it cannot order on the ladder.
             effort_levels: self
@@ -583,18 +607,44 @@ pub(crate) fn parse_stated_limits(value: &serde_json::Value) -> Option<StatedLim
     parse_feed_limits(value).and_then(|limits| limits.to_stated())
 }
 
-/// Positive capability evidence from stated tri-states. A stated
-/// `false` records nothing here — the tri-state fields on the spec
-/// carry the negative; this list is positive evidence only.
+/// Tolerant `capabilities` parsing: an array's string entries
+/// are kept (bounded), anything else — a bare string, an object,
+/// non-string entries — states nothing. Never errors, so a
+/// capability shape the router does not understand degrades to
+/// "none stated" instead of skipping the entry; unknown names
+/// drop later in `sanitize_capabilities`, fail-closed.
+fn de_capabilities<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .take(64)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Positive capability evidence from stated tri-states plus the
+/// stated capability-name list. A stated `false` records
+/// nothing here — the tri-state fields on the spec carry the
+/// negative; this list is positive evidence only.
 fn stated_capabilities(
     supports_tools: Option<bool>,
     supports_vision: Option<bool>,
+    names: &[String],
 ) -> Vec<Capability> {
-    let mut caps = Vec::new();
-    if supports_tools == Some(true) {
+    let mut caps = vibe_router_core::sanitize_capabilities(names);
+    if supports_tools == Some(true) && !caps.contains(&Capability::Tools) {
         caps.push(Capability::Tools);
     }
-    if supports_vision == Some(true) {
+    if supports_vision == Some(true) && !caps.contains(&Capability::Vision) {
         caps.push(Capability::Vision);
     }
     caps
@@ -658,6 +708,14 @@ pub struct RadarProviderModel {
     /// Stated free-tier quota limits. Absent = not stated.
     #[serde(default, deserialize_with = "de_limits")]
     pub limits: Option<FeedLimits>,
+    /// Stated capability names (`embeddings`, `rerank`,
+    /// `moderations`, `audio_speech`, `audio_transcriptions`,
+    /// `images_generations`, …). Positive evidence only: this
+    /// is the sole catalog signal that lets a side endpoint
+    /// route to the model; absent/malformed = none stated,
+    /// never inferred from the id.
+    #[serde(default, deserialize_with = "de_capabilities")]
+    pub capabilities: Vec<String>,
 }
 
 impl RadarProviderModel {
@@ -683,7 +741,11 @@ impl RadarProviderModel {
             name: None,
             context: nonzero_context_length(self.context_length),
             max_output: nonzero_limit(self.max_output),
-            capabilities: stated_capabilities(self.supports_tools, self.supports_vision),
+            capabilities: stated_capabilities(
+                self.supports_tools,
+                self.supports_vision,
+                &self.capabilities,
+            ),
             effort_levels: self
                 .effort_levels
                 .as_ref()
@@ -769,6 +831,14 @@ pub struct KeylessModelDetailed {
     /// Stated free-tier quota limits. Absent = not stated.
     #[serde(default, deserialize_with = "de_limits")]
     pub limits: Option<FeedLimits>,
+    /// Stated capability names (`embeddings`, `rerank`,
+    /// `moderations`, `audio_speech`, `audio_transcriptions`,
+    /// `images_generations`, …). Positive evidence only: this
+    /// is the sole catalog signal that lets a side endpoint
+    /// route to the model; absent/malformed = none stated,
+    /// never inferred from the id.
+    #[serde(default, deserialize_with = "de_capabilities")]
+    pub capabilities: Vec<String>,
 }
 impl KeylessModel {
     pub fn id(&self) -> &str {
@@ -809,6 +879,7 @@ impl KeylessModel {
                 capabilities: stated_capabilities(
                     detailed.supports_tools,
                     detailed.supports_vision,
+                    &detailed.capabilities,
                 ),
                 effort_levels: None,
                 supports_tools: detailed.supports_tools,

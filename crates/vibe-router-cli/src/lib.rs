@@ -2354,6 +2354,7 @@ fn config_model_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
                 "max_output": m.max_output,
                 "supports_tools": m.supports_tools,
                 "supports_vision": m.supports_vision,
+                "capabilities": m.capabilities.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
                 "free": m.free,
                 "price_micros": m.price_micros.map(|p| serde_json::json!({
                     "prompt": p.prompt,

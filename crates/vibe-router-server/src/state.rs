@@ -2413,6 +2413,7 @@ pub fn provider_from_runtime(
                 tier: m.tier.clone(),
                 quality_score: m.quality_score,
                 quality_source: m.quality_source.clone(),
+                capabilities: m.capabilities.clone(),
             })
             .collect(),
         passthrough: rp.passthrough,
@@ -2467,6 +2468,7 @@ pub fn runtime_from_provider_config(
                 tier: m.tier.clone(),
                 quality_score: m.quality_score,
                 quality_source: m.quality_source.clone(),
+                capabilities: m.capabilities.clone(),
             })
             .collect(),
         passthrough: p.passthrough,
@@ -2978,6 +2980,7 @@ mod tests {
                 tier: None,
                 quality_score: None,
                 quality_source: None,
+                capabilities: Vec::new(),
             }],
             passthrough: false,
             billing: None,
@@ -3424,6 +3427,7 @@ mod tests {
                 tier: Some("strong".into()),
                 quality_score: Some(0.9),
                 quality_source: Some("benchmark:test".into()),
+                capabilities: vec!["embeddings".into()],
             }],
             passthrough: false,
             billing: None,
@@ -3496,6 +3500,7 @@ mod tests {
                 tier: None,
                 quality_score: None,
                 quality_source: None,
+                capabilities: Vec::new(),
             }],
             passthrough: false,
             billing: None,
@@ -4525,6 +4530,7 @@ mod tests {
                             tier: None,
                             quality_score: None,
                             quality_source: None,
+                            capabilities: Vec::new(),
                         })
                         .collect(),
                     passthrough: false,

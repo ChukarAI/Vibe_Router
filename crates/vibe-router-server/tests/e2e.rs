@@ -46,6 +46,7 @@ fn provider(id: &str, url: &str) -> ProviderConfig {
             tier: None,
             quality_score: None,
             quality_source: None,
+            capabilities: Vec::new(),
         }],
         passthrough: false,
         billing: None,
@@ -1236,6 +1237,7 @@ async fn disabled_runtime_provider_stays_disabled_across_restart_restore() {
             tier: None,
             quality_score: None,
             quality_source: None,
+            capabilities: Vec::new(),
         }],
         passthrough: false,
         billing: None,
@@ -2239,6 +2241,7 @@ async fn provider_key_pool_rotates_and_survives_429() {
             tier: None,
             quality_score: None,
             quality_source: None,
+            capabilities: Vec::new(),
         }],
         passthrough: false,
         billing: None,
@@ -2524,6 +2527,7 @@ async fn provider_api_exposes_key_counts() {
             tier: None,
             quality_score: None,
             quality_source: None,
+            capabilities: Vec::new(),
         }],
         passthrough: false,
         billing: None,
@@ -4113,6 +4117,7 @@ fn pooled_cfg(url: &str, keys: Vec<&str>) -> AppConfig {
             tier: None,
             quality_score: None,
             quality_source: None,
+            capabilities: Vec::new(),
         }],
         passthrough: false,
         billing: None,
@@ -9447,4 +9452,438 @@ async fn free_tiers_endpoint_states_unknown_without_catalog_limits() {
             .any(|n| n.as_str().unwrap_or("").contains("never multiplied")),
         "honesty notes ride the payload: {v}"
     );
+}
+
+// ---------------------------------------------------------------- side endpoints
+//
+// Stated-capability gating: a side endpoint routes only to a
+// model whose declaration states the matching capability. The
+// mock upstream is the same loopback double as chat; its URL is
+// `.../v1/chat/completions`, so a correct side call arrives at
+// `.../v1/<side-path>` with the upstream model id rewritten.
+
+fn side_cfg(providers: Vec<ProviderConfig>, combos: Vec<ComboConfig>) -> AppConfig {
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    cfg.providers = providers;
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = combos;
+    cfg.router.combos = cfg.combos.clone();
+    cfg
+}
+
+fn capable_provider(id: &str, url: &str, capabilities: &[&str]) -> ProviderConfig {
+    let mut p = provider(id, url);
+    p.models[0].capabilities = capabilities.iter().map(|c| c.to_string()).collect();
+    p
+}
+
+#[tokio::test]
+async fn embeddings_route_to_stated_capable_model() {
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "emb/m", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["data"][0]["embedding"][1], 0.2);
+    assert_eq!(v["model"], "emb/m", "client model string echoed");
+    let sent = mock.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/embeddings "), "{sent}");
+    assert!(
+        sent.contains(r#""model":"m""#),
+        "upstream id rewritten: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn side_endpoint_never_routes_to_chat_only_model() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    // Model id *looks* like an embedding model; nothing states it.
+    let mut p = provider("chatty", &mock.url());
+    p.models[0].id = "text-embedding-3".into();
+    let cfg = side_cfg(
+        vec![p],
+        vec![ComboConfig {
+            name: "side-combo".into(),
+            description: None,
+            models: vec!["chatty/text-embedding-3".into()],
+        }],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    for model in ["chatty/text-embedding-3", "side-combo"] {
+        let resp = client()
+            .post(format!("{base}/v1/embeddings"))
+            .json(&serde_json::json!({"model": model, "input": "hello"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{model} must not serve embeddings");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "model_not_found");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("embeddings"),
+            "{v}"
+        );
+    }
+    assert_eq!(mock.request_count(), 0, "no upstream contact when gated");
+}
+
+#[tokio::test]
+async fn side_combo_skips_incapable_and_fails_over() {
+    let bad = MockUpstream::json(500, "ERR", r#"{"error":{"message":"boom"}}"#).await;
+    let mut good = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[1.0]}],"usage":{"prompt_tokens":1,"total_tokens":1}}"#,
+    )
+    .await;
+    let chat_only = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = side_cfg(
+        vec![
+            provider("chatty", &chat_only.url()),
+            capable_provider("bad", &bad.url(), &["embeddings"]),
+            capable_provider("good", &good.url(), &["embeddings"]),
+        ],
+        vec![ComboConfig {
+            name: "emb-combo".into(),
+            description: None,
+            models: vec!["chatty/m".into(), "bad/m".into(), "good/m".into()],
+        }],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "emb-combo", "input": ["a", "b"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "failover past the 500 to good");
+    assert_eq!(
+        chat_only.request_count(),
+        0,
+        "chat-only member never contacted"
+    );
+    assert_eq!(bad.wait_for_requests(1).await, 1);
+    let sent = good.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/embeddings "), "{sent}");
+}
+
+#[tokio::test]
+async fn rerank_and_moderations_route_verbatim() {
+    let mut rerank_mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"r1","results":[{"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.1}]}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("rr", &rerank_mock.url(), &["rerank"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/rerank"))
+        .json(&serde_json::json!({
+            "model": "rr/m", "query": "q", "documents": ["d0", "d1"], "top_n": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["results"][0]["index"], 1);
+    let sent = rerank_mock.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/rerank "), "{sent}");
+    assert!(
+        sent.contains(r#""top_n":1"#),
+        "extra fields verbatim: {sent}"
+    );
+
+    let mut mod_mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"mod1","model":"m","results":[{"flagged":false,"categories":{},"category_scores":{}}]}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("mod", &mod_mock.url(), &["moderations"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/moderations"))
+        .json(&serde_json::json!({"model": "mod/m", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["results"][0]["flagged"], false);
+    assert_eq!(v["model"], "mod/m");
+    let sent = mod_mock.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/moderations "), "{sent}");
+}
+
+#[tokio::test]
+async fn audio_speech_returns_binary_audio() {
+    let audio = vec![0xff, 0xfb, 0x90, 0x00, 1, 2, 3, 4];
+    let mut mock = MockUpstream::bytes(200, "audio/mpeg", audio.clone()).await;
+    let cfg = side_cfg(
+        vec![capable_provider("tts", &mock.url(), &["audio_speech"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/audio/speech"))
+        .json(&serde_json::json!({"model": "tts/m", "input": "hello", "voice": "alloy"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "audio/mpeg");
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), audio.as_slice());
+    let sent = mock.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/audio/speech "), "{sent}");
+}
+
+#[tokio::test]
+async fn audio_transcriptions_multipart_rewrites_model() {
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"text":"hello world","usage":{"type":"tokens","input_tokens":10,"output_tokens":2,"total_tokens":12}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let boundary = "----test-boundary-42";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nFAKEWAVBYTES\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n\
+         --{boundary}--\r\n"
+    );
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["text"], "hello world");
+    let sent = mock.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/audio/transcriptions "), "{sent}");
+    assert!(sent.contains("FAKEWAVBYTES"), "file part forwarded: {sent}");
+    assert!(sent.contains("filename=\"a.wav\""), "{sent}");
+    assert!(
+        sent.contains("\r\n\r\nm\r\n"),
+        "model part rewritten to upstream id: {sent}"
+    );
+    assert!(
+        !sent.contains("stt/m"),
+        "client model string not forwarded: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn images_generations_route_and_fill_created() {
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"data":[{"url":"https://example.test/i.png"}]}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "img",
+            &mock.url(),
+            &["images_generations"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/images/generations"))
+        .json(&serde_json::json!({"model": "img/m", "prompt": "a cat", "n": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["data"][0]["url"], "https://example.test/i.png");
+    assert!(v["created"].as_u64().is_some_and(|t| t > 0), "{v}");
+    let sent = mock.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/images/generations "), "{sent}");
+}
+
+#[tokio::test]
+async fn side_validation_and_auth_gate_before_upstream() {
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","data":[{"embedding":[0.0]}]}"#,
+    )
+    .await;
+    let mut cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    cfg.server.api_keys = vec!["sk-secret".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    // No key: 401 like chat, body never routed.
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "emb/m", "input": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    // Missing input / stream:true: 400 with the key.
+    for body in [
+        serde_json::json!({"model": "emb/m"}),
+        serde_json::json!({"model": "emb/m", "input": "x", "stream": true}),
+        serde_json::json!({"input": "x"}),
+    ] {
+        let resp = client()
+            .post(format!("{base}/v1/embeddings"))
+            .bearer_auth("sk-secret")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{body}");
+    }
+    assert_eq!(mock.request_count(), 0);
+    // Models list states the capability; chat-only stays empty.
+    let v: serde_json::Value = client()
+        .get(format!("{base}/v1/models"))
+        .bearer_auth("sk-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = model_entry(&v, "emb/m");
+    assert_eq!(entry["capabilities"], serde_json::json!(["embeddings"]));
+}
+
+#[tokio::test]
+async fn side_unusable_upstream_and_malformed_multipart_are_honest() {
+    // 2xx without usable payload is a failover verdict (502 at
+    // the transport, terminal 503 with no candidate left — the
+    // chat surface's semantics), not a fabricated empty success.
+    let mock = MockUpstream::json(200, "OK", r#"{"object":"list","data":[]}"#).await;
+    let cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "emb/m", "input": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+
+    // Malformed multipart / missing file / wrong content type.
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", "multipart/form-data; boundary=abc")
+        .body("--abc\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n--abc--\r\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "missing file part");
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .json(&serde_json::json!({"model": "stt/m"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 415, "JSON is not multipart");
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", "multipart/form-data; boundary=abc")
+        .body("not multipart at all")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "garbage body");
+}
+
+#[tokio::test]
+async fn transcription_text_format_passes_through_as_text() {
+    let mock = MockUpstream::bytes(200, "text/plain", b"hello text".to_vec()).await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let boundary = "----text-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\ntext\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n\r\nBYTES\r\n\
+         --{boundary}--\r\n"
+    );
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/plain");
+    assert_eq!(resp.text().await.unwrap(), "hello text");
 }

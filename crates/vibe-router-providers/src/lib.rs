@@ -1521,11 +1521,13 @@ impl ModelRegistry for Registry {
                 .map(|(i, m)| {
                     let cand = Candidate::combo(&combo.name, m).with_index(i);
                     match declared_spec(&data, m) {
-                        Some(spec) => cand.with_stated_metadata(
-                            spec.effective_supports_tools(),
-                            spec.effective_supports_vision(),
-                            spec.effective_free(),
-                        ),
+                        Some(spec) => cand
+                            .with_stated_metadata(
+                                spec.effective_supports_tools(),
+                                spec.effective_supports_vision(),
+                                spec.effective_free(),
+                            )
+                            .with_capabilities(spec.capabilities.clone()),
                         // Passthrough/undeclared member: metadata stays
                         // unknown, never guessed from the id.
                         None => cand,
@@ -1553,11 +1555,13 @@ impl ModelRegistry for Registry {
             }
             let cand = Candidate::direct(target);
             let cand = match p.models.iter().find(|m| m.id == model_id) {
-                Some(spec) => cand.with_stated_metadata(
-                    spec.effective_supports_tools(),
-                    spec.effective_supports_vision(),
-                    spec.effective_free(),
-                ),
+                Some(spec) => cand
+                    .with_stated_metadata(
+                        spec.effective_supports_tools(),
+                        spec.effective_supports_vision(),
+                        spec.effective_free(),
+                    )
+                    .with_capabilities(spec.capabilities.clone()),
                 None => cand,
             };
             return Ok(Resolution::Single(cand));
@@ -1593,6 +1597,7 @@ impl ModelRegistry for Registry {
                     stated_latency_p50_ms: m.stated_latency.and_then(|s| s.p50_ms),
                     stated_success_rate_milli: m.stated_latency.and_then(|s| s.success_rate_milli),
                     stated_samples: m.stated_latency.and_then(|s| s.samples),
+                    capabilities: m.capabilities.clone(),
                 };
                 concrete.insert(info.id.clone(), info.clone());
                 out.push(info);
@@ -1655,6 +1660,24 @@ impl ModelRegistry for Registry {
                 stated_samples: combo_min_u64(
                     members.iter().map(|m| m.and_then(|i| i.stated_samples)),
                 ),
+                // Intersection: only a capability every member
+                // states is guaranteed under failover. An
+                // undeclared member states nothing and empties it.
+                capabilities: {
+                    let mut iter = members.iter();
+                    match iter.next() {
+                        Some(Some(first)) => first
+                            .capabilities
+                            .iter()
+                            .copied()
+                            .filter(|cap| {
+                                iter.clone()
+                                    .all(|m| m.is_some_and(|i| i.capabilities.contains(cap)))
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                },
             });
         }
         // Virtual model aliases. Metadata is copied from the resolved
@@ -1719,6 +1742,7 @@ mod tests {
                     tier: None,
                     quality_score: None,
                     quality_source: None,
+                    capabilities: Vec::new(),
                 })
                 .collect(),
             passthrough,

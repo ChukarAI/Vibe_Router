@@ -62,6 +62,9 @@ pub enum Reply {
     /// wire payloads framed as chunked-encoding bodies, so a
     /// test can split one JSON line across transport chunks.
     Ndjson { chunks: Vec<String> },
+    /// Fixed status + content type + raw bytes (synthesized
+    /// audio, plain-text transcriptions).
+    Bytes(u16, String, Vec<u8>),
     /// Read the request, then hang without answering.
     Hang,
 }
@@ -130,6 +133,11 @@ impl MockUpstream {
         headers: Vec<(String, String)>,
     ) -> Self {
         Self::once(Reply::JsonWithHeaders(status, body.to_string(), headers)).await
+    }
+
+    /// One raw-bytes reply with the given content type (repeats).
+    pub async fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self::once(Reply::Bytes(status, content_type.to_string(), body)).await
     }
 
     /// An SSE stream of `chunks` (each an exact wire payload).
@@ -348,6 +356,15 @@ async fn run_one(mut sock: tokio::net::TcpStream, reply: Reply) -> Vec<u8> {
                 }
                 let _ = sock.write_all(b"0\r\n\r\n").await;
             }
+        }
+        Reply::Bytes(status, content_type, body) => {
+            let head = format!(
+                "HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                reason_phrase(status),
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
         }
         Reply::Hang => {
             // Never respond, never close: the client's timeouts must save it.

@@ -19,8 +19,9 @@ use std::time::Instant;
 
 use tokio::time::sleep;
 use vibe_router_core::{
-    Candidate, ContactSignal, ErrorClassifier, ModelRegistry, Outcome, Resolution, RouterError,
-    RouterResult, TransportErrorKind, UpstreamClient, UpstreamRequest, UpstreamResponse, Usage,
+    Candidate, ContactSignal, ErrorClassifier, ModelRegistry, MultipartPart, Outcome, Resolution,
+    RouterError, RouterResult, TransportErrorKind, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage,
 };
 use vibe_router_health::{HealthView, Usability};
 
@@ -354,6 +355,32 @@ where
 
     /// Route `body` (a client request already validated) to a provider.
     pub async fn route(&self, body: serde_json::Value) -> RouterResult<Routed> {
+        self.route_operation(body, UpstreamOperation::Chat, None)
+            .await
+    }
+
+    /// Route one side-endpoint request (`embeddings`, `rerank`,
+    /// `moderations`, `audio/speech`, `audio/transcriptions`,
+    /// `images/generations`) through the same failover engine.
+    ///
+    /// Gating is stated-capability only, and stricter than the
+    /// chat tools/vision filter: a candidate without the
+    /// operation's capability in its declaration is *removed*,
+    /// not demoted — unknown is not capable here, and a
+    /// chat-only model must never receive an embeddings request
+    /// as a last resort. When no candidate states the
+    /// capability the answer is an honest 404 naming the
+    /// declaration that would enable it, before any upstream
+    /// contact. `multipart` carries the parsed form parts for
+    /// transcriptions (the JSON `body` then holds only
+    /// `model`); the transport rewrites the model part per
+    /// candidate.
+    pub async fn route_operation(
+        &self,
+        body: serde_json::Value,
+        operation: UpstreamOperation,
+        multipart: Option<Vec<MultipartPart>>,
+    ) -> RouterResult<Routed> {
         let requested = body
             .get("model")
             .and_then(|v| v.as_str())
@@ -362,10 +389,14 @@ where
         if requested.is_empty() {
             return Err(RouterError::BadRequest("missing `model` field".to_string()));
         }
-        let stream = body
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // Side endpoints never stream through this engine: the
+        // server rejects `stream: true` there, and a stray field
+        // must not turn an embeddings call into an SSE attempt.
+        let stream = operation == UpstreamOperation::Chat
+            && body
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
         let (mut candidates, is_chain) = match self.registry.resolve(&requested)? {
             Resolution::Single(c) => (vec![c], false),
@@ -388,6 +419,27 @@ where
         for (i, cand) in candidates.iter_mut().enumerate() {
             cand.index = i;
         }
+        // Side-endpoint capability gate (see `route_operation`):
+        // keep only candidates whose declaration states the
+        // capability. Indices are restamped so `fell_back_past`
+        // counts eligible candidates passed over, not ineligible
+        // members that were never candidates for this surface.
+        if let Some(required) = operation.required_capability() {
+            candidates.retain(|c| c.capabilities.contains(&required));
+            if candidates.is_empty() {
+                return Err(RouterError::ModelNotFound {
+                    requested,
+                    detail: format!(
+                        "no candidate states the `{}` capability required by POST /v1/{}; declare capabilities on a provider model (or state it in the catalog) — capability is never inferred from a model id",
+                        required.as_str(),
+                        operation.name(),
+                    ),
+                });
+            }
+            for (i, cand) in candidates.iter_mut().enumerate() {
+                cand.index = i;
+            }
+        }
         // Original indices of candidates removed or demoted
         // ahead of where they stood (capability / budget). At
         // success, those ahead of the serving candidate count
@@ -404,8 +456,8 @@ where
         // routing stricter than it was before the filter existed
         // (the old safety valve, generalised: if all are stated
         // incapable the original order stands).
-        let needs_tools = request_needs_tools(&body);
-        let has_image = request_has_image(&body);
+        let needs_tools = operation == UpstreamOperation::Chat && request_needs_tools(&body);
+        let has_image = operation == UpstreamOperation::Chat && request_has_image(&body);
         if needs_tools || has_image {
             let incapable = |c: &Candidate| {
                 (needs_tools && c.supports_tools == Some(false))
@@ -681,6 +733,8 @@ where
                     .attempt(
                         cand,
                         &body,
+                        operation,
+                        multipart.as_deref(),
                         stream,
                         deadline,
                         attempt_started,
@@ -921,10 +975,13 @@ where
 
     /// Attempt one candidate: same-candidate retries per the classifier's
     /// table, then classify the final failure and record it into health.
+    #[allow(clippy::too_many_arguments)]
     async fn attempt(
         &self,
         cand: &Candidate,
         body: &serde_json::Value,
+        operation: UpstreamOperation,
+        multipart: Option<&[MultipartPart]>,
         stream: bool,
         deadline: Instant,
         attempt_started: Instant,
@@ -1008,6 +1065,8 @@ where
             model: upstream_model.to_string(),
             body: upstream_body,
             stream,
+            operation,
+            multipart: multipart.map(<[MultipartPart]>::to_vec),
             connect_timeout: self.policy.connect_timeout,
             first_chunk_timeout: self.policy.first_chunk_timeout,
             chunk_stall_timeout: self.policy.chunk_stall_timeout,
@@ -1183,6 +1242,7 @@ where
                     guard.in_flight_owned = false;
                     let usage = match &response {
                         UpstreamResponse::Json { usage, .. } => *usage,
+                        UpstreamResponse::Binary(binary) => binary.usage,
                         _ => None,
                     };
                     // Streams are judged by the pump when they end, not
@@ -1595,6 +1655,19 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
             }
         }
         UpstreamResponse::Stream { .. } => ResponseClass::Ok,
+        UpstreamResponse::Binary(binary) => {
+            let status = &binary.status;
+            if (200..300).contains(status) {
+                ResponseClass::Ok
+            } else {
+                // The transport only builds Binary for 2xx; a
+                // non-2xx here is still an HTTP failure verdict.
+                ResponseClass::Fail {
+                    status: *status,
+                    body: format!("upstream returned HTTP {status}"),
+                }
+            }
+        }
         UpstreamResponse::Transport(e)
             if matches!(
                 e.kind,

@@ -179,6 +179,10 @@ pub struct RuntimeModel {
     pub quality_score: Option<f64>,
     #[serde(default)]
     pub quality_source: Option<String>,
+    /// Stated capability names (side-endpoint gating); absent
+    /// in older stored JSON reads back as none stated.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 /// A combo authored at runtime, keyed by name.
@@ -231,6 +235,7 @@ impl From<RuntimeProvider> for types::Provider {
                     tier: m.tier,
                     quality_score: m.quality_score,
                     quality_source: m.quality_source,
+                    capabilities: m.capabilities,
                 })
                 .collect(),
             passthrough: rp.passthrough,
@@ -269,6 +274,7 @@ impl From<types::Provider> for RuntimeProvider {
                     tier: m.tier,
                     quality_score: m.quality_score,
                     quality_source: m.quality_source,
+                    capabilities: m.capabilities,
                 })
                 .collect(),
             passthrough: p.passthrough,
@@ -463,6 +469,7 @@ mod tests {
                 tier: Some("strong".into()),
                 quality_score: Some(0.5),
                 quality_source: Some("src".into()),
+                capabilities: vec!["embeddings".into()],
             }],
             passthrough: true,
             billing: None,

@@ -5030,6 +5030,7 @@ mod tests {
                 tier: Some("strong".into()),
                 quality_score: Some(0.9),
                 quality_source: Some("benchmark:test".into()),
+                capabilities: vec!["embeddings".into()],
             }],
             passthrough: true,
             billing: None,

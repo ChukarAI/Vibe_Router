@@ -580,6 +580,8 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         model: model.to_string(),
         body: serde_json::json!({"model": model, "messages": [{"role": "user", "content": "x"}]}),
         stream: false,
+        operation: vibe_router_core::UpstreamOperation::Chat,
+        multipart: None,
         connect_timeout: Duration::from_secs(5),
         first_chunk_timeout: Duration::from_secs(5),
         chunk_stall_timeout: Duration::from_secs(5),

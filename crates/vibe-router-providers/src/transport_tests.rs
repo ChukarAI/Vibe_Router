@@ -40,6 +40,7 @@ fn provider(id: &str, base_url: &str, secret: &str) -> ProviderConfig {
             tier: None,
             quality_score: None,
             quality_source: None,
+            capabilities: Vec::new(),
         }],
         passthrough: false,
         billing: None,
@@ -76,6 +77,7 @@ fn pooled_provider(id: &str, base_url: &str, keys: Vec<&str>) -> ProviderConfig 
             tier: None,
             quality_score: None,
             quality_source: None,
+            capabilities: Vec::new(),
         }],
         passthrough: false,
         billing: None,
@@ -94,6 +96,8 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         model: "m1".into(),
         body: serde_json::json!({"model": "m1", "messages": [{"role":"user","content":"x"}]}),
         stream,
+        operation: vibe_router_core::UpstreamOperation::Chat,
+        multipart: None,
         connect_timeout: timeout,
         first_chunk_timeout: timeout,
         chunk_stall_timeout: timeout,
@@ -3147,4 +3151,42 @@ async fn untranslatable_request_to_gemini_and_ollama_is_not_contacted() {
         other => panic!("expected NotContacted, got {other:?}"),
     }
     assert_eq!(mock.request_count(), 0);
+}
+
+#[test]
+fn side_endpoint_url_derivation_is_stated_shape_only() {
+    use crate::http::side_endpoint_url;
+    use vibe_router_core::UpstreamOperation;
+    assert_eq!(
+        side_endpoint_url(
+            "https://api.openai.com/v1/chat/completions",
+            UpstreamOperation::Embeddings
+        )
+        .as_deref(),
+        Some("https://api.openai.com/v1/embeddings")
+    );
+    assert_eq!(
+        side_endpoint_url(
+            "https://api.groq.com/openai/v1/chat/completions",
+            UpstreamOperation::AudioTranscriptions
+        )
+        .as_deref(),
+        Some("https://api.groq.com/openai/v1/audio/transcriptions")
+    );
+    assert_eq!(
+        side_endpoint_url("https://x.test/v1", UpstreamOperation::Rerank).as_deref(),
+        Some("https://x.test/v1/rerank")
+    );
+    // A custom path states no derivable side URL: refuse, never guess.
+    assert_eq!(
+        side_endpoint_url(
+            "https://x.test/custom/generate",
+            UpstreamOperation::Embeddings
+        ),
+        None
+    );
+    assert_eq!(
+        side_endpoint_url("not a url", UpstreamOperation::Embeddings),
+        None
+    );
 }

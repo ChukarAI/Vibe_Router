@@ -45,6 +45,7 @@ fn file_provider(id: &str, base_url: &str, secret: &str, models: Vec<&str>) -> P
                 tier: None,
                 quality_score: None,
                 quality_source: None,
+                capabilities: Vec::new(),
             })
             .collect(),
         passthrough: false,
@@ -4951,4 +4952,76 @@ async fn rotating_truncated_feed_retention_is_capped() {
     assert!(registry.provider("b0").is_none());
     assert!(registry.provider("c1").is_none());
     assert!(registry.provider("c0").is_some());
+}
+
+#[tokio::test]
+async fn stated_capabilities_ingest_tolerantly_and_gate_resolution() {
+    // Legacy shape: recognized names + aliases state capability,
+    // unknown names drop, a malformed (non-array) value states
+    // nothing — and none of it skips the entry.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"sidecat","base_url":"https://93.184.216.30/v1/chat/completions",
+             "models":[
+                {"id":"emb","capabilities":["embeddings","tts","bogus-cap"]},
+                {"id":"plain","capabilities":"embeddings"},
+                {"id":"named-embedding-model"}
+             ]}
+        ],
+        "daily_free_chain": []
+    })
+    .to_string();
+    let mock = MockUpstream::json(200, "OK", &feed).await;
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_remote_catalog(
+        &reqwest::Client::new(),
+        &registry,
+        &mock.url(),
+        &mut tracked,
+    )
+    .await
+    .expect("sync ok");
+    let p = registry.provider("sidecat").expect("registered");
+    let emb = p.models.iter().find(|m| m.id == "emb").unwrap();
+    assert!(emb
+        .capabilities
+        .contains(&vibe_router_core::Capability::Embeddings));
+    assert!(emb
+        .capabilities
+        .contains(&vibe_router_core::Capability::AudioSpeech));
+    assert_eq!(emb.capabilities.len(), 2, "unknown name dropped");
+    for id in ["plain", "named-embedding-model"] {
+        let model = p.models.iter().find(|m| m.id == id).unwrap();
+        assert!(
+            model.capabilities.is_empty(),
+            "{id}: malformed/absent capabilities state nothing, id text states nothing"
+        );
+    }
+    // Resolution carries the stated set onto the candidate the
+    // side-endpoint gate reads.
+    let resolution = registry.resolve("sidecat/emb").expect("resolves");
+    let candidates = resolution.into_candidates();
+    assert!(candidates[0]
+        .capabilities
+        .contains(&vibe_router_core::Capability::Embeddings));
+    // Snapshot replay preserves the stated set (serde round-trip
+    // of the retained feed).
+    let payload = tracked
+        .snapshot_payload("https://93.184.216.30/catalog.json")
+        .expect("snapshot");
+    let registry2 = empty_registry();
+    let mut tracked2 = CatalogTracked::default();
+    crate::catalog::apply_catalog_snapshot(
+        &registry2,
+        &mut tracked2,
+        &payload,
+        "https://93.184.216.30/catalog.json",
+    )
+    .await
+    .expect("replay ok");
+    let p2 = registry2.provider("sidecat").expect("replayed");
+    assert!(p2.models[0]
+        .capabilities
+        .contains(&vibe_router_core::Capability::Embeddings));
 }

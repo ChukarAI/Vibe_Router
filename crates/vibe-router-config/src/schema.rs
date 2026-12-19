@@ -586,6 +586,26 @@ impl RouterConfig {
                     }
                 }
             }
+            // Capability declarations name known capabilities only;
+            // a typo (`embeding`) would silently leave the side
+            // endpoint ungated for this model, so it is a config
+            // error like an effort-level typo.
+            for m in &p.models {
+                for cap in &m.capabilities {
+                    if vibe_router_core::Capability::parse_stated(cap).is_none() {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` model `{}` declares unknown capability `{cap}` (expected one of: {})",
+                            p.id,
+                            m.id,
+                            vibe_router_core::Capability::ALL
+                                .iter()
+                                .map(|c| c.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
+                }
+            }
             // Static header names/values must be valid HTTP field
             // syntax. reqwest's builder *panics* on an invalid
             // header, so a typo here used to crash every request
@@ -2352,6 +2372,16 @@ pub struct ModelConfig {
     /// Source of the tier/score statement, advertised verbatim.
     #[serde(default)]
     pub quality_source: Option<String>,
+    /// Stated capabilities beyond tools/vision, by canonical
+    /// name: `embeddings`, `rerank`, `moderations`,
+    /// `audio_speech`, `audio_transcriptions`,
+    /// `images_generations` (aliases `tts`/`stt`/… parse too;
+    /// see `Capability::parse_stated`). This declaration is the
+    /// ONLY thing that lets a side endpoint route to this
+    /// model — capability is never inferred from the id, and
+    /// an unknown name is a config error, not a silent drop.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -2482,11 +2512,19 @@ impl ProviderConfig {
                 context: m.context.filter(|&v| v > 0),
                 max_output: m.max_output.filter(|&v| v > 0),
                 capabilities: {
-                    let mut caps = Vec::new();
-                    if m.supports_tools == Some(true) {
+                    // Declared names parse tolerantly here (config
+                    // validation already rejected unknowns on the
+                    // file path; a persisted runtime record with a
+                    // stale name degrades to unstated, not a crash).
+                    let mut caps = vibe_router_core::sanitize_capabilities(&m.capabilities);
+                    if m.supports_tools == Some(true)
+                        && !caps.contains(&vibe_router_core::Capability::Tools)
+                    {
                         caps.push(vibe_router_core::Capability::Tools);
                     }
-                    if m.supports_vision == Some(true) {
+                    if m.supports_vision == Some(true)
+                        && !caps.contains(&vibe_router_core::Capability::Vision)
+                    {
                         caps.push(vibe_router_core::Capability::Vision);
                     }
                     caps
@@ -2733,6 +2771,7 @@ price_micros = { prompt = 100, completion = 200 }
 tier = "strong"
 quality_score = 0.9
 quality_source = "benchmark:coding"
+capabilities = ["embeddings", "tts"]
 [[providers.models]]
 id = "gpt-plain:free"
 "#;
@@ -2753,6 +2792,13 @@ id = "gpt-plain:free"
         assert_eq!(quality.tier, Some(vibe_router_core::QualityTier::Strong));
         assert_eq!(quality.score_milli, Some(900));
         assert_eq!(quality.source.as_deref(), Some("benchmark:coding"));
+        assert!(specs[0]
+            .capabilities
+            .contains(&vibe_router_core::Capability::Embeddings));
+        assert!(specs[0]
+            .capabilities
+            .contains(&vibe_router_core::Capability::AudioSpeech));
+        assert!(specs[1].capabilities.is_empty());
         // Omitted metadata stays unknown even with a `:free` suffix.
         assert_eq!(specs[1].effective_supports_tools(), None);
         assert_eq!(specs[1].effective_free(), None);
@@ -3575,6 +3621,7 @@ id = "gpt-x"
         let cases: &[(&str, &str)] = &[
             ("auth.strategy", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[providers.auth]\nstrategy = \"roundrobin\"\n"),
             ("unknown tier", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\ntier = \"strongg\"\n"),
+            ("unknown capability", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\ncapabilities = [\"embeding\"]\n"),
             ("quality_score", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\nquality_score = 1.7\n"),
             ("quality_score", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\nquality_score = -0.1\n"),
             ("context must be > 0", "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n[[providers.models]]\nid = \"m\"\ncontext = 0\n"),

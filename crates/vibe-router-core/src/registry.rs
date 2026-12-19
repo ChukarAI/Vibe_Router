@@ -3,7 +3,7 @@
 //! The registry is a trait so `vibe-router-routing` never imports `vibe-router-providers` or
 //! config; the server wires concrete implementations in at startup.
 
-use crate::{Candidate, PriceMicros, QualityTier, Resolution, RouterError};
+use crate::{Candidate, Capability, PriceMicros, QualityTier, Resolution, RouterError};
 
 /// Measured serving quality for one `provider/model`, aggregated from
 /// recorded usage over a trailing window. Fed to the registry by the
@@ -92,6 +92,12 @@ pub struct ModelInfo {
     /// over members, all members known (the weakest evidence base
     /// is what the combo can claim).
     pub stated_samples: Option<u64>,
+    /// Stated capabilities (positive evidence only; empty =
+    /// none stated, never "none supported"). For a combo: the
+    /// intersection over members — a capability every member
+    /// states, since failover may land on any of them; a
+    /// member with nothing stated empties the intersection.
+    pub capabilities: Vec<Capability>,
 }
 
 impl ModelInfo {
@@ -117,6 +123,7 @@ impl ModelInfo {
             stated_latency_p50_ms: None,
             stated_success_rate_milli: None,
             stated_samples: None,
+            capabilities: Vec::new(),
         }
     }
 }

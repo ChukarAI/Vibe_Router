@@ -511,7 +511,15 @@ pub fn sanitize_effort_levels(levels: &[String]) -> Option<Vec<String>> {
     )
 }
 
-/// A capability a model may advertise.
+/// A capability a model may advertise. Every variant is positive
+/// evidence only: a source (config declaration, catalog feed,
+/// discovery entry) explicitly stated it. Absence is unknown,
+/// never a stated negative, and no variant is ever derived from
+/// the model id — an id containing `embed` or `tts` states
+/// nothing. The side-endpoint variants (`Embeddings` …
+/// `ImagesGenerations`) gate the OpenAI-compatible side surfaces:
+/// only a candidate whose declaration carries the matching
+/// variant may serve that endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
     Tools,
@@ -519,6 +527,101 @@ pub enum Capability {
     AudioInput,
     VideoInput,
     Pdf,
+    /// `POST /v1/embeddings`.
+    Embeddings,
+    /// `POST /v1/rerank`.
+    Rerank,
+    /// `POST /v1/moderations`.
+    Moderations,
+    /// `POST /v1/audio/speech` (text-to-speech).
+    AudioSpeech,
+    /// `POST /v1/audio/transcriptions` (speech-to-text).
+    AudioTranscriptions,
+    /// `POST /v1/images/generations`.
+    ImagesGenerations,
+}
+
+impl Capability {
+    /// Canonical stated spelling (config `capabilities = [...]`,
+    /// catalog `capabilities` arrays, `GET /v1/models`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::Tools => "tools",
+            Capability::Vision => "vision",
+            Capability::AudioInput => "audio_input",
+            Capability::VideoInput => "video_input",
+            Capability::Pdf => "pdf",
+            Capability::Embeddings => "embeddings",
+            Capability::Rerank => "rerank",
+            Capability::Moderations => "moderations",
+            Capability::AudioSpeech => "audio_speech",
+            Capability::AudioTranscriptions => "audio_transcriptions",
+            Capability::ImagesGenerations => "images_generations",
+        }
+    }
+
+    /// Parse one stated capability name. Case/whitespace variants
+    /// and a small set of unambiguous aliases canonicalize;
+    /// anything else is `None` — unknown vocabulary states
+    /// nothing and is dropped fail-closed by tolerant ingest
+    /// (config validation rejects it instead, so an operator
+    /// typo is loud rather than silently ungated).
+    pub fn parse_stated(raw: &str) -> Option<Self> {
+        let name = raw.trim().to_ascii_lowercase().replace('-', "_");
+        Some(match name.as_str() {
+            "tools" | "tool_calling" | "function_calling" => Capability::Tools,
+            "vision" | "image_input" => Capability::Vision,
+            "audio_input" => Capability::AudioInput,
+            "video_input" => Capability::VideoInput,
+            "pdf" | "pdf_input" => Capability::Pdf,
+            "embeddings" | "embedding" => Capability::Embeddings,
+            "rerank" | "reranking" => Capability::Rerank,
+            "moderations" | "moderation" => Capability::Moderations,
+            "audio_speech" | "speech" | "tts" | "text_to_speech" => Capability::AudioSpeech,
+            "audio_transcriptions"
+            | "transcription"
+            | "transcriptions"
+            | "stt"
+            | "speech_to_text" => Capability::AudioTranscriptions,
+            "images_generations" | "image_generation" | "images" | "text_to_image" => {
+                Capability::ImagesGenerations
+            }
+            _ => return None,
+        })
+    }
+
+    /// Every capability, in canonical order (for error messages
+    /// and exhaustive tests).
+    pub const ALL: [Capability; 11] = [
+        Capability::Tools,
+        Capability::Vision,
+        Capability::AudioInput,
+        Capability::VideoInput,
+        Capability::Pdf,
+        Capability::Embeddings,
+        Capability::Rerank,
+        Capability::Moderations,
+        Capability::AudioSpeech,
+        Capability::AudioTranscriptions,
+        Capability::ImagesGenerations,
+    ];
+}
+
+/// Parse a stated capability list tolerantly: recognized names
+/// canonicalize and dedupe (first occurrence wins), unknown
+/// names drop. Used by catalog/discovery ingest, where a feed
+/// stating vocabulary this build does not know must degrade to
+/// "not stated", never skip the entry or guess.
+pub fn sanitize_capabilities(names: &[String]) -> Vec<Capability> {
+    let mut out: Vec<Capability> = Vec::new();
+    for name in names {
+        if let Some(cap) = Capability::parse_stated(name) {
+            if !out.contains(&cap) {
+                out.push(cap);
+            }
+        }
+    }
+    out
 }
 
 /// A resolved model: a [`ModelSpec`] bound to the provider that serves it.
@@ -848,5 +951,27 @@ mod tests {
         assert_eq!(effort_rank("minimal"), Some(0));
         assert_eq!(effort_rank("xhigh"), Some(4));
         assert_eq!(effort_rank("auto"), None);
+    }
+
+    #[test]
+    fn capability_vocabulary_is_stated_only() {
+        for cap in Capability::ALL {
+            assert_eq!(Capability::parse_stated(cap.as_str()), Some(cap));
+        }
+        assert_eq!(
+            Capability::parse_stated(" TTS "),
+            Some(Capability::AudioSpeech)
+        );
+        assert_eq!(
+            Capability::parse_stated("speech-to-text"),
+            Some(Capability::AudioTranscriptions)
+        );
+        assert_eq!(Capability::parse_stated("embeding"), None);
+        assert_eq!(Capability::parse_stated(""), None);
+        assert_eq!(
+            sanitize_capabilities(&levels(&["embeddings", "bogus", "embedding", "rerank"])),
+            vec![Capability::Embeddings, Capability::Rerank],
+            "unknown drops, aliases dedupe"
+        );
     }
 }

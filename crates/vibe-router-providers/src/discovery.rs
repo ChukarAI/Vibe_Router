@@ -468,11 +468,25 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
         context: u32_field("context_length"),
         max_output: u32_field("max_output"),
         capabilities: {
-            let mut caps = Vec::new();
-            if supports_tools == Some(true) {
+            // Stated capability names, tolerant like the catalog
+            // feed: only an array of strings states anything,
+            // unknown names drop fail-closed.
+            let names: Vec<String> = entry
+                .get("capabilities")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .take(64)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut caps = vibe_router_core::sanitize_capabilities(&names);
+            if supports_tools == Some(true) && !caps.contains(&Capability::Tools) {
                 caps.push(Capability::Tools);
             }
-            if supports_vision == Some(true) {
+            if supports_vision == Some(true) && !caps.contains(&Capability::Vision) {
                 caps.push(Capability::Vision);
             }
             caps

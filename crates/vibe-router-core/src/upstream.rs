@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::Capability;
+
 /// Shared "a send actually left for the upstream" signal.
 ///
 /// The routing driver books an RPM slot before each send and may
@@ -70,6 +72,96 @@ impl ContactSignal {
     }
 }
 
+/// Which OpenAI-compatible surface one attempt serves. `Chat` is
+/// the canonical completion path (all wire formats, translation,
+/// streaming). Every other variant is a *side endpoint*: it is
+/// forwarded verbatim (model id rewritten) to an OpenAI-format
+/// upstream whose model declaration states the matching
+/// [`Capability`] — never translated, never sent to a model that
+/// merely looks like it might serve it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpstreamOperation {
+    #[default]
+    Chat,
+    Embeddings,
+    Rerank,
+    Moderations,
+    AudioSpeech,
+    AudioTranscriptions,
+    ImagesGenerations,
+}
+
+impl UpstreamOperation {
+    /// The stated capability a candidate must carry to serve
+    /// this operation. `None` for chat: chat capability is the
+    /// baseline every declared model is assumed to offer (the
+    /// tools/vision tri-states refine it), while a side endpoint
+    /// requires positive stated evidence.
+    pub fn required_capability(self) -> Option<Capability> {
+        Some(match self {
+            UpstreamOperation::Chat => return None,
+            UpstreamOperation::Embeddings => Capability::Embeddings,
+            UpstreamOperation::Rerank => Capability::Rerank,
+            UpstreamOperation::Moderations => Capability::Moderations,
+            UpstreamOperation::AudioSpeech => Capability::AudioSpeech,
+            UpstreamOperation::AudioTranscriptions => Capability::AudioTranscriptions,
+            UpstreamOperation::ImagesGenerations => Capability::ImagesGenerations,
+        })
+    }
+
+    /// Path suffix replacing `chat/completions` in the provider's
+    /// configured endpoint (or appended to a bare `…/v1` base).
+    /// `None` for chat, whose URL is the configured `base_url`
+    /// exactly as declared. Rerank is `/rerank` (the Cohere/Jina
+    /// shape every OpenAI-compatible rerank upstream states);
+    /// there is no OpenAI rerank endpoint to mirror.
+    pub fn path_suffix(self) -> Option<&'static str> {
+        Some(match self {
+            UpstreamOperation::Chat => return None,
+            UpstreamOperation::Embeddings => "embeddings",
+            UpstreamOperation::Rerank => "rerank",
+            UpstreamOperation::Moderations => "moderations",
+            UpstreamOperation::AudioSpeech => "audio/speech",
+            UpstreamOperation::AudioTranscriptions => "audio/transcriptions",
+            UpstreamOperation::ImagesGenerations => "images/generations",
+        })
+    }
+
+    /// Short name for logs and error messages (`embeddings`, …).
+    pub fn name(self) -> &'static str {
+        match self {
+            UpstreamOperation::Chat => "chat",
+            UpstreamOperation::Embeddings => "embeddings",
+            UpstreamOperation::Rerank => "rerank",
+            UpstreamOperation::Moderations => "moderations",
+            UpstreamOperation::AudioSpeech => "audio/speech",
+            UpstreamOperation::AudioTranscriptions => "audio/transcriptions",
+            UpstreamOperation::ImagesGenerations => "images/generations",
+        }
+    }
+
+    /// Whether a 2xx answer is expected to be non-JSON bytes
+    /// (synthesized audio). Transcriptions answer JSON or plain
+    /// text depending on the client's `response_format`; the
+    /// transport decides from the upstream content type there.
+    pub fn expects_binary(self) -> bool {
+        matches!(self, UpstreamOperation::AudioSpeech)
+    }
+}
+
+/// One part of a `multipart/form-data` request body, parsed by
+/// the server so the `model` field can be rewritten per
+/// candidate during failover (a verbatim byte forward would pin
+/// the first candidate's upstream model id). The transport
+/// re-encodes parts under a fresh boundary per attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartPart {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub data: Vec<u8>,
+}
+
 /// One fully-prepared attempt against a specific provider.
 ///
 /// Built by the routing driver: `body` is the client request with `model`
@@ -81,6 +173,18 @@ pub struct UpstreamRequest {
     pub model: String,
     pub body: Value,
     pub stream: bool,
+    /// Surface this attempt serves; `Chat` unless a side
+    /// endpoint routed it. Side operations require the matching
+    /// stated capability on the executing generation's model
+    /// declaration (re-validated at execution like
+    /// `require_free`) and an OpenAI-format provider whose
+    /// endpoint URL can be derived (see
+    /// [`UpstreamOperation::path_suffix`]).
+    pub operation: UpstreamOperation,
+    /// Parsed multipart parts for `audio/transcriptions`;
+    /// `Some` replaces `body` as the wire payload (the `model`
+    /// part is rewritten to [`Self::model`] at encode time).
+    pub multipart: Option<Vec<MultipartPart>>,
     /// Abort if upstream response headers do not arrive in time.
     pub connect_timeout: Duration,
     /// Abort if the first streamed chunk does not arrive in time.
@@ -285,6 +389,18 @@ pub enum TransportErrorKind {
     FormatMismatch,
 }
 
+/// A complete non-JSON answer (synthesized audio, or a
+/// plain-text transcription). Boxed inside [`UpstreamResponse`]
+/// so the enum stays small. `status` is 2xx; non-2xx answers
+/// always arrive as JSON so error classification sees the
+/// provider's message.
+pub struct BinaryResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+    pub usage: Option<Usage>,
+}
+
 /// The outcome of one upstream attempt.
 pub enum UpstreamResponse {
     /// A complete JSON answer. `status` is the upstream HTTP status; 2xx
@@ -304,6 +420,7 @@ pub enum UpstreamResponse {
         status: u16,
         events: tokio::sync::mpsc::Receiver<StreamEvent>,
     },
+    Binary(Box<BinaryResponse>),
     /// Never reached a parseable HTTP response.
     Transport(TransportError),
 }
@@ -313,6 +430,14 @@ impl std::fmt::Debug for UpstreamResponse {
         match self {
             UpstreamResponse::Json { status, .. } => write!(f, "Json(status={status})"),
             UpstreamResponse::Stream { status, .. } => write!(f, "Stream(status={status})"),
+            UpstreamResponse::Binary(binary) => {
+                write!(
+                    f,
+                    "Binary(status={}, bytes={})",
+                    binary.status,
+                    binary.body.len()
+                )
+            }
             UpstreamResponse::Transport(e) => f.debug_tuple("Transport").field(e).finish(),
         }
     }

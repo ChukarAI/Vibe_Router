@@ -1,6 +1,6 @@
 //! The unit the routing core operates on.
 
-use crate::ComboStrategy;
+use crate::{Capability, ComboStrategy};
 
 /// One place a request could be sent, with enough context to fail over.
 ///
@@ -29,6 +29,13 @@ pub struct Candidate {
     /// a known price wins over a free flag). `Some(true)` is the only
     /// value the daily-budget gate treats as free; unknown is not free.
     pub free: Option<bool>,
+    /// Stated capabilities of the concrete model, copied from
+    /// its declaration at resolve time. Positive evidence only:
+    /// a side endpoint may land only on a candidate carrying
+    /// the matching variant; absence is unknown and never
+    /// treated as capable there (the inverse of the tools
+    /// filter, where absence must not block chat).
+    pub capabilities: Vec<Capability>,
 }
 
 impl Candidate {
@@ -41,6 +48,7 @@ impl Candidate {
             supports_tools: None,
             supports_vision: None,
             free: None,
+            capabilities: Vec::new(),
         }
     }
 
@@ -53,6 +61,7 @@ impl Candidate {
             supports_tools: None,
             supports_vision: None,
             free: None,
+            capabilities: Vec::new(),
         }
     }
 
@@ -68,6 +77,12 @@ impl Candidate {
         self.supports_tools = supports_tools;
         self.supports_vision = supports_vision;
         self.free = free;
+        self
+    }
+
+    /// Attach the concrete model's stated capabilities.
+    pub fn with_capabilities(mut self, capabilities: Vec<Capability>) -> Self {
+        self.capabilities = capabilities;
         self
     }
 

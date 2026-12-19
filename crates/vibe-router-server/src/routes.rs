@@ -1334,6 +1334,15 @@ pub async fn chat_completions(
             let mut resp_body = match &routed.response {
                 UpstreamResponse::Json { body, .. } => body.clone(),
                 UpstreamResponse::Stream { .. } => Value::Null, // handled below
+                UpstreamResponse::Binary(_) => {
+                    // Chat never produces Binary (side endpoints
+                    // only); same invariant break as Transport.
+                    tracing::error!("router returned Ok(Binary) for chat");
+                    disconnect_guard.disarm();
+                    return error_response(&RouterError::Internal(
+                        "upstream binary response escaped the router".into(),
+                    ));
+                }
                 UpstreamResponse::Transport(e) => {
                     // The router never returns Ok with a transport failure;
                     // reaching here is an internal invariant break.
@@ -1910,12 +1919,22 @@ pub async fn anthropic_messages(
                     attach_guardrails_headers(&mut resp, guardrails_stats);
                     resp
                 }
+                // Binary is side-endpoint-only; on chat it is
+                // the same invariant break as Transport.
                 UpstreamResponse::Transport(e) => {
                     disconnect_guard.disarm();
                     anthropic_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "api_error",
                         &format!("upstream transport error: {}", e.message),
+                    )
+                }
+                UpstreamResponse::Binary(_) => {
+                    disconnect_guard.disarm();
+                    anthropic_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_error",
+                        "upstream binary response escaped the router",
                     )
                 }
             }
@@ -2289,6 +2308,12 @@ pub async fn responses(
                         e.message
                     )))
                 }
+                UpstreamResponse::Binary(_) => {
+                    disconnect_guard.disarm();
+                    error_response(&RouterError::Internal(
+                        "upstream binary response escaped the router".into(),
+                    ))
+                }
             }
         }
         Err(err) => {
@@ -2315,6 +2340,637 @@ pub async fn responses(
             resp
         }
     }
+}
+
+// ------------------------------------------------- side endpoints
+//
+// OpenAI-compatible side surfaces (`/v1/embeddings`, `/v1/rerank`,
+// `/v1/moderations`, `/v1/audio/speech`, `/v1/audio/transcriptions`,
+// `/v1/images/generations`), routed through the same failover
+// engine as chat with one stricter rule: a candidate may serve a
+// side endpoint only when its declaration *states* the matching
+// capability (`capabilities = ["embeddings"]` in config, a
+// `capabilities` array in the catalog/discovery feed). Unknown is
+// not capable here — a chat-only model never receives an
+// embeddings request, and when nothing states the capability the
+// answer is an honest 404 before any upstream contact, never a
+// fabricated success. Bodies forward verbatim (model id rewritten
+// per candidate) to OpenAI-format upstreams; there is no
+// translation layer for these shapes. Rerank is `/v1/rerank` (the
+// Cohere/Jina shape OpenAI-compatible rerank upstreams state;
+// OpenAI itself has no rerank endpoint).
+
+use vibe_router_core::{MultipartPart, UpstreamOperation};
+
+/// Total input characters accepted on embeddings/moderations/
+/// rerank: generous for batch inputs, bounded so one request
+/// cannot mint unbounded upstream work or memory. The 32 MiB
+/// body limit still applies underneath.
+const MAX_SIDE_INPUT_CHARS: usize = 1_000_000;
+/// Speech input cap (OpenAI states 4096; other upstreams allow
+/// more — 16k is the router's bound, the provider's own limit
+/// still answers honestly below it).
+const MAX_SPEECH_INPUT_CHARS: usize = 16_384;
+/// Image prompt cap.
+const MAX_IMAGE_PROMPT_CHARS: usize = 32_000;
+/// Transcription upload cap: 25 MiB of audio (the stated OpenAI
+/// limit) plus form overhead.
+const MAX_TRANSCRIPTION_BYTES: usize = 26 * 1024 * 1024;
+
+fn side_bad_request(message: String) -> Response {
+    error_response(&RouterError::BadRequest(message))
+}
+
+/// Minimal shape validation per operation. Extra fields pass
+/// through verbatim — the upstream owns its full schema — but
+/// the fields the router itself relies on (`model`, the primary
+/// input) must be present and bounded, and `stream: true` is
+/// rejected rather than silently ignored (these surfaces do not
+/// stream through the router).
+fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<String> {
+    if !body.is_object() {
+        return Some("request body must be a JSON object".into());
+    }
+    if body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return Some(format!(
+            "streaming is not supported on POST /v1/{}",
+            operation.name()
+        ));
+    }
+    let text_len = |value: &Value| -> Option<usize> {
+        match value {
+            Value::String(s) => Some(s.chars().count()),
+            Value::Array(items) => {
+                let mut total = 0usize;
+                for item in items {
+                    match item {
+                        Value::String(s) => total += s.chars().count(),
+                        // Token-id arrays (embeddings input) and
+                        // nested token arrays count one per token.
+                        Value::Number(_) => total += 1,
+                        Value::Array(inner) => total += inner.len(),
+                        _ => return None,
+                    }
+                }
+                Some(total)
+            }
+            _ => None,
+        }
+    };
+    match operation {
+        UpstreamOperation::Embeddings | UpstreamOperation::Moderations => {
+            let Some(input) = body.get("input") else {
+                return Some("`input` is required".into());
+            };
+            match text_len(input) {
+                Some(0) | None => {
+                    Some("`input` must be a non-empty string or array of strings".into())
+                }
+                Some(n) if n > MAX_SIDE_INPUT_CHARS => {
+                    Some(format!("`input` exceeds {MAX_SIDE_INPUT_CHARS} characters"))
+                }
+                Some(_) => None,
+            }
+        }
+        UpstreamOperation::Rerank => {
+            let query_ok = body
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|q| !q.is_empty() && q.chars().count() <= MAX_SIDE_INPUT_CHARS);
+            if !query_ok {
+                return Some("`query` is required and must be a non-empty string".into());
+            }
+            let Some(documents) = body.get("documents").and_then(Value::as_array) else {
+                return Some("`documents` is required and must be an array".into());
+            };
+            if documents.is_empty() || documents.len() > 1000 {
+                return Some("`documents` must contain between 1 and 1000 entries".into());
+            }
+            // Documents are strings, or objects carrying `text`
+            // (the Cohere shape); either way the text is bounded.
+            let mut total = 0usize;
+            for doc in documents {
+                let text = match doc {
+                    Value::String(s) => Some(s.as_str()),
+                    Value::Object(_) => doc.get("text").and_then(Value::as_str),
+                    _ => None,
+                };
+                match text {
+                    Some(t) => total += t.chars().count(),
+                    None => {
+                        return Some(
+                            "each document must be a string or an object with a `text` string"
+                                .into(),
+                        )
+                    }
+                }
+            }
+            if total > MAX_SIDE_INPUT_CHARS {
+                return Some(format!(
+                    "`documents` exceeds {MAX_SIDE_INPUT_CHARS} characters in total"
+                ));
+            }
+            None
+        }
+        UpstreamOperation::AudioSpeech => match body.get("input").and_then(Value::as_str) {
+            Some(input) if !input.is_empty() => {
+                if input.chars().count() > MAX_SPEECH_INPUT_CHARS {
+                    Some(format!(
+                        "`input` exceeds {MAX_SPEECH_INPUT_CHARS} characters"
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => Some("`input` is required and must be a non-empty string".into()),
+        },
+        UpstreamOperation::ImagesGenerations => {
+            match body.get("prompt").and_then(Value::as_str) {
+                Some(prompt) if !prompt.is_empty() => {
+                    if prompt.chars().count() > MAX_IMAGE_PROMPT_CHARS {
+                        return Some(format!(
+                            "`prompt` exceeds {MAX_IMAGE_PROMPT_CHARS} characters"
+                        ));
+                    }
+                }
+                _ => return Some("`prompt` is required and must be a non-empty string".into()),
+            }
+            if let Some(n) = body.get("n") {
+                match n.as_u64() {
+                    Some(n) if (1..=10).contains(&n) => {}
+                    _ => return Some("`n` must be an integer between 1 and 10".into()),
+                }
+            }
+            None
+        }
+        UpstreamOperation::Chat | UpstreamOperation::AudioTranscriptions => None,
+    }
+}
+
+/// Shared side-endpoint routing + accounting: alias resolution,
+/// budget refresh, disconnect booking, usage record, telemetry
+/// headers — the chat surface's discipline, minus cache,
+/// Caveman/RTK/guardrails (message-text transforms with no
+/// meaning on these shapes).
+#[allow(clippy::too_many_arguments)]
+async fn side_route(
+    state: Arc<AppState>,
+    permit: ConcurrencyPermit,
+    headers: &axum::http::HeaderMap,
+    requested_model: String,
+    mut body: Value,
+    operation: UpstreamOperation,
+    multipart: Option<Vec<MultipartPart>>,
+) -> Response {
+    // Held until the response is built, exactly like chat.
+    let _permit = permit;
+    let started = Instant::now();
+    let role = match capped_role(headers) {
+        Ok(role) => role,
+        Err(()) => {
+            return side_bad_request(format!(
+                "`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"
+            ));
+        }
+    };
+    // Router-internal markers never forward on side surfaces
+    // either (a forged `_vibe_*` field must not reach an
+    // upstream that might honour it).
+    if let Some(obj) = body.as_object_mut() {
+        obj.retain(|key, _| !key.starts_with("_vibe_"));
+    }
+    let effective_model = state.registry.resolve_alias(&requested_model);
+    if effective_model != requested_model {
+        body["model"] = Value::String(effective_model);
+    }
+    let mut disconnect_guard = HandlerDisconnectGuard::armed(DisconnectBooking {
+        state: state.clone(),
+        requested_model: requested_model.clone(),
+        role: role.clone(),
+        started,
+        streamed: false,
+    });
+    state.refresh_budget().await;
+    let router = state.router();
+    let routed = router.route_operation(body, operation, multipart).await;
+    match routed {
+        Ok(routed) => {
+            let candidate = routed.candidate;
+            let provider = routed.provider;
+            // No usage from the upstream is an estimated zero,
+            // never a reported zero (chat discipline).
+            let usage = routed
+                .usage
+                .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
+            let rec = record_for(
+                &requested_model,
+                &candidate,
+                &provider,
+                StatusCode::OK.as_u16(),
+                false,
+                &usage,
+                started,
+                routed.fell_back_past as u32,
+                role,
+            );
+            let cost = state.record_usage(rec).await;
+            disconnect_guard.disarm();
+            state
+                .health
+                .record_provider_latency(&provider, started.elapsed().as_millis() as u64);
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let mut resp = match routed.response {
+                UpstreamResponse::Json {
+                    body: mut resp_body,
+                    ..
+                } => {
+                    // Echo the client's model string where the
+                    // upstream stated one; never invent fields
+                    // the shape does not carry (images/rerank).
+                    if resp_body.get("model").is_some() {
+                        resp_body["model"] = Value::String(requested_model.clone());
+                    }
+                    if operation == UpstreamOperation::ImagesGenerations {
+                        ensure_created(&mut resp_body);
+                    }
+                    (StatusCode::OK, Json(resp_body)).into_response()
+                }
+                UpstreamResponse::Binary(binary) => {
+                    let vibe_router_core::BinaryResponse {
+                        content_type,
+                        body: bytes,
+                        ..
+                    } = *binary;
+                    let mut resp = Response::new(Body::from(bytes));
+                    let content_type = content_type
+                        .as_deref()
+                        .and_then(|value| HeaderValue::from_str(value).ok())
+                        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+                    resp.headers_mut()
+                        .insert(header::CONTENT_TYPE, content_type);
+                    resp
+                }
+                UpstreamResponse::Stream { .. } | UpstreamResponse::Transport(_) => {
+                    // Side operations never stream and the router
+                    // never returns Ok with a transport failure.
+                    tracing::error!("router returned a non-side response for {operation:?}");
+                    return error_response(&RouterError::Internal(
+                        "upstream response escaped the router".into(),
+                    ));
+                }
+            };
+            attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+            resp
+        }
+        Err(err) => {
+            let status = err.status();
+            let mut rec = record_for(
+                &requested_model,
+                &Candidate::direct(&requested_model),
+                "",
+                status,
+                false,
+                &vibe_router_core::Usage::default(),
+                started,
+                0,
+                role,
+            );
+            rec.error_code = Some(err.code().to_string());
+            state.record_usage_deferred(rec);
+            disconnect_guard.disarm();
+            error_response(&err)
+        }
+    }
+}
+
+/// JSON side endpoints share one handler shape; each public
+/// handler below pins its operation.
+async fn side_json(
+    state: Arc<AppState>,
+    permit: ConcurrencyPermit,
+    headers: axum::http::HeaderMap,
+    body: Value,
+    operation: UpstreamOperation,
+) -> Response {
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if requested_model.trim().is_empty() {
+        return side_bad_request("`model` is required and must be a string".into());
+    }
+    if requested_model.len() > MAX_MODEL_NAME_BYTES {
+        return side_bad_request(format!("`model` exceeds {MAX_MODEL_NAME_BYTES} bytes"));
+    }
+    if let Some(message) = validate_side_shape(operation, &body) {
+        return side_bad_request(message);
+    }
+    side_route(
+        state,
+        permit,
+        &headers,
+        requested_model,
+        body,
+        operation,
+        None,
+    )
+    .await
+}
+
+pub async fn embeddings(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    OpenAiJson(body): OpenAiJson,
+) -> Response {
+    side_json(state, permit, headers, body, UpstreamOperation::Embeddings).await
+}
+
+pub async fn rerank(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    OpenAiJson(body): OpenAiJson,
+) -> Response {
+    side_json(state, permit, headers, body, UpstreamOperation::Rerank).await
+}
+
+pub async fn moderations(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    OpenAiJson(body): OpenAiJson,
+) -> Response {
+    side_json(state, permit, headers, body, UpstreamOperation::Moderations).await
+}
+
+pub async fn audio_speech(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    OpenAiJson(body): OpenAiJson,
+) -> Response {
+    side_json(state, permit, headers, body, UpstreamOperation::AudioSpeech).await
+}
+
+pub async fn images_generations(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    OpenAiJson(body): OpenAiJson,
+) -> Response {
+    side_json(
+        state,
+        permit,
+        headers,
+        body,
+        UpstreamOperation::ImagesGenerations,
+    )
+    .await
+}
+
+/// `POST /v1/audio/transcriptions` — multipart form (`file`,
+/// `model`, plus provider fields verbatim). The form is parsed
+/// (bounded, hand-rolled) so the `model` part can be rewritten
+/// per candidate during failover; parts re-encode at the
+/// transport under a fresh boundary.
+pub async fn audio_transcriptions(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    let boundary = match multipart_boundary(req.headers()) {
+        Some(boundary) => boundary,
+        None => {
+            return openai_error_code(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "requests must carry Content-Type: multipart/form-data with a boundary",
+                "invalid_request",
+            );
+        }
+    };
+    let deadline = state.body_read_timeout();
+    let bytes = match tokio::time::timeout(
+        deadline,
+        axum::body::to_bytes(req.into_body(), MAX_TRANSCRIPTION_BYTES),
+    )
+    .await
+    {
+        Err(_) => {
+            return openai_error_code(
+                StatusCode::REQUEST_TIMEOUT,
+                &format!(
+                    "request body was not fully received within {} ms",
+                    deadline.as_millis()
+                ),
+                "request_timeout",
+            );
+        }
+        Ok(Err(_)) => {
+            return openai_error_code(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds the 26 MiB transcription limit",
+                "invalid_request",
+            );
+        }
+        Ok(Ok(bytes)) => bytes,
+    };
+    let parts = match parse_multipart(&bytes, &boundary) {
+        Ok(parts) => parts,
+        Err(message) => return side_bad_request(message),
+    };
+    let model_parts: Vec<&MultipartPart> = parts
+        .iter()
+        .filter(|part| part.name == "model" && part.filename.is_none())
+        .collect();
+    if model_parts.len() != 1 {
+        return side_bad_request("exactly one `model` form field is required".into());
+    }
+    let requested_model = String::from_utf8_lossy(&model_parts[0].data)
+        .trim()
+        .to_string();
+    if requested_model.is_empty() || requested_model.len() > MAX_MODEL_NAME_BYTES {
+        return side_bad_request("`model` is required and must be a non-empty string".into());
+    }
+    let has_file = parts
+        .iter()
+        .any(|part| part.name == "file" && !part.data.is_empty());
+    if !has_file {
+        return side_bad_request("a non-empty `file` form part is required".into());
+    }
+    side_route(
+        state,
+        permit,
+        &headers,
+        requested_model.clone(),
+        json!({"model": requested_model}),
+        UpstreamOperation::AudioTranscriptions,
+        Some(parts),
+    )
+    .await
+}
+
+/// The `boundary` parameter of a `multipart/form-data`
+/// content type, when present and sane (1..=70 chars, no
+/// whitespace/controls — RFC 2046 bchars, conservatively).
+fn multipart_boundary(headers: &axum::http::HeaderMap) -> Option<String> {
+    let raw = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let mut segments = raw.split(';');
+    if !segments
+        .next()?
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+    {
+        return None;
+    }
+    for segment in segments {
+        let (name, value) = segment.split_once('=')?;
+        if name.trim().eq_ignore_ascii_case("boundary") {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty()
+                && value.len() <= 70
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "'()+_,-./:=? ".contains(c))
+                && !value.ends_with(' ')
+            {
+                return Some(value.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Parse a multipart body into parts. Bounded: at most 32
+/// parts, 8 KiB of headers per part, names/filenames capped.
+/// Anything malformed is an error message, never a panic or a
+/// silently truncated form — a form the router cannot parse
+/// exactly must not forward approximately.
+fn parse_multipart(bytes: &[u8], boundary: &str) -> Result<Vec<MultipartPart>, String> {
+    let delimiter = format!("--{boundary}").into_bytes();
+    let separator = {
+        let mut sep = b"\r\n".to_vec();
+        sep.extend_from_slice(&delimiter);
+        sep
+    };
+    // The body opens with the delimiter (a preamble is not
+    // accepted: clients that send one are not speaking the
+    // shape this endpoint states).
+    if !bytes.starts_with(&delimiter) {
+        return Err("malformed multipart body: missing opening boundary".into());
+    }
+    let mut rest = &bytes[delimiter.len()..];
+    let mut parts = Vec::new();
+    loop {
+        if rest.starts_with(b"--") {
+            // Closing delimiter; an optional trailing CRLF.
+            let tail = &rest[2..];
+            if tail.is_empty() || tail == b"\r\n" {
+                break;
+            }
+            return Err("malformed multipart body: trailing data after closing boundary".into());
+        }
+        if !rest.starts_with(b"\r\n") {
+            return Err("malformed multipart body: expected CRLF after boundary".into());
+        }
+        rest = &rest[2..];
+        // Headers end at the first blank line.
+        let header_end = find_subslice(rest, b"\r\n\r\n")
+            .ok_or_else(|| "malformed multipart part: unterminated headers".to_string())?;
+        if header_end > 8192 {
+            return Err("multipart part headers exceed 8 KiB".into());
+        }
+        let header_text = String::from_utf8_lossy(&rest[..header_end]).into_owned();
+        let data_start = header_end + 4;
+        // Data runs to the CRLF before the next delimiter.
+        let data_end = find_subslice(&rest[data_start..], &separator)
+            .ok_or_else(|| "malformed multipart body: missing closing boundary".to_string())?;
+        let data = rest[data_start..data_start + data_end].to_vec();
+        rest = &rest[data_start + data_end + separator.len()..];
+        parts.push(parse_multipart_part(&header_text, data)?);
+        if parts.len() > 32 {
+            return Err("multipart form exceeds 32 parts".into());
+        }
+    }
+    if parts.is_empty() {
+        return Err("multipart form carries no parts".into());
+    }
+    Ok(parts)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// One part's headers: `Content-Disposition: form-data;
+/// name="…"; filename="…"` plus an optional `Content-Type`.
+/// Unknown headers are ignored; a missing disposition or name
+/// is malformed.
+fn parse_multipart_part(header_text: &str, data: Vec<u8>) -> Result<MultipartPart, String> {
+    let mut name: Option<String> = None;
+    let mut filename: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    for line in header_text.lines() {
+        let Some((field, value)) = line.split_once(':') else {
+            return Err("malformed multipart part header".into());
+        };
+        let value = value.trim();
+        if field.trim().eq_ignore_ascii_case("content-disposition") {
+            let mut segments = value.split(';');
+            if !segments
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("form-data"))
+            {
+                return Err("multipart part is not form-data".into());
+            }
+            for segment in segments {
+                let Some((param, raw)) = segment.split_once('=') else {
+                    continue;
+                };
+                let raw = raw.trim();
+                let unquoted = raw
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(raw)
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\");
+                match param.trim().to_ascii_lowercase().as_str() {
+                    "name" => name = Some(unquoted),
+                    "filename" => filename = Some(unquoted),
+                    _ => {}
+                }
+            }
+        } else if field.trim().eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_string());
+        }
+    }
+    let name = name.ok_or_else(|| "multipart part carries no name".to_string())?;
+    if name.is_empty() || name.len() > 128 || name.contains(['\r', '\n']) {
+        return Err("multipart part name is empty or too long".into());
+    }
+    if filename.as_ref().is_some_and(|f| f.len() > 512) {
+        return Err("multipart filename exceeds 512 bytes".into());
+    }
+    if content_type.as_ref().is_some_and(|c| c.len() > 256) {
+        return Err("multipart part content-type exceeds 256 bytes".into());
+    }
+    Ok(MultipartPart {
+        name,
+        filename,
+        content_type,
+        data,
+    })
 }
 
 // ------------------------------------------------- early commit (opt-in)
@@ -2727,6 +3383,16 @@ fn openai_committed_stream(
                             .await;
                         record_committed_error(&state, &requested_model, role, started, &err).await;
                     }
+                    UpstreamResponse::Binary(_) => {
+                        tracing::error!("router returned Ok(Binary) for chat");
+                        let err = RouterError::Internal(
+                            "upstream binary response escaped the router".into(),
+                        );
+                        let frame = format!("data: {}\n\n", err.to_json());
+                        let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                            .await;
+                        record_committed_error(&state, &requested_model, role, started, &err).await;
+                    }
                 }
             }
         }
@@ -2867,11 +3533,13 @@ fn anthropic_committed_stream(
                             started.elapsed().as_millis() as u64,
                         );
                     }
-                    UpstreamResponse::Transport(e) => {
-                        let err = RouterError::Internal(format!(
-                            "upstream transport error: {}",
-                            e.message
-                        ));
+                    response @ (UpstreamResponse::Transport(_) | UpstreamResponse::Binary(_)) => {
+                        let err = RouterError::Internal(match &response {
+                            UpstreamResponse::Transport(e) => {
+                                format!("upstream transport error: {}", e.message)
+                            }
+                            _ => "upstream binary response escaped the router".into(),
+                        });
                         let mut stream_state =
                             vibe_router_translate::AnthropicStreamState::new(&requested_model);
                         for ev in vibe_router_translate::anthropic_stream_error_events(
@@ -3020,11 +3688,13 @@ fn responses_committed_stream(
                             started.elapsed().as_millis() as u64,
                         );
                     }
-                    UpstreamResponse::Transport(e) => {
-                        let err = RouterError::Internal(format!(
-                            "upstream transport error: {}",
-                            e.message
-                        ));
+                    response @ (UpstreamResponse::Transport(_) | UpstreamResponse::Binary(_)) => {
+                        let err = RouterError::Internal(match &response {
+                            UpstreamResponse::Transport(e) => {
+                                format!("upstream transport error: {}", e.message)
+                            }
+                            _ => "upstream binary response escaped the router".into(),
+                        });
                         let mut stream_state =
                             vibe_router_translate::ResponsesStreamState::new(ctx);
                         for ev in vibe_router_translate::responses_stream_error_events_typed(
@@ -3744,6 +4414,7 @@ pub async fn models(
                 info.stated_latency_p50_ms = t.stated_latency_p50_ms;
                 info.stated_success_rate_milli = t.stated_success_rate_milli;
                 info.stated_samples = t.stated_samples;
+                info.capabilities = t.capabilities.clone();
             }
             alias_targets.insert(info.id.clone(), target);
         }
@@ -3821,6 +4492,11 @@ pub async fn models(
                 "max_output": m.max_output,
                 "supports_tools": m.supports_tools,
                 "supports_vision": m.supports_vision,
+                // Stated capabilities only (empty = none stated,
+                // never "none supported"); side endpoints route
+                // only to models stating the matching name. For
+                // a combo this is the member intersection.
+                "capabilities": m.capabilities.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
                 "free": m.free,
                 "price_micros": m.price_micros.map(|p| json!({
                     "prompt": p.prompt,
@@ -4333,6 +5009,11 @@ pub struct RuntimeModelInput {
     pub quality_score: Option<f64>,
     #[serde(default)]
     pub quality_source: Option<String>,
+    /// Stated capability names (side-endpoint gating), at
+    /// config parity: unknown names are rejected, never
+    /// silently dropped.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 /// Normalize an auth scheme before persist: trim, and any
@@ -4529,6 +5210,19 @@ fn validate_runtime_provider(
                 }
             }
         }
+        for cap in &m.capabilities {
+            if vibe_router_core::Capability::parse_stated(cap).is_none() {
+                return Err(format!(
+                    "model `{}` declares unknown capability `{cap}` (expected one of: {})",
+                    m.id,
+                    vibe_router_core::Capability::ALL
+                        .iter()
+                        .map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
         if let Some(tier) = &m.tier {
             if vibe_router_core::QualityTier::parse(tier).is_none() {
                 return Err(format!(
@@ -4598,6 +5292,7 @@ fn provider_echo(rp: &vibe_router_storage::RuntimeProvider, enabled: bool) -> Va
             "tier": m.tier,
             "quality_score": m.quality_score,
             "quality_source": m.quality_source,
+            "capabilities": m.capabilities,
         })).collect::<Vec<_>>(),
         "passthrough": rp.passthrough,
         "billing": rp.billing,
@@ -4744,6 +5439,7 @@ pub async fn api_provider_create(
                     tier: m.tier.clone(),
                     quality_score: m.quality_score,
                     quality_source: m.quality_source.clone(),
+                    capabilities: m.capabilities.clone(),
                 })
                 .collect(),
             None => existing.map(|p| p.models.clone()).unwrap_or_default(),
@@ -6992,6 +7688,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/responses", post(responses))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/rerank", post(rerank))
+        .route("/v1/moderations", post(moderations))
+        .route("/v1/audio/speech", post(audio_speech))
+        .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        .route("/v1/images/generations", post(images_generations))
         .route("/v1/models", get(models))
         .route("/v1/assignment", get(get_assignment))
         .nest("/api", api)
