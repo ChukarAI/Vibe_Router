@@ -48,8 +48,12 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
     // likewise loud, never a silent `auto`.
     reject_inexpressible(openai, "Anthropic")?;
     validate_canonical_tool_choice(openai)?;
-    if let Some(format) = openai.get("response_format") {
+    if let Some(format) = openai.get("response_format").filter(|v| !v.is_null()) {
+        // Wave 48 audit: an unknown type was silently dropped
+        // (Gemini/Ollama already Err), and a null/non-object
+        // schema was forwarded into `output_config.format`.
         match format.get("type").and_then(Value::as_str) {
+            Some("text") | None if format.is_object() => {}
             Some("json_object") => {
                 return Err(
                     "`response_format: json_object` cannot be expressed in Anthropic shape \
@@ -58,18 +62,30 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
                 );
             }
             Some("json_schema")
-                if format
+                if !format
                     .get("json_schema")
                     .and_then(|j| j.get("schema"))
-                    .is_none() =>
+                    .is_some_and(Value::is_object) =>
             {
                 return Err(
-                    "`response_format: json_schema` without a schema cannot be expressed \
-                     in Anthropic shape"
+                    "`response_format: json_schema` without a schema object cannot be \
+                     expressed in Anthropic shape"
                         .to_string(),
                 );
             }
-            _ => {}
+            Some("json_schema") => {}
+            Some(other) => {
+                return Err(format!(
+                    "`response_format: {other}` cannot be expressed in Anthropic shape"
+                ));
+            }
+            None => {
+                return Err(
+                    "`response_format` must be an object; a non-object `response_format` \
+                     cannot be expressed in Anthropic shape"
+                        .to_string(),
+                );
+            }
         }
     }
     if openai.get("seed").is_some_and(|v| !v.is_null()) {
@@ -2702,6 +2718,25 @@ mod tests {
             (
                 json!({"response_format": {"type": "json_object"}}),
                 "json_object",
+            ),
+            // Wave 48 audit: an unknown `response_format` type
+            // was silently dropped (and `dropped_fields` calls
+            // the field consumed, so nothing signalled it),
+            // unlike Gemini/Ollama's loud Err; a null/non-object
+            // schema was forwarded into `output_config.format`.
+            (
+                json!({"response_format": {"type": "yaml"}}),
+                "response_format",
+            ),
+            (
+                json!({"response_format": {"type": "json_schema",
+                        "json_schema": {"schema": null}}}),
+                "json_schema",
+            ),
+            (
+                json!({"response_format": {"type": "json_schema",
+                        "json_schema": {"schema": "object"}}}),
+                "json_schema",
             ),
             (
                 json!({"functions": [{"name": "f", "parameters": {"type": "object"}}]}),

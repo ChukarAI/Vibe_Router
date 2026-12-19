@@ -54,7 +54,14 @@ pub enum RouterError {
         retry_after_secs: Option<u32>,
     },
     /// 504 — every candidate exceeded its timeout budget.
-    Timeout { requested: String, detail: String },
+    Timeout {
+        requested: String,
+        detail: String,
+        /// The upstream's stated `Retry-After` wait in seconds
+        /// when the terminal 504 carried one (wave 48 audit:
+        /// it was dropped here, unlike the 429/402/503 arms).
+        retry_after_secs: Option<u32>,
+    },
     /// 503 — the global concurrency gate is saturated: either
     /// the concurrent-request cap
     /// (`server.max_concurrent_requests`) or the concurrent
@@ -216,7 +223,9 @@ impl RouterError {
             } => {
                 format!("No candidate for `{requested}` could serve the request: {detail}")
             }
-            RouterError::Timeout { requested, detail } => {
+            RouterError::Timeout {
+                requested, detail, ..
+            } => {
                 format!("Request for `{requested}` timed out: {detail}")
             }
             RouterError::Overloaded { limit } => format!(
@@ -257,6 +266,9 @@ impl RouterError {
                 retry_after_secs, ..
             }
             | RouterError::Upstream {
+                retry_after_secs, ..
+            }
+            | RouterError::Timeout {
                 retry_after_secs, ..
             } => retry_after_secs.map(|s| s.clamp(1, 86_400)),
             // The daily budget resets at the UTC day boundary, so

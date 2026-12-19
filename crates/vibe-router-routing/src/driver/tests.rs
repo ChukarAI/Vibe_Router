@@ -1447,6 +1447,84 @@ async fn generic_503_stated_wait_survives_terminal() {
 }
 
 #[tokio::test]
+async fn terminal_504_preserves_upstream_retry_after() {
+    // Wave 48 audit: a 504 that stated a wait lost it at the
+    // terminal verdict (`RouterError::Timeout` carried no
+    // retry-after), unlike the 429/402/503 arms wave 46 fixed.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::JsonRetryAfter(
+            504,
+            err_body("gateway timeout, retry later"),
+            Duration::from_secs(90),
+        )],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 504, "got {}: {}", err.status(), err.message());
+    let retry = err.retry_after_secs().expect("stated wait advertised");
+    assert!((80..=90).contains(&retry), "retry-after {retry}");
+}
+
+#[test]
+fn require_parameters_mirror_and_effort_alias() {
+    // Wave 48 audit: the require_parameters mirror must match
+    // the converters it claims to mirror, and the effort judge
+    // must canonicalize the `max` alias like coercion does
+    // (a candidate stating `xhigh` honors `max`).
+    use super::{explicit_effort, response_format_inexpressible};
+    use vibe_router_core::WireFormat;
+    let schema_string = serde_json::json!({
+        "response_format": {"type": "json_schema",
+                            "json_schema": {"schema": "object"}},
+    });
+    for format in [
+        WireFormat::Anthropic,
+        WireFormat::Gemini,
+        WireFormat::Ollama,
+    ] {
+        assert!(
+            response_format_inexpressible(&schema_string, Some(format)),
+            "{format:?} cannot express a non-object schema"
+        );
+    }
+    let unknown_type = serde_json::json!({"response_format": {"type": "yaml"}});
+    for format in [
+        WireFormat::Anthropic,
+        WireFormat::Gemini,
+        WireFormat::Ollama,
+    ] {
+        assert!(
+            response_format_inexpressible(&unknown_type, Some(format)),
+            "{format:?} cannot express an unknown response_format type"
+        );
+    }
+    let schema_object = serde_json::json!({
+        "response_format": {"type": "json_schema",
+                            "json_schema": {"schema": {"type": "object"}}},
+    });
+    for format in [
+        WireFormat::Anthropic,
+        WireFormat::Gemini,
+        WireFormat::Ollama,
+    ] {
+        assert!(!response_format_inexpressible(&schema_object, Some(format)));
+    }
+    assert_eq!(
+        explicit_effort(&serde_json::json!({"reasoning_effort": " Max "})).as_deref(),
+        Some("xhigh")
+    );
+    assert_eq!(
+        explicit_effort(&serde_json::json!({"reasoning": {"effort": "max"}})).as_deref(),
+        Some("xhigh")
+    );
+}
+
+#[tokio::test]
 async fn single_candidate_terminal_status_unchanged() {
     // Precedence must not change single-candidate behaviour.
     for (upstream, want) in [(429u16, 429u16), (401, 401), (503, 503)] {

@@ -163,7 +163,15 @@ pub fn openai_to_ollama_request_with_client_options(
     }
     if let Some(format) = openai.get("response_format") {
         match format.get("type").and_then(Value::as_str) {
-            Some("text") | None => {}
+            Some("text") => {}
+            None if format.is_object() || format.is_null() => {}
+            None => {
+                return Err(
+                    "`response_format` must be an object; a non-object `response_format` \
+                     cannot be expressed in Ollama shape"
+                        .to_string(),
+                );
+            }
             Some("json_object") => {
                 req["format"] = json!("json");
             }

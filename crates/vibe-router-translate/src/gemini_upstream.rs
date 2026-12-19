@@ -698,17 +698,28 @@ fn generation_config(openai: &Value) -> Result<Value, String> {
     }
     if let Some(format) = openai.get("response_format") {
         match format.get("type").and_then(Value::as_str) {
-            Some("text") | None => {}
+            Some("text") => {}
+            None if format.is_object() || format.is_null() => {}
+            None => {
+                return Err(
+                    "`response_format` must be an object; a non-object `response_format` \
+                     cannot be expressed in Gemini shape"
+                        .to_string(),
+                );
+            }
             Some("json_object") => {
                 config["responseMimeType"] = json!("application/json");
             }
             Some("json_schema") => {
+                // Wave 48 audit: a non-object schema was
+                // forwarded verbatim as `responseJsonSchema`;
+                // Ollama already requires a schema object.
                 let schema = format
                     .get("json_schema")
                     .and_then(|j| j.get("schema"))
-                    .filter(|s| !s.is_null())
+                    .filter(|s| s.is_object())
                     .ok_or_else(|| {
-                        "`response_format: json_schema` without a schema cannot be \
+                        "`response_format: json_schema` without a schema object cannot be \
                          expressed in Gemini shape"
                             .to_string()
                     })?;
@@ -1543,6 +1554,15 @@ mod tests {
             json!({"model": "m", "messages": user, "reasoning_effort": "turbo"}),
             json!({"model": "m", "messages": user,
                    "response_format": {"type": "json_schema", "json_schema": {}}}),
+            // Wave 48 audit: a non-object schema was forwarded
+            // verbatim as `responseJsonSchema` (a broken request
+            // the upstream rejects), unlike Ollama's loud Err.
+            json!({"model": "m", "messages": user,
+                   "response_format": {"type": "json_schema", "json_schema":
+                       {"schema": "object"}}}),
+            json!({"model": "m", "messages": user,
+                   "response_format": {"type": "json_schema", "json_schema":
+                       {"schema": null}}}),
         ] {
             assert!(openai_to_gemini_request(&body).is_err(), "{body}");
         }

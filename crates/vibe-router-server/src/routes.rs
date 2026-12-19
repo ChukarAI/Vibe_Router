@@ -1304,7 +1304,18 @@ fn strip_provider_max_price(body: &mut Value) {
         // by the router itself (price ceiling, provider
         // preference); none is forwarded for an upstream to
         // reinterpret. Unsupported keys already 400ed at parse.
-        for key in ["max_price", "order", "only", "ignore", "allow_fallbacks"] {
+        for key in [
+            "max_price",
+            "order",
+            "only",
+            "ignore",
+            "allow_fallbacks",
+            // Wave 48 audit: wave 47's keys leaked upstream /
+            // into the Anthropic unknown-field bag because this
+            // list predated them.
+            "sort",
+            "require_parameters",
+        ] {
             provider.remove(key);
         }
     }
@@ -10944,6 +10955,39 @@ mod panic_guard_tests {
         );
         assert!(body.get("provider").is_none(), "{body}");
         assert!(body.get("_vibe_max_price").is_none(), "{body}");
+    }
+
+    #[test]
+    fn provider_pref_inject_strips_sort_and_require_parameters() {
+        // Wave 48 audit: the strip list predated wave 47, so
+        // `provider.sort` / `provider.require_parameters`
+        // leaked upstream verbatim (OpenAI identity + side
+        // endpoints), split the cache identity by spelling
+        // despite the canonical marker, and on the Anthropic
+        // surface were bagged as Anthropic-only fields —
+        // refusing every non-Anthropic candidate and restoring
+        // a `provider` object toward Anthropic upstreams.
+        // Every supported `provider.*` routing key is enforced
+        // by the router itself and stripped.
+        let mut body = json!({
+            "model": "auto",
+            "provider": {"sort": "price", "require_parameters": true},
+        });
+        let pref = vibe_router_core::ProviderPreference::parse_body_field(&body)
+            .unwrap()
+            .unwrap();
+        inject_provider_pref_marker(&mut body, &Some(pref));
+        assert!(body.get("provider").is_none(), "{body}");
+        assert!(body.get("_vibe_provider_pref").is_some(), "{body}");
+        // The Anthropic/Responses pre-translation strip (same
+        // helper) removes them from the original body too.
+        let mut original = json!({
+            "model": "auto",
+            "provider": {"sort": {"by": "latency"}, "require_parameters": false,
+                         "order": ["a"], "max_price": {"prompt": 1}},
+        });
+        strip_provider_max_price(&mut original);
+        assert!(original.get("provider").is_none(), "{original}");
     }
 
     /// Regression (wave 38 audit): the cache generation was

@@ -6,6 +6,24 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 48 audit fixes** (batch A). `provider.sort` /
+  `provider.require_parameters` are now stripped with every
+  other router-enforced `provider.*` key: the strip list
+  predated wave 47, so they leaked upstream verbatim, split
+  the prompt-cache identity by spelling despite the canonical
+  marker, and on the Anthropic surface were bagged as
+  Anthropic-only fields (refusing non-Anthropic candidates,
+  restoring `provider` toward Anthropic upstreams). The
+  `require_parameters` `response_format` mirror now matches
+  the converters: a non-object schema and an unknown
+  `response_format` type exclude every native candidate
+  (Anthropic conversion also refuses both loudly instead of
+  silently dropping/forwarding them; Gemini requires a schema
+  object like Ollama), and the effort judge canonicalizes the
+  `max` alias to `xhigh` like coercion does. A terminal 504
+  preserves an upstream-stated `Retry-After`, like the
+  429/402/503 arms.
+
 - **Client `models[]` fallback list** (wave 48 batch B).
   OpenRouter-style ordered `models: ["a/model", "b/model"]`
   beside `model` (which must equal `models[0]`, else loud

@@ -81,6 +81,7 @@ mod tests {
                 RouterError::Timeout {
                     requested: "m".into(),
                     detail: "d".into(),
+                    retry_after_secs: None,
                 },
                 504,
             ),

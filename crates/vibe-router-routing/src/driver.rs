@@ -3069,6 +3069,14 @@ where
                     504 => RouterError::Timeout {
                         requested,
                         detail: best.detail,
+                        // Wave 48 audit: a stated wait on the
+                        // terminal 504 was dropped here, unlike
+                        // the 429/4xx/503 arms.
+                        retry_after_secs: [best.retry_after, earliest_blocked]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .map(secs_until),
                     },
                     _ => RouterError::AllUnavailable {
                         requested,
@@ -3327,6 +3335,7 @@ where
                         err: RouterError::Timeout {
                             requested: cand.model.clone(),
                             detail: "request budget exhausted".into(),
+                            retry_after_secs: None,
                         },
                         budget: false,
                         format_mismatch: false,
@@ -3807,6 +3816,10 @@ where
                 err: RouterError::Timeout {
                     requested: cand.model.clone(),
                     detail: truncate(&detail),
+                    retry_after_secs: upstream_retry_after.map(|d| {
+                        u32::try_from(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
+                            .unwrap_or(u32::MAX)
+                    }),
                 },
                 budget: false,
                 format_mismatch: false,
@@ -4089,14 +4102,30 @@ fn explicit_effort(body: &serde_json::Value) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
         })
         .map(|effort| effort.trim().to_ascii_lowercase())
+        // Wave 48 audit: canonicalize the `max` alias like
+        // effort coercion / `effort_rank` do — a candidate
+        // stating `xhigh` honors `max` and must not be
+        // excluded under `require_parameters`.
+        .map(|effort| {
+            if effort == "max" {
+                "xhigh".to_string()
+            } else {
+                effort
+            }
+        })
         .filter(|effort| !effort.is_empty() && effort != "none")
 }
 
 /// True when the request's `response_format` cannot be
 /// expressed in the candidate's wire format, mirroring the
 /// translate converters (the source of truth): Anthropic has
-/// no schema-less JSON mode; Gemini/Ollama need a schema
-/// object for `json_schema` and refuse unknown types.
+/// no schema-less JSON mode; every native shape needs a
+/// schema *object* for `json_schema` and refuses unknown
+/// types and a non-object `response_format` (wave 48 audit:
+/// the mirror counted a non-object schema as present and
+/// kept Anthropic candidates for unknown types, so
+/// `require_parameters` served candidates whose conversion
+/// then refused or forwarded a broken schema).
 /// OpenAI-format candidates forward it verbatim, and an
 /// unknown format states nothing — neither is excluded.
 fn response_format_inexpressible(
@@ -4108,17 +4137,21 @@ fn response_format_inexpressible(
         return false;
     };
     let kind = format_value.get("type").and_then(serde_json::Value::as_str);
-    let has_schema = format_value
+    let has_schema_object = format_value
         .get("json_schema")
         .and_then(|j| j.get("schema"))
-        .is_some_and(|schema| !schema.is_null());
+        .is_some_and(serde_json::Value::is_object);
     match format {
-        Some(WireFormat::Anthropic) => {
-            kind == Some("json_object") || (kind == Some("json_schema") && !has_schema)
-        }
+        Some(WireFormat::Anthropic) => match kind {
+            Some("text") => false,
+            None => !format_value.is_object(),
+            Some("json_schema") => !has_schema_object,
+            Some(_) => true,
+        },
         Some(WireFormat::Gemini | WireFormat::Ollama) => match kind {
-            Some("text" | "json_object") | None => false,
-            Some("json_schema") => !has_schema,
+            Some("text" | "json_object") => false,
+            None => !format_value.is_object(),
+            Some("json_schema") => !has_schema_object,
             Some(_) => true,
         },
         Some(WireFormat::OpenAi) | None => false,
