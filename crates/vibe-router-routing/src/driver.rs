@@ -19,9 +19,9 @@ use std::time::Instant;
 
 use tokio::time::sleep;
 use vibe_router_core::{
-    Candidate, ContactSignal, ErrorClassifier, ModelRegistry, MultipartPart, Outcome, Resolution,
-    RouterError, RouterResult, TransportErrorKind, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage,
+    Candidate, ContactSignal, DataPolicyExclusion, ErrorClassifier, ModelRegistry, MultipartPart,
+    Outcome, Resolution, RouterError, RouterResult, TransportErrorKind, UpstreamClient,
+    UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage,
 };
 use vibe_router_health::{HealthView, Usability};
 
@@ -69,6 +69,7 @@ pub enum AttemptOutcomeCode {
     DemotedCapability,
     SkippedBudget,
     SkippedCapability,
+    SkippedDataPolicy,
     Malformed,
     FormatMismatch,
     BudgetBlocked,
@@ -87,6 +88,7 @@ impl AttemptOutcomeCode {
             Self::DemotedCapability => "demoted_capability",
             Self::SkippedBudget => "skipped_budget",
             Self::SkippedCapability => "skipped_capability",
+            Self::SkippedDataPolicy => "skipped_data_policy",
             Self::Malformed => "malformed",
             Self::FormatMismatch => "format_mismatch",
             Self::BudgetBlocked => "budget_blocked",
@@ -107,7 +109,10 @@ impl AttemptOutcomeCode {
     pub fn truncation_rank(self) -> u8 {
         match self {
             Self::NotTriedAttemptCap | Self::NotTriedDeadline => 0,
-            Self::SkippedCapability | Self::DemotedCapability | Self::SkippedBudget => 1,
+            Self::SkippedCapability
+            | Self::DemotedCapability
+            | Self::SkippedBudget
+            | Self::SkippedDataPolicy => 1,
             Self::Malformed | Self::FormatMismatch => 2,
             Self::BlockedCooldown | Self::BlockedRateLimited | Self::BudgetBlocked => 3,
             Self::Failed | Self::ClientError => 4,
@@ -329,7 +334,7 @@ struct AttemptFailure {
 /// Per-attempt gate state resolved at route time: the canary
 /// claim token from health reserve, and the request's stated
 /// capability needs for execution-time re-validation.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AttemptGate {
     claim: Option<u64>,
     /// RPM window generation of the slot booked by the reserve;
@@ -338,6 +343,9 @@ struct AttemptGate {
     rpm_generation: Option<u64>,
     needs_tools: bool,
     has_image: bool,
+    /// Effective data-policy requirement, carried into
+    /// execution-time re-validation (see `UpstreamRequest`).
+    data_policy_requirement: vibe_router_core::DataPolicyRequirement,
 }
 
 /// One failed attempt, reduced to what terminal-status selection
@@ -978,6 +986,104 @@ where
                 }
             };
         }
+        // Data-policy hard gate FIRST (wave 39 batch B): before
+        // the side-endpoint capability gate, capability
+        // demotion, the daily-budget gate, latency ordering,
+        // and affinity promotion. The effective requirement is
+        // the operator floor (`[strategy.data_policy]`, in the
+        // policy) tightened by the per-request
+        // `x-vibe-data-policy` header, which the server carries
+        // in the internal `_vibe_data_policy` marker (canonical
+        // form; stripped before any upstream send, and part of
+        // the cache key). Tightening only: the marker can never
+        // loosen the operator floor. Unknown declarations are
+        // ineligible and there is no safety valve — a request
+        // that asked for no-training / zero-retention must
+        // never silently land on an undeclared provider. An
+        // empty eligible set is a loud 403 `data_policy`
+        // counting exclusions by reason. Applies to every
+        // operation (chat, side endpoints, pre-warm) and to
+        // direct `provider/model` requests alike: the
+        // candidate list is the same either way.
+        let data_policy_requirement = {
+            let header_requirement = body
+                .get("_vibe_data_policy")
+                .and_then(|v| v.as_str())
+                .and_then(vibe_router_core::DataPolicyRequirement::parse_canonical)
+                .unwrap_or_default();
+            self.policy
+                .data_policy_requirement
+                .tightened(&header_requirement)
+        };
+        // Original indices of candidates removed or demoted
+        // ahead of where they stood (data policy / capability /
+        // budget). At success, those ahead of the serving
+        // candidate count toward `fell_back_past`.
+        let mut pre_skipped: Vec<(usize, String)> = Vec::new();
+        if !data_policy_requirement.is_empty() {
+            let mut eligible: Vec<Candidate> = Vec::new();
+            let mut skipped: Vec<Candidate> = Vec::new();
+            let mut counts = [0usize; 4];
+            for cand in candidates {
+                match data_policy_requirement.check(cand.data_policy.as_deref()) {
+                    Ok(()) => eligible.push(cand),
+                    Err(reason) => {
+                        counts[match reason {
+                            DataPolicyExclusion::Unknown => 0,
+                            DataPolicyExclusion::Trains => 1,
+                            DataPolicyExclusion::Retention => 2,
+                            DataPolicyExclusion::Region => 3,
+                        }] += 1;
+                        skipped.push(cand);
+                    }
+                }
+            }
+            for cand in &skipped {
+                explain_push!(explain_entry(cand, AttemptOutcomeCode::SkippedDataPolicy));
+            }
+            // A data-policy-excluded pin is merely blocked: the
+            // session keeps it, not overwritten by whoever
+            // served under the requirement.
+            if let Some(plan) = &mut affinity {
+                if plan
+                    .prior
+                    .as_ref()
+                    .is_some_and(|pin| skipped.iter().any(|c| &c.model == pin))
+                {
+                    plan.prior_blocked = true;
+                }
+            }
+            if eligible.is_empty() {
+                if let Some(e) = explain.as_mut() {
+                    e.failovers = skipped.len().saturating_sub(1);
+                }
+                affinity_finalize!(None);
+                affinity_refresh_blocked!(None);
+                return Err(RouterError::DataPolicy {
+                    requested,
+                    detail: format!(
+                        "excluded {} candidate(s) by operator-declared data policy: \
+                         unknown {}, trains {}, retention {}, region {}; unknown is \
+                         ineligible — declare [providers.data_policy] on a provider \
+                         that satisfies the requirement (declarations are \
+                         operator-declared, not verified)",
+                        skipped.len(),
+                        counts[0],
+                        counts[1],
+                        counts[2],
+                        counts[3],
+                    ),
+                });
+            }
+            tracing::info!(
+                model = %requested,
+                eligible = eligible.len(),
+                excluded = skipped.len(),
+                "data-policy requirement applied; restricting to eligible candidates"
+            );
+            pre_skipped.extend(skipped.iter().map(|c| (c.index, c.model.clone())));
+            candidates = eligible;
+        }
         // Side-endpoint capability gate (see `route_operation`):
         // keep only candidates whose declaration states the
         // capability. Indices are restamped so `fell_back_past`
@@ -1005,12 +1111,6 @@ where
                 cand.index = i;
             }
         }
-        // Original indices of candidates removed or demoted
-        // ahead of where they stood (capability / budget). At
-        // success, those ahead of the serving candidate count
-        // toward `fell_back_past`.
-        let mut pre_skipped: Vec<(usize, String)> = Vec::new();
-
         // Capability filter: a request that carries tools (or image
         // content) must not burn an attempt on a candidate *stated*
         // incapable of serving it while a capable one remains.
@@ -1510,6 +1610,7 @@ where
                             rpm_generation: reservation.rpm_generation,
                             needs_tools,
                             has_image,
+                            data_policy_requirement: data_policy_requirement.clone(),
                         },
                         &mut attempts_used,
                     )
@@ -1977,6 +2078,7 @@ where
         if let Some(obj) = upstream_body.as_object_mut() {
             obj.remove("_vibe_retry");
             obj.remove("_vibe_affinity");
+            obj.remove("_vibe_data_policy");
             obj.remove("_vibe_anthropic_beta");
             obj.remove("_vibe_require_anthropic_format");
         }
@@ -2010,6 +2112,7 @@ where
             require_free: false,
             require_tools: gate.needs_tools && cand.supports_tools != Some(false),
             require_vision: gate.has_image && cand.supports_vision != Some(false),
+            data_policy_requirement: gate.data_policy_requirement.clone(),
             anthropic_beta,
             require_anthropic_format: require_anthropic_format || prewarm,
             prewarm,

@@ -236,6 +236,14 @@ pub struct UpstreamRequest {
     /// The request carries image content; same re-validation as
     /// `require_tools` for stated vision support.
     pub require_vision: bool,
+    /// Effective data-policy requirement for this request
+    /// (operator floor tightened by the per-request header;
+    /// empty = unrestricted). Re-validated at execution
+    /// against the current provider generation's declaration
+    /// like `require_free`: a provider whose declaration was
+    /// removed or weakened between resolution and execution
+    /// must not serve a constrained request.
+    pub data_policy_requirement: crate::DataPolicyRequirement,
     /// The Anthropic client's `anthropic-beta` header value, to
     /// forward to Anthropic-shaped upstreams only. Beta features
     /// (extended thinking variants, structured outputs, …) are

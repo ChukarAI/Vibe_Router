@@ -314,7 +314,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - **Codex (`/v1/responses`)**: OpenAI Responses API adapter (JSON + SSE streaming with `sequence_number` events, function and custom tools — Codex's `apply_patch` included) translated onto the same canonical routing as chat. Server-side state is not stored: `previous_response_id` / `conversation` / `prompt` / `background: true` / `item_reference`, built-in server tools (`web_search`, …), unknown top-level fields, unsupported `include` values, and `top_logprobs > 0` answer a loud `400` with `param` instead of silently degrading (`include: ["reasoning.encrypted_content"]` is handled: reasoning items carry `encrypted_content: null`); `store` echoes `false`. Honesty note: a requested reasoning summary is the upstream's reasoning text **verbatim**, not a summary the Router produced — every reasoning item (JSON and stream) says so in-band with `x-vibe-reasoning-source: verbatim_upstream_reasoning`. Run `vibe-router env codex` for the `config.toml` provider block.
   - **Translation Fidelity (loud, not lossy)**: conversions between client surfaces (OpenAI chat, Anthropic messages, Responses) and native Anthropic/Gemini/Ollama upstreams refuse what they cannot express instead of silently degrading it — the combo fails over, and a client error answers `400`. Unenumerated Anthropic top-level fields (`cache_control`, `inference_geo`, `speed`, `diagnostics`, `fallbacks`, future fields) are preserved verbatim and restored toward Anthropic upstreams (the request requires an Anthropic-format candidate, as do non-standard `thinking` types such as `between_tools`/`compaction`). A `required`/`any`/named `tool_choice` with no declared tools — or naming an undeclared tool — is an error on every surface, never a silent `auto`; non-function tools, duplicate tool names, and non-object tool schemas likewise fail loudly toward native shapes. Non-text `modalities`, output `audio`, `prediction`, non-default `verbosity`, `safety_identifier`, `prompt_cache_key`, and non-`auto` `service_tier` (Anthropic also expresses `standard_only`) fail over toward native shapes. Declared known loss: `cache_control` breakpoints and tool `strict` toward Gemini/Ollama are dropped (no spelling there; rejecting them would block Claude Code failover — a cache breakpoint is a cost hint, not a semantic constraint). Usage extras survive: Anthropic `service_tier`/`inference_geo` reach Anthropic clients (JSON and stream), Gemini thought tokens report as `completion_tokens_details.reasoning_tokens`, and Responses usage carries `input_tokens_details.cache_write_tokens`. Anthropic `max_tokens: 0` cache pre-warm is served end-to-end on `/v1/messages` only: it requires an Anthropic-format candidate (non-Anthropic members are skipped pre-contact), emits exactly `0` upstream (never the 4096 default; a bare zero from an OpenAI-shaped client stays loud, and OpenAI/Responses zero handling is unchanged), and refuses locally — before any contact — combined with `stream: true`, non-disabled thinking, structured outputs (`output_config.format`), or a forced `tool_choice`. The empty-content `stop_reason: "max_tokens"` answer is a success with usage (cache creation/read included) preserved; absent usage stays unknown, never reported zero. A pre-warm bypasses the prompt cache get and put, disables judge retry, and otherwise follows the generating-request rules (affinity pin honoured/recorded, guardrails/transforms, daily budget gate). The table-driven conformance suite (`crates/vibe-router-translate/tests/conformance.rs`) pins every case per shape, including the known-loss declarations.
   - **Side Endpoints (stated-capability gated)**: `POST /v1/embeddings`, `POST /v1/rerank` (the Cohere/Jina shape — OpenAI has no rerank endpoint), `POST /v1/moderations`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` (multipart, 26 MiB bound), and `POST /v1/images/generations` route through the same auth, permit, combo resolution, failover, and usage accounting as chat — but only to models whose declaration *states* the matching capability (`capabilities = ["embeddings"]` per model in config or the admin API, or a `capabilities` array in the catalog/discovery feed). Capability is never inferred from the model id: a chat-only model named `text-embedding-3` is not an embedding model, and when nothing states the capability the answer is an honest `404` before any upstream contact. Bodies forward verbatim to OpenAI-format providers (URL derived from `base_url`: `.../chat/completions` → `.../embeddings`), a 2xx without usable payload fails over instead of fabricating success, and `GET /v1/models` advertises each model's stated `capabilities` (a combo reports the member intersection).
-  - **Route Explanation**: every routed request records why each candidate did or did not serve — combo, chain length, served candidate, `fell_back_past`, failover count, and a chronological attempt trail (candidate, chain index, outcome code — `served`, `failed`, `client_error`, `blocked_cooldown`, `blocked_rate_limited`, `demoted_capability`, `skipped_budget`, `skipped_capability`, `malformed`, `format_mismatch`, `budget_blocked`, `not_tried_attempt_cap`, `not_tried_deadline` — plus HTTP status where one honestly exists, contacted flag, health verdict, classifier-stated cooldown, known blocked-for time, and contacted sends including same-candidate retries; a streamed attempt that merely opened books `outcome: served` with no verdict — the pump judges the stream when it ends, so the trail never claims `success` on a row that finishes 502/499), and the affinity disposition (`affinity {outcome, source, promoted_from_index}`) when session affinity engaged. Codes, statuses, and counts only: an explanation never carries an upstream detail string, URL, or credential. It is stored as byte-capped (8 KiB) versioned JSON (`{"v":1,...}`, trail capped at 32 entries with a `truncated` flag; counts stay exact) in the nullable `usage.route_explanation` column (schema v4, additive migration; older rows, cache hits, and disconnect rows read `null`), returned as `route` (object or `null`, alongside `error_code` and `cached`) on each `GET /api/usage/recent` row, and shown in the dashboard's Recent Request Log as a failovers badge with an expandable attempt trail (English/Persian). Failed rows book the real failover count instead of `0`, early-committed streams book the trail when routing resolves, and a disconnect that aborts routing books its 499 row without one.
+  - **Route Explanation**: every routed request records why each candidate did or did not serve — combo, chain length, served candidate, `fell_back_past`, failover count, and a chronological attempt trail (candidate, chain index, outcome code — `served`, `failed`, `client_error`, `blocked_cooldown`, `blocked_rate_limited`, `demoted_capability`, `skipped_budget`, `skipped_capability`, `skipped_data_policy`, `malformed`, `format_mismatch`, `budget_blocked`, `not_tried_attempt_cap`, `not_tried_deadline` — plus HTTP status where one honestly exists, contacted flag, health verdict, classifier-stated cooldown, known blocked-for time, and contacted sends including same-candidate retries; a streamed attempt that merely opened books `outcome: served` with no verdict — the pump judges the stream when it ends, so the trail never claims `success` on a row that finishes 502/499), and the affinity disposition (`affinity {outcome, source, promoted_from_index}`) when session affinity engaged. Codes, statuses, and counts only: an explanation never carries an upstream detail string, URL, or credential. It is stored as byte-capped (8 KiB) versioned JSON (`{"v":1,...}`, trail capped at 32 entries with a `truncated` flag; counts stay exact) in the nullable `usage.route_explanation` column (schema v4, additive migration; older rows, cache hits, and disconnect rows read `null`), returned as `route` (object or `null`, alongside `error_code` and `cached`) on each `GET /api/usage/recent` row, and shown in the dashboard's Recent Request Log as a failovers badge with an expandable attempt trail (English/Persian). Failed rows book the real failover count instead of `0`, early-committed streams book the trail when routing resolves, and a disconnect that aborts routing books its 499 row without one.
   - **Tool Connection Snippets**: `vibe-router env <tool>` (`claude-code`, `codex`, `cursor`, `cline`, `opencode`, `openai`) and the dashboard Connect tab (`GET /api/connect`, admin-guarded) render the same server-side snippet for your endpoint, key reference, and first combo/model. Keys are referenced by `$ENV_NAME` or placeholder — a literal configured key (and never the admin key) is never printed. Codex's snippet points `wire_api = "responses"` at the Router's `/v1/responses` endpoint.
   - **RTK Tool-Result Compression (opt-in)**: `[rtk] enabled = true` shrinks oversized tool results (over `min_bytes`, default 16384, and at least 50 lines) on every surface before the cache key: consecutive duplicate-line runs (≥4) collapse behind an exact-count marker, then the middle is omitted behind a marker stating exactly how many bytes/lines were dropped, keeping whole head/tail lines (`head_bytes`/`tail_bytes`, default 6144 each). Only `tool`/`function` text is touched; `cache_control`-bearing and already-marked results skip, and with `keep_latest` (default) the newest results after the last assistant message stay whole. A per-request `x-vibe-rtk: off|on` header overrides the config either way (invalid = 400); responses that saved bytes carry `x-vibe-router-rtk-saved-bytes` (alias `x-vr-rtk-saved-bytes`) on success, stream, and cache hit; `GET /api/status` reports the `[rtk]` config plus cumulative exact `saved_bytes_total`; hot reload applies live. Savings are exact bytes only — no token or dollar figure is derived.
   - **Guardrails (opt-in)**: `[guardrails] enabled = true` scans outbound request text on every surface (after Caveman/RTK, before the cache key) for PII/secret patterns — the model id included, PII-only, since a passthrough provider forwards its suffix verbatim (under `redact` a matching id refuses locally rather than being rewritten, which would break routing) — email, phone, Luhn-valid card-like numbers, well-known API-key prefixes (`sk-…`, `ghp_…`, `AKIA…`), mod-97 IBANs — and conservative prompt-injection override phrases in user/tool text and tool/function definitions (quoted or discussed phrases do not match). Side endpoints (embeddings, moderations, rerank, speech, images, transcription `prompt`) scan **PII only** over their outbound text — injection phrases there are data to classify/embed, and moderations input must reach the classifier — with the same header rules (invalid `x-vibe-guardrails` = 400) and transparency headers on success and error; binary side responses carry an allowlisted `Content-Type` (speech `audio/*`, transcription `text/plain`/`text/vtt`/SRT, else `application/octet-stream`) plus `X-Content-Type-Options: nosniff` on every side success. `pii_action = "warn"` (default; report only) `| "redact"` (replace with `[REDACTED:<kind>]`; the redacted form is cached and sent) `| "block"` (local 400, no upstream contact); `injection_action = "warn"` (default) `| "block"`. A per-request `x-vibe-guardrails: on` header opts a request in; `off` disables scanning only when the operator sets `allow_header_override = true` (default `false`) or every action is `warn` — an inference client cannot switch off operator block/redact (invalid value = 400); scanned responses carry `x-vibe-guardrails-action` / `-matches` / `-kinds` (plus `x-vr-` aliases) — counts and kinds only, a matched value is never logged or reported; `GET /api/status` and the dashboard report the config plus cumulative counters; hot reload applies live.
@@ -689,6 +689,94 @@ kinds are the only output anywhere: a matched value is never
 logged, headed, counted by value, or shown.
 
 ---
+
+## Data-Policy Routing (operator-declared)
+
+Route only to providers whose **operator-declared** data
+policy satisfies a requirement: no training on request data,
+a retention ceiling (including zero data retention), and/or
+allowed processing regions. Default off — with no requirement
+configured and no header sent, routing is exactly as before.
+
+Declare what you have verified about each upstream (its DPA,
+terms, or contract), per provider, in config or via
+`POST /api/providers` (`data_policy` object; omitted preserves,
+explicit `null` clears to unknown):
+
+```toml
+[[providers]]
+id = "zdrco"
+base_url = "https://api.example.com/v1"
+# ... auth, models ...
+
+[providers.data_policy]
+training = false          # true | false; omitted = unknown
+retention = "zero"        # zero | safety_only | retained; omitted = unknown
+# retention_days = 30     # only with retention = "retained"
+regions = ["eu"]          # declared processing regions; omitted = unknown
+source = "https://example.com/dpa"  # where you read it (provenance)
+as_of = "2026-12-19"      # when you checked (YYYY-MM-DD)
+
+# The operator floor: every request, every surface.
+[strategy.data_policy]
+require_no_training = true
+max_retention = "safety_only"   # zero | safety_only | retained
+regions = ["eu", "us"]          # candidate's declared regions must be a subset
+```
+
+A client can tighten one request — never loosen the operator
+floor — with the `x-vibe-data-policy` header
+(`no-train`, `zdr` = zero retention; comma-separated). An
+unknown token is a loud `400` naming it, on every surface
+(chat, Anthropic messages, Responses, side endpoints).
+
+Semantics are fail-closed, like the daily-budget gate:
+
+- **Unknown is ineligible.** A provider with no declaration —
+  or missing the field the requirement needs — never serves a
+  constrained request. The catalog/discovery feeds carry no
+  policy metadata, so catalog- and discovery-registered
+  providers are always unknown until you declare otherwise.
+  Policy is never inferred from a provider id, URL, model
+  name, free/paid state, trust tier, or loopback-ness.
+- The gate runs **first** — before capability demotion, the
+  daily-budget gate, latency ordering, and affinity — on
+  combos, direct `provider/model` requests, side endpoints,
+  and cache pre-warms alike. An excluded affinity pin is
+  blocked and kept, not overwritten. Exclusions appear in the
+  route explanation as `skipped_data_policy`.
+- An empty eligible set is a loud `403` with code
+  `data_policy`, counting exclusions by reason
+  (`unknown` / `trains` / `retention` / `region`) — never a
+  silent fallback to an excluded provider.
+- With an operator floor set, generated auto chains exclude
+  ineligible members (like `server.auto_free_only`) and their
+  descriptions state the excluded count; a per-request header
+  tightening is handled by the driver gate alone.
+- The effective requirement is part of the prompt-cache key:
+  an answer cached from an ineligible provider never replays
+  for a constrained request.
+- `GET /v1/models` advertises `data_policy` per concrete model
+  (null = unknown; combos carry the guarantee aggregation —
+  no-train only if every member states it, worst-member
+  retention, union of regions — present only when every member
+  declares). `GET /api/status` reports the requirement plus
+  declared/unknown provider counts, and startup/reload logs a
+  loud warning when a requirement is set but zero providers
+  satisfy it.
+
+**Honesty caveats.** Declarations are *operator-declared, not
+verified*: the router enforces what you wrote, it cannot check
+what an upstream actually does — keep `source`/`as_of` current
+and re-check terms when they change. Aggregators/gateways are
+the sharp edge: a declaration describes the endpoint you
+declared it on, but an aggregator may route onward to
+sub-processors with different terms, so declare the policy
+that actually governs the whole path or leave it unknown.
+Differing plans on one upstream (a ZDR enterprise tier beside
+a standard tier) are two provider entries with different
+declarations and credentials. A declared provider is operator
+authorship: catalog sync never overwrites or deregisters it.
 
 ## Prometheus Metrics
 

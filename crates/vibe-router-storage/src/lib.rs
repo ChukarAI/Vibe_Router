@@ -109,6 +109,10 @@ pub struct RuntimeProvider {
     /// written; absent in older payloads reads as undeclared.
     #[serde(default)]
     pub billing: Option<String>,
+    /// Operator-declared data policy object, as written;
+    /// absent in older payloads reads as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_policy: Option<serde_json::Value>,
     /// `None` = unspecified: an upsert preserves the stored value
     /// (a brand-new provider defaults to enabled). `Some(false)` is
     /// an explicit disable that round-trips losslessly.
@@ -141,6 +145,7 @@ impl std::fmt::Debug for RuntimeProvider {
             .field("models", &self.models)
             .field("passthrough", &self.passthrough)
             .field("billing", &self.billing)
+            .field("data_policy", &self.data_policy)
             .field("enabled", &self.enabled)
             .field("last_health_check", &self.last_health_check)
             .finish()
@@ -240,6 +245,7 @@ impl From<RuntimeProvider> for types::Provider {
                 .collect(),
             passthrough: rp.passthrough,
             billing: rp.billing,
+            data_policy: rp.data_policy,
             last_health_check: rp.last_health_check,
             enabled: rp.enabled.unwrap_or(true),
         }
@@ -279,6 +285,7 @@ impl From<types::Provider> for RuntimeProvider {
                 .collect(),
             passthrough: p.passthrough,
             billing: p.billing,
+            data_policy: p.data_policy,
             enabled: Some(p.enabled),
             last_health_check: p.last_health_check,
         }
@@ -426,6 +433,7 @@ mod tests {
             models: Vec::new(),
             passthrough: false,
             billing: None,
+            data_policy: None,
             enabled: None,
             last_health_check: None,
         };
@@ -473,6 +481,7 @@ mod tests {
             }],
             passthrough: true,
             billing: None,
+            data_policy: None,
             enabled: Some(false),
             last_health_check: Some(12345),
         };

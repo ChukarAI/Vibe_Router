@@ -278,6 +278,7 @@ mod tests {
             models: vec![],
             passthrough: false,
             billing: None,
+            data_policy: None,
             enabled: Some(false),
             last_health_check: Some(42),
         };

@@ -85,6 +85,13 @@ pub enum RouterError {
         limit: u32,
         retry_after_secs: Option<u32>,
     },
+    /// 403 — every candidate was excluded by the effective
+    /// data-policy requirement (operator floor, possibly
+    /// tightened per request): unknown declarations are
+    /// ineligible, and there is no silent fallback to a
+    /// provider the requirement excludes. `detail` counts the
+    /// exclusions by reason (unknown/trains/retention/region).
+    DataPolicy { requested: String, detail: String },
     /// 500 — an internal invariant was violated.
     Internal(String),
     /// An upstream 4xx that is the *client's* problem: passed through with
@@ -109,6 +116,7 @@ impl RouterError {
             RouterError::Overloaded { .. } => 503,
             RouterError::ClientConcurrencyLimit { .. } => 503,
             RouterError::ClientRateLimited { .. } => 429,
+            RouterError::DataPolicy { .. } => 403,
             RouterError::Internal(_) => 500,
             RouterError::Upstream { status, .. } => *status,
         }
@@ -129,6 +137,7 @@ impl RouterError {
             RouterError::ClientConcurrencyLimit { .. } => "server_error",
             RouterError::ClientRateLimited { .. } => "rate_limit_error",
             RouterError::Timeout { .. } => "server_error",
+            RouterError::DataPolicy { .. } => "permission_error",
             RouterError::Internal(_) => "server_error",
             RouterError::Upstream { status, .. } => {
                 if *status >= 500 {
@@ -155,6 +164,7 @@ impl RouterError {
             RouterError::ClientConcurrencyLimit { .. } => "client_concurrency_limit",
             RouterError::ClientRateLimited { .. } => "client_rate_limit_exceeded",
             RouterError::Timeout { .. } => "gateway_timeout",
+            RouterError::DataPolicy { .. } => "data_policy",
             RouterError::Internal(_) => "internal_server_error",
             RouterError::Upstream { .. } => "upstream_error",
         }
@@ -200,6 +210,9 @@ impl RouterError {
                 "Your API key exceeded its per-key rate limit \
                  ({limit} requests per minute); other keys are unaffected"
             ),
+            RouterError::DataPolicy { requested, detail } => {
+                format!("No candidate for `{requested}` satisfies the data-policy requirement: {detail}")
+            }
             RouterError::Internal(m) => m.clone(),
             RouterError::Upstream { message, .. } => message.clone(),
         }

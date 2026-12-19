@@ -50,6 +50,7 @@ fn file_provider(id: &str, base_url: &str, secret: &str, models: Vec<&str>) -> P
             .collect(),
         passthrough: false,
         billing: None,
+        data_policy: None,
         allow_ollama_client_options: false,
     }
 }
@@ -1906,6 +1907,61 @@ async fn providers_catalog_stale_entry_is_removed() {
     );
     assert!(registry.provider("otherprov").is_some());
     assert!(!tracked.contains("freeprov"));
+}
+
+#[tokio::test]
+async fn data_policy_declaration_is_operator_authorship_catalog_never_clobbers() {
+    // Wave 39 batch B: the feed carries no policy metadata, so
+    // a declared data policy can only be the operator's. Once
+    // the operator overwrites a catalog-registered id with a
+    // declaration (even authless), sync must neither
+    // deregister it when it leaves the feed nor overwrite it.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("freeprov", "truly_free", false, "openai_compat")]
+        }),
+    )
+    .await;
+    assert!(registry.provider("freeprov").is_some());
+    assert!(
+        registry.provider("freeprov").unwrap().data_policy.is_none(),
+        "catalog registration is policy-unknown"
+    );
+
+    let mut operator = file_provider(
+        "freeprov",
+        "https://93.184.216.35/v1/chat/completions",
+        "",
+        vec!["operator-model"],
+    );
+    operator.data_policy = Some(vibe_router_core::DataPolicy {
+        training: Some(false),
+        retention: Some(vibe_router_core::Retention::Zero),
+        ..Default::default()
+    });
+    registry.set_runtime_provider(crate::build_provider(&operator));
+
+    // Leaving the feed must not deregister the declared provider.
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers_catalog": [catalog_entry("otherprov", "truly_free", false, "openai_compat")]
+        }),
+    )
+    .await;
+    let p = registry
+        .provider("freeprov")
+        .expect("declared provider survives leaving the feed");
+    assert_eq!(
+        p.data_policy.as_deref().and_then(|policy| policy.training),
+        Some(false)
+    );
+    assert_eq!(p.models[0].id, "operator-model");
 }
 
 #[tokio::test]
@@ -4037,6 +4093,7 @@ async fn operator_takeover_and_disabled_id_survive_replay() {
         models: Vec::new(),
         passthrough: false,
         billing: None,
+        data_policy: None,
         allow_ollama_client_options: false,
         key_pool: std::sync::Arc::new(crate::pool::ProviderKeyPool::new(
             vec![SecretRef::Literal("operator-key".to_string())],

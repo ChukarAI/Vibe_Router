@@ -1,6 +1,8 @@
 //! The unit the routing core operates on.
 
-use crate::{Capability, ComboStrategy};
+use std::sync::Arc;
+
+use crate::{Capability, ComboStrategy, DataPolicy};
 
 /// One place a request could be sent, with enough context to fail over.
 ///
@@ -36,6 +38,13 @@ pub struct Candidate {
     /// treated as capable there (the inverse of the tools
     /// filter, where absence must not block chat).
     pub capabilities: Vec<Capability>,
+    /// Operator-declared data policy of the serving provider,
+    /// copied from the provider declaration at resolve time
+    /// (not from the model spec: the endpoint's policy is what
+    /// governs, and a passthrough model carries its provider's
+    /// declaration). `None` = unknown — never inferred — and
+    /// ineligible under any data-policy requirement.
+    pub data_policy: Option<Arc<DataPolicy>>,
 }
 
 impl Candidate {
@@ -49,6 +58,7 @@ impl Candidate {
             supports_vision: None,
             free: None,
             capabilities: Vec::new(),
+            data_policy: None,
         }
     }
 
@@ -62,6 +72,7 @@ impl Candidate {
             supports_vision: None,
             free: None,
             capabilities: Vec::new(),
+            data_policy: None,
         }
     }
 
@@ -83,6 +94,12 @@ impl Candidate {
     /// Attach the concrete model's stated capabilities.
     pub fn with_capabilities(mut self, capabilities: Vec<Capability>) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    /// Attach the serving provider's declared data policy.
+    pub fn with_data_policy(mut self, data_policy: Option<Arc<DataPolicy>>) -> Self {
+        self.data_policy = data_policy;
         self
     }
 

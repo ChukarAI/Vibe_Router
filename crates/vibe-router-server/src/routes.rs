@@ -1183,6 +1183,57 @@ fn inject_affinity_marker(routed_body: &mut Value, marker: &Option<String>) {
     }
 }
 
+/// Resolve the effective data-policy requirement for one
+/// request and return its internal transport marker
+/// (`_vibe_data_policy`, canonical form), or `None` when
+/// unrestricted. The operator floor (`[strategy.data_policy]`,
+/// read from the same router snapshot the request routes
+/// through) is tightened by the per-request
+/// `x-vibe-data-policy: no-train,zdr` header — tightening is
+/// always allowed (a client asking for *more* protection
+/// needs no operator permission, unlike guardrails/affinity
+/// opt-ins), and loosening is impossible by construction:
+/// the header grammar has no token that relaxes anything.
+/// An unknown token is a loud `Err(message)` for the
+/// caller's surface 400 — never silently served without the
+/// guarantee the client asked for. The marker rides the
+/// body into the cache key (it is deliberately not a
+/// non-shaping field: a cached answer from an ineligible
+/// provider must not serve a constrained request) and the
+/// driver strips it before any upstream send. Client-supplied
+/// `_vibe_data_policy` body fields are stripped at ingress
+/// with every other `_vibe_*` marker, so only this
+/// server-derived value can tighten (or key) a request.
+fn resolve_data_policy_marker(
+    operator_requirement: &vibe_router_core::DataPolicyRequirement,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<String>, String> {
+    let header_requirement = match headers.get("x-vibe-data-policy") {
+        None => vibe_router_core::DataPolicyRequirement::default(),
+        Some(value) => {
+            let raw = value
+                .to_str()
+                .map_err(|_| "`x-vibe-data-policy` header must be valid UTF-8".to_string())?;
+            vibe_router_core::DataPolicyRequirement::parse_header(raw)?
+        }
+    };
+    let effective = operator_requirement.tightened(&header_requirement);
+    Ok((!effective.is_empty()).then(|| effective.canonical()))
+}
+
+/// Inject (or remove) the internal `_vibe_data_policy`
+/// marker; see [`resolve_data_policy_marker`].
+fn inject_data_policy_marker(body: &mut Value, marker: &Option<String>) {
+    match marker {
+        Some(marker) => body["_vibe_data_policy"] = Value::String(marker.clone()),
+        None => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("_vibe_data_policy");
+            }
+        }
+    }
+}
+
 /// Transparency headers for an affinity-active routed
 /// response (with the short `x-vr-` alias, like the other
 /// telemetry headers): what affinity did — `hit`, `promoted`,
@@ -1572,6 +1623,15 @@ pub async fn chat_completions(
         Ok(marker) => marker,
         Err(message) => return error_response(&RouterError::BadRequest(message)),
     };
+    // Data-policy requirement: resolve + inject BEFORE the
+    // cache key below, so the effective requirement keys the
+    // entry (see resolve_data_policy_marker).
+    let data_policy_marker =
+        match resolve_data_policy_marker(&router.policy().data_policy_requirement, &headers) {
+            Ok(marker) => marker,
+            Err(message) => return error_response(&RouterError::BadRequest(message)),
+        };
+    inject_data_policy_marker(&mut body, &data_policy_marker);
     let bypass_cache = retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
@@ -2229,6 +2289,16 @@ pub async fn anthropic_messages(
         obj.remove("_vibe_retry");
     }
     inject_affinity_marker(&mut routed_body, &affinity_marker);
+    // Data-policy marker before the cache key below, as on
+    // the OpenAI route.
+    let data_policy_marker =
+        match resolve_data_policy_marker(&router.policy().data_policy_requirement, &headers) {
+            Ok(marker) => marker,
+            Err(message) => {
+                return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+            }
+        };
+    inject_data_policy_marker(&mut routed_body, &data_policy_marker);
 
     // Requested stop strings, for reporting a matched
     // stop_sequence back to Anthropic clients.
@@ -2733,6 +2803,14 @@ pub async fn responses(
         obj.remove("_vibe_retry");
     }
     inject_affinity_marker(&mut routed_body, &affinity_marker);
+    // Data-policy marker before the cache key below, as on
+    // the other surfaces.
+    let data_policy_marker =
+        match resolve_data_policy_marker(&router.policy().data_policy_requirement, &headers) {
+            Ok(marker) => marker,
+            Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+        };
+    inject_data_policy_marker(&mut routed_body, &data_policy_marker);
 
     // Non-stream cache only: a Responses stream is not replayed
     // from the stream cache in v1 (the canonical recording is
@@ -3314,6 +3392,20 @@ async fn side_route(
     if let Some(obj) = body.as_object_mut() {
         obj.retain(|key, _| !key.starts_with("_vibe_"));
     }
+    // Data-policy requirement applies to side endpoints too:
+    // resolve against the same router snapshot that routes
+    // below, inject the marker after the forged-marker strip.
+    let router = state.router();
+    let data_policy_marker =
+        match resolve_data_policy_marker(&router.policy().data_policy_requirement, headers) {
+            Ok(marker) => marker,
+            Err(message) => {
+                let mut resp = side_bad_request(message);
+                attach_guardrails_headers(&mut resp, guardrails_stats);
+                return resp;
+            }
+        };
+    inject_data_policy_marker(&mut body, &data_policy_marker);
     let effective_model = state.registry.resolve_alias(&requested_model);
     if effective_model != requested_model {
         body["model"] = Value::String(effective_model);
@@ -3326,7 +3418,6 @@ async fn side_route(
         streamed: false,
     });
     state.refresh_budget().await;
-    let router = state.router();
     let mut explain = None;
     let routed = router
         .route_operation(body, operation, multipart, &mut explain)
@@ -5679,6 +5770,7 @@ pub async fn models(
                 info.stated_success_rate_milli = t.stated_success_rate_milli;
                 info.stated_samples = t.stated_samples;
                 info.capabilities = t.capabilities.clone();
+                info.data_policy = t.data_policy.clone();
             }
             alias_targets.insert(info.id.clone(), target);
         }
@@ -5761,6 +5853,12 @@ pub async fn models(
                 // only to models stating the matching name. For
                 // a combo this is the member intersection.
                 "capabilities": m.capabilities.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                // Operator-declared data policy of the serving
+                // provider (declared, not verified; null =
+                // unknown). For a combo: the guarantee
+                // aggregation over members, present only when
+                // every member's provider declares one.
+                "data_policy": m.data_policy.as_ref().map(|policy| policy.to_json()),
                 "free": m.free,
                 "price_micros": m.price_micros.map(|p| json!({
                     "prompt": p.prompt,
@@ -5859,8 +5957,15 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     };
 
     let mut providers = Vec::new();
+    let mut data_policy_declared = 0usize;
+    let mut data_policy_unknown = 0usize;
     for id in registry.provider_ids() {
         if let Some(p) = registry.provider(&id) {
+            if p.data_policy.is_some() {
+                data_policy_declared += 1;
+            } else {
+                data_policy_unknown += 1;
+            }
             providers.push(json!({
                 "id": p.id,
                 "display_name": p.display_name,
@@ -5868,6 +5973,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
                 "models": p.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
                 "passthrough": p.passthrough,
                 "billing": p.billing.map(|b| b.as_str()),
+                "data_policy": p.data_policy.as_ref().map(|policy| policy.to_json()),
                 "from_file": registry.is_file_provider(&p.id),
             }));
         }
@@ -6036,6 +6142,18 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "circuit_cap_evictions": health_counters.circuit_cap_evictions,
             "entry_ephemeral_refusals": health_counters.entry_ephemeral_refusals,
             "circuit_ephemeral_refusals": health_counters.circuit_ephemeral_refusals,
+        },
+        // Data-policy routing (`[strategy.data_policy]`): the
+        // operator requirement (null = no restriction) plus
+        // declared/unknown provider counts. Declarations are
+        // operator-declared, not verified; unknown providers
+        // are ineligible under any requirement. A per-request
+        // `x-vibe-data-policy` header can only tighten this.
+        "data_policy": {
+            "requirement": (!state.router().policy().data_policy_requirement.is_empty())
+                .then(|| state.router().policy().data_policy_requirement.to_json()),
+            "providers_declared": data_policy_declared,
+            "providers_unknown": data_policy_unknown,
         },
         // Guardrails (`[guardrails]`): config state plus
         // cumulative counters since process start. Counts
@@ -6212,6 +6330,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
             "from_file": registry.is_file_provider(&p.id),
             "passthrough": p.passthrough,
             "billing": p.billing.map(|b| b.as_str()),
+            "data_policy": p.data_policy.as_ref().map(|policy| policy.to_json()),
             "enabled": enabled,
             "key_count": p.key_pool.total_keys(),
             "healthy_keys": p.key_pool.healthy_keys(),
@@ -6242,6 +6361,7 @@ pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
             "from_file": false,
             "passthrough": rp.passthrough,
             "billing": rp.billing,
+            "data_policy": rp.data_policy,
             "enabled": false,
             "key_count": built.key_pool.total_keys(),
             "healthy_keys": 0,
@@ -6298,6 +6418,12 @@ pub struct ProviderInput {
     /// is a 400 at config parity — never silently undeclared.
     #[serde(default, deserialize_with = "double_option")]
     pub billing: Option<Option<String>>,
+    /// Operator-declared data policy object (absent preserves,
+    /// explicit `null` clears to unknown). Validated at config
+    /// parity: unknown fields/enum spellings and malformed
+    /// declarations are a 400, never silently unknown.
+    #[serde(default, deserialize_with = "double_option")]
+    pub data_policy: Option<Option<Value>>,
     /// Explicit enable/disable. Absent preserves the stored value on
     /// update (new providers default to enabled).
     #[serde(default)]
@@ -6440,6 +6566,12 @@ fn validate_runtime_provider(
                 "unknown billing `{billing}` (expected `subscription`, or omit/null for undeclared)"
             ));
         }
+    }
+    if let Some(value) = &rp.data_policy {
+        let mut policy: vibe_router_core::DataPolicy = serde_json::from_value(value.clone())
+            .map_err(|e| format!("invalid data_policy: {e}"))?;
+        policy.normalize();
+        policy.validate()?;
     }
     if let Some(strategy) = &rp.key_strategy {
         let known = matches!(
@@ -6628,6 +6760,7 @@ fn provider_echo(rp: &vibe_router_storage::RuntimeProvider, enabled: bool) -> Va
         })).collect::<Vec<_>>(),
         "passthrough": rp.passthrough,
         "billing": rp.billing,
+        "data_policy": rp.data_policy,
         "enabled": enabled,
     })
 }
@@ -6783,12 +6916,29 @@ pub async fn api_provider_create(
             input.billing.clone(),
             existing.and_then(|p| p.billing.as_ref()),
         ),
+        data_policy: match &input.data_policy {
+            Some(value) => value.clone(),
+            None => existing.and_then(|p| p.data_policy.clone()),
+        },
         enabled: input.enabled,
         last_health_check: None,
     };
     // Normalize before persist (and echo): `BEARER` / ` Bearer `
     // must store and serve as Bearer, not as a custom header.
     rp.auth_scheme = rp.auth_scheme.as_deref().map(normalize_auth_scheme);
+    // Canonicalize a supplied data-policy declaration (region
+    // labels) before persist/echo; an unparsable value is left
+    // for validation to reject naming the field.
+    if let Some(value) = &rp.data_policy {
+        if let Ok(mut policy) =
+            serde_json::from_value::<vibe_router_core::DataPolicy>(value.clone())
+        {
+            policy.normalize();
+            if let Ok(normalized) = serde_json::to_value(&policy) {
+                rp.data_policy = Some(normalized);
+            }
+        }
+    }
     // Validate the effective merged provider at config parity.
     if let Err(e) = validate_runtime_provider(&rp, existing.is_none()) {
         return bad_request(&e);
@@ -10153,6 +10303,90 @@ mod batch3_tests {
     }
 
     #[tokio::test]
+    async fn provider_data_policy_round_trips_and_validates() {
+        // Wave 39 batch B: data_policy on the provider API at
+        // config parity — persisted, live in the registry,
+        // omitted-preserves / null-clears, malformed = 400.
+        let state = state_from(EMPTY).await;
+        let create: ProviderInput = serde_json::from_value(json!({
+            "id": "zdrco",
+            "base_url": "https://93.184.216.34/v1",
+            "data_policy": {
+                "training": false,
+                "retention": "zero",
+                "regions": ["EU"],
+                "as_of": "2026-12-19"
+            },
+            "models": [{"id": "m1"}]
+        }))
+        .unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(create)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = body_json(resp).await;
+        assert_eq!(body["provider"]["data_policy"]["training"], false, "{body}");
+        assert_eq!(body["provider"]["data_policy"]["retention"], "zero");
+        assert_eq!(
+            body["provider"]["data_policy"]["regions"],
+            json!(["eu"]),
+            "regions normalized: {body}"
+        );
+        let live = state.registry.provider("zdrco").unwrap();
+        assert_eq!(
+            live.data_policy.as_deref().and_then(|p| p.training),
+            Some(false)
+        );
+        let stored = state.store.list_providers().unwrap();
+        assert!(
+            stored
+                .iter()
+                .find(|p| p.id == "zdrco")
+                .unwrap()
+                .data_policy
+                .is_some(),
+            "persisted in the provider payload"
+        );
+
+        // Omitted preserves; explicit null clears to unknown.
+        let update: ProviderInput =
+            serde_json::from_value(json!({"id": "zdrco", "enabled": true})).unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(update)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            body_json(resp).await["provider"]["data_policy"]["retention"],
+            "zero"
+        );
+        let clear: ProviderInput =
+            serde_json::from_value(json!({"id": "zdrco", "data_policy": null})).unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(clear)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert!(body_json(resp).await["provider"]["data_policy"].is_null());
+        assert!(state
+            .registry
+            .provider("zdrco")
+            .unwrap()
+            .data_policy
+            .is_none());
+
+        // Malformed declarations reject at config parity.
+        for bad in [
+            json!({"training": false, "retention": "forever"}),
+            json!({"training": false, "private": true}),
+            json!({"retention": "zero", "retention_days": 30}),
+            json!({"regions": []}),
+        ] {
+            let input: ProviderInput = serde_json::from_value(json!({
+                "id": "badco",
+                "base_url": "https://93.184.216.34/v1",
+                "data_policy": bad,
+                "models": [{"id": "m1"}]
+            }))
+            .unwrap();
+            let resp = api_provider_create(State(state.clone()), AdminJson(input)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {bad}");
+        }
+    }
+
+    #[tokio::test]
     async fn delete_honesty_404_409_and_disable_memory() {
         let state = state_from(EMPTY).await;
         // Nonexistent: 404 across the admin surface.
@@ -11090,6 +11324,7 @@ mod wave24_admin_tests {
             models: Vec::new(),
             passthrough: false,
             billing: None,
+            data_policy: None,
             enabled: Some(true),
             last_health_check: None,
         };
@@ -11289,6 +11524,7 @@ mod wave24_admin_tests {
                 models: vec![],
                 passthrough: true,
                 billing: None,
+                data_policy: None,
                 enabled: Some(true),
                 last_health_check: None,
             })

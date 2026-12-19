@@ -6,6 +6,36 @@ such change is called out below.
 
 ## Unreleased
 
+- **Data-policy routing v1** (wave 39 batch B, operator-declared).
+  Providers may declare `[providers.data_policy]` (`training`,
+  `retention = "zero"|"safety_only"|"retained"`, `retention_days`
+  only with `retained`, `regions`, `source`, `as_of`) in config or
+  via `POST /api/providers` (persisted in the provider payload;
+  omitted preserves, `null` clears; malformed declarations are a
+  config error / 400 at parity). `[strategy.data_policy]`
+  (`require_no_training`, `max_retention`, `regions`) sets an
+  operator floor, absent = no restriction (today's behaviour); the
+  per-request `x-vibe-data-policy: no-train,zdr` header can only
+  tighten it, and an unknown token is a loud 400 on every surface.
+  Declarations are operator-declared, not verified, and never
+  inferred (catalog/discovery providers are always unknown);
+  unknown is ineligible under any requirement needing the unstated
+  field. The driver gate runs first (before capability demotion,
+  budget, latency, affinity; all operations incl. side endpoints,
+  pre-warm, and direct requests; excluded affinity pins blocked
+  and kept; explanation code `skipped_data_policy`; execution-time
+  re-validation against the current provider generation), and an
+  empty eligible set is a 403 `data_policy` counting exclusions by
+  reason — never a silent fallback. Generated auto chains exclude
+  ineligible members under an operator floor (descriptions state
+  the count), the effective requirement keys the prompt cache, a
+  declared provider counts as operator authorship catalog sync
+  never clobbers, `/v1/models` advertises `data_policy` (combo
+  guarantee aggregation), `/api/status` reports the requirement
+  plus declared/unknown counts, and startup/reload warns loudly
+  when a requirement has zero eligible providers. Dashboard UI
+  deferred (status counts only).
+
 - **Audit fixes** (wave 39 batch A). An absent-usage
   success (including an Anthropic cache pre-warm whose
   upstream reported no usage) no longer books a true $0:

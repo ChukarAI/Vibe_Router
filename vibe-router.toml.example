@@ -396,6 +396,18 @@ max_blocked_wait_ms = 2000
 # `x-vibe-router-affinity:
 # hit|promoted|miss|blocked` (alias `x-vr-affinity`), and
 # `/api/status` + `/api/metrics` carry aggregate counters only.
+# Data-policy requirement (opt-in; absent = no restriction):
+# the operator floor every candidate's declared provider data
+# policy must satisfy. Unknown declarations are ineligible;
+# an empty eligible set is a loud 403 `data_policy`. A
+# per-request `x-vibe-data-policy: no-train,zdr` header can
+# only tighten this floor. Declarations are operator-declared,
+# not verified (see README "Data-Policy Routing").
+# [strategy.data_policy]
+# require_no_training = true
+# max_retention = "safety_only"  # zero | safety_only | retained
+# regions = ["eu", "us"]  # candidate regions must be a subset
+
 [strategy.affinity]
 enabled = false
 # Let `x-vibe-affinity: on` opt one request in while
@@ -422,7 +434,7 @@ delay_ms = 2000
 # "anthropic", "gemini", or "ollama" — the last three are native
 # upstream protocols the router translates to/from; unknown values
 # are a config error), auth, api_keys,
-# key_strategy, headers, models, passthrough, billing.
+# key_strategy, headers, models, passthrough, billing, data_policy.
 # Auth keys: scheme ("Bearer" default, or { Custom = { header_name = "x" } }),
 # secret (single env:/file:/literal, "" = no auth), secrets and api_keys
 # (extra rotation keys), strategy ("round-robin" default, "least-loaded",
@@ -437,6 +449,15 @@ id = "openai"
 display_name = "OpenAI"
 base_url = "https://api.openai.com/v1/chat/completions"
 auth = { scheme = "Bearer", secret = "env:OPENAI_API_KEY" }
+# Operator-declared data policy (optional; absent = unknown,
+# ineligible under any [strategy.data_policy] requirement or
+# x-vibe-data-policy header needing the field). Declared, not
+# verified; never inferred. Differing plans = two providers.
+# Inline form here (a [providers.data_policy] table after the
+# models list works too): training true|false, retention
+# "zero"|"safety_only"|"retained" (retention_days only with
+# "retained"), regions, source, as_of = "YYYY-MM-DD".
+# data_policy = { training = false, retention = "zero", regions = ["eu"], source = "https://example.com/dpa", as_of = "2026-12-19" }
 # billing = "subscription"  # operator declaration only: flat
 # subscription already paid, so auto/tiered tries this provider
 # first (stated price ignored for that ordering; usage pricing

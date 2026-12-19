@@ -83,6 +83,11 @@ pub struct ConfigProvider {
     /// into `auto/tiered` member ordering. `None` = undeclared;
     /// never inferred.
     pub billing: Option<ProviderBilling>,
+    /// Operator-declared data policy (`[providers.data_policy]`
+    /// or the provider API), carried from the declaration.
+    /// `None` = unknown (catalog/discovery always); never
+    /// inferred. Candidates copy this Arc at resolve time.
+    pub data_policy: Option<Arc<vibe_router_core::DataPolicy>>,
     /// Operator opt-in (`allow_ollama_client_options` in
     /// config): inference clients may set Ollama `keep_alive`
     /// and resource `options` on this provider. Default
@@ -173,6 +178,13 @@ pub struct Registry {
     /// operator-declared subscription members only. Read on
     /// every rebuild; set from config on load.
     auto_free_only: Arc<AtomicBool>,
+    /// Operator data-policy requirement
+    /// (`[strategy.data_policy]`, default empty): generated
+    /// auto chains exclude ineligible members under it, like
+    /// `auto_free_only`. Read on every rebuild; set from
+    /// config on load. Per-request header tightening is the
+    /// driver's gate, not generation's.
+    data_policy_requirement: Arc<RwLock<vibe_router_core::DataPolicyRequirement>>,
     /// Latest measured serving stats per `provider/model`, fed by the
     /// server for auto-combo member ordering and combo latency
     /// ordering. Empty = no samples.
@@ -270,6 +282,9 @@ impl Registry {
             proxies: Arc::new(proxy::ProxyPool::new()),
             auto_combos_enabled: Arc::new(AtomicBool::new(true)),
             auto_free_only: Arc::new(AtomicBool::new(false)),
+            data_policy_requirement: Arc::new(RwLock::new(
+                vibe_router_core::DataPolicyRequirement::default(),
+            )),
             measured: Arc::new(RwLock::new(HashMap::new())),
             measured_refreshed: Arc::new(RwLock::new(None)),
             logged_collisions: Arc::new(RwLock::new(HashSet::new())),
@@ -321,7 +336,29 @@ impl Registry {
             .store(cfg.server.auto_combos, Ordering::Relaxed);
         self.auto_free_only
             .store(cfg.server.auto_free_only, Ordering::Relaxed);
+        *self.data_policy_requirement.write() =
+            cfg.strategy.data_policy.clone().unwrap_or_default();
         self.rebuild(file_providers, file_combos);
+        // Loud warning when a requirement is set but no
+        // registered provider can satisfy it: every request
+        // will 403 `data_policy` until a declaration lands.
+        // Startup and hot reload both pass through here.
+        let requirement = self.data_policy_requirement.read().clone();
+        if !requirement.is_empty() {
+            let eligible = self
+                .inner
+                .read()
+                .providers
+                .values()
+                .filter(|p| requirement.check(p.data_policy.as_deref()).is_ok())
+                .count();
+            if eligible == 0 {
+                tracing::warn!(
+                    requirement = %requirement.canonical(),
+                    "data-policy requirement is set but zero registered providers                      declare a satisfying [providers.data_policy]; constrained                      requests will fail with 403 data_policy (unknown is ineligible)"
+                );
+            }
+        }
     }
 
     /// Open a mutation batch: mutators called while the guard (or a
@@ -419,9 +456,12 @@ impl Registry {
                 .values()
                 .flat_map(|p| {
                     let subscription = p.billing == Some(ProviderBilling::Subscription);
-                    p.models
-                        .iter()
-                        .map(move |m| AutoMember::from_spec(&p.id, subscription, m))
+                    let data_policy = p.data_policy.clone();
+                    p.models.iter().map(move |m| {
+                        let mut member = AutoMember::from_spec(&p.id, subscription, m);
+                        member.data_policy = data_policy.clone();
+                        member
+                    })
                 })
                 .collect();
             // Provider ids separately: a provider named `auto`
@@ -434,6 +474,7 @@ impl Registry {
                 &provider_ids,
                 &measured,
                 self.auto_free_only.load(Ordering::Relaxed),
+                &self.data_policy_requirement.read(),
             );
             (
                 combos.into_iter().map(|c| (c.name.clone(), c)).collect(),
@@ -1413,6 +1454,7 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
         models: p.model_specs(),
         passthrough: p.passthrough,
         billing: p.billing,
+        data_policy: p.data_policy.clone().map(Arc::new),
         allow_ollama_client_options: p.allow_ollama_client_options,
         key_pool: Arc::new(key_pool),
         discovery_claim_base: None,
@@ -1539,7 +1581,18 @@ impl ModelRegistry for Registry {
                 .iter()
                 .enumerate()
                 .map(|(i, m)| {
-                    let cand = Candidate::combo(&combo.name, m).with_index(i);
+                    // The endpoint's declared data policy rides
+                    // every candidate of that provider, declared
+                    // model or passthrough alike; an absent
+                    // provider (member kept for reload) is
+                    // unknown.
+                    let provider_policy = m
+                        .split_once('/')
+                        .and_then(|(provider_id, _)| data.providers.get(provider_id))
+                        .and_then(|p| p.data_policy.clone());
+                    let cand = Candidate::combo(&combo.name, m)
+                        .with_index(i)
+                        .with_data_policy(provider_policy);
                     match declared_spec(&data, m) {
                         Some(spec) => cand
                             .with_stated_metadata(
@@ -1573,7 +1626,7 @@ impl ModelRegistry for Registry {
                     detail: format!("provider `{provider_id}` does not declare model `{model_id}`"),
                 });
             }
-            let cand = Candidate::direct(target);
+            let cand = Candidate::direct(target).with_data_policy(p.data_policy.clone());
             let cand = match p.models.iter().find(|m| m.id == model_id) {
                 Some(spec) => cand
                     .with_stated_metadata(
@@ -1618,6 +1671,7 @@ impl ModelRegistry for Registry {
                     stated_success_rate_milli: m.stated_latency.and_then(|s| s.success_rate_milli),
                     stated_samples: m.stated_latency.and_then(|s| s.samples),
                     capabilities: m.capabilities.clone(),
+                    data_policy: p.data_policy.clone(),
                 };
                 concrete.insert(info.id.clone(), info.clone());
                 out.push(info);
@@ -1683,6 +1737,16 @@ impl ModelRegistry for Registry {
                 // Intersection: only a capability every member
                 // states is guaranteed under failover. An
                 // undeclared member states nothing and empties it.
+                // Guarantee aggregation over member providers'
+                // declarations; an undeclared (or passthrough)
+                // member makes the combo's policy unknown.
+                data_policy: vibe_router_core::combo_data_policy(
+                    &members
+                        .iter()
+                        .map(|m| m.and_then(|i| i.data_policy.as_deref()))
+                        .collect::<Vec<_>>(),
+                )
+                .map(Arc::new),
                 capabilities: {
                     let mut iter = members.iter();
                     match iter.next() {
@@ -1767,6 +1831,7 @@ mod tests {
                 .collect(),
             passthrough,
             billing: None,
+            data_policy: None,
             allow_ollama_client_options: false,
         }
     }
@@ -2431,6 +2496,73 @@ mod tests {
         assert!(
             r.resolve("paidco/deepseek-chat").is_ok(),
             "the paid model stays directly addressable"
+        );
+    }
+
+    #[test]
+    fn data_policy_requirement_filters_auto_and_rides_candidates() {
+        // Wave 39 batch B: the operator requirement reaches
+        // generation through the registry (unknown excluded
+        // from auto chains), candidates carry their provider's
+        // declaration (passthrough included), and list()
+        // advertises concrete + combo-guarantee policies.
+        let mut declared = provider("zdrco", vec!["deepseek-chat"], false);
+        declared.data_policy = Some(vibe_router_core::DataPolicy {
+            training: Some(false),
+            retention: Some(vibe_router_core::Retention::Zero),
+            regions: Some(vec!["eu".into()]),
+            ..Default::default()
+        });
+        let unknown = provider("mystery", vec!["deepseek-chat"], false);
+        let mut gateway = provider("gw", vec![], true);
+        gateway.data_policy = declared.data_policy.clone();
+        let mut c = cfg(vec![declared, unknown, gateway], vec![]);
+        c.strategy.data_policy = Some(vibe_router_core::DataPolicyRequirement {
+            require_no_training: true,
+            ..Default::default()
+        });
+        let r = Registry::from_config(&c);
+        for name in vibe_router_core::AUTO_MODELS {
+            let combo = r.combo(name).unwrap_or_else(|| panic!("{name} generated"));
+            assert_eq!(
+                combo.models,
+                vec!["zdrco/deepseek-chat"],
+                "{name} carries only the declared member"
+            );
+        }
+        // Direct resolution still resolves (the driver gate
+        // decides), carrying the provider declaration.
+        match r.resolve("mystery/deepseek-chat").unwrap() {
+            Resolution::Single(cand) => assert!(cand.data_policy.is_none()),
+            other => panic!("direct resolves single, got {other:?}"),
+        }
+        match r.resolve("gw/anything").unwrap() {
+            Resolution::Single(cand) => {
+                assert_eq!(
+                    cand.data_policy.as_deref().and_then(|p| p.training),
+                    Some(false),
+                    "passthrough carries the endpoint policy"
+                );
+            }
+            other => panic!("passthrough resolves single, got {other:?}"),
+        }
+        // list(): concrete policy verbatim, auto combo guarantee.
+        let list = r.list();
+        let concrete = list.iter().find(|m| m.id == "zdrco/deepseek-chat").unwrap();
+        assert_eq!(
+            concrete.data_policy.as_deref().and_then(|p| p.retention),
+            Some(vibe_router_core::Retention::Zero)
+        );
+        let unknown_entry = list
+            .iter()
+            .find(|m| m.id == "mystery/deepseek-chat")
+            .unwrap();
+        assert!(unknown_entry.data_policy.is_none());
+        let auto = list.iter().find(|m| m.id == "auto").unwrap();
+        assert_eq!(
+            auto.data_policy.as_deref().and_then(|p| p.training),
+            Some(false),
+            "combo guarantee: every member states no-train"
         );
     }
 

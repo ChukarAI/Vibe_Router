@@ -5071,6 +5071,7 @@ mod tests {
             }],
             passthrough: true,
             billing: None,
+            data_policy: None,
             enabled: Some(false),
             last_health_check: Some(456),
         };
@@ -5876,6 +5877,7 @@ mod tests {
             models: vec![],
             passthrough: false,
             billing: None,
+            data_policy: None,
             enabled: Some(false),
             last_health_check: Some(777),
         };
@@ -7203,6 +7205,7 @@ mod tests {
                     models: vec![],
                     passthrough: false,
                     billing: None,
+                    data_policy: None,
                     enabled: Some(true),
                     last_health_check: None,
                 })

@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use vibe_router_core::DataPolicyRequirement;
+
 /// Per-request and per-attempt budgets. Plain durations so `vibe-router-routing` does
 /// not depend on `vibe-router-config`.
 #[derive(Debug, Clone)]
@@ -71,6 +73,13 @@ pub struct Policy {
     /// (`strategy.affinity.ttl_seconds`, default 600),
     /// total age capped at 4× this from first record.
     pub affinity_ttl: Duration,
+    /// Operator data-policy floor (`[strategy.data_policy]`,
+    /// default empty = no restriction). The driver partitions
+    /// candidates on it first — before capability demotion,
+    /// the budget gate, latency ordering, and affinity — and
+    /// a per-request `x-vibe-data-policy` header (carried in
+    /// the internal marker) can only tighten it.
+    pub data_policy_requirement: DataPolicyRequirement,
 }
 
 impl Default for Policy {
@@ -88,6 +97,7 @@ impl Default for Policy {
             affinity_enabled: false,
             affinity_allow_header_override: false,
             affinity_ttl: Duration::from_secs(600),
+            data_policy_requirement: DataPolicyRequirement::default(),
         }
     }
 }

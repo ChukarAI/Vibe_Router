@@ -7892,6 +7892,7 @@ models = ["deepseek/deepseek-chat"]
             models: Vec::new(),
             passthrough: false,
             billing: None,
+            data_policy: None,
             enabled: Some(true),
             last_health_check: None,
         };

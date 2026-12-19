@@ -16,6 +16,7 @@
 pub mod candidate;
 pub mod classify;
 pub mod combo;
+pub mod data_policy;
 pub mod error;
 pub mod format;
 pub mod identity;
@@ -31,6 +32,9 @@ pub use classify::{ErrorClassifier, RetryHint};
 pub use combo::{
     is_auto_model, is_reserved_provider_id, Combo, ComboStrategy, AUTO_MODEL, AUTO_MODELS,
     RESERVED_PROVIDER_IDS,
+};
+pub use data_policy::{
+    combo_data_policy, DataPolicy, DataPolicyExclusion, DataPolicyRequirement, Retention,
 };
 pub use error::{Fallback, Outcome, RouterError, RouterResult};
 pub use format::{gemini_effective_url, validate_gemini_base_url, WireFormat};

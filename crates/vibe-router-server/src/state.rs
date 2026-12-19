@@ -2869,6 +2869,7 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
         affinity_enabled: cfg.strategy.affinity.enabled,
         affinity_allow_header_override: cfg.strategy.affinity.allow_header_override,
         affinity_ttl: Duration::from_secs(cfg.strategy.affinity.ttl_seconds),
+        data_policy_requirement: cfg.strategy.data_policy.clone().unwrap_or_default(),
     }
 }
 
@@ -2940,6 +2941,17 @@ pub fn provider_from_runtime(
             Some("subscription") => Some(ProviderBilling::Subscription),
             _ => None,
         },
+        // Stored data policy was validated at the write
+        // boundary; a payload that no longer parses (hand-edited
+        // store) reads as unknown — ineligible under a
+        // requirement, never invented.
+        data_policy: rp.data_policy.as_ref().and_then(|value| {
+            let mut policy: vibe_router_core::DataPolicy =
+                serde_json::from_value(value.clone()).ok()?;
+            policy.normalize();
+            policy.validate().ok()?;
+            Some(policy)
+        }),
         // File-config opt-in only: a runtime-registered
         // provider never lets clients shape Ollama resources.
         allow_ollama_client_options: false,
@@ -2992,6 +3004,10 @@ pub fn runtime_from_provider_config(
             .collect(),
         passthrough: p.passthrough,
         billing: p.billing.map(|b| b.as_str().to_string()),
+        data_policy: p
+            .data_policy
+            .as_ref()
+            .and_then(|policy| serde_json::to_value(policy).ok()),
         enabled: None,
         last_health_check: None,
     }
@@ -3643,6 +3659,7 @@ mod tests {
             }],
             passthrough: false,
             billing: None,
+            data_policy: None,
             enabled: Some(true),
             last_health_check: None,
         });
@@ -4090,6 +4107,7 @@ mod tests {
             }],
             passthrough: false,
             billing: None,
+            data_policy: None,
             enabled: Some(false),
             last_health_check: Some(123),
         };
@@ -4163,6 +4181,7 @@ mod tests {
             }],
             passthrough: false,
             billing: None,
+            data_policy: None,
             allow_ollama_client_options: false,
         }];
         c.router.providers = c.providers.clone();
@@ -5195,6 +5214,7 @@ mod tests {
                         .collect(),
                     passthrough: false,
                     billing: None,
+                    data_policy: None,
                     enabled: Some(true),
                     last_health_check: None,
                 };

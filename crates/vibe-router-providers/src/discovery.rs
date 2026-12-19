@@ -715,6 +715,7 @@ pub fn reconcile(
             models: node.models.clone(),
             passthrough: true,
             billing: None,
+            data_policy: None,
             allow_ollama_client_options: false,
             key_pool: Arc::new(fresh_pool),
             // Trust boundary (see ConfigProvider docs): this

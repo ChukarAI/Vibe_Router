@@ -309,6 +309,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("models", &self.models)
             .field("passthrough", &self.passthrough)
             .field("billing", &self.billing)
+            .field("data_policy", &self.data_policy)
             .finish()
     }
 }
@@ -426,6 +427,7 @@ impl RouterConfig {
         cfg.error_rules = merge_error_rules(cfg.error_rules, cfg.replace_default_error_rules);
         cfg.normalize_host();
         cfg.normalize_cors_origins();
+        cfg.normalize_data_policy();
         cfg.resolve_relative_paths(path);
         cfg.validate()?;
         Ok(cfg)
@@ -475,6 +477,7 @@ impl RouterConfig {
         cfg.error_rules = merge_error_rules(cfg.error_rules, cfg.replace_default_error_rules);
         cfg.normalize_host();
         cfg.normalize_cors_origins();
+        cfg.normalize_data_policy();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -504,10 +507,30 @@ impl RouterConfig {
         }
     }
 
+    /// Canonicalize data-policy declarations and the
+    /// requirement (region labels trimmed/lowercased/deduped)
+    /// so eligibility checks compare sets, not spellings.
+    fn normalize_data_policy(&mut self) {
+        for provider in &mut self.providers {
+            if let Some(policy) = &mut provider.data_policy {
+                policy.normalize();
+            }
+        }
+        if let Some(requirement) = &mut self.strategy.data_policy {
+            requirement.normalize();
+        }
+    }
+
     /// Reject structurally broken config before the server starts.
     fn validate(&self) -> ConfigResult<()> {
         if self.server.port == 0 {
             return Err(ConfigError::invalid("server.port must be > 0"));
+        }
+        // Data-policy requirement shape (`[strategy.data_policy]`).
+        if let Some(requirement) = &self.strategy.data_policy {
+            requirement
+                .validate_config()
+                .map_err(ConfigError::invalid)?;
         }
         // CORS allowlist: bare origins only, no wildcard, no
         // duplicates (after normalization, so `HTTPS://A.com/`
@@ -597,6 +620,15 @@ impl RouterConfig {
                     "duplicate provider id: `{}`",
                     p.id
                 )));
+            }
+            // Operator-declared data policy shape (retention_days
+            // only with retained, region labels, as_of date):
+            // a malformed declaration must fail loudly here,
+            // never read as unknown at routing time.
+            if let Some(policy) = &p.data_policy {
+                policy.validate().map_err(|message| {
+                    ConfigError::invalid(format!("provider `{}` {message}", p.id))
+                })?;
             }
             // `auto` is reserved for the generated auto model
             // (`auto` / `auto/coding` / `auto/fast` / `auto/cheap` /
@@ -2576,6 +2608,18 @@ pub struct StrategyConfig {
     /// permits it.
     #[serde(default)]
     pub affinity: AffinityConfig,
+    /// Data-policy requirement (`[strategy.data_policy]`):
+    /// the operator floor every routed candidate's declared
+    /// provider data policy must satisfy. Absent (the
+    /// default) = no restriction, today's behaviour. When
+    /// set, a candidate whose provider declares nothing (or
+    /// not the needed field) is ineligible — unknown never
+    /// satisfies a requirement — and an empty eligible set is
+    /// a loud 403 `data_policy`, never a silent fallback.
+    /// A per-request `x-vibe-data-policy: no-train,zdr`
+    /// header can only tighten this floor, never loosen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_policy: Option<vibe_router_core::DataPolicyRequirement>,
 }
 
 /// `[strategy.affinity]` — cache-aware session affinity.
@@ -2688,6 +2732,7 @@ impl Default for StrategyConfig {
             stream_early_commit_ms: None,
             max_blocked_wait_ms: default_max_blocked_wait_ms(),
             affinity: AffinityConfig::default(),
+            data_policy: None,
         }
     }
 }
@@ -2795,6 +2840,20 @@ pub struct ProviderConfig {
     /// config parse error, never a silent default.
     #[serde(default)]
     pub billing: Option<ProviderBilling>,
+    /// Operator-declared data policy (`[providers.data_policy]`):
+    /// whether this upstream trains on request data, how long
+    /// it retains it, and where it processes it. Declared by
+    /// the operator, NOT verified by the router, and never
+    /// inferred from the id, URL, model names, free/paid
+    /// state, or loopback-ness; catalog/discovery providers
+    /// always read as unknown here. Absent = unknown, which
+    /// is ineligible under any `[strategy.data_policy]`
+    /// requirement (or `x-vibe-data-policy` header) needing
+    /// the unstated field. Differing plans on one upstream
+    /// (e.g. a ZDR enterprise tier beside a standard tier)
+    /// are two provider entries with different declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_policy: Option<vibe_router_core::DataPolicy>,
     /// Ollama (`format = "ollama"`) only: let inference
     /// clients set `keep_alive` and resource-shaping
     /// `options` (`num_ctx`, `num_gpu`, `num_thread`, …) on
@@ -3143,6 +3202,7 @@ mod tests {
             models: Vec::new(),
             passthrough: false,
             billing: None,
+            data_policy: None,
             allow_ollama_client_options: false,
         });
         for dbg in [
@@ -4062,6 +4122,67 @@ id = "gpt-x"
                 "billing = {bad:?} must reject, never rank as undeclared"
             );
         }
+    }
+
+    #[test]
+    fn data_policy_declaration_and_requirement_parse() {
+        // Wave 39 batch B: [providers.data_policy] +
+        // [strategy.data_policy]; absent = unknown / no
+        // restriction (today's behaviour).
+        let toml = "[strategy.data_policy]\nrequire_no_training = true\n\
+                    max_retention = \"safety_only\"\nregions = [\"EU\", \"eu\"]\n\
+                    [[providers]]\nid = \"zdrco\"\nbase_url = \"https://api.example/v1\"\n\
+                    [providers.data_policy]\ntraining = false\nretention = \"zero\"\n\
+                    regions = [\"EU\"]\nsource = \"https://example.test/dpa\"\n\
+                    as_of = \"2026-12-19\"\n[[providers.models]]\nid = \"m\"\n";
+        let cfg = RouterConfig::parse_str(toml).unwrap();
+        let requirement = cfg.strategy.data_policy.as_ref().unwrap();
+        assert!(requirement.require_no_training);
+        assert_eq!(
+            requirement.max_retention,
+            Some(vibe_router_core::Retention::SafetyOnly)
+        );
+        assert_eq!(requirement.regions, Some(vec!["eu".to_string()]));
+        let policy = cfg.providers[0].data_policy.as_ref().unwrap();
+        assert_eq!(policy.training, Some(false));
+        assert_eq!(policy.retention, Some(vibe_router_core::Retention::Zero));
+        assert_eq!(policy.regions, Some(vec!["eu".to_string()]));
+        assert_eq!(policy.as_of.as_deref(), Some("2026-12-19"));
+
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).unwrap();
+        assert_eq!(cfg.strategy.data_policy, None, "absent = no restriction");
+        assert_eq!(cfg.providers[0].data_policy, None, "absent = unknown");
+    }
+
+    #[test]
+    fn data_policy_malformed_declarations_reject() {
+        // Unknown enum spelling / unknown field: parse errors,
+        // never a silent unknown.
+        for toml in [
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://api.example/v1\"\n[providers.data_policy]\nretention = \"forever\"\n",
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://api.example/v1\"\n[providers.data_policy]\nprivate = true\n",
+            "[strategy.data_policy]\nmax_retention = \"none\"\n",
+            "[strategy.data_policy]\nstrict = true\n",
+        ] {
+            assert!(RouterConfig::parse_str(toml).is_err(), "{toml}");
+        }
+        // retention_days only with retained.
+        let err = RouterConfig::parse_str(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://api.example/v1\"\n\
+             [providers.data_policy]\nretention = \"zero\"\nretention_days = 30\n",
+        )
+        .expect_err("must reject");
+        assert!(err.to_string().contains("retention_days"), "{err}");
+        // Empty requirement regions is a typo, not a spelling.
+        let err = RouterConfig::parse_str("[strategy.data_policy]\nregions = []\n")
+            .expect_err("must reject");
+        assert!(err.to_string().contains("regions"), "{err}");
+        // Bad as_of date.
+        assert!(RouterConfig::parse_str(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://api.example/v1\"\n\
+             [providers.data_policy]\nas_of = \"last week\"\n"
+        )
+        .is_err());
     }
 
     #[test]

@@ -85,6 +85,14 @@
 //!     description states the filter and the excluded count.
 //!     Direct `provider/model` requests and config/runtime
 //!     combos are untouched.
+//!   * An operator data-policy requirement
+//!     (`[strategy.data_policy]`, default absent) filters
+//!     generated chains the same way: members whose provider
+//!     declaration does not satisfy it — unknown included —
+//!     are excluded, and each description states the excluded
+//!     count. A per-request `x-vibe-data-policy` tightening
+//!     is not generation's business; the driver gate handles
+//!     it per request.
 //!   * Every ordering **demotes, never drops** (the cap aside):
 //!     unknown metadata ranks after known metadata, evidence floors
 //!     are ≥5 samples (measured success/total, measured p50/success,
@@ -152,6 +160,10 @@ pub struct AutoMember {
     /// cannot serve chat and is excluded from every
     /// generated chain (wave 31 M3).
     pub capabilities: Vec<Capability>,
+    /// Operator-declared data policy of the member's provider
+    /// (`None` = unknown). Only generation under an operator
+    /// `[strategy.data_policy]` requirement reads this.
+    pub data_policy: Option<std::sync::Arc<vibe_router_core::DataPolicy>>,
 }
 
 impl AutoMember {
@@ -172,6 +184,7 @@ impl AutoMember {
             stated_latency: spec.stated_latency,
             subscription,
             capabilities: spec.capabilities.clone(),
+            data_policy: None,
         }
     }
 
@@ -213,6 +226,25 @@ fn unmetered(member: &AutoMember) -> bool {
 const FREE_ONLY_NOTE: &str =
     "; free-only filter on (known-free + operator-declared subscription members only)";
 
+/// Description suffix stating the data-policy filter and how
+/// many of `total` declared models it excluded, so a chain
+/// that silently shrank says why on `/v1/models`. Empty when
+/// no requirement is set.
+fn data_policy_note(
+    requirement: &vibe_router_core::DataPolicyRequirement,
+    excluded: usize,
+    total: usize,
+) -> String {
+    if requirement.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; data-policy requirement on (operator-declared declarations only); \
+             {excluded} of {total} declared models excluded as ineligible/unknown"
+        )
+    }
+}
+
 /// Generate auto-combos from served entries: the same-model groups,
 /// the `others` bucket, and the five auto models. `reserved` holds
 /// every name generation must not take (config/runtime combos,
@@ -232,13 +264,20 @@ pub fn generate_auto_combos(
     provider_ids: &HashSet<String>,
     measured: &HashMap<String, MeasuredStats>,
     free_only: bool,
+    data_policy_requirement: &vibe_router_core::DataPolicyRequirement,
 ) -> (Vec<Combo>, Vec<String>) {
+    let policy_eligible = |m: &AutoMember| {
+        data_policy_requirement
+            .check(m.data_policy.as_deref())
+            .is_ok()
+    };
     let mut groups: BTreeMap<&str, Vec<&AutoMember>> = BTreeMap::new();
     let mut others: Vec<&AutoMember> = Vec::new();
     for member in members
         .iter()
         .filter(|m| m.chat_capable())
         .filter(|m| !free_only || unmetered(m))
+        .filter(|m| policy_eligible(m))
     {
         match &member.identity {
             Some(identity) => groups.entry(identity.as_str()).or_default().push(member),
@@ -265,9 +304,21 @@ pub fn generate_auto_combos(
         combos.push(Combo {
             name: identity.to_string(),
             description: Some(format!(
-                "Auto-generated same-model combo: {identity} across {} providers{}",
+                "Auto-generated same-model combo: {identity} across {} providers{}{}",
                 providers.len(),
-                if free_only { FREE_ONLY_NOTE } else { "" }
+                if free_only { FREE_ONLY_NOTE } else { "" },
+                data_policy_note(
+                    data_policy_requirement,
+                    members
+                        .iter()
+                        .filter(|m| m.chat_capable() && m.identity.as_deref() == Some(identity))
+                        .filter(|m| !policy_eligible(m))
+                        .count(),
+                    members
+                        .iter()
+                        .filter(|m| m.chat_capable() && m.identity.as_deref() == Some(identity))
+                        .count(),
+                )
             )),
             models: ordered_ids(group, measured),
             strategy: Default::default(),
@@ -280,8 +331,24 @@ pub fn generate_auto_combos(
             combos.push(Combo {
                 name: OTHERS_COMBO.to_string(),
                 description: Some(format!(
-                    "Auto-generated combo: free entries whose model identity is unclear{}",
-                    if free_only { FREE_ONLY_NOTE } else { "" }
+                    "Auto-generated combo: free entries whose model identity is unclear{}{}",
+                    if free_only { FREE_ONLY_NOTE } else { "" },
+                    data_policy_note(
+                        data_policy_requirement,
+                        members
+                            .iter()
+                            .filter(|m| {
+                                m.chat_capable() && m.identity.is_none() && m.free == Some(true)
+                            })
+                            .filter(|m| !policy_eligible(m))
+                            .count(),
+                        members
+                            .iter()
+                            .filter(|m| {
+                                m.chat_capable() && m.identity.is_none() && m.free == Some(true)
+                            })
+                            .count(),
+                    )
                 )),
                 models: ordered_ids(others, measured),
                 strategy: Default::default(),
@@ -294,6 +361,7 @@ pub fn generate_auto_combos(
         provider_ids,
         measured,
         free_only,
+        data_policy_requirement,
         &mut combos,
         &mut skipped,
     );
@@ -305,12 +373,14 @@ pub fn generate_auto_combos(
 
 /// The five auto models over every declared concrete member (see
 /// module docs). Appends to `combos`/`skipped`.
+#[allow(clippy::too_many_arguments)]
 fn generate_auto_models(
     members: &[AutoMember],
     reserved: &HashSet<String>,
     provider_ids: &HashSet<String>,
     measured: &HashMap<String, MeasuredStats>,
     free_only: bool,
+    data_policy_requirement: &vibe_router_core::DataPolicyRequirement,
     combos: &mut Vec<Combo>,
     skipped: &mut Vec<String>,
 ) {
@@ -328,6 +398,11 @@ fn generate_auto_models(
         .iter()
         .copied()
         .filter(|m| !free_only || unmetered(m))
+        .filter(|m| {
+            data_policy_requirement
+                .check(m.data_policy.as_deref())
+                .is_ok()
+        })
         .collect();
     if declared.is_empty() {
         // Nothing (eligible) declared to route to: omit the five
@@ -336,6 +411,18 @@ fn generate_auto_models(
         // never fall back to the paid/unknown pool.
         return;
     }
+    let policy_note = data_policy_note(
+        data_policy_requirement,
+        all_declared
+            .iter()
+            .filter(|m| {
+                data_policy_requirement
+                    .check(m.data_policy.as_deref())
+                    .is_err()
+            })
+            .count(),
+        all_declared.len(),
+    );
     let free_only_note = if free_only {
         format!(
             "{FREE_ONLY_NOTE}; {} of {} declared models excluded as paid/unknown",
@@ -408,7 +495,7 @@ fn generate_auto_models(
         combos.push(Combo {
             name: name.to_string(),
             description: Some(format!(
-                "Auto-generated model `{name}`: {what}{class_counts}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models){free_only_note}",
+                "Auto-generated model `{name}`: {what}{class_counts}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models){free_only_note}{policy_note}",
                 group.len(),
                 declared.len()
             )),
@@ -765,7 +852,14 @@ mod tests {
         reserved: &HashSet<String>,
         measured: &HashMap<String, MeasuredStats>,
     ) -> (Vec<Combo>, Vec<String>) {
-        generate_auto_combos(members, reserved, &HashSet::new(), measured, false)
+        generate_auto_combos(
+            members,
+            reserved,
+            &HashSet::new(),
+            measured,
+            false,
+            &vibe_router_core::DataPolicyRequirement::default(),
+        )
     }
 
     fn gen_free_only(members: &[AutoMember]) -> (Vec<Combo>, Vec<String>) {
@@ -775,6 +869,7 @@ mod tests {
             &HashSet::new(),
             &HashMap::new(),
             true,
+            &vibe_router_core::DataPolicyRequirement::default(),
         )
     }
 
@@ -1310,8 +1405,14 @@ mod tests {
         let members = vec![member("auto", "coding"), member("b", "y")];
         let reserved: HashSet<String> = ["auto".into(), "b".into()].into();
         let provider_ids: HashSet<String> = ["auto".into(), "b".into()].into();
-        let (combos, skipped) =
-            generate_auto_combos(&members, &reserved, &provider_ids, &HashMap::new(), false);
+        let (combos, skipped) = generate_auto_combos(
+            &members,
+            &reserved,
+            &provider_ids,
+            &HashMap::new(),
+            false,
+            &vibe_router_core::DataPolicyRequirement::default(),
+        );
         assert!(
             combos
                 .iter()
@@ -1544,6 +1645,74 @@ mod tests {
         let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
         assert_eq!(combo(&combos, "auto").models.len(), 5);
         assert_eq!(combo(&combos, "deepseek-chat").models.len(), 4);
+    }
+
+    #[test]
+    fn data_policy_requirement_excludes_ineligible_from_generated_chains() {
+        // Wave 39 batch B: under an operator requirement,
+        // generated chains keep only satisfying members
+        // (unknown excluded), descriptions state the count,
+        // and an all-ineligible set generates nothing.
+        let mut declared = member("zdrco", "deepseek-chat");
+        declared.data_policy = Some(std::sync::Arc::new(vibe_router_core::DataPolicy {
+            training: Some(false),
+            retention: Some(vibe_router_core::Retention::Zero),
+            ..Default::default()
+        }));
+        let mut declared2 = member("euco", "deepseek-chat");
+        declared2.data_policy = declared.data_policy.clone();
+        let unknown = member("mystery", "deepseek-chat");
+        let members = vec![declared, declared2, unknown];
+        let requirement = vibe_router_core::DataPolicyRequirement {
+            require_no_training: true,
+            max_retention: Some(vibe_router_core::Retention::Zero),
+            regions: None,
+        };
+        let (combos, _) = generate_auto_combos(
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            false,
+            &requirement,
+        );
+        for name in AUTO_MODELS {
+            let models = &combo(&combos, name).models;
+            assert_eq!(models.len(), 2, "{name}: {models:?}");
+            assert!(
+                !models.iter().any(|m| m.starts_with("mystery/")),
+                "{name} must not carry unknown members: {models:?}"
+            );
+            let description = combo(&combos, name).description.as_deref().unwrap();
+            assert!(
+                description.contains("data-policy requirement on")
+                    && description.contains("1 of 3 declared models excluded"),
+                "{name} description states the filter: {description}"
+            );
+        }
+        let group = combo(&combos, "deepseek-chat");
+        assert_eq!(group.models.len(), 2);
+        assert!(
+            group
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("1 of 3 declared models excluded"),
+            "same-model description states the count"
+        );
+        // Nothing eligible: no auto models, no group.
+        let (combos, _) = generate_auto_combos(
+            &[member("mystery", "deepseek-chat")],
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            false,
+            &requirement,
+        );
+        assert!(combos.is_empty(), "{combos:?}");
+        // No requirement: today's chains, unknown included.
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        assert_eq!(combo(&combos, "auto").models.len(), 3);
     }
 
     #[test]

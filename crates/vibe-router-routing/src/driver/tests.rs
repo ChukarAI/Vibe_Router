@@ -32,6 +32,11 @@ pub struct MapRegistry {
     /// Stated (supports_tools, supports_vision, free) per `provider/model`.
     metadata: HashMap<String, StatedMetadata>,
     measured: HashMap<String, MeasuredStats>,
+    /// Declared data policy per `provider/model` (absent =
+    /// unknown, like an undeclared provider).
+    policies: HashMap<String, vibe_router_core::DataPolicy>,
+    /// Stated capabilities per `provider/model`.
+    capabilities: HashMap<String, Vec<vibe_router_core::Capability>>,
 }
 
 impl MapRegistry {
@@ -40,6 +45,8 @@ impl MapRegistry {
             chains,
             metadata: HashMap::new(),
             measured: HashMap::new(),
+            policies: HashMap::new(),
+            capabilities: HashMap::new(),
         }
     }
 
@@ -53,9 +60,31 @@ impl MapRegistry {
         self
     }
 
+    pub fn with_policies(
+        mut self,
+        policies: HashMap<String, vibe_router_core::DataPolicy>,
+    ) -> Self {
+        self.policies = policies;
+        self
+    }
+
+    pub fn with_capabilities(
+        mut self,
+        capabilities: HashMap<String, Vec<vibe_router_core::Capability>>,
+    ) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
     fn annotate(&self, cand: Candidate) -> Candidate {
-        match self.metadata.get(&cand.model) {
+        let cand = match self.metadata.get(&cand.model) {
             Some(&(tools, vision, free)) => cand.with_stated_metadata(tools, vision, free),
+            None => cand,
+        };
+        let policy = self.policies.get(&cand.model).cloned().map(Arc::new);
+        let cand = cand.with_data_policy(policy);
+        match self.capabilities.get(&cand.model) {
+            Some(capabilities) => cand.with_capabilities(capabilities.clone()),
             None => cand,
         }
     }
@@ -3999,4 +4028,287 @@ async fn prefix_spill_applies_after_promotion() {
         Some("a/x"),
         "original pin kept"
     );
+}
+
+// -- data-policy routing (wave 39 batch B) -----------------------------------
+
+fn declared_policy(
+    training: Option<bool>,
+    retention: Option<vibe_router_core::Retention>,
+) -> vibe_router_core::DataPolicy {
+    vibe_router_core::DataPolicy {
+        training,
+        retention,
+        ..Default::default()
+    }
+}
+
+fn policy_router(
+    members: &[&str],
+    policies: HashMap<String, vibe_router_core::DataPolicy>,
+    requirement: vibe_router_core::DataPolicyRequirement,
+) -> (
+    Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream>,
+    Arc<ScriptedUpstream>,
+) {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        members.iter().map(|m| m.to_string()).collect(),
+    );
+    let mut scripts = HashMap::new();
+    for m in members {
+        let upstream = m.split_once('/').unwrap().1;
+        scripts.insert(
+            upstream.to_string(),
+            vec![Script::Json(200, ok_body(upstream))],
+        );
+    }
+    let registry = Arc::new(MapRegistry::new(chains).with_policies(policies));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let router = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            data_policy_requirement: requirement,
+            ..quick_policy()
+        },
+    );
+    (router, upstream)
+}
+
+#[tokio::test]
+async fn data_policy_gate_excludes_unknown_and_training_first() {
+    use vibe_router_core::Retention;
+    // a/x undeclared (unknown), b/y trains, c/z declared
+    // no-train + zero retention: only c/z may serve.
+    let mut policies = HashMap::new();
+    policies.insert(
+        "b/y".to_string(),
+        declared_policy(Some(true), Some(Retention::Zero)),
+    );
+    policies.insert(
+        "c/z".to_string(),
+        declared_policy(Some(false), Some(Retention::Zero)),
+    );
+    let requirement = vibe_router_core::DataPolicyRequirement {
+        require_no_training: true,
+        max_retention: Some(Retention::Zero),
+        regions: None,
+    };
+    let (r, upstream) = policy_router(&["a/x", "b/y", "c/z"], policies, requirement);
+    let mut explain = None;
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r
+        .route_operation(
+            body,
+            vibe_router_core::UpstreamOperation::Chat,
+            None,
+            &mut explain,
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "c");
+    assert_eq!(routed.fell_back_past, 2, "excluded members count as passed");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        outcomes(&explain.unwrap()),
+        ["skipped_data_policy", "skipped_data_policy", "served"]
+    );
+}
+
+#[tokio::test]
+async fn data_policy_empty_eligible_set_is_loud_403_with_counts() {
+    use vibe_router_core::Retention;
+    let mut policies = HashMap::new();
+    policies.insert(
+        "b/y".to_string(),
+        declared_policy(Some(true), Some(Retention::Retained)),
+    );
+    let mut wrong_region = declared_policy(Some(false), Some(Retention::Zero));
+    wrong_region.regions = Some(vec!["cn".into()]);
+    policies.insert("c/z".to_string(), wrong_region);
+    let requirement = vibe_router_core::DataPolicyRequirement {
+        require_no_training: true,
+        max_retention: Some(Retention::Zero),
+        regions: Some(vec!["eu".into()]),
+    };
+    // a/x unknown, b/y trains, c/z wrong region.
+    let (r, upstream) = policy_router(&["a/x", "b/y", "c/z"], policies, requirement);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(err.status(), 403);
+    assert_eq!(err.code(), "data_policy");
+    let message = err.message();
+    assert!(
+        message.contains("unknown 1, trains 1, retention 0, region 1"),
+        "{message}"
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        0,
+        "no silent fallback contact"
+    );
+}
+
+#[tokio::test]
+async fn data_policy_header_marker_tightens_but_never_loosens() {
+    use vibe_router_core::Retention;
+    // Operator floor: no-train only. a/x declares no-train but
+    // retained; b/y declares no-train + zero. Without the
+    // header a/x serves; the zdr marker excludes it.
+    let mut policies = HashMap::new();
+    policies.insert(
+        "a/x".to_string(),
+        declared_policy(Some(false), Some(Retention::Retained)),
+    );
+    policies.insert(
+        "b/y".to_string(),
+        declared_policy(Some(false), Some(Retention::Zero)),
+    );
+    let floor = vibe_router_core::DataPolicyRequirement {
+        require_no_training: true,
+        ..Default::default()
+    };
+    let (r, upstream) = policy_router(&["a/x", "b/y"], policies, floor);
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "floor alone admits retained");
+    let routed = r
+        .route(serde_json::json!({
+            "model": "chain",
+            "messages": [],
+            "_vibe_data_policy": "retention<=zero",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b", "header tightening excludes retained");
+    // The marker never reaches the upstream body.
+    let bodies = upstream.seen_bodies.lock();
+    assert!(
+        bodies.iter().all(|b| b.get("_vibe_data_policy").is_none()),
+        "{bodies:?}"
+    );
+}
+
+#[tokio::test]
+async fn data_policy_gate_applies_to_direct_and_side_requests() {
+    use vibe_router_core::{Capability, Retention, UpstreamOperation};
+    // Direct provider/model: undeclared provider under a
+    // no-train floor is a 403, not a silent serve.
+    let requirement = vibe_router_core::DataPolicyRequirement {
+        require_no_training: true,
+        ..Default::default()
+    };
+    let (r, upstream) = policy_router(&["a/x"], HashMap::new(), requirement.clone());
+    let err = r
+        .route(serde_json::json!({"model": "a/x", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "data_policy");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+
+    // Side endpoint: capability-stated but policy-unknown is
+    // still excluded (the policy gate runs first).
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let mut capabilities = HashMap::new();
+    capabilities.insert("a/x".to_string(), vec![Capability::Embeddings]);
+    capabilities.insert("b/y".to_string(), vec![Capability::Embeddings]);
+    let mut policies = HashMap::new();
+    policies.insert(
+        "b/y".to_string(),
+        declared_policy(Some(false), Some(Retention::Zero)),
+    );
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_policies(policies)
+            .with_capabilities(capabilities),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            data_policy_requirement: requirement,
+            ..quick_policy()
+        },
+    );
+    let mut explain = None;
+    let routed = r
+        .route_operation(
+            serde_json::json!({"model": "chain", "input": "hi"}),
+            UpstreamOperation::Embeddings,
+            None,
+            &mut explain,
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(
+        outcomes(&explain.unwrap()),
+        ["skipped_data_policy", "served"]
+    );
+}
+
+#[tokio::test]
+async fn data_policy_excluded_affinity_pin_is_blocked_and_kept() {
+    use vibe_router_core::Retention;
+    // Pin a/x (undeclared); b/y declared no-train. Under the
+    // floor the pin is excluded, b/y serves, pin kept.
+    let mut policies = HashMap::new();
+    policies.insert(
+        "b/y".to_string(),
+        declared_policy(Some(false), Some(Retention::Zero)),
+    );
+    let requirement = vibe_router_core::DataPolicyRequirement {
+        require_no_training: true,
+        ..Default::default()
+    };
+    let (r, _upstream) = policy_router(&["a/x", "b/y"], policies, requirement);
+    let store = affinity_store_with(Some("a/x"));
+    let r = r.with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x"),
+        "policy-excluded pin is kept, not overwritten"
+    );
+}
+
+#[tokio::test]
+async fn no_data_policy_requirement_keeps_todays_behaviour() {
+    // Default off: undeclared providers serve exactly as before.
+    let (r, _upstream) = policy_router(
+        &["a/x", "b/y"],
+        HashMap::new(),
+        vibe_router_core::DataPolicyRequirement::default(),
+    );
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(routed.fell_back_past, 0);
 }

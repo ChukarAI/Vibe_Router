@@ -3,7 +3,9 @@
 //! The registry is a trait so `vibe-router-routing` never imports `vibe-router-providers` or
 //! config; the server wires concrete implementations in at startup.
 
-use crate::{Candidate, Capability, PriceMicros, QualityTier, Resolution, RouterError};
+use std::sync::Arc;
+
+use crate::{Candidate, Capability, DataPolicy, PriceMicros, QualityTier, Resolution, RouterError};
 
 /// Measured serving quality for one `provider/model`, aggregated from
 /// recorded usage over a trailing window. Fed to the registry by the
@@ -98,6 +100,12 @@ pub struct ModelInfo {
     /// states, since failover may land on any of them; a
     /// member with nothing stated empties the intersection.
     pub capabilities: Vec<Capability>,
+    /// Operator-declared data policy of the serving provider
+    /// (see [`DataPolicy`]: declared, not verified; `None` =
+    /// unknown). For a combo: the guarantee aggregation over
+    /// members ([`crate::combo_data_policy`]) — present only
+    /// when every member's provider declares one.
+    pub data_policy: Option<Arc<DataPolicy>>,
 }
 
 impl ModelInfo {
@@ -124,6 +132,7 @@ impl ModelInfo {
             stated_success_rate_milli: None,
             stated_samples: None,
             capabilities: Vec::new(),
+            data_policy: None,
         }
     }
 }

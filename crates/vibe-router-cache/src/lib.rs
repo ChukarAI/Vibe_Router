@@ -42,7 +42,12 @@ use vibe_router_core::{openai_choice_usable, Usage};
 ///
 /// `stream` is excluded because streaming and non-streaming entries
 /// live in separate LRU maps; `_vibe_retry` and `_vibe_affinity`
-/// are router-internal markers. `stream_options` stays IN the key: `include_usage: false`
+/// are router-internal markers. `_vibe_data_policy` is
+/// deliberately NOT excluded: it carries the effective
+/// data-policy requirement, and a cached answer produced by a
+/// provider ineligible under that requirement must never
+/// serve a constrained request — the requirement is part of
+/// the cached answer's identity. `stream_options` stays IN the key: `include_usage: false`
 /// vs `true` produce different streams, and absent vs explicit
 /// `true` merely miss against each other (the transport injects
 /// `true` when absent), which is acceptable.
@@ -2260,6 +2265,27 @@ mod tests {
         assert_eq!(parts.next(), Some("chain"));
         // The marker never carries the identity value.
         assert!(!marker.contains("secret"));
+    }
+
+    #[test]
+    fn data_policy_marker_is_a_cache_shaping_field() {
+        // Wave 39 batch B: the effective requirement keys the
+        // entry, so an unconstrained cached answer (possibly
+        // from an undeclared/training provider) never replays
+        // for a no-train/ZDR request, and vice versa.
+        let base = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        let mut constrained = base.clone();
+        constrained["_vibe_data_policy"] = serde_json::json!("no-train;retention<=zero");
+        assert_ne!(
+            compute_request_cache_key("m", "m", &base),
+            compute_request_cache_key("m", "m", &constrained)
+        );
+        let mut other = base.clone();
+        other["_vibe_data_policy"] = serde_json::json!("no-train");
+        assert_ne!(
+            compute_request_cache_key("m", "m", &constrained),
+            compute_request_cache_key("m", "m", &other)
+        );
     }
 
     #[test]

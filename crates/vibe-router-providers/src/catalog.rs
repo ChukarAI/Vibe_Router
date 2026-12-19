@@ -1409,10 +1409,15 @@ fn is_anonymous_catalog_shape(p: &ConfigProvider) -> bool {
     // anonymous registration never carries one, so a provider
     // the operator marked `billing = "subscription"` (even with
     // no auth/headers) is not catalog-owned shape to clobber.
+    // A data-policy declaration is the same: the catalog feed
+    // carries no policy metadata, so a declared
+    // `[providers.data_policy]` can only be the operator's,
+    // and sync must never overwrite or deregister it.
     matches!(p.auth, Auth::None)
         && p.key_pool.is_empty()
         && p.transport.headers.is_empty()
         && p.billing.is_none()
+        && p.data_policy.is_none()
 }
 
 /// Run one catalog sync/replay future, converting a panic into
@@ -2378,6 +2383,7 @@ async fn apply_catalog_doc(
                         ),
                         passthrough: true,
                         billing: None,
+                        data_policy: None,
                         allow_ollama_client_options: false,
                         key_pool: Arc::new(ProviderKeyPool::empty()),
                         discovery_claim_base: None,
@@ -2860,6 +2866,7 @@ async fn apply_catalog_doc(
                         models,
                         passthrough: true,
                         billing: None,
+                        data_policy: None,
                         allow_ollama_client_options: false,
                         key_pool: Arc::new(ProviderKeyPool::empty()),
                         discovery_claim_base: None,
@@ -3093,6 +3100,7 @@ async fn apply_catalog_doc(
                 models,
                 passthrough: true,
                 billing: None,
+                data_policy: None,
                 allow_ollama_client_options: false,
                 key_pool: Arc::new(ProviderKeyPool::empty()),
                 discovery_claim_base: None,
@@ -4044,6 +4052,7 @@ mod retention_tests {
             models: vec![spec("m0")],
             passthrough: true,
             billing: None,
+            data_policy: None,
             allow_ollama_client_options: false,
             key_pool: Arc::new(ProviderKeyPool::empty()),
             discovery_claim_base: None,
@@ -4220,6 +4229,7 @@ mod prevalidation_tests {
             models: Vec::new(),
             passthrough: true,
             billing: None,
+            data_policy: None,
             allow_ollama_client_options: false,
             key_pool: Arc::new(ProviderKeyPool::empty()),
             discovery_claim_base: None,

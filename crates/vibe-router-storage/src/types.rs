@@ -53,6 +53,12 @@ pub struct Provider {
     /// at the write boundaries.
     #[serde(default)]
     pub billing: Option<String>,
+    /// Operator-declared data policy object, as written.
+    /// Absent in older payloads reads as unknown. Storage
+    /// keeps the JSON value; the core declaration type
+    /// validates it at the write boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_policy: Option<serde_json::Value>,
     /// Epoch seconds; `None` means "never seen a health probe".
     #[serde(default)]
     pub last_health_check: Option<i64>,
@@ -84,6 +90,7 @@ impl std::fmt::Debug for Provider {
             .field("models", &self.models)
             .field("passthrough", &self.passthrough)
             .field("billing", &self.billing)
+            .field("data_policy", &self.data_policy)
             .field("last_health_check", &self.last_health_check)
             .field("enabled", &self.enabled)
             .finish()
@@ -114,6 +121,7 @@ impl Provider {
             models: Vec::new(),
             passthrough: false,
             billing: None,
+            data_policy: None,
             last_health_check: None,
             enabled: true,
         }

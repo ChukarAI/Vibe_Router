@@ -330,6 +330,7 @@ fn operator_provider(id: &str) -> ConfigProvider {
         models: vec![],
         passthrough: false,
         billing: None,
+        data_policy: None,
         allow_ollama_client_options: false,
         key_pool: Arc::new(ProviderKeyPool::new(
             vec![secret],
@@ -664,6 +665,7 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         require_free: false,
         require_tools: false,
         require_vision: false,
+        data_policy_requirement: Default::default(),
         anthropic_beta: None,
         require_anthropic_format: false,
         prewarm: false,

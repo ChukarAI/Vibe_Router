@@ -50,6 +50,7 @@ fn provider(id: &str, url: &str) -> ProviderConfig {
         }],
         passthrough: false,
         billing: None,
+        data_policy: None,
         allow_ollama_client_options: false,
     }
 }
@@ -1662,6 +1663,7 @@ async fn disabled_runtime_provider_stays_disabled_across_restart_restore() {
         }],
         passthrough: false,
         billing: None,
+        data_policy: None,
         enabled,
         last_health_check: None,
     };
@@ -2674,6 +2676,7 @@ async fn provider_key_pool_rotates_and_survives_429() {
         }],
         passthrough: false,
         billing: None,
+        data_policy: None,
         allow_ollama_client_options: false,
     }];
     cfg.router.providers = cfg.providers.clone();
@@ -2961,6 +2964,7 @@ async fn provider_api_exposes_key_counts() {
         }],
         passthrough: false,
         billing: None,
+        data_policy: None,
         allow_ollama_client_options: false,
     }];
     cfg.router.providers = cfg.providers.clone();
@@ -4922,6 +4926,7 @@ fn pooled_cfg(url: &str, keys: Vec<&str>) -> AppConfig {
         }],
         passthrough: false,
         billing: None,
+        data_policy: None,
         allow_ollama_client_options: false,
     }];
     cfg.router.providers = cfg.providers.clone();
@@ -9739,6 +9744,229 @@ async fn auto_tiered_subscription_billing_e2e() {
         .find(|p| p["id"] == "subco")
         .unwrap();
     assert_eq!(subco["billing"], "subscription", "{subco}");
+}
+
+#[tokio::test]
+async fn data_policy_routing_e2e() {
+    // Wave 39 batch B: operator floor + header tightening +
+    // cache isolation + models/status surfaces. `bad` is
+    // undeclared (unknown), `good` declares no-train/ZDR.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].data_policy = Some(vibe_router_core::DataPolicy {
+        training: Some(false),
+        retention: Some(vibe_router_core::Retention::Zero),
+        regions: Some(vec!["eu".into()]),
+        ..Default::default()
+    });
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let body = serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // Unconstrained: primary (unknown) serves and caches.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "bad");
+    assert_eq!(mock.request_count(), 1);
+
+    // Constrained same body: must NOT replay the unknown
+    // provider's cached answer; routes to the declared one.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-data-policy", "no-train,zdr")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+    assert_eq!(
+        mock.request_count(),
+        2,
+        "constrained request missed the unconstrained entry"
+    );
+
+    // Constrained again (token order differs, same effective
+    // requirement): still the declared provider. The combo
+    // answer was fallback-served, so it is not cached; the
+    // direct constrained request below proves the constrained
+    // entry itself caches.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-data-policy", "zdr,no-train")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+    assert_eq!(mock.request_count(), 3);
+    let direct = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "direct"}]
+    });
+    for expected_count in [4, 4] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-data-policy", "no-train,zdr")
+            .json(&direct)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            mock.request_count(),
+            expected_count,
+            "second constrained direct request replays its entry"
+        );
+    }
+
+    // Direct request to the unknown provider under the header:
+    // loud 403 data_policy, no contact.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-data-policy", "no-train")
+        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "data_policy", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown 1"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), 4);
+
+    // Unknown header token: loud 400 naming it.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-data-policy", "no-train,private")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`private`"),
+        "{v}"
+    );
+
+    // /v1/models advertises declared vs unknown; status counts.
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let good = model_entry(&v, "good/m");
+    assert_eq!(good["data_policy"]["training"], false, "{good}");
+    assert_eq!(good["data_policy"]["retention"], "zero");
+    assert_eq!(good["data_policy"]["declared_by"], "operator");
+    let bad = model_entry(&v, "bad/m");
+    assert!(
+        bad["data_policy"].is_null(),
+        "unknown stated as unknown: {bad}"
+    );
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["data_policy"]["requirement"].is_null(), "{status}");
+    assert_eq!(status["data_policy"]["providers_declared"], 1);
+    assert_eq!(status["data_policy"]["providers_unknown"], 1);
+}
+
+#[tokio::test]
+async fn data_policy_operator_floor_e2e() {
+    // [strategy.data_policy] floor: even without a header,
+    // unknown providers are ineligible and auto chains
+    // exclude them; the header cannot loosen the floor.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].data_policy = Some(vibe_router_core::DataPolicy {
+        training: Some(false),
+        retention: Some(vibe_router_core::Retention::Retained),
+        retention_days: Some(30),
+        ..Default::default()
+    });
+    cfg.router.providers = cfg.providers.clone();
+    let floor = vibe_router_core::DataPolicyRequirement {
+        require_no_training: true,
+        ..Default::default()
+    };
+    cfg.strategy.data_policy = Some(floor.clone());
+    cfg.router.strategy.data_policy = Some(floor);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Combo routes past the unknown primary to the declared one.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+
+    // Direct unknown: 403 even with no header.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "data_policy", "{v}");
+
+    // Auto chains exclude the unknown member; status shows floor.
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let auto = model_entry(&v, "auto");
+    assert_eq!(auto["models"], serde_json::json!(["good/m"]), "{auto}");
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["data_policy"]["requirement"]["require_no_training"], true,
+        "{status}"
+    );
 }
 
 #[tokio::test]

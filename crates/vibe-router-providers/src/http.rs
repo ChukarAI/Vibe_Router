@@ -1414,6 +1414,28 @@ impl UpstreamClient for HttpUpstream {
             }
         }
 
+        // Data-policy re-validation against this generation,
+        // same discipline: the candidate was gated at resolve
+        // time against an earlier declaration, and a provider
+        // whose declaration was removed/weakened since must
+        // not serve a constrained request. Local refusal, no
+        // contact, no health verdict; the driver fails over.
+        if !req.data_policy_requirement.is_empty()
+            && req
+                .data_policy_requirement
+                .check(provider.data_policy.as_deref())
+                .is_err()
+        {
+            return UpstreamResponse::Transport(transport(
+                TransportErrorKind::NotContacted,
+                format!(
+                    "execution refused for `{}/{}`: provider no longer declares a \
+                     data policy satisfying the requirement",
+                    req.provider_id, req.model
+                ),
+            ));
+        }
+
         // Request-time SSRF check (DNS rebinding): a runtime-authored
         // provider's hostname is re-resolved immediately before connect.
         // File providers are operator-trusted and exempt.
