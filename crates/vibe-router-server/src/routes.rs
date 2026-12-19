@@ -5607,6 +5607,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let (connections_limit, connections_open, connections_rejected) = state.connections.snapshot();
     let (per_api_key_caps, per_api_key_rejected) = state.per_api_key_snapshot();
     let affinity = state.affinity.counters();
+    let health_counters = state.health.counters();
     // Totals are TTL-cached but invalidated by every recorded
     // usage row (cache hits included), so this payload's live
     // cache counters and its totals cannot disagree about
@@ -5774,8 +5775,26 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "failed": affinity.failed,
             "misses": affinity.misses,
             "blocked": affinity.blocked,
+            "spilled": affinity.spilled,
             "records": affinity.records,
             "evictions": affinity.evictions,
+        },
+        // Health-map hard caps: aggregate occupancy and cap
+        // activity only — never a tracked model/provider
+        // name. `entries` may exceed `entry_cap` only by
+        // pinned RPM config (`pinned_entries`); ephemeral
+        // refusals are mints the cap turned away (served
+        // without per-model/per-provider state).
+        "health_counters": {
+            "entries": health_counters.entries,
+            "entry_cap": health_counters.entry_cap,
+            "pinned_entries": health_counters.pinned_entries,
+            "circuits": health_counters.circuits,
+            "circuit_cap": health_counters.circuit_cap,
+            "entry_cap_evictions": health_counters.entry_cap_evictions,
+            "circuit_cap_evictions": health_counters.circuit_cap_evictions,
+            "entry_ephemeral_refusals": health_counters.entry_ephemeral_refusals,
+            "circuit_ephemeral_refusals": health_counters.circuit_ephemeral_refusals,
         },
         // Guardrails (`[guardrails]`): config state plus
         // cumulative counters since process start. Counts

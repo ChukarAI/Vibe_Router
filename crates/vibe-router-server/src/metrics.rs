@@ -274,13 +274,14 @@ async fn render(state: &Arc<AppState>) -> String {
     let affinity = state.affinity.counters();
     enc.counter(
         "vibe_router_affinity_outcomes_total",
-        "Chat requests where session affinity engaged, by outcome          (hit/promoted/failed/miss/blocked) since process start. Aggregate          only: no session identity or pinned model is ever labelled.",
+        "Chat requests where session affinity engaged, by outcome          (hit/promoted/failed/miss/blocked/spilled) since process start.          Aggregate only: no session identity or pinned model is ever          labelled.",
         &[
             (&[("outcome", "hit")], affinity.hits),
             (&[("outcome", "promoted")], affinity.promoted),
             (&[("outcome", "failed")], affinity.failed),
             (&[("outcome", "miss")], affinity.misses),
             (&[("outcome", "blocked")], affinity.blocked),
+            (&[("outcome", "spilled")], affinity.spilled),
         ],
     );
     enc.counter(
@@ -297,6 +298,54 @@ async fn render(state: &Arc<AppState>) -> String {
         "vibe_router_affinity_entries",
         "Live session-affinity pins right now.",
         &[(&[], affinity.entries as u64)],
+    );
+
+    // Health-map hard caps: aggregate occupancy/activity
+    // only. Entries may exceed the cap only by pinned RPM
+    // config; ephemeral refusals are mints the cap turned
+    // away (served without tracked state). No tracked
+    // model/provider name is ever a label here.
+    let health = state.health.counters();
+    enc.gauge(
+        "vibe_router_health_entries",
+        "Tracked per-model health entries right now; may exceed          vibe_router_health_entry_cap only by pinned RPM config.",
+        &[(&[], health.entries as u64)],
+    );
+    enc.gauge(
+        "vibe_router_health_entry_cap",
+        "Hard cap on tracked per-model health entries.",
+        &[(&[], health.entry_cap as u64)],
+    );
+    enc.gauge(
+        "vibe_router_health_pinned_entries",
+        "Health entries pinned by a configured RPM limit right now.",
+        &[(&[], health.pinned_entries as u64)],
+    );
+    enc.gauge(
+        "vibe_router_health_circuits",
+        "Tracked per-provider circuit breakers right now.",
+        &[(&[], health.circuits as u64)],
+    );
+    enc.gauge(
+        "vibe_router_health_circuit_cap",
+        "Hard cap on tracked per-provider circuit breakers.",
+        &[(&[], health.circuit_cap as u64)],
+    );
+    enc.counter(
+        "vibe_router_health_cap_evictions_total",
+        "Idle health entries/circuits evicted to mint at the hard cap          since process start, by kind.",
+        &[
+            (&[("kind", "entry")], health.entry_cap_evictions),
+            (&[("kind", "circuit")], health.circuit_cap_evictions),
+        ],
+    );
+    enc.counter(
+        "vibe_router_health_ephemeral_refusals_total",
+        "Health entry/circuit mints refused by the hard cap or key-byte          cap since process start, by kind; the model/provider was served          without tracked state.",
+        &[
+            (&[("kind", "entry")], health.entry_ephemeral_refusals),
+            (&[("kind", "circuit")], health.circuit_ephemeral_refusals),
+        ],
     );
 
     enc.counter(

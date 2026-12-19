@@ -6,6 +6,35 @@ such change is called out below.
 
 ## Unreleased
 
+- **Health-map hard cap + prefix-herding spill** (wave 37
+  batch B). Tracked health state is now hard-capped:
+  65,536 per-model entries, 8,192 per-provider circuits,
+  and no mint for a key over 2,048 bytes. All mint sites
+  (reserve, charge, record, observed limit/pacing, latency,
+  circuit state/trip, RPM) go through one gate per map; at
+  the cap an idle entry (no RPM config, no active cooldown,
+  nothing in flight) or idle circuit (closed, zero
+  failures, no probe) from a bounded rotating 256-key slice
+  is evicted, and if the slice holds nothing evictable the
+  model/provider is served ephemerally (reserve answers
+  from the circuit alone, per-model records/observations
+  drop while the circuit verdict still lands, releases are
+  no-ops) instead of growing the map. Configured RPM
+  entries are pinned — they may exceed the cap, a reload
+  evicts idle entries back down to it, and the pinned
+  excess is exposed. Aggregate counters only, in
+  `/api/status` (`health_counters`) and metrics
+  (`vibe_router_health_*`); no tracked name is ever
+  labelled. Prefix-derived affinity pins (never explicit
+  session/cache-key pins) now spill under herding: pinned
+  in-flight ≥8 and ≥4× the next same-tier,
+  different-provider, same-free-class Ready candidate + 4
+  demotes the pin exactly one position for one request in
+  four per pin (atomic per-pin ticket), reporting the new
+  `spilled` affinity outcome/header/counter; a spill serve
+  keeps and refreshes the original pin, and a spill
+  neighbour failure falls back to the pin as usual.
+
 - **Audit fixes** (wave 37 batch A). Guardrails opaque-media
   exemption is path-aware: a media-shaped object
   (`{"type":"base64","data":…}`, data-URI `file_data`,

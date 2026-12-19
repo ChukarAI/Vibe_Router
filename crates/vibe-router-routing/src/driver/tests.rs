@@ -3679,3 +3679,298 @@ async fn affinity_garbage_marker_and_side_operation_do_not_engage() {
         Some("b/y")
     );
 }
+
+// -- prefix-herding spill ----------------------------------------------
+
+fn prefix_body(model: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "_vibe_affinity": format!("{}:prefix:{model}", "07".repeat(16)),
+    })
+}
+
+fn source_body(model: &str, source: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "_vibe_affinity": format!("{}:{source}:{model}", "07".repeat(16)),
+    })
+}
+
+/// Health with `pin_in_flight` attempts held open on the pin
+/// (and `alt_in_flight` on the neighbour): reserves that
+/// never record, exactly the herd the spill check reads.
+fn loaded_health(
+    pin: &str,
+    pin_in_flight: u32,
+    alt: Option<(&str, u32)>,
+) -> Arc<vibe_router_health::HealthState> {
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    for _ in 0..pin_in_flight {
+        assert!(health.reserve(pin).is_ready());
+    }
+    if let Some((alt, n)) = alt {
+        for _ in 0..n {
+            assert!(health.reserve(alt).is_ready());
+        }
+    }
+    health
+}
+
+fn spill_router(
+    members: &[&str],
+    metadata: HashMap<String, StatedMetadata>,
+    health: Arc<vibe_router_health::HealthState>,
+    scripts: Option<HashMap<String, Vec<Script>>>,
+) -> Router<MapRegistry, vibe_router_health::HealthState, TestClassifier, ScriptedUpstream> {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        members.iter().map(|m| m.to_string()).collect(),
+    );
+    let scripts = scripts.unwrap_or_else(|| {
+        members
+            .iter()
+            .map(|m| {
+                let upstream = m.split_once('/').unwrap().1;
+                (
+                    upstream.to_string(),
+                    vec![Script::Json(200, ok_body(upstream))],
+                )
+            })
+            .collect()
+    });
+    Router::new(
+        Arc::new(MapRegistry::new(chains).with_metadata(metadata)),
+        health,
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    )
+}
+
+#[tokio::test]
+async fn prefix_spill_is_one_in_four_and_keeps_the_pin() {
+    let store = affinity_store_with(Some("a/x"));
+    let health = loaded_health("a/x", 8, None);
+    let r = spill_router(&["a/x", "b/y"], HashMap::new(), health, None)
+        .with_affinity_store(store.clone());
+    // Herding persists across all five requests (the held
+    // reserves never record): tickets 0 and 4 spill, 1-3
+    // stay on the warm pin. Fully deterministic.
+    let mut providers = Vec::new();
+    let mut outcomes = Vec::new();
+    for _ in 0..5 {
+        let mut explain = None;
+        let routed = r
+            .route_operation(prefix_body("chain"), AffinityOp::Chat, None, &mut explain)
+            .await
+            .unwrap();
+        providers.push(routed.provider);
+        outcomes.push(explain.unwrap().affinity.unwrap().outcome);
+    }
+    assert_eq!(providers, vec!["b", "a", "a", "a", "b"]);
+    assert_eq!(
+        outcomes,
+        vec![
+            AffinityOutcome::Spilled,
+            AffinityOutcome::Hit,
+            AffinityOutcome::Hit,
+            AffinityOutcome::Hit,
+            AffinityOutcome::Spilled,
+        ]
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x"),
+        "spill serves keep the original pin"
+    );
+    let counters = store.counters();
+    assert_eq!(counters.spilled, 2);
+    assert_eq!(counters.hits, 3);
+    // Seed record + three pin serves; spill serves record
+    // nothing (they refresh the pin instead).
+    assert_eq!(counters.records, 4);
+}
+
+#[tokio::test]
+async fn explicit_session_and_cache_key_pins_never_spill() {
+    for source in ["session_header", "prompt_cache_key"] {
+        let store = affinity_store_with(Some("a/x"));
+        let health = loaded_health("a/x", 64, None);
+        let r = spill_router(&["a/x", "b/y"], HashMap::new(), health, None)
+            .with_affinity_store(store.clone());
+        let mut explain = None;
+        let routed = r
+            .route_operation(
+                source_body("chain", source),
+                AffinityOp::Chat,
+                None,
+                &mut explain,
+            )
+            .await
+            .unwrap();
+        assert_eq!(routed.provider, "a", "{source}: explicit pin never spills");
+        assert_eq!(
+            explain.unwrap().affinity.unwrap().outcome,
+            AffinityOutcome::Hit
+        );
+        assert_eq!(store.counters().spilled, 0);
+    }
+}
+
+#[tokio::test]
+async fn prefix_spill_thresholds_are_exact() {
+    // Below the in-flight floor: no spill however idle alt is.
+    // At the floor but inside the ratio (8 < 2*4+4): no spill.
+    // Exactly at the ratio (12 >= 2*4+4): spill.
+    for (pin_load, alt_load, expect_spill) in [(7, 0, false), (8, 2, false), (12, 2, true)] {
+        let store = affinity_store_with(Some("a/x"));
+        let health = loaded_health("a/x", pin_load, Some(("b/y", alt_load)));
+        let r = spill_router(&["a/x", "b/y"], HashMap::new(), health, None)
+            .with_affinity_store(store.clone());
+        let mut explain = None;
+        let routed = r
+            .route_operation(prefix_body("chain"), AffinityOp::Chat, None, &mut explain)
+            .await
+            .unwrap();
+        let outcome = explain.unwrap().affinity.unwrap().outcome;
+        if expect_spill {
+            assert_eq!(routed.provider, "b", "pin {pin_load} alt {alt_load}");
+            assert_eq!(outcome, AffinityOutcome::Spilled);
+        } else {
+            assert_eq!(routed.provider, "a", "pin {pin_load} alt {alt_load}");
+            assert_eq!(outcome, AffinityOutcome::Hit);
+            assert_eq!(store.counters().spilled, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn prefix_spill_neighbour_must_be_eligible() {
+    // Same provider behind the pin: spilling there does not
+    // relieve the herd.
+    let store = affinity_store_with(Some("a/x"));
+    let health = loaded_health("a/x", 16, None);
+    let r = spill_router(&["a/x", "a/y"], HashMap::new(), health, None)
+        .with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(prefix_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(store.counters().spilled, 0);
+
+    // Different stated free class: spill never spends past
+    // a free/paid boundary.
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("b/y".to_string(), (None, None, Some(false)));
+    let store = affinity_store_with(Some("a/x"));
+    let health = loaded_health("a/x", 16, None);
+    let r =
+        spill_router(&["a/x", "b/y"], metadata, health, None).with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(prefix_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "free pin does not spill to paid");
+    assert_eq!(store.counters().spilled, 0);
+
+    // Neighbour not Ready (cooling): no spill into a block.
+    let store = affinity_store_with(Some("a/x"));
+    let health = loaded_health("a/x", 16, None);
+    health.record("b/y", Outcome::fallback(503));
+    let r = spill_router(&["a/x", "b/y"], HashMap::new(), health, None)
+        .with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(prefix_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(store.counters().spilled, 0);
+
+    // Neighbour in the demoted capability tier: spill stays
+    // inside the pin's tier.
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(true), None, None));
+    metadata.insert("b/y".to_string(), (Some(false), None, None));
+    let store = affinity_store_with(Some("a/x"));
+    let health = loaded_health("a/x", 16, None);
+    let r =
+        spill_router(&["a/x", "b/y"], metadata, health, None).with_affinity_store(store.clone());
+    let mut body = tools_body();
+    body["_vibe_affinity"] = prefix_body("chain")["_vibe_affinity"].clone();
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "no spill across the tier boundary");
+    assert_eq!(store.counters().spilled, 0);
+}
+
+#[tokio::test]
+async fn prefix_spill_alt_failure_falls_back_to_the_pin() {
+    let store = affinity_store_with(Some("a/x"));
+    let health = loaded_health("a/x", 8, None);
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(503, err_body("overloaded"))],
+    );
+    let r = spill_router(&["a/x", "b/y"], HashMap::new(), health, Some(scripts))
+        .with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(prefix_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    // The pin was demoted exactly one position, so it is
+    // the immediate fallback and serves normally: hit, not
+    // spilled, and the pin records as usual.
+    assert_eq!(routed.provider, "a");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Hit
+    );
+    assert_eq!(store.counters().spilled, 0);
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x")
+    );
+}
+
+#[tokio::test]
+async fn prefix_spill_applies_after_promotion() {
+    // Pin starts behind the neighbour; promotion moves it
+    // to the front, then spill demotes it one position
+    // behind that same neighbour.
+    let store = affinity_store_with(Some("a/x"));
+    let health = loaded_health("a/x", 8, None);
+    let r = spill_router(&["b/y", "a/x"], HashMap::new(), health, None)
+        .with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(prefix_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b");
+    let affinity = explain.unwrap().affinity.unwrap();
+    assert_eq!(affinity.outcome, AffinityOutcome::Spilled);
+    assert_eq!(affinity.source, AffinitySource::Prefix);
+    assert_eq!(affinity.promoted_from_index, Some(1));
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x"),
+        "original pin kept"
+    );
+}

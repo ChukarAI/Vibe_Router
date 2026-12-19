@@ -486,7 +486,28 @@ struct AffinityPlan {
     prior_contacted_failed: bool,
     /// Pre-promotion position, when promotion moved the pin.
     moved_from: Option<usize>,
+    /// The neighbour a prefix pin was spilled behind this
+    /// request (see the spill check at promotion). Only a
+    /// serve by exactly this candidate reports `spilled`;
+    /// if it fails and the pin serves, the outcome is the
+    /// usual hit/promoted.
+    spilled_to: Option<String>,
 }
+
+/// Prefix-herding spill bounds. A prefix pin is shared by
+/// every session with the same stable prefix (one system
+/// prompt can herd a whole fleet onto one model), unlike an
+/// explicit session/cache-key pin, which never spills. The
+/// pin must be carrying at least this many in-flight
+/// attempts, and at least `4 * alt + 4`, before one request
+/// in four (per-pin ticket) is diverted to the neighbour
+/// behind it. The ratio keeps spill from merely moving the
+/// herd, and the 1-in-4 bound keeps most traffic on the
+/// warm cache even while herding persists.
+const PREFIX_SPILL_MIN_IN_FLIGHT: u32 = 8;
+const PREFIX_SPILL_ALT_MULTIPLIER: u64 = 4;
+const PREFIX_SPILL_ALT_MARGIN: u64 = 4;
+const PREFIX_SPILL_TICKET_MODULUS: u64 = 4;
 
 impl AffinityPlan {
     fn outcome(&self, served: Option<&str>) -> AffinityOutcome {
@@ -498,6 +519,12 @@ impl AffinityPlan {
                 } else {
                     AffinityOutcome::Hit
                 }
+            }
+            // The spill neighbour served: load relief, pin
+            // kept. Checked before blocked/failed — a spill
+            // serve means the pin was never contacted.
+            Some(_) if served.is_some() && self.spilled_to.as_deref() == served => {
+                AffinityOutcome::Spilled
             }
             // The pin names a model no longer in this chain
             // (combo edited, direct request for another
@@ -521,6 +548,12 @@ impl AffinityPlan {
     /// Never when the pin was merely blocked — the session
     /// returns to it once it can serve again.
     fn should_record(&self, served: &str) -> bool {
+        // A spill serve never re-pins: the original pin is
+        // kept and refreshed (like a blocked pin), so the
+        // herd returns to its warm cache as load eases.
+        if self.spilled_to.as_deref() == Some(served) {
+            return false;
+        }
         match &self.prior {
             None => true,
             Some(prior) if prior == served => true,
@@ -889,6 +922,7 @@ where
                         prior_blocked: false,
                         prior_contacted_failed: false,
                         moved_from: None,
+                        spilled_to: None,
                     });
                     if let Some(e) = explain.as_mut() {
                         // Provisional; every exit after this
@@ -919,12 +953,18 @@ where
         // A merely-blocked pin is kept, not overwritten — and
         // its TTL refreshes (bounded by the store's total-age
         // cap), so a pin blocked longer than one TTL still
-        // returns once it can serve. `$served` mirrors
+        // returns once it can serve. A spilled pin refreshes
+        // the same way: the neighbour's serve is not a
+        // re-pin, and the original pin must not expire while
+        // spill is relieving it. `$served` mirrors
         // `affinity_finalize!`.
         macro_rules! affinity_refresh_blocked {
             ($served:expr) => {
                 if let (Some(store), Some(plan)) = (&self.affinity, &affinity) {
-                    if plan.outcome($served) == AffinityOutcome::Blocked {
+                    if matches!(
+                        plan.outcome($served),
+                        AffinityOutcome::Blocked | AffinityOutcome::Spilled
+                    ) {
                         store.refresh_blocked(&plan.key, self.policy.affinity_ttl, Instant::now());
                     }
                 }
@@ -1134,17 +1174,75 @@ where
                     // demoted index of 0 means every candidate
                     // is stated-incapable (the safety valve kept
                     // the original list): one tier, no block.
-                    let tier_start = match candidates.iter().position(&incapable) {
+                    let (tier_start, tier_end) = match candidates.iter().position(&incapable) {
                         Some(first_demoted) if first_demoted > 0 && pos >= first_demoted => {
                             plan.prior_blocked = true;
-                            first_demoted
+                            (first_demoted, candidates.len())
                         }
-                        _ => 0,
+                        Some(first_demoted) if first_demoted > 0 => (0, first_demoted),
+                        _ => (0, candidates.len()),
                     };
                     if pos > tier_start {
                         let pinned = candidates.remove(pos);
                         candidates.insert(tier_start, pinned);
                         plan.moved_from = Some(pos);
+                    }
+                    // Prefix-herding spill: a prefix-derived
+                    // pin is shared by every session with the
+                    // same stable prefix, so promotion can
+                    // herd a fleet onto one model. When the
+                    // pinned model is carrying far more
+                    // in-flight attempts than the candidate
+                    // directly behind it, divert a bounded
+                    // share (one request in four per pin, by
+                    // ticket) to that neighbour: demote the
+                    // pin exactly one position, so it stays
+                    // the immediate fallback if the neighbour
+                    // fails or blocks at reserve. Explicit
+                    // session/cache-key pins never spill —
+                    // that identity is the client's own, and
+                    // its cache warmth is not ours to trade.
+                    // The neighbour must be in the same
+                    // capability tier (spill never promotes a
+                    // stated-incapable candidate), from a
+                    // different provider (same-provider spill
+                    // does not relieve the herd), in the same
+                    // stated free class (spill never spends
+                    // past a free/paid boundary), and Ready
+                    // by a non-consuming, non-minting peek —
+                    // as must the pin itself (a cooling pin
+                    // is blocked, not herding). In-flight
+                    // reads are likewise non-minting.
+                    if plan.source == AffinitySource::Prefix && tier_start + 1 < tier_end {
+                        let pinned = &candidates[tier_start];
+                        let alt = &candidates[tier_start + 1];
+                        let different_provider =
+                            match (split_model(&pinned.model), split_model(&alt.model)) {
+                                (Some((pin_provider, _)), Some((alt_provider, _))) => {
+                                    pin_provider != alt_provider
+                                }
+                                _ => false,
+                            };
+                        let pin_in_flight = self.health.in_flight(pinned);
+                        let alt_in_flight = self.health.in_flight(alt);
+                        let herding = pin_in_flight >= PREFIX_SPILL_MIN_IN_FLIGHT
+                            && u64::from(pin_in_flight)
+                                >= u64::from(alt_in_flight) * PREFIX_SPILL_ALT_MULTIPLIER
+                                    + PREFIX_SPILL_ALT_MARGIN;
+                        if different_provider
+                            && pinned.free == alt.free
+                            && herding
+                            && self.health.peek(pinned).is_ready()
+                            && self.health.peek(alt).is_ready()
+                        {
+                            if let Some(store) = &self.affinity {
+                                let ticket = store.next_spill_ticket(&plan.key, Instant::now());
+                                if ticket.is_some_and(|t| t % PREFIX_SPILL_TICKET_MODULUS == 0) {
+                                    candidates.swap(tier_start, tier_start + 1);
+                                    plan.spilled_to = Some(candidates[tier_start].model.clone());
+                                }
+                            }
+                        }
                     }
                 }
             }

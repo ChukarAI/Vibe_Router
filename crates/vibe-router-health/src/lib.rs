@@ -40,6 +40,84 @@ pub use ratelimit::{FixedWindowRpm, RateLimiter, Usability};
 /// the request path.
 const MAX_HEALTH_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Hard cap on tracked per-model entries. Passthrough model
+/// names are client-minted, so prune-age reaping alone leaves
+/// the map size client-controlled inside the prune window
+/// (a flood of distinct names within an hour grows it without
+/// bound). At the cap, minting a new entry first evicts an
+/// idle one from a bounded rotating slice; if none in the
+/// slice is evictable the new model is served *ephemerally*
+/// (no entry: reserve answers from the circuit alone, records
+/// and observations for the model are dropped) rather than
+/// growing the map. Configured RPM entries are pinned and may
+/// exceed the cap (config-sized, operator-owned); the excess
+/// is exposed in [`HealthCounters`].
+pub const MAX_HEALTH_ENTRIES: usize = 65_536;
+/// Hard cap on tracked per-provider circuits, same shape as
+/// [`MAX_HEALTH_ENTRIES`]: a closed, zero-failure, probe-free
+/// circuit in the rotating slice is evicted to mint a new
+/// one; otherwise the provider is ephemeral (treated as
+/// closed, its verdicts dropped) instead of growing the map.
+/// Smaller than the entry cap because providers are far
+/// fewer than models in every real registry, and a circuit
+/// is the wider struct.
+pub const MAX_HEALTH_CIRCUITS: usize = 8_192;
+/// Longest key (model or provider name, bytes) health will
+/// mint state for. A longer client-minted name is ephemeral
+/// from the first request: one 2 KiB+ key per entry would
+/// otherwise let a flood pin megabytes of key bytes alone.
+/// Configured RPM names are exempt (operator-owned, pinned).
+pub const MAX_HEALTH_KEY_BYTES: usize = 2_048;
+/// Keys examined per cap-eviction scan. Bounded work per mint
+/// however large the map grew; the rotating cursor guarantees
+/// every key is eventually examined, so a head of protected
+/// entries cannot starve eviction forever — but a single
+/// mint only ever looks at one slice, and refuses (ephemeral)
+/// when that slice holds nothing evictable.
+const CAP_EVICT_SLICE: usize = 256;
+
+/// Aggregate health-map occupancy and cap activity. Counts
+/// only — never a model or provider name — so it is safe to
+/// export in metrics/status verbatim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HealthCounters {
+    /// Tracked per-model entries right now.
+    pub entries: usize,
+    /// [`MAX_HEALTH_ENTRIES`].
+    pub entry_cap: usize,
+    /// Entries pinned by a configured RPM limit. Pinned
+    /// entries are never cap-evicted and may push `entries`
+    /// past `entry_cap`; that excess is exactly this count
+    /// minus whatever idle entries a reload could not evict.
+    pub pinned_entries: usize,
+    /// Tracked per-provider circuits right now.
+    pub circuits: usize,
+    /// [`MAX_HEALTH_CIRCUITS`].
+    pub circuit_cap: usize,
+    /// Idle entries evicted to mint a new entry at the cap
+    /// (including reload-time idle eviction), since start.
+    pub entry_cap_evictions: u64,
+    /// Idle circuits evicted to mint a new circuit at the
+    /// cap, since start.
+    pub circuit_cap_evictions: u64,
+    /// Entry mints refused (cap full of protected entries, or
+    /// an over-long key): the model was served ephemerally.
+    pub entry_ephemeral_refusals: u64,
+    /// Circuit mints refused, same shape.
+    pub circuit_ephemeral_refusals: u64,
+}
+
+/// The cap counters as atomics: minting happens under the map
+/// locks from `&self` methods, and a counter bump must not
+/// need another lock on the request path.
+#[derive(Default)]
+struct CapCounters {
+    entry_evictions: AtomicU64,
+    circuit_evictions: AtomicU64,
+    entry_refusals: AtomicU64,
+    circuit_refusals: AtomicU64,
+}
+
 fn bounded_duration(d: Duration) -> Duration {
     d.min(MAX_HEALTH_DURATION)
 }
@@ -426,6 +504,17 @@ pub struct HealthState {
     prune_cursors: Arc<Mutex<PruneCursors>>,
     /// Monotonic canary claim tokens (see `CircuitBreaker::probe_claim`).
     next_probe_claim: Arc<AtomicU64>,
+    /// Entry/circuit hard caps (see [`MAX_HEALTH_ENTRIES`]).
+    /// Plain values copied across clones; only the test
+    /// constructor shrinks them.
+    max_entries: usize,
+    max_circuits: usize,
+    /// Rotating cap-eviction cursors, one per map. Lock order
+    /// is always map(s) before this mutex (the amortized
+    /// prune sweep takes its cursors the same way), so no
+    /// cycle exists.
+    cap_cursors: Arc<Mutex<PruneCursors>>,
+    cap_counters: Arc<CapCounters>,
 }
 
 /// The two cooldown bounds as atomic milliseconds. Values are
@@ -511,6 +600,10 @@ impl Default for HealthState {
             )),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             next_probe_claim: Arc::new(AtomicU64::new(1)),
+            max_entries: MAX_HEALTH_ENTRIES,
+            max_circuits: MAX_HEALTH_CIRCUITS,
+            cap_cursors: Arc::new(Mutex::new(PruneCursors::default())),
+            cap_counters: Arc::new(CapCounters::default()),
         }
     }
 }
@@ -537,6 +630,10 @@ impl HealthState {
             cooldown_bounds: Arc::new(CooldownBounds::new(transient, max_cooldown)),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             next_probe_claim: Arc::new(AtomicU64::new(1)),
+            max_entries: MAX_HEALTH_ENTRIES,
+            max_circuits: MAX_HEALTH_CIRCUITS,
+            cap_cursors: Arc::new(Mutex::new(PruneCursors::default())),
+            cap_counters: Arc::new(CapCounters::default()),
         }
     }
 
@@ -555,6 +652,10 @@ impl HealthState {
             cooldown_bounds: Arc::new(CooldownBounds::new(transient, max_cooldown)),
             prune_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             next_probe_claim: Arc::new(AtomicU64::new(1)),
+            max_entries: MAX_HEALTH_ENTRIES,
+            max_circuits: MAX_HEALTH_CIRCUITS,
+            cap_cursors: Arc::new(Mutex::new(PruneCursors::default())),
+            cap_counters: Arc::new(CapCounters::default()),
         }
     }
 
@@ -576,6 +677,200 @@ impl HealthState {
         self.cooldown_bounds.get()
     }
 
+    /// Shrink the hard caps so cap behaviour is testable
+    /// without flooding 65k entries per scenario. The flood
+    /// test still exercises the real caps once.
+    #[cfg(test)]
+    fn with_test_caps(mut self, max_entries: usize, max_circuits: usize) -> Self {
+        self.max_entries = max_entries;
+        self.max_circuits = max_circuits;
+        self
+    }
+
+    /// Aggregate map occupancy and cap activity (see
+    /// [`HealthCounters`]). The pinned count is a scan of the
+    /// entry map — bounded by the cap plus pinned excess, and
+    /// only paid by whoever scrapes metrics/status.
+    pub fn counters(&self) -> HealthCounters {
+        // Lock order circuits before inner, as everywhere.
+        let cg = self.circuits.read();
+        let g = self.inner.read();
+        HealthCounters {
+            entries: g.len(),
+            entry_cap: self.max_entries,
+            pinned_entries: g.values().filter(|e| e.rpm_config.is_some()).count(),
+            circuits: cg.len(),
+            circuit_cap: self.max_circuits,
+            entry_cap_evictions: self.cap_counters.entry_evictions.load(Ordering::Relaxed),
+            circuit_cap_evictions: self.cap_counters.circuit_evictions.load(Ordering::Relaxed),
+            entry_ephemeral_refusals: self.cap_counters.entry_refusals.load(Ordering::Relaxed),
+            circuit_ephemeral_refusals: self.cap_counters.circuit_refusals.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Attempts currently in flight for `model`, without
+    /// minting an entry (or a circuit) for an unseen model:
+    /// an untracked model reads 0. The prefix-affinity spill
+    /// check reads this on the request path, where minting
+    /// state for a merely-considered candidate would defeat
+    /// the hard cap's point.
+    pub fn in_flight(&self, model: &str) -> u32 {
+        self.inner.read().get(model).map_or(0, |e| e.in_flight)
+    }
+
+    /// The single entry-minting gate. Every site that can
+    /// create a per-model entry (reserve, charge, record,
+    /// observed limit/pacing) goes through here; configured
+    /// RPM goes through [`Self::ensure_entry_pinned`].
+    ///
+    /// * An existing entry is returned as-is, however long
+    ///   its key (a pinned RPM entry may exceed the key cap).
+    /// * A new key over [`MAX_HEALTH_KEY_BYTES`] is refused.
+    /// * At [`MAX_HEALTH_ENTRIES`], one idle entry from the
+    ///   next rotating slice ([`CAP_EVICT_SLICE`] keys) is
+    ///   evicted to make room; if the slice holds nothing
+    ///   evictable the mint is refused.
+    ///
+    /// `None` is the ephemeral verdict: the caller serves
+    /// without per-model state (see each call site).
+    fn ensure_entry<'a>(
+        &self,
+        g: &'a mut BTreeMap<String, Entry>,
+        model: &str,
+    ) -> Option<&'a mut Entry> {
+        if g.contains_key(model) {
+            return g.get_mut(model);
+        }
+        if model.len() > MAX_HEALTH_KEY_BYTES {
+            self.cap_counters
+                .entry_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if g.len() >= self.max_entries && !self.evict_one_entry(g) {
+            self.cap_counters
+                .entry_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(g.entry(model.to_string()).or_default())
+    }
+
+    /// Mint (or fetch) an entry for a configured RPM limit:
+    /// pinned, so neither the entry cap nor the key-byte cap
+    /// applies — the pinned set is operator config, not
+    /// client-minted, and refusing it would silently drop a
+    /// configured limit. Excess over the cap is exposed in
+    /// [`HealthCounters::pinned_entries`], and a reload
+    /// evicts idle entries back down to the cap where it can
+    /// (see [`Self::replace_rate_limits`]).
+    fn ensure_entry_pinned<'a>(
+        &self,
+        g: &'a mut BTreeMap<String, Entry>,
+        model: &str,
+    ) -> &'a mut Entry {
+        g.entry(model.to_string()).or_default()
+    }
+
+    /// The single circuit-minting gate, mirroring
+    /// [`Self::ensure_entry`]: existing circuit as-is,
+    /// over-long provider key refused, at
+    /// [`MAX_HEALTH_CIRCUITS`] one idle circuit from the next
+    /// rotating slice is evicted or the mint is refused
+    /// (ephemeral: the provider reads as closed and its
+    /// verdicts are dropped).
+    fn ensure_circuit<'a>(
+        &self,
+        cg: &'a mut BTreeMap<String, CircuitBreaker>,
+        provider: &str,
+    ) -> Option<&'a mut CircuitBreaker> {
+        if cg.contains_key(provider) {
+            return cg.get_mut(provider);
+        }
+        if provider.len() > MAX_HEALTH_KEY_BYTES {
+            self.cap_counters
+                .circuit_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if cg.len() >= self.max_circuits && !self.evict_one_circuit(cg) {
+            self.cap_counters
+                .circuit_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(
+            cg.entry(provider.to_string()).or_insert_with(|| {
+                CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown)
+            }),
+        )
+    }
+
+    /// Evict the first cap-evictable entry in the next
+    /// rotating slice; true when one was evicted. Caller
+    /// holds the entry map lock; the cursor lock is taken
+    /// inside (map-before-cursor order, as everywhere).
+    fn evict_one_entry(&self, g: &mut BTreeMap<String, Entry>) -> bool {
+        let now = Instant::now();
+        let mut cursors = self.cap_cursors.lock();
+        let keys = cap_scan_keys(g, &mut cursors.entries);
+        for key in keys {
+            if g.get(&key).is_some_and(|e| entry_cap_evictable(e, now)) {
+                g.remove(&key);
+                self.cap_counters
+                    .entry_evictions
+                    .fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Circuit twin of [`Self::evict_one_entry`].
+    fn evict_one_circuit(&self, cg: &mut BTreeMap<String, CircuitBreaker>) -> bool {
+        let mut cursors = self.cap_cursors.lock();
+        let keys = cap_scan_keys(cg, &mut cursors.circuits);
+        for key in keys {
+            if cg.get(&key).is_some_and(circuit_cap_evictable) {
+                cg.remove(&key);
+                self.cap_counters
+                    .circuit_evictions
+                    .fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evict idle (cap-evictable) entries until the map is
+    /// back at the entry cap or nothing idle remains. The
+    /// reload path only: a config reload is not request-path
+    /// work, so a full scan in key order is acceptable, and
+    /// it is what lets a map pushed over the cap by pinned
+    /// RPM entries return to the cap once limits are removed
+    /// (the unpinned entries become idle). Pinned excess
+    /// itself is left standing and exposed, never evicted.
+    fn evict_idle_to_cap(&self, g: &mut BTreeMap<String, Entry>) {
+        if g.len() <= self.max_entries {
+            return;
+        }
+        let now = Instant::now();
+        let excess = g.len() - self.max_entries;
+        let victims: Vec<String> = g
+            .iter()
+            .filter(|(_, e)| entry_cap_evictable(e, now))
+            .take(excess)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in victims {
+            if g.remove(&key).is_some() {
+                self.cap_counters
+                    .entry_evictions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Apply a configured RPM limit to a model. Re-applying the
     /// same limit (every config reload does) preserves the
     /// current window — touching the TOML must not refund the
@@ -586,7 +881,10 @@ impl HealthState {
     /// usage against the new limit.
     pub fn set_rpm(&self, model: &str, limit: u32, safety_margin_pct: u32) {
         let mut g = self.inner.write();
-        apply_rpm(&mut g, model, limit, safety_margin_pct);
+        self.apply_rpm(&mut g, model, limit, safety_margin_pct);
+        // A pinned mint may push the map over the hard cap;
+        // idle entries give way before pinned excess stands.
+        self.evict_idle_to_cap(&mut g);
     }
 
     /// Replace the whole configured RPM set with `desired`
@@ -603,8 +901,15 @@ impl HealthState {
             }
         }
         for (model, &(limit, margin)) in desired {
-            apply_rpm(&mut g, model, limit, margin);
+            self.apply_rpm(&mut g, model, limit, margin);
         }
+        // Reload evicts idle: entries whose limit was just
+        // removed (and any other idle entries) are evicted
+        // back down to the hard cap. If pinned entries alone
+        // exceed it, the excess stands and is exposed via
+        // `counters().pinned_entries` — config is never
+        // silently dropped to satisfy the cap.
+        self.evict_idle_to_cap(&mut g);
     }
 
     /// When the entry for `model` was last used by the request
@@ -643,30 +948,35 @@ impl HealthState {
         // below whenever no slot was actually consumed, so a failed
         // reservation never strands the probe.
         let mut cg = self.circuits.write();
-        let cb = cg
-            .entry(provider.to_string())
-            .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
-        match cb.current_state() {
-            CircuitState::Open => {
-                return (
-                    Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now)),
-                    Reservation::default(),
-                );
+        // Hard-cap gate: an ephemeral circuit (cap full of
+        // protected breakers, or an over-long provider key)
+        // reads as closed — the model is served without
+        // breaker state rather than growing the map.
+        let mut cb = self.ensure_circuit(&mut cg, provider);
+        if let Some(cb) = &mut cb {
+            match cb.current_state() {
+                CircuitState::Open => {
+                    return (
+                        Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now)),
+                        Reservation::default(),
+                    );
+                }
+                CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
+                    // A canary is already probing; step aside until it
+                    // records an outcome — or its lease expires, which is
+                    // the honest reopen instant to report (the old code
+                    // reported `now`, which the driver mislabelled as a
+                    // 429 with a fabricated 1s Retry-After).
+                    let expiry = cb.probe_lease_expiry().unwrap_or_else(Instant::now);
+                    return (Usability::Cooldown(expiry), Reservation::default());
+                }
+                _ => {}
             }
-            CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
-                // A canary is already probing; step aside until it
-                // records an outcome — or its lease expires, which is
-                // the honest reopen instant to report (the old code
-                // reported `now`, which the driver mislabelled as a
-                // 429 with a fabricated 1s Retry-After).
-                let expiry = cb.probe_lease_expiry().unwrap_or_else(Instant::now);
-                return (Usability::Cooldown(expiry), Reservation::default());
-            }
-            _ => {}
         }
-        let half_open = cb.state == CircuitState::HalfOpen;
+        let half_open = matches!(&cb, Some(cb) if cb.state == CircuitState::HalfOpen);
         let mut claim = None;
         if half_open {
+            let cb = cb.as_mut().expect("half_open implies a circuit");
             // Fresh claim, or stealing an expired lease whose owner
             // never recorded (abandoned stream, cancelled route —
             // or is simply still generating past the lease).
@@ -683,12 +993,31 @@ impl HealthState {
         }
 
         let mut g = self.inner.write();
-        let e = g.entry(model.to_string()).or_default();
+        let Some(e) = self.ensure_entry(&mut g, model) else {
+            // Ephemeral entry (hard cap / over-long key):
+            // Ready subject to the circuit check above — no
+            // cooldown, RPM, or in-flight state exists for
+            // this model, and none is minted. A half-open
+            // canary claim taken above stands: the verdict
+            // still lands on the circuit via `record`, which
+            // drops only the per-model half. No RPM slot was
+            // booked, so no generation is issued and a refund
+            // is a no-op.
+            return (
+                Usability::Ready,
+                Reservation {
+                    claim,
+                    rpm_generation: None,
+                },
+            );
+        };
         let now = Instant::now();
         e.last_touched = now;
         if let Some(until) = e.active_cooldown(now) {
             if half_open {
-                cb.release_probe_claim();
+                if let Some(cb) = &mut cb {
+                    cb.release_probe_claim();
+                }
             }
             return (Usability::Cooldown(until), Reservation::default());
         }
@@ -699,7 +1028,9 @@ impl HealthState {
             e.in_flight = e.in_flight.saturating_add(1);
         }
         if half_open && !matches!(usability, Usability::Ready) {
-            cb.release_probe_claim();
+            if let Some(cb) = &mut cb {
+                cb.release_probe_claim();
+            }
             claim = None;
         }
         (
@@ -822,7 +1153,16 @@ impl HealthState {
     pub fn charge_additional(&self, model: &str) -> Result<u64, Instant> {
         self.maybe_prune();
         let mut g = self.inner.write();
-        let e = g.entry(model.to_string()).or_default();
+        let Some(e) = self.ensure_entry(&mut g, model) else {
+            // Ephemeral entry: no RPM config can exist for
+            // this model (a configured limit pins an entry),
+            // so the extra send is unbounded. Generation 0
+            // is never a live window's token with a nonzero
+            // count (the first booking re-anchors and bumps
+            // it), so refunding it is a no-op even if an
+            // entry is minted later.
+            return Ok(0);
+        };
         e.last_touched = Instant::now();
         match e.rpm.reserve() {
             (Usability::Ready, Some(generation)) => Ok(generation),
@@ -875,38 +1215,50 @@ impl HealthState {
         self.maybe_prune();
         let provider = provider_of(model);
         let mut cg = self.circuits.write();
-        let cb = cg
-            .entry(provider.to_string())
-            .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
+        // Ephemeral circuit reads as closed (see
+        // `reserve_claim`): no gate, no canary to claim.
+        let mut cb = self.ensure_circuit(&mut cg, provider);
         let mut half_open = false;
         if claim.is_none() {
-            match cb.current_state() {
-                CircuitState::Open => {
-                    return Err(cb.tripped_until.unwrap_or_else(Instant::now));
+            if let Some(cb) = &mut cb {
+                match cb.current_state() {
+                    CircuitState::Open => {
+                        return Err(cb.tripped_until.unwrap_or_else(Instant::now));
+                    }
+                    CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
+                        return Err(cb.probe_lease_expiry().unwrap_or_else(Instant::now));
+                    }
+                    CircuitState::HalfOpen => half_open = true,
+                    CircuitState::Closed => {}
                 }
-                CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
-                    return Err(cb.probe_lease_expiry().unwrap_or_else(Instant::now));
-                }
-                CircuitState::HalfOpen => half_open = true,
-                CircuitState::Closed => {}
             }
         }
         let mut g = self.inner.write();
-        let e = g.entry(model.to_string()).or_default();
-        e.last_touched = Instant::now();
-        if claim.is_none() {
-            if let Some(until) = e.active_cooldown(Instant::now()) {
-                return Err(until);
+        // Ephemeral entry: no cooldown to honour and no RPM
+        // config to charge (a configured limit pins an
+        // entry), so the send proceeds; generation 0 keeps
+        // the refund shape and refunds as a no-op (see
+        // `charge_additional`).
+        let mut e = self.ensure_entry(&mut g, model);
+        if let Some(e) = &mut e {
+            e.last_touched = Instant::now();
+            if claim.is_none() {
+                if let Some(until) = e.active_cooldown(Instant::now()) {
+                    return Err(until);
+                }
             }
         }
         let generation = if charge_rpm {
-            match e.rpm.reserve() {
-                (Usability::Ready, Some(generation)) => Some(generation),
-                (Usability::RateLimited(t), _) | (Usability::Cooldown(t), _) => return Err(t),
+            match e.map(|e| e.rpm.reserve()) {
+                None => Some(0),
+                Some((Usability::Ready, Some(generation))) => Some(generation),
+                Some((Usability::RateLimited(t), _)) | Some((Usability::Cooldown(t), _)) => {
+                    return Err(t)
+                }
                 // Ready without a generation cannot happen; refuse
                 // rather than book an unrefundable slot (as in
                 // `charge_additional`).
-                (Usability::Ready, None) => return Err(Instant::now()),
+                Some((Usability::Ready, None)) => return Err(Instant::now()),
             }
         } else {
             // No charge due: the reserve's slot already covers
@@ -918,6 +1270,7 @@ impl HealthState {
         // Booked: only now claim the canary, so a refused send
         // never strands the probe.
         let claim = if half_open {
+            let cb = cb.as_mut().expect("half_open implies a circuit");
             let seq = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
             let token = ((cb.probe_episode & 0xffff_ffff) << 32) | (seq & 0xffff_ffff);
             cb.claim_probe(token);
@@ -1008,89 +1361,99 @@ impl HealthState {
         let provider = provider_of(model);
         {
             let mut cg = self.circuits.write();
-            let cb = cg.entry(provider.to_string()).or_insert_with(|| {
-                CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown)
-            });
-            // True when this attempt predates the current trip:
-            // its verdict is about the provider as it was, and
-            // must not move the breaker either way.
-            let stale_vs_trip = match (started, cb.tripped_at) {
-                (Some(s), Some(t)) => s < t,
-                _ => false,
-            };
-            let owns_probe = cb.owns_probe(claim);
-            let episode_claim = cb.claim_is_episode(claim);
-            // A claim token from an episode that already ended
-            // (a sibling canary closed the breaker, or a manual
-            // trip/reset superseded it): this attempt was admitted
-            // as a probe of an outage that is over, so its verdict
-            // must not move the breaker at all — falling through
-            // to the ordinary paths would let its late success
-            // zero post-close failures or its late failure count
-            // toward a fresh trip. Ordinary attempts carry no
-            // claim and are unaffected.
-            let stale_claim = claim.is_some() && !episode_claim;
-            let failure = matches!(&outcome, Outcome::TimedOut)
-                || matches!(&outcome, Outcome::Fallback(f) if f.status >= 500);
-            if stale_claim {
-                cb.last_touched = Instant::now();
-            } else if failure {
-                if owns_probe {
-                    // The live canary's verdict: re-open.
-                    cb.record_failure(true);
-                } else if episode_claim {
-                    // A stolen canary's failure. While a fresher
-                    // probe is live its verdict decides, so this
-                    // one defers; once re-opened it must not
-                    // extend the trip or double-count. With no
-                    // live probe (stealer released neutrally, or
-                    // its lease also expired) this failure is
-                    // the only verdict there is: re-open. If a
-                    // sibling success already closed the breaker,
-                    // it counts as an ordinary failure.
-                    match cb.state {
-                        CircuitState::HalfOpen if !cb.probe_active(Instant::now()) => {
-                            cb.record_failure(true);
+            // Ephemeral circuit (hard cap / over-long key):
+            // the breaker verdict is dropped with the mint.
+            // The per-model half below still applies when an
+            // entry exists or can be minted.
+            if let Some(cb) = self.ensure_circuit(&mut cg, provider) {
+                // True when this attempt predates the current trip:
+                // its verdict is about the provider as it was, and
+                // must not move the breaker either way.
+                let stale_vs_trip = match (started, cb.tripped_at) {
+                    (Some(s), Some(t)) => s < t,
+                    _ => false,
+                };
+                let owns_probe = cb.owns_probe(claim);
+                let episode_claim = cb.claim_is_episode(claim);
+                // A claim token from an episode that already ended
+                // (a sibling canary closed the breaker, or a manual
+                // trip/reset superseded it): this attempt was admitted
+                // as a probe of an outage that is over, so its verdict
+                // must not move the breaker at all — falling through
+                // to the ordinary paths would let its late success
+                // zero post-close failures or its late failure count
+                // toward a fresh trip. Ordinary attempts carry no
+                // claim and are unaffected.
+                let stale_claim = claim.is_some() && !episode_claim;
+                let failure = matches!(&outcome, Outcome::TimedOut)
+                    || matches!(&outcome, Outcome::Fallback(f) if f.status >= 500);
+                if stale_claim {
+                    cb.last_touched = Instant::now();
+                } else if failure {
+                    if owns_probe {
+                        // The live canary's verdict: re-open.
+                        cb.record_failure(true);
+                    } else if episode_claim {
+                        // A stolen canary's failure. While a fresher
+                        // probe is live its verdict decides, so this
+                        // one defers; once re-opened it must not
+                        // extend the trip or double-count. With no
+                        // live probe (stealer released neutrally, or
+                        // its lease also expired) this failure is
+                        // the only verdict there is: re-open. If a
+                        // sibling success already closed the breaker,
+                        // it counts as an ordinary failure.
+                        match cb.state {
+                            CircuitState::HalfOpen if !cb.probe_active(Instant::now()) => {
+                                cb.record_failure(true);
+                            }
+                            CircuitState::Closed => cb.record_failure(true),
+                            _ => cb.last_touched = Instant::now(),
                         }
-                        CircuitState::Closed => cb.record_failure(true),
-                        _ => cb.last_touched = Instant::now(),
+                    } else if cb.state == CircuitState::HalfOpen {
+                        // Non-canary record: no verdict on the probe.
+                    } else if stale_vs_trip && cb.state == CircuitState::Open {
+                        // Stale pre-trip failure: must not extend the trip.
+                    } else {
+                        cb.record_failure(true);
+                    }
+                } else if episode_claim {
+                    // Success, or liveness (429/401/403/client error —
+                    // the provider answered), from any canary of this
+                    // outage, stolen or not, HalfOpen or re-opened by
+                    // a sibling: the provider just served/answered a
+                    // request that completed now. Close.
+                    if matches!(&outcome, Outcome::Success) {
+                        cb.record_success(None);
+                    } else {
+                        cb.close();
                     }
                 } else if cb.state == CircuitState::HalfOpen {
-                    // Non-canary record: no verdict on the probe.
+                    // Non-canary record: must not close the breaker
+                    // or release the canary's claim.
                 } else if stale_vs_trip && cb.state == CircuitState::Open {
-                    // Stale pre-trip failure: must not extend the trip.
-                } else {
-                    cb.record_failure(true);
-                }
-            } else if episode_claim {
-                // Success, or liveness (429/401/403/client error —
-                // the provider answered), from any canary of this
-                // outage, stolen or not, HalfOpen or re-opened by
-                // a sibling: the provider just served/answered a
-                // request that completed now. Close.
-                if matches!(&outcome, Outcome::Success) {
+                    // Stale pre-trip success/liveness must not close
+                    // a breaker tripped after the attempt started.
+                } else if matches!(&outcome, Outcome::Success) {
                     cb.record_success(None);
                 } else {
-                    cb.close();
+                    // Liveness while Open does not zero the count
+                    // (see `record_liveness`); while Closed it
+                    // breaks a run of consecutive failures.
+                    cb.record_liveness();
                 }
-            } else if cb.state == CircuitState::HalfOpen {
-                // Non-canary record: must not close the breaker
-                // or release the canary's claim.
-            } else if stale_vs_trip && cb.state == CircuitState::Open {
-                // Stale pre-trip success/liveness must not close
-                // a breaker tripped after the attempt started.
-            } else if matches!(&outcome, Outcome::Success) {
-                cb.record_success(None);
-            } else {
-                // Liveness while Open does not zero the count
-                // (see `record_liveness`); while Closed it
-                // breaks a run of consecutive failures.
-                cb.record_liveness();
             }
         }
 
         let mut g = self.inner.write();
-        let e = g.entry(model.to_string()).or_default();
+        let Some(e) = self.ensure_entry(&mut g, model) else {
+            // Ephemeral entry: the per-model verdict
+            // (cooldown, backoff, error, in-flight release)
+            // is dropped, but the circuit verdict above
+            // already landed — a flooded model name cannot
+            // shield its provider from the breaker.
+            return;
+        };
         let now = Instant::now();
         e.last_touched = now;
         e.in_flight = e.in_flight.saturating_sub(1);
@@ -1213,9 +1576,12 @@ impl HealthState {
     pub fn record_observed_limit(&self, model: &str, limit: ObservedLimit) {
         self.maybe_prune();
         let mut g = self.inner.write();
-        let e = g.entry(model.to_string()).or_default();
-        e.last_touched = Instant::now();
-        e.observed_limit = Some(limit);
+        // Ephemeral entry: the observation is dropped
+        // rather than minting past the hard cap.
+        if let Some(e) = self.ensure_entry(&mut g, model) {
+            e.last_touched = Instant::now();
+            e.observed_limit = Some(limit);
+        }
     }
 
     /// The latest observed limit for a model, unless its stated
@@ -1245,10 +1611,14 @@ impl HealthState {
         self.maybe_prune();
         let until = instant_plus(Instant::now(), duration);
         let mut g = self.inner.write();
-        let e = g.entry(model.to_string()).or_default();
-        e.last_touched = Instant::now();
-        if e.observed_cooldown_until.is_none_or(|t| t < until) {
-            e.observed_cooldown_until = Some(until);
+        // Ephemeral entry: pacing is dropped (the model
+        // simply is not paced) rather than minting past
+        // the hard cap.
+        if let Some(e) = self.ensure_entry(&mut g, model) {
+            e.last_touched = Instant::now();
+            if e.observed_cooldown_until.is_none_or(|t| t < until) {
+                e.observed_cooldown_until = Some(until);
+            }
         }
     }
 
@@ -1256,11 +1626,11 @@ impl HealthState {
     pub fn record_provider_latency(&self, provider: &str, latency_ms: u64) {
         self.maybe_prune();
         let mut cg = self.circuits.write();
-        let cb = cg
-            .entry(provider.to_string())
-            .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
-        cb.last_latency_ms = Some(latency_ms);
-        cb.last_touched = Instant::now();
+        // Ephemeral circuit: the sample is dropped.
+        if let Some(cb) = self.ensure_circuit(&mut cg, provider) {
+            cb.last_latency_ms = Some(latency_ms);
+            cb.last_touched = Instant::now();
+        }
     }
 
     /// Current circuit breaker state for a provider.
@@ -1269,9 +1639,11 @@ impl HealthState {
         // is an insert path for pruning purposes.
         self.maybe_prune();
         let mut cg = self.circuits.write();
-        cg.entry(provider.to_string())
-            .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown))
-            .current_state()
+        // Ephemeral circuit reads as closed.
+        match self.ensure_circuit(&mut cg, provider) {
+            Some(cb) => cb.current_state(),
+            None => CircuitState::Closed,
+        }
     }
 
     /// Trip a provider's circuit breaker manually.
@@ -1279,9 +1651,14 @@ impl HealthState {
         self.maybe_prune();
         let mut cg = self.circuits.write();
         let dur = duration.unwrap_or(self.circuit_cooldown);
-        let cb = cg
-            .entry(provider.to_string())
-            .or_insert_with(|| CircuitBreaker::new(self.circuit_threshold, self.circuit_cooldown));
+        // Ephemeral circuit: the manual trip is dropped
+        // (and counted) rather than minting past the hard
+        // cap — at the cap the slice held no idle circuit
+        // to evict, so every tracked breaker is carrying
+        // failures or a probe.
+        let Some(cb) = self.ensure_circuit(&mut cg, provider) else {
+            return;
+        };
         cb.state = CircuitState::Open;
         cb.release_probe_claim();
         // A manual trip is a new outage verdict: outstanding
@@ -1467,15 +1844,23 @@ impl HealthState {
         }
         let now = Instant::now();
         let age = self.prune_age();
-        let mut cursors = self.prune_cursors.lock();
-        // Lock order circuits-before-inner, as everywhere. The
-        // cursor lock is only ever taken here, before both.
+        // Lock order circuits-before-inner, and map locks
+        // before cursor locks — the cap-eviction gates take
+        // their cursors under a held map lock, so the prune
+        // sweep must too or the two could deadlock. The
+        // cursor lock is released between maps; concurrent
+        // sweeps may examine overlapping slices, which only
+        // costs a duplicate predicate check.
         let mut cg = self.circuits.write();
-        prune_slice(&mut cg, &mut cursors.circuits, |cb| {
-            circuit_prunable(cb, now, age)
-        });
+        {
+            let mut cursors = self.prune_cursors.lock();
+            prune_slice(&mut cg, &mut cursors.circuits, |cb| {
+                circuit_prunable(cb, now, age)
+            });
+        }
         drop(cg);
         let mut g = self.inner.write();
+        let mut cursors = self.prune_cursors.lock();
         prune_slice(&mut g, &mut cursors.entries, |e| {
             entry_prunable(e, now, age)
         });
@@ -1519,6 +1904,67 @@ fn circuit_snapshot(provider: &str, cb: &mut CircuitBreaker, now: Instant) -> Ci
             .and_then(|t| t.checked_duration_since(now).map(|d| d.as_millis() as u64)),
         last_latency_ms: cb.last_latency_ms,
     }
+}
+
+/// Cap-eviction predicate for entries: idle state only. No
+/// configured RPM limit (pinned config is never evicted), no
+/// active cooldown on either slot (a cooling model's verdict
+/// must survive a flood — evicting it would re-admit a
+/// provider that just told us to back off), and no attempt
+/// in flight (its verdict/release must land on this entry).
+/// Backoff level, last error/success, and a stale observed
+/// limit do not protect an entry: at the cap, remembering
+/// them for a flooded name is worth less than admitting a
+/// legitimate new model.
+fn entry_cap_evictable(e: &Entry, now: Instant) -> bool {
+    e.rpm_config.is_none() && e.in_flight == 0 && e.active_cooldown(now).is_none()
+}
+
+/// Cap-eviction predicate for circuits: closed, zero
+/// consecutive failures, no probe claimed. An open/half-open
+/// breaker, or one carrying failures toward a trip, survives
+/// a flood — evicting it would reset a provider that is
+/// actively failing back to fully trusted.
+fn circuit_cap_evictable(cb: &CircuitBreaker) -> bool {
+    cb.state == CircuitState::Closed
+        && cb.consecutive_failures == 0
+        && !cb.half_open_probe
+        && cb.probe_claim.is_none()
+}
+
+/// The next rotating cap-eviction slice: at most
+/// [`CAP_EVICT_SLICE`] keys starting after `cursor`,
+/// wrapping to the head when the tail is short, and
+/// advancing the cursor past the examined slice. When the
+/// slice covered the whole map the cursor resets, so a
+/// small map scans deterministically from the head. Keys
+/// are cloned (bounded by the slice) so the caller can
+/// mutate the map while walking them.
+fn cap_scan_keys<V>(map: &BTreeMap<String, V>, cursor: &mut Option<String>) -> Vec<String> {
+    let mut keys: Vec<String> = match cursor {
+        Some(after) => map
+            .range::<str, _>((Bound::Excluded(after.as_str()), Bound::Unbounded))
+            .take(CAP_EVICT_SLICE)
+            .map(|(k, _)| k.clone())
+            .collect(),
+        None => map.keys().take(CAP_EVICT_SLICE).cloned().collect(),
+    };
+    if keys.len() < CAP_EVICT_SLICE {
+        if let Some(after) = cursor.as_deref() {
+            let remaining = CAP_EVICT_SLICE - keys.len();
+            keys.extend(
+                map.range::<str, _>((Bound::Unbounded, Bound::Included(after)))
+                    .take(remaining)
+                    .map(|(k, _)| k.clone()),
+            );
+        }
+    }
+    *cursor = if keys.len() >= map.len() {
+        None
+    } else {
+        keys.last().cloned()
+    };
+    keys
 }
 
 /// Entry prune predicate (see [`HealthState::prune`]). An entry
@@ -1616,22 +2062,32 @@ fn extend_cooldown(e: &mut Entry, until: Instant, now: Instant) {
     }
 }
 
-/// Shared body of `set_rpm` / `replace_rate_limits` under one lock.
-fn apply_rpm(g: &mut BTreeMap<String, Entry>, model: &str, limit: u32, safety_margin_pct: u32) {
-    let e = g.entry(model.to_string()).or_default();
-    match e.rpm_config {
-        Some((l, m)) if l == limit && m == safety_margin_pct => {
-            // Unchanged limit re-applied by a reload: the window
-            // (count and anchor) stands.
-        }
-        Some(_) => {
-            // Changed limit: adjust in place, keep the count.
-            e.rpm.set_limit(limit, safety_margin_pct);
-            e.rpm_config = Some((limit, safety_margin_pct));
-        }
-        None => {
-            e.rpm.restart_with_limit(limit, safety_margin_pct);
-            e.rpm_config = Some((limit, safety_margin_pct));
+impl HealthState {
+    /// Shared body of `set_rpm` / `replace_rate_limits`
+    /// under one lock. Mints through the pinned gate: a
+    /// configured limit is never refused by the hard cap.
+    fn apply_rpm(
+        &self,
+        g: &mut BTreeMap<String, Entry>,
+        model: &str,
+        limit: u32,
+        safety_margin_pct: u32,
+    ) {
+        let e = self.ensure_entry_pinned(g, model);
+        match e.rpm_config {
+            Some((l, m)) if l == limit && m == safety_margin_pct => {
+                // Unchanged limit re-applied by a reload: the window
+                // (count and anchor) stands.
+            }
+            Some(_) => {
+                // Changed limit: adjust in place, keep the count.
+                e.rpm.set_limit(limit, safety_margin_pct);
+                e.rpm_config = Some((limit, safety_margin_pct));
+            }
+            None => {
+                e.rpm.restart_with_limit(limit, safety_margin_pct);
+                e.rpm_config = Some((limit, safety_margin_pct));
+            }
         }
     }
 }
@@ -1822,6 +2278,15 @@ pub trait HealthView: Send + Sync {
     /// (see [`HealthState::release_in_flight`]). Default no-op
     /// for views without accounting.
     fn release_in_flight(&self, _candidate: &Candidate) {}
+    /// Attempts currently in flight for this candidate,
+    /// without minting any state for an unseen model (see
+    /// [`HealthState::in_flight`]). Default 0 for views
+    /// without accounting. The prefix-affinity spill check
+    /// is the consumer: it must be able to read load without
+    /// creating the very entries the hard cap bounds.
+    fn in_flight(&self, _candidate: &Candidate) -> u32 {
+        0
+    }
 }
 
 impl HealthView for HealthState {
@@ -1877,6 +2342,9 @@ impl HealthView for HealthState {
     }
     fn release_in_flight(&self, candidate: &Candidate) {
         self.release_in_flight(&candidate.model)
+    }
+    fn in_flight(&self, candidate: &Candidate) -> u32 {
+        self.in_flight(&candidate.model)
     }
 }
 
@@ -3289,5 +3757,301 @@ mod tests {
             CircuitState::Closed,
             "A's post-close failure must not count toward a fresh trip"
         );
+    }
+    // -- hard caps ---------------------------------------------------
+
+    fn cap_health(max_entries: usize, max_circuits: usize) -> HealthState {
+        HealthState::new(Duration::from_secs(30), Duration::from_secs(60))
+            .with_test_caps(max_entries, max_circuits)
+    }
+
+    #[test]
+    fn entry_flood_holds_the_real_cap_and_legit_model_still_mints() {
+        // Bulk-insert the flood directly: routing 65k records
+        // through the request path would make this test pay
+        // the amortized prune slice per record and dominate
+        // the suite. The cap gate itself is exercised through
+        // the public mint paths for the overflow and the
+        // legitimate model below.
+        let h = HealthState::default();
+        {
+            let mut g = h.inner.write();
+            for i in 0..MAX_HEALTH_ENTRIES {
+                g.insert(format!("flood/m{i}"), Entry::default());
+            }
+        }
+        assert_eq!(h.counters().entries, MAX_HEALTH_ENTRIES);
+        assert_eq!(h.counters().entry_cap, MAX_HEALTH_ENTRIES);
+        // Overflow mints evict idle flood entries one-for-one:
+        // the map never grows past the cap.
+        for i in 0..512 {
+            h.record(&format!("overflow/m{i}"), Outcome::Success);
+            assert!(h.counters().entries <= MAX_HEALTH_ENTRIES);
+        }
+        let counters = h.counters();
+        assert_eq!(counters.entries, MAX_HEALTH_ENTRIES);
+        assert_eq!(counters.entry_cap_evictions, 512);
+        assert_eq!(counters.entry_ephemeral_refusals, 0);
+        // A legitimate new model after the flood mints and
+        // reserves normally, evicting one more idle entry.
+        assert!(h.reserve("legit/model").is_ready());
+        assert!(h.last_touched("legit/model").is_some());
+        assert_eq!(h.counters().entries, MAX_HEALTH_ENTRIES);
+        assert_eq!(h.in_flight("legit/model"), 1);
+        assert_eq!(h.in_flight("never/seen"), 0, "in_flight never mints");
+        assert!(h.last_touched("never/seen").is_none());
+    }
+
+    #[test]
+    fn circuit_flood_holds_the_real_cap() {
+        let h = HealthState::default();
+        {
+            let mut cg = h.circuits.write();
+            for i in 0..MAX_HEALTH_CIRCUITS {
+                cg.insert(
+                    format!("flood{i}"),
+                    CircuitBreaker::new(3, Duration::from_secs(30)),
+                );
+            }
+        }
+        assert_eq!(h.counters().circuits, MAX_HEALTH_CIRCUITS);
+        assert_eq!(h.counters().circuit_cap, MAX_HEALTH_CIRCUITS);
+        for i in 0..128 {
+            h.record(&format!("overflow{i}/m"), Outcome::Success);
+            assert!(h.counters().circuits <= MAX_HEALTH_CIRCUITS);
+        }
+        let counters = h.counters();
+        assert_eq!(counters.circuits, MAX_HEALTH_CIRCUITS);
+        assert_eq!(counters.circuit_cap_evictions, 128);
+        assert_eq!(counters.circuit_ephemeral_refusals, 0);
+        assert_eq!(h.circuit_state("legit"), CircuitState::Closed);
+        assert_eq!(h.counters().circuits, MAX_HEALTH_CIRCUITS);
+    }
+
+    #[test]
+    fn rpm_pinned_entry_survives_cap_eviction() {
+        let h = cap_health(4, 100);
+        h.set_rpm("pinned/m", 100, 90);
+        for m in ["a/x", "b/x", "c/x"] {
+            h.record(m, Outcome::Success);
+        }
+        assert_eq!(h.counters().entries, 4);
+        // Repeated mints at the cap evict idle entries only.
+        for m in ["d/x", "e/x", "f/x", "g/x"] {
+            h.record(m, Outcome::Success);
+            assert_eq!(h.counters().entries, 4);
+            assert!(h.last_touched("pinned/m").is_some(), "pinned survives");
+            assert!(h.last_touched(m).is_some(), "{m} minted");
+        }
+        let snap = h.snapshot();
+        let pinned = snap.iter().find(|e| e.model == "pinned/m").unwrap();
+        assert_eq!(pinned.rpm_limit, 90, "configured limit intact");
+        assert_eq!(h.counters().pinned_entries, 1);
+    }
+
+    #[test]
+    fn cooling_and_in_flight_survive_and_new_model_is_ephemeral() {
+        let h = cap_health(3, 100);
+        h.record(
+            "cooling/m",
+            Outcome::Fallback(Fallback::new(503).with_cooldown(Duration::from_secs(60))),
+        );
+        assert!(h.reserve("busy/m").is_ready(), "in flight");
+        h.set_rpm("pinned/m", 100, 100);
+        assert_eq!(h.counters().entries, 3);
+
+        // Every entry is protected: the new model is served
+        // ephemerally — Ready, but nothing is minted.
+        assert!(h.reserve("new/m").is_ready());
+        assert!(h.last_touched("new/m").is_none(), "no entry minted");
+        assert_eq!(h.counters().entries, 3);
+        assert!(h.counters().entry_ephemeral_refusals >= 1);
+        // Its record drops the per-model half but the circuit
+        // verdict still lands.
+        h.record("new/m", Outcome::fallback(503));
+        assert!(h.last_touched("new/m").is_none());
+        let circuit = h
+            .circuit_snapshots()
+            .into_iter()
+            .find(|c| c.provider == "new")
+            .expect("circuit recorded for ephemeral model");
+        assert_eq!(circuit.consecutive_failures, 1);
+        // Observed state is dropped; release is a no-op.
+        h.record_observed_limit(
+            "new/m",
+            ObservedLimit {
+                limit_requests: Some(10),
+                remaining_requests: Some(0),
+                reset_after_ms: Some(60_000),
+                retry_after_ms: None,
+                reset_clamped: false,
+                observed_at_ms: now_unix_ms(),
+            },
+        );
+        h.apply_observed_cooldown("new/m", Duration::from_secs(60));
+        h.release_in_flight("new/m");
+        assert!(h.last_touched("new/m").is_none());
+        assert!(h.peek("new/m").is_ready(), "no pacing was minted");
+        // Extra-send charges on an ephemeral entry proceed
+        // unbounded with the no-op generation.
+        assert_eq!(h.charge_additional("new/m"), Ok(0));
+        assert_eq!(h.charge_retry("new/m", None, true), Ok((None, Some(0))));
+        assert!(h.last_touched("new/m").is_none());
+
+        // The protected entries all survived the flood.
+        assert!(matches!(h.peek("cooling/m"), Usability::Cooldown(_)));
+        assert_eq!(h.in_flight("busy/m"), 1);
+        assert!(h.last_touched("pinned/m").is_some());
+
+        // Once the busy attempt releases, a legitimate new
+        // model mints by evicting it; cooling/pinned stay.
+        h.release_in_flight("busy/m");
+        assert!(h.reserve("legit/m").is_ready());
+        assert!(h.last_touched("legit/m").is_some());
+        assert!(h.last_touched("busy/m").is_none(), "idle entry evicted");
+        assert!(matches!(h.peek("cooling/m"), Usability::Cooldown(_)));
+        assert!(h.last_touched("pinned/m").is_some());
+        assert_eq!(h.counters().entries, 3);
+    }
+
+    #[test]
+    fn ephemeral_reserve_is_still_subject_to_the_circuit() {
+        let h = cap_health(1, 100);
+        h.set_rpm("pinned/m", 100, 100);
+        h.trip_circuit("down", Some(Duration::from_secs(60)));
+        // Entry mint would be refused, but the open circuit
+        // still blocks: ephemeral is not a breaker bypass.
+        assert!(matches!(h.reserve("down/m"), Usability::Cooldown(_)));
+        assert!(h.last_touched("down/m").is_none());
+    }
+
+    #[test]
+    fn open_failing_and_probing_circuits_survive_cap_eviction() {
+        let h = cap_health(100, 3);
+        h.trip_circuit("open", Some(Duration::from_secs(3600)));
+        h.record("failing/m", Outcome::fallback(503));
+        h.record("probing/m", Outcome::Success);
+        {
+            let mut cg = h.circuits.write();
+            let cb = cg.get_mut("probing").unwrap();
+            cb.state = CircuitState::HalfOpen;
+            cb.consecutive_failures = 2;
+            cb.claim_probe(999);
+        }
+        assert_eq!(h.counters().circuits, 3);
+        // A new provider is ephemeral: served, verdict
+        // dropped, no circuit minted, protected ones intact.
+        assert!(h.reserve("newp/m").is_ready());
+        h.record("newp/m", Outcome::fallback(503));
+        let providers: Vec<String> = h
+            .circuit_snapshots()
+            .into_iter()
+            .map(|c| c.provider)
+            .collect();
+        assert_eq!(providers.len(), 3);
+        for kept in ["open", "failing", "probing"] {
+            assert!(providers.contains(&kept.to_string()), "{kept} kept");
+        }
+        assert!(!providers.contains(&"newp".to_string()));
+        assert!(h.counters().circuit_ephemeral_refusals >= 1);
+        assert_eq!(h.circuit_state("open"), CircuitState::Open);
+        // Latency for an ephemeral provider is dropped too.
+        h.record_provider_latency("newp", 42);
+        assert_eq!(h.counters().circuits, 3);
+    }
+
+    #[test]
+    fn idle_circuit_evicted_for_legit_provider() {
+        let h = cap_health(100, 3);
+        for m in ["a/m", "b/m", "c/m"] {
+            h.record(m, Outcome::Success);
+        }
+        h.record("legit/m", Outcome::Success);
+        let providers: Vec<String> = h
+            .circuit_snapshots()
+            .into_iter()
+            .map(|c| c.provider)
+            .collect();
+        assert_eq!(providers.len(), 3);
+        assert!(providers.contains(&"legit".to_string()));
+        assert_eq!(h.counters().circuit_cap_evictions, 1);
+    }
+
+    #[test]
+    fn over_long_keys_are_ephemeral_from_the_first_request() {
+        let h = HealthState::default();
+        // Exactly at the byte cap: minted.
+        let at_cap = format!("p/{}", "m".repeat(MAX_HEALTH_KEY_BYTES - 2));
+        assert_eq!(at_cap.len(), MAX_HEALTH_KEY_BYTES);
+        assert!(h.reserve(&at_cap).is_ready());
+        assert!(h.last_touched(&at_cap).is_some());
+        // One byte over: ephemeral, however empty the map is.
+        let over_cap = format!("p/{}", "m".repeat(MAX_HEALTH_KEY_BYTES - 1));
+        assert!(h.reserve(&over_cap).is_ready());
+        assert!(h.last_touched(&over_cap).is_none());
+        h.record(&over_cap, Outcome::fallback(503));
+        assert!(h.last_touched(&over_cap).is_none());
+        // Over-long provider: no circuit minted either.
+        let long_provider = format!("{}/m", "p".repeat(MAX_HEALTH_KEY_BYTES + 1));
+        assert!(h.reserve(&long_provider).is_ready());
+        assert!(h.last_touched(&long_provider).is_none());
+        assert!(
+            h.circuit_snapshots()
+                .iter()
+                .all(|c| c.provider.len() <= MAX_HEALTH_KEY_BYTES),
+            "no over-long circuit key stored"
+        );
+        assert!(h.counters().entry_ephemeral_refusals >= 2);
+        assert!(h.counters().circuit_ephemeral_refusals >= 1);
+        // A configured RPM name is operator-owned: pinned
+        // even over the key cap, and then fully tracked.
+        h.set_rpm(&over_cap, 10, 100);
+        assert!(h.last_touched(&over_cap).is_some());
+        assert_eq!(h.counters().pinned_entries, 1);
+    }
+
+    #[test]
+    fn pinned_excess_stands_and_reload_evicts_idle_to_cap() {
+        let h = cap_health(3, 100);
+        // Five configured limits against a cap of three:
+        // pinned excess is allowed and exposed, never
+        // silently dropped.
+        for m in ["a/m", "b/m", "c/m", "d/m", "e/m"] {
+            h.set_rpm(m, 10, 100);
+        }
+        let counters = h.counters();
+        assert_eq!(counters.entries, 5);
+        assert_eq!(counters.pinned_entries, 5);
+        assert_eq!(counters.entry_cap, 3);
+        // Reload keeping one limit: the four unpinned idle
+        // entries are evicted back down to the cap.
+        let mut desired = HashMap::new();
+        desired.insert("a/m".to_string(), (10, 100));
+        h.replace_rate_limits(&desired);
+        let counters = h.counters();
+        assert_eq!(counters.entries, 3, "idle evicted to the cap");
+        assert_eq!(counters.pinned_entries, 1);
+        assert!(h.last_touched("a/m").is_some(), "kept limit stays");
+    }
+
+    #[test]
+    fn reload_idle_eviction_spares_cooling_entries() {
+        let h = cap_health(3, 100);
+        h.record(
+            "cooling/m",
+            Outcome::Fallback(Fallback::new(503).with_cooldown(Duration::from_secs(60))),
+        );
+        for m in ["a/m", "b/m", "c/m", "d/m"] {
+            h.set_rpm(m, 10, 100);
+        }
+        assert_eq!(h.counters().entries, 5);
+        let mut desired = HashMap::new();
+        desired.insert("a/m".to_string(), (10, 100));
+        h.replace_rate_limits(&desired);
+        // Excess was 2: two idle unpinned entries evicted,
+        // the cooling entry is not idle and survives.
+        assert_eq!(h.counters().entries, 3);
+        assert!(matches!(h.peek("cooling/m"), Usability::Cooldown(_)));
+        assert!(h.last_touched("a/m").is_some());
     }
 }

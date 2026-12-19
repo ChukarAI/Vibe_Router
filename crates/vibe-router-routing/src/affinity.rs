@@ -19,6 +19,7 @@
 //! resizing its capacity live.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,14 @@ impl AffinitySource {
 ///   behind capable candidates by the capability filter. The
 ///   pin is kept, not overwritten, so the session returns to
 ///   it once it can serve again.
+/// * `Spilled` — a prefix-derived pin was deliberately
+///   demoted one position behind an eligible neighbour
+///   because the pinned model was herding (many unrelated
+///   sessions share one stable prefix, hence one pin), and
+///   that neighbour served. The original pin is kept and
+///   refreshed, exactly like a blocked pin: spill is load
+///   relief, not a re-pin. Explicit session/cache-key pins
+///   never spill — that identity is the client's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityOutcome {
     Hit,
@@ -85,6 +94,7 @@ pub enum AffinityOutcome {
     Failed,
     Miss,
     Blocked,
+    Spilled,
 }
 
 impl AffinityOutcome {
@@ -95,6 +105,7 @@ impl AffinityOutcome {
             Self::Failed => "failed",
             Self::Miss => "miss",
             Self::Blocked => "blocked",
+            Self::Spilled => "spilled",
         }
     }
 }
@@ -126,6 +137,7 @@ pub struct AffinityCounters {
     pub failed: u64,
     pub misses: u64,
     pub blocked: u64,
+    pub spilled: u64,
     /// Pins written (first record or overwrite/refresh).
     pub records: u64,
     /// Entries dropped for capacity (LRU) or expiry.
@@ -150,6 +162,15 @@ struct Entry {
     /// LRU sequence of the last lookup/record touching this
     /// entry; the `order` index is keyed by it.
     seq: u64,
+    /// Per-pin spill ticket counter: only requests that meet
+    /// every spill condition draw a ticket, and only ticket
+    /// `0 mod 4` spills, bounding spill to one request in
+    /// four per pin however hard the herd presses. Atomic
+    /// so the draw is a single fetch-add with no ordering
+    /// assumptions beyond the store lock that guards the
+    /// entry's existence. Reset when the pinned model
+    /// changes (a new pin is a new herd).
+    spill_counter: AtomicU64,
 }
 
 /// `now + ttl`, bounded by the total-age cap
@@ -181,6 +202,7 @@ struct Inner {
     failed: u64,
     misses: u64,
     blocked: u64,
+    spilled: u64,
     records: u64,
     evictions: u64,
 }
@@ -264,6 +286,7 @@ impl AffinityStore {
                 failed: 0,
                 misses: 0,
                 blocked: 0,
+                spilled: 0,
                 records: 0,
                 evictions: 0,
             }),
@@ -317,6 +340,7 @@ impl AffinityStore {
                 entry.model = model.to_string();
                 entry.created_at = now;
                 entry.expires_at = now.checked_add(ttl).unwrap_or(now);
+                entry.spill_counter.store(0, Ordering::Relaxed);
             }
             inner.touch(key);
             return;
@@ -331,6 +355,7 @@ impl AffinityStore {
                 created_at: now,
                 expires_at: now.checked_add(ttl).unwrap_or(now),
                 seq: 0,
+                spill_counter: AtomicU64::new(0),
             },
         );
         inner.touch(key);
@@ -355,6 +380,26 @@ impl AffinityStore {
         }
     }
 
+    /// Draw the next spill ticket for the pin at `key`:
+    /// `Some(n)` with `n` counting up from 0 per pin, or
+    /// `None` when no live pin exists (nothing to spill
+    /// from). The driver draws only when every spill
+    /// condition already holds and spills only on
+    /// `n % 4 == 0`, so at most one request in four per pin
+    /// is diverted and the sequence is deterministic for a
+    /// given pin. Drawing does not refresh the TTL or the
+    /// LRU position — the lookup that found the pin already
+    /// touched it, and a spilled serve refreshes the pin
+    /// through the blocked-refresh path.
+    pub fn next_spill_ticket(&self, key: &[u8; 16], now: Instant) -> Option<u64> {
+        let inner = self.lock();
+        let entry = inner.map.get(key)?;
+        if entry.expires_at <= now {
+            return None;
+        }
+        Some(entry.spill_counter.fetch_add(1, Ordering::Relaxed))
+    }
+
     /// Resize live (config reload): shrinking evicts
     /// least-recently-touched entries down to the new
     /// capacity (expired first); growing only raises the cap.
@@ -377,6 +422,7 @@ impl AffinityStore {
             AffinityOutcome::Failed => &mut inner.failed,
             AffinityOutcome::Miss => &mut inner.misses,
             AffinityOutcome::Blocked => &mut inner.blocked,
+            AffinityOutcome::Spilled => &mut inner.spilled,
         };
         *counter = counter.saturating_add(1);
     }
@@ -391,6 +437,7 @@ impl AffinityStore {
             failed: inner.failed,
             misses: inner.misses,
             blocked: inner.blocked,
+            spilled: inner.spilled,
             records: inner.records,
             evictions: inner.evictions,
         }
@@ -602,5 +649,34 @@ mod tests {
         let debug = format!("{store:?}");
         assert!(!debug.contains("secret-model"), "{debug}");
         assert!(!debug.contains("070707"), "{debug}");
+    }
+    #[test]
+    fn spill_tickets_are_per_pin_bounded_and_reset_on_repin() {
+        let store = AffinityStore::new(4);
+        let now = Instant::now();
+        // No pin: no ticket.
+        assert_eq!(store.next_spill_ticket(&key(1), now), None);
+        store.record(key(1), "a/x", Duration::from_secs(600), now);
+        store.record(key(2), "a/x", Duration::from_secs(600), now);
+        // Tickets count up per pin, independently: the
+        // driver spills only on 0 mod 4 (one in four).
+        let tickets: Vec<u64> = (0..8)
+            .map(|_| store.next_spill_ticket(&key(1), now).unwrap())
+            .collect();
+        assert_eq!(tickets, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(store.next_spill_ticket(&key(2), now), Some(0));
+        // A same-model refresh keeps the sequence (same herd).
+        store.record(key(1), "a/x", Duration::from_secs(600), now);
+        assert_eq!(store.next_spill_ticket(&key(1), now), Some(8));
+        // A model change is a new pin: sequence restarts.
+        store.record(key(1), "b/y", Duration::from_secs(600), now);
+        assert_eq!(store.next_spill_ticket(&key(1), now), Some(0));
+        // An expired pin draws nothing.
+        let later = now + Duration::from_secs(601);
+        assert_eq!(store.next_spill_ticket(&key(1), later), None);
+        // Spilled outcomes count like the others.
+        store.note_outcome(AffinityOutcome::Spilled);
+        assert_eq!(store.counters().spilled, 1);
+        assert_eq!(AffinityOutcome::Spilled.as_str(), "spilled");
     }
 }
