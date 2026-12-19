@@ -1038,8 +1038,13 @@ struct ReloadWatcher {
     /// Stamp of the config currently live (or last successfully
     /// swapped in).
     loaded: Option<ConfigStamp>,
-    /// Stamp whose load/swap failure was already logged.
-    warned: Option<ConfigStamp>,
+    /// Stamp whose load/swap failure was already logged. The
+    /// outer `Option` is "has warned at all": a deleted file's
+    /// stamp is `None`, and with a plain `Option<ConfigStamp>`
+    /// a fresh watcher's first `record_failure(None)` compared
+    /// equal to the initial `None` and never warned (wave 38
+    /// audit) — deletion was the one failure nobody heard about.
+    warned: Option<Option<ConfigStamp>>,
 }
 
 impl ReloadWatcher {
@@ -1063,13 +1068,21 @@ impl ReloadWatcher {
     }
 
     /// Record a failed attempt; returns true when the caller
-    /// should log it (first failure for this stamp only).
+    /// should log it (first failure for this stamp only —
+    /// including a fresh watcher's first `None`, a deletion).
     fn record_failure(&mut self, stamp: Option<ConfigStamp>) -> bool {
-        if self.warned == stamp {
+        if self.warned.as_ref() == Some(&stamp) {
             return false;
         }
-        self.warned = stamp;
+        self.warned = Some(stamp);
         true
+    }
+
+    /// Whether the live config came from a file that existed:
+    /// its later deletion is a failure to surface, never a
+    /// silent fall back to defaults.
+    fn loaded_existed(&self) -> bool {
+        self.loaded.is_some()
     }
 }
 
@@ -4282,7 +4295,36 @@ impl TuiProviders {
         if !self.config_path.as_os_str().is_empty() {
             let stamp = ConfigStamp::read(&self.config_path);
             if self.watcher.should_attempt(&stamp) {
+                // A previously-existing config that was deleted
+                // is a failure, not a reload: `load_cli_config`
+                // falls back to minimal defaults for the default
+                // path, which would silently empty the provider
+                // list (wave 38 audit). Keep the previous list,
+                // warn once; recreating the file recovers.
+                if stamp.is_none() && self.watcher.loaded_existed() {
+                    if self.watcher.record_failure(stamp) {
+                        warn_line(&format!(
+                            "warning: config file {} was deleted; the dashboard keeps \
+                             the previous provider list — recreate it and it will be \
+                             picked up",
+                            sanitize_terminal(&self.config_path.display().to_string())
+                        ));
+                    }
+                    return &self.providers;
+                }
                 match load_cli_config(&self.config_path) {
+                    // Deleted between the stamp and the load:
+                    // same failure, never the defaults.
+                    Ok(fresh) if self.watcher.loaded_existed() && !fresh.config_existed => {
+                        if self.watcher.record_failure(None) {
+                            warn_line(&format!(
+                                "warning: config file {} was deleted; the dashboard keeps \
+                                 the previous provider list — recreate it and it will be \
+                                 picked up",
+                                sanitize_terminal(&self.config_path.display().to_string())
+                            ));
+                        }
+                    }
                     Ok(fresh) => {
                         self.watcher.record_success(stamp);
                         if fresh.cfg.storage.sqlite_path != self.startup_sqlite_path {
@@ -4710,7 +4752,33 @@ impl McpSession {
         if !self.cli.config_path.as_os_str().is_empty() {
             let stamp = ConfigStamp::read(&self.cli.config_path);
             if self.watcher.should_attempt(&stamp) {
+                // A previously-existing config that was deleted
+                // is a failure, not a reload: `load_cli_config`
+                // falls back to minimal defaults for the default
+                // path, silently dropping providers and the SSRF
+                // policy (wave 38 audit). Refuse like a parse
+                // failure; recreating the file recovers.
+                if stamp.is_none() && self.watcher.loaded_existed() {
+                    self.watcher.record_failure(stamp);
+                    return Err(format!(
+                        "config file {} was deleted; refusing to serve the stale \
+                         startup config or silently fall back to defaults — \
+                         recreate it and retry",
+                        sanitize_terminal(&self.cli.config_path.display().to_string())
+                    ));
+                }
                 match load_cli_config(&self.cli.config_path) {
+                    // Deleted between the stamp and the load:
+                    // same refusal, never the defaults.
+                    Ok(reloaded) if self.watcher.loaded_existed() && !reloaded.config_existed => {
+                        self.watcher.record_failure(None);
+                        return Err(format!(
+                            "config file {} was deleted; refusing to serve the stale \
+                             startup config or silently fall back to defaults — \
+                             recreate it and retry",
+                            sanitize_terminal(&self.cli.config_path.display().to_string())
+                        ));
+                    }
                     Ok(reloaded) => {
                         self.watcher.record_success(stamp);
                         self.cli = reloaded;
@@ -5341,6 +5409,54 @@ mod tests {
         );
         // File appearing/disappearing is a change too.
         assert!(watcher.should_attempt(&None));
+    }
+
+    #[test]
+    fn deleted_config_warns_once_and_never_falls_back_to_defaults() {
+        // Regression (wave 38 audit): `record_failure(None)` on
+        // a fresh watcher compared equal to the initial warned
+        // `None`, so a deletion never warned; and MCP/TUI
+        // refresh of a deleted default config silently loaded
+        // minimal defaults (empty providers, default SSRF
+        // policy) instead of keeping/erroring.
+        let stamp = Some(ConfigStamp {
+            modified: Some(std::time::SystemTime::UNIX_EPOCH),
+            len: 10,
+            hash: 1,
+        });
+        let mut watcher = ReloadWatcher::new(stamp.clone());
+        assert!(watcher.record_failure(None), "first deletion failure warns");
+        assert!(!watcher.record_failure(None), "deletion warns once only");
+        watcher.record_success(None);
+        assert!(watcher.record_failure(None), "a later deletion warns again");
+
+        // The default-path fallback only bites for the literal
+        // default filename in the working directory; skip if a
+        // developer happens to have one there.
+        if Path::new(DEFAULT_CONFIG).exists() {
+            return;
+        }
+        let mut cli = mcp_cli();
+        cli.config_path = PathBuf::from(DEFAULT_CONFIG);
+        cli.config_stamp = stamp.clone();
+
+        // TUI keeps the previous provider list.
+        let mut providers = TuiProviders::new(&cli);
+        assert_eq!(
+            providers.refresh(),
+            [("good".to_string(), 1)],
+            "deleted default config must not empty the provider list"
+        );
+
+        // MCP refuses instead of serving defaults/stale.
+        let mut session = McpSession::new(cli);
+        let err = session.refresh().expect_err("deleted config must error");
+        assert!(err.contains("deleted"), "{err}");
+        assert_eq!(
+            session.cli.cfg.providers.len(),
+            1,
+            "prior config retained, not defaults"
+        );
     }
 
     #[test]

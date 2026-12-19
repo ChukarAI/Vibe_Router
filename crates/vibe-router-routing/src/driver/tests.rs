@@ -3950,6 +3950,32 @@ async fn prefix_spill_alt_failure_falls_back_to_the_pin() {
 }
 
 #[tokio::test]
+async fn prewarm_never_spills_off_the_pin_it_warms() {
+    // Regression (wave 38 audit): a pre-warm under a herding
+    // prefix pin spilled to the neighbour, warming the wrong
+    // candidate's prompt cache — the same reason it disables
+    // judge retry. Herd + eligible neighbour + pre-warm: the
+    // pin serves, no ticket is spent.
+    let store = affinity_store_with(Some("a/x"));
+    let health = loaded_health("a/x", 64, None);
+    let r = spill_router(&["a/x", "b/y"], HashMap::new(), health, None)
+        .with_affinity_store(store.clone());
+    let mut body = prefix_body("chain");
+    body["_vibe_prewarm"] = serde_json::json!(true);
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "pre-warm serves the pin it warms");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Hit
+    );
+    assert_eq!(store.counters().spilled, 0);
+}
+
+#[tokio::test]
 async fn prefix_spill_applies_after_promotion() {
     // Pin starts behind the neighbour; promotion moves it
     // to the front, then spill demotes it one position

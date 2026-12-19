@@ -3101,24 +3101,43 @@ fn unusable_side_response(operation: UpstreamOperation) -> UpstreamResponse {
 /// quote-escaped; a part whose name carries CR/LF cannot be
 /// represented and is dropped rather than smuggling headers —
 /// the server's parser already rejects such names, so this is
-/// the second lock. The boundary is derived from the payload
-/// length and a process-unique counter: it only has to not
-/// occur inside the parts, and the length term makes an
-/// accidental collision in a same-length replay negligible;
-/// the counter advances until the boundary occurs in no part.
-fn encode_multipart(parts: &[MultipartPart], model: &str) -> (String, Vec<u8>) {
+/// the second lock. The boundary carries 128 unpredictable
+/// bits (wall-clock nanos, pid, and a process counter, hashed):
+/// the old `----vibe-router-{total}-{counter}` spelling was
+/// guessable, so a crafted part could embed every upcoming
+/// candidate and force a full rescan of all parts per guess —
+/// quadratic work from one upload. An unpredictable candidate
+/// cannot be pre-embedded, so one verification scan settles it
+/// (a collision regenerates, at negligible probability).
+fn multipart_boundary() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let total: usize = parts.iter().map(|part| part.data.len()).sum();
-    // The boundary must not occur inside any part; advance the
-    // counter until it does not (a part containing the first
-    // candidate is exactly the adversarial case).
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // splitmix64 finalizer over each 64-bit half of the seed
+    // material; no new dependency for one boundary.
+    let mix = |mut x: u64| {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    let pid = u64::from(std::process::id());
+    let lo = mix((nanos as u64) ^ counter.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ pid);
+    let hi = mix(((nanos >> 64) as u64)
+        ^ counter.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+        ^ pid.rotate_left(32)
+        ^ lo);
+    format!("----vibe-router-{hi:016x}{lo:016x}")
+}
+
+fn encode_multipart(parts: &[MultipartPart], model: &str) -> (String, Vec<u8>) {
+    // The boundary must not occur inside any part: one
+    // verification scan per unpredictable candidate.
     let boundary = loop {
-        let candidate = format!(
-            "----vibe-router-{}-{}",
-            total,
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
+        let candidate = multipart_boundary();
         let needle = candidate.as_bytes();
         let collides = parts.iter().any(|part| {
             part.data
@@ -3336,6 +3355,58 @@ mod tests {
         assert!(text.contains("BYTES"), "{text}");
         assert!(!text.contains("SMUGGLED-BYTES"), "{text}");
         assert_eq!(text.matches("name=\"file\"").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn multipart_boundary_is_unpredictable_and_crafted_parts_cannot_force_rescans() {
+        // Regression (wave 38 audit): the boundary was
+        // `----vibe-router-{total}-{counter}`, so a part
+        // embedding every upcoming candidate forced a full
+        // rescan per guess. Embed thousands of old-style
+        // candidates (for every plausible total/counter) and
+        // assert the chosen boundary is none of them, carries
+        // 128 hex bits, differs per encode, and does not occur
+        // inside the crafted part.
+        let mut crafted = String::new();
+        for total in 0..64 {
+            for counter in 0..256 {
+                crafted.push_str(&format!("----vibe-router-{total}-{counter}\r\n"));
+            }
+        }
+        // Totals near the real payload length too.
+        for counter in 0..4096 {
+            crafted.push_str(&format!("----vibe-router-{}-{counter}\r\n", crafted.len()));
+        }
+        let parts = vec![MultipartPart {
+            name: "file".to_string(),
+            filename: Some("a.mp3".to_string()),
+            content_type: None,
+            data: crafted.clone().into_bytes(),
+        }];
+        let boundary_of = |content_type: &str| {
+            content_type
+                .strip_prefix("multipart/form-data; boundary=")
+                .expect("boundary parameter")
+                .to_string()
+        };
+        let (content_type, bytes) = encode_multipart(&parts, "upstream/model");
+        let boundary = boundary_of(&content_type);
+        let hex = boundary
+            .strip_prefix("----vibe-router-")
+            .expect("boundary prefix");
+        assert_eq!(hex.len(), 32, "128-bit boundary: {boundary}");
+        assert!(
+            hex.chars().all(|c| c.is_ascii_hexdigit()),
+            "hex boundary: {boundary}"
+        );
+        assert!(
+            !crafted.contains(&boundary),
+            "boundary must not be a crafted candidate"
+        );
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains(&format!("--{boundary}--\r\n")), "{boundary}");
+        let (again, _) = encode_multipart(&parts, "upstream/model");
+        assert_ne!(boundary_of(&again), boundary, "boundary differs per encode");
     }
 
     #[tokio::test]

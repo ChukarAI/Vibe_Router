@@ -42,6 +42,24 @@ fn bearer(auth: &str) -> Option<&str> {
     bearer_token(auth)
 }
 
+/// Capture the cache purge generation BEFORE the router
+/// snapshot (wave 38 audit). The old order — snapshot, then
+/// generation, with transforms/affinity work in between — let
+/// a reload+purge landing in that window pair the OLD router
+/// with the NEW generation: the request routed under the old
+/// identity and its answer was put into the post-purge cache.
+/// Capturing first makes any purge after the snapshot
+/// invalidate the put (a purge between the two captures only
+/// costs a discarded put, never a polluted entry). Factored
+/// over closures so the ordering itself is unit-testable.
+fn snapshot_router_with_cache_generation<R>(
+    generation: impl FnOnce() -> u64,
+    router: impl FnOnce() -> R,
+) -> (u64, R) {
+    let generation = generation();
+    (generation, router())
+}
+
 /// OpenAI-shaped error body.
 fn openai_error(status: StatusCode, message: &str) -> Response {
     openai_error_code(status, message, "invalid_request")
@@ -1505,7 +1523,10 @@ pub async fn chat_completions(
         return resp;
     }
 
-    let router = state.router();
+    // Cache purge generation BEFORE the router snapshot (see
+    // `snapshot_router_with_cache_generation`).
+    let (cache_generation, router) =
+        snapshot_router_with_cache_generation(|| state.cache.generation(), || state.router());
 
     // Vibe-Link context headers
     let role = match capped_role(&headers) {
@@ -1559,9 +1580,9 @@ pub async fn chat_completions(
 
     // Keyed on the effective model, not the requested name:
     // retargeting an alias must not replay the old target's answer.
-    // Purge generation at request start: the completion put is
-    // discarded if a purge lands while routing.
-    let cache_generation = state.cache.generation();
+    // (`cache_generation` was captured before the router
+    // snapshot above: the completion put is discarded if a
+    // purge lands while routing.)
     let cache_key = if !streaming && state.cache_enabled() && !bypass_cache {
         request_cache_key(
             &state,
@@ -2065,7 +2086,10 @@ pub async fn anthropic_messages(
     // full Value tree through routing.
     drop(body);
 
-    let router = state.router();
+    // Cache purge generation BEFORE the router snapshot (see
+    // `snapshot_router_with_cache_generation`).
+    let (cache_generation, router) =
+        snapshot_router_with_cache_generation(|| state.cache.generation(), || state.router());
     let effective_model = state.registry.resolve_alias(&requested_model);
     // Mutate the translated body in place. Unlike the OpenAI
     // route, this route's cache key is computed on the MUTATED
@@ -2193,7 +2217,6 @@ pub async fn anthropic_messages(
         _ => Vec::new(),
     };
 
-    let cache_generation = state.cache.generation();
     let cache_key = if !streaming && state.cache_enabled() && !bypass_cache {
         request_cache_key(
             &state,
@@ -2618,7 +2641,10 @@ pub async fn responses(
     // full Value tree through routing.
     drop(body);
 
-    let router = state.router();
+    // Cache purge generation BEFORE the router snapshot (see
+    // `snapshot_router_with_cache_generation`).
+    let (cache_generation, router) =
+        snapshot_router_with_cache_generation(|| state.cache.generation(), || state.router());
     let effective_model = state.registry.resolve_alias(&requested_model);
     let mut routed_body = openai_body;
     // Caveman injection on the canonical body, before the cache
@@ -2678,7 +2704,6 @@ pub async fn responses(
     }
     inject_affinity_marker(&mut routed_body, &affinity_marker);
 
-    let cache_generation = state.cache.generation();
     // Non-stream cache only: a Responses stream is not replayed
     // from the stream cache in v1 (the canonical recording is
     // chat-shaped; replaying it through the translator is future
@@ -8967,7 +8992,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             guard::admin_auth,
         ));
 
-    Router::new()
+    let app = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/responses", post(responses))
@@ -8990,7 +9015,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         // purpose: unknown paths are 404s, not 405s.)
         .method_not_allowed_fallback(method_not_allowed)
         .route("/*path", get(asset).fallback(unknown_path))
-        .fallback(unknown_path)
+        .fallback(unknown_path);
+    outer_layers(app, &state).with_state(state)
+}
+
+/// The whole-router layer stack, outermost last-applied
+/// (layers run outside-in). Factored out so tests exercise
+/// the production ordering, not a miniature of it.
+fn outer_layers(app: Router<Arc<AppState>>, state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    app
         // Vision payloads (base64 images) need headroom above axum's 2MB default.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         // DNS-rebinding guard over every surface (dashboard,
@@ -9001,16 +9034,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             guard::host_guard,
         ))
-        // Opt-in exact-origin CORS for /v1/*, outside the host
-        // guard so an allowlisted preflight (sent without
-        // credentials) can answer; actual requests still pass
-        // host guard + auth inside. Empty allowlist = inert.
-        .layer(middleware::from_fn_with_state(state.clone(), guard::cors))
-        // Outermost (layers run outside-in): a panic anywhere
-        // inside — guard, extractor, handler, fallback — answers
-        // a 500 envelope instead of dropping the connection.
+        // A panic anywhere inside — guard, extractor, handler,
+        // fallback — answers a 500 envelope instead of dropping
+        // the connection.
         .layer(middleware::from_fn(catch_panics))
-        .with_state(state)
+        // Opt-in exact-origin CORS for /v1/*, OUTSIDE both the
+        // host guard (an allowlisted preflight, sent without
+        // credentials, can answer; actual requests still pass
+        // host guard + auth inside) and `catch_panics` (wave 38
+        // audit: with catch_panics outermost, a panic 500
+        // carried no Access-Control-Allow-Origin/Vary, so a
+        // browser client could not even read the error). Empty
+        // allowlist = inert.
+        .layer(middleware::from_fn_with_state(state.clone(), guard::cors))
 }
 
 #[cfg(test)]
@@ -9072,6 +9108,92 @@ mod panic_guard_tests {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap()
+    }
+
+    /// Regression (wave 38 audit): with `catch_panics`
+    /// outermost, a panic 500 carried no CORS headers, so an
+    /// allowlisted browser client could not read the error.
+    /// Through the production `outer_layers`, the 500 must
+    /// carry Access-Control-Allow-Origin + Vary: Origin.
+    #[tokio::test]
+    async fn panic_500_carries_cors_headers_for_allowlisted_origin() {
+        use tower::ServiceExt as _;
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.host = "0.0.0.0".to_string();
+        cfg.server.cors_allowed_origins = vec!["https://app.example".to_string()];
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        async fn boom() -> Response {
+            panic!("boom-marker-cors")
+        }
+        let app = outer_layers(
+            Router::new().route("/v1/chat/completions", post(boom)),
+            &state,
+        )
+        .with_state(state);
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::ORIGIN, "https://app.example")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example"),
+            "panic 500 must be readable by the allowlisted origin"
+        );
+        let vary = resp
+            .headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            vary.split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("origin")),
+            "Vary must name Origin: {vary}"
+        );
+    }
+
+    /// Regression (wave 38 audit): the cache generation was
+    /// captured after the router snapshot, so a purge landing
+    /// between them paired the old router with the new
+    /// generation and the put survived the purge. The factored
+    /// capture must read the generation first: a purge inside
+    /// the router-snapshot step invalidates the put.
+    #[tokio::test]
+    async fn cache_generation_is_captured_before_router_snapshot() {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let order = std::cell::RefCell::new(Vec::new());
+        let (generation, _router) = snapshot_router_with_cache_generation(
+            || {
+                order.borrow_mut().push("generation");
+                state.cache.generation()
+            },
+            || {
+                order.borrow_mut().push("router");
+                // Reload+purge landing at snapshot time.
+                state.cache.purge();
+                state.router()
+            },
+        );
+        assert_eq!(*order.borrow(), vec!["generation", "router"]);
+        let body = json!({
+            "id": "cmpl-1",
+            "choices": [{"message": {"role": "assistant", "content": "old identity"}}]
+        });
+        assert!(
+            !state
+                .cache
+                .put_if_generation(generation, "k".to_string(), body, None),
+            "put from before the purge must be discarded"
+        );
     }
 
     #[tokio::test]

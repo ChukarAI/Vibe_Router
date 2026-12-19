@@ -1220,8 +1220,16 @@ where
                     // by a non-consuming, non-minting peek —
                     // as must the pin itself (a cooling pin
                     // is blocked, not herding). In-flight
-                    // reads are likewise non-minting.
-                    if plan.source == AffinitySource::Prefix && tier_start + 1 < tier_end {
+                    // reads are likewise non-minting. A cache
+                    // pre-warm never spills (wave 38 audit),
+                    // exactly as it disables judge retry above:
+                    // it exists to warm the pinned candidate's
+                    // prompt cache, and spilling would warm the
+                    // neighbour's instead.
+                    if !prewarm
+                        && plan.source == AffinitySource::Prefix
+                        && tier_start + 1 < tier_end
+                    {
                         let pinned = &candidates[tier_start];
                         let alt = &candidates[tier_start + 1];
                         let different_provider =

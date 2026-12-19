@@ -6,6 +6,27 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 38 batch A). Multipart boundaries now
+  carry 128 unpredictable bits (time/pid/counter hash) instead
+  of the guessable `----vibe-router-{total}-{counter}`, so a
+  crafted part can no longer embed upcoming candidates and
+  force a full rescan per guess. The cache purge generation
+  is captured before the router snapshot on all three
+  surfaces, so a reload+purge mid-request can no longer pair
+  the old router with the new generation and put an
+  old-identity answer into the post-purge cache. A cache
+  pre-warm no longer spills off a herding prefix pin (like
+  judge retry, it must warm the pinned candidate). A deleted
+  config file now warns once (a fresh watcher's
+  `record_failure(None)` never did), and MCP/TUI refresh of a
+  deleted previously-existing config errors/keeps the
+  previous config instead of silently loading minimal
+  defaults. Discovery drops model ids over 256 bytes or
+  carrying control characters. CORS is now the outermost
+  layer, so a panic 500 carries
+  `Access-Control-Allow-Origin`/`Vary` for an allowlisted
+  origin and browser clients can read the error.
+
 - **Anthropic `max_tokens: 0` cache pre-warm** (wave 37
   batch C). On `/v1/messages` only, `max_tokens: 0` is now
   served end-to-end as a prompt-cache pre-warm instead of

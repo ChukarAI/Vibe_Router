@@ -468,8 +468,15 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
     let id = entry.get("id")?.as_str()?;
     // An empty or whitespace-carrying id cannot be addressed as
     // `provider/model`; drop the entry instead of registering a
-    // model no request can name.
-    if id.is_empty() || id.contains(char::is_whitespace) {
+    // model no request can name. Overlong (>256 bytes) and
+    // control-carrying ids drop too (wave 38 audit): a node is
+    // LAN-trusted, not memory/log-trusted, and its ids land in
+    // health maps, logs, and the dashboard.
+    if id.is_empty()
+        || id.len() > 256
+        || id.contains(char::is_whitespace)
+        || id.chars().any(char::is_control)
+    {
         return None;
     }
     // A stated 0 is a placeholder for "unknown", never a real
@@ -835,6 +842,23 @@ mod tests {
         .unwrap();
         assert_eq!(spec.context, Some(64000));
         assert_eq!(spec.max_output, Some(2048));
+    }
+
+    #[test]
+    fn overlong_or_control_model_ids_drop() {
+        // Wave 38 audit: ids are capped at 256 bytes and may
+        // not carry control characters (whitespace already
+        // dropped; \u{1} and \u{7f} are not whitespace).
+        let at_cap = "m".repeat(256);
+        assert!(model_spec_from_entry(&serde_json::json!({ "id": at_cap })).is_some());
+        let over_cap = "m".repeat(257);
+        assert!(model_spec_from_entry(&serde_json::json!({ "id": over_cap })).is_none());
+        for id in ["a\u{1}b", "a\u{7f}b", "\u{1b}[31mred"] {
+            assert!(
+                model_spec_from_entry(&serde_json::json!({ "id": id })).is_none(),
+                "{id:?}"
+            );
+        }
     }
 
     #[test]
