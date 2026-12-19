@@ -344,6 +344,40 @@ stall_timeout_ms = 360000
 # behind the whole cooldown. 0 = never wait.
 max_blocked_wait_ms = 2000
 
+# Cache-aware session affinity (opt-in, default off): pin a
+# session to the concrete model that last served it and promote
+# that model to the front of its capability tier on the
+# session's next request, so the provider-side prompt/KV cache
+# stays warm instead of paying a cold prefill on whichever
+# member chain order or latency ordering would have picked.
+# Session identity, in priority order: the `x-vibe-session`
+# header (max 128 bytes), the body's `prompt_cache_key`, or a
+# fingerprint of the stable prompt prefix (leading
+# system/developer text + tools + first user message, at least
+# 1024 canonical bytes; `cache_control` placement is ignored).
+# The identity is hashed server-side (salted by client key and
+# stated user, scoped to the requested model/combo) and never
+# stored or logged; pins live in memory only. Promotion runs
+# after the capability filter and the daily-budget gate and
+# ahead of latency ordering; `auto/cheap` and `auto/tiered`
+# are exempt (affinity never spends past a cheaper tier), and
+# a judge retry (`x-vibe-retry`) disables it for that request.
+# A blocked pin (cooling down, budget-skipped,
+# capability-demoted) fails over immediately and is kept, not
+# overwritten; only a contacted failure re-pins. While affinity
+# is active on a multi-member combo, that request skips the
+# combo prompt cache (get and put). A per-request
+# `x-vibe-affinity: on|off` header overrides `enabled` either
+# way; responses report `x-vibe-router-affinity:
+# hit|promoted|miss|blocked` (alias `x-vr-affinity`), and
+# `/api/status` + `/api/metrics` carry aggregate counters only.
+[strategy.affinity]
+enabled = false
+# Pin lifetime from the last record, seconds (60..=86400).
+ttl_seconds = 600
+# Maximum live pins (16..=65536), LRU-evicted; reload applies live.
+max_entries = 4096
+
 # Same-candidate automatic retries before falling over to the next provider.
 [strategy.retry.by_status.502]
 attempts = 2

@@ -18,10 +18,14 @@
 
 #![forbid(unsafe_code)]
 
+mod affinity;
 mod budget;
 mod driver;
 mod policy;
 
+pub use affinity::{
+    AffinityCounters, AffinityExplanation, AffinityOutcome, AffinitySource, AffinityStore,
+};
 pub use budget::{BudgetGate, NoBudget};
 pub use driver::{
     AttemptExplanation, AttemptOutcomeCode, RouteExplanation, Routed, Router, VerdictCode,

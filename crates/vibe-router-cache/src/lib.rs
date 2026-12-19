@@ -41,8 +41,8 @@ use vibe_router_core::{openai_choice_usable, Usage};
 /// an unknown field costs a miss, never a wrong replay.
 ///
 /// `stream` is excluded because streaming and non-streaming entries
-/// live in separate LRU maps; `_vibe_retry` is a router-internal
-/// marker. `stream_options` stays IN the key: `include_usage: false`
+/// live in separate LRU maps; `_vibe_retry` and `_vibe_affinity`
+/// are router-internal markers. `stream_options` stays IN the key: `include_usage: false`
 /// vs `true` produce different streams, and absent vs explicit
 /// `true` merely miss against each other (the transport injects
 /// `true` when absent), which is acceptable.
@@ -54,6 +54,7 @@ const NON_SHAPING_FIELDS: &[&str] = &[
     "prompt_cache_key",
     "stream",
     "_vibe_retry",
+    "_vibe_affinity",
 ];
 
 /// Write `value` into `hasher` in canonical form: object keys sorted
@@ -183,6 +184,293 @@ fn compute_request_cache_key_inner(
         let _ = write!(s, "{b:02x}");
         s
     })
+}
+
+// ---------------------------------------------------------------------------
+// Session-affinity fingerprint
+// ---------------------------------------------------------------------------
+
+/// How a session identity was derived for affinity. Mirrors
+/// the routing crate's source code; the two crates do not
+/// depend on each other, so the server translates through
+/// the transport marker's string form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffinityIdentitySource {
+    SessionHeader,
+    PromptCacheKey,
+    Prefix,
+}
+
+impl AffinityIdentitySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionHeader => "session_header",
+            Self::PromptCacheKey => "prompt_cache_key",
+            Self::Prefix => "prefix",
+        }
+    }
+}
+
+/// A derived session-affinity key: the first 16 bytes of
+/// SHA-256(domain || tier || salt || identity). The identity
+/// (session id, prompt_cache_key, prompt prefix) is hashed
+/// here and never stored or logged; `Debug` deliberately
+/// omits the key bytes so even the truncated hash does not
+/// leak into a log line through a stray `{:?}`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AffinityFingerprint {
+    key: [u8; 16],
+    pub source: AffinityIdentitySource,
+}
+
+impl std::fmt::Debug for AffinityFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AffinityFingerprint")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AffinityFingerprint {
+    /// The internal transport marker the server injects as
+    /// `_vibe_affinity` and the driver parses back:
+    /// `"<hex32>:<source>:<tier>"`. The source rides along
+    /// because the route explanation reports it and the
+    /// driver sees nothing else of the identity; the tier is
+    /// the effective model/combo the pin is scoped to. The
+    /// driver strips the marker before any upstream send.
+    pub fn marker(&self, tier: &str) -> String {
+        let mut hex = String::with_capacity(32);
+        for byte in self.key {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        format!("{hex}:{}:{tier}", self.source.as_str())
+    }
+}
+
+/// Minimum canonical size of the prompt prefix for a
+/// prefix-derived identity. Below this the prefix is too
+/// generic to pin on (a bare "hi" would herd unrelated
+/// sessions onto one member) and too small for a provider
+/// prompt cache to be worth preserving; the request simply
+/// gets no affinity.
+pub const AFFINITY_PREFIX_MIN_CANONICAL_BYTES: usize = 1024;
+
+/// Cap on the `x-vibe-session` header value, enforced by the
+/// server as a 400 and re-checked here defensively.
+pub const AFFINITY_SESSION_MAX_BYTES: usize = 128;
+
+/// Derive the session-affinity fingerprint for one canonical
+/// chat body, or `None` when no identity is available.
+///
+/// Identity priority: the `x-vibe-session` header value
+/// (`session`, already length-validated by the server), then
+/// the body's `prompt_cache_key`, then a fingerprint of the
+/// stable prompt prefix (leading system/developer text +
+/// tools + first user message, `cache_control` stripped
+/// recursively so moving a cache breakpoint does not change
+/// the session, at least
+/// [`AFFINITY_PREFIX_MIN_CANONICAL_BYTES`] canonical bytes).
+/// A session header and a `prompt_cache_key` carrying the
+/// same value are the same identity, so a client that sends
+/// one on some turns and the other on the rest keeps its pin.
+///
+/// The key is salted with the presenting client key's slot
+/// index (`client_key`, `None` in open mode) and the body's
+/// stated user (`metadata.user_id`, else `metadata.user`,
+/// else top-level `user`) when present, and scoped to
+/// `tier` (the effective model/combo), so two tenants, two
+/// users, or two combos never share a pin by accident.
+/// `safety_identifier` is deliberately not read: it is a
+/// safety-attribution id, not a session id, and reusing it
+/// for routing would couple the two.
+///
+/// Call this on the body as it will go upstream (after
+/// Caveman/RTK/guardrails), so the prefix fingerprint matches
+/// the prefix the provider actually caches.
+pub fn affinity_fingerprint(
+    body: &serde_json::Value,
+    session: Option<&str>,
+    tier: &str,
+    client_key: Option<usize>,
+) -> Option<AffinityFingerprint> {
+    let (identity, source): (Vec<u8>, AffinityIdentitySource) = match session
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= AFFINITY_SESSION_MAX_BYTES)
+    {
+        Some(value) => (
+            value.as_bytes().to_vec(),
+            AffinityIdentitySource::SessionHeader,
+        ),
+        None => match body
+            .get("prompt_cache_key")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            Some(value) => (
+                value.as_bytes().to_vec(),
+                AffinityIdentitySource::PromptCacheKey,
+            ),
+            None => {
+                let prefix = affinity_prefix(body)?;
+                let mut hasher = Sha256::new();
+                hash_canonical(&mut hasher, &prefix);
+                let digest = hasher.finalize();
+                let mut identity = b"prefix:".to_vec();
+                identity.extend_from_slice(&digest);
+                (identity, AffinityIdentitySource::Prefix)
+            }
+        },
+    };
+
+    // Length-prefixed parts so no value can shift a boundary
+    // into the next part.
+    let mut hasher = Sha256::new();
+    let mut part = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    part(b"vibe-router-affinity-v1");
+    part(tier.as_bytes());
+    match client_key {
+        Some(idx) => part(format!("key:{idx}").as_bytes()),
+        None => part(b"key:none"),
+    }
+    match affinity_user_salt(body) {
+        Some(user) => part(format!("user:{user}").as_bytes()),
+        None => part(b"user:none"),
+    }
+    part(&identity);
+    let digest = hasher.finalize();
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    Some(AffinityFingerprint { key, source })
+}
+
+/// The stated user for salting: `metadata.user_id` (the
+/// Anthropic shape), else `metadata.user`, else the OpenAI
+/// top-level `user`. Non-string or empty values are absent.
+/// `safety_identifier` is never consulted.
+fn affinity_user_salt(body: &serde_json::Value) -> Option<&str> {
+    let metadata = body.get("metadata");
+    metadata
+        .and_then(|m| m.get("user_id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.get("user"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|v| !v.is_empty())
+        })
+        .or_else(|| {
+            body.get("user")
+                .and_then(serde_json::Value::as_str)
+                .filter(|v| !v.is_empty())
+        })
+}
+
+/// The stable prompt prefix as a canonical-JSON value, or
+/// `None` when it is under the size floor: leading
+/// system/developer message text (the run at the head of
+/// `messages`, before the first other role), the declared
+/// `tools` (and legacy `functions`), and the first user
+/// message whole. `cache_control` is stripped recursively
+/// from tools/first-user: where the client puts its cache
+/// breakpoint is exactly what affinity is trying to make
+/// irrelevant, and clients move it as the conversation
+/// grows.
+fn affinity_prefix(body: &serde_json::Value) -> Option<serde_json::Value> {
+    let messages = body.get("messages").and_then(serde_json::Value::as_array);
+    let mut system_text: Vec<String> = Vec::new();
+    let mut first_user = serde_json::Value::Null;
+    if let Some(messages) = messages {
+        // The leading run: system/developer messages before
+        // the first other role. A system message injected
+        // mid-history is conversation content, not the
+        // stable prefix.
+        let mut leading = true;
+        for message in messages {
+            match message.get("role").and_then(serde_json::Value::as_str) {
+                Some("system" | "developer") if leading => {
+                    collect_message_text(message, &mut system_text);
+                }
+                Some("user") if first_user.is_null() => {
+                    leading = false;
+                    first_user = strip_cache_control(message);
+                }
+                _ => leading = false,
+            }
+        }
+    }
+    let prefix = serde_json::json!({
+        "system": system_text,
+        "tools": body.get("tools").map(strip_cache_control).unwrap_or(serde_json::Value::Null),
+        "functions": body.get("functions").map(strip_cache_control).unwrap_or(serde_json::Value::Null),
+        "first_user": first_user,
+    });
+    (canonical_len(&prefix) >= AFFINITY_PREFIX_MIN_CANONICAL_BYTES).then_some(prefix)
+}
+
+/// Collect a message's text: the string content, or the
+/// `text` of each content part that carries one.
+fn collect_message_text(message: &serde_json::Value, out: &mut Vec<String>) {
+    match message.get("content") {
+        Some(serde_json::Value::String(text)) => out.push(text.clone()),
+        Some(serde_json::Value::Array(parts)) => {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                    out.push(text.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Clone `value` with every `cache_control` key removed, at
+/// any depth.
+fn strip_cache_control(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, value)| (key.clone(), strip_cache_control(value)))
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(strip_cache_control).collect())
+        }
+        scalar => scalar.clone(),
+    }
+}
+
+/// Byte length of `value` in the canonical form
+/// [`hash_canonical`] writes, without building it. Mirrors
+/// that function exactly: sorted quoted keys, `:` and `,`
+/// separators, braces/brackets, JSON scalars.
+fn canonical_len(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(key, value)| {
+                    serde_json::to_string(key).unwrap_or_default().len()
+                        + 1
+                        + canonical_len(value)
+                        + 1
+                })
+                .sum::<usize>()
+        }
+        serde_json::Value::Array(items) => {
+            2 + items
+                .iter()
+                .map(|item| canonical_len(item) + 1)
+                .sum::<usize>()
+        }
+        scalar => serde_json::to_string(scalar).unwrap_or_default().len(),
+    }
 }
 
 /// Per-entry heap overhead beyond key + payload: LRU node, hash
@@ -1679,5 +1967,203 @@ mod tests {
         assert!(cache.get("k2").is_some(), "live tail entry survives");
         assert!(cache.get("k3").is_some(), "live entry survives");
         assert!(cache.get("k4").is_some());
+    }
+    // -- session-affinity fingerprint --------------------------------
+
+    fn long_system_body(system: &str) -> serde_json::Value {
+        serde_json::json!({
+            "model": "chain",
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "first answer"},
+                {"role": "user", "content": "follow-up"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        })
+    }
+
+    #[test]
+    fn affinity_identity_priority_header_then_prompt_cache_key_then_prefix() {
+        let system = "s".repeat(1200);
+        let mut body = long_system_body(&system);
+        body["prompt_cache_key"] = serde_json::json!("pck-1");
+
+        let by_header = affinity_fingerprint(&body, Some("sess-1"), "chain", None).unwrap();
+        assert_eq!(by_header.source, AffinityIdentitySource::SessionHeader);
+        let by_pck = affinity_fingerprint(&body, None, "chain", None).unwrap();
+        assert_eq!(by_pck.source, AffinityIdentitySource::PromptCacheKey);
+        assert_ne!(by_header, by_pck);
+
+        // Same value via header and prompt_cache_key is the
+        // same identity: a client mixing the two keeps its pin.
+        let header_same = affinity_fingerprint(&body, Some("pck-1"), "chain", None).unwrap();
+        assert_eq!(
+            header_same.marker("chain").split(':').next(),
+            by_pck.marker("chain").split(':').next()
+        );
+
+        body.as_object_mut().unwrap().remove("prompt_cache_key");
+        let by_prefix = affinity_fingerprint(&body, None, "chain", None).unwrap();
+        assert_eq!(by_prefix.source, AffinityIdentitySource::Prefix);
+        // Empty/oversize session values fall through, never pin.
+        let empty = affinity_fingerprint(&body, Some("  "), "chain", None).unwrap();
+        assert_eq!(empty.source, AffinityIdentitySource::Prefix);
+        let oversize = "x".repeat(AFFINITY_SESSION_MAX_BYTES + 1);
+        let fell = affinity_fingerprint(&body, Some(&oversize), "chain", None).unwrap();
+        assert_eq!(fell.source, AffinityIdentitySource::Prefix);
+    }
+
+    #[test]
+    fn affinity_prefix_is_stable_across_turns_and_cache_control_moves() {
+        let system = "s".repeat(1200);
+        let turn1 = serde_json::json!({
+            "model": "chain",
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": "first question"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "f"}, "cache_control": {"type": "ephemeral"}}],
+        });
+        // Later turn: breakpoint moved off the system block
+        // onto the last tool / a later message, history grew.
+        let turn2 = serde_json::json!({
+            "model": "chain",
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": system}]},
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": [{"type": "text", "text": "follow-up", "cache_control": {"type": "ephemeral"}}]},
+            ],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+        });
+        let a = affinity_fingerprint(&turn1, None, "chain", None).unwrap();
+        let b = affinity_fingerprint(&turn2, None, "chain", None).unwrap();
+        assert_eq!(a, b, "same session prefix, moved breakpoint, same pin key");
+
+        // A different first user message is a different session.
+        let mut other = turn2.clone();
+        other["messages"][1]["content"] = serde_json::json!("another first question");
+        assert_ne!(
+            a,
+            affinity_fingerprint(&other, None, "chain", None).unwrap()
+        );
+        // Different tools are a different prefix.
+        let mut other_tools = turn2.clone();
+        other_tools["tools"][0]["function"]["name"] = serde_json::json!("g");
+        assert_ne!(
+            a,
+            affinity_fingerprint(&other_tools, None, "chain", None).unwrap()
+        );
+    }
+
+    #[test]
+    fn affinity_prefix_floor_and_no_identity() {
+        // Short generic prefix: no affinity at all.
+        let small = serde_json::json!({
+            "model": "chain",
+            "messages": [
+                {"role": "system", "content": "be helpful"},
+                {"role": "user", "content": "hi"},
+            ],
+        });
+        assert!(affinity_fingerprint(&small, None, "chain", None).is_none());
+        // Just over the floor pins; just under does not. The
+        // canonical prefix wraps the system text, so probe
+        // around the boundary rather than assuming an offset.
+        let mut boundary = None;
+        for len in 700..1100 {
+            let body = long_system_body(&"s".repeat(len));
+            if affinity_fingerprint(&body, None, "chain", None).is_some() {
+                boundary = Some(len);
+                break;
+            }
+        }
+        let boundary = boundary.expect("some length crosses the floor");
+        assert!(affinity_fingerprint(
+            &long_system_body(&"s".repeat(boundary - 1)),
+            None,
+            "chain",
+            None
+        )
+        .is_none());
+        // No messages, no identity fields: none.
+        assert!(
+            affinity_fingerprint(&serde_json::json!({"model": "chain"}), None, "chain", None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn affinity_salt_isolation_tier_key_and_user() {
+        let body = serde_json::json!({
+            "model": "chain",
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"user_id": "user-1"},
+            "safety_identifier": "sid-1",
+        });
+        let base = affinity_fingerprint(&body, Some("sess"), "chain", Some(0)).unwrap();
+        // Different tier, client key, or user: different pin.
+        assert_ne!(
+            base,
+            affinity_fingerprint(&body, Some("sess"), "other", Some(0)).unwrap()
+        );
+        assert_ne!(
+            base,
+            affinity_fingerprint(&body, Some("sess"), "chain", Some(1)).unwrap()
+        );
+        assert_ne!(
+            base,
+            affinity_fingerprint(&body, Some("sess"), "chain", None).unwrap()
+        );
+        let mut other_user = body.clone();
+        other_user["metadata"]["user_id"] = serde_json::json!("user-2");
+        assert_ne!(
+            base,
+            affinity_fingerprint(&other_user, Some("sess"), "chain", Some(0)).unwrap()
+        );
+        // safety_identifier is never identity or salt.
+        let mut other_sid = body.clone();
+        other_sid["safety_identifier"] = serde_json::json!("sid-2");
+        assert_eq!(
+            base,
+            affinity_fingerprint(&other_sid, Some("sess"), "chain", Some(0)).unwrap()
+        );
+        // Top-level `user` salts the same way when metadata is absent.
+        let mut top_user = body.clone();
+        top_user.as_object_mut().unwrap().remove("metadata");
+        top_user["user"] = serde_json::json!("user-1");
+        assert_eq!(
+            base,
+            affinity_fingerprint(&top_user, Some("sess"), "chain", Some(0)).unwrap()
+        );
+    }
+
+    #[test]
+    fn affinity_debug_and_marker_shape() {
+        let body = long_system_body(&"secret-system-prompt ".repeat(80));
+        let fp = affinity_fingerprint(&body, Some("secret-session"), "chain", None).unwrap();
+        let debug = format!("{fp:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        let marker = fp.marker("chain");
+        let mut parts = marker.splitn(3, ':');
+        let hex = parts.next().unwrap();
+        assert_eq!(hex.len(), 32);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(parts.next(), Some("session_header"));
+        assert_eq!(parts.next(), Some("chain"));
+        // The marker never carries the identity value.
+        assert!(!marker.contains("secret"));
+    }
+
+    #[test]
+    fn affinity_marker_is_not_a_cache_shaping_field() {
+        let base = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        let mut marked = base.clone();
+        marked["_vibe_affinity"] = serde_json::json!("00:prefix:chain");
+        assert_eq!(
+            compute_request_cache_key("m", "m", &base),
+            compute_request_cache_key("m", "m", &marked)
+        );
     }
 }

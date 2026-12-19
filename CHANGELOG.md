@@ -6,6 +6,49 @@ such change is called out below.
 
 ## Unreleased
 
+- **Cache-aware session affinity** (wave 33 batch A, opt-in
+  `[strategy.affinity]`, default off): a session is pinned to
+  the concrete model that last served it and that model is
+  promoted to the front of its capability tier on the
+  session's next request, so the provider-side prompt/KV
+  cache stays warm instead of paying a cold prefill on
+  whichever member chain order or measured-latency ordering
+  would have picked. Identity, in priority order: the
+  `x-vibe-session` header (128-byte cap), the body's
+  `prompt_cache_key`, or a fingerprint of the stable prompt
+  prefix (leading system/developer text + tools + first user
+  message, ≥1024 canonical bytes, `cache_control` placement
+  ignored), derived after Caveman/RTK/guardrails. The identity
+  is hashed server-side — salted by client-key slot and stated
+  user (`metadata.user_id`/`user`; never
+  `safety_identifier`), scoped to the requested model/combo —
+  and never stored or logged; pins are in-memory only
+  (`ttl_seconds` default 600, range 60..=86400; `max_entries`
+  default 4096, range 16..=65536, LRU, reload-resized live).
+  Semantics: promotion runs after the capability filter and
+  the daily-budget gate and ahead of latency ordering, and
+  only within the pin's capability tier; the cost ladders
+  `auto/cheap` / `auto/tiered` are exempt (affinity never
+  spends past a cheaper tier, the latency-ordering exemption),
+  a judge retry (`x-vibe-retry`) disables affinity for that
+  request, and direct single-model requests record without
+  reordering. A blocked pin (cooling down / rate-limited,
+  budget-skipped, capability-demoted) fails over immediately
+  with no extra wait and is kept, not overwritten; only a
+  contacted failure re-pins to whoever served; no pin is
+  written on a client error or total failure. While affinity
+  is active on a multi-member combo the request skips the
+  combo prompt cache (get and put), like latency-ordered
+  combos. `x-vibe-affinity: on|off` overrides the config
+  either way (`on` may enable it while the config is off);
+  invalid header values and an oversize session id are
+  surface-envelope 400s. Responses report
+  `x-vibe-router-affinity: hit|promoted|miss|blocked` (alias
+  `x-vr-affinity`); the route explanation gains an additive
+  `affinity {outcome, source, promoted_from_index}`; `/api/status`
+  and `/api/metrics` carry aggregate counters only, never an
+  entry listing.
+
 - **Invalid-model 400 fails over + honesty fixes** (wave 32
   batch E): an upstream 400 whose wording/code clearly names an
   invalid/unknown model or alias (stale catalog alias, e.g.

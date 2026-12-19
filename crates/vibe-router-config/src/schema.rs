@@ -757,6 +757,24 @@ impl RouterConfig {
                 s.max_attempts
             )));
         }
+        // Affinity bounds are typo guards, checked even while
+        // disabled (the header can enable it per request, so
+        // a disabled-but-wrong table is still live config):
+        // a TTL under a minute pins nothing useful, past a
+        // day it outlives every provider prompt cache; the
+        // entry cap keeps the in-memory store bounded.
+        if !(60..=86_400).contains(&s.affinity.ttl_seconds) {
+            return Err(ConfigError::invalid(format!(
+                "strategy.affinity.ttl_seconds {} is outside 60..=86400",
+                s.affinity.ttl_seconds
+            )));
+        }
+        if !(16..=65_536).contains(&s.affinity.max_entries) {
+            return Err(ConfigError::invalid(format!(
+                "strategy.affinity.max_entries {} is outside 16..=65536",
+                s.affinity.max_entries
+            )));
+        }
         // Magnitude bounds: an absurd budget/delay (extra zeros
         // are the usual cause) would overflow Instant arithmetic
         // or pin a request far beyond any sane horizon. A week
@@ -2308,6 +2326,72 @@ pub struct StrategyConfig {
     /// error (omit to disable).
     #[serde(default)]
     pub stream_early_commit_ms: Option<u64>,
+    /// Cache-aware session affinity (`[strategy.affinity]`):
+    /// pin a session to the concrete model that last served
+    /// it so the provider-side prompt cache stays warm.
+    /// Default off; a per-request `x-vibe-affinity: on|off`
+    /// header overrides `enabled` either way.
+    #[serde(default)]
+    pub affinity: AffinityConfig,
+}
+
+/// `[strategy.affinity]` — cache-aware session affinity.
+///
+/// When enabled, a chat request's session identity (the
+/// `x-vibe-session` header, else the body's
+/// `prompt_cache_key`, else a fingerprint of the stable
+/// prompt prefix) is hashed server-side and the concrete
+/// model that served the session is remembered in memory
+/// for `ttl_seconds`. The session's next request promotes
+/// that model to the front of its capability tier — after
+/// the capability filter and the daily-budget gate, ahead
+/// of latency ordering — so the provider-side prompt/KV
+/// cache is reused instead of paying a cold prefill
+/// elsewhere. The cost ladders `auto/cheap` / `auto/tiered`
+/// are exempt: affinity never spends past a cheaper tier.
+/// A blocked pin (cooling down, budget-skipped,
+/// capability-demoted) fails over immediately and is kept,
+/// not overwritten; only a contacted failure re-pins. The
+/// identity itself is never stored or logged — only its
+/// truncated hash keys the in-memory store, and only
+/// aggregate counters are reported.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AffinityConfig {
+    /// Master switch. Default `false`; the
+    /// `x-vibe-affinity: on` header can still opt a single
+    /// request in (the Caveman precedent), and `off` opts
+    /// one out when this is on.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Pin lifetime from the last record, seconds
+    /// (60..=86400, default 600). Roughly the provider
+    /// prompt-cache horizon: longer pins a session to a
+    /// member whose cache is cold anyway.
+    #[serde(default = "default_affinity_ttl_seconds")]
+    pub ttl_seconds: u64,
+    /// Maximum live pins (16..=65536, default 4096);
+    /// least-recently-touched pins evict at capacity.
+    /// Applies live on config reload.
+    #[serde(default = "default_affinity_max_entries")]
+    pub max_entries: usize,
+}
+
+fn default_affinity_ttl_seconds() -> u64 {
+    600
+}
+fn default_affinity_max_entries() -> usize {
+    4096
+}
+
+impl Default for AffinityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl_seconds: default_affinity_ttl_seconds(),
+            max_entries: default_affinity_max_entries(),
+        }
+    }
 }
 
 fn default_request_budget_ms() -> u64 {
@@ -2341,6 +2425,7 @@ impl Default for StrategyConfig {
             stream_total_timeout_ms: None,
             stream_early_commit_ms: None,
             max_blocked_wait_ms: default_max_blocked_wait_ms(),
+            affinity: AffinityConfig::default(),
         }
     }
 }
@@ -3176,6 +3261,53 @@ id = "gpt-plain:free"
         let toml = format!("[strategy]\nstream_early_commit_ms = 5000\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert_eq!(cfg.strategy.stream_early_commit_ms, Some(5_000));
+    }
+
+    #[test]
+    fn affinity_defaults_off_and_opt_in_parses() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(!cfg.strategy.affinity.enabled, "affinity is opt-in");
+        assert_eq!(cfg.strategy.affinity.ttl_seconds, 600);
+        assert_eq!(cfg.strategy.affinity.max_entries, 4096);
+        let toml = format!(
+            "[strategy.affinity]\nenabled = true\nttl_seconds = 60\nmax_entries = 16\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("bounds are inclusive");
+        assert!(cfg.strategy.affinity.enabled);
+        assert_eq!(cfg.strategy.affinity.ttl_seconds, 60);
+        assert_eq!(cfg.strategy.affinity.max_entries, 16);
+        let toml = format!(
+            "[strategy.affinity]\nttl_seconds = 86400\nmax_entries = 65536\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("upper bounds inclusive");
+        assert_eq!(cfg.strategy.affinity.ttl_seconds, 86_400);
+        assert_eq!(cfg.strategy.affinity.max_entries, 65_536);
+    }
+
+    #[test]
+    fn affinity_out_of_range_and_unknown_key_are_config_errors() {
+        // Bounds are typo guards, checked even while disabled
+        // (the per-request header can enable affinity).
+        for (field, value) in [
+            ("ttl_seconds", 0),
+            ("ttl_seconds", 59),
+            ("ttl_seconds", 86_401),
+            ("max_entries", 0),
+            ("max_entries", 15),
+            ("max_entries", 65_537),
+        ] {
+            let toml = format!("[strategy.affinity]\n{field} = {value}\n{MINIMAL_PROVIDER}");
+            let err = RouterConfig::parse_str(&toml)
+                .expect_err(&format!("{field} = {value} must reject"));
+            assert!(
+                err.to_string()
+                    .contains(&format!("strategy.affinity.{field}")),
+                "{err}"
+            );
+        }
+        let toml = format!("[strategy.affinity]\nenabeld = true\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("unknown key rejects");
+        assert!(err.to_string().contains("enabeld"), "{err}");
     }
 
     #[test]

@@ -48,6 +48,22 @@ pub struct Policy {
     /// `Duration::ZERO` = never wait. A reopen inside the cap
     /// (and inside the request budget) still waits and retries.
     pub max_blocked_wait: Duration,
+    /// Cache-aware session affinity (`strategy.affinity.enabled`,
+    /// default off): pin a session to the concrete model that
+    /// last served it and promote that model to the front of
+    /// its capability tier on the session's next request, so
+    /// the provider-side prompt cache stays warm. The server
+    /// reads this to decide whether to fingerprint a request
+    /// at all (a per-request `x-vibe-affinity: on|off` header
+    /// overrides it either way); the driver itself keys off
+    /// the internal marker the server injects. The cost
+    /// ladders `auto/cheap` / `auto/tiered` are exempt, like
+    /// latency ordering: affinity must not spend past a
+    /// cheaper tier.
+    pub affinity_enabled: bool,
+    /// How long a session pin lives from the last record
+    /// (`strategy.affinity.ttl_seconds`, default 600).
+    pub affinity_ttl: Duration,
 }
 
 impl Default for Policy {
@@ -62,6 +78,8 @@ impl Default for Policy {
             combo_latency_ordering: false,
             stream_total_timeout: None,
             max_blocked_wait: Duration::from_millis(2_000),
+            affinity_enabled: false,
+            affinity_ttl: Duration::from_secs(600),
         }
     }
 }

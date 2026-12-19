@@ -30,7 +30,7 @@ use vibe_router_config::{
 use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
 use vibe_router_health::{FixedWindowRpm, HealthState, RateLimiter, Usability};
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyOrigin, ProxyTag, Registry};
-use vibe_router_routing::{BudgetGate, Policy, Router};
+use vibe_router_routing::{AffinityStore, BudgetGate, Policy, Router};
 use vibe_router_storage::{
     CostBreakdown, ModelUsageAggregate, ProxyRecord, Rates, SqliteStore, StorageBackend, Store,
     Totals, UsageMetricsSummary, UsageRecord,
@@ -86,6 +86,13 @@ pub struct AppState {
     pub roles: RwLock<Option<vibe_router_config::RolesConfig>>,
     /// In-memory LRU prompt/response cache.
     pub cache: Arc<vibe_router_cache::PromptCache>,
+    /// Cache-aware session-affinity pins
+    /// (`[strategy.affinity]`), in-memory only and shared
+    /// across router generations: a reload resizes the
+    /// capacity live and keeps the pins (facts about recent
+    /// traffic, like health), a restart forgets them.
+    /// Aggregate counters only — entries are never listed.
+    pub affinity: Arc<AffinityStore>,
     /// Whether the cache is consulted at all (`[cache] enabled = true`).
     /// Atomic: a config reload updates it in place, so toggling the
     /// cache in the TOML takes effect without a restart.
@@ -1713,12 +1720,14 @@ impl AppState {
         }
         let budget = Arc::new(DailyBudget::new(cfg.limits.daily_budget_micros));
         let allow_local_upstreams = Arc::new(AtomicBool::new(cfg.server.allow_local_upstreams));
+        let affinity = Arc::new(AffinityStore::new(cfg.strategy.affinity.max_entries));
         let router = Arc::new(build_router(
             cfg,
             registry.clone(),
             health.clone(),
             budget.clone(),
             allow_local_upstreams.clone(),
+            affinity.clone(),
         ));
 
         // An explicit `cache.max_memory_mb` always wins; `None` defers to
@@ -1760,6 +1769,7 @@ impl AppState {
             config_path: None,
             roles: RwLock::new(cfg.roles.clone()),
             cache,
+            affinity,
             cache_enabled: AtomicBool::new(cfg.cache.enabled),
             stream_cache_enabled: AtomicBool::new(cfg.cache.stream_cache),
             caveman_state: AtomicU8::new(pack_caveman(&cfg.caveman)),
@@ -2514,6 +2524,7 @@ impl AppState {
             self.health.clone(),
             self.budget.clone(),
             self.allow_local_upstreams.clone(),
+            self.affinity.clone(),
         ));
 
         // Restart-only fields a reload cannot rewire: warn, naming
@@ -2588,6 +2599,12 @@ impl AppState {
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             Ordering::Relaxed,
         );
+        // Affinity capacity applies live: shrinking evicts
+        // least-recently-touched pins, the rest survive the
+        // reload. Enabled/TTL ride the rebuilt router's
+        // policy, so they swap with the same generation.
+        self.affinity
+            .set_capacity(cfg.strategy.affinity.max_entries, Instant::now());
         self.body_read_timeout_ms
             .store(cfg.server.body_read_timeout_ms, Ordering::Relaxed);
         // The concurrency cap applies live, like the body-read
@@ -2689,6 +2706,7 @@ fn build_router(
     health: Arc<HealthState>,
     budget: Arc<DailyBudget>,
     allow_local_upstreams: Arc<AtomicBool>,
+    affinity: Arc<AffinityStore>,
 ) -> AppRouter {
     let classifier = Arc::new(ConfigClassifier::new(
         &cfg.limits,
@@ -2711,6 +2729,7 @@ fn build_router(
         policy_from_config(cfg),
     )
     .with_budget_gate(budget)
+    .with_affinity_store(affinity)
 }
 
 fn policy_from_config(cfg: &AppConfig) -> Policy {
@@ -2727,6 +2746,8 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
             .stream_total_timeout_ms
             .map(Duration::from_millis),
         max_blocked_wait: Duration::from_millis(cfg.strategy.max_blocked_wait_ms),
+        affinity_enabled: cfg.strategy.affinity.enabled,
+        affinity_ttl: Duration::from_secs(cfg.strategy.affinity.ttl_seconds),
     }
 }
 

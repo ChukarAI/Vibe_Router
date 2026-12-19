@@ -171,6 +171,30 @@ it fails fast with the terminal 429/503 + `Retry-After` instead of sleeping
 inside the request for a whole cooldown, which queued every request behind
 the block under load.
 
+Cache-aware session affinity (`[strategy.affinity]`, opt-in, default
+off) pins a session to the concrete model that last served it so the
+provider-side prompt cache stays warm. The server derives the session
+identity after Caveman/RTK/guardrails — `x-vibe-session` header, else
+`prompt_cache_key`, else a fingerprint of the stable prompt prefix
+(leading system/developer text + tools + first user message,
+`cache_control` stripped, ≥1024 canonical bytes) — hashes it with the
+client-key slot, stated user, and requested model/combo as salt/scope,
+and passes only the truncated hash to the driver as the internal
+`_vibe_affinity` marker (stripped before any upstream send, like
+`_vibe_retry`; client-supplied markers are neutralized at ingress).
+The pin store (`vibe-router-routing::AffinityStore`) is in-memory,
+TTL- and capacity-bound with LRU eviction, shared across config
+reloads (capacity resizes live), and reports aggregate counters only.
+The driver promotes the pin after the capability filter, the
+daily-budget gate, and latency ordering, only within its capability
+tier; `auto/cheap`/`auto/tiered` are exempt and a judge retry turns
+affinity off. A merely-blocked pin (cooldown, budget, capability)
+fails over immediately and is kept; a contacted failure re-pins; no
+pin is written on client error or total failure. Affinity-active
+multi-member combo requests skip the combo prompt cache, and the
+outcome (`hit|promoted|miss|blocked`) rides the response headers and
+the route explanation.
+
 On the client edge, request-body collection (the three strict-JSON
 extractors, 32 MiB limit) runs under `server.body_read_timeout_ms`
 (default 60s, hot-reloadable, no off switch): a trickling or unfinished

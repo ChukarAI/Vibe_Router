@@ -985,6 +985,123 @@ fn attach_guardrails_headers(
     }
 }
 
+/// Resolve cache-aware session affinity for one chat
+/// request and derive its internal transport marker, or
+/// `None` when affinity does not engage. The
+/// `x-vibe-affinity: on|off` header overrides
+/// `[strategy.affinity] enabled` either way (`on` may enable
+/// it while the config is off — the Caveman precedent); an
+/// unrecognized value is `Err(message)` for the caller's
+/// surface 400. A judge retry and the cost ladders
+/// `auto/cheap` / `auto/tiered` never engage (affinity must
+/// not spend past a cheaper tier, and a judge retry asked
+/// for a different candidate). The `x-vibe-session` header
+/// is length-capped only when affinity would engage: with
+/// the feature off (the default) a long session id from an
+/// existing client must not start failing. Identity
+/// derivation itself (header > `prompt_cache_key` > prompt
+/// prefix, salting, hashing) lives in `vibe-router-cache`;
+/// the identity value is never stored or logged here.
+fn resolve_affinity_marker(
+    config_enabled: bool,
+    headers: &axum::http::HeaderMap,
+    body: &Value,
+    effective_model: &str,
+    client_key: Option<usize>,
+    judge_retry: bool,
+) -> Result<Option<String>, String> {
+    let enabled = match headers.get("x-vibe-affinity") {
+        None => config_enabled,
+        Some(value) => {
+            let raw = value
+                .to_str()
+                .map_err(|_| "`x-vibe-affinity` header must be one of off|on".to_string())?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err("`x-vibe-affinity` header must be one of off|on".to_string()),
+            }
+        }
+    };
+    if !enabled || judge_retry || matches!(effective_model, "auto/cheap" | "auto/tiered") {
+        return Ok(None);
+    }
+    let session = match headers.get("x-vibe-session") {
+        None => None,
+        Some(value) => {
+            let raw = value
+                .to_str()
+                .map_err(|_| "`x-vibe-session` header must be valid UTF-8".to_string())?;
+            if raw.trim().len() > vibe_router_cache::AFFINITY_SESSION_MAX_BYTES {
+                return Err(format!(
+                    "`x-vibe-session` header exceeds {} bytes",
+                    vibe_router_cache::AFFINITY_SESSION_MAX_BYTES
+                ));
+            }
+            Some(raw)
+        }
+    };
+    Ok(
+        vibe_router_cache::affinity_fingerprint(body, session, effective_model, client_key)
+            .map(|fingerprint| fingerprint.marker(effective_model)),
+    )
+}
+
+/// Whether this request must skip the combo prompt cache for
+/// affinity: affinity active on a multi-member combo. The
+/// serving member is part of the answer's identity and
+/// affinity reorders members per session, beyond any cache
+/// key's reach — the same reason latency-ordered combos skip
+/// the cache. Direct/single requests cache as usual (no
+/// reorder happens there).
+fn affinity_skips_combo_cache(
+    state: &AppState,
+    effective_model: &str,
+    marker: &Option<String>,
+) -> bool {
+    marker.is_some()
+        && state
+            .registry
+            .combo(effective_model)
+            .is_some_and(|combo| combo.models.len() > 1)
+}
+
+/// Inject (or remove) the internal `_vibe_affinity` marker
+/// beside `_vibe_retry`: set only from the server-derived
+/// fingerprint, so a client-supplied body field can never
+/// pin a session to a member it did not earn. The driver
+/// strips it before any upstream send.
+fn inject_affinity_marker(routed_body: &mut Value, marker: &Option<String>) {
+    match marker {
+        Some(marker) => routed_body["_vibe_affinity"] = Value::String(marker.clone()),
+        None => {
+            if let Some(obj) = routed_body.as_object_mut() {
+                obj.remove("_vibe_affinity");
+            }
+        }
+    }
+}
+
+/// Transparency headers for an affinity-active routed
+/// response (with the short `x-vr-` alias, like the other
+/// telemetry headers): what affinity did — `hit`, `promoted`,
+/// `miss`, or `blocked`. Absent when affinity did not
+/// engage, on cache hits (no routing happened), and on
+/// early-committed streams (the outcome is unknown when
+/// headers are sent; the usage row's explanation still
+/// carries it).
+fn attach_affinity_headers(
+    resp: &mut Response,
+    explain: &Option<vibe_router_routing::RouteExplanation>,
+) {
+    if let Some(affinity) = explain.as_ref().and_then(|e| e.affinity) {
+        let value = HeaderValue::from_static(affinity.outcome.as_str());
+        resp.headers_mut()
+            .insert("x-vibe-router-affinity", value.clone());
+        resp.headers_mut().insert("x-vr-affinity", value);
+    }
+}
+
 /// `Cache-Control: no-cache` / `no-store` bypasses the prompt
 /// cache. It is NOT a judge retry: it must not rotate
 /// candidates past the primary.
@@ -1211,7 +1328,7 @@ fn responses_error(err: &vibe_router_translate::ResponsesError) -> Response {
 /// `POST /v1/chat/completions` — the entire product, one endpoint.
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
-    _auth: InferenceAuth,
+    auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
@@ -1312,11 +1429,30 @@ pub async fn chat_completions(
     // separate signals: a retry also bypasses the cache, but
     // Cache-Control alone never rotates.
     let retry_ordinal = retry_ordinal(&headers);
-    let bypass_cache = retry_ordinal.is_some() || cache_bypass_requested(&headers);
 
     // Transparent virtual model alias resolution:
     // e.g. "gpt-4o" resolves to "openai/gpt-4o-mini" or a combo chain.
     let effective_model = state.registry.resolve_alias(&requested_model);
+
+    // Session affinity: fingerprint the body as transformed
+    // (after Caveman/RTK/guardrails, so the prefix matches
+    // what the provider caches) and derive the internal
+    // marker. Active affinity on a multi-member combo skips
+    // the combo cache get+put for this request.
+    let affinity_marker = match resolve_affinity_marker(
+        router.policy().affinity_enabled,
+        &headers,
+        &body,
+        &effective_model,
+        auth.0,
+        retry_ordinal.is_some(),
+    ) {
+        Ok(marker) => marker,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
+    let bypass_cache = retry_ordinal.is_some()
+        || cache_bypass_requested(&headers)
+        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
 
     // Cache lookup keyed by the full response-shaping surface of the request.
     // Bypassed on a judge retry or Cache-Control: no-cache/no-store.
@@ -1415,6 +1551,7 @@ pub async fn chat_completions(
     } else if let Some(obj) = routed_body.as_object_mut() {
         obj.remove("_vibe_retry");
     }
+    inject_affinity_marker(&mut routed_body, &affinity_marker);
     // `_vibe_anthropic_beta` is set only by the Anthropic route from
     // the client's header; an OpenAI-route body field must not
     // inject beta flags into an Anthropic upstream.
@@ -1603,6 +1740,7 @@ pub async fn chat_completions(
                 attach_caveman_headers(&mut resp, caveman);
                 attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                 attach_guardrails_headers(&mut resp, guardrails_stats);
+                attach_affinity_headers(&mut resp, &explain);
                 return resp;
             }
 
@@ -1697,6 +1835,7 @@ pub async fn chat_completions(
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
+            attach_affinity_headers(&mut resp, &explain);
             resp
         }
         Err(err) => {
@@ -1724,6 +1863,7 @@ pub async fn chat_completions(
             let mut resp = error_response(&err);
             attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_guardrails_headers(&mut resp, guardrails_stats);
+            attach_affinity_headers(&mut resp, &explain);
             resp
         }
     }
@@ -1732,7 +1872,7 @@ pub async fn chat_completions(
 /// `POST /v1/messages` — Anthropic Claude Code compatible messages endpoint.
 pub async fn anthropic_messages(
     State(state): State<Arc<AppState>>,
-    _auth: AnthropicAuth,
+    auth: AnthropicAuth,
     AnthropicPermit(permit): AnthropicPermit,
     headers: axum::http::HeaderMap,
     AnthropicJson(body): AnthropicJson,
@@ -1855,7 +1995,24 @@ pub async fn anthropic_messages(
     // Judge retry (rotate) vs cache bypass: separate signals,
     // as on the OpenAI route.
     let retry_ordinal = retry_ordinal(&headers);
-    let bypass_cache = retry_ordinal.is_some() || cache_bypass_requested(&headers);
+    // Session affinity on the canonical body (after
+    // Caveman/RTK/guardrails), as on the OpenAI route.
+    let affinity_marker = match resolve_affinity_marker(
+        router.policy().affinity_enabled,
+        &headers,
+        &routed_body,
+        &effective_model,
+        auth.0,
+        retry_ordinal.is_some(),
+    ) {
+        Ok(marker) => marker,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
+    let bypass_cache = retry_ordinal.is_some()
+        || cache_bypass_requested(&headers)
+        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
 
     // `_vibe_retry` is a router-internal marker set only from
     // the retry headers. A client-supplied body field must not
@@ -1867,6 +2024,7 @@ pub async fn anthropic_messages(
     } else if let Some(obj) = routed_body.as_object_mut() {
         obj.remove("_vibe_retry");
     }
+    inject_affinity_marker(&mut routed_body, &affinity_marker);
 
     // Forward the client's `anthropic-beta` header to Anthropic
     // upstreams (beta features are opt-in per request through it).
@@ -2083,6 +2241,7 @@ pub async fn anthropic_messages(
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
+                    attach_affinity_headers(&mut resp, &explain);
                     resp
                 }
                 UpstreamResponse::Stream { events, .. } => {
@@ -2149,6 +2308,7 @@ pub async fn anthropic_messages(
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
+                    attach_affinity_headers(&mut resp, &explain);
                     resp
                 }
                 // Binary is side-endpoint-only; on chat it is
@@ -2194,6 +2354,7 @@ pub async fn anthropic_messages(
             let mut resp = anthropic_error_for(&err);
             attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_guardrails_headers(&mut resp, guardrails_stats);
+            attach_affinity_headers(&mut resp, &explain);
             resp
         }
     }
@@ -2208,7 +2369,7 @@ pub async fn anthropic_messages(
 /// streaming responses are not cached on this surface in v1.
 pub async fn responses(
     State(state): State<Arc<AppState>>,
-    _auth: InferenceAuth,
+    auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
@@ -2321,7 +2482,25 @@ pub async fn responses(
     // Judge retry (rotate) vs cache bypass: separate signals,
     // as on the OpenAI route.
     let retry_ordinal = retry_ordinal(&headers);
-    let bypass_cache = retry_ordinal.is_some() || cache_bypass_requested(&headers);
+    // Session affinity on the canonical body (after
+    // Caveman/RTK/guardrails), as on the other surfaces.
+    // `prompt_cache_key` rides the canonical body from the
+    // Responses request, so it identities the session here
+    // exactly as on the chat surface.
+    let affinity_marker = match resolve_affinity_marker(
+        router.policy().affinity_enabled,
+        &headers,
+        &routed_body,
+        &effective_model,
+        auth.0,
+        retry_ordinal.is_some(),
+    ) {
+        Ok(marker) => marker,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
+    let bypass_cache = retry_ordinal.is_some()
+        || cache_bypass_requested(&headers)
+        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
 
     // `_vibe_retry` is a router-internal marker set only from
     // the retry headers (the translated body never carries one).
@@ -2330,6 +2509,7 @@ pub async fn responses(
     } else if let Some(obj) = routed_body.as_object_mut() {
         obj.remove("_vibe_retry");
     }
+    inject_affinity_marker(&mut routed_body, &affinity_marker);
 
     let cache_generation = state.cache.generation();
     // Non-stream cache only: a Responses stream is not replayed
@@ -2511,6 +2691,7 @@ pub async fn responses(
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
+                    attach_affinity_headers(&mut resp, &explain);
                     resp
                 }
                 UpstreamResponse::Stream { events, .. } => {
@@ -2570,6 +2751,7 @@ pub async fn responses(
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
+                    attach_affinity_headers(&mut resp, &explain);
                     resp
                 }
                 UpstreamResponse::Transport(e) => {
@@ -2610,6 +2792,7 @@ pub async fn responses(
             let mut resp = error_response(&err);
             attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
             attach_guardrails_headers(&mut resp, guardrails_stats);
+            attach_affinity_headers(&mut resp, &explain);
             resp
         }
     }
@@ -4406,6 +4589,14 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
             "fell_back_past": e.fell_back_past,
             "failovers": e.failovers,
             "truncated": truncated,
+            // Additive in v1: affinity disposition, codes and
+            // a count only — never the session identity or
+            // its hash. Null when affinity did not engage.
+            "affinity": e.affinity.map(|a| json!({
+                "outcome": a.outcome.as_str(),
+                "source": a.source.as_str(),
+                "promoted_from_index": a.promoted_from_index,
+            })),
             "attempts": attempts,
         });
         let text = value.to_string();
@@ -5134,6 +5325,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         state.concurrency.snapshot();
     let (connections_limit, connections_open, connections_rejected) = state.connections.snapshot();
     let (per_api_key_caps, per_api_key_rejected) = state.per_api_key_snapshot();
+    let affinity = state.affinity.counters();
     // Totals are TTL-cached but invalidated by every recorded
     // usage row (cache hits included), so this payload's live
     // cache counters and its totals cannot disagree about
@@ -5283,6 +5475,21 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "dedupe_repeated_lines": state.rtk_snapshot().dedupe_repeated_lines,
             "keep_latest": state.rtk_snapshot().keep_latest,
             "saved_bytes_total": state.rtk_saved_total(),
+        },
+        // Session affinity (`[strategy.affinity]`): config
+        // state plus aggregate counters since process start.
+        // Entries are never listed — no session identity, no
+        // hash, no pinned model leaves the store.
+        "affinity": {
+            "enabled": state.router().policy().affinity_enabled,
+            "entries": affinity.entries,
+            "capacity": affinity.capacity,
+            "hits": affinity.hits,
+            "promoted": affinity.promoted,
+            "misses": affinity.misses,
+            "blocked": affinity.blocked,
+            "records": affinity.records,
+            "evictions": affinity.evictions,
         },
         // Guardrails (`[guardrails]`): config state plus
         // cumulative counters since process start. Counts

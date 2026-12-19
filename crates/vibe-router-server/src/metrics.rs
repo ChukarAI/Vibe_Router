@@ -247,6 +247,33 @@ async fn render(state: &Arc<AppState>) -> String {
         ],
     );
 
+    let affinity = state.affinity.counters();
+    enc.counter(
+        "vibe_router_affinity_outcomes_total",
+        "Chat requests where session affinity engaged, by outcome          (hit/promoted/miss/blocked) since process start. Aggregate          only: no session identity or pinned model is ever labelled.",
+        &[
+            (&[("outcome", "hit")], affinity.hits),
+            (&[("outcome", "promoted")], affinity.promoted),
+            (&[("outcome", "miss")], affinity.misses),
+            (&[("outcome", "blocked")], affinity.blocked),
+        ],
+    );
+    enc.counter(
+        "vibe_router_affinity_records_total",
+        "Session-affinity pins written since process start.",
+        &[(&[], affinity.records)],
+    );
+    enc.counter(
+        "vibe_router_affinity_evictions_total",
+        "Session-affinity pins evicted (capacity) or expired since          process start.",
+        &[(&[], affinity.evictions)],
+    );
+    enc.gauge(
+        "vibe_router_affinity_entries",
+        "Live session-affinity pins right now.",
+        &[(&[], affinity.entries as u64)],
+    );
+
     enc.counter(
         "vibe_router_deferred_usage_records_dropped_total",
         "Deferred usage records dropped at the in-flight bound since process \

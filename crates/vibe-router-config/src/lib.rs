@@ -17,8 +17,8 @@ pub mod schema;
 pub use classify::ConfigClassifier;
 pub use error::{ConfigError, ConfigResult};
 pub use schema::{
-    valid_header_name, valid_header_value, AuthConfig, AuthScheme, CacheConfig, CavemanConfig,
-    CavemanLevel, ComboConfig, ErrorRule, ErrorRuleMatch, GuardrailsConfig,
+    valid_header_name, valid_header_value, AffinityConfig, AuthConfig, AuthScheme, CacheConfig,
+    CavemanConfig, CavemanLevel, ComboConfig, ErrorRule, ErrorRuleMatch, GuardrailsConfig,
     GuardrailsInjectionAction, GuardrailsPiiAction, LimitsConfig, ModelConfig, PerApiKeyConfig,
     ProviderBilling, ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry,
     RoleConfig, RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig, StrategyConfig,

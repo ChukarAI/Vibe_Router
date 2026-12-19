@@ -99,6 +99,8 @@ pub struct ScriptedUpstream {
     pub seen_connect_timeouts: Mutex<Vec<Duration>>,
     /// The require_free flag each execute() was handed, in order.
     pub seen_require_free: Mutex<Vec<bool>>,
+    /// The upstream body each execute() was handed, in order.
+    pub seen_bodies: Mutex<Vec<serde_json::Value>>,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +127,7 @@ impl ScriptedUpstream {
             calls: AtomicUsize::new(0),
             seen_connect_timeouts: Mutex::new(Vec::new()),
             seen_require_free: Mutex::new(Vec::new()),
+            seen_bodies: Mutex::new(Vec::new()),
         }
     }
 
@@ -145,6 +148,7 @@ impl UpstreamClient for ScriptedUpstream {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen_connect_timeouts.lock().push(req.connect_timeout);
         self.seen_require_free.lock().push(req.require_free);
+        self.seen_bodies.lock().push(req.body.clone());
         let script = self.next(&req.model);
         // Mirror the real transport: a send that reaches the
         // upstream (JSON answer or transport failure) marks the
@@ -3120,4 +3124,474 @@ async fn explanation_cooldown_ms_from_classifier() {
     let e = explain.unwrap();
     assert_eq!(e.attempts[0].outcome, AttemptOutcomeCode::Failed);
     assert_eq!(e.attempts[0].cooldown_ms, Some(7_000));
+}
+
+// -- cache-aware session affinity ------------------------------------------
+
+use crate::affinity::{AffinityOutcome, AffinitySource, AffinityStore};
+use vibe_router_core::UpstreamOperation as AffinityOp;
+
+const AFF_KEY: [u8; 16] = [7; 16];
+
+fn affinity_store_with(pin: Option<&str>) -> Arc<AffinityStore> {
+    let store = Arc::new(AffinityStore::new(16));
+    if let Some(pin) = pin {
+        store.record(
+            AFF_KEY,
+            pin,
+            Duration::from_secs(600),
+            std::time::Instant::now(),
+        );
+    }
+    store
+}
+
+fn affinity_body(model: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "_vibe_affinity": format!("{}:session_header:{model}", "07".repeat(16)),
+    })
+}
+
+#[tokio::test]
+async fn affinity_promotes_pin_to_chain_front() {
+    let store = affinity_store_with(Some("b/y"));
+    let (r, upstream) = chain_router(&["a/x", "b/y", "c/z"], HashMap::new(), quick_policy());
+    let r = r.with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b", "pinned member serves first");
+    assert_eq!(routed.fell_back_past, 0);
+    let affinity = explain.unwrap().affinity.expect("affinity engaged");
+    assert_eq!(affinity.outcome, AffinityOutcome::Promoted);
+    assert_eq!(affinity.source, AffinitySource::SessionHeader);
+    assert_eq!(affinity.promoted_from_index, Some(1));
+    assert_eq!(store.counters().promoted, 1);
+    // The internal marker never reaches the upstream.
+    let bodies = upstream.seen_bodies.lock();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].get("_vibe_affinity").is_none(), "{}", bodies[0]);
+}
+
+#[tokio::test]
+async fn affinity_miss_records_then_hit() {
+    let store = affinity_store_with(None);
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], HashMap::new(), quick_policy());
+    let r = r.with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Miss
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x"),
+        "first success pins the session"
+    );
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a");
+    let affinity = explain.unwrap().affinity.unwrap();
+    assert_eq!(affinity.outcome, AffinityOutcome::Hit);
+    assert_eq!(affinity.promoted_from_index, None);
+    let counters = store.counters();
+    assert_eq!(
+        (counters.misses, counters.hits, counters.records),
+        (1, 1, 2)
+    );
+}
+
+#[tokio::test]
+async fn affinity_contacted_failure_repins_to_server() {
+    let store = affinity_store_with(Some("b/y"));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(503, err_body("overloaded"))],
+    );
+    let r = router_with(chains, scripts, quick_policy()).with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "failover after the pin failed");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Promoted
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x"),
+        "contacted failure overwrites the pin"
+    );
+}
+
+#[tokio::test]
+async fn affinity_blocked_pin_fails_over_and_keeps_pin() {
+    let store = affinity_store_with(Some("b/y"));
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("b/y", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = health_router(chains, scripts, health).with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "blocked pin fails over immediately");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("b/y"),
+        "merely-blocked pin is kept, not overwritten"
+    );
+    assert_eq!(store.counters().blocked, 1);
+}
+
+#[tokio::test]
+async fn affinity_promotes_only_within_capability_tier() {
+    // a/x capable, b/y + c/z stated tool-incapable; pin c/z.
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(true), None, None));
+    metadata.insert("b/y".to_string(), (Some(false), None, None));
+    metadata.insert("c/z".to_string(), (Some(false), None, None));
+
+    // Capable member serves: the demoted pin never jumps the
+    // tier, reports blocked, and is kept.
+    let store = affinity_store_with(Some("c/z"));
+    let (r, upstream) = chain_router(&["a/x", "b/y", "c/z"], metadata.clone(), quick_policy());
+    let r = r.with_affinity_store(store.clone());
+    let mut body = tools_body();
+    body["_vibe_affinity"] = affinity_body("chain")["_vibe_affinity"].clone();
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "capable tier still serves first");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("c/z")
+    );
+
+    // Capable member fails: the pin, promoted to the front of
+    // the demoted tier, serves before the other demoted member.
+    let store = affinity_store_with(Some("c/z"));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    )
+    .with_affinity_store(store);
+    let mut body = tools_body();
+    body["_vibe_affinity"] = affinity_body("chain")["_vibe_affinity"].clone();
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "c", "pin leads its demoted tier");
+    let affinity = explain.unwrap().affinity.unwrap();
+    assert_eq!(affinity.outcome, AffinityOutcome::Promoted);
+    assert_eq!(affinity.promoted_from_index, Some(2));
+}
+
+#[tokio::test]
+async fn affinity_budget_skipped_pin_is_blocked_and_kept() {
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(false)));
+    metadata.insert("b/y".to_string(), (None, None, Some(true)));
+    let store = affinity_store_with(Some("a/x"));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], metadata, quick_policy());
+    let r = r
+        .with_budget_gate(Arc::new(FixedBudget(true)))
+        .with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b", "only the known-free member may serve");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x"),
+        "budget-skipped pin survives the cap"
+    );
+}
+
+#[tokio::test]
+async fn affinity_wins_over_latency_ordering() {
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert("b/y".to_string(), measured(100, 10));
+    let store = affinity_store_with(Some("a/x"));
+    let r = latency_router(&["a/x", "b/y"], stats, true).with_affinity_store(store);
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "warm cache beats faster cold prefill");
+    let affinity = explain.unwrap().affinity.unwrap();
+    assert_eq!(affinity.outcome, AffinityOutcome::Promoted);
+    assert_eq!(affinity.promoted_from_index, Some(1));
+}
+
+#[tokio::test]
+async fn affinity_exempts_cheap_and_tiered_ladders() {
+    for ladder in ["auto/cheap", "auto/tiered"] {
+        let mut stats = HashMap::new();
+        stats.insert("a/x".to_string(), measured(900, 10));
+        stats.insert("b/y".to_string(), measured(100, 10));
+        let store = affinity_store_with(Some("b/y"));
+        let r = latency_router_named(ladder, &["a/x", "b/y"], stats, true)
+            .with_affinity_store(store.clone());
+        let mut explain = None;
+        let routed = r
+            .route_operation(affinity_body(ladder), AffinityOp::Chat, None, &mut explain)
+            .await
+            .unwrap();
+        assert_eq!(routed.provider, "a", "{ladder}: ladder order stands");
+        assert!(
+            explain.unwrap().affinity.is_none(),
+            "{ladder}: affinity does not engage"
+        );
+        assert_eq!(
+            store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+            Some("b/y"),
+            "{ladder}: pin neither read nor overwritten"
+        );
+        assert_eq!(store.counters().records, 1, "only the seed record");
+    }
+}
+
+#[tokio::test]
+async fn affinity_direct_single_records_without_reorder() {
+    let store = affinity_store_with(None);
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], HashMap::new(), quick_policy());
+    let r = r.with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("a/x"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Miss
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x")
+    );
+    // Same session, direct to the other model: the pin is not
+    // in this (single) chain, so it reads as a miss and the
+    // success re-pins.
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("b/y"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Miss
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("b/y")
+    );
+}
+
+#[tokio::test]
+async fn affinity_judge_retry_turns_it_fully_off() {
+    let store = affinity_store_with(Some("c/z"));
+    let (r, _upstream) = chain_router(&["a/x", "b/y", "c/z"], HashMap::new(), quick_policy());
+    let r = r.with_affinity_store(store.clone());
+    let mut body = affinity_body("chain");
+    body["_vibe_retry"] = serde_json::json!(1);
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b", "judge rotation decides, not the pin");
+    assert!(explain.unwrap().affinity.is_none());
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("c/z"),
+        "retry success does not re-pin"
+    );
+    let counters = store.counters();
+    assert_eq!(
+        (
+            counters.hits,
+            counters.promoted,
+            counters.misses,
+            counters.blocked
+        ),
+        (0, 0, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn affinity_no_record_on_client_error_or_total_failure() {
+    // Client error on the promoted pin: chain stops, pin kept.
+    let store = affinity_store_with(Some("b/y"));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(400, err_body("bad params"))],
+    );
+    let r = router_with(chains, scripts, quick_policy()).with_affinity_store(store.clone());
+    let mut explain = None;
+    let err = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Promoted
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("b/y")
+    );
+
+    // Total failure with no pin: nothing recorded.
+    let store = affinity_store_with(None);
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = router_with(chains, scripts, quick_policy()).with_affinity_store(store.clone());
+    let mut explain = None;
+    assert!(r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .is_err());
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Miss
+    );
+    assert_eq!(store.counters().entries, 0);
+    assert_eq!(store.counters().records, 0);
+}
+
+#[tokio::test]
+async fn affinity_pin_outside_chain_misses_and_repins() {
+    let store = affinity_store_with(Some("d/w"));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], HashMap::new(), quick_policy());
+    let r = r.with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Miss
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("a/x")
+    );
+}
+
+#[tokio::test]
+async fn affinity_garbage_marker_and_side_operation_do_not_engage() {
+    let store = affinity_store_with(Some("b/y"));
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], HashMap::new(), quick_policy());
+    let r = r.with_affinity_store(store.clone());
+    let body = serde_json::json!({
+        "model": "chain", "messages": [], "_vibe_affinity": "garbage",
+    });
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "unparsable marker: declared order");
+    assert!(explain.unwrap().affinity.is_none());
+
+    // Side endpoints never engage affinity (chat only).
+    let mut explain = None;
+    let _ = r
+        .route_operation(
+            affinity_body("chain"),
+            AffinityOp::Embeddings,
+            None,
+            &mut explain,
+        )
+        .await;
+    assert!(explain.unwrap().affinity.is_none());
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("b/y")
+    );
 }

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vibe_router_config::schema::{
-    AuthConfig, ComboConfig, GuardrailsInjectionAction, GuardrailsPiiAction, ModelConfig,
-    ProviderConfig,
+    AuthConfig, ComboConfig, ErrorRule, ErrorRuleMatch, GuardrailsInjectionAction,
+    GuardrailsPiiAction, ModelConfig, ProviderConfig,
 };
 use vibe_router_config::AppConfig;
 use vibe_router_core::RuntimeProfile;
@@ -11347,5 +11347,531 @@ async fn side_binary_content_type_allowlist_and_nosniff() {
         assert_eq!(resp.status(), 200, "{upstream_type}");
         assert_eq!(resp.headers()["content-type"], want, "{upstream_type}");
         assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    }
+}
+
+// ---------------------------------------------------------------- session affinity (wave 33 batch A)
+
+fn set_affinity(cfg: &mut AppConfig, enabled: bool) {
+    cfg.strategy.affinity.enabled = enabled;
+    cfg.router.strategy.affinity.enabled = enabled;
+    // 503 fails over without cooling the member, so it is
+    // fully recovered on the next request and promotion (not
+    // the cooldown skip) is what keeps the session on the
+    // second member.
+    cfg.router.error_rules = vec![ErrorRule {
+        match_: ErrorRuleMatch::Status(503),
+        fallback: true,
+        backoff: false,
+        cooldown_ms: None,
+        failover_without_cooldown: true,
+    }];
+}
+
+fn affinity_payload(content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": content}],
+    })
+}
+
+#[tokio::test]
+async fn affinity_promotes_session_to_last_server_and_reports() {
+    let bad = MockUpstream::sequence(vec![
+        Reply::Json(503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+        Reply::Json(200, OK_BODY.to_string()),
+    ])
+    .await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    set_affinity(&mut cfg, true);
+    cfg.storage.sqlite_path = String::new();
+    cfg.router.storage.sqlite_path = String::new();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // First turn: bad fails, good serves, session pins to good.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-session", "sess-alpha")
+        .json(&affinity_payload("first"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "miss");
+    assert_eq!(resp.headers()["x-vr-affinity"], "miss");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    assert_eq!((bad.request_count(), good.request_count()), (1, 1));
+
+    // Second turn, bad recovered: affinity promotes good
+    // ahead of the declared order.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-session", "sess-alpha")
+        .json(&affinity_payload("second"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "promoted");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    assert_eq!(
+        (bad.request_count(), good.request_count()),
+        (1, 2),
+        "promoted pin served without touching bad"
+    );
+
+    // Explanation carries the disposition, never the identity.
+    let rows = wait_rows(&state, 2).await;
+    let stored = rows[0]
+        .record
+        .route_explanation
+        .as_deref()
+        .expect("explanation stored");
+    assert!(!stored.contains("sess-alpha"), "identity stored: {stored}");
+    let route: serde_json::Value = serde_json::from_str(stored).unwrap();
+    assert_eq!(route["affinity"]["outcome"], "promoted");
+    assert_eq!(route["affinity"]["source"], "session_header");
+    assert_eq!(route["affinity"]["promoted_from_index"], 1);
+
+    // Header `off` overrides the enabled config: declared
+    // order, no affinity header, pin untouched.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-session", "sess-alpha")
+        .header("x-vibe-affinity", "off")
+        .json(&affinity_payload("third"))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "bad/m");
+    let _ = resp.text().await.unwrap();
+
+    // Reload with a smaller capacity: pins survive, capacity
+    // applies live, promotion still works.
+    let mut reloaded = cfg.clone();
+    reloaded.strategy.affinity.max_entries = 16;
+    reloaded.router.strategy.affinity.max_entries = 16;
+    state.swap_config(&reloaded).expect("reload applies");
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["affinity"]["enabled"], true);
+    assert_eq!(status["affinity"]["capacity"], 16);
+    assert_eq!(status["affinity"]["entries"], 1);
+    assert_eq!(status["affinity"]["misses"], 1);
+    assert_eq!(status["affinity"]["promoted"], 1);
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-session", "sess-alpha")
+        .json(&affinity_payload("fourth"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "promoted");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn affinity_header_on_enables_when_config_off_and_invalid_is_400() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = combo_cfg(&mock.url(), &mock.url());
+    assert!(!cfg.strategy.affinity.enabled);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Config off, no header: affinity does not engage.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-session", "sess-beta")
+        .json(&affinity_payload("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+    let _ = resp.text().await.unwrap();
+
+    // Header `on` opts this session in (Caveman precedent).
+    for expected in ["miss", "hit"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-session", "sess-beta")
+            .header("x-vibe-affinity", "on")
+            .json(&affinity_payload("hi"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()["x-vibe-router-affinity"], expected);
+        let _ = resp.text().await.unwrap();
+    }
+
+    // Invalid affinity header: 400, upstream untouched.
+    let before = mock.request_count();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-affinity", "banana")
+        .json(&affinity_payload("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("x-vibe-affinity"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), before);
+
+    // Oversize session id: 400 only when affinity engages;
+    // with it off the same header is inert.
+    let long_session = "s".repeat(129);
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-session", &long_session)
+        .header("x-vibe-affinity", "on")
+        .json(&affinity_payload("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-session", &long_session)
+        .json(&affinity_payload("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "affinity off: long session id is inert");
+    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+    let _ = resp.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn affinity_prefix_and_prompt_cache_key_identities() {
+    let bad = MockUpstream::sequence(vec![
+        Reply::Json(503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+        Reply::Json(200, OK_BODY.to_string()),
+    ])
+    .await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    set_affinity(&mut cfg, true);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let system = "You are a careful coding assistant. ".repeat(40);
+    let turn = |extra: serde_json::Value| {
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": system}),
+            serde_json::json!({"role": "user", "content": "first question"}),
+        ];
+        if !extra.is_null() {
+            messages.push(extra);
+        }
+        serde_json::json!({"model": "resilient", "messages": messages})
+    };
+
+    // No session header, no prompt_cache_key: the stable
+    // prefix identifies the session.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&turn(serde_json::Value::Null))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "miss");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&turn(
+            serde_json::json!({"role": "user", "content": "follow-up"}),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "promoted");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    assert_eq!(bad.request_count(), 1);
+
+    // A short generic prefix does not pin.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&affinity_payload("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+    let _ = resp.text().await.unwrap();
+
+    // prompt_cache_key identities the session without a header.
+    let mut payload = affinity_payload("hi");
+    payload["prompt_cache_key"] = serde_json::json!("pck-gamma");
+    for expected in ["miss", "hit"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()["x-vibe-router-affinity"], expected);
+        let _ = resp.text().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn affinity_skips_combo_cache_get_and_put() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    set_affinity(&mut cfg, true);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = affinity_payload("cache me");
+
+    // Affinity active on a multi-member combo: identical
+    // requests both go upstream (no get, no put).
+    for expected in ["miss", "hit"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-session", "sess-cache")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()["x-vibe-router-affinity"], expected);
+        assert_eq!(resp.headers()["x-vr-cache"], "MISS");
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 2, "combo cache skipped both ways");
+
+    // Affinity off: the same payload caches normally, proving
+    // the affinity requests above stored nothing.
+    for expected_cache in ["MISS", "HIT"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-affinity", "off")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+        assert_eq!(resp.headers()["x-vr-cache"], expected_cache);
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 3);
+}
+
+#[tokio::test]
+async fn affinity_forged_marker_stripped_on_all_surfaces() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_affinity(&mut cfg, true);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let forged = format!("{}:session_header:resilient", "07".repeat(16));
+
+    // Chat: forged marker, no real identity (short prefix):
+    // affinity must not engage and the marker must not leak.
+    let mut payload = affinity_payload("hi");
+    payload["_vibe_affinity"] = serde_json::json!(forged);
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+    let _ = resp.text().await.unwrap();
+    assert!(
+        !mock.request_text(0).await.contains("_vibe_affinity"),
+        "marker leaked upstream"
+    );
+
+    // Anthropic surface.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "_vibe_affinity": forged,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+    let _ = resp.text().await.unwrap();
+    assert!(!mock.request_text(1).await.contains("_vibe_affinity"));
+
+    // Responses surface: the strict translator rejects the
+    // unknown field at ingress (like every `_vibe_*` field
+    // there), so the forged marker never engages and never
+    // reaches an upstream.
+    let before = mock.request_count();
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "input": "hi",
+            "_vibe_affinity": forged,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(resp.headers().get("x-vibe-router-affinity").is_none());
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), before);
+}
+
+#[tokio::test]
+async fn affinity_anthropic_and_responses_surfaces() {
+    let bad = MockUpstream::sequence(vec![
+        Reply::Json(503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+        Reply::Json(200, OK_BODY.to_string()),
+    ])
+    .await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    set_affinity(&mut cfg, true);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Anthropic: session header pins, then promotes.
+    let anthropic = serde_json::json!({
+        "model": "resilient",
+        "max_tokens": 16,
+        "system": "You are helpful.",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-session", "sess-anthropic")
+        .json(&anthropic)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "miss");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-session", "sess-anthropic")
+        .json(&anthropic)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "promoted");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    assert_eq!(bad.request_count(), 1);
+
+    // Invalid affinity header: Anthropic-envelope 400.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-affinity", "banana")
+        .json(&anthropic)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+
+    // Responses: prompt_cache_key identities the session.
+    let responses = serde_json::json!({
+        "model": "resilient",
+        "input": "hi",
+        "prompt_cache_key": "pck-responses",
+    });
+    for expected in ["miss", "hit"] {
+        let resp = c
+            .post(format!("{base}/v1/responses"))
+            .json(&responses)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-vibe-router-affinity"], expected);
+        let _ = resp.text().await.unwrap();
+    }
+    // Invalid affinity header on Responses: 400.
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .header("x-vibe-affinity", "banana")
+        .json(&responses)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn affinity_prefix_identity_on_anthropic_and_responses_surfaces() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_affinity(&mut cfg, true);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let system = "You are a careful coding assistant. ".repeat(40);
+
+    // Anthropic: long system + first user message, no session
+    // header — the translated canonical prefix identities it.
+    let anthropic = serde_json::json!({
+        "model": "resilient",
+        "max_tokens": 16,
+        "system": system,
+        "messages": [{"role": "user", "content": "first question"}],
+    });
+    for expected in ["miss", "hit"] {
+        let resp = c
+            .post(format!("{base}/v1/messages"))
+            .json(&anthropic)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-vibe-router-affinity"], expected);
+        let _ = resp.text().await.unwrap();
+    }
+
+    // Responses: long instructions + first input message.
+    // The canonical prefix is the same session as the
+    // Anthropic requests above, so it hits immediately —
+    // prefix identity is surface-independent.
+    let responses = serde_json::json!({
+        "model": "resilient",
+        "instructions": system,
+        "input": "first question",
+    });
+    for expected in ["hit", "hit"] {
+        let resp = c
+            .post(format!("{base}/v1/responses"))
+            .json(&responses)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-vibe-router-affinity"], expected);
+        let _ = resp.text().await.unwrap();
     }
 }

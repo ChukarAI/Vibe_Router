@@ -25,6 +25,7 @@ use vibe_router_core::{
 };
 use vibe_router_health::{HealthView, Usability};
 
+use crate::affinity::{AffinityExplanation, AffinityOutcome, AffinitySource, AffinityStore};
 use crate::budget::{BudgetGate, NoBudget};
 use crate::policy::Policy;
 
@@ -190,6 +191,12 @@ pub struct RouteExplanation {
     /// Chronological attempt entries, capped at
     /// [`MAX_EXPLAINED_ATTEMPTS`].
     pub attempts: Vec<AttemptExplanation>,
+    /// Cache-aware session affinity disposition, when affinity
+    /// was active for this request (chat surface, identity
+    /// present, not a judge retry, not a cost-ladder combo).
+    /// Codes and a count only — never the session identity or
+    /// its hash. `None` when affinity did not engage.
+    pub affinity: Option<AffinityExplanation>,
     /// Entries were dropped at the cap; counts stay exact.
     pub truncated: bool,
 }
@@ -203,6 +210,7 @@ impl RouteExplanation {
             fell_back_past: None,
             failovers: 0,
             attempts: Vec::new(),
+            affinity: None,
             truncated: false,
         }
     }
@@ -413,6 +421,110 @@ fn retry_ordinal(body: &serde_json::Value) -> usize {
     }
 }
 
+/// One request's affinity state, resolved at route entry and
+/// finalized at whichever exit the route takes. The prior pin
+/// is looked up once, before the capability/budget/latency
+/// ordering; promotion is applied after those gates (affinity
+/// never overrides capability or budget, and wins over
+/// latency ordering — a warm prompt cache is worth more than
+/// a faster cold prefill).
+struct AffinityPlan {
+    key: [u8; 16],
+    source: AffinitySource,
+    /// Pinned model from a previous request of this session.
+    prior: Option<String>,
+    /// The prior pin was in the resolved chain before any
+    /// gate removed anyone.
+    prior_in_chain: bool,
+    /// The prior pin could not be honoured: budget-skipped,
+    /// capability-demoted behind capable candidates, cooling
+    /// down / rate limited, or locally blocked (all keys
+    /// cooling). A merely-blocked pin is kept, not
+    /// overwritten, when another candidate serves.
+    prior_blocked: bool,
+    /// The prior pin was contacted and failed this request.
+    /// That overwrites the pin with whoever served: the
+    /// session's cache home is demonstrably not serving.
+    prior_contacted_failed: bool,
+    /// Pre-promotion position, when promotion moved the pin.
+    moved_from: Option<usize>,
+}
+
+impl AffinityPlan {
+    fn outcome(&self, served: Option<&str>) -> AffinityOutcome {
+        match &self.prior {
+            None => AffinityOutcome::Miss,
+            Some(prior) if served == Some(prior.as_str()) => {
+                if self.moved_from.is_some() {
+                    AffinityOutcome::Promoted
+                } else {
+                    AffinityOutcome::Hit
+                }
+            }
+            // The pin names a model no longer in this chain
+            // (combo edited, direct request for another
+            // model): no usable pin, like a miss.
+            Some(_) if !self.prior_in_chain => AffinityOutcome::Miss,
+            Some(_) if self.prior_blocked && !self.prior_contacted_failed => {
+                AffinityOutcome::Blocked
+            }
+            // The pin was contacted and failed, or stood
+            // promoted but the walk ended before it: affinity
+            // acted, and the served-model header / attempt
+            // trail say what happened next.
+            Some(_) => {
+                if self.moved_from.is_some() {
+                    AffinityOutcome::Promoted
+                } else {
+                    AffinityOutcome::Hit
+                }
+            }
+        }
+    }
+
+    /// Whether a success by `served` (re)writes the pin:
+    /// first record, the pin itself serving (refresh), a pin
+    /// no longer in the chain, or a pin contacted and failed.
+    /// Never when the pin was merely blocked — the session
+    /// returns to it once it can serve again.
+    fn should_record(&self, served: &str) -> bool {
+        match &self.prior {
+            None => true,
+            Some(prior) if prior == served => true,
+            Some(_) if !self.prior_in_chain => true,
+            Some(_) => self.prior_contacted_failed,
+        }
+    }
+}
+
+/// Parse the internal `_vibe_affinity` transport marker:
+/// `"<hex32>:<source>:<tier>"` — the truncated session-key
+/// hash, the identity source code (the explanation reports
+/// it, and the driver sees nothing else of the request's
+/// identity), and the effective model/combo the pin is
+/// scoped to (which may itself contain colons, hence the
+/// bounded split). Set only by the server after fingerprint
+/// derivation; client-supplied fields are stripped at
+/// ingress on every surface, and anything unparsable here
+/// simply means affinity does not engage. The marker is
+/// stripped from the upstream body in `attempt`, like
+/// `_vibe_retry`, and is never logged.
+fn affinity_marker(body: &serde_json::Value) -> Option<([u8; 16], AffinitySource)> {
+    let raw = body.get("_vibe_affinity")?.as_str()?;
+    let mut parts = raw.splitn(3, ':');
+    let hex = parts.next()?;
+    let source = AffinitySource::parse(parts.next()?)?;
+    let tier = parts.next()?;
+    if tier.is_empty() || hex.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 16];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some((key, source))
+}
+
 /// RAII owner of one attempt's RPM booking(s) and canary claim.
 ///
 /// The initial reserve books one slot before the attempt runs.
@@ -511,6 +623,10 @@ where
     upstream: Arc<U>,
     policy: Policy,
     budget: Arc<dyn BudgetGate>,
+    /// Session-affinity pins, shared across router
+    /// generations by the server. `None` = affinity never
+    /// engages (no store wired).
+    affinity: Option<Arc<AffinityStore>>,
 }
 
 impl<R, H, C, U> Router<R, H, C, U>
@@ -534,6 +650,7 @@ where
             upstream,
             policy,
             budget: Arc::new(NoBudget),
+            affinity: None,
         }
     }
 
@@ -541,6 +658,15 @@ where
     /// one, routing is unrestricted — the pre-budget behaviour.
     pub fn with_budget_gate(mut self, budget: Arc<dyn BudgetGate>) -> Self {
         self.budget = budget;
+        self
+    }
+
+    /// Wire the session-affinity store (server-owned, shared
+    /// across config reloads). Without one, the internal
+    /// affinity marker is ignored and routing is exactly the
+    /// pre-affinity behaviour.
+    pub fn with_affinity_store(mut self, store: Arc<AffinityStore>) -> Self {
+        self.affinity = Some(store);
         self
     }
 
@@ -594,6 +720,28 @@ where
     /// statuses, and counts only — never a detail string, URL,
     /// or credential.
     pub async fn route_operation(
+        &self,
+        body: serde_json::Value,
+        operation: UpstreamOperation,
+        multipart: Option<Vec<MultipartPart>>,
+        explain: &mut Option<RouteExplanation>,
+    ) -> RouterResult<Routed> {
+        let result = self
+            .route_operation_inner(body, operation, multipart, explain)
+            .await;
+        // One aggregate counter per affinity-active request,
+        // booked from the finalized explanation so every exit
+        // path (success, client error, terminal failure,
+        // budget gate) counts exactly once.
+        if let (Some(store), Some(e)) = (&self.affinity, explain.as_ref()) {
+            if let Some(affinity) = e.affinity {
+                store.note_outcome(affinity.outcome);
+            }
+        }
+        result
+    }
+
+    async fn route_operation_inner(
         &self,
         body: serde_json::Value,
         operation: UpstreamOperation,
@@ -674,6 +822,66 @@ where
         // not depend on every registry remembering to.
         for (i, cand) in candidates.iter_mut().enumerate() {
             cand.index = i;
+        }
+        // Cache-aware session affinity: resolve the pin now
+        // (before any gate removes anyone, so "in the chain
+        // but budget-skipped" stays distinguishable from "no
+        // longer in the chain"), promote it later — after the
+        // capability filter, the budget gate, and latency
+        // ordering, before the judge-retry rotation. Chat
+        // only; a judge retry turns affinity fully off (the
+        // judge asked for a *different* candidate); the cost
+        // ladders `auto/cheap` / `auto/tiered` are exempt,
+        // exactly as for latency ordering — a warm cache must
+        // not spend past a cheaper tier. The server does not
+        // inject the marker for exempt/retry requests either;
+        // this is the driver-side guarantee.
+        let ordinal = retry_ordinal(&body);
+        let mut affinity: Option<AffinityPlan> = None;
+        if operation == UpstreamOperation::Chat && ordinal == 0 {
+            if let (Some(store), Some((key, source))) = (&self.affinity, affinity_marker(&body)) {
+                let exempt = candidates
+                    .iter()
+                    .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
+                if !exempt {
+                    let prior = store.lookup(&key, Instant::now());
+                    let prior_in_chain = prior
+                        .as_ref()
+                        .is_some_and(|pin| candidates.iter().any(|c| &c.model == pin));
+                    affinity = Some(AffinityPlan {
+                        key,
+                        source,
+                        prior,
+                        prior_in_chain,
+                        prior_blocked: false,
+                        prior_contacted_failed: false,
+                        moved_from: None,
+                    });
+                    if let Some(e) = explain.as_mut() {
+                        // Provisional; every exit after this
+                        // point finalizes the outcome.
+                        e.affinity = Some(AffinityExplanation {
+                            outcome: AffinityOutcome::Miss,
+                            source,
+                            promoted_from_index: None,
+                        });
+                    }
+                }
+            }
+        }
+        // Finalize the explanation's affinity outcome from
+        // the plan at an exit (`$served`: the serving model,
+        // or `None` when nothing served).
+        macro_rules! affinity_finalize {
+            ($served:expr) => {
+                if let (Some(plan), Some(e)) = (&affinity, explain.as_mut()) {
+                    e.affinity = Some(AffinityExplanation {
+                        outcome: plan.outcome($served),
+                        source: plan.source,
+                        promoted_from_index: plan.moved_from,
+                    });
+                }
+            };
         }
         // Side-endpoint capability gate (see `route_operation`):
         // keep only candidates whose declaration states the
@@ -762,6 +970,19 @@ where
             for cand in &skipped {
                 explain_push!(explain_entry(cand, AttemptOutcomeCode::SkippedBudget));
             }
+            // A budget-skipped pin is merely blocked: the
+            // session keeps it and returns once the budget
+            // resets, instead of re-pinning to whichever free
+            // candidate served under the cap.
+            if let Some(plan) = &mut affinity {
+                if plan
+                    .prior
+                    .as_ref()
+                    .is_some_and(|pin| skipped.iter().any(|c| &c.model == pin))
+                {
+                    plan.prior_blocked = true;
+                }
+            }
             if free.is_empty() {
                 // Failover transitions over the distinct
                 // candidates passed over before this terminal
@@ -775,6 +996,7 @@ where
                 if let Some(e) = explain.as_mut() {
                     e.failovers = passed.len().saturating_sub(1);
                 }
+                affinity_finalize!(None);
                 return Err(RouterError::BudgetExceeded {
                     requested,
                     detail: "daily spend cap reached and no known-free candidate can serve \
@@ -837,10 +1059,52 @@ where
             }
         }
 
+        // Affinity promotion: move the pinned candidate to
+        // the front of its capability tier. After the budget
+        // gate (a budget-skipped pin is already gone and
+        // merely blocked) and after latency ordering (a warm
+        // prompt cache beats a faster cold prefill — latency
+        // ordering still decides the order *behind* the pin),
+        // before the judge-retry rotation (which disables
+        // affinity entirely, so the two never compose). A pin
+        // demoted by the capability filter promotes only
+        // within the demoted tier: affinity never puts a
+        // stated-incapable candidate ahead of a capable one.
+        // A direct single-candidate request records the pin
+        // without reordering anything.
+        if let Some(plan) = &mut affinity {
+            if let Some(pin) = &plan.prior {
+                if let Some(pos) = candidates.iter().position(|c| &c.model == pin) {
+                    let incapable = |c: &Candidate| {
+                        (needs_tools && c.supports_tools == Some(false))
+                            || (has_image && c.supports_vision == Some(false))
+                    };
+                    // Tiers are contiguous here: the capability
+                    // partition (and latency ordering within
+                    // tiers) keeps capable before demoted, and
+                    // the budget gate only removes. A first
+                    // demoted index of 0 means every candidate
+                    // is stated-incapable (the safety valve kept
+                    // the original list): one tier, no block.
+                    let tier_start = match candidates.iter().position(&incapable) {
+                        Some(first_demoted) if first_demoted > 0 && pos >= first_demoted => {
+                            plan.prior_blocked = true;
+                            first_demoted
+                        }
+                        _ => 0,
+                    };
+                    if pos > tier_start {
+                        let pinned = candidates.remove(pos);
+                        candidates.insert(tier_start, pinned);
+                        plan.moved_from = Some(pos);
+                    }
+                }
+            }
+        }
+
         // Vibe-Link Judge Retry: rotate by the retry ordinal so
         // successive judge retries advance through the chain
         // (1 = second candidate, 2 = third, wrapping).
-        let ordinal = retry_ordinal(&body);
         if ordinal > 0 && candidates.len() > 1 {
             let shift = ordinal % candidates.len();
             candidates.rotate_left(shift);
@@ -1046,6 +1310,11 @@ where
                         let mut entry = explain_entry(cand, AttemptOutcomeCode::BlockedCooldown);
                         entry.blocked_for_ms = Some(ms_until(t));
                         explain_push!(entry);
+                        if let Some(plan) = &mut affinity {
+                            if plan.prior.as_deref() == Some(cand.model.as_str()) {
+                                plan.prior_blocked = true;
+                            }
+                        }
                         continue;
                     }
                     Usability::RateLimited(t) => {
@@ -1055,6 +1324,11 @@ where
                         let mut entry = explain_entry(cand, AttemptOutcomeCode::BlockedRateLimited);
                         entry.blocked_for_ms = Some(ms_until(t));
                         explain_push!(entry);
+                        if let Some(plan) = &mut affinity {
+                            if plan.prior.as_deref() == Some(cand.model.as_str()) {
+                                plan.prior_blocked = true;
+                            }
+                        }
                         continue;
                     }
                 }
@@ -1098,6 +1372,22 @@ where
                             e.fell_back_past = Some(routed.fell_back_past);
                             e.failovers = routed.fell_back_past;
                         }
+                        affinity_finalize!(Some(cand.model.as_str()));
+                        // Record the pin on success only (a
+                        // stream that opened counts: the
+                        // provider is serving this session's
+                        // prefix). A merely-blocked prior pin
+                        // is kept — see `should_record`.
+                        if let (Some(store), Some(plan)) = (&self.affinity, &affinity) {
+                            if plan.should_record(&cand.model) {
+                                store.record(
+                                    plan.key,
+                                    &cand.model,
+                                    self.policy.affinity_ttl,
+                                    Instant::now(),
+                                );
+                            }
+                        }
                         return Ok(routed);
                     }
                     // A client error stops the chain: the next provider would
@@ -1114,10 +1404,28 @@ where
                         if let Some(e) = explain.as_mut() {
                             e.failovers = passed.len().saturating_sub(1);
                         }
+                        if let Some(plan) = &mut affinity {
+                            if plan.prior.as_deref() == Some(cand.model.as_str()) {
+                                plan.prior_contacted_failed = true;
+                            }
+                        }
+                        affinity_finalize!(None);
                         return Err(f.err);
                     }
                     Err(f) => {
                         explain_push!((*f.explanation).clone());
+                        if let Some(plan) = &mut affinity {
+                            if plan.prior.as_deref() == Some(cand.model.as_str()) {
+                                if f.contacted {
+                                    plan.prior_contacted_failed = true;
+                                } else if f.blocked_until.is_some() {
+                                    // Locally blocked (all keys
+                                    // cooling): merely blocked,
+                                    // like a health cooldown.
+                                    plan.prior_blocked = true;
+                                }
+                            }
+                        }
                         contacted_any = contacted_any || f.contacted;
                         contacted_ever = contacted_ever || f.contacted;
                         if let Some(until) = f.blocked_until {
@@ -1224,6 +1532,12 @@ where
             break;
         }
 
+        // Nothing served: finalize the affinity outcome
+        // (blocked when the pin was merely blocked, miss with
+        // no usable pin, hit/promoted when the pin was
+        // contacted and failed). No pin is recorded on total
+        // failure.
+        affinity_finalize!(None);
         // Terminal failover transitions over the distinct
         // candidates passed over (failed / blocked / demoted /
         // budget-skipped), minus the terminal one. Exact even
@@ -1454,6 +1768,7 @@ where
             .unwrap_or(false);
         if let Some(obj) = upstream_body.as_object_mut() {
             obj.remove("_vibe_retry");
+            obj.remove("_vibe_affinity");
             obj.remove("_vibe_anthropic_beta");
             obj.remove("_vibe_require_anthropic_format");
         }
