@@ -52,6 +52,11 @@ such change is called out below.
   `models[]` request skips the prompt cache when a fallback
   entry is a generated auto-combo or a latency-ordered combo
   chain, whose member order the cache key cannot see.
+  Numbers (wave 49, batches A–C): binary 12,965,592 bytes,
+  1775 tests (1774 pass / 1 sandbox UDP fail), 49 waves,
+  sampler 1662 live samples (mean RSS 13.81 MiB, median
+  13.50 MiB, assignment 200 on 1662/1662), live catalog
+  56 entries / tier 18 / latency 39.
 
 - **Wave 48 audit fixes** (batch A). `provider.sort` /
   `provider.require_parameters` are now stripped with every
