@@ -127,6 +127,16 @@ const I18N_EN = {
   cache_hit_rate: "Cache Hit Rate",
   cached_count: "Cached Prompts & Streams",
   memory_used: "Memory Used",
+  guardrails_card: "Guardrails (PII & Injection)",
+  guardrails_on: "On",
+  guardrails_off: "Off",
+  guardrails_actions: "PII action: {pii} · Injection action: {injection}",
+  guardrails_scanned: "Requests Scanned",
+  guardrails_with_matches: "With Matches",
+  guardrails_blocked: "Blocked Locally",
+  guardrails_redacted: "Redacted Matches",
+  guardrails_kinds: "email {email} · phone {phone} · card {card} · api key {api} · iban {iban} · injection {injection}",
+  guardrails_hint: "Optional scanning of outbound request text. Off unless [guardrails] is enabled in the config or a request sends x-vibe-guardrails: on. Counts and kinds only — a matched value is never shown or logged.",
   quota_health_title: "Provider Quota & Health",
   quota_basis: "Quota shows the lowest remaining reported by any model of the provider — reported figures are never summed across models or keys, and no headers seen means unknown, not zero. Measured success is trailing-24h recorded outcomes; the configured RPM is the router’s own cap, separate from provider quota.",
   roles_preview_title: "Active Orchestration Roles",
@@ -496,6 +506,16 @@ const I18N_FA = {
   cache_hit_rate: "نرخ برخورد کش",
   cached_count: "پرامپت و استریم کش‌شده",
   memory_used: "حافظه مصرفی",
+  guardrails_card: "گاردریل (داده حساس و تزریق پرامپت)",
+  guardrails_on: "روشن",
+  guardrails_off: "خاموش",
+  guardrails_actions: "عمل داده حساس: {pii} · عمل تزریق: {injection}",
+  guardrails_scanned: "درخواست‌های اسکن‌شده",
+  guardrails_with_matches: "دارای مورد پیدا‌شده",
+  guardrails_blocked: "مسدودشده در خود روتر",
+  guardrails_redacted: "موردهای پنهان‌شده",
+  guardrails_kinds: "ایمیل {email} · تلفن {phone} · کارت {card} · کلید API {api} · IBAN {iban} · تزریق {injection}",
+  guardrails_hint: "اسکن اختیاری متن درخواست‌های خروجی. خاموش است مگر اینکه [guardrails] در تنظیمات فعال شود یا درخواست هدر x-vibe-guardrails: on بفرستد. فقط شمارش و نوع نشان داده می‌شود — مقدار پیدا‌شده هرگز نشان داده یا ثبت نمی‌شود.",
   quota_health_title: "سهمیه و سلامت ارائه‌دهنده‌ها",
   quota_basis: "سهمیه، کمترین مقدار باقی‌مانده‌ای است که هر یک از مدل‌های ارائه‌دهنده گزارش کرده — ارقام گزارش‌شده هرگز بین مدل‌ها یا کلیدها با هم جمع نمی‌شوند و نبودن هدر یعنی نامعلوم، نه صفر. موفقیت اندازه‌گیری‌شده بر اساس نتایج ثبت‌شده ۲۴ ساعت گذشته است؛ RPM تنظیم‌شده سقف خود روتر است و از سهمیه ارائه‌دهنده جداست.",
   roles_preview_title: "نقش‌های فعال ارکستراسیون",
@@ -1234,6 +1254,32 @@ async function loadStatus() {
       cacheBadge.className = `badge ${cacheHits > cacheMisses ? "ok" : ""}`;
     }
 
+    // Guardrails card: config toggle state (on/off badge),
+    // the configured actions, and cumulative counters since
+    // start. Counts and kinds only — the server never sends
+    // a matched value, so none can render here.
+    const guardrails = statusData.guardrails || {};
+    const guardrailsCounters = guardrails.counters || {};
+    const guardrailsBadge = $("guardrails-badge");
+    guardrailsBadge.textContent = guardrails.enabled ? t("guardrails_on") : t("guardrails_off");
+    guardrailsBadge.className = `badge ${guardrails.enabled ? "ok" : ""}`;
+    $("guardrails-actions").textContent = t("guardrails_actions", {
+      pii: guardrails.pii_action || "warn",
+      injection: guardrails.injection_action || "warn",
+    });
+    $("stat-guardrails-scanned").textContent = fmtTokens(guardrailsCounters.requests_scanned || 0);
+    $("stat-guardrails-matches").textContent = fmtTokens(guardrailsCounters.requests_with_matches || 0);
+    $("stat-guardrails-blocked").textContent = fmtTokens(guardrailsCounters.blocked_requests || 0);
+    $("stat-guardrails-redacted").textContent = fmtTokens(guardrailsCounters.redacted_total || 0);
+    $("guardrails-kinds").textContent = t("guardrails_kinds", {
+      email: guardrailsCounters.email || 0,
+      phone: guardrailsCounters.phone || 0,
+      card: guardrailsCounters.credit_card || 0,
+      api: guardrailsCounters.api_key || 0,
+      iban: guardrailsCounters.iban || 0,
+      injection: guardrailsCounters.injection || 0,
+    });
+
     // Quota/health cards + daily-budget strip. Countdowns and
     // ages are server-computed durations anchored at fetch
     // time (see fmtCountdown), refreshed by this 5s poll.
@@ -1261,13 +1307,16 @@ async function loadStatus() {
       "stat-tokens-reported-total", "stat-estimated-rows",
       "stat-total-spend", "stat-avg-latency", "stat-percentiles",
       "stat-cache-rate", "stat-cache-count", "stat-cache-mem",
+      "stat-guardrails-scanned", "stat-guardrails-matches",
+      "stat-guardrails-blocked", "stat-guardrails-redacted",
+      "guardrails-actions", "guardrails-kinds",
     ]) {
       const node = $(id);
       if (node) node.textContent = t("unavailable");
     }
     // The badges fed by this fetch must not keep their last
     // (possibly green) verdict standing as if it were current.
-    for (const id of ["token-ratio-badge", "cache-badge"]) {
+    for (const id of ["token-ratio-badge", "cache-badge", "guardrails-badge"]) {
       const node = $(id);
       if (node) {
         node.textContent = t("unavailable_stale");

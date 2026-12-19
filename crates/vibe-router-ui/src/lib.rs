@@ -265,6 +265,13 @@ mod tests {
         assert!(html.contains("id=\"version\""));
         assert!(html.contains("https://github.com/ChukarAI/Vibe_Router"));
         assert!(html.contains("id=\"stat-tokens-cache-read\""));
+        // Wave 30 batch 3: guardrails status card (toggle
+        // badge + cumulative counters, counts/kinds only).
+        assert!(html.contains("data-i18n=\"guardrails_card\">Guardrails (PII &amp; Injection)"));
+        assert!(html.contains("id=\"guardrails-badge\""));
+        assert!(html.contains("id=\"stat-guardrails-scanned\""));
+        assert!(html.contains("id=\"stat-guardrails-blocked\""));
+        assert!(html.contains("id=\"guardrails-kinds\""));
         assert!(html.contains("id=\"stat-tokens-cache-creation\""));
         // Wave 24 dashboard contracts.
         // #1: proxy save derives the id from host/port/path only

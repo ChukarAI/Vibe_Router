@@ -301,6 +301,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - **Codex (`/v1/responses`)**: OpenAI Responses API adapter (JSON + SSE streaming with `sequence_number` events, function and custom tools — Codex's `apply_patch` included) translated onto the same canonical routing as chat. Server-side state is not stored: `previous_response_id` / `conversation` / `prompt` / `background: true` / `item_reference` and built-in server tools (`web_search`, …) answer a loud `400` with `param` instead of silently degrading; `store` echoes `false`. Run `vibe-router env codex` for the `config.toml` provider block.
   - **Tool Connection Snippets**: `vibe-router env <tool>` (`claude-code`, `codex`, `cursor`, `cline`, `opencode`, `openai`) and the dashboard Connect tab (`GET /api/connect`, admin-guarded) render the same server-side snippet for your endpoint, key reference, and first combo/model. Keys are referenced by `$ENV_NAME` or placeholder — a literal configured key (and never the admin key) is never printed. Codex's snippet points `wire_api = "responses"` at the Router's `/v1/responses` endpoint.
   - **RTK Tool-Result Compression (opt-in)**: `[rtk] enabled = true` shrinks oversized tool results (over `min_bytes`, default 16384, and at least 50 lines) on every surface before the cache key: consecutive duplicate-line runs (≥4) collapse behind an exact-count marker, then the middle is omitted behind a marker stating exactly how many bytes/lines were dropped, keeping whole head/tail lines (`head_bytes`/`tail_bytes`, default 6144 each). Only `tool`/`function` text is touched; `cache_control`-bearing and already-marked results skip, and with `keep_latest` (default) the newest results after the last assistant message stay whole. A per-request `x-vibe-rtk: off|on` header overrides the config either way (invalid = 400); responses that saved bytes carry `x-vibe-router-rtk-saved-bytes` (alias `x-vr-rtk-saved-bytes`) on success, stream, and cache hit; `GET /api/status` reports the `[rtk]` config plus cumulative exact `saved_bytes_total`; hot reload applies live. Savings are exact bytes only — no token or dollar figure is derived.
+  - **Guardrails (opt-in)**: `[guardrails] enabled = true` scans outbound request text on every surface (after Caveman/RTK, before the cache key) for PII/secret patterns — email, phone, Luhn-valid card-like numbers, well-known API-key prefixes (`sk-…`, `ghp_…`, `AKIA…`), mod-97 IBANs — and conservative prompt-injection override phrases in user/tool text (quoted or discussed phrases do not match). `pii_action = "warn"` (default; report only) `| "redact"` (replace with `[REDACTED:<kind>]`; the redacted form is cached and sent) `| "block"` (local 400, no upstream contact); `injection_action = "warn"` (default) `| "block"`. A per-request `x-vibe-guardrails: off|on` header overrides the config either way (invalid = 400); scanned responses carry `x-vibe-guardrails-action` / `-matches` / `-kinds` (plus `x-vr-` aliases) — counts and kinds only, a matched value is never logged or reported; `GET /api/status` and the dashboard report the config plus cumulative counters; hot reload applies live.
   - **Caveman Mode (opt-in)**: `[caveman] enabled = true` with `level = "light" | "medium" | "full"` appends a terse-style directive to the system prompt on every surface (before the cache key, so caveman and plain answers never share a cache entry); a per-request `x-vibe-caveman: off|light|medium|full` header overrides the config either way, and an invalid value is a 400. Applied responses carry `x-vibe-router-caveman: <level>` (plus `x-vr-caveman` alias) on success, stream, and cache hit; `GET /api/status` reports `caveman.{enabled,level}`; hot reload applies live. The directive keeps code, JSON, tool arguments, errors, and numbers exact — and no token-savings figure is claimed anywhere: compliance is the model's behaviour, not a measured Router property.
 - **Native `Vibe-Link` Synergy Protocol (with Vibe Assembly)**:
   - Telemetry response headers: `X-Vibe-Router-Cost-Micros`, `X-Vibe-Router-Latency-Ms`, `X-Vibe-Router-Cache`, and `X-Vibe-Router-Provider`, each also sent under a short alias (`x-vr-cost-micros`, `x-vr-latency-ms`, `x-vr-cache`, `x-vr-provider`) with the same value.
@@ -572,6 +573,81 @@ Declare a flat-subscription provider for `auto/tiered` with
 `POST /api/providers`); it is an operator declaration only, never
 inferred, and changes nothing else — stated prices still price
 recorded usage and the daily budget.
+
+---
+
+## Guardrails
+
+Opt-in PII/secret and prompt-injection scanning of outbound
+request text. Enable in config (hot-reloadable) or per
+request:
+
+```toml
+[guardrails]
+enabled = true
+scan_pii = true
+pii_action = "warn"        # warn | redact | block
+scan_injection = true
+injection_action = "warn"  # warn | block
+```
+
+```bash
+curl http://localhost:20128/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'x-vibe-guardrails: on' \
+  -d '{"model":"smart-fallback","messages":[{"role":"user","content":"..."}]}'
+```
+
+Every surface (OpenAI chat, Anthropic messages, Responses)
+scans the canonical request text — message content, text
+parts, and tool-call arguments — after Caveman/RTK and before
+the cache key, so what is scanned is exactly what would go
+upstream and, under `redact`, the redacted form is what is
+cached. Tool definitions, structural fields (ids, names,
+signatures, media payloads), and router-internal fields are
+not scanned; redactions dual-write verbatim Anthropic blocks
+so an Anthropic upstream cannot replay the original.
+
+PII/secret patterns are hand-rolled and conservative: email
+(placeholder locals and example domains never match), phone
+(international `+…`, formatted NANP, trunk-`0` grouped, `09…`
+mobiles — a bare digit run is an id, not a phone),
+credit-card-like (known issuer prefix/length **and** Luhn;
+published test PANs never match), API-key-like (well-known
+prefixes only: `sk-…`, `sk-ant-…`, `ghp_…`, `AKIA…`, `AIza…`,
+`xoxb-…`, `glpat-…`, Stripe `sk_live_…`/`whsec_…`,
+private-key headers; placeholder tails never match), and
+IBAN-like (known country, exact length, mod-97; uppercase
+only). Prompt-injection heuristics are a short list of
+well-known override phrases (`ignore previous instructions`,
+`reveal your system prompt`, …) matched only in user/tool
+text — system/developer text is the operator's own and
+assistant text is model history — and a phrase inside quotes,
+backticks, a fenced code block, or meta context (a detector,
+an example, a blocklist pattern) is discussion about
+injection, not an attempt, and does not match. It is a
+heuristic, not a security boundary: paraphrase evades it.
+
+Actions: PII `warn` reports and lets the request proceed
+unchanged; `redact` replaces each match with
+`[REDACTED:<kind>]`; `block` refuses locally with a 400
+naming counts/kinds only — no upstream contact, nothing
+cached, no usage row. Injection is `warn` or `block` (never
+redact: a mangled instruction is not a safe one).
+`x-vibe-guardrails: off` disables scanning for one request
+even when the config enables it; an invalid value is a 400
+on every surface. Scanned responses — success, stream, cache
+hit, routed error, and blocked alike — carry
+`x-vibe-guardrails-action: none|warn|redact|block`,
+`x-vibe-guardrails-matches: <count>`, and
+`x-vibe-guardrails-kinds: email=1,api_key=2` (or `none`),
+each with an `x-vr-` alias; a clean scan reports `0`/`none`
+so scanned-clean never reads as unscanned. `GET /api/status`
+reports the `[guardrails]` config plus cumulative counters
+since start, and the dashboard Status page shows the same
+toggle state and counters (Persian/English). Counts and
+kinds are the only output anywhere: a matched value is never
+logged, headed, counted by value, or shown.
 
 ---
 

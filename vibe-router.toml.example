@@ -209,6 +209,32 @@ tail_bytes = 6144
 dedupe_repeated_lines = true
 keep_latest = true
 
+
+[guardrails]
+# Opt-in scanning of outbound request text on every surface
+# (OpenAI chat, Anthropic messages, Responses), after Caveman/
+# RTK and before the cache key. Default off. PII/secret patterns:
+# email, phone, Luhn-valid card-like numbers, well-known
+# API-key prefixes (sk-..., ghp_..., AKIA...), mod-97 IBANs.
+# Prompt-injection heuristics: conservative override phrases
+# ("ignore previous instructions", ...) in user/tool text only;
+# quoted or discussed phrases do not match. Actions:
+# pii_action = warn (report only, default) | redact (replace
+# with [REDACTED:<kind>]; the redacted form is cached and sent)
+# | block (local 400, no upstream contact). injection_action =
+# warn (default) | block. A per-request `x-vibe-guardrails:
+# off|on` header overrides this section either way (invalid =
+# 400). Scanned responses carry x-vibe-guardrails-action /
+# -matches / -kinds (counts and kinds only, plus x-vr- aliases);
+# a matched value is never logged or reported. GET /api/status
+# reports the config plus cumulative counters; the dashboard
+# Status page shows the same. Hot-reload applies live.
+enabled = false
+scan_pii = true
+pii_action = "warn"
+scan_injection = true
+injection_action = "warn"
+
 [limits]
 # Daily spend cap in micro-dollars (1000000 = $1), UTC day, from recorded
 # usage. Once reached, routing restricts to known-free models; with none

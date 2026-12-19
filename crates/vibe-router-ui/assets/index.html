@@ -139,6 +139,34 @@
       </div>
     </div>
 
+    <div class="token-counter-card guardrails-card">
+      <div class="token-counter-header">
+        <span class="label-accent" data-i18n="guardrails_card">Guardrails (PII &amp; Injection)</span>
+        <span class="badge" id="guardrails-badge" data-i18n="loading">loading…</span>
+      </div>
+      <p class="font-xs muted" id="guardrails-actions">—</p>
+      <div class="cards">
+        <div class="card">
+          <span class="label" data-i18n="guardrails_scanned">Requests Scanned</span>
+          <span id="stat-guardrails-scanned" class="value">—</span>
+        </div>
+        <div class="card">
+          <span class="label" data-i18n="guardrails_with_matches">With Matches</span>
+          <span id="stat-guardrails-matches" class="value">—</span>
+        </div>
+        <div class="card">
+          <span class="label" data-i18n="guardrails_blocked">Blocked Locally</span>
+          <span id="stat-guardrails-blocked" class="value">—</span>
+        </div>
+        <div class="card">
+          <span class="label" data-i18n="guardrails_redacted">Redacted Matches</span>
+          <span id="stat-guardrails-redacted" class="value">—</span>
+        </div>
+      </div>
+      <p class="font-xs muted" id="guardrails-kinds">—</p>
+      <p class="font-xs muted" data-i18n="guardrails_hint">Optional scanning of outbound request text. Off unless [guardrails] is enabled in the config or a request sends x-vibe-guardrails: on. Counts and kinds only — a matched value is never shown or logged.</p>
+    </div>
+
     <div class="section-head" style="margin-top: 28px;">
       <h2 data-i18n="quota_health_title">Provider Quota &amp; Health</h2>
       <span class="badge" id="quota-note" data-i18n="loading">loading…</span>

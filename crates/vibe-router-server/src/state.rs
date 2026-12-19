@@ -24,7 +24,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::{Mutex, RwLock};
 use vibe_router_config::connect::KeyRef;
 use vibe_router_config::{
-    AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier, ProviderBilling, RtkConfig,
+    AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier, GuardrailsConfig, ProviderBilling,
+    RtkConfig,
 };
 use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
 use vibe_router_health::HealthState;
@@ -106,6 +107,14 @@ pub struct AppState {
     /// process start (canonical text; verbatim dual-write not
     /// double-counted). Bytes only — no token/dollar derivation.
     rtk_saved_total: AtomicU64,
+    /// Guardrails (`[guardrails]`), reload-updated as one
+    /// snapshot so a request never pairs a reloaded action
+    /// with the previous scanner toggles.
+    guardrails: RwLock<GuardrailsConfig>,
+    /// Cumulative guardrails counters since process start:
+    /// counts and kinds only — a matched value is never
+    /// recorded anywhere.
+    guardrails_counters: GuardrailsCounterAtomics,
     /// Opt-in pre-header stream early-commit grace
     /// (`strategy.stream_early_commit_ms`), reload-updated.
     /// `0` = disabled (config validation rejects an explicit 0,
@@ -1246,6 +1255,80 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Cumulative guardrails counters since process start, as
+/// reported on `GET /api/status`. Counts and kinds only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuardrailsCounters {
+    /// Requests guardrails actually scanned.
+    pub requests_scanned: u64,
+    /// Scanned requests with at least one match.
+    pub requests_with_matches: u64,
+    /// Requests refused locally by a block action.
+    pub blocked_requests: u64,
+    /// PII matches replaced under the redact action.
+    pub redacted_total: u64,
+    pub email: u64,
+    pub phone: u64,
+    pub credit_card: u64,
+    pub api_key: u64,
+    pub iban: u64,
+    pub injection: u64,
+}
+
+#[derive(Default)]
+struct GuardrailsCounterAtomics {
+    requests_scanned: AtomicU64,
+    requests_with_matches: AtomicU64,
+    blocked_requests: AtomicU64,
+    redacted_total: AtomicU64,
+    email: AtomicU64,
+    phone: AtomicU64,
+    credit_card: AtomicU64,
+    api_key: AtomicU64,
+    iban: AtomicU64,
+    injection: AtomicU64,
+}
+
+impl GuardrailsCounterAtomics {
+    fn record(&self, stats: &vibe_router_translate::GuardrailsStats) {
+        let add = |counter: &AtomicU64, value: usize| {
+            if value > 0 {
+                counter.fetch_add(value as u64, Ordering::Relaxed);
+            }
+        };
+        self.requests_scanned.fetch_add(1, Ordering::Relaxed);
+        if stats.total() > 0 {
+            self.requests_with_matches.fetch_add(1, Ordering::Relaxed);
+        }
+        if stats.blocked {
+            self.blocked_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        add(&self.redacted_total, stats.redacted);
+        add(&self.email, stats.email);
+        add(&self.phone, stats.phone);
+        add(&self.credit_card, stats.credit_card);
+        add(&self.api_key, stats.api_key);
+        add(&self.iban, stats.iban);
+        add(&self.injection, stats.injection);
+    }
+
+    fn snapshot(&self) -> GuardrailsCounters {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        GuardrailsCounters {
+            requests_scanned: load(&self.requests_scanned),
+            requests_with_matches: load(&self.requests_with_matches),
+            blocked_requests: load(&self.blocked_requests),
+            redacted_total: load(&self.redacted_total),
+            email: load(&self.email),
+            phone: load(&self.phone),
+            credit_card: load(&self.credit_card),
+            api_key: load(&self.api_key),
+            iban: load(&self.iban),
+            injection: load(&self.injection),
+        }
+    }
+}
+
 impl AppState {
     /// Build the whole stack from a loaded config, honoring an optional runtime
     /// profile override (the CLI `--profile` flag). Storage is constructed here
@@ -1354,6 +1437,8 @@ impl AppState {
             caveman_prompt: RwLock::new(cfg.caveman.prompt.clone()),
             rtk: RwLock::new(cfg.rtk.clone()),
             rtk_saved_total: AtomicU64::new(0),
+            guardrails: RwLock::new(cfg.guardrails.clone()),
+            guardrails_counters: GuardrailsCounterAtomics::default(),
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
@@ -1567,6 +1652,26 @@ impl AppState {
     /// Cumulative RTK saved bytes since process start.
     pub fn rtk_saved_total(&self) -> u64 {
         self.rtk_saved_total.load(Ordering::Relaxed)
+    }
+
+    /// The `[guardrails]` config as one snapshot
+    /// (reload-updated).
+    pub fn guardrails_snapshot(&self) -> GuardrailsConfig {
+        self.guardrails.read().clone()
+    }
+
+    /// Book one scanned request into the cumulative guardrails
+    /// counters reported on `GET /api/status`. Called once per
+    /// request guardrails actually applied to (cache hits and
+    /// blocked requests included — the scan ran before the
+    /// cache key either way). Counts and kinds only.
+    pub fn record_guardrails(&self, stats: &vibe_router_translate::GuardrailsStats) {
+        self.guardrails_counters.record(stats);
+    }
+
+    /// Cumulative guardrails counters since process start.
+    pub fn guardrails_counters(&self) -> GuardrailsCounters {
+        self.guardrails_counters.snapshot()
     }
 
     /// How connection snippets refer to the inference key: the
@@ -2103,6 +2208,9 @@ impl AppState {
             .store(pack_caveman(&cfg.caveman), Ordering::Relaxed);
         // RTK applies on reload the same way: one snapshot swap.
         *self.rtk.write() = cfg.rtk.clone();
+        // Guardrails likewise; the cumulative counters are
+        // facts about traffic since start and survive reloads.
+        *self.guardrails.write() = cfg.guardrails.clone();
         self.stream_early_commit_ms.store(
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             Ordering::Relaxed,

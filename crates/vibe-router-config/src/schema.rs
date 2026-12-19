@@ -46,6 +46,9 @@ pub struct RouterConfig {
     /// RTK compression: opt-in shrinking of oversized tool results.
     #[serde(default)]
     pub rtk: RtkConfig,
+    /// Guardrails: opt-in PII / prompt-injection scanning.
+    #[serde(default)]
+    pub guardrails: GuardrailsConfig,
     /// When true, custom `error_rules` fully replace the built-in defaults.
     /// When false (default), custom rules are merged ahead of the defaults so
     /// the baseline classification still applies to anything not overridden.
@@ -69,6 +72,7 @@ impl Default for RouterConfig {
             cache: CacheConfig::default(),
             caveman: CavemanConfig::default(),
             rtk: RtkConfig::default(),
+            guardrails: GuardrailsConfig::default(),
             replace_default_error_rules: false,
         }
     }
@@ -132,6 +136,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("cache", &self.cache)
             .field("caveman", &self.caveman)
             .field("rtk", &self.rtk)
+            .field("guardrails", &self.guardrails)
             .field(
                 "replace_default_error_rules",
                 &self.replace_default_error_rules,
@@ -946,6 +951,16 @@ impl RouterConfig {
                     rtk.head_bytes, rtk.tail_bytes, rtk.min_bytes
                 )));
             }
+        }
+        // Guardrails with both scanners off would report
+        // itself enabled while scanning nothing — a typo, not
+        // a mode. Validated even when disabled, like the RTK
+        // bounds: a broken section fails at load, not at the
+        // first `x-vibe-guardrails: on` header.
+        if !self.guardrails.scan_pii && !self.guardrails.scan_injection {
+            return Err(ConfigError::invalid(
+                "guardrails.scan_pii and guardrails.scan_injection must not both be false",
+            ));
         }
         // A catalog URL typo otherwise fails every sync forever
         // with a fetch error instead of failing config load.
@@ -1808,6 +1823,116 @@ impl Default for RtkConfig {
             tail_bytes: default_rtk_head_tail_bytes(),
             dedupe_repeated_lines: true,
             keep_latest: true,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guardrails: opt-in PII / prompt-injection scanning
+// ---------------------------------------------------------------------------
+
+/// What guardrails do when the PII/secret scanner matches.
+/// Serialized as `warn` / `redact` / `block`; an unknown action
+/// is a config parse error, never a silent default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuardrailsPiiAction {
+    /// Report counts/kinds (headers + status counters) and let
+    /// the request proceed unchanged. The default: turning
+    /// guardrails on must not silently alter or refuse traffic
+    /// the operator has not yet seen counted.
+    #[default]
+    Warn,
+    /// Replace each match with `[REDACTED:<kind>]` before the
+    /// cache key, so the redacted form is what is cached and
+    /// sent upstream.
+    Redact,
+    /// Refuse locally with a 400 naming counts/kinds only; no
+    /// upstream is contacted and nothing is cached.
+    Block,
+}
+
+impl GuardrailsPiiAction {
+    /// Wire/log spelling (`warn` / `redact` / `block`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuardrailsPiiAction::Warn => "warn",
+            GuardrailsPiiAction::Redact => "redact",
+            GuardrailsPiiAction::Block => "block",
+        }
+    }
+}
+
+/// What guardrails do when the prompt-injection heuristics
+/// match. Serialized as `warn` / `block` — there is no redact:
+/// rewriting an instruction phrase would leave a mangled
+/// instruction, not a safe one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuardrailsInjectionAction {
+    /// Report counts (headers + status counters) and let the
+    /// request proceed unchanged. The default.
+    #[default]
+    Warn,
+    /// Refuse locally with a 400 naming the count only; no
+    /// upstream is contacted and nothing is cached.
+    Block,
+}
+
+impl GuardrailsInjectionAction {
+    /// Wire/log spelling (`warn` / `block`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuardrailsInjectionAction::Warn => "warn",
+            GuardrailsInjectionAction::Block => "block",
+        }
+    }
+}
+
+/// `[guardrails]` — scan outbound request text on every
+/// surface for PII/secret patterns (email, phone, Luhn-valid
+/// card-like numbers, well-known API-key prefixes, mod-97
+/// IBANs) and conservative prompt-injection override phrases
+/// (see `vibe-router-translate::guardrails` for the matchers
+/// and their false-positive safeguards). Off by default; a
+/// per-request `x-vibe-guardrails` header (`off|on`) overrides
+/// this section either way. Transparency is counts and kinds
+/// only — a matched value is never logged, headed, or counted
+/// anywhere. Applied after Caveman/RTK and before the cache
+/// key, so what is scanned (and, under `redact`, cached) is
+/// exactly what would go upstream.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardrailsConfig {
+    /// Master switch for requests without an
+    /// `x-vibe-guardrails` header. Default `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Scan for PII/secret patterns. Default `true`.
+    #[serde(default = "default_true")]
+    pub scan_pii: bool,
+    /// Action on a PII/secret match: `warn` (default),
+    /// `redact`, or `block`.
+    #[serde(default)]
+    pub pii_action: GuardrailsPiiAction,
+    /// Scan user/tool text for prompt-injection override
+    /// phrases. Default `true`.
+    #[serde(default = "default_true")]
+    pub scan_injection: bool,
+    /// Action on an injection match: `warn` (default) or
+    /// `block`.
+    #[serde(default)]
+    pub injection_action: GuardrailsInjectionAction,
+}
+
+impl Default for GuardrailsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scan_pii: true,
+            pii_action: GuardrailsPiiAction::default(),
+            scan_injection: true,
+            injection_action: GuardrailsInjectionAction::default(),
         }
     }
 }
@@ -3048,6 +3173,59 @@ id = "gpt-x"
         // Unknown key rejects (deny_unknown_fields): no savings
         // percentage knob exists to claim.
         assert!(RouterConfig::parse_str("[rtk]\nsavings_pct = 65\n").is_err());
+    }
+
+    #[test]
+    fn guardrails_config_defaults_and_parse() {
+        let cfg = RouterConfig::parse_str("").unwrap();
+        assert!(!cfg.guardrails.enabled, "off by default");
+        assert!(cfg.guardrails.scan_pii);
+        assert_eq!(cfg.guardrails.pii_action, GuardrailsPiiAction::Warn);
+        assert!(cfg.guardrails.scan_injection);
+        assert_eq!(
+            cfg.guardrails.injection_action,
+            GuardrailsInjectionAction::Warn
+        );
+
+        let cfg = RouterConfig::parse_str(
+            "[guardrails]\nenabled = true\npii_action = \"redact\"\ninjection_action = \"block\"\n",
+        )
+        .unwrap();
+        assert!(cfg.guardrails.enabled);
+        assert_eq!(cfg.guardrails.pii_action, GuardrailsPiiAction::Redact);
+        assert_eq!(cfg.guardrails.pii_action.as_str(), "redact");
+        assert_eq!(
+            cfg.guardrails.injection_action,
+            GuardrailsInjectionAction::Block
+        );
+        assert_eq!(cfg.guardrails.injection_action.as_str(), "block");
+
+        let cfg = RouterConfig::parse_str(
+            "[guardrails]\nenabled = true\nscan_pii = false\npii_action = \"block\"\n",
+        )
+        .unwrap();
+        assert!(!cfg.guardrails.scan_pii);
+        assert_eq!(cfg.guardrails.pii_action, GuardrailsPiiAction::Block);
+    }
+
+    #[test]
+    fn guardrails_invalid_actions_and_both_scanners_off_are_rejected() {
+        // Unknown action spellings are parse errors, never a
+        // silent default — including `redact` for injection,
+        // which does not exist.
+        for toml in [
+            "[guardrails]\npii_action = \"shred\"\n",
+            "[guardrails]\ninjection_action = \"redact\"\n",
+            "[guardrails]\nstrict = true\n",
+        ] {
+            assert!(RouterConfig::parse_str(toml).is_err(), "{toml}");
+        }
+        // Both scanners off: enabled-but-scanning-nothing is a
+        // typo, rejected even while disabled.
+        let err =
+            RouterConfig::parse_str("[guardrails]\nscan_pii = false\nscan_injection = false\n")
+                .expect_err("must reject");
+        assert!(err.to_string().contains("guardrails.scan_pii"), "{err}");
     }
 
     #[test]

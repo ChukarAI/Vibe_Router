@@ -6,6 +6,36 @@ such change is called out below.
 
 ## Unreleased
 
+- **Guardrails** (wave 30 batch 3): opt-in `[guardrails]`
+  (`enabled = false` default; `scan_pii`/`scan_injection`
+  default on, both-off is a config error) scans outbound
+  request text on all three surfaces — canonical message
+  text and tool-call arguments, after Caveman/RTK and before
+  the cache key — for PII/secret patterns (email with
+  placeholder/example exclusions, phone in international/
+  NANP/trunk-`0`/`09…` forms only, Luhn-valid card-like
+  numbers with known issuer prefixes and test-PAN exclusion,
+  well-known API-key prefixes `sk-…`/`ghp_…`/`AKIA…`/… with
+  placeholder-tail exclusion, mod-97 IBANs) and conservative
+  prompt-injection override phrases in user/tool text only
+  (quoted, fenced, or meta-discussed phrases never match;
+  a benign coding-prompt corpus pins the false-positive
+  safeguards). `pii_action = warn` (default) `| redact`
+  (`[REDACTED:<kind>]`, dual-written into verbatim Anthropic
+  blocks; the redacted form is cached) `| block` (local 400,
+  no upstream contact); `injection_action = warn` (default)
+  `| block`. Per-request `x-vibe-guardrails: off|on`
+  overrides the config either way (invalid = 400 per
+  surface); scanned responses carry
+  `x-vibe-guardrails-action`/`-matches`/`-kinds` (+ `x-vr-`
+  aliases) on success, stream, cache hit, routed error, and
+  blocked alike — counts and kinds only, a matched value is
+  never logged or reported. `GET /api/status` gains the
+  `guardrails` block (config + cumulative counters), the
+  dashboard Status page shows the toggle state and counters
+  with Persian/English strings, and hot reload applies live.
+  Hand-rolled matchers, no new dependencies.
+
 - **Honest free-tiers dashboard** (wave 30 batch 1): catalog
   stated free-tier limits (`limits` object: rpm/rpd/rpw/rpmo/
   tpm/tpd/tpw/tpmo/concurrency + basis/reset/source) now

@@ -720,6 +720,117 @@ fn attach_rtk_headers(resp: &mut Response, saved_bytes: usize) {
     }
 }
 
+/// Resolve guardrails for one request: the
+/// `x-vibe-guardrails` header (`off|on`) overrides
+/// `[guardrails]` either way; absent, the config decides. An
+/// unrecognized value is `Err(())` — the caller answers its
+/// surface's 400 rather than silently serving a scanned (or
+/// unscanned) body the client did not ask for. Returns the
+/// effective config when guardrails apply.
+fn resolve_guardrails(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<vibe_router_config::GuardrailsConfig>, ()> {
+    let cfg = state.guardrails_snapshot();
+    match headers.get("x-vibe-guardrails") {
+        None => Ok(cfg.enabled.then_some(cfg)),
+        Some(value) => {
+            let raw = value.to_str().map_err(|_| ())?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "off" => Ok(None),
+                "on" => Ok(Some(cfg)),
+                _ => Err(()),
+            }
+        }
+    }
+}
+
+/// Apply guardrails to a canonical body. Called before the
+/// cache key on every surface (after Caveman and RTK, so what
+/// is scanned is exactly what would go upstream — and, under
+/// `redact`, the redacted form is what is cached). Books the
+/// cumulative counters and logs counts/kinds only, once per
+/// scanned request that matched; a matched value is never
+/// logged. `None` when guardrails do not apply to this
+/// request (no scan, no headers, no counter).
+fn apply_guardrails_config(
+    state: &AppState,
+    body: &mut Value,
+    cfg: Option<&vibe_router_config::GuardrailsConfig>,
+) -> Option<vibe_router_translate::GuardrailsStats> {
+    let cfg = cfg?;
+    let params = vibe_router_translate::GuardrailsConfig {
+        scan_pii: cfg.scan_pii,
+        pii_action: match cfg.pii_action {
+            vibe_router_config::GuardrailsPiiAction::Warn => vibe_router_translate::PiiAction::Warn,
+            vibe_router_config::GuardrailsPiiAction::Redact => {
+                vibe_router_translate::PiiAction::Redact
+            }
+            vibe_router_config::GuardrailsPiiAction::Block => {
+                vibe_router_translate::PiiAction::Block
+            }
+        },
+        scan_injection: cfg.scan_injection,
+        injection_action: match cfg.injection_action {
+            vibe_router_config::GuardrailsInjectionAction::Warn => {
+                vibe_router_translate::InjectionAction::Warn
+            }
+            vibe_router_config::GuardrailsInjectionAction::Block => {
+                vibe_router_translate::InjectionAction::Block
+            }
+        },
+    };
+    let stats = vibe_router_translate::apply_guardrails(body, &params);
+    state.record_guardrails(&stats);
+    if stats.total() > 0 {
+        tracing::info!(
+            guardrails_action = stats.outcome(),
+            guardrails_matches = stats.total(),
+            guardrails_kinds = %stats.kinds_summary(),
+            "guardrails matched"
+        );
+    }
+    Some(stats)
+}
+
+/// Local 400 message for a guardrails-blocked request: counts
+/// and kinds only, never a matched value.
+fn guardrails_blocked_message(stats: &vibe_router_translate::GuardrailsStats) -> String {
+    format!(
+        "guardrails blocked this request locally ({}); no upstream was contacted.          Remove the flagged content or send `x-vibe-guardrails: off` if your          deployment allows it",
+        stats.kinds_summary()
+    )
+}
+
+/// Transparency headers for a scanned request, on success,
+/// stream, committed-stream, cache-hit, routed-error, and
+/// blocked responses of every surface (with the short `x-vr-`
+/// aliases, like the other telemetry headers). Present
+/// whenever guardrails applied — a clean scan reports
+/// `matches: 0` / `kinds: none` / `action: none`, so "scanned
+/// clean" never reads as "not scanned". Counts and kinds
+/// only; a matched value never appears in a header.
+fn attach_guardrails_headers(
+    resp: &mut Response,
+    stats: Option<vibe_router_translate::GuardrailsStats>,
+) {
+    let Some(stats) = stats else {
+        return;
+    };
+    let headers = resp.headers_mut();
+    let action = HeaderValue::from_static(stats.outcome());
+    headers.insert("x-vibe-guardrails-action", action.clone());
+    headers.insert("x-vr-guardrails-action", action);
+    if let Ok(matches) = HeaderValue::from_str(&stats.total().to_string()) {
+        headers.insert("x-vibe-guardrails-matches", matches.clone());
+        headers.insert("x-vr-guardrails-matches", matches);
+    }
+    if let Ok(kinds) = HeaderValue::from_str(&stats.kinds_summary()) {
+        headers.insert("x-vibe-guardrails-kinds", kinds.clone());
+        headers.insert("x-vr-guardrails-kinds", kinds);
+    }
+}
+
 /// `Cache-Control: no-cache` / `no-store` bypasses the prompt
 /// cache. It is NOT a judge retry: it must not rotate
 /// candidates past the primary.
@@ -1003,6 +1114,25 @@ pub async fn chat_completions(
     };
     let rtk_stats = apply_rtk_config(&state, &mut body, rtk.as_ref());
 
+    // Guardrails: resolve (header overrides `[guardrails]`)
+    // and scan BEFORE the cache key below, after RTK. A block
+    // refuses locally — no cache lookup, no upstream contact,
+    // no usage row (like an invalid header value).
+    let guardrails = match resolve_guardrails(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return error_response(&RouterError::BadRequest(
+                "`x-vibe-guardrails` header must be one of off|on".into(),
+            ));
+        }
+    };
+    let guardrails_stats = apply_guardrails_config(&state, &mut body, guardrails.as_ref());
+    if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
+        let mut resp = error_response(&RouterError::BadRequest(guardrails_blocked_message(&stats)));
+        attach_guardrails_headers(&mut resp, guardrails_stats);
+        return resp;
+    }
+
     let router = state.router();
 
     // Vibe-Link context headers
@@ -1079,6 +1209,7 @@ pub async fn chat_completions(
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
             return resp;
         }
     }
@@ -1097,6 +1228,7 @@ pub async fn chat_completions(
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
             return resp;
         }
     }
@@ -1184,6 +1316,7 @@ pub async fn chat_completions(
                             permit,
                             caveman,
                             rtk_stats.saved_bytes,
+                            guardrails_stats,
                         )
                     }
                 }
@@ -1272,6 +1405,7 @@ pub async fn chat_completions(
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                 attach_caveman_headers(&mut resp, caveman);
                 attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+                attach_guardrails_headers(&mut resp, guardrails_stats);
                 return resp;
             }
 
@@ -1362,6 +1496,7 @@ pub async fn chat_completions(
             attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
             resp
         }
         Err(err) => {
@@ -1385,7 +1520,9 @@ pub async fn chat_completions(
             // header, so it must not wait on storage.
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
-            error_response(&err)
+            let mut resp = error_response(&err);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            resp
         }
     }
 }
@@ -1456,6 +1593,16 @@ pub async fn anthropic_messages(
             );
         }
     };
+    let guardrails = match resolve_guardrails(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "`x-vibe-guardrails` header must be one of off|on",
+            );
+        }
+    };
 
     let openai_body = match vibe_router_translate::anthropic_to_openai_request(&body) {
         Ok(v) => v,
@@ -1484,6 +1631,19 @@ pub async fn anthropic_messages(
     // RTK compression on the canonical body (verbatim
     // tool_result blocks dual-written), before the cache key.
     let rtk_stats = apply_rtk_config(&state, &mut routed_body, rtk.as_ref());
+    // Guardrails on the canonical body (verbatim blocks
+    // dual-redacted), before the cache key. A block refuses
+    // locally in the Anthropic envelope.
+    let guardrails_stats = apply_guardrails_config(&state, &mut routed_body, guardrails.as_ref());
+    if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
+        let mut resp = anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &guardrails_blocked_message(&stats),
+        );
+        attach_guardrails_headers(&mut resp, guardrails_stats);
+        return resp;
+    }
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
@@ -1564,6 +1724,7 @@ pub async fn anthropic_messages(
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
             return resp;
         }
     }
@@ -1620,6 +1781,7 @@ pub async fn anthropic_messages(
                             permit,
                             caveman,
                             rtk_stats.saved_bytes,
+                            guardrails_stats,
                         )
                     }
                 }
@@ -1688,6 +1850,7 @@ pub async fn anthropic_messages(
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+                    attach_guardrails_headers(&mut resp, guardrails_stats);
                     resp
                 }
                 UpstreamResponse::Stream { events, .. } => {
@@ -1744,6 +1907,7 @@ pub async fn anthropic_messages(
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+                    attach_guardrails_headers(&mut resp, guardrails_stats);
                     resp
                 }
                 UpstreamResponse::Transport(e) => {
@@ -1775,7 +1939,9 @@ pub async fn anthropic_messages(
             rec.error_code = Some(err.code().to_string());
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
-            anthropic_error_for(&err)
+            let mut resp = anthropic_error_for(&err);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            resp
         }
     }
 }
@@ -1851,6 +2017,15 @@ pub async fn responses(
             );
         }
     };
+    let guardrails = match resolve_guardrails(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(()) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "`x-vibe-guardrails` header must be one of off|on",
+            );
+        }
+    };
 
     let (openai_body, ctx) = match vibe_router_translate::responses_to_openai_request(&body) {
         Ok(pair) => pair,
@@ -1872,6 +2047,18 @@ pub async fn responses(
     // RTK compression, before the cache key, as on the other
     // surfaces.
     let rtk_stats = apply_rtk_config(&state, &mut routed_body, rtk.as_ref());
+    // Guardrails, before the cache key, as on the other
+    // surfaces. A block refuses locally.
+    let guardrails_stats = apply_guardrails_config(&state, &mut routed_body, guardrails.as_ref());
+    if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
+        let mut resp = responses_error(&vibe_router_translate::ResponsesError {
+            message: guardrails_blocked_message(&stats),
+            param: None,
+            code: Some("guardrails_blocked".into()),
+        });
+        attach_guardrails_headers(&mut resp, guardrails_stats);
+        return resp;
+    }
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
@@ -1918,6 +2105,7 @@ pub async fn responses(
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
             return resp;
         }
     }
@@ -1974,6 +2162,7 @@ pub async fn responses(
                             permit,
                             caveman,
                             rtk_stats.saved_bytes,
+                            guardrails_stats,
                         )
                     }
                 }
@@ -2038,6 +2227,7 @@ pub async fn responses(
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+                    attach_guardrails_headers(&mut resp, guardrails_stats);
                     resp
                 }
                 UpstreamResponse::Stream { events, .. } => {
@@ -2089,6 +2279,7 @@ pub async fn responses(
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+                    attach_guardrails_headers(&mut resp, guardrails_stats);
                     resp
                 }
                 UpstreamResponse::Transport(e) => {
@@ -2119,7 +2310,9 @@ pub async fn responses(
             rec.error_code = Some(err.code().to_string());
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
-            error_response(&err)
+            let mut resp = error_response(&err);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            resp
         }
     }
 }
@@ -2400,6 +2593,7 @@ fn openai_committed_stream(
     permit: ConcurrencyPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
+    guardrails: Option<vibe_router_translate::GuardrailsStats>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -2542,6 +2736,7 @@ fn openai_committed_stream(
     attach_sse_headers(&mut resp, "text/event-stream");
     attach_caveman_headers(&mut resp, caveman);
     attach_rtk_headers(&mut resp, rtk_saved_bytes);
+    attach_guardrails_headers(&mut resp, guardrails);
     resp
 }
 
@@ -2560,6 +2755,7 @@ fn anthropic_committed_stream(
     permit: ConcurrencyPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
+    guardrails: Option<vibe_router_translate::GuardrailsStats>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -2700,6 +2896,7 @@ fn anthropic_committed_stream(
     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
     attach_caveman_headers(&mut resp, caveman);
     attach_rtk_headers(&mut resp, rtk_saved_bytes);
+    attach_guardrails_headers(&mut resp, guardrails);
     resp
 }
 
@@ -2718,6 +2915,7 @@ fn responses_committed_stream(
     permit: ConcurrencyPermit,
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
+    guardrails: Option<vibe_router_translate::GuardrailsStats>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -2852,6 +3050,7 @@ fn responses_committed_stream(
     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
     attach_caveman_headers(&mut resp, caveman);
     attach_rtk_headers(&mut resp, rtk_saved_bytes);
+    attach_guardrails_headers(&mut resp, guardrails);
     resp
 }
 
@@ -3845,6 +4044,30 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "dedupe_repeated_lines": state.rtk_snapshot().dedupe_repeated_lines,
             "keep_latest": state.rtk_snapshot().keep_latest,
             "saved_bytes_total": state.rtk_saved_total(),
+        },
+        // Guardrails (`[guardrails]`): config state plus
+        // cumulative counters since process start. A
+        // per-request `x-vibe-guardrails` header can still
+        // override the config either way. Counts and kinds
+        // only — a matched value is never reported.
+        "guardrails": {
+            "enabled": state.guardrails_snapshot().enabled,
+            "scan_pii": state.guardrails_snapshot().scan_pii,
+            "pii_action": state.guardrails_snapshot().pii_action.as_str(),
+            "scan_injection": state.guardrails_snapshot().scan_injection,
+            "injection_action": state.guardrails_snapshot().injection_action.as_str(),
+            "counters": {
+                "requests_scanned": state.guardrails_counters().requests_scanned,
+                "requests_with_matches": state.guardrails_counters().requests_with_matches,
+                "blocked_requests": state.guardrails_counters().blocked_requests,
+                "redacted_total": state.guardrails_counters().redacted_total,
+                "email": state.guardrails_counters().email,
+                "phone": state.guardrails_counters().phone,
+                "credit_card": state.guardrails_counters().credit_card,
+                "api_key": state.guardrails_counters().api_key,
+                "iban": state.guardrails_counters().iban,
+                "injection": state.guardrails_counters().injection,
+            },
         },
     }))
     .into_response()
@@ -8218,7 +8441,9 @@ mod second_pass_audit_tests {
             let body = body_json(resp).await;
             let text = body.to_string();
             assert!(!text.contains("SECRETQ"), "query secret echoed: {text}");
-            assert!(!text.contains("api_key"), "query echoed: {text}");
+            // `api_key=` in query form: the bare word is a
+            // legitimate guardrails counter key in status.
+            assert!(!text.contains("api_key="), "query echoed: {text}");
             assert!(!text.contains("pass@"), "userinfo echoed: {text}");
         }
         // The provider-save echo takes the same redaction.

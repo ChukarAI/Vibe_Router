@@ -8,7 +8,10 @@
 //! there is no Gemini or Ollama client surface). RTK compression (`rtk`) shrinks oversized canonical tool
 //! results before routing, dual-writing verbatim Anthropic
 //! `tool_result` blocks so both upstream shapes see the same
-//! text. The Responses surface keeps its echo state
+//! text. Guardrails (`guardrails`) scan canonical request text
+//! for PII/secret patterns and prompt-injection phrases under
+//! warn/redact/block actions, dual-writing redactions into
+//! verbatim Anthropic blocks the same way. The Responses surface keeps its echo state
 //! server-side (`ResponsesContext`) and writes no `_vibe_*`
 //! extensions at all. The genuinely load-bearing pieces are
 //! the two Anthropic converters and the SSE machinery: an incremental
@@ -71,6 +74,7 @@ mod chat;
 mod common;
 pub mod effort;
 pub mod gemini_upstream;
+pub mod guardrails;
 pub mod ndjson;
 pub mod ollama_upstream;
 pub mod responses;
@@ -93,6 +97,9 @@ pub use chat::{
 pub use effort::{clamp_reasoning_effort, coerce_reasoning_effort};
 pub use gemini_upstream::{
     gemini_to_openai_response, openai_to_gemini_request, GeminiToOpenAiStream,
+};
+pub use guardrails::{
+    apply_guardrails, GuardrailKind, GuardrailsConfig, GuardrailsStats, InjectionAction, PiiAction,
 };
 pub use ndjson::{NdjsonDecoder, NdjsonFailure};
 pub use ollama_upstream::{
