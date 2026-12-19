@@ -1006,6 +1006,27 @@ impl RouterConfig {
                 s.max_attempts
             )));
         }
+        // Per-member budget opt-ins (wave 50 batch B): a
+        // zero elapsed cap would fail every non-last member
+        // before contact, and a per-member send cap of 0
+        // forbids the first send — both are typos for
+        // "omit the field". A member cap above the global
+        // cap can never bind, so it reads as protection it
+        // does not provide; reject it rather than silently
+        // carrying a dead bound.
+        if s.max_member_elapsed_ms == Some(0) {
+            return Err(ConfigError::invalid(
+                "strategy.max_member_elapsed_ms must be > 0 when set (omit it to disable the cap)",
+            ));
+        }
+        if let Some(member_attempts) = s.max_member_attempts {
+            if member_attempts == 0 || member_attempts > s.max_attempts {
+                return Err(ConfigError::invalid(format!(
+                    "strategy.max_member_attempts {member_attempts} must be between 1 and strategy.max_attempts {}",
+                    s.max_attempts
+                )));
+            }
+        }
         // Affinity bounds are typo guards, checked even while
         // disabled (the header can enable it per request, so
         // a disabled-but-wrong table is still live config):
@@ -1044,6 +1065,10 @@ impl RouterConfig {
             (
                 "strategy.stream_total_timeout_ms",
                 s.stream_total_timeout_ms.unwrap_or(0),
+            ),
+            (
+                "strategy.max_member_elapsed_ms",
+                s.max_member_elapsed_ms.unwrap_or(0),
             ),
         ] {
             if v > MAX_DURATION_MS {
@@ -2569,6 +2594,29 @@ pub struct StrategyConfig {
     /// raise the cap explicitly for a longer chain.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    /// Opt-in per-candidate wall-clock cap (ms): one combo
+    /// member's attempt — sends plus same-candidate retry
+    /// sleeps — may spend at most this long before the walk
+    /// fails over, bounded by
+    /// `min(request_budget_ms deadline, attempt start + cap)`.
+    /// Applies only while an untried candidate remains
+    /// behind the member; the sole/last member is uncapped,
+    /// so the cap hastens failover to a real alternative
+    /// and never converts a would-be serve into a terminal
+    /// timeout. Absent (the default) = no per-member cap,
+    /// today's behaviour. `0` is a config error (omit to
+    /// disable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_member_elapsed_ms: Option<u64>,
+    /// Opt-in per-candidate contacted-send cap: total sends
+    /// to one member, first send included, same-candidate
+    /// retries counting against it (multi-key rotation
+    /// inside one send counts as that send, like
+    /// `max_attempts`). Absent (the default) = no
+    /// per-member cap, today's behaviour. Must be
+    /// `1..=max_attempts`; anything else is a config error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_member_attempts: Option<u32>,
     /// Time-to-first-byte budget per candidate.
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
@@ -2805,6 +2853,8 @@ impl Default for StrategyConfig {
             retry: RetryConfig::default(),
             request_budget_ms: default_request_budget_ms(),
             max_attempts: default_max_attempts(),
+            max_member_elapsed_ms: None,
+            max_member_attempts: None,
             connect_timeout_ms: default_connect_timeout_ms(),
             first_chunk_timeout_ms: default_first_chunk_timeout_ms(),
             stall_timeout_ms: default_stall_timeout_ms(),
@@ -3725,6 +3775,50 @@ id = "gpt-plain:free"
             let toml = format!("{bad}{MINIMAL_PROVIDER}");
             let err = RouterConfig::parse_str(&toml).expect_err("must reject");
             assert!(err.to_string().contains("max_attempts"), "{err}");
+        }
+    }
+
+    #[test]
+    fn member_budget_opt_ins_default_absent_parse_and_validate() {
+        // Wave 50 batch B: per-member elapsed/send caps
+        // are opt-in; absent is today's behaviour.
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(cfg.strategy.max_member_elapsed_ms, None);
+        assert_eq!(cfg.strategy.max_member_attempts, None);
+        let toml = format!(
+            "[strategy]\nmax_member_elapsed_ms = 30000\nmax_member_attempts = 2\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("opt-ins parse");
+        assert_eq!(cfg.strategy.max_member_elapsed_ms, Some(30_000));
+        assert_eq!(cfg.strategy.max_member_attempts, Some(2));
+        // A member send cap equal to the global cap binds
+        // exactly at it and is allowed.
+        let toml =
+            format!("[strategy]\nmax_attempts = 3\nmax_member_attempts = 3\n{MINIMAL_PROVIDER}");
+        RouterConfig::parse_str(&toml).expect("member cap == global cap parses");
+        for (bad, needle) in [
+            (
+                "[strategy]\nmax_member_elapsed_ms = 0\n",
+                "max_member_elapsed_ms must be > 0",
+            ),
+            (
+                "[strategy]\nmax_member_attempts = 0\n",
+                "max_member_attempts",
+            ),
+            (
+                // Above the global cap it could never bind:
+                // a dead bound reading as protection.
+                "[strategy]\nmax_attempts = 2\nmax_member_attempts = 3\n",
+                "max_member_attempts",
+            ),
+            (
+                "[strategy]\nmax_member_elapsed_ms = 604800001\n",
+                "max_member_elapsed_ms",
+            ),
+        ] {
+            let toml = format!("{bad}{MINIMAL_PROVIDER}");
+            let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+            assert!(err.to_string().contains(needle), "{err}");
         }
     }
 

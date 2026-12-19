@@ -233,6 +233,17 @@ pub struct AttemptExplanation {
     /// retries included (multi-key rotation inside one send
     /// counts as that send, like `max_attempts`).
     pub sends: u32,
+    /// The opt-in per-member budget
+    /// (`strategy.max_member_elapsed_ms` /
+    /// `strategy.max_member_attempts`) was the binding
+    /// constraint that ended this member's attempt earlier
+    /// than the global bounds would have — the member
+    /// deadline was reached, a retry sleep would have
+    /// overrun it, or the per-member send cap refused a
+    /// retry the table and global cap still allowed.
+    /// Additive in the explanation JSON: serialized only
+    /// when `true`, so trails without it are unchanged.
+    pub member_budget_exhausted: bool,
 }
 
 /// The route explanation sink filled progressively by
@@ -328,6 +339,7 @@ fn explain_entry(cand: &Candidate, outcome: AttemptOutcomeCode) -> AttemptExplan
         cooldown_ms: None,
         blocked_for_ms: None,
         sends: 0,
+        member_budget_exhausted: false,
     }
 }
 
@@ -2670,6 +2682,17 @@ where
                 }
 
                 attempted.insert(cand.model.clone());
+                // An untried distinct candidate behind this
+                // one is a real alternative to fail over to:
+                // it arms the opt-in per-member elapsed cap
+                // and the Retry-After failover-instead-of-
+                // sleep rule inside `attempt`. The sole/last
+                // member (or one followed only by duplicates
+                // of itself / already-attempted members) has
+                // no alternative and stays uncapped.
+                let has_alternative = candidates[pos + 1..]
+                    .iter()
+                    .any(|c| c.model != cand.model && !attempted.contains(&c.model));
                 match self
                     .attempt(
                         &cand,
@@ -2679,6 +2702,7 @@ where
                         stream,
                         deadline,
                         attempt_started,
+                        has_alternative,
                         AttemptGate {
                             claim: reservation.claim,
                             rpm_generation: reservation.rpm_generation,
@@ -3311,9 +3335,33 @@ where
         stream: bool,
         deadline: Instant,
         attempt_started: Instant,
+        has_alternative: bool,
         mut gate: AttemptGate,
         attempts_used: &mut u32,
     ) -> Result<(Routed, AttemptExplanation), AttemptFailure> {
+        // Opt-in per-member wall-clock cap (wave 50 batch
+        // B): bounded by the global deadline and by
+        // attempt start + cap, and only while an untried
+        // candidate remains behind this one — the sole/last
+        // member keeps the full global budget, so the cap
+        // can only hasten failover, never manufacture a
+        // terminal timeout. `member_capped` is true only
+        // when the cap actually binds tighter than the
+        // global deadline; a cap at/past it changes nothing
+        // and must not claim the explanation flag.
+        let member_deadline = match (has_alternative, self.policy.max_member_elapsed) {
+            (true, Some(cap)) => deadline.min(instant_plus(attempt_started, cap)),
+            _ => deadline,
+        };
+        let member_capped = member_deadline < deadline;
+        // Set where a per-member bound (elapsed or sends)
+        // is the constraint that ends this attempt; the
+        // entry builder below stamps it onto whichever
+        // explanation the return path builds. An atomic
+        // because the builder is defined before the loop
+        // that learns the verdict, and the attempt future
+        // must stay `Send` across its awaits.
+        let member_budget_exhausted = std::sync::atomic::AtomicBool::new(false);
         // Explanation entry builder for this candidate: codes,
         // statuses, and counts only, built where each return
         // path knows them.
@@ -3331,6 +3379,8 @@ where
             e.cooldown_ms = cooldown_ms;
             e.blocked_for_ms = blocked_for_ms;
             e.sends = sends;
+            e.member_budget_exhausted =
+                member_budget_exhausted.load(std::sync::atomic::Ordering::Relaxed);
             Box::new(e)
         };
         // Contacted upstream sends so far, retries included.
@@ -3449,7 +3499,11 @@ where
             connect_timeout: self.policy.connect_timeout,
             first_chunk_timeout: self.policy.first_chunk_timeout,
             chunk_stall_timeout: self.policy.chunk_stall_timeout,
-            deadline: Some(deadline),
+            // The member deadline, not the global one: the
+            // transport caps each phase at what remains, so
+            // a slow member is cut at its cap and the walk
+            // fails over with global budget to spare.
+            deadline: Some(member_deadline),
             stream_total_timeout: self.policy.stream_total_timeout,
             probe_claim: gate.claim,
             // Re-validated against the provider generation that
@@ -3504,7 +3558,10 @@ where
         let mut retry_claim_acquired = false;
 
         loop {
-            if Instant::now() >= deadline {
+            if Instant::now() >= member_deadline {
+                if member_capped {
+                    member_budget_exhausted.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if failures == 0 {
                     // Never contacted this candidate: no health
                     // verdict; the guard refunds the RPM slot and
@@ -3513,7 +3570,11 @@ where
                         status: 504,
                         err: RouterError::Timeout {
                             requested: cand.model.clone(),
-                            detail: "request budget exhausted".into(),
+                            detail: if member_capped {
+                                "per-member budget exhausted".into()
+                            } else {
+                                "request budget exhausted".into()
+                            },
                             retry_after_secs: None,
                         },
                         budget: false,
@@ -3626,7 +3687,7 @@ where
                 }
             }
 
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = member_deadline.saturating_duration_since(Instant::now());
             req.connect_timeout = self.policy.connect_timeout.min(remaining);
             req.first_chunk_timeout = self.policy.first_chunk_timeout.min(remaining);
             // Fresh dispatch signal for this send: the transport
@@ -3843,15 +3904,71 @@ where
             }
 
             failures += 1;
+            // A contacted failure that lands at/past the
+            // member deadline (the transport cut a slow send
+            // there, or the answer simply arrived late) has
+            // exhausted the per-member elapsed budget,
+            // whatever the retry table says next.
+            if member_capped && Instant::now() >= member_deadline {
+                member_budget_exhausted.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // Retry the *same* candidate only while the retry table says to.
             if let Some(hint) = self.classifier.retry_for(status) {
-                if failures <= hint.attempts && *attempts_used < self.policy.max_attempts {
-                    let delay = hint.delay;
-                    if delay >= deadline.saturating_duration_since(Instant::now()) {
-                        // The retry would overrun the budget, so stop
-                        // retrying — but this is not a timeout of the last
-                        // attempt: the 503 (say) that triggered the retry
-                        // stays a 503 instead of being misreported as 504.
+                // Opt-in per-member send cap (wave 50 batch
+                // B): total contacted sends to this member,
+                // first included. It only ever refuses a
+                // retry — the first send is never gated by
+                // it — and the flag is claimed only when it
+                // is the binding refusal (the table and the
+                // global cap would still have retried).
+                let member_attempts_ok = self
+                    .policy
+                    .max_member_attempts
+                    .is_none_or(|cap| sends < cap);
+                if failures <= hint.attempts
+                    && *attempts_used < self.policy.max_attempts
+                    && !member_attempts_ok
+                {
+                    member_budget_exhausted.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if failures <= hint.attempts
+                    && *attempts_used < self.policy.max_attempts
+                    && member_attempts_ok
+                {
+                    // Retry-After floor (wave 50 batch B):
+                    // never retry a member before its stated
+                    // wait. With an untried alternative
+                    // behind it, a stated wait longer than
+                    // the configured delay fails over
+                    // immediately instead of sleeping inside
+                    // the request; the sole/last member
+                    // sleeps the stated wait (bounded by the
+                    // remaining budget below).
+                    if has_alternative
+                        && upstream_retry_after.is_some_and(|stated| stated > hint.delay)
+                    {
+                        break;
+                    }
+                    let delay = hint
+                        .delay
+                        .max(upstream_retry_after.unwrap_or(std::time::Duration::ZERO));
+                    let now = Instant::now();
+                    if delay >= member_deadline.saturating_duration_since(now) {
+                        // The retry would overrun the member
+                        // deadline (the global one when
+                        // uncapped), so stop retrying — but
+                        // this is not a timeout of the last
+                        // attempt: the 503 (say) that
+                        // triggered the retry stays a 503
+                        // instead of being misreported as
+                        // 504. Claim the member flag only
+                        // when the member cap is what binds:
+                        // absent it, the sleep would have fit
+                        // the global budget.
+                        if member_capped && delay < deadline.saturating_duration_since(now) {
+                            member_budget_exhausted
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         break;
                     }
                     tracing::debug!(

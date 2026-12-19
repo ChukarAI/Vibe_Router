@@ -5738,8 +5738,7 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
         .attempts
         .iter()
         .map(|a| {
-            (
-                json!({
+            let mut entry = json!({
                 "candidate": a.candidate,
                 "provider": a.provider,
                 "model": a.model,
@@ -5751,9 +5750,15 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
                 "cooldown_ms": a.cooldown_ms,
                 "blocked_for_ms": a.blocked_for_ms,
                 "sends": a.sends,
-                }),
-                a.outcome.truncation_rank(),
-            )
+            });
+            // Additive in v1 (wave 50 batch B): present
+            // only when the opt-in per-member budget was
+            // the binding constraint, so existing trails
+            // serialize byte-identically.
+            if a.member_budget_exhausted {
+                entry["member_budget_exhausted"] = json!(true);
+            }
+            (entry, a.outcome.truncation_rank())
         })
         .collect();
     let mut truncated = e.truncated;
@@ -5816,6 +5821,7 @@ mod explanation_truncation_tests {
             cooldown_ms: None,
             blocked_for_ms: None,
             sends: 0,
+            member_budget_exhausted: false,
         }
     }
 
@@ -5864,6 +5870,33 @@ mod explanation_truncation_tests {
         assert!(
             kept.iter().any(|a| a["outcome"] == "failed"),
             "failed attempt kept: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn member_budget_exhausted_serializes_only_when_true() {
+        // Wave 50 batch B: additive in v1 — the flag is
+        // present only on the attempt a per-member budget
+        // actually bound, so other trails are unchanged.
+        let mut bound = attempt("a/x".into(), AttemptOutcomeCode::Failed);
+        bound.member_budget_exhausted = true;
+        let explain = Some(RouteExplanation {
+            combo: Some("chain".into()),
+            chain_len: 2,
+            served: Some("b/y".into()),
+            fell_back_past: Some(1),
+            failovers: 1,
+            attempts: vec![bound, attempt("b/y".into(), AttemptOutcomeCode::Served)],
+            affinity: None,
+            truncated: false,
+        });
+        let text = explanation_json(&explain).expect("explanation serializes");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let attempts = value["attempts"].as_array().unwrap();
+        assert_eq!(attempts[0]["member_budget_exhausted"], true);
+        assert!(
+            attempts[1].get("member_budget_exhausted").is_none(),
+            "absent when false: {attempts:?}"
         );
     }
 

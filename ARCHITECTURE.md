@@ -176,6 +176,25 @@ it fails fast with the terminal 429/503 + `Retry-After` instead of sleeping
 inside the request for a whole cooldown, which queued every request behind
 the block under load.
 
+Per-member retry budget (opt-in, absent = today's behaviour):
+`strategy.max_member_elapsed_ms` bounds one member's attempt (sends plus
+same-candidate retry sleeps) by `min(global deadline, attempt start + cap)`,
+passed to the transport as the request deadline and used for the
+retry-delay overrun check — only while an untried candidate remains behind
+the member, so the sole/last member keeps the full global budget and the
+cap can only hasten failover, never manufacture a terminal timeout.
+`strategy.max_member_attempts` (validated `1..=strategy.max_attempts`)
+caps contacted sends to one member, first send included, as an extra
+condition in the retry gate. A member bound that ends an attempt is named
+honestly in the route explanation (`member_budget_exhausted: true`,
+additive, serialized only when true). Independently of the opt-ins, a
+same-candidate retry never fires before the upstream's stated
+`Retry-After`: the effective delay is `max(configured, stated)`; with an
+untried alternative behind the member a stated wait longer than the
+configured delay fails over immediately instead of sleeping, the
+sole/last member sleeps the stated wait, and a wait past the remaining
+(member, when capped) budget ends the attempt.
+
 Cache-aware session affinity (`[strategy.affinity]`, opt-in, default
 off) pins a session to the concrete model that last served it so the
 provider-side prompt cache stays warm. The server derives the session

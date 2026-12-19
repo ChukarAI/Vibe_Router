@@ -6,6 +6,38 @@ such change is called out below.
 
 ## Unreleased
 
+- **Per-member retry budget opt-ins + `Retry-After`
+  floor** (wave 50 batch B). Two opt-in bounds refine
+  failover (absent = today's behaviour):
+  `strategy.max_member_elapsed_ms` caps one member's
+  attempt — sends plus same-candidate retry sleeps — at
+  `min(request deadline, attempt start + cap)`, passed
+  to the transport as the deadline and used for the
+  retry-delay overrun check, applied only while an
+  untried candidate remains behind the member (the
+  sole/last member is never capped, so the cap only
+  hastens failover to a real alternative; `0` is a
+  config error, as is a magnitude past a week), and
+  `strategy.max_member_attempts` caps contacted sends
+  to one member, first send included, validated
+  `1..=strategy.max_attempts` (a cap above the global
+  one could never bind and is rejected rather than
+  carried as dead protection). When a member bound is
+  the constraint that ends an attempt, its
+  route-explanation entry carries the additive
+  `member_budget_exhausted: true`, serialized only
+  when true. Independently, a same-candidate retry
+  never fires before the upstream's stated
+  `Retry-After`: the effective delay is
+  `max(configured delay, stated wait)`; with an
+  untried alternative behind the member, a stated wait
+  longer than the configured delay fails over
+  immediately instead of sleeping inside the request;
+  the sole/last member sleeps the stated wait; and a
+  wait past the remaining (member, when capped) budget
+  ends the attempt instead of sleeping into a deadline
+  the retry could never beat.
+
 - **Wave 50 audit fixes** (batch A). Setting or deleting a
   persisted rate (`POST`/`DELETE /api/rates`) now purges the
   prompt cache bracketed around the rate refresh, like every

@@ -336,6 +336,27 @@ request_budget_ms = 180000
 # error — raise it explicitly for a longer chain. Whichever bound
 # (attempts or wall-clock) hits first ends failover.
 max_attempts = 16
+# Per-member retry budget (opt-in; omit both = today's
+# behaviour). max_member_elapsed_ms caps one combo
+# member's attempt (sends + same-candidate retry sleeps)
+# at min(request deadline, attempt start + cap) — only
+# while an untried candidate remains behind it; the
+# sole/last member is never capped, so the cap only
+# hastens failover to a real alternative.
+# max_member_attempts caps contacted sends to one member,
+# first send included (1..=max_attempts; multi-key
+# rotation inside one send counts as that send). A member
+# bound that ends an attempt is named in the route
+# explanation (member_budget_exhausted, present only
+# when true). Independently of these, a same-candidate
+# retry never fires before the upstream's stated
+# Retry-After: with an untried alternative behind the
+# member, a stated wait longer than the configured retry
+# delay fails over immediately instead of sleeping; the
+# sole/last member sleeps the stated wait within the
+# remaining budget.
+# max_member_elapsed_ms = 30000
+# max_member_attempts = 2
 # Connection / time-to-first-byte timeout per upstream attempt.
 connect_timeout_ms = 60000
 # First streamed chunk timeout (prompt prefill).

@@ -18,6 +18,24 @@ pub struct Policy {
     /// wall-clock bound is `request_budget`; whichever hits
     /// first ends failover with the best failure so far.
     pub max_attempts: u32,
+    /// Opt-in per-candidate wall-clock cap
+    /// (`strategy.max_member_elapsed_ms`). `None` = disabled,
+    /// today's behaviour. When set, one candidate's attempt
+    /// (sends + same-candidate retry sleeps) is bounded by
+    /// `min(request deadline, attempt start + cap)` — but
+    /// only while an untried candidate remains behind it:
+    /// the sole/last member is never capped, so the cap can
+    /// only hasten failover to a real alternative, never
+    /// turn a would-be serve into a terminal timeout.
+    pub max_member_elapsed: Option<Duration>,
+    /// Opt-in per-candidate contacted-send cap
+    /// (`strategy.max_member_attempts`): total sends to one
+    /// candidate, first send included, same-candidate
+    /// retries counting against it. `None` = disabled,
+    /// today's behaviour (the retry table and the global
+    /// `max_attempts` alone bound retries). Validated
+    /// `1..=max_attempts` in config.
+    pub max_member_attempts: Option<u32>,
     /// Abort an attempt if upstream response headers do not arrive in time.
     pub connect_timeout: Duration,
     /// Abort a stream if the first chunk does not arrive in time.
@@ -112,6 +130,8 @@ impl Default for Policy {
         Self {
             request_budget: Duration::from_secs(180),
             max_attempts: 16,
+            max_member_elapsed: None,
+            max_member_attempts: None,
             connect_timeout: Duration::from_secs(60),
             first_chunk_timeout: Duration::from_secs(200),
             chunk_stall_timeout: Duration::from_secs(360),

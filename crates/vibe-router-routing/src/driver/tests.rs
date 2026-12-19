@@ -208,6 +208,11 @@ pub enum Script {
     Json(u16, serde_json::Value),
     /// A JSON error carrying an upstream-stated `Retry-After`.
     JsonRetryAfter(u16, serde_json::Value, Duration),
+    /// A slow JSON answer: sleeps the delay, but is cut at
+    /// the request's deadline like the real transport
+    /// (a transport timeout), so per-member/global deadline
+    /// behaviour is observable.
+    DelayedJson(Duration, u16, serde_json::Value),
     /// An opened stream (no events scripted; the receiver
     /// just closes).
     Stream,
@@ -279,6 +284,31 @@ impl UpstreamClient for ScriptedUpstream {
                 retry_after: Some(retry_after),
                 dropped_fields: Vec::new(),
             },
+            Script::DelayedJson(delay, status, body) => {
+                let remaining = req
+                    .deadline
+                    .map(|d| d.saturating_duration_since(std::time::Instant::now()));
+                match remaining {
+                    Some(remaining) if delay > remaining => {
+                        tokio::time::sleep(remaining).await;
+                        UpstreamResponse::Transport(TransportError {
+                            kind: TransportErrorKind::Timeout,
+                            message: "deadline exceeded".into(),
+                            retry_after: None,
+                        })
+                    }
+                    _ => {
+                        tokio::time::sleep(delay).await;
+                        UpstreamResponse::Json {
+                            status,
+                            body,
+                            usage: Some(Usage::reported(1, 2)),
+                            retry_after: None,
+                            dropped_fields: Vec::new(),
+                        }
+                    }
+                }
+            }
             Script::Stream => {
                 let (_tx, events) = tokio::sync::mpsc::channel(1);
                 UpstreamResponse::Stream {
@@ -536,6 +566,329 @@ async fn attempt_cap_counts_same_candidate_retries() {
     let err = r.route(body).await.unwrap_err();
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
     assert!(err.message().contains("attempt cap 1"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn member_elapsed_cap_bounds_slow_first_member_second_serves() {
+    // Wave 50 batch B: the opt-in per-member elapsed cap
+    // cuts a slow first member at the cap (its send carries
+    // the member deadline) and the walk fails over with
+    // global budget to spare; the explanation says the
+    // member budget was the binding constraint.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_secs(5),
+            200,
+            ok_body("x"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_member_elapsed: Some(Duration::from_millis(50)),
+            ..quick_policy()
+        },
+    );
+    let started = std::time::Instant::now();
+    let (routed, e) = explained(&r, chain_body()).await;
+    let routed = routed.expect("second member serves");
+    assert_eq!(routed.provider, "b");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cap cut the slow member, not the 5s script: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(e.attempts[0].candidate, "a/x");
+    assert!(
+        e.attempts[0].member_budget_exhausted,
+        "member budget named as the binding constraint"
+    );
+    assert_eq!(e.attempts[0].sends, 1);
+    assert!(!e.attempts[1].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_elapsed_cap_never_caps_sole_or_last_member() {
+    // The cap only hastens failover to a real alternative:
+    // a sole member slower than the cap still serves, and
+    // so does the last member of a chain.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_millis(300),
+            200,
+            ok_body("m"),
+        )],
+    );
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_member_elapsed: Some(Duration::from_millis(50)),
+            ..quick_policy()
+        },
+    );
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let (routed, e) = explained(&r, body).await;
+    assert_eq!(routed.expect("sole member uncapped").provider, "p");
+    assert!(!e.attempts[0].member_budget_exhausted);
+
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_millis(300),
+            200,
+            ok_body("y"),
+        )],
+    );
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_member_elapsed: Some(Duration::from_millis(50)),
+            ..quick_policy()
+        },
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("last member uncapped").provider, "b");
+    assert!(
+        e.attempts.iter().all(|a| !a.member_budget_exhausted),
+        "no member budget bound anyone: {:?}",
+        e.attempts
+    );
+}
+
+#[tokio::test]
+async fn member_attempts_cap_refuses_retry_and_fails_over() {
+    // Wave 50 batch B: max_member_attempts counts the
+    // first send, so 1 refuses the 502 retry the table
+    // (and global cap) still allow, and the walk fails
+    // over instead of serving from the retry.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_member_attempts: Some(1),
+            ..quick_policy()
+        },
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("fails over").provider, "b");
+    assert_eq!(e.attempts[0].sends, 1);
+    assert!(e.attempts[0].member_budget_exhausted);
+    assert!(!e.attempts[1].member_budget_exhausted);
+
+    // A cap of 2 admits exactly the first send + one retry.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::Json(200, ok_body("m")),
+        ],
+    );
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_member_attempts: Some(2),
+            ..quick_policy()
+        },
+    );
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let (routed, e) = explained(&r, body).await;
+    routed.expect("retry within the member cap serves");
+    assert_eq!(e.attempts[0].sends, 2);
+    assert!(!e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_deadline_truncates_retry_sleep_to_failover() {
+    // The retry-delay overrun check runs against the
+    // member deadline: a 500ms retry sleep that fits the
+    // 5s global budget but not the 50ms member cap is not
+    // slept at all — the walk fails over immediately.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(503, err_body("overloaded"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(SlowRetryClassifier),
+        upstream,
+        Policy {
+            max_member_elapsed: Some(Duration::from_millis(50)),
+            ..quick_policy()
+        },
+    );
+    let mut explain = None;
+    let started = std::time::Instant::now();
+    let routed = r
+        .route_operation(
+            chain_body(),
+            vibe_router_core::UpstreamOperation::Chat,
+            None,
+            &mut explain,
+        )
+        .await
+        .expect("second member serves");
+    assert_eq!(routed.provider, "b");
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "retry sleep truncated by the member deadline: {:?}",
+        started.elapsed()
+    );
+    let e = explain.expect("sink filled");
+    assert_eq!(e.attempts[0].sends, 1, "no retry send after the cap");
+    assert!(e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn retry_after_floor_fails_over_immediately_with_alternative() {
+    // Wave 50 batch B: a member is never retried before
+    // its stated wait. TestClassifier would retry the 502
+    // after 1ms; the upstream stated 5s, and an untried
+    // alternative exists, so the walk fails over at once
+    // instead of sleeping (or retrying early).
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::JsonRetryAfter(
+            502,
+            err_body("bad gateway"),
+            Duration::from_secs(5),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let started = std::time::Instant::now();
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("fails over").provider, "b");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "no stated-wait sleep with an alternative: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        e.attempts[0].sends, 1,
+        "never retried before the stated wait"
+    );
+    assert!(
+        !e.attempts[0].member_budget_exhausted,
+        "the stated wait, not a member budget, ended the attempt"
+    );
+}
+
+#[tokio::test]
+async fn retry_after_floor_sleeps_stated_wait_for_sole_member() {
+    // With no alternative, the sole member's retry waits
+    // the stated 300ms, not the table's 1ms.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![
+            Script::JsonRetryAfter(502, err_body("bad gateway"), Duration::from_millis(300)),
+            Script::Json(200, ok_body("m")),
+        ],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let started = std::time::Instant::now();
+    let (routed, e) = explained(&r, body).await;
+    routed.expect("retry after the stated wait serves");
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "slept the stated wait, not the 1ms table delay: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(e.attempts[0].sends, 2);
+}
+
+#[tokio::test]
+async fn retry_after_beyond_remaining_budget_breaks_instead_of_sleeping() {
+    // A stated wait past the remaining budget ends the
+    // attempt (failover/terminal) rather than sleeping
+    // into a deadline the retry could never beat.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![
+            Script::JsonRetryAfter(502, err_body("bad gateway"), Duration::from_secs(5)),
+            Script::Json(200, ok_body("m")),
+        ],
+    );
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            request_budget: Duration::from_millis(200),
+            ..Policy::default()
+        },
+    );
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let started = std::time::Instant::now();
+    let (routed, e) = explained(&r, body).await;
+    routed.expect_err("stated wait beyond the budget is terminal");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "did not sleep the stated wait: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(e.attempts[0].sends, 1);
 }
 
 #[tokio::test]
