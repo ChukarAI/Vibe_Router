@@ -392,6 +392,15 @@ fn push_recorded(
 /// the field on every chunk; the old relay passed chunks through without
 /// it). An upstream-provided value is never overwritten.
 ///
+/// Upstream-sent `usage.cost` / `usage.cost_micros` /
+/// `usage.cost_details` are stripped: streaming carries no
+/// router `usage.cost` (the documented exception — the cost is
+/// not known until the stream ends and is recorded, the same
+/// reason the cost header is absent on streams), and an
+/// upstream figure must not masquerade as the router's. The
+/// recorded frames inherit the strip, so stream-cache replays
+/// are clean too.
+///
 /// Chunks that fail to parse pass through untouched: dropping a chunk over a
 /// cosmetic rewrite would corrupt the client's view of the conversation far
 /// worse than a mismatched model label.
@@ -399,6 +408,11 @@ fn rewrite_model(data: &str, requested_model: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(data) {
         Ok(mut v) if v.is_object() => {
             v["model"] = serde_json::Value::String(requested_model.to_string());
+            if let Some(usage) = v.get_mut("usage").and_then(|u| u.as_object_mut()) {
+                usage.remove("cost");
+                usage.remove("cost_micros");
+                usage.remove("cost_details");
+            }
             if v.get("created").is_none() {
                 let created = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -494,6 +508,41 @@ mod tests {
         assert_eq!(frames.last().unwrap(), "data: [DONE]");
         // Usage reported, not estimated.
         assert_eq!(outcome.usage, Usage::reported(4, 2));
+    }
+
+    #[tokio::test]
+    async fn upstream_usage_cost_is_stripped_from_streamed_chunks() {
+        // Streaming carries no usage.cost (documented
+        // exception): an upstream-sent cost must not reach the
+        // client — or the stream-cache recording — as if it
+        // were the router's recorded figure.
+        let usage_chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"hidden/upstream","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"cost":1.5,"cost_micros":1500000,"cost_details":{"upstream":true}}}"#;
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(usage_chunk.into()),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "my-combo",
+        )
+        .await;
+        assert!(outcome.completed);
+        assert_eq!(outcome.usage, Usage::reported(4, 2));
+        for frame in &frames {
+            assert!(!frame.contains("\"cost\""), "{frame}");
+            assert!(!frame.contains("cost_micros"), "{frame}");
+            assert!(!frame.contains("cost_details"), "{frame}");
+        }
+        // Token usage itself still relays.
+        assert!(
+            frames.iter().any(|f| f.contains("\"prompt_tokens\":4")),
+            "{frames:?}"
+        );
+        // Recorded frames inherit the strip (clean replays).
+        for frame in &outcome.recorded_frames {
+            let text = String::from_utf8_lossy(frame);
+            assert!(!text.contains("cost"), "{text}");
+        }
     }
 
     #[tokio::test]

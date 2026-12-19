@@ -1619,8 +1619,19 @@ pub async fn chat_completions(
                 role.clone(),
                 started.elapsed(),
             );
-            // Cached bodies are stored serialized; serve as-is.
-            let mut resp = Response::new(Body::from(hit.body));
+            // Cached bodies are stored serialized with no router
+            // cost (the put precedes recording/injection on a
+            // miss; any upstream-sent cost is overwritten here);
+            // a hit's true cost is 0, injected into the replayed
+            // copy only. Unparseable stored bytes serve raw.
+            let hit_body = match serde_json::from_str::<Value>(&hit.body) {
+                Ok(mut parsed) => {
+                    inject_usage_cost(&mut parsed, Some(0));
+                    parsed.to_string()
+                }
+                Err(_) => hit.body,
+            };
+            let mut resp = Response::new(Body::from(hit_body));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
@@ -1860,6 +1871,10 @@ pub async fn chat_completions(
                     fallbacks = routed.fell_back_past,
                     "non-streaming completion served"
                 );
+                // After recording (and after the cache put
+                // above, so the stored body carries no router cost):
+                // the body's usage.cost mirrors the header.
+                inject_usage_cost(&mut resp_body, cost);
                 let latency_ms = started.elapsed().as_millis() as u64;
                 let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
@@ -2243,11 +2258,12 @@ pub async fn anthropic_messages(
             // Cached bodies are stored serialized; parse for translation.
             let hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
-            let anthropic_resp = vibe_router_translate::openai_to_anthropic_response_with_stops(
+            let mut anthropic_resp = vibe_router_translate::openai_to_anthropic_response_with_stops(
                 &hit_body,
                 &requested_model,
                 &requested_stops,
             );
+            inject_usage_cost(&mut anthropic_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_route_headers(&mut resp, 0, Some("cache"));
@@ -2419,6 +2435,11 @@ pub async fn anthropic_messages(
                             }
                         }
                     }
+                    // After the pre-warm fixups: a pre-warm
+                    // without reported usage has no usage object
+                    // to carry cost (never synthesized); with
+                    // usage it carries the recorded cost.
+                    inject_usage_cost(&mut anthropic_resp, cost);
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
@@ -2734,8 +2755,9 @@ pub async fn responses(
             // Cached bodies are stored serialized; parse for translation.
             let hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
-            let responses_resp =
+            let mut responses_resp =
                 vibe_router_translate::openai_to_responses_response(&hit_body, &ctx);
+            inject_usage_cost(&mut responses_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_route_headers(&mut resp, 0, Some("cache"));
@@ -2877,8 +2899,9 @@ pub async fn responses(
                         .health
                         .record_provider_latency(&provider, started.elapsed().as_millis() as u64);
 
-                    let responses_resp =
+                    let mut responses_resp =
                         vibe_router_translate::openai_to_responses_response(&final_openai, &ctx);
+                    inject_usage_cost(&mut responses_resp, cost);
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
@@ -3342,6 +3365,7 @@ async fn side_route(
                     if operation == UpstreamOperation::ImagesGenerations {
                         ensure_created(&mut resp_body);
                     }
+                    inject_usage_cost(&mut resp_body, cost);
                     (StatusCode::OK, Json(resp_body)).into_response()
                 }
                 UpstreamResponse::Binary(binary) => {
@@ -4168,6 +4192,11 @@ fn openai_committed_stream(
                             body["model"] = Value::String(requested_model.clone());
                         }
                         ensure_created(&mut body);
+                        // Streaming carries no usage.cost (the
+                        // documented exception, as with the cost
+                        // header): strip any upstream-sent cost
+                        // from this replayed frame too.
+                        inject_usage_cost(&mut body, None);
                         let usage = routed
                             .usage
                             .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
@@ -4993,6 +5022,133 @@ fn attach_route_headers(resp: &mut Response, failovers: u32, served_model: Optio
             h.insert("x-vibe-router-served-model", v.clone());
             h.insert("x-vr-served-model", v);
         }
+    }
+}
+
+/// Mirror the recorded per-request cost into a non-streaming
+/// response body's `usage` object, so clients that never read
+/// headers still see what the request cost: `usage.cost` in
+/// USD (micro-dollars / 1e6) beside the exact integer
+/// `usage.cost_micros`, the same figure the
+/// `x-vibe-router-cost-micros` header carries.
+///
+/// `Some(m)` overwrites any upstream-sent cost (the router's
+/// recorded figure is the one the operator's rates produced)
+/// and drops `cost_details`, whose breakdown would describe
+/// the upstream's pricing, not the router's. `None` — cost
+/// unknown (unpriced, or the usage record failed) — removes
+/// `cost`/`cost_micros`/`cost_details` rather than letting an
+/// upstream figure masquerade as the router's, exactly as the
+/// cost header is omitted then. A body with no `usage` object
+/// is left untouched: usage is never synthesized just to carry
+/// cost. Cache hits pass a true `Some(0)`.
+///
+/// Streaming is the documented exception: no `usage.cost` is
+/// injected into streams (the cost is not known when headers
+/// and early chunks go out, the same reason the cost header is
+/// absent there), and upstream-sent cost fields are stripped
+/// from relayed chunks (see `sse::rewrite_model`).
+fn inject_usage_cost(body: &mut Value, cost_micros: Option<u64>) {
+    let Some(usage) = body.get_mut("usage").and_then(Value::as_object_mut) else {
+        return;
+    };
+    match cost_micros {
+        Some(micros) => {
+            usage.insert("cost".to_string(), json!(micros as f64 / 1_000_000.0));
+            usage.insert("cost_micros".to_string(), json!(micros));
+            usage.remove("cost_details");
+        }
+        None => {
+            usage.remove("cost");
+            usage.remove("cost_micros");
+            usage.remove("cost_details");
+        }
+    }
+}
+
+#[cfg(test)]
+mod inject_usage_cost_tests {
+    use super::*;
+
+    #[test]
+    fn priced_overwrites_upstream_cost_and_drops_details() {
+        let mut body = json!({
+            "id": "c1",
+            "usage": {
+                "prompt_tokens": 7,
+                "completion_tokens": 5,
+                "cost": 9.99,
+                "cost_micros": 9_990_000,
+                "cost_details": {"upstream": true}
+            }
+        });
+        inject_usage_cost(&mut body, Some(12));
+        assert_eq!(body["usage"]["cost_micros"], 12);
+        assert_eq!(body["usage"]["cost"].as_f64(), Some(0.000012));
+        assert!(body["usage"].get("cost_details").is_none(), "{body}");
+        // Token fields are untouched.
+        assert_eq!(body["usage"]["prompt_tokens"], 7);
+        assert_eq!(body["usage"]["completion_tokens"], 5);
+    }
+
+    #[test]
+    fn zero_cost_is_a_true_zero() {
+        // Cache hits: cost 0 stated, not omitted.
+        let mut body = json!({"usage": {"prompt_tokens": 7, "completion_tokens": 5}});
+        inject_usage_cost(&mut body, Some(0));
+        assert_eq!(body["usage"]["cost_micros"], 0);
+        assert_eq!(body["usage"]["cost"].as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn unknown_cost_strips_upstream_cost_fields() {
+        // Unpriced / record failed: no upstream figure may
+        // masquerade as the router's recorded cost.
+        let mut body = json!({
+            "usage": {
+                "prompt_tokens": 7,
+                "cost": 1.5,
+                "cost_micros": 1_500_000,
+                "cost_details": {"upstream": true}
+            }
+        });
+        inject_usage_cost(&mut body, None);
+        for field in ["cost", "cost_micros", "cost_details"] {
+            assert!(body["usage"].get(field).is_none(), "{field}: {body}");
+        }
+        assert_eq!(body["usage"]["prompt_tokens"], 7);
+    }
+
+    #[test]
+    fn no_usage_object_is_never_synthesized() {
+        for cost in [Some(12), Some(0), None] {
+            let mut body = json!({"id": "c1", "choices": []});
+            inject_usage_cost(&mut body, cost);
+            assert!(body.get("usage").is_none(), "{cost:?}: {body}");
+        }
+        // Non-object usage (null / string / number) and a
+        // non-object body are left exactly as served.
+        for mut body in [
+            json!({"usage": null}),
+            json!({"usage": "lots"}),
+            json!({"usage": 42}),
+            json!(["usage"]),
+            json!("usage"),
+        ] {
+            let before = body.clone();
+            inject_usage_cost(&mut body, Some(12));
+            assert_eq!(body, before);
+            inject_usage_cost(&mut body, None);
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn cost_is_micros_over_a_million_usd() {
+        let mut body = json!({"usage": {}});
+        inject_usage_cost(&mut body, Some(1_234_567));
+        assert_eq!(body["usage"]["cost_micros"], 1_234_567);
+        assert_eq!(body["usage"]["cost"].as_f64(), Some(1.234567));
     }
 }
 

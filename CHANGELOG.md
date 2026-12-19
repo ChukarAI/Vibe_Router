@@ -6,6 +6,28 @@ such change is called out below.
 
 ## Unreleased
 
+- **Per-request `usage.cost` in response bodies** (wave 38
+  batch B). Every non-streaming response whose body carries a
+  `usage` object — chat completions, Anthropic messages,
+  Responses, and JSON side endpoints (embeddings included) —
+  now mirrors the recorded cost into the body: `usage.cost`
+  in USD beside the exact integer `usage.cost_micros`, the
+  same figure as the `x-vibe-router-cost-micros` header and
+  the stored usage row, so clients that never read headers
+  still see what a request cost. Injection happens after
+  recording (and after the cache put, so stored bodies carry
+  no router cost); cache hits state a true `0`. An unknown cost
+  (unpriced model, or the usage record failed) removes
+  `cost`/`cost_micros`/`cost_details` rather than relaying an
+  upstream-sent figure as the router's own, and a body with
+  no `usage` object never gains one just to carry cost (an
+  Anthropic cache pre-warm without reported usage still has
+  no usage object; with usage it carries the recorded cost).
+  Streaming is the exception, plainly: streams carry no
+  `usage.cost` and no cost header — the cost is not known
+  until the stream ends and is recorded — and upstream-sent
+  cost fields are stripped from relayed chunks.
+
 - **Audit fixes** (wave 38 batch A). Multipart boundaries now
   carry 128 unpredictable bits (time/pid/counter hash) instead
   of the guessable `----vibe-router-{total}-{counter}`, so a

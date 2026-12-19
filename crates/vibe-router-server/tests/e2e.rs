@@ -2441,7 +2441,10 @@ async fn cache_hit_returns_identical_body_with_hit_header() {
     assert_eq!(r1.headers().get("x-vr-cache").unwrap(), "MISS");
     let body1: serde_json::Value = r1.json().await.unwrap();
 
-    // Second identical call: HIT, identical body, upstream NOT contacted again.
+    // Second identical call: HIT, upstream NOT contacted again.
+    // The replay is the exact response except per-request cost:
+    // good/m is unpriced, so the miss states no usage.cost,
+    // while the hit states its true 0 (wave 38 batch B).
     let r2 = c
         .post(format!("{base}/v1/chat/completions"))
         .json(&payload)
@@ -2450,7 +2453,12 @@ async fn cache_hit_returns_identical_body_with_hit_header() {
         .unwrap();
     assert_eq!(r2.status(), 200);
     assert_eq!(r2.headers().get("x-vr-cache").unwrap(), "HIT");
-    let body2: serde_json::Value = r2.json().await.unwrap();
+    let mut body2: serde_json::Value = r2.json().await.unwrap();
+    assert_eq!(body2["usage"]["cost_micros"], 0, "{body2}");
+    assert_eq!(body2["usage"]["cost"].as_f64(), Some(0.0), "{body2}");
+    let usage2 = body2["usage"].as_object_mut().unwrap();
+    usage2.remove("cost");
+    usage2.remove("cost_micros");
     assert_eq!(body1, body2, "cache must replay the exact response");
     assert_eq!(mock.request_count(), 1, "upstream hit exactly once");
 }
@@ -12894,4 +12902,364 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         resp.headers()["vary"].to_str().unwrap().contains("Origin"),
         "Vary: Origin on the refused preflight too"
     );
+}
+
+// ------------------------------------------------- usage.cost (wave 38 batch B)
+//
+// Per-request cost mirrored into non-streaming response bodies:
+// `usage.cost` (USD) + `usage.cost_micros` (exact integer), the
+// same figure as the `x-vibe-router-cost-micros` header and the
+// stored usage row. Unknown cost (unpriced) strips any
+// upstream-sent cost fields instead of passing them off as the
+// router's; cache hits state a true 0; streams carry none.
+
+/// Upstream body whose usage carries a (wrong, upstream-priced)
+/// cost the router must overwrite or strip, never relay.
+const UPSTREAM_COST_BODY: &str = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":5,"cost":9.99,"cost_micros":9990000,"cost_details":{"upstream":true}}}"#;
+
+/// combo_cfg/cached_cfg with a declared $1-per-million-token
+/// price on both members, so OK_BODY / UPSTREAM_COST_BODY
+/// (7 prompt + 5 completion) cost exactly 12 micro-dollars.
+fn usage_cost_cfg(good_url: &str, bad_url: &str, cache: bool) -> AppConfig {
+    let mut cfg = if cache {
+        cached_cfg(good_url, bad_url)
+    } else {
+        combo_cfg(good_url, bad_url)
+    };
+    for provider in &mut cfg.providers {
+        provider.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+            prompt: 1_000_000,
+            completion: 1_000_000,
+        });
+    }
+    cfg.router.providers = cfg.providers.clone();
+    cfg
+}
+
+fn assert_body_usage_cost(v: &serde_json::Value, micros: u64) {
+    assert_eq!(v["usage"]["cost_micros"], micros, "{v}");
+    assert_eq!(
+        v["usage"]["cost"].as_f64(),
+        Some(micros as f64 / 1_000_000.0),
+        "{v}"
+    );
+    assert!(v["usage"].get("cost_details").is_none(), "{v}");
+}
+
+fn assert_body_no_usage_cost(v: &serde_json::Value) {
+    for field in ["cost", "cost_micros", "cost_details"] {
+        assert!(v["usage"].get(field).is_none(), "{field} leaked: {v}");
+    }
+}
+
+#[tokio::test]
+async fn usage_cost_priced_chat_body_header_and_stored_row_agree_e2e() {
+    let mock = MockUpstream::json(200, "OK", UPSTREAM_COST_BODY).await;
+    let (base, state) = spawn_server(&usage_cost_cfg(&mock.url(), &mock.url(), false)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // Header (both spellings), body, and stored row: one figure.
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "12");
+    assert_eq!(resp.headers()["x-vr-cost-micros"], "12");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 12);
+    assert_eq!(v["usage"]["prompt_tokens"], 7, "{v}");
+
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), 1, "exactly one usage row");
+    assert_eq!(rows[0].record.cost_micros, 12, "stored cost matches body");
+}
+
+#[tokio::test]
+async fn usage_cost_unpriced_chat_strips_upstream_cost_e2e() {
+    // good/m unpriced: cost unknown, so the header is absent
+    // and the upstream's own cost fields are stripped rather
+    // than masquerading as the router's figure.
+    let mock = MockUpstream::json(200, "OK", UPSTREAM_COST_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-cost-micros").is_none());
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_no_usage_cost(&v);
+    assert_eq!(v["usage"]["prompt_tokens"], 7, "tokens still relay: {v}");
+    assert_eq!(v["usage"]["completion_tokens"], 5, "{v}");
+}
+
+#[tokio::test]
+async fn usage_cost_cache_hit_zero_while_miss_real_e2e() {
+    // The stored body stays cost-free (put precedes recording),
+    // so the replay states the hit's true 0 — never the miss's
+    // 12 replayed as if this request spent it.
+    let mock = MockUpstream::json(200, "OK", UPSTREAM_COST_BODY).await;
+    let (base, _state) = spawn_server(&usage_cost_cfg(&mock.url(), &mock.url(), true)).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "MISS");
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "12");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 12);
+
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "0");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 0);
+    assert_eq!(mock.request_count(), 1, "hit never contacted upstream");
+}
+
+#[tokio::test]
+async fn usage_cost_anthropic_priced_unpriced_and_cache_hit_e2e() {
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    // Priced + cache on: miss carries 12, hit carries 0.
+    let mock = MockUpstream::json(200, "OK", UPSTREAM_COST_BODY).await;
+    let (base, _state) = spawn_server(&usage_cost_cfg(&mock.url(), &mock.url(), true)).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "MISS");
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "12");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 12);
+    assert_eq!(v["usage"]["input_tokens"], 7, "{v}");
+    assert_eq!(v["usage"]["output_tokens"], 5, "{v}");
+
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "0");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 0);
+    assert_eq!(mock.request_count(), 1, "hit never contacted upstream");
+
+    // Unpriced: no cost fields, no cost header.
+    let mock = MockUpstream::json(200, "OK", UPSTREAM_COST_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-cost-micros").is_none());
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_no_usage_cost(&v);
+}
+
+#[tokio::test]
+async fn usage_cost_responses_priced_unpriced_and_cache_hit_e2e() {
+    let payload = serde_json::json!({"model": "good/m", "input": "hi"});
+    // Priced + cache on: miss carries 12, hit carries 0.
+    let mock = MockUpstream::json(200, "OK", UPSTREAM_COST_BODY).await;
+    let (base, _state) = spawn_server(&usage_cost_cfg(&mock.url(), &mock.url(), true)).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "MISS");
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "12");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 12);
+    assert_eq!(v["usage"]["input_tokens"], 7, "{v}");
+    assert_eq!(v["usage"]["output_tokens"], 5, "{v}");
+
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "0");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 0);
+    assert_eq!(mock.request_count(), 1, "hit never contacted upstream");
+
+    // Unpriced: no cost fields, no cost header.
+    let mock = MockUpstream::json(200, "OK", UPSTREAM_COST_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-router-cost-micros").is_none());
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_no_usage_cost(&v);
+}
+
+#[tokio::test]
+async fn usage_cost_prewarm_with_usage_carries_cost_without_usage_none_e2e() {
+    // Priced Anthropic candidate. With reported usage the
+    // pre-warm answer carries the recorded cost (body == header);
+    // without usage there is no usage object at all — cost is
+    // never synthesized into existence.
+    let no_usage_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":"max_tokens"}"#;
+    let anthropic = MockUpstream::sequence(vec![
+        Reply::Json(200, PREWARM_EMPTY_BODY.to_string()),
+        Reply::Json(200, no_usage_body.to_string()),
+    ])
+    .await;
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&anthropic.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&prewarm_payload("good/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let header_micros: u64 = resp.headers()["x-vibe-router-cost-micros"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(header_micros > 0, "cache-write usage priced");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["content"], serde_json::json!([]), "{v}");
+    assert_body_usage_cost(&v, header_micros);
+
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&prewarm_payload("good/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v.get("usage").is_none(), "no usage object synthesized: {v}");
+}
+
+#[tokio::test]
+async fn usage_cost_embeddings_gains_cost_e2e() {
+    // Side-endpoint JSON arm: embeddings usage gains the
+    // recorded cost (3 prompt tokens at $1/M = 3 micros),
+    // overwriting the upstream-sent figure.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":3,"total_tokens":3,"cost":9.99,"cost_details":{"upstream":true}}}"#,
+    )
+    .await;
+    let mut emb = capable_provider("emb", &mock.url(), &["embeddings"]);
+    emb.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    let cfg = side_cfg(vec![emb], vec![]);
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "emb/m", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "3");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 3);
+}
+
+#[tokio::test]
+async fn usage_cost_streamed_chunk_upstream_cost_stripped_e2e() {
+    // Documented streaming exception: even priced, a stream
+    // carries no usage.cost and no cost header — and an
+    // upstream-sent cost in a chunk is stripped, not relayed.
+    let chunks = vec![
+        r#"data: {"id":"s1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#
+            .to_string()
+            + "\n\n",
+        r#"data: {"id":"s1","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":9.99,"cost_micros":9990000,"cost_details":{"upstream":true}}}"#
+            .to_string()
+            + "\n\n",
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let mock = MockUpstream::sse(chunks).await;
+    let (base, _state) = spawn_server(&usage_cost_cfg(&mock.url(), &mock.url(), false)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("x-vibe-router-cost-micros").is_none(),
+        "no cost header on streams"
+    );
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("\"prompt_tokens\":3"), "usage relays: {text}");
+    assert!(!text.contains("\"cost\""), "upstream cost stripped: {text}");
+    assert!(!text.contains("cost_micros"), "{text}");
+    assert!(!text.contains("cost_details"), "{text}");
+    assert!(text.contains("data: [DONE]"), "{text}");
 }
