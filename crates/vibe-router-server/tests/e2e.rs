@@ -13568,7 +13568,8 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
 // upstream-sent cost fields instead of passing them off as the
 // router's; cache hits state a true 0. OpenAI streams carry the
 // recorded cost in the held terminal usage chunk (wave 41
-// batch B); Anthropic/Responses streams remain the exception.
+// batch B); Anthropic/Responses streams carry it in the held
+// terminal event (wave 45 batch A).
 
 /// Upstream body whose usage carries a (wrong, upstream-priced)
 /// cost the router must overwrite or strip, never relay.
@@ -14144,6 +14145,102 @@ async fn usage_cost_early_commit_stream_and_json_carry_recorded_cost_e2e() {
     let rows = wait_rows(&state, 1).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].record.cost_micros, 12);
+}
+
+#[tokio::test]
+async fn usage_cost_streamed_anthropic_terminal_carries_recorded_cost_e2e() {
+    // Wave 45: Anthropic streams join OpenAI — the terminal
+    // message_delta is held, the row recorded, and its usage
+    // carries the recorded cost (3+2 tokens at $1/M = 5 micros),
+    // exactly once, before message_stop. Unpriced carries none.
+    let mock = MockUpstream::sse(streamed_cost_chunks()).await;
+    let (base, state) = spawn_server(&usage_cost_cfg(&mock.url(), &mock.url(), false)).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("message_delta"), "{text}");
+    assert!(text.contains("\"cost_micros\":5"), "recorded cost: {text}");
+    assert!(!text.contains("9.99"), "upstream cost overwritten: {text}");
+    assert_eq!(text.matches("cost_micros").count(), 1, "{text}");
+    assert!(
+        text.find("cost_micros").unwrap() < text.rfind("message_stop").unwrap(),
+        "{text}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows.len(), 1, "exactly one usage row: {rows:?}");
+    assert_eq!(rows[0].record.cost_micros, 5);
+
+    let mock = MockUpstream::sse(streamed_cost_chunks()).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains("cost_micros"), "unknown cost absent: {text}");
+    assert!(text.contains("message_stop"), "{text}");
+}
+
+#[tokio::test]
+async fn usage_cost_streamed_responses_terminal_carries_recorded_cost_e2e() {
+    // Wave 45: Responses streams — response.completed carries
+    // response.usage.cost_micros equal to the stored row.
+    let mock = MockUpstream::sse(streamed_cost_chunks()).await;
+    let (base, state) = spawn_server(&usage_cost_cfg(&mock.url(), &mock.url(), false)).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "input": "hi",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("response.completed"), "{text}");
+    assert!(text.contains("\"cost_micros\":5"), "recorded cost: {text}");
+    assert!(!text.contains("9.99"), "upstream cost overwritten: {text}");
+    assert_eq!(text.matches("cost_micros").count(), 1, "{text}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows.len(), 1, "exactly one usage row: {rows:?}");
+    assert_eq!(rows[0].record.cost_micros, 5);
+
+    let mock = MockUpstream::sse(streamed_cost_chunks()).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "input": "hi",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains("cost_micros"), "unknown cost absent: {text}");
+    assert!(text.contains("response.completed"), "{text}");
 }
 
 // ------------------------------------------------- /v1/models filters (wave 41 batch B)

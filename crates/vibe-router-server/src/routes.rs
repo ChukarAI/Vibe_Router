@@ -2711,36 +2711,52 @@ pub async fn anthropic_messages(
                     let explanation = explanation_json(&explain);
 
                     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                    let mut candidate_rec = Candidate::direct(&served_model);
+                    candidate_rec.combo = combo.clone();
+                    let resolver = stream_cost_resolver(
+                        state.clone(),
+                        requested_model.clone(),
+                        candidate_rec,
+                        provider.clone(),
+                        failovers,
+                        role_clone.clone(),
+                        explanation.clone(),
+                        started,
+                    );
                     tokio::spawn(async move {
                         // Hold the concurrency slot until the
                         // stream task finishes (stream end).
                         let _permit = permit;
-                        let (completed, client_disconnected, final_usage) = anthropic_stream_task(
-                            events,
-                            &request_model,
-                            request_stops,
-                            tx,
-                            sse::HEARTBEAT_INTERVAL,
-                        )
-                        .await;
-                        let mut cand_rec = Candidate::direct(&served_model);
-                        cand_rec.combo = combo;
-                        let mut rec = record_for(
-                            &request_model,
-                            &cand_rec,
-                            &provider_echo,
-                            stream_status(completed, client_disconnected),
-                            true,
-                            &final_usage,
-                            started2,
-                            failovers,
-                            role_clone,
-                        );
-                        if client_disconnected && !completed {
-                            rec.error_code = Some("client_disconnected".to_string());
+                        let (completed, client_disconnected, final_usage, usage_recorded) =
+                            anthropic_stream_task(
+                                events,
+                                &request_model,
+                                request_stops,
+                                tx,
+                                sse::HEARTBEAT_INTERVAL,
+                                Some(resolver),
+                            )
+                            .await;
+                        if !usage_recorded {
+                            let mut cand_rec = Candidate::direct(&served_model);
+                            cand_rec.combo = combo;
+                            let mut rec = record_for(
+                                &request_model,
+                                &cand_rec,
+                                &provider_echo,
+                                stream_status(completed, client_disconnected),
+                                true,
+                                &final_usage,
+                                started2,
+                                failovers,
+                                role_clone,
+                            );
+                            if client_disconnected && !completed {
+                                rec.error_code = Some("client_disconnected".to_string());
+                            }
+                            rec.route_explanation = explanation;
+                            let _ = state2.record_usage(rec).await;
                         }
-                        rec.route_explanation = explanation;
-                        let _ = state2.record_usage(rec).await;
                         state2.health.record_provider_latency(
                             &provider_echo,
                             started2.elapsed().as_millis() as u64,
@@ -3347,30 +3363,51 @@ pub async fn responses(
                     let explanation = explanation_json(&explain);
 
                     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                    let mut candidate_rec = Candidate::direct(&served_model);
+                    candidate_rec.combo = combo.clone();
+                    let resolver = stream_cost_resolver(
+                        state.clone(),
+                        requested_model.clone(),
+                        candidate_rec,
+                        provider.clone(),
+                        failovers,
+                        role_clone.clone(),
+                        explanation.clone(),
+                        started,
+                    );
                     tokio::spawn(async move {
                         // Hold the concurrency slot until the
                         // stream task finishes (stream end).
                         let _permit = permit;
-                        let (completed, client_disconnected, final_usage) =
-                            responses_stream_task(events, ctx, tx, sse::HEARTBEAT_INTERVAL).await;
-                        let mut cand_rec = Candidate::direct(&served_model);
-                        cand_rec.combo = combo;
-                        let mut rec = record_for(
-                            &request_model,
-                            &cand_rec,
-                            &provider_echo,
-                            stream_status(completed, client_disconnected),
-                            true,
-                            &final_usage,
-                            started2,
-                            failovers,
-                            role_clone,
-                        );
-                        if client_disconnected && !completed {
-                            rec.error_code = Some("client_disconnected".to_string());
+                        let (completed, client_disconnected, final_usage, usage_recorded) =
+                            responses_stream_task(
+                                events,
+                                ctx,
+                                tx,
+                                sse::HEARTBEAT_INTERVAL,
+                                Some(resolver),
+                            )
+                            .await;
+                        if !usage_recorded {
+                            let mut cand_rec = Candidate::direct(&served_model);
+                            cand_rec.combo = combo;
+                            let mut rec = record_for(
+                                &request_model,
+                                &cand_rec,
+                                &provider_echo,
+                                stream_status(completed, client_disconnected),
+                                true,
+                                &final_usage,
+                                started2,
+                                failovers,
+                                role_clone,
+                            );
+                            if client_disconnected && !completed {
+                                rec.error_code = Some("client_disconnected".to_string());
+                            }
+                            rec.route_explanation = explanation;
+                            let _ = state2.record_usage(rec).await;
                         }
-                        rec.route_explanation = explanation;
-                        let _ = state2.record_usage(rec).await;
                         state2.health.record_provider_latency(
                             &provider_echo,
                             started2.elapsed().as_millis() as u64,
@@ -4811,32 +4848,48 @@ fn anthropic_committed_stream(
                     UpstreamResponse::Stream { events, .. } => {
                         let combo = candidate.combo.clone();
                         let served_model = candidate.model.clone();
-                        let (completed, client_disconnected, final_usage) = anthropic_stream_task(
-                            events,
-                            &requested_model,
-                            requested_stops.clone(),
-                            tx,
-                            sse::HEARTBEAT_INTERVAL,
-                        )
-                        .await;
-                        let mut cand_rec = Candidate::direct(&served_model);
-                        cand_rec.combo = combo;
-                        let mut rec = record_for(
-                            &requested_model,
-                            &cand_rec,
-                            &provider,
-                            stream_status(completed, client_disconnected),
-                            true,
-                            &final_usage,
-                            started,
+                        let mut candidate_rec = Candidate::direct(&served_model);
+                        candidate_rec.combo = combo.clone();
+                        let resolver = stream_cost_resolver(
+                            state.clone(),
+                            requested_model.clone(),
+                            candidate_rec,
+                            provider.clone(),
                             failovers,
-                            role,
+                            role.clone(),
+                            explanation_json(&explain),
+                            started,
                         );
-                        if client_disconnected && !completed {
-                            rec.error_code = Some("client_disconnected".to_string());
+                        let (completed, client_disconnected, final_usage, usage_recorded) =
+                            anthropic_stream_task(
+                                events,
+                                &requested_model,
+                                requested_stops.clone(),
+                                tx,
+                                sse::HEARTBEAT_INTERVAL,
+                                Some(resolver),
+                            )
+                            .await;
+                        if !usage_recorded {
+                            let mut cand_rec = Candidate::direct(&served_model);
+                            cand_rec.combo = combo;
+                            let mut rec = record_for(
+                                &requested_model,
+                                &cand_rec,
+                                &provider,
+                                stream_status(completed, client_disconnected),
+                                true,
+                                &final_usage,
+                                started,
+                                failovers,
+                                role,
+                            );
+                            if client_disconnected && !completed {
+                                rec.error_code = Some("client_disconnected".to_string());
+                            }
+                            rec.route_explanation = explanation_json(&explain);
+                            let _ = state.record_usage(rec).await;
                         }
-                        rec.route_explanation = explanation_json(&explain);
-                        let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
                             started.elapsed().as_millis() as u64,
@@ -4853,22 +4906,15 @@ fn anthropic_committed_stream(
                         let usage = routed
                             .usage
                             .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
-                        let anthropic_resp =
+                        let mut anthropic_resp =
                             vibe_router_translate::openai_to_anthropic_response_with_stops(
                                 &final_openai,
                                 &requested_model,
                                 &requested_stops,
                             );
-                        for ev in vibe_router_translate::anthropic_response_to_stream_events(
-                            &anthropic_resp,
-                        ) {
-                            if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
+                        // Record before synthesizing so the
+                        // terminal message_delta carries the
+                        // recorded cost, like a held stream.
                         let mut rec = record_for(
                             &requested_model,
                             &candidate,
@@ -4881,7 +4927,18 @@ fn anthropic_committed_stream(
                             role,
                         );
                         rec.route_explanation = explanation_json(&explain);
-                        let _ = state.record_usage(rec).await;
+                        let cost = state.record_usage(rec).await;
+                        inject_usage_cost(&mut anthropic_resp, cost);
+                        for ev in vibe_router_translate::anthropic_response_to_stream_events(
+                            &anthropic_resp,
+                        ) {
+                            if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         state.health.record_provider_latency(
                             &provider,
                             started.elapsed().as_millis() as u64,
@@ -4985,26 +5042,47 @@ fn responses_committed_stream(
                     UpstreamResponse::Stream { events, .. } => {
                         let combo = candidate.combo.clone();
                         let served_model = candidate.model.clone();
-                        let (completed, client_disconnected, final_usage) =
-                            responses_stream_task(events, ctx, tx, sse::HEARTBEAT_INTERVAL).await;
-                        let mut cand_rec = Candidate::direct(&served_model);
-                        cand_rec.combo = combo;
-                        let mut rec = record_for(
-                            &requested_model,
-                            &cand_rec,
-                            &provider,
-                            stream_status(completed, client_disconnected),
-                            true,
-                            &final_usage,
-                            started,
+                        let mut candidate_rec = Candidate::direct(&served_model);
+                        candidate_rec.combo = combo.clone();
+                        let resolver = stream_cost_resolver(
+                            state.clone(),
+                            requested_model.clone(),
+                            candidate_rec,
+                            provider.clone(),
                             failovers,
-                            role,
+                            role.clone(),
+                            explanation_json(&explain),
+                            started,
                         );
-                        if client_disconnected && !completed {
-                            rec.error_code = Some("client_disconnected".to_string());
+                        let (completed, client_disconnected, final_usage, usage_recorded) =
+                            responses_stream_task(
+                                events,
+                                ctx,
+                                tx,
+                                sse::HEARTBEAT_INTERVAL,
+                                Some(resolver),
+                            )
+                            .await;
+                        if !usage_recorded {
+                            let mut cand_rec = Candidate::direct(&served_model);
+                            cand_rec.combo = combo;
+                            let mut rec = record_for(
+                                &requested_model,
+                                &cand_rec,
+                                &provider,
+                                stream_status(completed, client_disconnected),
+                                true,
+                                &final_usage,
+                                started,
+                                failovers,
+                                role,
+                            );
+                            if client_disconnected && !completed {
+                                rec.error_code = Some("client_disconnected".to_string());
+                            }
+                            rec.route_explanation = explanation_json(&explain);
+                            let _ = state.record_usage(rec).await;
                         }
-                        rec.route_explanation = explanation_json(&explain);
-                        let _ = state.record_usage(rec).await;
                         state.health.record_provider_latency(
                             &provider,
                             started.elapsed().as_millis() as u64,
@@ -5021,20 +5099,14 @@ fn responses_committed_stream(
                         let usage = routed
                             .usage
                             .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
-                        let responses_resp = vibe_router_translate::openai_to_responses_response(
-                            &final_openai,
-                            &ctx,
-                        );
-                        for ev in vibe_router_translate::responses_response_to_stream_events(
-                            &responses_resp,
-                        ) {
-                            if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
+                        let mut responses_resp =
+                            vibe_router_translate::openai_to_responses_response(
+                                &final_openai,
+                                &ctx,
+                            );
+                        // Record before synthesizing so
+                        // response.completed carries the recorded
+                        // cost, like a held stream.
                         let mut rec = record_for(
                             &requested_model,
                             &candidate,
@@ -5047,7 +5119,18 @@ fn responses_committed_stream(
                             role,
                         );
                         rec.route_explanation = explanation_json(&explain);
-                        let _ = state.record_usage(rec).await;
+                        let cost = state.record_usage(rec).await;
+                        inject_usage_cost(&mut responses_resp, cost);
+                        for ev in vibe_router_translate::responses_response_to_stream_events(
+                            &responses_resp,
+                        ) {
+                            if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         state.health.record_provider_latency(
                             &provider,
                             started.elapsed().as_millis() as u64,
@@ -5543,6 +5626,151 @@ fn error_response(err: &RouterError) -> Response {
     crate::error::into_response(err)
 }
 
+/// Parse one synthesized SSE event (`event: name\ndata: {json}`).
+fn parse_sse_event(ev: &str) -> Option<(String, Value)> {
+    let mut name = None;
+    let mut data = None;
+    for line in ev.lines() {
+        if let Some(rest) = line.strip_prefix("event:") {
+            name = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data = Some(rest.trim().to_string());
+        }
+    }
+    let value: Value = serde_json::from_str(&data?).ok()?;
+    Some((name?, value))
+}
+
+fn format_sse_event(name: &str, value: &Value) -> String {
+    format!("event: {name}\ndata: {value}\n\n")
+}
+
+/// Anthropic terminal usage event: `message_delta` carrying the
+/// cumulative `usage` object — the frame that gains the recorded
+/// `usage.cost`, mirroring the OpenAI held usage chunk.
+fn anthropic_terminal_usage(ev: &str) -> bool {
+    parse_sse_event(ev).is_some_and(|(_, v)| {
+        v.get("type").and_then(Value::as_str) == Some("message_delta")
+            && v.get("usage").is_some_and(Value::is_object)
+    })
+}
+
+/// Responses terminal usage event: `response.completed` /
+/// `response.incomplete` carrying `response.usage`.
+fn responses_terminal_usage(ev: &str) -> bool {
+    parse_sse_event(ev).is_some_and(|(_, v)| {
+        matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("response.completed" | "response.incomplete")
+        ) && v
+            .get("response")
+            .and_then(|r| r.get("usage"))
+            .is_some_and(Value::is_object)
+    })
+}
+
+/// Inject the recorded cost into a held terminal event. Unknown
+/// cost strips (never a fabricated 0), exactly like the
+/// non-streaming bodies.
+fn inject_terminal_cost(ev: &str, cost: Option<u64>, responses: bool) -> String {
+    let Some((name, mut value)) = parse_sse_event(ev) else {
+        return ev.to_string();
+    };
+    if responses {
+        if let Some(resp) = value.get_mut("response") {
+            inject_usage_cost(resp, cost);
+        }
+    } else {
+        inject_usage_cost(&mut value, cost);
+    }
+    format_sse_event(&name, &value)
+}
+
+/// Send synthesized events, holding the terminal usage event (and
+/// everything after it, preserving order) when `hold` is set so
+/// the recorded cost can be injected before the client sees it.
+/// Returns true when the client disconnected.
+async fn send_stream_events(
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    events: Vec<String>,
+    deadline: std::time::Duration,
+    held: &mut Vec<String>,
+    hold: bool,
+    responses: bool,
+) -> bool {
+    for ev in events {
+        let terminal = if responses {
+            responses_terminal_usage(&ev)
+        } else {
+            anthropic_terminal_usage(&ev)
+        };
+        if hold && (terminal || !held.is_empty()) {
+            held.push(ev);
+            continue;
+        }
+        if sse::send_frame(tx, ev.into_bytes(), deadline)
+            .await
+            .is_err()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve + flush held terminal events at stream end. Books the
+/// usage row through the resolver (caller then skips its own
+/// record) and injects the recorded cost into the terminal usage
+/// event. A client already known disconnected never resolves:
+/// the caller books the 499 row exactly as before.
+#[allow(clippy::too_many_arguments)]
+async fn flush_held_terminal(
+    tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    held: Vec<String>,
+    deadline: std::time::Duration,
+    cost_resolver: &mut Option<sse::CostResolver>,
+    usage: vibe_router_core::Usage,
+    completed: bool,
+    client_disconnected: &mut bool,
+    responses: bool,
+) -> bool {
+    if held.is_empty() || *client_disconnected {
+        return false;
+    }
+    let Some(resolver) = cost_resolver.take() else {
+        return false;
+    };
+    let cost = resolver(sse::TerminalStreamInfo {
+        usage,
+        completed,
+        client_disconnected: false,
+        terminal_marker_seen: completed,
+    })
+    .await;
+    let mut injected = false;
+    for ev in held {
+        let terminal = if responses {
+            responses_terminal_usage(&ev)
+        } else {
+            anthropic_terminal_usage(&ev)
+        };
+        let ev = if terminal && !injected {
+            injected = true;
+            inject_terminal_cost(&ev, cost, responses)
+        } else {
+            ev
+        };
+        if sse::send_frame(tx, ev.into_bytes(), deadline)
+            .await
+            .is_err()
+        {
+            *client_disconnected = true;
+            break;
+        }
+    }
+    true
+}
+
 /// Drive one Anthropic streaming response: translate upstream
 /// OpenAI chunks to Anthropic SSE events into `tx`, with the same
 /// reset-on-send keep-alive heartbeat as the OpenAI relay (shared
@@ -5553,19 +5781,21 @@ fn error_response(err: &RouterError) -> Response {
 /// and every send is deadline-bounded
 /// ([`sse::CLIENT_SEND_DEADLINE`] at the production heartbeat)
 /// so a client that stops reading cannot pin the task/permit.
-/// Returns `(completed, client_disconnected, usage)`; only
+/// Returns `(completed, client_disconnected, usage, usage_recorded)`; only
 /// termination via `StreamEvent::Done` without an in-stream error
 /// *and* with at least one usable payload chunk completes — a
 /// shapeless stream gets an `error` event and books 502, never a
 /// clean empty message with a 200 row (defence in depth behind
 /// the transport pump's own verdict).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn anthropic_stream_task(
     mut events: tokio::sync::mpsc::Receiver<vibe_router_core::StreamEvent>,
     requested_model: &str,
     requested_stops: Vec<String>,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
-) -> (bool, bool, vibe_router_core::Usage) {
+    mut cost_resolver: Option<sse::CostResolver>,
+) -> (bool, bool, vibe_router_core::Usage, bool) {
     // Requested stops ride the stream state so a tail-matched
     // stop reports `stop_sequence`, parity with the JSON path.
     let mut stream_state =
@@ -5574,6 +5804,8 @@ pub(crate) async fn anthropic_stream_task(
     let mut completed = false;
     let mut client_disconnected = false;
     let mut saw_usable = false;
+    let hold_terminal = cost_resolver.is_some();
+    let mut held_terminal: Vec<String> = Vec::new();
     let deadline = sse::send_deadline(heartbeat);
     let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5626,17 +5858,21 @@ pub(crate) async fn anthropic_stream_task(
                     &chunk_data,
                     &mut stream_state,
                 );
-                for ev in anthropic_events {
-                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
-                        .await
-                        .is_err()
-                    {
-                        // Client disconnected: stop at once. Breaking
-                        // drops `events`, tearing the upstream
-                        // connection down instead of draining it.
-                        client_disconnected = true;
-                        break 'stream;
-                    }
+                // Client disconnected: stop at once. Breaking
+                // drops `events`, tearing the upstream
+                // connection down instead of draining it.
+                if send_stream_events(
+                    &tx,
+                    anthropic_events,
+                    deadline,
+                    &mut held_terminal,
+                    hold_terminal,
+                    false,
+                )
+                .await
+                {
+                    client_disconnected = true;
+                    break 'stream;
                 }
                 ticker.reset();
             }
@@ -5656,14 +5892,18 @@ pub(crate) async fn anthropic_stream_task(
                         "upstream stream ended without any content",
                     )
                 };
-                for ev in done_evs {
-                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
-                        .await
-                        .is_err()
-                    {
-                        client_disconnected = true;
-                        break 'stream;
-                    }
+                if send_stream_events(
+                    &tx,
+                    done_evs,
+                    deadline,
+                    &mut held_terminal,
+                    hold_terminal,
+                    false,
+                )
+                .await
+                {
+                    client_disconnected = true;
+                    break 'stream;
                 }
                 // An in-stream error payload already terminated the
                 // message with an error event: Done after it is not
@@ -5676,16 +5916,18 @@ pub(crate) async fn anthropic_stream_task(
                 // The client must learn the stream died: an `error`
                 // event followed by `message_stop`, instead of a
                 // silent hang with no terminal event.
-                for ev in
-                    vibe_router_translate::anthropic_stream_error_events(&mut stream_state, &err)
+                if send_stream_events(
+                    &tx,
+                    vibe_router_translate::anthropic_stream_error_events(&mut stream_state, &err),
+                    deadline,
+                    &mut held_terminal,
+                    hold_terminal,
+                    false,
+                )
+                .await
                 {
-                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
-                        .await
-                        .is_err()
-                    {
-                        client_disconnected = true;
-                        break 'stream;
-                    }
+                    client_disconnected = true;
+                    break 'stream;
                 }
                 break;
             }
@@ -5709,17 +5951,32 @@ pub(crate) async fn anthropic_stream_task(
                 "upstream stream ended without any content",
             )
         };
-        for ev in terminal_evs {
-            if sse::send_frame(&tx, ev.into_bytes(), deadline)
-                .await
-                .is_err()
-            {
-                client_disconnected = true;
-                break;
-            }
+        if send_stream_events(
+            &tx,
+            terminal_evs,
+            deadline,
+            &mut held_terminal,
+            hold_terminal,
+            false,
+        )
+        .await
+        {
+            client_disconnected = true;
         }
     }
-    (completed, client_disconnected, acc.finish())
+    let usage = acc.finish();
+    let usage_recorded = flush_held_terminal(
+        &tx,
+        held_terminal,
+        deadline,
+        &mut cost_resolver,
+        usage,
+        completed,
+        &mut client_disconnected,
+        false,
+    )
+    .await;
+    (completed, client_disconnected, usage, usage_recorded)
 }
 
 /// Drive one Responses streaming response: translate upstream
@@ -5731,17 +5988,21 @@ pub(crate) async fn anthropic_stream_task(
 /// events and a 502 row, never a clean empty response. Returns
 /// `(completed, client_disconnected, usage)` like
 /// [`anthropic_stream_task`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn responses_stream_task(
     mut events: tokio::sync::mpsc::Receiver<vibe_router_core::StreamEvent>,
     ctx: vibe_router_translate::ResponsesContext,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
-) -> (bool, bool, vibe_router_core::Usage) {
+    mut cost_resolver: Option<sse::CostResolver>,
+) -> (bool, bool, vibe_router_core::Usage, bool) {
     let mut stream_state = vibe_router_translate::ResponsesStreamState::new(ctx);
     let mut acc = vibe_router_translate::UsageAccumulator::new();
     let mut completed = false;
     let mut client_disconnected = false;
     let mut saw_usable = false;
+    let hold_terminal = cost_resolver.is_some();
+    let mut held_terminal: Vec<String> = Vec::new();
     let deadline = sse::send_deadline(heartbeat);
     let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5790,14 +6051,18 @@ pub(crate) async fn responses_stream_task(
                     &chunk_data,
                     &mut stream_state,
                 );
-                for ev in responses_events {
-                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
-                        .await
-                        .is_err()
-                    {
-                        client_disconnected = true;
-                        break 'stream;
-                    }
+                if send_stream_events(
+                    &tx,
+                    responses_events,
+                    deadline,
+                    &mut held_terminal,
+                    hold_terminal,
+                    true,
+                )
+                .await
+                {
+                    client_disconnected = true;
+                    break 'stream;
                 }
                 ticker.reset();
             }
@@ -5813,30 +6078,36 @@ pub(crate) async fn responses_stream_task(
                         "upstream stream ended without any content",
                     )
                 };
-                for ev in done_evs {
-                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
-                        .await
-                        .is_err()
-                    {
-                        client_disconnected = true;
-                        break 'stream;
-                    }
+                if send_stream_events(
+                    &tx,
+                    done_evs,
+                    deadline,
+                    &mut held_terminal,
+                    hold_terminal,
+                    true,
+                )
+                .await
+                {
+                    client_disconnected = true;
+                    break 'stream;
                 }
                 completed = saw_usable && !stream_state.errored;
                 break;
             }
             vibe_router_core::StreamEvent::Error(err) => {
                 tracing::warn!("responses stream error: {err}");
-                for ev in
-                    vibe_router_translate::responses_stream_error_events(&mut stream_state, &err)
+                if send_stream_events(
+                    &tx,
+                    vibe_router_translate::responses_stream_error_events(&mut stream_state, &err),
+                    deadline,
+                    &mut held_terminal,
+                    hold_terminal,
+                    true,
+                )
+                .await
                 {
-                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
-                        .await
-                        .is_err()
-                    {
-                        client_disconnected = true;
-                        break 'stream;
-                    }
+                    client_disconnected = true;
+                    break 'stream;
                 }
                 break;
             }
@@ -5855,17 +6126,32 @@ pub(crate) async fn responses_stream_task(
                 "upstream stream ended without any content",
             )
         };
-        for ev in terminal_evs {
-            if sse::send_frame(&tx, ev.into_bytes(), deadline)
-                .await
-                .is_err()
-            {
-                client_disconnected = true;
-                break;
-            }
+        if send_stream_events(
+            &tx,
+            terminal_evs,
+            deadline,
+            &mut held_terminal,
+            hold_terminal,
+            true,
+        )
+        .await
+        {
+            client_disconnected = true;
         }
     }
-    (completed, client_disconnected, acc.finish())
+    let usage = acc.finish();
+    let usage_recorded = flush_held_terminal(
+        &tx,
+        held_terminal,
+        deadline,
+        &mut cost_resolver,
+        usage,
+        completed,
+        &mut client_disconnected,
+        true,
+    )
+    .await;
+    (completed, client_disconnected, usage, usage_recorded)
 }
 
 /// Headers every SSE response carries: event-stream content type,
@@ -11631,12 +11917,13 @@ mod batch3_tests {
             }
             frames
         });
-        let (completed, disconnected, usage) = anthropic_stream_task(
+        let (completed, disconnected, usage, _recorded) = anthropic_stream_task(
             erx,
             "claude-test",
             Vec::new(),
             tx,
             std::time::Duration::from_millis(20),
+            None,
         )
         .await;
         assert!(!disconnected);
@@ -11683,12 +11970,13 @@ mod batch3_tests {
                 Vec::new(),
                 tx,
                 std::time::Duration::from_millis(20),
+                None,
             )
             .await
         });
         let _first = rx.recv().await.expect("first frame");
         drop(rx);
-        let (completed, disconnected, _usage) =
+        let (completed, disconnected, _usage, _recorded) =
             tokio::time::timeout(std::time::Duration::from_secs(2), task)
                 .await
                 .expect("task must terminate promptly on idle disconnect")
@@ -12088,10 +12376,11 @@ mod second_pass_audit_tests {
                 Vec::new(),
                 tx,
                 std::time::Duration::from_millis(20),
+                None,
             )
             .await
         });
-        let (completed, disconnected, _usage) =
+        let (completed, disconnected, _usage, _recorded) =
             tokio::time::timeout(std::time::Duration::from_secs(2), task)
                 .await
                 .expect("stalled client must terminate the stream task")

@@ -1650,6 +1650,13 @@ pub fn anthropic_response_to_stream_events(message: &Value) -> Vec<String> {
             delta_usage[field] = value.clone();
         }
     }
+    // Recorded router cost is terminal-only: it rides
+    // message_delta, never message_start.
+    for field in ["cost", "cost_micros"] {
+        if let Some(value) = usage.get(field) {
+            delta_usage[field] = value.clone();
+        }
+    }
     let mut start_message = json!({
         "id": message.get("id").cloned().unwrap_or_else(|| json!("msg_unknown")),
         "type": "message",
