@@ -436,6 +436,12 @@ impl UsageAccumulator {
                         .and_then(|d| d.get("cached_tokens"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
+                )
+                .max(
+                    u.get("input_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                 );
             if read > 0 {
                 self.cache_read = sat(read);
@@ -763,6 +769,21 @@ mod tests {
             .to_string(),
         );
         assert_eq!(acc.finish().cache_creation_input_tokens, 25);
+
+        // Responses spelling: cache read under
+        // `input_tokens_details` records too (wave 45 added
+        // the write side of that object but not the read).
+        let mut acc = UsageAccumulator::new();
+        acc.observe(
+            &json!({"choices": [], "usage": {
+                "input_tokens": 100, "output_tokens": 5,
+                "input_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 25}
+            }})
+            .to_string(),
+        );
+        let usage = acc.finish();
+        assert_eq!(usage.cache_read_input_tokens, 40);
+        assert_eq!(usage.cache_creation_input_tokens, 25);
     }
 
     #[test]

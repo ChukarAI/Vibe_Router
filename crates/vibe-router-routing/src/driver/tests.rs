@@ -3267,6 +3267,86 @@ async fn latency_and_affinity_do_not_repromote_context_demoted() {
 }
 
 #[tokio::test]
+async fn provider_order_not_overridden_by_latency_or_affinity() {
+    // Wave 46 audit: the preference gate reordered the chain,
+    // then latency ordering and affinity promotion reordered
+    // it again — an explicit client `provider.order` was
+    // silently defeated by operator heuristics. Order rank is
+    // a segment boundary like the demotion tiers: latency and
+    // affinity move candidates only inside their rank segment.
+    let pref = |order: &[&str]| {
+        vibe_router_core::ProviderPreference {
+            order: order.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+        .canonical()
+    };
+    // Latency: a is fastest, but the client ordered b first.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(10, 10));
+    stats.insert("b/y".to_string(), measured(900, 10));
+    stats.insert("c/z".to_string(), measured(100, 10));
+    let mut scripts = HashMap::new();
+    for m in ["x", "y", "z"] {
+        scripts.insert(m.to_string(), vec![Script::Json(200, ok_body(m))]);
+    }
+    let registry = Arc::new(MapRegistry::new(chains).with_measured(stats));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        Policy {
+            combo_latency_ordering: true,
+            ..quick_policy()
+        },
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref(&["b", "a"]));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "b/y",
+        "explicit order beats latency ordering"
+    );
+
+    // Affinity: pin c/z is unlisted; ordered a serves, the
+    // pin reports blocked and is kept.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    for m in ["x", "y", "z"] {
+        scripts.insert(m.to_string(), vec![Script::Json(200, ok_body(m))]);
+    }
+    let store = affinity_store_with(Some("c/z"));
+    let r = router_with(chains, scripts, quick_policy()).with_affinity_store(store.clone());
+    let mut body = affinity_body("chain");
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref(&["a", "b"]));
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "explicit order beats the pin");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("c/z"),
+        "order-blocked pin is kept, not overwritten"
+    );
+}
+
+#[tokio::test]
 async fn context_estimate_counts_media_payload_by_allowance() {
     // Wave 43 audit: a base64 image counted at bytes/3
     // inflated the estimate past ordinary stated windows,

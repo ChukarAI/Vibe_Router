@@ -14582,3 +14582,63 @@ async fn count_tokens_auth_and_unknown_model_envelope_e2e() {
     assert_eq!(v["error"]["type"], "not_found_error", "{v}");
     assert_eq!(mock.request_count(), 0);
 }
+
+#[tokio::test]
+async fn count_tokens_honours_provider_preference_e2e() {
+    // Wave 46 audit: count_tokens stripped `provider` silently,
+    // so `only:["good"]` still selected the chain head (bad,
+    // non-Anthropic -> estimate) and an unsupported
+    // `provider.sort` was dropped instead of the loud 400 every
+    // other surface gives. A native count sends the prompt
+    // upstream, so an excluded provider must never receive it
+    // and a named provider must be the one selected.
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let anthropic = MockUpstream::json(200, "OK", r#"{"input_tokens":42}"#).await;
+    let mut cfg = combo_cfg(&anthropic.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let count = |provider: serde_json::Value| {
+        let c = c.clone();
+        let url = format!("{base}/v1/messages/count_tokens");
+        async move {
+            let resp = c
+                .post(url)
+                .json(&serde_json::json!({
+                    "model": "resilient",
+                    "messages": [{"role": "user", "content": "hello there"}],
+                    "provider": provider
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let native = resp
+                .headers()
+                .get("x-vibe-count-tokens")
+                .map(|v| v.to_str().unwrap().to_string());
+            let v: serde_json::Value = resp.json().await.unwrap();
+            (status, native, v)
+        }
+    };
+
+    // only: good (second in chain) is selected and counts
+    // natively; bad is never contacted.
+    let (status, native, v) = count(serde_json::json!({"only": ["good"]})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(native.as_deref(), Some("native"), "{v}");
+    assert_eq!(v, serde_json::json!({"input_tokens": 42}));
+    assert_eq!(openai.request_count(), 0, "excluded provider untouched");
+    assert_eq!(anthropic.request_count(), 1);
+
+    // Unknown only slug and unsupported key: loud 400s in the
+    // Anthropic envelope, no silent estimate.
+    let (status, _, v) = count(serde_json::json!({"only": ["nope"]})).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("nope"), "{v}");
+    let (status, _, v) = count(serde_json::json!({"sort": "price"})).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("provider.sort"), "{v}");
+    assert_eq!(anthropic.request_count(), 1, "no count sent on error");
+}

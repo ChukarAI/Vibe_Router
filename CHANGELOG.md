@@ -6,6 +6,24 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 46 batch A). `count_tokens` now
+  honours the provider preference (selection after the
+  data-policy gate; unknown slugs and unsupported
+  `provider.*` keys are loud 400s) instead of silently
+  stripping it — a native count sends the prompt upstream,
+  so `only`/`ignore` bind who may receive it. Explicit
+  `provider.order` is a segment boundary: latency ordering,
+  affinity promotion, and prefix spill move candidates only
+  inside their order rank, never ahead of an earlier-ordered
+  provider (an order-blocked pin is kept). Cache-token
+  spellings are unified between recording and display:
+  Anthropic non-stream/stream and Responses non-stream/
+  stream now read every spelling recording accepts
+  (`prompt_tokens_details`/`input_tokens_details`
+  `cache_write_tokens`/`cached_tokens`, top-level
+  `cache_write_tokens`), and recording reads
+  `input_tokens_details.cached_tokens`.
+
 - **Streaming cost, provider preference, cache-write
   recording** (wave 45). Anthropic/Responses streams carry
   the recorded `usage.cost`/`cost_micros` in their held

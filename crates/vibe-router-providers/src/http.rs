@@ -3027,7 +3027,13 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(
+            u.get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
     if p.is_none() && c.is_none() && creation == 0 && read_anthropic == 0 && read_openai == 0 {
         return None;
     }

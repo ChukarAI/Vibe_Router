@@ -1298,13 +1298,17 @@ fn responses_usage(usage: Option<&Value>) -> Value {
     };
     let input = get(&["prompt_tokens"]);
     let output = get(&["completion_tokens"]);
-    let cached =
-        get(&["prompt_tokens_details", "cached_tokens"]).max(get(&["cache_read_input_tokens"]));
+    let cached = get(&["prompt_tokens_details", "cached_tokens"])
+        .max(get(&["input_tokens_details", "cached_tokens"]))
+        .max(get(&["cache_read_input_tokens"]));
     // Cache-write (creation) tokens are the other half of the
     // prompt-cache detail; Anthropic-shaped upstreams report
-    // them as `cache_creation_input_tokens`.
+    // them as `cache_creation_input_tokens`, others top-level
+    // `cache_write_tokens` — every spelling recording accepts.
     let cache_write = get(&["prompt_tokens_details", "cache_write_tokens"])
-        .max(get(&["cache_creation_input_tokens"]));
+        .max(get(&["input_tokens_details", "cache_write_tokens"]))
+        .max(get(&["cache_creation_input_tokens"]))
+        .max(get(&["cache_write_tokens"]));
     let reasoning = get(&["completion_tokens_details", "reasoning_tokens"]);
     json!({
         "input_tokens": input,
@@ -2503,6 +2507,13 @@ pub fn openai_chunk_to_responses_events(
             .unwrap_or(0)
             .max(
                 usage
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .max(
+                usage
                     .get("cache_read_input_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
@@ -2522,7 +2533,20 @@ pub fn openai_chunk_to_responses_events(
             .unwrap_or(0)
             .max(
                 usage
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cache_write_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .max(
+                usage
                     .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .max(
+                usage
+                    .get("cache_write_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
             );
@@ -3348,6 +3372,28 @@ mod tests {
         assert_eq!(resp["usage"]["total_tokens"], 15);
         // Tools echo flat, as sent.
         assert_eq!(resp["tools"][0]["type"], "custom");
+    }
+
+    #[test]
+    fn response_usage_top_level_cache_write_spelling() {
+        // Wave 46 audit: recording accepts a top-level
+        // `cache_write_tokens`, but the Responses display
+        // translation dropped it (always reported 0).
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi"}));
+        let resp = openai_to_responses_response(
+            &json!({
+                "id": "chatcmpl-1", "model": "m",
+                "choices": [{"message": {"role": "assistant", "content": "hi"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5,
+                          "cache_write_tokens": 25}
+            }),
+            &ctx,
+        );
+        assert_eq!(
+            resp["usage"]["input_tokens_details"]["cache_write_tokens"], 25,
+            "{resp}"
+        );
     }
 
     #[test]

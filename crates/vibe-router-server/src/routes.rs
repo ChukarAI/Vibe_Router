@@ -2936,6 +2936,18 @@ pub async fn anthropic_count_tokens(
             "`tools` must be an array",
         );
     }
+    // Provider preference binds selection here as on every
+    // other surface (wave 46 audit): parse it loud before
+    // stripping — a native count sends the prompt upstream,
+    // so `only`/`ignore` must never be silently dropped.
+    // (`provider.max_price` alone stays inert: a count
+    // spends nothing.)
+    let provider_pref = match vibe_router_core::ProviderPreference::parse_body_field(&body) {
+        Ok(pref) => pref,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
     // Router-internal markers and the client price-ceiling
     // carrier are not Anthropic fields: never forward them
     // verbatim, never count them.
@@ -2976,6 +2988,7 @@ pub async fn anthropic_count_tokens(
             anthropic_beta,
             data_policy_requirement,
             guardrails.is_none(),
+            provider_pref,
         )
         .await
     {

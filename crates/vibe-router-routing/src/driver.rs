@@ -847,12 +847,21 @@ where
     /// invalid or too large) passes through verbatim —
     /// estimating over it would hide a request the
     /// generating call would refuse.
+    ///
+    /// The client's provider preference (wave 45) applies to
+    /// selection exactly as on a generating request, after
+    /// the data-policy gate: a native count sends the prompt
+    /// upstream, so `only`/`ignore` must bind who may receive
+    /// it and `order` picks the head — never silently
+    /// stripped (wave 46 audit). Unknown `only`/`order`
+    /// slugs and an empty remainder are loud 400s.
     pub async fn count_tokens(
         &self,
         body: serde_json::Value,
         anthropic_beta: Option<String>,
         data_policy_requirement: vibe_router_core::DataPolicyRequirement,
         allow_native: bool,
+        provider_pref: Option<vibe_router_core::ProviderPreference>,
     ) -> RouterResult<CountTokensOutcome> {
         let requested = body
             .get("model")
@@ -870,12 +879,26 @@ where
         // Head of chain after data-policy eligibility; a
         // malformed member (no `provider/model` slash) can
         // never be contacted and is passed over like the
-        // driver's walk passes it.
-        let selected = candidates.iter().find(|cand| {
-            split_model(&cand.model).is_some()
-                && requirement.check(cand.data_policy.as_deref()).is_ok()
-        });
-        let Some(selected) = selected else {
+        // driver's walk passes it. The provider preference
+        // then narrows/reorders the eligible set, as in the
+        // generating walk.
+        let eligible: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|cand| {
+                split_model(&cand.model).is_some()
+                    && requirement.check(cand.data_policy.as_deref()).is_ok()
+            })
+            .collect();
+        let eligible = match &provider_pref {
+            Some(pref) => pref
+                .apply(eligible, |cand| {
+                    cand.model.split('/').next().unwrap_or(&cand.model)
+                })
+                .map(|(kept, _skipped)| kept)
+                .map_err(RouterError::BadRequest)?,
+            None => eligible,
+        };
+        let Some(selected) = eligible.into_iter().next() else {
             // No eligible candidate: estimate locally without
             // sending the prompt anywhere. The count still
             // describes the requested model; privacy and
@@ -892,10 +915,10 @@ where
             candidate: native_candidate.model.clone(),
         };
         if !allow_native
-            || self.registry.candidate_format(selected)
+            || self.registry.candidate_format(&selected)
                 != Some(vibe_router_core::WireFormat::Anthropic)
         {
-            return Ok(estimate(selected));
+            return Ok(estimate(&selected));
         }
         let (provider_id, upstream_model) =
             split_model(&selected.model).expect("selected candidate is concrete");
@@ -943,7 +966,7 @@ where
                     }),
                     // A 2xx without a count is not a count:
                     // estimate rather than fabricate a zero.
-                    None => Ok(estimate(selected)),
+                    None => Ok(estimate(&selected)),
                 }
             }
             UpstreamResponse::Json {
@@ -955,7 +978,7 @@ where
             // transport failure: the advisory count falls
             // back to the local estimate (documented), and
             // nothing was recorded against the candidate.
-            _ => Ok(estimate(selected)),
+            _ => Ok(estimate(&selected)),
         }
     }
 
@@ -1398,7 +1421,12 @@ where
         // narrow/reorder what those gates left eligible,
         // never widen past them. Unknown `only`/`order`
         // slugs and an empty remainder are loud 400s naming
-        // the problem, never a silent route elsewhere.
+        // the problem, never a silent route elsewhere. The
+        // `order` list is kept for the latency/affinity
+        // stages below: explicit client order is a segment
+        // boundary operator heuristics must not cross
+        // (wave 46 audit — they silently defeated it).
+        let mut pref_order: Vec<String> = Vec::new();
         if let Some(pref) = body
             .get("_vibe_provider_pref")
             .and_then(|v| v.as_str())
@@ -1424,6 +1452,7 @@ where
                         }
                     }
                     pre_skipped.extend(skipped.iter().map(|c| (c.index, c.model.clone())));
+                    pref_order = pref.order.clone();
                     candidates = kept;
                 }
                 Err(detail) => {
@@ -1650,20 +1679,48 @@ where
                     || (has_image && c.supports_vision == Some(false)));
             u8::from(too_small) * 2 + u8::from(incapable)
         };
+        // Explicit provider-order rank (wave 46 audit): like
+        // the demotion tier, a segment boundary — latency
+        // ordering, affinity promotion, and prefix spill move
+        // candidates only inside their (tier, order-rank)
+        // segment, never ahead of a provider the client
+        // ordered earlier. Unlisted providers share the last
+        // rank; with no `order` every candidate shares it and
+        // behaviour is unchanged.
+        let order_rank = |c: &Candidate| -> usize {
+            let slug = c.model.split('/').next().unwrap_or(&c.model);
+            pref_order
+                .iter()
+                .position(|s| s == slug)
+                .unwrap_or(usize::MAX)
+        };
         let latency_exempt = candidates
             .iter()
             .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
         if self.policy.combo_latency_ordering && is_chain && candidates.len() > 1 && !latency_exempt
         {
             let stats = |model: &str| self.registry.measured_stats(model);
-            let mut tiers: [Vec<Candidate>; 4] = Default::default();
+            // Consecutive (tier, order-rank) segments: the
+            // chain is monotonic in both here (stable
+            // partitions over the preference-sorted list), and
+            // segment-local ordering can never move a
+            // candidate across an intervening one regardless.
+            let mut ordered: Vec<Candidate> = Vec::with_capacity(candidates.len());
+            let mut segment: Vec<Candidate> = Vec::new();
+            let mut segment_key: Option<(u8, usize)> = None;
             for cand in candidates {
-                tiers[usize::from(tier_rank(&cand))].push(cand);
+                let key = (tier_rank(&cand), order_rank(&cand));
+                if segment_key.is_some_and(|k| k != key) {
+                    ordered.extend(order_by_measured_latency(
+                        std::mem::take(&mut segment),
+                        stats,
+                    ));
+                }
+                segment_key = Some(key);
+                segment.push(cand);
             }
-            candidates = tiers
-                .into_iter()
-                .flat_map(|tier| order_by_measured_latency(tier, stats))
-                .collect();
+            ordered.extend(order_by_measured_latency(segment, stats));
+            candidates = ordered;
         }
 
         // Affinity promotion: move the pinned candidate to
@@ -1689,22 +1746,39 @@ where
                     // Tiers are contiguous here (see
                     // `tier_rank`): the pin's tier is the
                     // same-rank segment around it. A demoted
-                    // pin (rank > 0) is merely blocked.
+                    // pin (rank > 0) is merely blocked. The
+                    // promotion segment is narrower still:
+                    // same tier AND same explicit order rank
+                    // (wave 46 audit) — a pin the client
+                    // ordered behind another provider (or left
+                    // unlisted behind listed ones) is blocked
+                    // by that order and kept, never promoted
+                    // past it.
                     let pin_rank = tier_rank(&candidates[pos]);
-                    if pin_rank > 0 {
-                        plan.prior_blocked = true;
-                    }
+                    let pin_order_rank = order_rank(&candidates[pos]);
                     let tier_start = candidates
                         .iter()
                         .position(|c| tier_rank(c) == pin_rank)
                         .unwrap_or(pos);
-                    let tier_end = candidates
-                        .iter()
-                        .rposition(|c| tier_rank(c) == pin_rank)
-                        .map_or(pos + 1, |last| last + 1);
-                    if pos > tier_start {
+                    let mut segment_start = pos;
+                    while segment_start > tier_start
+                        && order_rank(&candidates[segment_start - 1]) == pin_order_rank
+                    {
+                        segment_start -= 1;
+                    }
+                    let mut segment_end = pos + 1;
+                    while segment_end < candidates.len()
+                        && tier_rank(&candidates[segment_end]) == pin_rank
+                        && order_rank(&candidates[segment_end]) == pin_order_rank
+                    {
+                        segment_end += 1;
+                    }
+                    if pin_rank > 0 || segment_start > tier_start {
+                        plan.prior_blocked = true;
+                    }
+                    if pos > segment_start {
                         let pinned = candidates.remove(pos);
-                        candidates.insert(tier_start, pinned);
+                        candidates.insert(segment_start, pinned);
                         plan.moved_from = Some(pos);
                     }
                     // Prefix-herding spill: a prefix-derived
@@ -1741,10 +1815,10 @@ where
                     // neighbour's instead.
                     if !prewarm
                         && plan.source == AffinitySource::Prefix
-                        && tier_start + 1 < tier_end
+                        && segment_start + 1 < segment_end
                     {
-                        let pinned = &candidates[tier_start];
-                        let alt = &candidates[tier_start + 1];
+                        let pinned = &candidates[segment_start];
+                        let alt = &candidates[segment_start + 1];
                         let different_provider =
                             match (split_model(&pinned.model), split_model(&alt.model)) {
                                 (Some((pin_provider, _)), Some((alt_provider, _))) => {
@@ -1768,8 +1842,8 @@ where
                             if let Some(store) = &self.affinity {
                                 let ticket = store.next_spill_ticket(&plan.key, Instant::now());
                                 if ticket.is_some_and(|t| t % PREFIX_SPILL_TICKET_MODULUS == 0) {
-                                    candidates.swap(tier_start, tier_start + 1);
-                                    plan.spilled_to = Some(candidates[tier_start].model.clone());
+                                    candidates.swap(segment_start, segment_start + 1);
+                                    plan.spilled_to = Some(candidates[segment_start].model.clone());
                                 }
                             }
                         }

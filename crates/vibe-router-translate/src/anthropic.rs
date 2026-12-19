@@ -1561,21 +1561,36 @@ pub fn openai_to_anthropic_response_with_stops(
         .and_then(|u| u.get("completion_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Every cache spelling recording accepts (wave 45/46):
+    // Anthropic top-level, OpenAI `prompt_tokens_details`,
+    // Responses `input_tokens_details`, top-level
+    // `cache_write_tokens` — display must not drop what the
+    // stored row counts, or input_tokens double-counts it.
+    let detail = |details: &str, field: &str| {
+        usage_src
+            .and_then(|u| u.get(details))
+            .and_then(|d| d.get(field))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
     let read = usage_src
         .and_then(|u| u.get("cache_read_input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0)
-        .max(
-            usage_src
-                .and_then(|u| u.get("prompt_tokens_details"))
-                .and_then(|d| d.get("cached_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
+        .max(detail("prompt_tokens_details", "cached_tokens"))
+        .max(detail("input_tokens_details", "cached_tokens"));
     let creation = usage_src
         .and_then(|u| u.get("cache_creation_input_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(detail("prompt_tokens_details", "cache_write_tokens"))
+        .max(detail("input_tokens_details", "cache_write_tokens"))
+        .max(
+            usage_src
+                .and_then(|u| u.get("cache_write_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
     let input_tokens = prompt_tokens.saturating_sub(read).saturating_sub(creation);
     let mut usage = json!({"input_tokens": input_tokens, "output_tokens": completion_tokens});
     if read > 0 {
@@ -1881,6 +1896,12 @@ pub fn openai_chunk_to_anthropic_events(
                     .and_then(|d| d.get("cached_tokens"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
+            )
+            .max(
+                u.get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
             );
         if read > 0 {
             state.reported_cache_read = sat(read);
@@ -1897,6 +1918,17 @@ pub fn openai_chunk_to_anthropic_events(
             .max(
                 u.get("prompt_tokens_details")
                     .and_then(|d| d.get("cache_write_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .max(
+                u.get("input_tokens_details")
+                    .and_then(|d| d.get("cache_write_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .max(
+                u.get("cache_write_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
             );
@@ -3176,6 +3208,31 @@ mod tests {
         // input_tokens is the uncached remainder.
         assert_eq!(out["usage"]["input_tokens"], 5);
         assert_eq!(out["usage"]["cache_read_input_tokens"], 7);
+
+        // Wave 46 audit: the non-stream translation read
+        // cache creation only from the Anthropic spelling;
+        // the OpenAI `prompt_tokens_details.cache_write_tokens`
+        // (and top-level) spellings recording accepts were
+        // dropped here, so input_tokens double-counted the
+        // write and no cache_creation was reported.
+        for usage in [
+            json!({"prompt_tokens": 100, "completion_tokens": 5,
+                   "prompt_tokens_details": {"cached_tokens": 40,
+                                             "cache_write_tokens": 25}}),
+            json!({"prompt_tokens": 100, "completion_tokens": 5,
+                   "cache_read_input_tokens": 40, "cache_write_tokens": 25}),
+        ] {
+            let openai = json!({
+                "id": "cmpl-1",
+                "choices": [{"message": {"role": "assistant", "content": "hi"},
+                             "finish_reason": "stop"}],
+                "usage": usage
+            });
+            let out = openai_to_anthropic_response(&openai, "m");
+            assert_eq!(out["usage"]["input_tokens"], 35, "{out}");
+            assert_eq!(out["usage"]["cache_read_input_tokens"], 40, "{out}");
+            assert_eq!(out["usage"]["cache_creation_input_tokens"], 25, "{out}");
+        }
     }
 
     #[test]
