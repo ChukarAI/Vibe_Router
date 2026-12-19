@@ -6,6 +6,35 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 39 batch A). An absent-usage
+  success (including an Anthropic cache pre-warm whose
+  upstream reported no usage) no longer books a true $0:
+  estimated-zero success rows are unpriced — no cost
+  header, counted as unknown spend — while never-contacted
+  error rows and reported zeros keep their genuine zero.
+  A hot-reload shrink of `strategy.affinity.ttl_seconds`
+  now re-clamps live pins (`min(expires, created + 4×ttl,
+  refreshed + ttl)`) instead of leaving the old expiry in
+  place until a refresh killed the pin instantly, and
+  in-flight pre-reload records cannot re-extend past the
+  shrunk TTL. Health cap eviction no longer resets learned
+  state: entries with a nonzero backoff level or an
+  unexpired observed limit survive a flood (expired
+  observations still evict). Guardrails scan the model id
+  PII-only on chat and side surfaces — a passthrough
+  provider forwards the suffix verbatim, so a secret-shaped
+  id now warns/blocks like any outbound text, and under
+  `redact` it refuses locally rather than being rewritten
+  (which would break routing); normal ids are unaffected.
+  `Cache-Control` bypass directives are case-insensitive
+  (`No-Store` bypasses). Config reload swaps the router
+  before purging the prompt cache, closing the window
+  where a request paired the post-purge generation with
+  the old router. CLI response bodies are read capped at
+  8 MiB (chunk loop, all four call sites); config load and
+  the reload stamp gate on metadata at 4 MiB before
+  reading content; `file:` secret reads cap at 64 KiB.
+
 - **Docs/intro accuracy pass** (wave 38 batch C). README and
   ARCHITECTURE binary/RSS figures synced to the current build
   (12,470,136 bytes; sampler recount: 1100 one-minute samples,

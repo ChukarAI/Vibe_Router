@@ -1727,6 +1727,23 @@ impl GuardrailsCounterAtomics {
     }
 }
 
+/// Swap the router generation, THEN purge the prompt cache
+/// (wave 39 audit L7). The old order — purge, then swap —
+/// left a window where a request captured the post-purge
+/// cache generation and then snapshotted the OLD router: it
+/// routed under the old identity and its answer was put into
+/// the post-purge cache, surviving the invalidation. Swap
+/// first and every interleaving is safe: a request capturing
+/// the generation before the purge has its put discarded by
+/// the purge (a lost put, never a polluted entry), and a
+/// request capturing after the purge necessarily snapshots
+/// the new router. Factored over closures so the ordering
+/// itself is unit-testable, like the routes-side capture.
+fn swap_router_then_purge(swap: impl FnOnce(), purge: impl FnOnce()) {
+    swap();
+    purge();
+}
+
 impl AppState {
     /// Build the whole stack from a loaded config, honoring an optional runtime
     /// profile override (the CLI `--profile` flag). Storage is constructed here
@@ -2693,12 +2710,19 @@ impl AppState {
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             Ordering::Relaxed,
         );
-        // Affinity capacity applies live: shrinking evicts
-        // least-recently-touched pins, the rest survive the
-        // reload. Enabled/TTL ride the rebuilt router's
-        // policy, so they swap with the same generation.
+        // Affinity capacity and TTL apply live: shrinking
+        // capacity evicts least-recently-touched pins, and a
+        // shrunk TTL re-clamps live pins' expiry (wave 39
+        // audit M2 — it used to apply only to new pins, and
+        // the first refresh under the new TTL killed old pins
+        // instantly). Enabled rides the rebuilt router's
+        // policy, so it swaps with the same generation.
         self.affinity
             .set_capacity(cfg.strategy.affinity.max_entries, Instant::now());
+        self.affinity.set_ttl(
+            Duration::from_secs(cfg.strategy.affinity.ttl_seconds),
+            Instant::now(),
+        );
         self.body_read_timeout_ms
             .store(cfg.server.body_read_timeout_ms, Ordering::Relaxed);
         // The concurrency cap applies live, like the body-read
@@ -2738,14 +2762,16 @@ impl AppState {
             );
         }
         self.registry.reload(cfg);
+        self.refresh_declared_rates();
         // Routing may have changed under every cached answer
         // (provider endpoints, combo members, credentials): a
         // successful reload always invalidates the cache. (A
         // rejected one returned above, before any mutation, and
-        // must not purge.)
-        self.cache.purge();
-        self.refresh_declared_rates();
-        *self.router.write() = router;
+        // must not purge.) Swap first, purge after (wave 39
+        // audit L7): purge-first let a request pair the
+        // post-purge generation with the old router and put an
+        // old-identity answer into the post-purge cache.
+        swap_router_then_purge(|| *self.router.write() = router, || self.cache.purge());
         Ok(())
     }
 }
@@ -2985,6 +3011,45 @@ mod tests {
 
     fn cfg() -> AppConfig {
         AppConfig::minimal()
+    }
+
+    #[test]
+    fn reload_swaps_router_before_purging_cache() {
+        // Wave 39 audit L7: purge-before-swap let a request
+        // capture the post-purge generation, snapshot the old
+        // router, and put an old-identity answer into the
+        // post-purge cache. Swap-then-purge: a generation
+        // captured at swap time (mid-reload) is invalidated
+        // by the purge that follows, and only post-reload
+        // captures can put.
+        let cache = vibe_router_cache::PromptCache::new(1 << 20, Duration::from_secs(60));
+        let order = std::cell::RefCell::new(Vec::new());
+        let captured_mid_reload = std::cell::Cell::new(0u64);
+        swap_router_then_purge(
+            || {
+                order.borrow_mut().push("swap");
+                // A request starting here captures the
+                // generation before the purge lands.
+                captured_mid_reload.set(cache.generation());
+            },
+            || {
+                order.borrow_mut().push("purge");
+                cache.purge();
+            },
+        );
+        assert_eq!(*order.borrow(), vec!["swap", "purge"]);
+        let body = serde_json::json!({
+            "id": "c1",
+            "choices": [{"message": {"role": "assistant", "content": "old identity"}}]
+        });
+        assert!(
+            !cache.put_if_generation(captured_mid_reload.get(), "k".into(), body.clone(), None),
+            "mid-reload capture must not put past the purge"
+        );
+        assert!(
+            cache.put_if_generation(cache.generation(), "k".into(), body, None),
+            "post-reload capture puts normally"
+        );
     }
 
     /// Startup restore must surface a storage failure, not come up

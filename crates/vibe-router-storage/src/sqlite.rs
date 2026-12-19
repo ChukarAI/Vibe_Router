@@ -1873,13 +1873,27 @@ impl SqliteStore {
         if record.cached {
             return (0, false);
         }
-        if record.prompt_tokens == 0 && record.completion_tokens == 0 {
-            // Nothing was consumed (e.g. a 429 budget/rate-limit
-            // row that never reached a model): cost is genuinely
-            // zero, not unknown. Marking it unpriced inflated the
-            // unknown-cost count with rows that cost nothing —
-            // and disagreed with the migration backfill, which
-            // only flags rows with tokens.
+        if record.prompt_tokens == 0
+            && record.completion_tokens == 0
+            && record.cache_read_input_tokens == 0
+            && record.cache_creation_input_tokens == 0
+        {
+            // Wave 39 audit M1: an estimated zero on a success
+            // is absent usage (e.g. an Anthropic cache pre-warm
+            // whose upstream reported none) — consumption is
+            // unknown, so the cost is unknown too, at any rate.
+            // Booking it as a true $0 contradicted the absent
+            // usage the response itself reports. The row is
+            // unpriced: no cost header, and the budget counts
+            // unknown spend.
+            if record.usage_estimated && (200..300).contains(&record.status) {
+                return (0, true);
+            }
+            // Otherwise nothing was consumed (e.g. a 429
+            // budget/rate-limit row that never reached a model,
+            // or a reported zero): cost is genuinely zero, not
+            // unknown. Marking it unpriced inflated the
+            // unknown-cost count with rows that cost nothing.
             return (0, false);
         }
         let keys = price_keys(record);
@@ -5361,6 +5375,46 @@ mod tests {
         // The stored row still counts as unpriced in aggregates.
         store.flush().await.unwrap();
         assert_eq!(store.get_cost_breakdown().await.unwrap().unpriced_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn estimated_zero_success_is_unpriced_not_true_zero() {
+        // Wave 39 audit M1: an absent-usage success (e.g. an
+        // Anthropic cache pre-warm whose upstream reported no
+        // usage) records estimated zero tokens. That zero is
+        // unknown consumption, not a true $0: the row is
+        // unpriced (`None`, so no cost header and the budget
+        // counts unknown spend), even when a rate exists —
+        // pricing estimated-zero tokens at any rate would
+        // still fabricate $0.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+        let mut absent = priced_record("paid", "paid/m");
+        absent.prompt_tokens = 0;
+        absent.usage_estimated = true;
+        assert_eq!(
+            store.record_usage(&absent).await.unwrap(),
+            None,
+            "estimated-zero success is unknown, not $0"
+        );
+        // A never-contacted error row (429 budget/rate-limit)
+        // keeps its genuine zero even when flagged estimated:
+        // nothing was consumed.
+        let mut refused = absent.clone();
+        refused.status = 429;
+        refused.error_code = Some("daily_budget_exceeded".into());
+        assert_eq!(store.record_usage(&refused).await.unwrap(), Some(0));
+        // A reported zero (not estimated) on success is the
+        // upstream stating no consumption: a true zero.
+        let mut reported = absent.clone();
+        reported.usage_estimated = false;
+        assert_eq!(store.record_usage(&reported).await.unwrap(), Some(0));
+        store.flush().await.unwrap();
+        assert_eq!(
+            store.get_cost_breakdown().await.unwrap().unpriced_rows,
+            1,
+            "only the estimated-zero success counts unpriced"
+        );
     }
 
     #[tokio::test]

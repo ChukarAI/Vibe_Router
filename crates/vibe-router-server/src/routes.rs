@@ -939,8 +939,9 @@ fn merge_guardrails_stats(
 /// each operation's named input — plus every transcription
 /// multipart carrier: part name, filename, and content-type
 /// (re-emitted upstream), and the data of every part but the
-/// `model` field (an identifier, rewritten per candidate)
-/// and the `file` audio bytes. A text part carrying a
+/// `model` field (its value scans once as the body's
+/// `model`, PII-only — wave 39 audit L5) and the `file`
+/// audio bytes. A text part carrying a
 /// filename is still a text part, and non-UTF-8 data scans
 /// by ASCII projection (wave 34 audit M4). The injection
 /// scanner never runs here: side inputs are data to
@@ -996,10 +997,13 @@ fn apply_side_guardrails(
                         vibe_router_translate::apply_guardrails_text(content_type, &params),
                     );
                 }
-                // The model id is rewritten per candidate; the
-                // file part is audio bytes, not text. Every
-                // other part's data is a forwarded text field —
-                // filename or not, UTF-8 or not.
+                // The model part's value already scanned as
+                // the body's `model` (PII-only, wave 39 audit
+                // L5 — scanning the part too would double-count
+                // the same id); the file part is audio bytes,
+                // not text. Every other part's data is a
+                // forwarded text field — filename or not,
+                // UTF-8 or not.
                 if is_model_field || is_file {
                     continue;
                 }
@@ -1200,15 +1204,20 @@ fn attach_affinity_headers(
 }
 
 /// `Cache-Control: no-cache` / `no-store` bypasses the prompt
-/// cache. It is NOT a judge retry: it must not rotate
-/// candidates past the primary.
+/// cache. Directive names are case-insensitive (wave 39
+/// audit L6: `No-Store` used to read as a cache hit). It is
+/// NOT a judge retry: it must not rotate candidates past the
+/// primary.
 fn cache_bypass_requested(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get(header::CACHE_CONTROL)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| {
-            s.split(',')
-                .any(|directive| matches!(directive.trim(), "no-cache" | "no-store"))
+            s.split(',').any(|directive| {
+                let directive = directive.trim();
+                directive.eq_ignore_ascii_case("no-cache")
+                    || directive.eq_ignore_ascii_case("no-store")
+            })
         })
 }
 

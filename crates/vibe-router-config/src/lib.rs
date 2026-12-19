@@ -22,7 +22,7 @@ pub use schema::{
     GuardrailsConfig, GuardrailsInjectionAction, GuardrailsPiiAction, LimitsConfig, ModelConfig,
     PerApiKeyConfig, ProviderBilling, ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig,
     RetryEntry, RoleConfig, RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig,
-    StrategyConfig, WireFormatSerde,
+    StrategyConfig, WireFormatSerde, MAX_CONFIG_BYTES,
 };
 
 /// A fully loaded, validated configuration plus the secret environment.

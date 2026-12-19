@@ -3781,12 +3781,22 @@ async fn anthropic_prewarm_incompatible_local_400_and_other_surfaces_zero_unchan
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    // Wave 39 audit M1: absent usage is unknown cost, never
+    // a fabricated $0 header.
+    assert!(
+        resp.headers().get("x-vibe-router-cost-micros").is_none(),
+        "absent-usage success must not claim $0"
+    );
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["content"], serde_json::json!([]), "{v}");
     assert_eq!(v["stop_reason"], "max_tokens", "{v}");
     assert!(v.get("usage").is_none(), "absent usage stays unknown: {v}");
     let rows = wait_rows(&state, 1).await;
     assert!(rows[0].record.usage_estimated, "unknown usage flagged");
+    assert!(
+        rows[0].record.unpriced,
+        "estimated-zero success row is unpriced"
+    );
     assert_eq!(anthropic.request_count(), 1);
 
     // OpenAI chat zero is unchanged: forwarded as spelled to
@@ -8016,7 +8026,15 @@ async fn cache_control_no_cache_bypasses_cache_without_rotating() {
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["choices"][0]["message"]["content"], "from primary");
 
-    for cc in ["no-cache", "no-store"] {
+    // Directive names are case-insensitive (wave 39 audit
+    // L6): `No-Store` must bypass exactly like `no-store`.
+    for cc in [
+        "no-cache",
+        "no-store",
+        "No-Store",
+        "NO-CACHE",
+        "max-age=0, No-Cache",
+    ] {
         let resp = c
             .post(format!("{base}/v1/chat/completions"))
             .header("cache-control", cc)
@@ -9206,6 +9224,53 @@ async fn guardrails_header_off_cannot_bypass_block_or_redact() {
     assert_eq!(resp.status(), 400);
     let body = resp.text().await.unwrap();
     assert!(body.contains("x-vibe-guardrails: off"), "{body}");
+}
+
+#[tokio::test]
+async fn guardrails_block_secret_shaped_passthrough_model_e2e() {
+    // Wave 39 audit L5: a passthrough provider forwards the
+    // model suffix verbatim upstream, so a secret-shaped
+    // model id must scan (PII only) like any other outbound
+    // text. Block refuses locally; the upstream is never
+    // contacted. A normal model id is unaffected.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].passthrough = true;
+    cfg.router.providers = cfg.providers.clone();
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let secret_model = format!("good/sk-{}", "abc123_def456-ghi789_jkl012-mno345_pqr678");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": secret_model,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "secret-shaped model id blocks locally");
+    assert_eq!(mock.request_count(), 0, "upstream never contacted");
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains("abc123"),
+        "blocked body never echoes the secret: {body}"
+    );
+
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&guardrails_chat_payload("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "normal model id unaffected");
+    assert_eq!(mock.request_count(), 1);
 }
 
 #[tokio::test]

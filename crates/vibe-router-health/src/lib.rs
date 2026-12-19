@@ -1912,12 +1912,22 @@ fn circuit_snapshot(provider: &str, cb: &mut CircuitBreaker, now: Instant) -> Ci
 /// must survive a flood — evicting it would re-admit a
 /// provider that just told us to back off), and no attempt
 /// in flight (its verdict/release must land on this entry).
-/// Backoff level, last error/success, and a stale observed
-/// limit do not protect an entry: at the cap, remembering
-/// them for a flooded name is worth less than admitting a
-/// legitimate new model.
+/// Learned state protects too (wave 39 audit L4): a nonzero
+/// backoff level or an unexpired observed limit is state a
+/// flood must not reset to fresh — the next failure would
+/// restart the backoff ladder, and pacing would forget the
+/// provider's stated window. An expired observation is
+/// history and does not protect; last error/success never
+/// did. (Age-based pruning still reaps learned state once
+/// stale — that is the bounded-memory backstop.)
 fn entry_cap_evictable(e: &Entry, now: Instant) -> bool {
-    e.rpm_config.is_none() && e.in_flight == 0 && e.active_cooldown(now).is_none()
+    e.rpm_config.is_none()
+        && e.in_flight == 0
+        && e.active_cooldown(now).is_none()
+        && e.backoff_level == 0
+        && e.observed_limit
+            .as_ref()
+            .is_none_or(|o| o.is_expired(now_unix_ms()))
 }
 
 /// Cap-eviction predicate for circuits: closed, zero
@@ -3912,6 +3922,79 @@ mod tests {
         assert!(matches!(h.peek("cooling/m"), Usability::Cooldown(_)));
         assert!(h.last_touched("pinned/m").is_some());
         assert_eq!(h.counters().entries, 3);
+    }
+
+    #[test]
+    fn learned_state_survives_cap_eviction() {
+        // Wave 39 audit L4: cap eviction used to drop entries
+        // carrying learned state — a nonzero backoff level or
+        // an unexpired observed limit — resetting that state
+        // to fresh under a flood. Only truly idle entries
+        // (backoff 0, no live observation) are victims now.
+        let observed = |reset_after_ms: u64, observed_at_ms: u64| ObservedLimit {
+            limit_requests: Some(10),
+            remaining_requests: Some(0),
+            reset_after_ms: Some(reset_after_ms),
+            retry_after_ms: None,
+            reset_clamped: false,
+            observed_at_ms,
+        };
+        let h = cap_health(3, 100);
+        // Learned backoff, cooldown already expired so only
+        // the level protects it.
+        h.record(
+            "backoff/m",
+            Outcome::Fallback(Fallback::new(429).with_backoff(3)),
+        );
+        h.inner.write().get_mut("backoff/m").unwrap().cooldown_until = None;
+        // Live observed limit, no cooldown/backoff.
+        h.record_observed_limit("observed/m", observed(60_000, now_unix_ms()));
+        h.record("idle/m", Outcome::Success);
+        assert_eq!(h.counters().entries, 3);
+
+        // The idle entry is the only victim.
+        h.record("new/m", Outcome::Success);
+        assert!(h.last_touched("idle/m").is_none(), "idle entry evicted");
+        assert_eq!(h.backoff_level("backoff/m"), 3, "backoff level kept");
+        assert!(
+            h.observed_limit("observed/m").is_some(),
+            "observed limit kept"
+        );
+        assert!(h.last_touched("new/m").is_some());
+
+        // With only learned/pinned state at the cap, a new
+        // model is ephemeral rather than resetting it.
+        let h = cap_health(2, 100);
+        h.record(
+            "backoff/m",
+            Outcome::Fallback(Fallback::new(429).with_backoff(2)),
+        );
+        h.inner.write().get_mut("backoff/m").unwrap().cooldown_until = None;
+        h.record_observed_limit("observed/m", observed(60_000, now_unix_ms()));
+        assert!(h.reserve("new/m").is_ready());
+        assert!(h.last_touched("new/m").is_none(), "no entry minted");
+        assert_eq!(h.backoff_level("backoff/m"), 2);
+        assert!(h.observed_limit("observed/m").is_some());
+
+        // An expired observation is history, not learned
+        // state: it does not protect the entry.
+        let h = cap_health(2, 100);
+        h.record(
+            "backoff/m",
+            Outcome::Fallback(Fallback::new(429).with_backoff(2)),
+        );
+        h.inner.write().get_mut("backoff/m").unwrap().cooldown_until = None;
+        h.record_observed_limit(
+            "stale/m",
+            observed(1_000, now_unix_ms().saturating_sub(60_000)),
+        );
+        h.record("new/m", Outcome::Success);
+        assert!(
+            h.last_touched("stale/m").is_none(),
+            "expired observation evicted"
+        );
+        assert_eq!(h.backoff_level("backoff/m"), 2);
+        assert!(h.last_touched("new/m").is_some());
     }
 
     #[test]

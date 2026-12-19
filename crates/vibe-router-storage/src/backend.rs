@@ -84,8 +84,10 @@ pub trait StorageBackend: Send + Sync {
     /// flushes the queue ([`Self::get_spend_micros_since`],
     /// [`Self::get_usage_metrics`], [`Self::get_cost_breakdown`],
     /// [`Self::get_model_usage_aggregates`]) and is counted/logged
-    /// by the backend. A zero-token row costs 0 and is never
-    /// "unpriced" — nothing was consumed. Returns the priced
+    /// by the backend. A zero-token row costs 0 — except an
+    /// estimated zero on a success, which is absent usage:
+    /// consumption unknown, so the row is unpriced (wave 39
+    /// audit M1). Returns the priced
     /// cost, or `None` when the row is unpriced (tokens
     /// consumed, no rate anywhere): unknown cost is never
     /// reported as a fabricated $0 (wave 33 audit M2), while a

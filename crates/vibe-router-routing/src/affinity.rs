@@ -158,6 +158,11 @@ struct Entry {
     /// changes or an expired entry is overwritten): the
     /// anchor for the total-age cap.
     created_at: Instant,
+    /// Last record/refresh of this pin: the anchor a TTL
+    /// shrink re-clamps from (`refreshed_at + ttl`, wave 39
+    /// audit M2), so a pin refreshed just before the shrink
+    /// keeps at most one new TTL from that refresh.
+    refreshed_at: Instant,
     expires_at: Instant,
     /// LRU sequence of the last lookup/record touching this
     /// entry; the `order` index is keyed by it.
@@ -196,6 +201,13 @@ struct Inner {
     /// instead of a scan at capacity 65536.
     order: BTreeMap<(u64, [u8; 16]), ()>,
     capacity: usize,
+    /// The TTL from the latest reload (`set_ttl`), if any:
+    /// records/refreshes clamp to it, so an in-flight request
+    /// still carrying a pre-shrink policy TTL cannot
+    /// re-extend a pin past the shrunk TTL (wave 39 audit
+    /// M2). `None` until the first reload — until then every
+    /// caller carries the built policy's TTL.
+    ttl: Option<Duration>,
     next_seq: u64,
     hits: u64,
     promoted: u64,
@@ -208,6 +220,13 @@ struct Inner {
 }
 
 impl Inner {
+    /// The TTL a record/refresh actually applies: the
+    /// caller's, clamped to the latest reload's TTL when one
+    /// is known (see `Inner::ttl`).
+    fn effective_ttl(&self, ttl: Duration) -> Duration {
+        self.ttl.map_or(ttl, |cap| ttl.min(cap))
+    }
+
     fn touch(&mut self, key: [u8; 16]) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -280,6 +299,7 @@ impl AffinityStore {
                 // build a store that evicts every pin on
                 // insert.
                 capacity: capacity.max(1),
+                ttl: None,
                 next_seq: 0,
                 hits: 0,
                 promoted: 0,
@@ -332,6 +352,7 @@ impl AffinityStore {
     /// least-recently-touched live entry is evicted.
     pub fn record(&self, key: [u8; 16], model: &str, ttl: Duration, now: Instant) {
         let mut inner = self.lock();
+        let ttl = inner.effective_ttl(ttl);
         inner.records = inner.records.saturating_add(1);
         if let Some(entry) = inner.map.get_mut(&key) {
             if entry.model == model && entry.expires_at > now {
@@ -342,6 +363,7 @@ impl AffinityStore {
                 entry.expires_at = now.checked_add(ttl).unwrap_or(now);
                 entry.spill_counter.store(0, Ordering::Relaxed);
             }
+            entry.refreshed_at = now;
             inner.touch(key);
             return;
         }
@@ -353,6 +375,7 @@ impl AffinityStore {
             Entry {
                 model: model.to_string(),
                 created_at: now,
+                refreshed_at: now,
                 expires_at: now.checked_add(ttl).unwrap_or(now),
                 seq: 0,
                 spill_counter: AtomicU64::new(0),
@@ -372,9 +395,11 @@ impl AffinityStore {
     /// lookup); the model never changes here.
     pub fn refresh_blocked(&self, key: &[u8; 16], ttl: Duration, now: Instant) {
         let mut inner = self.lock();
+        let ttl = inner.effective_ttl(ttl);
         if let Some(entry) = inner.map.get_mut(key) {
             if entry.expires_at > now {
                 entry.expires_at = capped_expiry(entry.created_at, ttl, now);
+                entry.refreshed_at = now;
                 inner.touch(*key);
             }
         }
@@ -410,6 +435,39 @@ impl AffinityStore {
             inner.prune_expired(now);
             inner.evict_to_capacity();
         }
+    }
+
+    /// Apply a reloaded TTL to live pins (config reload,
+    /// wave 39 audit M2): every entry's expiry re-clamps to
+    /// `min(expires_at, created_at + AFFINITY_MAX_AGE_TTLS*ttl,
+    /// refreshed_at + ttl)`. A shrink therefore takes effect
+    /// on pins recorded under the old TTL — they keep at most
+    /// one new TTL from their last refresh and never outlive
+    /// the new age cap — instead of keeping the old expiry
+    /// until a refresh under the new TTL jumped it into the
+    /// past. A grow (or an unchanged TTL) is a no-op for live
+    /// pins: the clamp only ever moves expiry earlier, and a
+    /// pin recorded under the same TTL already satisfies it.
+    /// The TTL is also remembered, so records/refreshes from
+    /// in-flight pre-reload requests clamp to it. Entries the
+    /// clamp expires are reaped here, counted as evictions.
+    pub fn set_ttl(&self, ttl: Duration, now: Instant) {
+        let mut inner = self.lock();
+        inner.ttl = Some(ttl);
+        for entry in inner.map.values_mut() {
+            let mut expiry = entry.expires_at;
+            if let Some(cap) = ttl
+                .checked_mul(AFFINITY_MAX_AGE_TTLS)
+                .and_then(|age| entry.created_at.checked_add(age))
+            {
+                expiry = expiry.min(cap);
+            }
+            if let Some(cap) = entry.refreshed_at.checked_add(ttl) {
+                expiry = expiry.min(cap);
+            }
+            entry.expires_at = expiry;
+        }
+        inner.prune_expired(now);
     }
 
     /// Book one request's final affinity outcome into the
@@ -623,6 +681,99 @@ mod tests {
         store.set_capacity(8, now);
         assert_eq!(store.counters().capacity, 8);
         assert_eq!(store.counters().entries, 2, "grow keeps entries");
+    }
+
+    #[test]
+    fn ttl_shrink_reclamps_live_pins() {
+        // Wave 39 audit M2: a reload shrinking
+        // `strategy.affinity.ttl_seconds` did not apply to
+        // live pins — they kept the old expiry, and the first
+        // refresh under the new TTL then jumped expiry into
+        // the past (age cap anchored at `created_at`),
+        // killing the pin instantly. `set_ttl` re-clamps
+        // every live pin to
+        // `min(expires_at, created_at + 4*ttl, refreshed_at + ttl)`.
+        let store = AffinityStore::new(4);
+        let now = Instant::now();
+        store.record(key(1), "a/x", Duration::from_secs(86_400), now);
+        store.set_ttl(Duration::from_secs(60), now);
+        assert_eq!(
+            store
+                .lookup(&key(1), now + Duration::from_secs(59))
+                .as_deref(),
+            Some("a/x")
+        );
+        assert_eq!(
+            store.lookup(&key(1), now + Duration::from_secs(61)),
+            None,
+            "shrunk TTL applies to the live pin"
+        );
+
+        // Growing the TTL never extends a live pin.
+        let store = AffinityStore::new(4);
+        store.record(key(1), "a/x", Duration::from_secs(60), now);
+        store.set_ttl(Duration::from_secs(86_400), now);
+        assert_eq!(store.lookup(&key(1), now + Duration::from_secs(61)), None);
+
+        // A pin already older than the new age cap
+        // (4 * 60s) dies at the shrink, however recently it
+        // refreshed under the old TTL: the re-probe is
+        // overdue under the new policy, and it dies at
+        // reload — consistently — not on its next refresh.
+        let store = AffinityStore::new(4);
+        store.record(key(1), "a/x", Duration::from_secs(86_400), now);
+        let later = now + Duration::from_secs(3600);
+        store.record(key(1), "a/x", Duration::from_secs(86_400), later);
+        store.set_ttl(Duration::from_secs(60), later);
+        assert_eq!(store.lookup(&key(1), later), None);
+    }
+
+    #[test]
+    fn refresh_after_ttl_shrink_never_lands_in_the_past() {
+        // The other half of wave 39 audit M2: after a shrink,
+        // a blocked refresh (or pinned re-record) extends
+        // from `now` under the new TTL, bounded by the age
+        // cap — never to an expiry already past. An in-flight
+        // request still carrying the old policy's TTL cannot
+        // re-extend past the shrunk TTL either.
+        let store = AffinityStore::new(4);
+        let now = Instant::now();
+        store.record(key(1), "a/x", Duration::from_secs(86_400), now);
+        store.set_ttl(Duration::from_secs(60), now);
+        // Blocked refresh at +30s under the new TTL: expiry
+        // moves to +90s, in the future.
+        store.refresh_blocked(
+            &key(1),
+            Duration::from_secs(60),
+            now + Duration::from_secs(30),
+        );
+        assert_eq!(
+            store
+                .lookup(&key(1), now + Duration::from_secs(89))
+                .as_deref(),
+            Some("a/x"),
+            "refresh after shrink keeps the pin live"
+        );
+        // Pinned re-record at +80s carrying the OLD ttl
+        // (in-flight pre-reload request): clamped to the
+        // shrunk TTL, expiry +140s — not +80s + a day.
+        store.record(
+            key(1),
+            "a/x",
+            Duration::from_secs(86_400),
+            now + Duration::from_secs(80),
+        );
+        assert_eq!(
+            store
+                .lookup(&key(1), now + Duration::from_secs(139))
+                .as_deref(),
+            Some("a/x")
+        );
+        assert_eq!(
+            store.lookup(&key(1), now + Duration::from_secs(141)),
+            None,
+            "old-TTL record cannot re-extend past the shrink"
+        );
     }
 
     #[test]

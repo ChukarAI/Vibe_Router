@@ -2795,6 +2795,37 @@ fn no_credential_configured(provider_id: &str) -> TransportError {
     )
 }
 
+/// Largest `file:` secret [`resolve_secret`] will read
+/// (wave 39 audit L3): gated on metadata, read capped, so a
+/// stray huge file at a secret path is never slurped whole
+/// on the request path. Real keys are well under 1 KiB.
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+fn read_secret_file(path: &str) -> Result<String, TransportError> {
+    let no_credential = |message: String| transport(TransportErrorKind::NoCredential, message);
+    let len = std::fs::metadata(path)
+        .map_err(|e| no_credential(format!("cannot read secret file `{path}`: {e}")))?
+        .len();
+    if len > MAX_SECRET_FILE_BYTES {
+        return Err(no_credential(format!(
+            "secret file `{path}` is {len} bytes, over the 64 KiB cap"
+        )));
+    }
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|e| no_credential(format!("cannot read secret file `{path}`: {e}")))?;
+    let mut raw = String::new();
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| no_credential(format!("cannot read secret file `{path}`: {e}")))?;
+    if raw.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(no_credential(format!(
+            "secret file `{path}` is over the 64 KiB cap"
+        )));
+    }
+    Ok(raw.trim().to_string())
+}
+
 fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
     let secret = match r {
         SecretRef::Env(name) => std::env::var(name).map_err(|_| {
@@ -2803,14 +2834,7 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
                 format!("environment variable `{name}` is not set"),
             )
         })?,
-        SecretRef::File(path) => std::fs::read_to_string(path)
-            .map(|s| s.trim().to_string())
-            .map_err(|e| {
-                transport(
-                    TransportErrorKind::NoCredential,
-                    format!("cannot read secret file `{path}`: {e}"),
-                )
-            })?,
+        SecretRef::File(path) => read_secret_file(path)?,
         SecretRef::Literal(value) => value.clone(),
         SecretRef::Empty => {
             return Err(transport(
@@ -3325,6 +3349,32 @@ pub fn default_client() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_secret_file_is_refused() {
+        // Wave 39 audit L3: a `file:` secret was read whole
+        // unbounded on the request path. Over 64 KiB it is
+        // no credential (the error never echoes content);
+        // a normal secret file still resolves, trimmed.
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-secret-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.txt");
+        std::fs::write(&path, "x".repeat(64 * 1024 + 1)).unwrap();
+        let err = resolve_secret(&SecretRef::File(path.to_string_lossy().into_owned()))
+            .expect_err("over cap refused");
+        assert!(
+            err.message.contains("64 KiB"),
+            "cap named in the error: {}",
+            err.message
+        );
+        std::fs::write(&path, "  test-key-value\n").unwrap();
+        assert_eq!(
+            resolve_secret(&SecretRef::File(path.to_string_lossy().into_owned())).unwrap(),
+            "test-key-value"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn encode_multipart_drops_duplicate_and_filename_model_parts() {

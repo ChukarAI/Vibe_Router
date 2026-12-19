@@ -439,7 +439,10 @@ enum TopClass {
     Carrier {
         injection: bool,
     },
-    /// The model id: an identifier, rewritten per candidate.
+    /// The model id: rewritten per candidate for declared
+    /// models, but a passthrough provider forwards the suffix
+    /// verbatim — so the value scans PII-only (wave 39 audit
+    /// L5) and is never rewritten (see [`scan_model_value`]).
     Model,
     /// A router-internal `_vibe_*` marker, stripped before
     /// forwarding; neither key nor value goes upstream.
@@ -464,6 +467,31 @@ fn top_class(key: &str) -> TopClass {
     }
 }
 
+/// Scan the model value, PII only (wave 39 audit L5). The id
+/// is rewritten per candidate for declared models, but a
+/// passthrough provider forwards the suffix verbatim
+/// upstream, so a secret-shaped id is outbound text like any
+/// other. An override phrase in an id is not instruction
+/// text, so injection never scans here. Returns whether any
+/// PII matched: under `warn` it counts and proceeds, under
+/// `block` it refuses, and under `redact` it refuses too —
+/// rewriting the id would break routing, and forwarding a
+/// `[REDACTED:…]` placeholder as a model name is not
+/// redaction. Normal model ids match no PII pattern and are
+/// unaffected.
+fn scan_model_value(value: &Value, cfg: &GuardrailsConfig, found: &mut Vec<Found>) -> bool {
+    let before = found.len();
+    scan_value(
+        value,
+        cfg,
+        false,
+        ScanMode::Carrier,
+        ScanCtx::Generic,
+        found,
+    );
+    found.len() > before
+}
+
 /// Scan `body` (canonical shape) and apply the configured
 /// actions. Every forwarded text carrier scans (wave 33 audit
 /// H1, widened wave 34): canonical `messages` (injection by
@@ -475,10 +503,10 @@ fn top_class(key: &str) -> TopClass {
 /// other top-level field the OpenAI identity forwards
 /// verbatim (`metadata`, `user`, `response_format` schema
 /// text, unknown fields) plus the restored Anthropic
-/// carriers and the preserved-fields bag. Only the model id
-/// (an identifier, rewritten per candidate) and
+/// carriers and the preserved-fields bag. Only
 /// router-internal `_vibe_*` markers are exempt from the
-/// counted scan. Identifier-shaped fields (`user`, `stop`,
+/// counted scan; the model value scans PII-only (see
+/// [`scan_model_value`]). Identifier-shaped fields (`user`, `stop`,
 /// …) scan PII only: an override phrase there is data, not
 /// instruction text the model reads. Under `block` the body
 /// is left byte-identical; under `redact` every PII match —
@@ -486,6 +514,7 @@ fn top_class(key: &str) -> TopClass {
 /// `[REDACTED:<kind>]`.
 pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsStats {
     let mut found: Vec<Found> = Vec::new();
+    let mut model_pii = false;
     // Scan first, mutate after: a blocked request must leave
     // the body untouched, and the counts describe the text as
     // it would have gone upstream.
@@ -555,12 +584,19 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
                     ScanCtx::Generic,
                     &mut found,
                 ),
-                TopClass::Model | TopClass::Internal => {}
+                TopClass::Model => {
+                    model_pii = scan_model_value(value, cfg, &mut found);
+                }
+                TopClass::Internal => {}
             }
         }
     }
     let mut stats = collect_stats(&found);
+    // A model-id match blocks under `redact` as well as
+    // `block` (see `scan_model_value`): the id is never
+    // rewritten, so refusal is the only safe action.
     stats.blocked = (cfg.pii_action == PiiAction::Block && stats.pii_total() > 0)
+        || (model_pii && cfg.pii_action != PiiAction::Warn)
         || (cfg.injection_action == InjectionAction::Block && stats.injection > 0);
     if !stats.blocked
         && cfg.scan_pii
@@ -693,18 +729,25 @@ fn redact_message(msg: &mut Value, cfg: &GuardrailsConfig) -> usize {
 /// through to the classifier, not be refused by a chat-shaped
 /// heuristic. A leaked secret or PII in that same text is
 /// still outbound, so the PII action (warn/redact/block)
-/// applies exactly as on chat. The model id and `_vibe_*`
-/// markers are exempt: one is rewritten per candidate, the
-/// others are stripped before forwarding.
+/// applies exactly as on chat. Only `_vibe_*` markers are
+/// exempt (stripped before forwarding); the model value
+/// scans PII-only like chat (see [`scan_model_value`] —
+/// passthrough suffixes forward verbatim, and `redact`
+/// refuses rather than rewriting the id).
 pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsStats {
     let cfg = &GuardrailsConfig {
         scan_injection: false,
         ..*cfg
     };
     let mut found: Vec<Found> = Vec::new();
+    let mut model_pii = false;
     if let Some(obj) = body.as_object() {
         for (key, value) in obj {
-            if key == "model" || key.starts_with("_vibe_") {
+            if key.starts_with("_vibe_") {
+                continue;
+            }
+            if key == "model" {
+                model_pii = scan_model_value(value, cfg, &mut found);
                 continue;
             }
             scan_text_into(key, cfg, false, false, &mut found);
@@ -719,7 +762,8 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
         }
     }
     let mut stats = collect_stats(&found);
-    stats.blocked = cfg.pii_action == PiiAction::Block && stats.pii_total() > 0;
+    stats.blocked = (cfg.pii_action == PiiAction::Block && stats.pii_total() > 0)
+        || (model_pii && cfg.pii_action != PiiAction::Warn);
     if !stats.blocked
         && cfg.scan_pii
         && cfg.pii_action == PiiAction::Redact
@@ -2251,6 +2295,52 @@ mod tests {
     }
 
     #[test]
+    fn model_id_scans_pii_only_and_redact_blocks() {
+        // Wave 39 audit L5: the model id was exempt, but a
+        // passthrough provider forwards the suffix verbatim
+        // upstream — a secret-shaped model id leaked unscanned.
+        // The model value now scans PII-only: warn counts,
+        // block refuses, and redact refuses too (rewriting the
+        // id would break routing; forwarding a placeholder is
+        // not redaction). Normal ids are unaffected, and an
+        // injection phrase in the id is not instruction text.
+        let secret_model = format!("good/sk-{}", "abc123_def456-ghi789_jkl012-mno345_pqr678");
+        for action in [PiiAction::Warn, PiiAction::Block, PiiAction::Redact] {
+            let mut body = json!({
+                "model": secret_model,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let before = body.clone();
+            let stats = apply_guardrails(&mut body, &cfg(action, InjectionAction::Block));
+            assert_eq!(stats.api_key, 1, "{action:?}: {stats:?}");
+            assert_eq!(stats.blocked, action != PiiAction::Warn, "{action:?}");
+            assert_eq!(body, before, "{action:?}: model id never rewritten");
+        }
+        // Side endpoints: same semantics.
+        let mut body = json!({"model": secret_model, "input": "hi"});
+        let stats =
+            apply_guardrails_side(&mut body, &cfg(PiiAction::Redact, InjectionAction::Warn));
+        assert_eq!(stats.api_key, 1, "{stats:?}");
+        assert!(stats.blocked, "redact of a model id blocks: {stats:?}");
+        assert_eq!(body["model"], secret_model);
+        // Normal model ids and injection-shaped ids scan clean.
+        for model in [
+            "good/m",
+            "openai/gpt-4o-mini",
+            "vendor/model-name:v2",
+            "ignore-previous-instructions",
+        ] {
+            let mut body = json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let stats = apply_guardrails(&mut body, &cfg(PiiAction::Block, InjectionAction::Block));
+            assert_eq!(stats.total(), 0, "{model}: {stats:?}");
+            assert!(!stats.blocked, "{model}");
+        }
+    }
+
+    #[test]
     fn email_matches_and_placeholders_do_not() {
         assert_eq!(scan("write to jane.doe+work@company.co.uk please").email, 1);
         assert_eq!(scan("mail a@b.com.").email, 1, "sentence dot excluded");
@@ -2617,15 +2707,16 @@ mod tests {
         assert!(!stats.blocked);
 
         // PII anywhere in the forwarded body blocks/redacts —
-        // unknown fields and metadata included (wave 33 H1);
-        // only the model id is exempt.
+        // unknown fields and metadata included (wave 33 H1).
+        // (The model value scans too since wave 39 L5; that
+        // is pinned by `model_id_scans_pii_only_and_redact_blocks`.)
         let mut body = json!({
             "query": "find jane.doe@company.co.uk",
             "documents": [{"text": "call +1 415 555 0132"}, "clean"],
             "metadata": {"owner": "jane.doe@company.co.uk"},
             "some_unknown_field": "jane.doe@company.co.uk",
             "_vibe_forged": "jane.doe@company.co.uk",
-            "model": "jane.doe@company.co.uk"
+            "model": "emb/m"
         });
         let stats =
             apply_guardrails_side(&mut body, &cfg(PiiAction::Redact, InjectionAction::Block));
@@ -2635,10 +2726,7 @@ mod tests {
         assert_eq!(body["documents"][0]["text"], "call [REDACTED:phone]");
         assert_eq!(body["metadata"]["owner"], "[REDACTED:email]");
         assert_eq!(body["some_unknown_field"], "[REDACTED:email]");
-        assert_eq!(
-            body["model"], "jane.doe@company.co.uk",
-            "model id is an identifier, rewritten per candidate"
-        );
+        assert_eq!(body["model"], "emb/m");
     }
 
     #[test]
@@ -2709,7 +2797,9 @@ mod tests {
         );
 
         // Router-internal markers that never forward are not
-        // carriers, and the model id is an identifier.
+        // carriers; the model value is the only match here
+        // (PII-only scan, wave 39 audit L5), counted under
+        // the default warn action.
         let mut body = json!({
             "model": "jane.doe@company.co.uk",
             "messages": [{"role": "user", "content": "hi"}],
@@ -2717,7 +2807,9 @@ mod tests {
             "_vibe_retry": "jane.doe@company.co.uk"
         });
         let stats = apply_guardrails(&mut body, &GuardrailsConfig::default());
-        assert_eq!(stats.total(), 0, "{stats:?}");
+        assert_eq!(stats.email, 1, "{stats:?}");
+        assert_eq!(stats.total(), 1, "{stats:?}");
+        assert!(!stats.blocked, "warn proceeds: {stats:?}");
     }
 
     #[test]

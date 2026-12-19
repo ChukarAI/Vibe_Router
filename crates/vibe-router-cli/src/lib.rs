@@ -1011,9 +1011,21 @@ struct ConfigStamp {
 impl ConfigStamp {
     /// Stamp the file as it is now; `None` when it cannot be
     /// read (absent/unreadable is itself a state to compare).
+    /// An over-cap file stamps from metadata alone (wave 39
+    /// audit L3): length + mtime, hash 0, content never read
+    /// — the watcher still attempts it and the load refuses
+    /// it at the same cap.
     fn read(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok();
+        if metadata.len() > vibe_router_config::MAX_CONFIG_BYTES {
+            return Some(Self {
+                modified,
+                len: metadata.len(),
+                hash: 0,
+            });
+        }
         let bytes = std::fs::read(path).ok()?;
-        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
@@ -2320,6 +2332,42 @@ fn admin_req(
     req
 }
 
+/// Largest CLI HTTP response body read into memory (wave 39
+/// audit L2): admin/live/update answers are small JSON; an
+/// endpoint streaming unbounded bytes must not be slurped
+/// whole by `resp.json()`/`resp.text()`.
+const MAX_CLI_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Read a response body chunk by chunk under
+/// [`MAX_CLI_RESPONSE_BYTES`]; over the cap is an error
+/// naming it, and the rest of the body is never read.
+async fn read_response_capped(mut resp: reqwest::Response) -> std::result::Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
+        if body.len() + chunk.len() > MAX_CLI_RESPONSE_BYTES {
+            return Err("response body exceeds the 8 MiB cap".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn read_response_json_capped(
+    resp: reqwest::Response,
+) -> std::result::Result<serde_json::Value, String> {
+    let body = read_response_capped(resp).await?;
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+async fn read_response_text_capped(resp: reqwest::Response) -> std::result::Result<String, String> {
+    let body = read_response_capped(resp).await?;
+    String::from_utf8(body).map_err(|e| e.to_string())
+}
+
 /// Detail from an admin error envelope, for CLI error messages.
 fn admin_error_detail(body: &serde_json::Value) -> String {
     body.get("error")
@@ -2390,7 +2438,7 @@ async fn fetch_live(
         }
     };
     let status = resp.status();
-    let body: serde_json::Value = match resp.json().await {
+    let body: serde_json::Value = match read_response_json_capped(resp).await {
         Ok(body) => body,
         Err(e) => {
             if explicit {
@@ -2730,7 +2778,9 @@ fn rates_admin_call(
                 .context(format!("cannot reach Vibe Router at {shown}"))
         })?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_response_text_capped(resp).await.map_err(|e| {
+            anyhow::anyhow!("server at {shown} returned {status} with an unreadable body: {e}")
+        })?;
         let parsed: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         if !status.is_success() {
@@ -3399,9 +3449,9 @@ fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Res
                 .context(format!("cannot reach Vibe Router at {shown}"))
         })?;
         let status = resp.status();
-        let mut body: serde_json::Value = resp
-            .json()
+        let mut body: serde_json::Value = read_response_json_capped(resp)
             .await
+            .map_err(|e| anyhow::anyhow!(e))
             .with_context(|| format!("server at {shown} returned {status}"))?;
         // A 401/500 error envelope parses as JSON just fine; the
         // old code then printed it (or zeros derived from it) and
@@ -3966,7 +4016,9 @@ fn cmd_update_check() -> Result<()> {
             return Ok::<Option<String>, anyhow::Error>(None);
         }
         let resp = resp.error_for_status()?;
-        let body: serde_json::Value = resp.json().await?;
+        let body: serde_json::Value = read_response_json_capped(resp)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
         Ok(body
             .get("tag_name")
             .and_then(|v| v.as_str())
@@ -5477,6 +5529,27 @@ mod tests {
     }
 
     #[test]
+    fn config_stamp_gates_oversized_file_on_metadata() {
+        // Wave 39 audit L3: stamping read the whole config
+        // every poll, however large. Over the 4 MiB config
+        // cap the stamp comes from metadata alone (length +
+        // mtime, no content hash): still a distinct stamp the
+        // watcher attempts (and the load then refuses), but
+        // the content is never read to stamp it.
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-router-stamp-oversized-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vibe-router.toml");
+        std::fs::write(&path, "x".repeat(4 * 1024 * 1024 + 1)).unwrap();
+        let stamp = ConfigStamp::read(&path).expect("oversized still stamps");
+        assert_eq!(stamp.len, 4 * 1024 * 1024 + 1);
+        assert_eq!(stamp.hash, 0, "no content read, no hash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mask_key_masks_secrets_but_shows_references() {
         assert_eq!(mask_key(""), "");
         // Short keys: fixed mask, neither content nor length leaks.
@@ -6312,6 +6385,44 @@ id = "m"
                 );
             }
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cache_stats_refuses_oversized_response_body() {
+        // Wave 39 audit L2: CLI admin calls read response
+        // bodies unbounded (`resp.json()`/`resp.text()`). A
+        // body over the 8 MiB cap is refused mid-read, even
+        // when it is valid JSON the old code would print.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = format!("{{\"hits\":1,\"pad\":\"{}\"}}", "x".repeat(8 * 1024 * 1024));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let dir = temp_dir("cache-stats-oversized");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            format!("[server]\nhost = \"127.0.0.1\"\nport = {port}\n"),
+        )
+        .unwrap();
+        let result = cmd_cache_stats(None, config, true);
+        handle.join().unwrap();
+        let err = result.expect_err("oversized body refused");
+        assert!(
+            format!("{err:#}").contains("8 MiB"),
+            "cap named in the error: {err:#}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

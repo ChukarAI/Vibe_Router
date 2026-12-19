@@ -11,6 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use vibe_router_core::WireFormat;
 
+/// Largest config file [`RouterConfig::load`] will read
+/// (wave 39 audit L3): gated on metadata before any content
+/// is read, and the read itself is capped, so a stray huge
+/// file at the config path cannot be slurped whole by the
+/// loader or the hot-reload stamp. Real configs are
+/// kilobytes; 4 MiB is generous headroom.
+pub const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Root of the TOML file.
 ///
 /// `Debug` is manual (see the impls below): the tree holds literal
@@ -387,7 +395,33 @@ fn resolve_secret_ref(value: &mut String, dir: &Path) {
 
 impl RouterConfig {
     pub fn load(path: &str) -> ConfigResult<Self> {
-        let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::read(path, e))?;
+        // Metadata length gate first (wave 39 audit L3): an
+        // over-cap file is refused without reading it. The
+        // read is capped at cap+1 as the second lock, so a
+        // file growing between metadata and read still
+        // cannot be slurped unbounded.
+        let len = std::fs::metadata(path)
+            .map_err(|e| ConfigError::read(path, e))?
+            .len();
+        if len > MAX_CONFIG_BYTES {
+            return Err(ConfigError::invalid(format!(
+                "config `{path}` is {len} bytes, over the 4 MiB cap"
+            )));
+        }
+        let raw = {
+            use std::io::Read;
+            let file = std::fs::File::open(path).map_err(|e| ConfigError::read(path, e))?;
+            let mut raw = String::new();
+            file.take(MAX_CONFIG_BYTES + 1)
+                .read_to_string(&mut raw)
+                .map_err(|e| ConfigError::read(path, e))?;
+            if raw.len() as u64 > MAX_CONFIG_BYTES {
+                return Err(ConfigError::invalid(format!(
+                    "config `{path}` is over the 4 MiB cap"
+                )));
+            }
+            raw
+        };
         let mut cfg: Self = toml::from_str(&raw).map_err(|e| ConfigError::parse(path, e))?;
         cfg.error_rules = merge_error_rules(cfg.error_rules, cfg.replace_default_error_rules);
         cfg.normalize_host();
@@ -4445,6 +4479,36 @@ id = "gpt-x"
             let cfg = RouterConfig::load(cfg_path.to_str().unwrap()).unwrap();
             assert_eq!(cfg.storage.sqlite_path, want, "toml: {toml:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_config_file_is_rejected_before_reading() {
+        // Wave 39 audit L3: config load read the whole file
+        // unbounded (and the watcher stamped it the same
+        // way). A file over the 4 MiB cap is refused from
+        // metadata, before its content is read or parsed —
+        // valid TOML padding does not save it.
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-cfg-oversized-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("vibe-router.toml");
+        let mut raw = String::from("#");
+        raw.push_str(&"x".repeat(4 * 1024 * 1024));
+        raw.push('\n');
+        std::fs::write(&cfg_path, &raw).unwrap();
+        let err = RouterConfig::load(cfg_path.to_str().unwrap()).expect_err("over cap");
+        assert!(
+            err.to_string().contains("4 MiB"),
+            "cap named in the error: {err}"
+        );
+        // At the cap it still loads (a comment-only config).
+        let mut raw = String::from("#");
+        raw.push_str(&"x".repeat(4 * 1024 * 1024 - 2));
+        raw.push('\n');
+        assert_eq!(raw.len(), 4 * 1024 * 1024);
+        std::fs::write(&cfg_path, &raw).unwrap();
+        RouterConfig::load(cfg_path.to_str().unwrap()).expect("at cap loads");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
