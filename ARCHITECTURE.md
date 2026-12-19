@@ -802,7 +802,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - Usage logging (prompt/completion tokens, model, latency, status, cost)
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.36 MB / 11.79 MiB stripped x86_64 as measured 2026-12-19, ~14 MiB typical live RSS — mean 13.7 MiB over 903 one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T07:43Z)
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.47 MB / 11.89 MiB (12,470,136 bytes) stripped x86_64 as measured 2026-12-19 (wave 38 batch B), ~14 MiB typical live RSS — mean 13.75 MiB, median 13.44 MiB, range 7.6–20.6 MiB over 1100 one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T11:10Z, assignment 200 on 1100/1100 (9 further pid-0 rows))
 
 ### Explicitly postponed (and why)
 

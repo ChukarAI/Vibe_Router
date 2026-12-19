@@ -6,6 +6,15 @@ such change is called out below.
 
 ## Unreleased
 
+- **Docs/intro accuracy pass** (wave 38 batch C). README and
+  ARCHITECTURE binary/RSS figures synced to the current build
+  (12,470,136 bytes; sampler recount: 1100 one-minute samples,
+  mean 13.75 MiB, median 13.44 MiB, range 7.6–20.6 MiB,
+  assignment 200 on 1100/1100); introduction brief/demo numbers
+  corrected to the live recount (54 entries = 35 provider models
+  + 18 combos + 1 alias), 1593 tests, prerequisites and opt-in
+  qualifiers stated. No code or behavior change.
+
 - **Per-request `usage.cost` in response bodies** (wave 38
   batch B). Every non-streaming response whose body carries a
   `usage` object — chat completions, Anthropic messages,
