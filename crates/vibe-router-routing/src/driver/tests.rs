@@ -40,6 +40,8 @@ pub struct MapRegistry {
     /// Stated (price, subscription) per `provider/model`
     /// (absent = unknown price, not subscription).
     prices: HashMap<String, (Option<vibe_router_core::PriceMicros>, bool)>,
+    /// Persisted operator rate per `provider/model`.
+    persisted: HashMap<String, vibe_router_core::PersistedRate>,
 }
 
 impl MapRegistry {
@@ -51,6 +53,7 @@ impl MapRegistry {
             policies: HashMap::new(),
             capabilities: HashMap::new(),
             prices: HashMap::new(),
+            persisted: HashMap::new(),
         }
     }
 
@@ -80,6 +83,14 @@ impl MapRegistry {
         self
     }
 
+    pub fn with_persisted(
+        mut self,
+        persisted: HashMap<String, vibe_router_core::PersistedRate>,
+    ) -> Self {
+        self.persisted = persisted;
+        self
+    }
+
     pub fn with_prices(
         mut self,
         prices: HashMap<String, (Option<vibe_router_core::PriceMicros>, bool)>,
@@ -99,6 +110,8 @@ impl MapRegistry {
             Some(&(price, subscription)) => cand.with_price(price, subscription),
             None => cand,
         };
+        let persisted = self.persisted.get(&cand.model).copied();
+        let cand = cand.with_persisted_rate(persisted);
         match self.capabilities.get(&cand.model) {
             Some(capabilities) => cand.with_capabilities(capabilities.clone()),
             None => cand,
@@ -4666,4 +4679,83 @@ async fn no_price_ceiling_keeps_todays_behaviour() {
         .unwrap();
     assert_eq!(routed.provider, "a");
     assert_eq!(routed.fell_back_past, 0);
+}
+
+#[tokio::test]
+async fn price_ceiling_judges_persisted_operator_rate() {
+    // Wave 41 audit: a/x declares cheap but its persisted
+    // rate is over the ceiling; b/y is subscription with a
+    // nonzero persisted rate over the ceiling; c/z states
+    // no declared price but a persisted-only price under
+    // it. Only c/z may serve.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut prices = HashMap::new();
+    prices.insert("a/x".to_string(), stated_price(100_000, 100_000));
+    prices.insert(
+        "b/y".to_string(),
+        (
+            Some(vibe_router_core::PriceMicros {
+                prompt: 99_000_000,
+                completion: 99_000_000,
+            }),
+            true,
+        ),
+    );
+    let rate = |prompt: u64, completion: u64| vibe_router_core::PersistedRate {
+        prompt_micros: prompt,
+        completion_micros: completion,
+        cache_read_micros: None,
+        cache_creation_micros: None,
+    };
+    let persisted = HashMap::from([
+        ("a/x".to_string(), rate(2_000_000, 0)),
+        ("b/y".to_string(), rate(0, 9_000_000)),
+        ("c/z".to_string(), rate(1_000_000, 2_000_000)),
+    ]);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_prices(prices)
+            .with_persisted(persisted),
+    );
+    let mut scripts = HashMap::new();
+    for upstream in ["x", "y", "z"] {
+        scripts.insert(
+            upstream.to_string(),
+            vec![Script::Json(200, ok_body(upstream))],
+        );
+    }
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            price_ceiling: vibe_router_core::PriceCeiling {
+                prompt_micros: Some(1_500_000),
+                completion_micros: Some(6_000_000),
+            },
+            ..quick_policy()
+        },
+    );
+    let mut explain = None;
+    let routed = r
+        .route_operation(
+            serde_json::json!({"model": "chain", "messages": []}),
+            vibe_router_core::UpstreamOperation::Chat,
+            None,
+            &mut explain,
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "c", "persisted-only under-ceiling serves");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1, "c/z only");
+    assert_eq!(
+        outcomes(&explain.unwrap()),
+        ["skipped_price_ceiling", "skipped_price_ceiling", "served"]
+    );
 }

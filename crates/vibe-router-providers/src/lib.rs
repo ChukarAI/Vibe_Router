@@ -193,6 +193,16 @@ pub struct Registry {
     /// config on load. Per-request tightening is the
     /// driver's gate, not generation's.
     price_ceiling: Arc<RwLock<vibe_router_core::PriceCeiling>>,
+    /// Explicitly persisted operator rates (storage owner's
+    /// snapshot, pushed by the server on build and on every
+    /// rate edit; empty until then): the price-ceiling gate
+    /// judges declared + persisted, so resolution, auto
+    /// generation, execution re-validation, and the
+    /// zero-eligible warning all read this. Frontier
+    /// estimates never enter it — they are not stated
+    /// prices. Read at resolve/rebuild time; a rate edit
+    /// re-merges so generated chains re-judge immediately.
+    persisted_rates: Arc<RwLock<HashMap<String, vibe_router_core::PersistedRate>>>,
     /// Latest measured serving stats per `provider/model`, fed by the
     /// server for auto-combo member ordering and combo latency
     /// ordering. Empty = no samples.
@@ -294,6 +304,7 @@ impl Registry {
                 vibe_router_core::DataPolicyRequirement::default(),
             )),
             price_ceiling: Arc::new(RwLock::new(vibe_router_core::PriceCeiling::default())),
+            persisted_rates: Arc::new(RwLock::new(HashMap::new())),
             measured: Arc::new(RwLock::new(HashMap::new())),
             measured_refreshed: Arc::new(RwLock::new(None)),
             logged_collisions: Arc::new(RwLock::new(HashSet::new())),
@@ -385,12 +396,25 @@ impl Registry {
                 .values()
                 .flat_map(|p| {
                     let subscription = p.billing == Some(ProviderBilling::Subscription);
-                    p.models
-                        .iter()
-                        .map(move |m| (m.price_micros, m.effective_free(), subscription))
+                    let persisted = self.persisted_rates.read();
+                    let provider_id = p.id.clone();
+                    p.models.iter().map(move |m| {
+                        (
+                            m.price_micros,
+                            vibe_router_core::persisted_rate_for(
+                                &persisted,
+                                &provider_id,
+                                &format!("{provider_id}/{}", m.id),
+                            ),
+                            m.effective_free(),
+                            subscription,
+                        )
+                    })
                 })
-                .filter(|(price, free, subscription)| {
-                    ceiling.check(*price, *free, *subscription).is_ok()
+                .filter(|(price, persisted, free, subscription)| {
+                    ceiling
+                        .check_judged(*price, *persisted, *free, *subscription)
+                        .is_ok()
                 })
                 .count();
             if eligible == 0 {
@@ -500,9 +524,15 @@ impl Registry {
                 .flat_map(|p| {
                     let subscription = p.billing == Some(ProviderBilling::Subscription);
                     let data_policy = p.data_policy.clone();
+                    let persisted = self.persisted_rates.read();
                     p.models.iter().map(move |m| {
                         let mut member = AutoMember::from_spec(&p.id, subscription, m);
                         member.data_policy = data_policy.clone();
+                        member.persisted_rate = vibe_router_core::persisted_rate_for(
+                            &persisted,
+                            &p.id,
+                            &format!("{}/{}", p.id, m.id),
+                        );
                         member
                     })
                 })
@@ -894,6 +924,43 @@ impl Registry {
     /// may offer fresh aggregates on every models listing. Each
     /// accepted feed re-stamps the stats; ordering treats stats
     /// older than [`MEASURED_STATS_MAX_AGE`] as absent.
+    /// Replace the persisted-operator-rate snapshot the
+    /// price-ceiling gate judges beside declared prices
+    /// (wave 41 audit). The server pushes the storage
+    /// owner's rates on build and after every rate
+    /// set/delete; frontier estimates are never in this
+    /// map. A changed snapshot re-merges so generated auto
+    /// chains re-judge under the operator floor at once;
+    /// resolution and execution re-validation read the
+    /// snapshot live either way.
+    pub fn set_persisted_rates(&self, rates: HashMap<String, vibe_router_core::PersistedRate>) {
+        let changed = {
+            let mut current = self.persisted_rates.write();
+            if *current == rates {
+                false
+            } else {
+                *current = rates;
+                true
+            }
+        };
+        if changed {
+            self.remerge();
+        }
+    }
+
+    /// The persisted operator rate for a concrete model,
+    /// by charging's key precedence (exact qualified, then
+    /// provider/upstream, upstream, bare). `served` may be
+    /// qualified or bare. `None` = no persisted rate (a
+    /// frontier estimate, if any, is not one).
+    pub fn persisted_rate(
+        &self,
+        provider: &str,
+        served: &str,
+    ) -> Option<vibe_router_core::PersistedRate> {
+        vibe_router_core::persisted_rate_for(&self.persisted_rates.read(), provider, served)
+    }
+
     pub fn refresh_measured_stats(&self, stats: HashMap<String, MeasuredStats>) {
         {
             let mut refreshed = self.measured_refreshed.write();
@@ -1636,9 +1703,17 @@ impl ModelRegistry for Registry {
                     let provider_policy = provider.and_then(|p| p.data_policy.clone());
                     let subscription =
                         provider.is_some_and(|p| p.billing == Some(ProviderBilling::Subscription));
+                    // The persisted operator rate rides every
+                    // candidate too (declared or passthrough):
+                    // the ceiling judges declared + persisted.
+                    let persisted = self.persisted_rate(
+                        m.split_once('/').map_or("", |(provider_id, _)| provider_id),
+                        m,
+                    );
                     let cand = Candidate::combo(&combo.name, m)
                         .with_index(i)
-                        .with_data_policy(provider_policy);
+                        .with_data_policy(provider_policy)
+                        .with_persisted_rate(persisted);
                     match declared_spec(&data, m) {
                         Some(spec) => cand
                             .with_stated_metadata(
@@ -1676,7 +1751,9 @@ impl ModelRegistry for Registry {
                 });
             }
             let subscription = p.billing == Some(ProviderBilling::Subscription);
-            let cand = Candidate::direct(target).with_data_policy(p.data_policy.clone());
+            let cand = Candidate::direct(target)
+                .with_data_policy(p.data_policy.clone())
+                .with_persisted_rate(self.persisted_rate(provider_id, target));
             let cand = match p.models.iter().find(|m| m.id == model_id) {
                 Some(spec) => cand
                     .with_stated_metadata(
@@ -2690,6 +2767,72 @@ mod tests {
             .find(|m| m.id == "cheapco/deepseek-chat")
             .unwrap();
         assert!(!cheap_entry.subscription);
+    }
+
+    #[test]
+    fn persisted_rate_judges_in_auto_generation_and_rides_candidates() {
+        // Wave 41 audit: the ceiling judged declared price
+        // alone. A persisted operator rate over the floor
+        // must exclude even a cheap-declared (and a
+        // subscription) member from generated chains; a
+        // persisted-only price must count as known and
+        // admit an otherwise unknown-priced member; and
+        // candidates carry the rate for the driver gate.
+        let mut cheap = provider("cheapco", vec!["model-a"], false);
+        cheap.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+            prompt: 100_000,
+            completion: 100_000,
+        });
+        let unknown = provider("mystery", vec!["model-b"], false);
+        let mut sub = provider("subco", vec!["model-c"], false);
+        sub.billing = Some(ProviderBilling::Subscription);
+        let mut c = cfg(vec![cheap, unknown, sub], vec![]);
+        c.strategy.max_price_input_per_mtok = Some(1.5);
+        c.strategy.max_price_output_per_mtok = Some(6.0);
+        let r = Registry::from_config(&c);
+        // Before any persisted snapshot: cheap + subscription
+        // generate, unknown is excluded.
+        let auto = r.combo("auto").expect("auto generated");
+        assert_eq!(auto.models.len(), 2, "{:?}", auto.models);
+        let rate = |prompt: u64, completion: u64| vibe_router_core::PersistedRate {
+            prompt_micros: prompt,
+            completion_micros: completion,
+            cache_read_micros: None,
+            cache_creation_micros: None,
+        };
+        r.set_persisted_rates(HashMap::from([
+            // Cheap declaration, expensive persisted rate.
+            ("cheapco/model-a".to_string(), rate(2_000_000, 0)),
+            // No declaration; persisted-only known price,
+            // under the floor even at 1.25x cache-creation.
+            ("model-b".to_string(), rate(1_000_000, 2_000_000)),
+            // Subscription, but a nonzero persisted rate
+            // over the floor meter-bills it.
+            ("subco/model-c".to_string(), rate(0, 9_000_000)),
+        ]));
+        let auto = r.combo("auto").expect("auto regenerated");
+        assert_eq!(
+            auto.models,
+            vec!["mystery/model-b".to_string()],
+            "only the persisted-known under-floor member remains"
+        );
+        // Candidates carry the persisted rate (bare-key
+        // lookup included) for the driver gate.
+        match r.resolve("mystery/model-b").unwrap() {
+            Resolution::Single(cand) => {
+                assert!(cand.price_micros.is_none());
+                assert_eq!(
+                    cand.persisted_rate.map(|rate| rate.prompt_micros),
+                    Some(1_000_000)
+                );
+            }
+            other => panic!("direct resolves single, got {other:?}"),
+        }
+        // Clearing the snapshot restores declared-only
+        // judging.
+        r.set_persisted_rates(HashMap::new());
+        let auto = r.combo("auto").expect("auto regenerated");
+        assert_eq!(auto.models.len(), 2, "{:?}", auto.models);
     }
 
     #[test]

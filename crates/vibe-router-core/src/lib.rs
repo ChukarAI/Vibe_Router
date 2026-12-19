@@ -50,7 +50,8 @@ pub use payload::{
     ollama_body_usable, openai_body_usable, openai_choice_usable,
 };
 pub use price_ceiling::{
-    dollars_to_micros, PriceCeiling, PriceCeilingExclusion, MAX_PRICE_CEILING_DOLLARS,
+    dollars_to_micros, judged_price, persisted_rate_for, PersistedRate, PriceCeiling,
+    PriceCeilingExclusion, MAX_PRICE_CEILING_DOLLARS,
 };
 pub use provider::{
     parse_secret_reference, redact_url_for_log, Auth, HeaderScheme, KeyPool, KeySelectionStrategy,

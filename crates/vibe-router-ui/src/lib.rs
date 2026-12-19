@@ -452,6 +452,9 @@ mod tests {
             "stat-data-policy-eligible",
             "data-policy-badge",
             "data-policy-grid",
+            // Wave 41 audit: render-on-change — an unchanged
+            // 5s poll must not rebuild the provider cards.
+            "lastDataPolicySlice",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }

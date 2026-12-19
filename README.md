@@ -346,7 +346,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
 - **Auto Models (`auto` + four ladders)**: five generated models over every declared model — `auto` (known-free first), `auto/coding`, `auto/fast`, `auto/cheap`, and `auto/tiered` (subscription → priced → unknown → known-free cost ladder) — each a bounded failover chain (cap 64) ordered by stated metadata and measured reliability, demoting never dropping. Detail under Budgets, Ordering & Stated Model Metadata below.
 - **Session Affinity (opt-in, `[strategy.affinity]`)**: pins a session to the concrete model that last served it and promotes that model to the front of its capability tier next turn, so provider-side prompt/KV caches stay warm; identity is hashed server-side and never stored or logged, cost ladders are exempt, and `x-vibe-affinity: off` always opts one request out. Detail under Budgets, Ordering & Stated Model Metadata below.
 - **Data-Policy Routing (operator-declared, default off)**: route only to providers whose operator-declared data policy (no training, retention ceiling incl. zero data retention, processing regions) satisfies an operator floor (`[strategy.data_policy]`) or a per-request `x-vibe-data-policy` tightening header. Declarations are operator-declared, not verified, and never inferred; unknown is ineligible under any requirement needing the unstated field, and an empty eligible set is a loud `403`, never a silent fallback. Detail under Data-Policy Routing below.
-- **Price Ceiling (hard, default off)**: failover never silently escalates cost — an operator floor (`strategy.max_price_input_per_mtok` / `max_price_output_per_mtok`) and/or a per-request ceiling (OpenRouter-compatible `provider.max_price` body field or `x-vibe-max-price` header, tighten-only) excludes over-ceiling and unknown-price candidates from every hop; known-free and subscription candidates always pass, and an empty eligible set is a loud `403`, never a silent fallback. Detail under Price Ceiling below.
+- **Price Ceiling (hard, default off)**: failover never silently escalates cost — an operator floor (`strategy.max_price_input_per_mtok` / `max_price_output_per_mtok`) and/or a per-request ceiling (OpenRouter-compatible `provider.max_price` body field or `x-vibe-max-price` header, tighten-only) excludes over-ceiling and unknown-price candidates from every hop (judged price includes any persisted operator rate); known-free and subscription candidates pass unless a nonzero persisted rate prices them, and an empty eligible set is a loud `403`, never a silent fallback. Detail under Price Ceiling below.
 - **Free Tiers View (honest, stated-only)**: the dashboard Free Tiers tab and `GET /api/free-tiers` show catalog-stated free-tier limits exactly as stated — an unstated dimension is unknown, never unlimited or zero, and identical stated sets are never multiplied by model count. Detail under Remote Catalog Sync & Auto-Combo below.
 - **Circuit Breakers & Health Probes**:
   - Per-provider circuit breaker automatically trips to `OPEN` after repeated 5xx errors or timeouts, transitions to `HALF_OPEN` for probing, and resets to `CLOSED` on success. Model health on `GET /api/providers` (and the dashboard) is reported as observed, never assumed: `cooling` while a cooldown runs, `degraded` when the freshest verdict is a provider fault (5xx/timeout, 429, 401/402/403) with no success after it — including after the cooldown lapses with the circuit still closed — `healthy` only once a success has been observed, and `unknown` when nothing has been observed yet.
@@ -831,7 +831,21 @@ Semantics are fail-closed, like the daily-budget gate:
 - **Unmetered passes any ceiling**, including zero:
   known-free models and operator-declared subscription
   providers (`billing = "subscription"`, flat already
-  paid; their stated list price is ignored for this gate).
+  paid; their stated list price is ignored for this gate)
+  — unless the operator persisted a nonzero rate for the
+  model (`POST /api/rates`), in which case usage
+  meter-bills at that rate and the ceiling judges it.
+- **The judged price includes the persisted rate.** Per
+  side, the higher of the declared stated price and the
+  explicitly persisted operator rate judges (the rate
+  usage pricing charges first), so a persisted-only price
+  counts as known and a cheap declaration cannot hide an
+  expensive persisted rate. The persisted rate's input
+  side is its effective input: the highest of prompt,
+  stated cache-read, and cache-creation (stated, or the
+  documented 1.25x prompt multiplier) rates. Embedded
+  frontier *estimates* are never judged — a frontier-only
+  model stays unknown-priced.
 - The gate runs beside the data-policy gate — before
   capability demotion, the daily-budget gate, latency
   ordering, and affinity. An excluded affinity pin is
@@ -861,16 +875,21 @@ Semantics are fail-closed, like the daily-budget gate:
   replays for a capped request.
 
 **Honesty caveats.** The ceiling judges *stated* prices —
-config/catalog declarations, the same figures `/v1/models`
-advertises and usage pricing charges. It cannot see a
-price an upstream changes without telling the catalog, a
-per-request surcharge, or cache-token pricing splits
-(prompt-cache reads/writes price off the input rate as
-documented under pricing). Dollar figures convert to
-micro-dollars per 1M tokens by flooring, so the enforced
-ceiling never exceeds what was stated; sub-micro ceilings
-floor to zero (free-only). Declare prices for the models
-you cap, or the honest answer is `unknown_price`.
+config/catalog declarations and explicitly persisted
+operator rates, the same figures usage pricing charges
+(persisted first). It cannot see a price an upstream
+changes without telling the catalog or a per-request
+surcharge. A declared-only price carries no cache terms,
+so its stated input side judges as stated; persist a
+rate for a model to have its cache-creation terms judged
+(the persisted effective input above). Dollar figures
+convert to micro-dollars per 1M tokens by flooring, so
+the enforced ceiling never exceeds what was stated (a
+figure stating a whole number of micros, like $1.005,
+converts to exactly that many despite float
+representation); sub-micro ceilings floor to zero
+(free-only). Declare prices for the models you cap, or
+the honest answer is `unknown_price`.
 
 ## Prometheus Metrics
 

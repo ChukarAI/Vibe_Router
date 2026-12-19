@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{Capability, ComboStrategy, DataPolicy, PriceMicros};
+use crate::{Capability, ComboStrategy, DataPolicy, PersistedRate, PriceMicros};
 
 /// One place a request could be sent, with enough context to fail over.
 ///
@@ -51,6 +51,16 @@ pub struct Candidate {
     /// unknown-price candidate is ineligible unless it is
     /// known-free or subscription (see [`crate::PriceCeiling`]).
     pub price_micros: Option<PriceMicros>,
+    /// The explicitly persisted operator rate for this
+    /// concrete model, copied at resolve time from the
+    /// registry's persisted-rate snapshot (the server pushes
+    /// the storage owner's rates there; frontier estimates
+    /// never enter it). The price-ceiling gate judges
+    /// [`crate::judged_price`] of declared + persisted, so a
+    /// persisted-only price is known and a nonzero persisted
+    /// rate judges even a known-free/subscription candidate.
+    /// `None` = no persisted rate.
+    pub persisted_rate: Option<PersistedRate>,
     /// The serving provider is operator-declared
     /// `billing = "subscription"` (flat, already paid), copied
     /// at resolve time. Its marginal per-request cost is
@@ -72,6 +82,7 @@ impl Candidate {
             capabilities: Vec::new(),
             data_policy: None,
             price_micros: None,
+            persisted_rate: None,
             subscription: false,
         }
     }
@@ -88,6 +99,7 @@ impl Candidate {
             capabilities: Vec::new(),
             data_policy: None,
             price_micros: None,
+            persisted_rate: None,
             subscription: false,
         }
     }
@@ -125,6 +137,14 @@ impl Candidate {
     pub fn with_price(mut self, price_micros: Option<PriceMicros>, subscription: bool) -> Self {
         self.price_micros = price_micros;
         self.subscription = subscription;
+        self
+    }
+
+    /// Attach the concrete model's persisted operator rate,
+    /// for the price-ceiling gate (see
+    /// [`Candidate::persisted_rate`]).
+    pub fn with_persisted_rate(mut self, persisted_rate: Option<PersistedRate>) -> Self {
+        self.persisted_rate = persisted_rate;
         self
     }
 

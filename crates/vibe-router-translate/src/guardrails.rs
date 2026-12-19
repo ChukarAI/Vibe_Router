@@ -1053,13 +1053,31 @@ fn rename_redacted_keys(
             }
         }
     }
+    // Next untried suffix per redacted form (wave 41
+    // audit): restarting the collision scan at 2 for
+    // every renamed key made a map of N same-form keys
+    // (20k email keys all redacting to one form) quadratic
+    // — each insert re-probed every suffix already taken.
+    // Tracking the next suffix per form makes each probe
+    // either insert or skip a pre-existing key once, so
+    // renaming is linear in the map size. Naming is
+    // unchanged: first free form, then ` (2)`, ` (3)`, …
+    let mut next_suffix: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for (key, val) in renamed {
-        let mut candidate = key.clone();
-        let mut suffix = 2;
-        while map.contains_key(&candidate) {
-            candidate = format!("{key} ({suffix})");
-            suffix += 1;
+        if !map.contains_key(&key) {
+            map.insert(key, val);
+            continue;
         }
+        let mut suffix = next_suffix.get(&key).copied().unwrap_or(2);
+        let candidate = loop {
+            let candidate = format!("{key} ({suffix})");
+            suffix += 1;
+            if !map.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        next_suffix.insert(key, suffix);
         map.insert(candidate, val);
     }
     redacted
@@ -2493,7 +2511,13 @@ impl Normalized {
             "guardrails text exceeds u32 offset range"
         );
         let mut normalized = String::with_capacity(text.len());
-        let mut starts = Vec::with_capacity(text.len());
+        // Not pre-sized to the input length (wave 41 audit):
+        // normalized text is usually far shorter than the
+        // input (separator runs collapse to one space), so
+        // reserving one u32 per input byte over-allocated
+        // ~4x the input up front; amortized growth reaches
+        // the same capacity only when the text earns it.
+        let mut starts = Vec::new();
         for (index, ch) in text.char_indices() {
             let index = u32::try_from(index).expect("length asserted above");
             if ch.is_alphanumeric() {
@@ -3420,6 +3444,38 @@ mod tests {
         assert_eq!(stats.email, 1, "{stats:?}");
         assert!(!body.to_string().contains(email), "{body}");
         assert_eq!(body["[REDACTED:email]"], "owner");
+    }
+
+    #[test]
+    fn renaming_many_same_form_keys_is_linear_and_unique() {
+        // Wave 41 audit: collision suffixing restarted its
+        // scan at 2 for every renamed key, so a map of N
+        // keys redacting to one form cost O(N^2) probes —
+        // 20k email keys took seconds of CPU on one
+        // request. Suffix tracking per form keeps it
+        // linear; naming is unchanged (base, then (2),
+        // (3), …), including skipping a pre-existing
+        // suffixed key.
+        let mut map = serde_json::Map::new();
+        map.insert("[REDACTED:email] (2)".to_string(), json!("pre-existing"));
+        for i in 0..20_000 {
+            map.insert(format!("person{i}@mail{i}.com"), json!(i));
+        }
+        let mut body = json!({"model": "m", "metadata": Value::Object(map)});
+        let started = std::time::Instant::now();
+        let stats = apply_guardrails(&mut body, &cfg(PiiAction::Redact, InjectionAction::Warn));
+        let elapsed = started.elapsed();
+        assert_eq!(stats.email, 20_000, "{stats:?}");
+        let metadata = body["metadata"].as_object().unwrap();
+        assert_eq!(metadata.len(), 20_001, "no key lost or merged");
+        assert_eq!(metadata["[REDACTED:email] (2)"], "pre-existing");
+        assert!(metadata.contains_key("[REDACTED:email]"));
+        assert!(metadata.contains_key("[REDACTED:email] (3)"));
+        assert!(metadata.contains_key("[REDACTED:email] (20001)"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "20k same-form renames took {elapsed:?} (quadratic regression?)"
+        );
     }
 
     #[test]

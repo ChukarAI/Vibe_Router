@@ -663,6 +663,36 @@ impl Rates {
         }
     }
 
+    /// The honest effective input rate of a persisted rate:
+    /// the highest price a prompt token can carry — prompt,
+    /// stated cache-read, and cache-creation (stated, or
+    /// ceil(1.25x prompt) unstated, the multiplier
+    /// [`Rates::cost_micros_with_cache`] applies). The
+    /// price-ceiling gate judges this beside the declared
+    /// price (core's `PersistedRate::effective_input_micros`
+    /// is the same rule on the gate's view of this rate;
+    /// storage depends on no workspace crate, so the small
+    /// rule is stated in both places and pinned by tests in
+    /// each). Saturating, never wrapping cheap.
+    pub fn effective_input_micros(&self) -> u64 {
+        let creation = self.cache_creation_micros.unwrap_or_else(|| {
+            self.prompt_micros
+                .saturating_add(self.prompt_micros.div_ceil(4))
+        });
+        self.prompt_micros
+            .max(self.cache_read_micros.unwrap_or(0))
+            .max(creation)
+    }
+
+    /// True when any side (cache sides included) states a
+    /// nonzero rate.
+    pub fn is_nonzero(&self) -> bool {
+        self.prompt_micros > 0
+            || self.completion_micros > 0
+            || self.cache_read_micros.is_some_and(|r| r > 0)
+            || self.cache_creation_micros.is_some_and(|r| r > 0)
+    }
+
     /// Cost in micro-dollars for a request, rounded to the
     /// nearest micro (half up) over the *combined* prompt +
     /// completion numerator. Flooring each side separately priced
@@ -1166,6 +1196,37 @@ mod tests {
         .unwrap();
         assert_eq!(stated.cache_read_micros, Some(1));
         assert_eq!(stated.cache_creation_micros, None);
+    }
+
+    #[test]
+    fn effective_input_rate_is_the_highest_prompt_token_price() {
+        // Wave 41 audit: the price ceiling judges a
+        // persisted rate's effective input, cache terms
+        // included — same rule as core's PersistedRate.
+        let unstated = Rates {
+            prompt_micros: 1_200_000,
+            completion_micros: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            unstated.effective_input_micros(),
+            1_500_000,
+            "1.25x creation"
+        );
+        assert!(unstated.is_nonzero());
+        let stated_free_creation = Rates {
+            cache_creation_micros: Some(0),
+            ..unstated
+        };
+        assert_eq!(stated_free_creation.effective_input_micros(), 1_200_000);
+        let stated_read = Rates {
+            cache_read_micros: Some(9_000_000),
+            cache_creation_micros: Some(0),
+            ..unstated
+        };
+        assert_eq!(stated_read.effective_input_micros(), 9_000_000);
+        assert!(!Rates::default().is_nonzero());
+        assert_eq!(Rates::default().effective_input_micros(), 0);
     }
 
     #[test]

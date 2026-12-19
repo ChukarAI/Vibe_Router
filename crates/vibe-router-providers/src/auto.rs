@@ -157,6 +157,11 @@ pub struct AutoMember {
     pub supports_tools: Option<bool>,
     /// Stated per-million-token price, when known.
     pub price_micros: Option<PriceMicros>,
+    /// Explicitly persisted operator rate for this member,
+    /// filled by the registry at generation time (not by
+    /// `from_spec`, which knows no storage): the operator
+    /// price-ceiling floor judges declared + persisted.
+    pub persisted_rate: Option<vibe_router_core::PersistedRate>,
     /// Catalog-stated latency figures, when known.
     pub stated_latency: Option<StatedLatency>,
     /// The provider is operator-declared `billing =
@@ -190,6 +195,7 @@ impl AutoMember {
             score_milli: spec.quality.as_ref().and_then(|q| q.score_milli),
             supports_tools: spec.effective_supports_tools(),
             price_micros: spec.price_micros,
+            persisted_rate: None,
             stated_latency: spec.stated_latency,
             subscription,
             capabilities: spec.capabilities.clone(),
@@ -280,7 +286,12 @@ fn price_ceiling_note(
 /// Is this member eligible under the operator price ceiling?
 fn ceiling_eligible(ceiling: &vibe_router_core::PriceCeiling, member: &AutoMember) -> bool {
     ceiling
-        .check(member.price_micros, member.free, member.subscription)
+        .check_judged(
+            member.price_micros,
+            member.persisted_rate,
+            member.free,
+            member.subscription,
+        )
         .is_ok()
 }
 

@@ -1450,8 +1450,12 @@ impl UpstreamClient for HttpUpstream {
             let subscription = provider.billing == Some(ProviderBilling::Subscription);
             if req
                 .price_ceiling
-                .check(
+                .check_judged(
                     spec.and_then(|m| m.price_micros),
+                    // The persisted rate is re-read live too:
+                    // a rate set (or raised) after resolve
+                    // must not serve a capped request.
+                    self.registry.persisted_rate(&req.provider_id, &req.model),
                     spec.and_then(|m| m.effective_free()),
                     subscription,
                 )

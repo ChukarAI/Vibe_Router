@@ -1714,8 +1714,11 @@ impl SqliteStore {
     /// This is the advertising source: declared prices already ride
     /// the registry listing, and embedded defaults are
     /// cost-estimation fallbacks, not stated prices for whichever
-    /// provider happens to serve a model.
-    fn persisted_rates_snapshot(&self) -> Arc<HashMap<String, Rates>> {
+    /// provider happens to serve a model. Also the price-ceiling
+    /// gate's source (wave 41 audit): the server pushes this
+    /// snapshot into the registry so the judged price includes
+    /// the persisted rate; frontier estimates never enter it.
+    pub fn persisted_rates_snapshot(&self) -> Arc<HashMap<String, Rates>> {
         self.persisted_rates.read().clone()
     }
 

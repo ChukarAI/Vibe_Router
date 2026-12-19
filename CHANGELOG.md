@@ -6,6 +6,23 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 41 batch A). The price ceiling now
+  judges the persisted operator rate beside the declared
+  price (per side the higher; persisted-only counts as
+  known; known-free/subscription with a nonzero persisted
+  rate is judged by it; persisted cache-creation terms —
+  stated or 1.25x — judge as effective input; frontier
+  estimates stay unjudged), in the driver gate, auto
+  generation, execution re-validation, assignment, and
+  the zero-eligible warning; rate edits refresh the
+  judged snapshot immediately. Guardrails key renaming is
+  linear in same-form keys (was quadratic), injection
+  normalization no longer pre-sizes its offset vector to
+  the input length, dollar ceilings stating whole micros
+  ($1.005) no longer lose one to float flooring, and the
+  dashboard data-policy card renders only when its slice
+  changes.
+
 - **Per-request hard price ceiling** (wave 40 batch B).
   Failover never silently escalates cost: an operator floor
   (`strategy.max_price_input_per_mtok` /

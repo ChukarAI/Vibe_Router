@@ -1374,8 +1374,27 @@ function renderDataPolicyCard(p) {
   return card;
 }
 
+// Render-on-change slice for the data-policy card (wave 41
+// audit): the 5s status poll rebuilt every provider card
+// each time even when nothing changed. The slice is the
+// exact JSON of everything the card renders — language,
+// summary, and each provider's id/display/policy/
+// eligibility — so an unchanged poll skips the DOM rebuild
+// entirely and any rendered change (including a language
+// switch) re-renders. A failed poll clears it, so recovery
+// always re-renders.
+let lastDataPolicySlice = null;
+
 function renderDataPolicy(statusData) {
   const summary = statusData.data_policy || {};
+  const providers = statusData.providers || [];
+  const slice = JSON.stringify([
+    lang,
+    summary,
+    providers.map((p) => [p.id, p.display_name, p.data_policy, p.data_policy_eligible]),
+  ]);
+  if (slice === lastDataPolicySlice) return;
+  lastDataPolicySlice = slice;
   const requirement = summary.requirement || null;
   const parts = requirement ? dataPolicyRequirementParts(requirement) : [];
   const policyBadge = $("data-policy-badge");
@@ -1412,7 +1431,6 @@ function renderDataPolicy(statusData) {
   $("stat-data-policy-ineligible").textContent =
     summary.providers_ineligible == null ? "—" : fmtCount(summary.providers_ineligible);
   const grid = $("data-policy-grid");
-  const providers = statusData.providers || [];
   grid.replaceChildren(...providers.map((p) => renderDataPolicyCard(p)));
   if (providers.length === 0) {
     grid.appendChild(el("div", "quota-unknown", t("data_policy_no_providers")));
@@ -1422,6 +1440,7 @@ function renderDataPolicy(statusData) {
 // A failed poll must not leave stale counts or provider cards
 // standing as current.
 function renderDataPolicyUnavailable() {
+  lastDataPolicySlice = null;
   const grid = $("data-policy-grid");
   if (grid) grid.replaceChildren();
   const policyBadge = $("data-policy-badge");

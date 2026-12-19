@@ -153,7 +153,12 @@ fn floor_members(
             // / subscription declaration the gate judges.
             match state.registry.resolve(&target) {
                 Ok(Resolution::Single(cand)) => ceiling
-                    .check(cand.price_micros, cand.free, cand.subscription)
+                    .check_judged(
+                        cand.price_micros,
+                        cand.persisted_rate,
+                        cand.free,
+                        cand.subscription,
+                    )
                     .is_ok(),
                 // A member that resolves to a chain (stored
                 // data naming a combo) or no longer resolves
@@ -419,7 +424,19 @@ pub async fn get_assignment(
             .filter(|m| {
                 floor.check(m.data_policy.as_deref()).is_ok()
                     && ceiling
-                        .check(m.price_micros, m.free, m.subscription)
+                        .check_judged(
+                            m.price_micros,
+                            // Ranked picks judge the persisted
+                            // rate too (combo entries match no
+                            // persisted key and judge declared
+                            // aggregation, as before; their
+                            // members rank as themselves).
+                            state
+                                .registry
+                                .persisted_rate(m.id.split_once('/').map_or("", |(p, _)| p), &m.id),
+                            m.free,
+                            m.subscription,
+                        )
                         .is_ok()
             })
             .cloned()

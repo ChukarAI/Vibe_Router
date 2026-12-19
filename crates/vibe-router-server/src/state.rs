@@ -1896,6 +1896,10 @@ impl AppState {
         // config and restored runtime declarations are already in
         // the registry at this point.
         state.refresh_declared_rates();
+        // Persisted operator rates judge beside declared
+        // prices under a price ceiling from the first
+        // request, exactly as they price usage.
+        state.refresh_persisted_rates();
         Ok(state)
     }
 }
@@ -2231,6 +2235,35 @@ impl AppState {
             }
         }
         self.sqlite.set_declared_rates(declared);
+    }
+
+    /// Push the storage owner's explicitly persisted
+    /// operator rates into the registry, so the
+    /// price-ceiling gate judges declared + persisted
+    /// (wave 41 audit: it judged declared alone, and a
+    /// persisted rate could price a candidate over the
+    /// ceiling — or price a free/subscription/unknown one
+    /// at all — and still serve). Called on build and
+    /// after every rate set/delete. Frontier estimates are
+    /// not in the persisted snapshot and stay unjudged.
+    pub fn refresh_persisted_rates(&self) {
+        let rates = self
+            .sqlite
+            .persisted_rates_snapshot()
+            .iter()
+            .map(|(model, rate)| {
+                (
+                    model.clone(),
+                    vibe_router_core::PersistedRate {
+                        prompt_micros: rate.prompt_micros,
+                        completion_micros: rate.completion_micros,
+                        cache_read_micros: rate.cache_read_micros,
+                        cache_creation_micros: rate.cache_creation_micros,
+                    },
+                )
+            })
+            .collect();
+        self.registry.set_persisted_rates(rates);
     }
 
     /// Record one request exactly once, priced by the storage owner. Returns

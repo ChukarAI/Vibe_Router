@@ -29,10 +29,36 @@
 //! subscription providers (`billing = "subscription"`, flat
 //! already paid) pass any ceiling, including zero.
 //!
+//! The judged price is not the declared price alone (wave 41
+//! audit): an explicitly persisted operator rate
+//! ([`PersistedRate`], the rate charging actually prices
+//! usage at, ahead of any declaration) is judged beside it —
+//! per side the higher of declared and persisted, so a
+//! persisted-only price counts as known, and a known-free or
+//! subscription candidate carrying a *nonzero* persisted
+//! rate is judged by that rate instead of passing as
+//! unmetered. The persisted rate's effective input side is
+//! honest about prompt-cache terms: the highest of its
+//! prompt, stated cache-read, and cache-creation rates
+//! (stated, or the documented 1.25x prompt multiplier when
+//! unstated) — cache-creation tokens are prompt tokens, so
+//! their rate is an input price. Boundary: a declared-only
+//! price carries no cache terms, so its stated prompt side
+//! is judged as stated (the 1.25x convention charging
+//! applies to it is an estimate, not a stated term); an
+//! operator who wants cache-creation judged for such a
+//! model persists a rate for it. Embedded frontier
+//! *estimates* are never judged: they are not stated
+//! prices, so a frontier-only model stays unknown-priced.
+//!
 //! Prices and ceilings share one unit internally:
 //! micro-dollars per 1M tokens ([`PriceMicros`]). A stated
 //! dollar figure converts by flooring to whole micros, so
-//! the enforced ceiling never exceeds what was stated.
+//! the enforced ceiling never exceeds what was stated —
+//! with one correction: a figure whose scaled value lands
+//! within float-representation error of a whole micro
+//! (`1.005` dollars scales to `1004999.999…`) converts to
+//! that micro, not one below it.
 
 use serde::{Deserialize, Serialize};
 
@@ -64,9 +90,143 @@ pub fn dollars_to_micros(dollars: f64) -> Result<u64, String> {
         ));
     }
     // Floor: 1.9999999 dollars caps at 1_999_999 micros, not
-    // 2_000_000. The product is at most MAX_PRICE_MICROS, so
-    // the cast cannot wrap.
-    Ok((dollars * 1_000_000.0).floor() as u64)
+    // 2_000_000. But a figure that *states* a whole number
+    // of micros must not lose one to binary representation:
+    // 1.005 has no exact f64 form and scales to
+    // 1004999.999…, which floored to 1_004_999 — a ceiling
+    // one micro below the stated $1.005 (wave 41 audit).
+    // Within a few ulp of a whole micro the stated figure
+    // is that micro; anything further away floors as
+    // before. The tolerance scales with the value (f64
+    // spacing does), staying far below the 0.1-micro gap of
+    // a genuinely sub-micro figure like 1.9999999. The
+    // product is at most MAX_PRICE_MICROS, so the cast
+    // cannot wrap.
+    let scaled = dollars * 1_000_000.0;
+    let nearest = scaled.round();
+    let tolerance = scaled.abs() * f64::EPSILON * 4.0;
+    if (scaled - nearest).abs() <= tolerance.max(1e-9) {
+        Ok(nearest as u64)
+    } else {
+        Ok(scaled.floor() as u64)
+    }
+}
+
+/// An explicitly persisted operator rate (micro-dollars per
+/// 1M tokens), as charging prices usage: prompt/completion
+/// plus optional stated prompt-cache rates (`None` cache
+/// rates price at the documented 0.1x / 1.25x prompt
+/// multipliers). This is the ceiling gate's view of the
+/// storage owner's persisted rate — a stated price the
+/// operator set, never a frontier estimate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PersistedRate {
+    pub prompt_micros: u64,
+    pub completion_micros: u64,
+    pub cache_read_micros: Option<u64>,
+    pub cache_creation_micros: Option<u64>,
+}
+
+impl PersistedRate {
+    /// True when any side (cache sides included) states a
+    /// nonzero rate: the candidate meter-bills at this rate
+    /// whatever its free flag or subscription declaration
+    /// says, so the ceiling judges it.
+    pub fn is_nonzero(&self) -> bool {
+        self.prompt_micros > 0
+            || self.completion_micros > 0
+            || self.cache_read_micros.is_some_and(|r| r > 0)
+            || self.cache_creation_micros.is_some_and(|r| r > 0)
+    }
+
+    /// The honest effective input rate: the highest price a
+    /// prompt token can carry under this rate — prompt,
+    /// stated cache-read, and cache-creation (stated, or
+    /// ceil(1.25x prompt) unstated, the multiplier charging
+    /// applies). Saturating: rates are bounded far below
+    /// `u64` overflow by the storage ceiling, and a hostile
+    /// value must judge astronomically, never wrap cheap.
+    pub fn effective_input_micros(&self) -> u64 {
+        let creation = self.cache_creation_micros.unwrap_or_else(|| {
+            // ceil(1.25 * prompt) = prompt + ceil(prompt / 4).
+            self.prompt_micros
+                .saturating_add(self.prompt_micros.div_ceil(4))
+        });
+        self.prompt_micros
+            .max(self.cache_read_micros.unwrap_or(0))
+            .max(creation)
+    }
+}
+
+/// The price a ceiling judges: per side the higher of the
+/// declared stated price and the persisted operator rate
+/// (input side via [`PersistedRate::effective_input_micros`]).
+/// `None` only when neither source states a price — a
+/// persisted-only price is known, never unknown. Frontier
+/// estimates are not an input here and stay ignored.
+pub fn judged_price(
+    declared: Option<PriceMicros>,
+    persisted: Option<PersistedRate>,
+) -> Option<PriceMicros> {
+    match (declared, persisted) {
+        (None, None) => None,
+        (Some(price), None) => Some(price),
+        (None, Some(rate)) => Some(PriceMicros {
+            prompt: rate.effective_input_micros(),
+            completion: rate.completion_micros,
+        }),
+        (Some(price), Some(rate)) => Some(PriceMicros {
+            prompt: price.prompt.max(rate.effective_input_micros()),
+            completion: price.completion.max(rate.completion_micros),
+        }),
+    }
+}
+
+/// Look up the persisted rate for a concrete model in a
+/// persisted-rate snapshot, by the same key precedence
+/// charging uses (storage's `price_keys_for`, which cannot
+/// be called from here — storage depends on no workspace
+/// crate and core must not depend on storage): exact
+/// qualified `provider/model`, then `provider/<upstream
+/// id>`, then the upstream id, then the bare last segment.
+/// `served` may be qualified (`paid/m`, or
+/// `openrouter/vendor/model`) or bare. Keep the two key
+/// derivations in step; both are pinned by tests.
+pub fn persisted_rate_for(
+    rates: &std::collections::HashMap<String, PersistedRate>,
+    provider: &str,
+    served: &str,
+) -> Option<PersistedRate> {
+    if rates.is_empty() {
+        return None;
+    }
+    let upstream = if !provider.is_empty() {
+        served
+            .strip_prefix(provider)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or_else(|| served.split_once('/').map_or(served, |(_, m)| m))
+    } else {
+        served.split_once('/').map_or(served, |(_, m)| m)
+    };
+    let bare = served.rsplit_once('/').map_or(served, |(_, m)| m);
+    let qualified;
+    let exact = if served.contains('/') {
+        served
+    } else if !provider.is_empty() {
+        qualified = format!("{provider}/{served}");
+        &qualified
+    } else {
+        served
+    };
+    if let Some(rate) = rates.get(exact) {
+        return Some(*rate);
+    }
+    if !provider.is_empty() {
+        if let Some(rate) = rates.get(&format!("{provider}/{upstream}")) {
+            return Some(*rate);
+        }
+    }
+    rates.get(upstream).or_else(|| rates.get(bare)).copied()
 }
 
 /// Why a candidate was excluded by a ceiling. Counts by
@@ -148,16 +308,33 @@ impl PriceCeiling {
         }
     }
 
-    /// Judge one candidate. `price` is its stated price
-    /// (`None` = unknown, never "free"), `free` its effective
-    /// free state (a known price wins over a free flag, so
-    /// `Some(true)` beside a known nonzero price is
-    /// inconsistent data and the price judges), `subscription`
-    /// the operator-declared flat-billing flag. `Ok(())` =
-    /// eligible; an empty ceiling admits everyone.
+    /// Judge one candidate by its declared stated price
+    /// alone. Prefer [`Self::check_judged`] wherever a
+    /// persisted operator rate may exist; this spelling is
+    /// that check with no persisted rate.
     pub fn check(
         &self,
         price: Option<PriceMicros>,
+        free: Option<bool>,
+        subscription: bool,
+    ) -> Result<(), PriceCeilingExclusion> {
+        self.check_judged(price, None, free, subscription)
+    }
+
+    /// Judge one candidate. `declared` is its stated price
+    /// (`None` = unknown, never "free"), `persisted` the
+    /// explicitly persisted operator rate charging prices
+    /// usage at, when one exists (see [`judged_price`]),
+    /// `free` its effective free state (a known price wins
+    /// over a free flag, so `Some(true)` beside a known
+    /// nonzero price is inconsistent data and the price
+    /// judges), `subscription` the operator-declared
+    /// flat-billing flag. `Ok(())` = eligible; an empty
+    /// ceiling admits everyone.
+    pub fn check_judged(
+        &self,
+        declared: Option<PriceMicros>,
+        persisted: Option<PersistedRate>,
         free: Option<bool>,
         subscription: bool,
     ) -> Result<(), PriceCeilingExclusion> {
@@ -165,11 +342,16 @@ impl PriceCeiling {
             return Ok(());
         }
         // Unmetered: a subscription's marginal cost is zero
-        // whatever its stated list price says.
-        if subscription {
+        // whatever its stated list price says — unless the
+        // operator persisted a nonzero rate for it, in which
+        // case usage meter-bills at that rate in the budget
+        // accounting and the ceiling judges it like any
+        // priced candidate (wave 41 audit). A persisted zero
+        // rate states free and changes nothing.
+        if subscription && !persisted.is_some_and(|rate| rate.is_nonzero()) {
             return Ok(());
         }
-        match price {
+        match judged_price(declared, persisted) {
             Some(price) => {
                 let over = self.prompt_micros.is_some_and(|cap| price.prompt > cap)
                     || self
@@ -484,6 +666,151 @@ mod tests {
     }
 
     #[test]
+    fn persisted_rate_is_judged_beside_declared() {
+        // Wave 41 audit: the ceiling judged only the
+        // declared price, so a persisted operator rate —
+        // the rate charging actually prices usage at —
+        // could exceed the ceiling (or price a "free" /
+        // subscription / unknown model) and still serve.
+        let ceiling = PriceCeiling {
+            prompt_micros: Some(1_500_000),
+            completion_micros: Some(6_000_000),
+        };
+        let rate = |prompt: u64, completion: u64| {
+            Some(PersistedRate {
+                prompt_micros: prompt,
+                completion_micros: completion,
+                cache_read_micros: None,
+                cache_creation_micros: None,
+            })
+        };
+        // Persisted-only price counts as known: under the
+        // ceiling it serves (not unknown), over it excludes.
+        // Input judges the cache-creation multiplier too:
+        // $1.2 prompt prices creations at $1.5, at the cap.
+        assert_eq!(
+            ceiling.check_judged(None, rate(1_200_000, 6_000_000), None, false),
+            Ok(())
+        );
+        assert_eq!(
+            ceiling.check_judged(None, rate(1_200_001, 0), None, false),
+            Err(PriceCeilingExclusion::OverCeiling),
+            "unstated cache-creation at 1.25x prompt is the effective input"
+        );
+        assert_eq!(
+            ceiling.check_judged(None, rate(0, 6_000_001), None, false),
+            Err(PriceCeilingExclusion::OverCeiling)
+        );
+        // Per side the higher of declared and persisted
+        // judges, whichever source states it.
+        assert_eq!(
+            judged_price(price(1_000_000, 9_000_000), rate(800_000, 1_000_000)),
+            price(1_000_000, 9_000_000),
+            "declared higher on both sides (creation 1.25x0.8 = 1.0 ties)"
+        );
+        assert_eq!(
+            ceiling.check_judged(price(100_000, 100_000), rate(2_000_000, 0), None, false),
+            Err(PriceCeilingExclusion::OverCeiling),
+            "cheap declaration cannot hide an expensive persisted rate"
+        );
+        // Known-free and subscription pass only while no
+        // nonzero persisted rate meter-bills them.
+        assert_eq!(
+            ceiling.check_judged(None, rate(2_000_000, 0), Some(true), false),
+            Err(PriceCeilingExclusion::OverCeiling),
+            "free flag beside a nonzero persisted rate: the rate judges"
+        );
+        assert_eq!(
+            ceiling.check_judged(
+                price(99_000_000, 99_000_000),
+                rate(2_000_000, 0),
+                None,
+                true
+            ),
+            Err(PriceCeilingExclusion::OverCeiling),
+            "subscription beside a nonzero persisted rate: the rate judges"
+        );
+        assert_eq!(
+            ceiling.check_judged(price(99_000_000, 99_000_000), rate(0, 0), None, true),
+            Ok(()),
+            "a persisted zero rate states free; subscription still passes"
+        );
+        assert_eq!(
+            ceiling.check_judged(None, rate(0, 0), Some(true), false),
+            Ok(())
+        );
+        // Stated cache rates judge as stated: an explicit
+        // zero creation rate removes the multiplier, a
+        // stated creation/read rate above the cap excludes.
+        let stated = |read: Option<u64>, creation: Option<u64>| {
+            Some(PersistedRate {
+                prompt_micros: 1_500_000,
+                completion_micros: 0,
+                cache_read_micros: read,
+                cache_creation_micros: creation,
+            })
+        };
+        assert_eq!(
+            ceiling.check_judged(None, stated(None, Some(0)), None, false),
+            Ok(()),
+            "explicit free cache-creation: prompt at the cap passes"
+        );
+        assert_eq!(
+            ceiling.check_judged(None, stated(None, Some(1_500_001)), None, false),
+            Err(PriceCeilingExclusion::OverCeiling)
+        );
+        assert_eq!(
+            ceiling.check_judged(None, stated(Some(1_500_001), Some(0)), None, false),
+            Err(PriceCeilingExclusion::OverCeiling),
+            "a stated cache-read rate is an input price too"
+        );
+        // Boundary (documented in the module docs): a
+        // declared-only price carries no cache terms, so
+        // its stated prompt side judges as stated — at the
+        // cap passes. Persisting a rate makes the
+        // cache-creation terms judged, as above.
+        assert_eq!(
+            ceiling.check(price(1_500_000, 6_000_000), Some(false), false),
+            Ok(())
+        );
+        // Lookup precedence matches charging's price keys:
+        // exact qualified, then provider/upstream, then
+        // upstream, then bare — a bare-key rate prices (and
+        // therefore ceiling-judges) every provider's model
+        // of that name, exactly as it charges them.
+        let snap: std::collections::HashMap<String, PersistedRate> = [
+            ("m".to_string(), rate(1, 0).unwrap()),
+            ("paid/m".to_string(), rate(2, 0).unwrap()),
+            ("vendor/model".to_string(), rate(3, 0).unwrap()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            persisted_rate_for(&snap, "paid", "paid/m").map(|r| r.prompt_micros),
+            Some(2),
+            "exact qualified wins over bare"
+        );
+        assert_eq!(
+            persisted_rate_for(&snap, "other", "other/m").map(|r| r.prompt_micros),
+            Some(1),
+            "bare key matches any provider, as in charging"
+        );
+        assert_eq!(
+            persisted_rate_for(&snap, "openrouter", "openrouter/vendor/model")
+                .map(|r| r.prompt_micros),
+            Some(3),
+            "upstream id key"
+        );
+        assert_eq!(persisted_rate_for(&snap, "paid", "paid/absent"), None);
+        // Neither source: unknown, exactly as before.
+        assert_eq!(judged_price(None, None), None);
+        assert_eq!(
+            ceiling.check_judged(None, None, None, false),
+            Err(PriceCeilingExclusion::UnknownPrice)
+        );
+    }
+
+    #[test]
     fn tightening_never_loosens() {
         let operator = PriceCeiling {
             prompt_micros: Some(2_000_000),
@@ -514,6 +841,15 @@ mod tests {
         assert_eq!(dollars_to_micros(0.0), Ok(0));
         assert_eq!(dollars_to_micros(1.5), Ok(1_500_000));
         assert_eq!(dollars_to_micros(1.9999999), Ok(1_999_999));
+        // Wave 41 audit: figures stating a whole number of
+        // micros whose f64 form scales a hair below it must
+        // not lose a micro to representation error.
+        assert_eq!(dollars_to_micros(1.005), Ok(1_005_000));
+        assert_eq!(dollars_to_micros(2.675), Ok(2_675_000));
+        assert_eq!(dollars_to_micros(0.29), Ok(290_000));
+        // Genuinely sub-micro figures still floor.
+        assert_eq!(dollars_to_micros(1.0050001), Ok(1_005_000));
+        assert_eq!(dollars_to_micros(1.0049999), Ok(1_004_999));
         assert_eq!(
             dollars_to_micros(0.0000001),
             Ok(0),

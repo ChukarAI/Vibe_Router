@@ -7895,6 +7895,10 @@ pub async fn api_rate_create(
     if let Err(e) = state.backend.set_rate(&model, rates).await {
         return persistence_error(&e.to_string());
     }
+    // The ceiling gate judges the persisted rate from the
+    // registry snapshot: refresh it before answering, so
+    // the next capped request already sees this rate.
+    state.refresh_persisted_rates();
     tracing::info!(model = %model, "persisted rate set");
     let mut body = json!({
         "model": model,
@@ -7922,7 +7926,10 @@ pub async fn api_rate_delete(
 ) -> Response {
     let _mutation = state.admin_mutations.lock().await;
     match state.backend.delete_rate(&model).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            state.refresh_persisted_rates();
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found_error(format!("no persisted rate for `{model}`")),
         Err(e) => persistence_error(&e.to_string()),
     }
