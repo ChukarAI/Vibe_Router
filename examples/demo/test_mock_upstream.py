@@ -7,6 +7,9 @@ or:  python3 examples/demo/test_mock_upstream.py
 import http.client
 import json
 import os
+import re
+import socket
+import subprocess
 import sys
 import threading
 import unittest
@@ -73,6 +76,52 @@ class MockUpstreamBoundsTest(unittest.TestCase):
         handler = make_handler("mock-backup", True)
         self.assertIsNotNone(handler.timeout)
         self.assertGreater(handler.timeout, 0)
+
+
+class DemoPreflightPortFreeTest(unittest.TestCase):
+    """demo.sh preflight must not false-positive on TIME_WAIT.
+
+    Regression (wave 31): running demo.sh, then immediately
+    DEMO_KEEP_RUNNING=1 demo.sh, failed for ~90s because the
+    bind check lacked SO_REUSEADDR while the previous run's
+    sockets sat in TIME_WAIT. A live listener must still be
+    reported busy.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        demo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo.sh")
+        with open(demo, encoding="utf-8") as fh:
+            script = fh.read()
+        match = re.search(r"port_free\(\) \{.*?<<'PYEOF'\n(.*?)\nPYEOF", script, re.S)
+        assert match, "port_free heredoc not found in demo.sh"
+        cls.snippet = match.group(1)
+
+    def _port_free(self, port):
+        return subprocess.run(
+            [sys.executable, "-", str(port)],
+            input=self.snippet,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        ).returncode
+
+    def test_time_wait_port_is_free_but_live_listener_is_not(self):
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        # Live listener: preflight must refuse.
+        self.assertNotEqual(self._port_free(port), 0)
+        client = socket.create_connection(("127.0.0.1", port), timeout=5)
+        accepted, _ = server.accept()
+        # Server side closes first -> its socket enters TIME_WAIT
+        # on this port, exactly like a finished demo run.
+        accepted.close()
+        client.close()
+        server.close()
+        self.assertEqual(self._port_free(port), 0, "TIME_WAIT is not busy")
 
 
 if __name__ == "__main__":

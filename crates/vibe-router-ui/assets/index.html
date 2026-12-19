@@ -232,12 +232,9 @@
       </thead>
       <tbody id="provider-rows"></tbody>
     </table>
-    <p id="provider-note" class="muted" hidden>
-      <span data-i18n="no_providers_before">No providers configured. Define providers in</span>
-      <code dir="ltr">vibe-router.toml</code>
-      <span data-i18n="no_providers_mid">or add them via</span>
-      <code dir="ltr">POST /api/providers</code><span data-i18n="period">.</span>
-    </p>
+    <!-- Empty-state onboarding is rendered by app.js
+         (renderOnboarding) when /api/providers is empty. -->
+    <div id="provider-note" hidden></div>
   </section>
 
   <!-- FREE TIERS PAGE -->

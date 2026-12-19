@@ -888,3 +888,30 @@ input, select { unicode-bidi: plaintext; }
    not jump to the wrong side in RTL, while Persian word values
    ("باز", "در دسترس نیست") stay RTL. */
 .card .value { unicode-bidi: plaintext; }
+
+/* Empty-state onboarding (wave 31): Status quota grid + Providers.
+   Full grid row, wrapping snippet — 390px phone safe. */
+.onboard-card {
+  grid-column: 1 / -1;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+  min-width: 0;
+}
+.onboard-title { margin: 0 0 8px; font-size: 15px; }
+.onboard-steps {
+  margin: 8px 0;
+  padding-inline-start: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.onboard-snippet { margin: 8px 0 12px; }
+[dir="rtl"] .onboard-snippet {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+}

@@ -68,6 +68,14 @@ port_free() { # $1 = port; succeeds only if we can bind it ourselves
     python3 - "$1" <<'PYEOF'
 import socket, sys
 sock = socket.socket()
+# SO_REUSEADDR mirrors the real servers (tokio + Python
+# ThreadingHTTPServer both set it): a previous demo run's
+# sockets sit in TIME_WAIT for ~60-90s, and without reuse this
+# preflight falsely reported the port busy on an immediate
+# re-run. Reuse does NOT let us steal a live listener's port
+# (that needs SO_REUSEPORT), so a stranger process actually
+# listening still fails the bind and is reported.
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
     sock.bind(("127.0.0.1", int(sys.argv[1])))
 except OSError:

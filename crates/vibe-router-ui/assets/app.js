@@ -153,10 +153,13 @@ const I18N_EN = {
   th_models: "Models",
   th_origin: "Origin",
   th_health_circuit: "Health & Circuit",
-  no_providers_before: "No providers configured. Define providers in",
-  no_providers_mid: "or add them via",
-  period: ".",
-  no_providers_full: "No providers configured. Define providers in vibe-router.toml or add them via POST /api/providers.",
+  onboard_title: "No providers yet — pick a path to your first model",
+  onboard_intro: "Nothing can answer requests until at least one provider is registered. The fastest paths, in order:",
+  onboard_step_catalog: "Free catalog (no key for keyless endpoints): set server.remote_catalog_url to Vibe Radar's catalog (snippet below), restart, then call the daily-free combo (alias: free). Stated free limits apply — free is never unlimited.",
+  onboard_step_config: "Your own provider: add a [[providers]] block to vibe-router.toml with the key as an env: reference (snippet below), export that variable, and restart. The README quickstart has the full one-provider config.",
+  onboard_step_api: "Runtime API: POST /api/providers adds a provider without editing files (admin key required if one is set); it persists in the database.",
+  onboard_step_demo: "Just looking? From a repo clone, examples/demo/demo.sh runs the whole failover story against loopback mocks — zero keys, nothing leaves 127.0.0.1.",
+  onboard_snippet_label: "Copyable starting config (merge into vibe-router.toml; keep one [server] table):",
   free_tiers_title: "Free Tiers — Stated Quota",
   free_tiers_desc_before: "Documented free quota from catalog-stated limits only. A dimension no source stated is",
   unknown_not_stated: "unknown / not stated",
@@ -316,7 +319,6 @@ const I18N_EN = {
   measured_line: "Measured 24h: {rate}% success · {samples} samples{extra}",
   p50_unknown: " · p50 unknown (no successes)",
   n_providers: "{n} providers",
-  no_providers_quota: "No providers configured — quota unknown.",
   ready_untested: "ready (untested)",
   ready_unverified: "ready (unverified)",
   rate_limited: "rate limited",
@@ -532,10 +534,13 @@ const I18N_FA = {
   th_models: "مدل‌ها",
   th_origin: "منشأ",
   th_health_circuit: "سلامت و مدار",
-  no_providers_before: "هیچ ارائه‌دهنده‌ای تنظیم نشده است. ارائه‌دهنده‌ها را در",
-  no_providers_mid: "تعریف کنید یا از راه",
-  period: " اضافه کنید.",
-  no_providers_full: "هیچ ارائه‌دهنده‌ای تنظیم نشده است. ارائه‌دهنده‌ها را در vibe-router.toml تعریف کنید یا با POST /api/providers اضافه کنید.",
+  onboard_title: "هنوز ارائه‌دهنده‌ای نیست — یک مسیر تا اولین مدل انتخاب کنید",
+  onboard_intro: "تا وقتی دست‌کم یک ارائه‌دهنده ثبت نشده باشد، هیچ درخواستی پاسخ نمی‌گیرد. سریع‌ترین مسیرها، به ترتیب:",
+  onboard_step_catalog: "کاتالوگ رایگان (برای نقاط بدون کلید، کلید لازم نیست): مقدار server.remote_catalog_url را روی کاتالوگ Vibe Radar بگذارید (قطعه‌کد پایین)، روتر را دوباره راه بیندازید و بعد ترکیب daily-free را صدا بزنید (نام مستعار: free). محدودیت‌های اعلام‌شده رایگان اعمال می‌شوند — رایگان هرگز نامحدود نیست.",
+  onboard_step_config: "ارائه‌دهنده خودتان: یک بلوک [[providers]] به vibe-router.toml اضافه کنید و کلید را به صورت ارجاع env: بنویسید (قطعه‌کد پایین)، آن متغیر را export کنید و روتر را دوباره راه بیندازید. شروع سریع README تنظیم کامل یک ارائه‌دهنده را دارد.",
+  onboard_step_api: "API زمان اجرا: دستور POST /api/providers بدون ویرایش فایل ارائه‌دهنده اضافه می‌کند (اگر کلید مدیر تنظیم شده باشد لازم است) و در پایگاه داده می‌ماند.",
+  onboard_step_demo: "فقط می‌خواهید ببینید؟ از یک کلون مخزن، اسکریپت examples/demo/demo.sh کل داستان جایگزینی خودکار را با ماک‌های لوکال‌هاست اجرا می‌کند — بدون کلید و هیچ چیز از 127.0.0.1 بیرون نمی‌رود.",
+  onboard_snippet_label: "تنظیم شروع قابل کپی (در vibe-router.toml ادغام کنید؛ فقط یک جدول [server] نگه دارید):",
   free_tiers_title: "سهمیه رایگان — مقادیر اعلام‌شده",
   free_tiers_desc_before: "سهمیه رایگان مستند، فقط بر اساس محدودیت‌هایی که کاتالوگ اعلام کرده است. بُعدی که هیچ منبعی اعلام نکرده باشد",
   unknown_not_stated: "نامعلوم / اعلام‌نشده",
@@ -695,7 +700,6 @@ const I18N_FA = {
   measured_line: "اندازه‌گیری ۲۴ ساعته: {rate}٪ موفقیت · {samples} نمونه{extra}",
   p50_unknown: " · p50 نامعلوم (موفقیتی نیست)",
   n_providers: "{n} ارائه‌دهنده",
-  no_providers_quota: "هیچ ارائه‌دهنده‌ای تنظیم نشده — سهمیه نامعلوم است.",
   ready_untested: "آماده (تست‌نشده)",
   ready_unverified: "آماده (تأییدنشده)",
   rate_limited: "محدودشده با نرخ",
@@ -1590,6 +1594,57 @@ function renderQuotaCard(p, models, healthData, fetchedAt) {
   return card;
 }
 
+// Empty-state onboarding (wave 31): shown on Status (quota grid)
+// and Providers when no provider is registered — clear next
+// steps instead of a bare "none configured" line. Guidance +
+// copyable snippet; there is deliberately no add-provider form
+// here (keys belong in env:/config or the admin API, not a
+// dashboard form field that would linger in the page).
+const ONBOARD_SNIPPET = [
+  "[server]",
+  "# Free path: sync Vibe Radar's catalog; call model \"free\".",
+  'remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"',
+  "",
+  "# Or your own provider (export GROQ_API_KEY first):",
+  "[[providers]]",
+  'id = "groq"',
+  'base_url = "https://api.groq.com/openai/v1/chat/completions"',
+  'auth = { scheme = "Bearer", secret = "env:GROQ_API_KEY" }',
+  'models = [{ id = "llama-3.3-70b-versatile" }]',
+].join("\n");
+
+function renderOnboarding() {
+  const card = el("div", "onboard-card");
+  card.appendChild(el("h3", "onboard-title", t("onboard_title")));
+  card.appendChild(el("p", "muted", t("onboard_intro")));
+  const steps = el("ol", "onboard-steps");
+  for (const key of [
+    "onboard_step_catalog",
+    "onboard_step_config",
+    "onboard_step_api",
+    "onboard_step_demo",
+  ]) {
+    steps.appendChild(el("li", "", t(key)));
+  }
+  card.appendChild(steps);
+  card.appendChild(el("p", "muted font-xs", t("onboard_snippet_label")));
+  const snippet = el("pre", "connect-snippet onboard-snippet", ONBOARD_SNIPPET);
+  snippet.dir = "ltr";
+  card.appendChild(snippet);
+  const copyBtn = el("button", "btn-primary font-xs", t("copy"));
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(ONBOARD_SNIPPET);
+      copyBtn.textContent = t("copied");
+    } catch {
+      copyBtn.textContent = t("copy_failed_manual");
+    }
+    setTimeout(() => { copyBtn.textContent = t("copy"); }, 2500);
+  });
+  card.appendChild(copyBtn);
+  return card;
+}
+
 function renderQuota(healthData, statusData, fetchedAt) {
   // The budget strip rides /api/status, so it renders even
   // when /api/health failed.
@@ -1618,7 +1673,7 @@ function renderQuota(healthData, statusData, fetchedAt) {
     )
   );
   if (healthData.providers.length === 0) {
-    grid.appendChild(el("p", "muted", t("no_providers_quota")));
+    grid.appendChild(renderOnboarding());
   }
 }
 
@@ -1798,8 +1853,9 @@ async function loadProviders() {
     rows.replaceChildren();
     const providerNote = $("provider-note");
     providerNote.hidden = providers.length > 0;
+    providerNote.replaceChildren();
     if (providers.length === 0) {
-      providerNote.textContent = t("no_providers_full");
+      providerNote.appendChild(renderOnboarding());
     }
 
     // healthData is null when /api/health failed: rows must

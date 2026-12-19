@@ -22,3 +22,5 @@ vibe-router.toml
 
 # ...but the zero-key demo config is committed on purpose.
 !examples/demo/vibe-router.toml
+
+__pycache__/

@@ -394,6 +394,20 @@ mod tests {
         assert!(html.contains("id=\"quota-grid\""));
         assert!(html.contains("id=\"daily-budget-strip\""));
         assert!(html.contains("id=\"quota-note\" data-i18n=\"loading\">loading…"));
+        // Wave 31 empty-state onboarding: Status + Providers
+        // render next steps + copyable snippet when no provider
+        // is registered (i18n parity covers en/fa keys).
+        for needle in [
+            "renderOnboarding",
+            "onboard_step_catalog",
+            "onboard_step_demo",
+            "remote_catalog_url",
+            "daily-free",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(html.contains("id=\"provider-note\""));
+
         let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
         assert!(
             css.contains("overflow-x: auto"),
