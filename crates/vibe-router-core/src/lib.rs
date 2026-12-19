@@ -58,7 +58,9 @@ pub use provider::{
     parse_secret_reference, redact_url_for_log, Auth, HeaderScheme, KeyPool, KeySelectionStrategy,
     Provider, ProviderKind, SecretRef, Transport,
 };
-pub use provider_preference::ProviderPreference;
+pub use provider_preference::{
+    sort_candidates, ProviderPreference, ProviderSort, ProviderSortBy, ProviderSortPartition,
+};
 pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
 pub use runtime::{
     expand_portable_path, normalize_to_portable, setup_portable_temp, HardwareProfile,

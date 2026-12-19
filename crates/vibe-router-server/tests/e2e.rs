@@ -14360,7 +14360,18 @@ async fn provider_preference_only_order_ignore_and_loud_errors_e2e() {
     let good_body = OK_BODY.replace("hello", "from-good");
     let bad = MockUpstream::json(200, "OK", &bad_body).await;
     let good = MockUpstream::json(200, "OK", &good_body).await;
-    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    // good states a price, bad's is unknown: sort:price must
+    // put the stated price ahead of unknown (never $0).
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    // bad is stated tool-incapable for the require_parameters
+    // check below; tool-less asks are unaffected.
+    cfg.providers[0].models[0].supports_tools = Some(false);
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
     let c = client();
     let ask = |provider: serde_json::Value| {
         let c = c.clone();
@@ -14409,10 +14420,48 @@ async fn provider_preference_only_order_ignore_and_loud_errors_e2e() {
     assert_eq!(status, 400, "{v}");
     assert!(v.to_string().contains("nope"), "{v}");
 
-    // Unsupported provider key: loud 400, never silently dropped.
+    // sort:price (wave 47): stated-price good ahead of
+    // unknown-price bad, despite chain order.
+    let bad_before = bad.request_count();
     let (status, v) = ask(serde_json::json!({"sort": "price"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(bad.request_count(), bad_before, "unknown price sorts last");
+
+    // sort:throughput: loud 400 (no stated throughput data to
+    // sort by), never a fabricated sort or silent drop.
+    let (status, v) = ask(serde_json::json!({"sort": "throughput"})).await;
     assert_eq!(status, 400, "{v}");
-    assert!(v.to_string().contains("provider.sort"), "{v}");
+    assert!(v.to_string().contains("throughput"), "{v}");
+
+    // Unsupported provider key: loud 400, never silently dropped.
+    let (status, v) = ask(serde_json::json!({"quantizations": ["fp8"]})).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("provider.quantizations"), "{v}");
+
+    // require_parameters (wave 47): a tools request excludes
+    // stated tool-incapable bad outright; unknown-metadata
+    // good is kept and serves.
+    let bad_before = bad.request_count();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "provider": {"require_parameters": true}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good", "{v}");
+    assert_eq!(
+        bad.request_count(),
+        bad_before,
+        "incapable excluded, not demoted"
+    );
 
     // Anthropic surface honours the same preference.
     let resp = c
@@ -14694,9 +14743,9 @@ async fn count_tokens_auth_and_unknown_model_envelope_e2e() {
 async fn count_tokens_honours_provider_preference_e2e() {
     // Wave 46 audit: count_tokens stripped `provider` silently,
     // so `only:["good"]` still selected the chain head (bad,
-    // non-Anthropic -> estimate) and an unsupported
-    // `provider.sort` was dropped instead of the loud 400 every
-    // other surface gives. A native count sends the prompt
+    // non-Anthropic -> estimate) and an unsupported provider
+    // key was dropped instead of the loud 400 every other
+    // surface gives. A native count sends the prompt
     // upstream, so an excluded provider must never receive it
     // and a named provider must be the one selected.
     let openai = MockUpstream::json(200, "OK", OK_BODY).await;
@@ -14739,13 +14788,22 @@ async fn count_tokens_honours_provider_preference_e2e() {
     assert_eq!(openai.request_count(), 0, "excluded provider untouched");
     assert_eq!(anthropic.request_count(), 1);
 
-    // Unknown only slug and unsupported key: loud 400s in the
+    // Unknown only slug and sort:throughput: loud 400s in the
     // Anthropic envelope, no silent estimate.
     let (status, _, v) = count(serde_json::json!({"only": ["nope"]})).await;
     assert_eq!(status, 400, "{v}");
     assert!(v.to_string().contains("nope"), "{v}");
-    let (status, _, v) = count(serde_json::json!({"sort": "price"})).await;
+    let (status, _, v) = count(serde_json::json!({"sort": "throughput"})).await;
     assert_eq!(status, 400, "{v}");
-    assert!(v.to_string().contains("provider.sort"), "{v}");
+    assert!(v.to_string().contains("throughput"), "{v}");
     assert_eq!(anthropic.request_count(), 1, "no count sent on error");
+
+    // sort:price is honoured on count selection too: good
+    // states a price in this config? No — both unknown, so
+    // chain order stands and the head (bad, OpenAI dialect)
+    // estimates locally without contacting good.
+    let (status, native, v) = count(serde_json::json!({"sort": "price"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(native.as_deref(), Some("estimate"), "{v}");
+    assert_eq!(anthropic.request_count(), 1, "sort did not invent a price");
 }

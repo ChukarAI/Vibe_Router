@@ -1,13 +1,15 @@
-//! Per-request provider preference (wave 45 batch B).
+//! Per-request provider preference (wave 45 batch B; `sort` and
+//! `require_parameters` wave 47 batch B).
 //!
 //! OpenRouter-compatible `provider: {order, only, ignore,
-//! allow_fallbacks}`: clients already send this object, and a
-//! gateway that silently ignores it routes where the client
-//! explicitly said not to. The preference can only narrow or
-//! reorder the candidate chain the router already resolved —
-//! it never widens past the data-policy gate, the price
-//! ceiling, guardrails, or client-key model access, because
-//! the driver applies it after those hard gates.
+//! allow_fallbacks, sort, require_parameters}`: clients already
+//! send this object, and a gateway that silently ignores it
+//! routes where the client explicitly said not to. The
+//! preference can only narrow or reorder the candidate chain
+//! the router already resolved — it never widens past the
+//! data-policy gate, the price ceiling, guardrails, or
+//! client-key model access, because the driver applies it
+//! after those hard gates.
 //!
 //! Semantics (the documented OpenRouter subset):
 //! - `order`: try these providers first, in this order;
@@ -16,6 +18,21 @@
 //! - `ignore`: denylist — these providers never serve.
 //! - `allow_fallbacks: false`: never leave the `order` list
 //!   (or the `only` list when no order is given).
+//! - `sort`: `"price"` or `"latency"`, or the object form
+//!   `{"by": ..., "partition": "model" | "none"}`. Sorting
+//!   uses stated data only (see [`sort_candidates`]): an
+//!   unknown price/latency is never treated as zero/free or
+//!   fast — it sorts last, in chain order. `"throughput"` is
+//!   a loud error: no stated throughput figure exists in the
+//!   catalog/config vocabulary, and a fabricated sort would
+//!   be worse than a visible refusal.
+//! - `require_parameters: true`: a candidate that cannot
+//!   honor a request parameter *per stated metadata* is
+//!   excluded instead of demoted or served with the parameter
+//!   dropped/coerced (the driver judges; see its gate).
+//!   Unknown metadata is not stated incapability and is kept:
+//!   there is no supported-parameters list to consult, so the
+//!   router does not invent one.
 //!
 //! Fail-loud discipline: malformed shapes, contradictory
 //! lists, unsupported `provider.*` keys, and `only`/`order`
@@ -27,9 +44,59 @@
 
 use serde_json::Value;
 
+use crate::{judged_price, Candidate};
+
 /// Bounds on client-supplied preference lists.
 pub const MAX_PREFERENCE_SLUGS: usize = 64;
 pub const MAX_PREFERENCE_SLUG_BYTES: usize = 128;
+
+/// What `provider.sort` orders by. Throughput is deliberately
+/// absent: it is rejected at parse time (no stated data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSortBy {
+    Price,
+    Latency,
+}
+
+impl ProviderSortBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Price => "price",
+            Self::Latency => "latency",
+        }
+    }
+}
+
+/// How `provider.sort` partitions the candidate segment it is
+/// applied to. OpenRouter's default is `model` (sort providers
+/// within each model, preserving the model fallback order);
+/// this router's candidate chain spans models (a combo), so a
+/// `model` default would silently no-op on the common chain.
+/// The default here is therefore `none` — sort the whole
+/// segment — and `model` is available explicitly for
+/// same-model-across-providers chains. Documented divergence,
+/// pinned by tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProviderSortPartition {
+    #[default]
+    None,
+    Model,
+}
+
+impl ProviderSortPartition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Model => "model",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderSort {
+    pub by: ProviderSortBy,
+    pub partition: ProviderSortPartition,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderPreference {
@@ -37,6 +104,8 @@ pub struct ProviderPreference {
     pub only: Vec<String>,
     pub ignore: Vec<String>,
     pub allow_fallbacks: Option<bool>,
+    pub sort: Option<ProviderSort>,
+    pub require_parameters: Option<bool>,
 }
 
 impl ProviderPreference {
@@ -45,6 +114,8 @@ impl ProviderPreference {
             && self.only.is_empty()
             && self.ignore.is_empty()
             && self.allow_fallbacks.is_none()
+            && self.sort.is_none()
+            && self.require_parameters.is_none()
     }
 
     /// Parse the `provider` object of a request body. `Ok(None)`
@@ -71,10 +142,22 @@ impl ProviderPreference {
                         })?);
                     }
                 }
+                "sort" => {
+                    if !value.is_null() {
+                        pref.sort = Some(parse_sort(value)?);
+                    }
+                }
+                "require_parameters" => {
+                    if !value.is_null() {
+                        pref.require_parameters = Some(value.as_bool().ok_or_else(|| {
+                            "`provider.require_parameters` must be a boolean".to_string()
+                        })?);
+                    }
+                }
                 other => {
                     return Err(format!(
                         "`provider.{other}` is not supported (supported: order, only, \
-                         ignore, allow_fallbacks, max_price)"
+                         ignore, allow_fallbacks, sort, require_parameters, max_price)"
                     ));
                 }
             }
@@ -104,13 +187,21 @@ impl ProviderPreference {
 
     /// Canonical marker form (JSON) carried in the internal
     /// `_vibe_provider_pref` body field: part of the cache key,
-    /// stripped before any upstream send.
+    /// stripped before any upstream send. `sort` canonicalizes
+    /// to the object form, so the string and object spellings
+    /// of the same preference share one cache identity — and
+    /// different sorts / `require_parameters` values never do.
     pub fn canonical(&self) -> String {
         serde_json::json!({
             "order": self.order,
             "only": self.only,
             "ignore": self.ignore,
             "allow_fallbacks": self.allow_fallbacks,
+            "sort": self.sort.map(|sort| serde_json::json!({
+                "by": sort.by.as_str(),
+                "partition": sort.partition.as_str(),
+            })),
+            "require_parameters": self.require_parameters,
         })
         .to_string()
     }
@@ -125,6 +216,10 @@ impl ProviderPreference {
     /// provider slug. Returns `(kept, skipped)`; kept is
     /// reordered per `order`. Errors when an `only`/`order`
     /// slug matches no candidate, or nothing remains.
+    /// `sort`/`require_parameters` are not applied here: sort
+    /// needs candidate metadata and segment boundaries, and
+    /// require-parameters needs the request body — the driver
+    /// applies both after this gate.
     pub fn apply<T>(
         &self,
         items: Vec<T>,
@@ -174,6 +269,143 @@ impl ProviderPreference {
     }
 }
 
+/// The stated price a `sort: "price"` orders by, as
+/// `(prompt + completion, prompt)` micro-dollars per million
+/// tokens: the judged price (declared vs persisted operator
+/// rate, the price-ceiling figure) when one is stated. A
+/// known-free or subscription candidate with no judged price
+/// states a zero marginal price and sorts first; a judged
+/// nonzero price wins over a free/subscription flag (it
+/// meter-bills). `None` = price unknown — never zero, never
+/// free — and sorts last.
+fn stated_price_key(cand: &Candidate) -> Option<(u64, u64)> {
+    match judged_price(cand.price_micros, cand.persisted_rate) {
+        Some(price) => Some((price.prompt.saturating_add(price.completion), price.prompt)),
+        None if cand.free == Some(true) || cand.subscription => Some((0, 0)),
+        None => None,
+    }
+}
+
+/// Sort one candidate segment per `provider.sort`, stated data
+/// only, stable (equal and unknown keys keep chain order;
+/// unknown sorts last, never first). The driver calls this
+/// per (demotion-tier, order-rank) segment, so explicit
+/// `order` and safety demotions are never defeated by sort;
+/// `partition: "model"` further groups by upstream model id
+/// (groups in first-appearance order) and sorts inside each
+/// group only.
+pub fn sort_candidates(sort: ProviderSort, candidates: Vec<Candidate>) -> Vec<Candidate> {
+    fn sort_group(sort: ProviderSort, mut group: Vec<Candidate>) -> Vec<Candidate> {
+        // `sort_by_key` is stable; `None` (unknown) after every
+        // stated key via the leading bool.
+        match sort.by {
+            ProviderSortBy::Price => {
+                group.sort_by_key(|cand| match stated_price_key(cand) {
+                    Some((total, prompt)) => (false, total, prompt),
+                    None => (true, 0, 0),
+                });
+            }
+            ProviderSortBy::Latency => {
+                group.sort_by_key(|cand| match cand.stated_latency_p50_ms {
+                    Some(p50) => (false, p50),
+                    None => (true, 0),
+                });
+            }
+        }
+        group
+    }
+    match sort.partition {
+        ProviderSortPartition::None => sort_group(sort, candidates),
+        ProviderSortPartition::Model => {
+            // Groups keyed by upstream model id (after the
+            // first slash), in first-appearance order; a
+            // malformed member groups under its whole string.
+            let mut groups: Vec<(String, Vec<Candidate>)> = Vec::new();
+            for cand in candidates {
+                let upstream = cand
+                    .model
+                    .split_once('/')
+                    .map_or(cand.model.as_str(), |(_, rest)| rest)
+                    .to_string();
+                match groups.iter_mut().find(|(key, _)| *key == upstream) {
+                    Some((_, group)) => group.push(cand),
+                    None => groups.push((upstream, vec![cand])),
+                }
+            }
+            groups
+                .into_iter()
+                .flat_map(|(_, group)| sort_group(sort, group))
+                .collect()
+        }
+    }
+}
+
+fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
+    let parse_by = |raw: &str| -> Result<ProviderSortBy, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "price" => Ok(ProviderSortBy::Price),
+            "latency" => Ok(ProviderSortBy::Latency),
+            "throughput" => Err(
+                "`provider.sort: \"throughput\"` is not supported: no stated throughput \
+                 data exists to sort by, and the router does not fabricate one; use \
+                 \"price\" or \"latency\""
+                    .to_string(),
+            ),
+            _ => Err(
+                "`provider.sort` must be \"price\" or \"latency\" (or an object \
+                 {\"by\": \"price\"|\"latency\", \"partition\": \"model\"|\"none\"})"
+                    .to_string(),
+            ),
+        }
+    };
+    if let Some(raw) = value.as_str() {
+        return Ok(ProviderSort {
+            by: parse_by(raw)?,
+            partition: ProviderSortPartition::default(),
+        });
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(
+            "`provider.sort` must be \"price\" or \"latency\" (or an object \
+             {\"by\": \"price\"|\"latency\", \"partition\": \"model\"|\"none\"})"
+                .to_string(),
+        );
+    };
+    let mut by = None;
+    let mut partition = ProviderSortPartition::default();
+    for (key, entry) in obj {
+        match key.as_str() {
+            "by" => {
+                let raw = entry.as_str().ok_or_else(|| {
+                    "`provider.sort.by` must be \"price\" or \"latency\"".to_string()
+                })?;
+                by = Some(parse_by(raw)?);
+            }
+            "partition" => {
+                let raw = entry.as_str().ok_or_else(|| {
+                    "`provider.sort.partition` must be \"model\" or \"none\"".to_string()
+                })?;
+                partition = match raw.trim().to_ascii_lowercase().as_str() {
+                    "none" => ProviderSortPartition::None,
+                    "model" => ProviderSortPartition::Model,
+                    _ => {
+                        return Err(
+                            "`provider.sort.partition` must be \"model\" or \"none\"".to_string()
+                        )
+                    }
+                };
+            }
+            other => {
+                return Err(format!(
+                    "`provider.sort.{other}` is not supported (supported: by, partition)"
+                ));
+            }
+        }
+    }
+    let by = by.ok_or_else(|| "`provider.sort.by` is required in the object form".to_string())?;
+    Ok(ProviderSort { by, partition })
+}
+
 fn parse_slugs(field: &str, value: &Value) -> Result<Vec<String>, String> {
     let Some(array) = value.as_array() else {
         return Err(format!("`{field}` must be an array of provider slugs"));
@@ -207,6 +439,7 @@ fn parse_slugs(field: &str, value: &Value) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PriceMicros;
     use serde_json::json;
 
     fn pref(body: Value) -> ProviderPreference {
@@ -232,7 +465,7 @@ mod tests {
         .unwrap()
         .is_none());
         for bad in [
-            json!({"provider": {"sort": "price"}}),
+            json!({"provider": {"quantizations": ["fp8"]}}),
             json!({"provider": {"order": "a"}}),
             json!({"provider": {"only": ["a"], "ignore": ["a"]}}),
             json!({"provider": {"allow_fallbacks": false}}),
@@ -244,9 +477,142 @@ mod tests {
     }
 
     #[test]
+    fn parse_sort_forms_and_reject_throughput_loudly() {
+        let p = pref(json!({"provider": {"sort": "price"}}));
+        assert_eq!(
+            p.sort,
+            Some(ProviderSort {
+                by: ProviderSortBy::Price,
+                partition: ProviderSortPartition::None,
+            })
+        );
+        let p = pref(json!({"provider": {"sort": {"by": "latency", "partition": "model"}}}));
+        assert_eq!(
+            p.sort,
+            Some(ProviderSort {
+                by: ProviderSortBy::Latency,
+                partition: ProviderSortPartition::Model,
+            })
+        );
+        // Object without partition defaults like the string form.
+        let p = pref(json!({"provider": {"sort": {"by": "price"}}}));
+        assert_eq!(p.sort.unwrap().partition, ProviderSortPartition::None);
+        for bad in [
+            json!({"provider": {"sort": "throughput"}}),
+            json!({"provider": {"sort": {"by": "throughput"}}}),
+            json!({"provider": {"sort": "quality"}}),
+            json!({"provider": {"sort": {"partition": "model"}}}),
+            json!({"provider": {"sort": {"by": "price", "partition": "provider"}}}),
+            json!({"provider": {"sort": {"by": "price", "extra": 1}}}),
+            json!({"provider": {"sort": 3}}),
+            json!({"provider": {"require_parameters": "yes"}}),
+        ] {
+            assert!(ProviderPreference::parse_body_field(&bad).is_err(), "{bad}");
+        }
+        let err =
+            ProviderPreference::parse_body_field(&json!({"provider": {"sort": "throughput"}}))
+                .unwrap_err();
+        assert!(err.contains("throughput"), "{err}");
+        let p = pref(json!({"provider": {"require_parameters": true}}));
+        assert_eq!(p.require_parameters, Some(true));
+        assert!(!p.is_empty());
+    }
+
+    #[test]
     fn canonical_round_trip() {
         let p = pref(json!({"provider": {"only": ["a"], "ignore": ["x"]}}));
         assert_eq!(ProviderPreference::parse_canonical(&p.canonical()), Some(p));
+        // Sort/require_parameters ride the canonical marker (the
+        // cache key), and the string/object spellings of one
+        // sort share an identity while different sorts do not.
+        let string_form = pref(json!({"provider": {"sort": "price"}}));
+        let object_form = pref(json!({"provider": {"sort": {"by": "price"}}}));
+        assert_eq!(string_form.canonical(), object_form.canonical());
+        assert_eq!(
+            ProviderPreference::parse_canonical(&string_form.canonical()),
+            Some(string_form.clone())
+        );
+        let latency = pref(json!({"provider": {"sort": "latency"}}));
+        assert_ne!(string_form.canonical(), latency.canonical());
+        let require = pref(json!({"provider": {"sort": "price", "require_parameters": true}}));
+        assert_ne!(string_form.canonical(), require.canonical());
+        assert_eq!(
+            ProviderPreference::parse_canonical(&require.canonical()),
+            Some(require)
+        );
+    }
+
+    fn priced(model: &str, prompt: u64, completion: u64) -> Candidate {
+        Candidate::direct(model).with_price(Some(PriceMicros { prompt, completion }), false)
+    }
+
+    fn models(cands: &[Candidate]) -> Vec<&str> {
+        cands.iter().map(|c| c.model.as_str()).collect()
+    }
+
+    #[test]
+    fn sort_price_stated_only_unknown_last() {
+        let sort = ProviderSort {
+            by: ProviderSortBy::Price,
+            partition: ProviderSortPartition::None,
+        };
+        let cands = vec![
+            Candidate::direct("unknown/m"),
+            priced("dear/m", 3_000_000, 9_000_000),
+            priced("cheap/m", 1_000_000, 2_000_000),
+            Candidate::direct("free/m").with_stated_metadata(None, None, Some(true)),
+            Candidate::direct("sub/m").with_price(None, true),
+            Candidate::direct("unknown2/m"),
+        ];
+        let sorted = sort_candidates(sort, cands);
+        // Known-free/subscription state zero marginal price and
+        // lead (stable between themselves); stated prices
+        // ascend; unknown price is last, never first/free.
+        assert_eq!(
+            models(&sorted),
+            [
+                "free/m",
+                "sub/m",
+                "cheap/m",
+                "dear/m",
+                "unknown/m",
+                "unknown2/m"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_latency_stated_only_unknown_last_and_partition_model() {
+        let sort = ProviderSort {
+            by: ProviderSortBy::Latency,
+            partition: ProviderSortPartition::None,
+        };
+        let cands = vec![
+            Candidate::direct("slow/m").with_stated_latency_p50_ms(Some(900)),
+            Candidate::direct("unknown/m"),
+            Candidate::direct("fast/m").with_stated_latency_p50_ms(Some(100)),
+        ];
+        assert_eq!(
+            models(&sort_candidates(sort, cands)),
+            ["fast/m", "slow/m", "unknown/m"]
+        );
+
+        // partition=model: sort providers within each upstream
+        // model only; model group order (first appearance) is
+        // preserved even when another model is cheaper.
+        let sort = ProviderSort {
+            by: ProviderSortBy::Price,
+            partition: ProviderSortPartition::Model,
+        };
+        let cands = vec![
+            priced("a/big", 5_000_000, 5_000_000),
+            priced("a/small", 100, 100),
+            priced("b/big", 1_000_000, 1_000_000),
+        ];
+        assert_eq!(
+            models(&sort_candidates(sort, cands)),
+            ["b/big", "a/big", "a/small"]
+        );
     }
 
     #[test]

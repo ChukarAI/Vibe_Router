@@ -100,6 +100,7 @@ pub enum AttemptOutcomeCode {
     SkippedDataPolicy,
     SkippedPriceCeiling,
     SkippedProviderPreference,
+    SkippedRequireParameters,
     Malformed,
     FormatMismatch,
     BudgetBlocked,
@@ -123,6 +124,7 @@ impl AttemptOutcomeCode {
             Self::SkippedDataPolicy => "skipped_data_policy",
             Self::SkippedPriceCeiling => "skipped_price_ceiling",
             Self::SkippedProviderPreference => "skipped_provider_preference",
+            Self::SkippedRequireParameters => "skipped_require_parameters",
             Self::Malformed => "malformed",
             Self::FormatMismatch => "format_mismatch",
             Self::BudgetBlocked => "budget_blocked",
@@ -149,7 +151,8 @@ impl AttemptOutcomeCode {
             | Self::SkippedBudget
             | Self::SkippedDataPolicy
             | Self::SkippedPriceCeiling
-            | Self::SkippedProviderPreference => 1,
+            | Self::SkippedProviderPreference
+            | Self::SkippedRequireParameters => 1,
             Self::Malformed | Self::FormatMismatch => 2,
             Self::BlockedCooldown | Self::BlockedRateLimited | Self::BudgetBlocked => 3,
             Self::Failed | Self::ClientError | Self::ContextOverflow => 4,
@@ -893,7 +896,14 @@ where
     /// upstream, so `only`/`ignore` must bind who may receive
     /// it and `order` picks the head — never silently
     /// stripped (wave 46 audit). Unknown `only`/`order`
-    /// slugs and an empty remainder are loud 400s.
+    /// slugs and an empty remainder are loud 400s. `sort`
+    /// (wave 47) orders within each explicit order-rank
+    /// segment before the head is picked, and
+    /// `require_parameters` excludes a candidate stated
+    /// incapable of the body's tools/image content (the
+    /// parameters a count body carries); an empty remainder
+    /// under `require_parameters` is a loud 400, not a silent
+    /// local estimate.
     pub async fn count_tokens(
         &self,
         body: serde_json::Value,
@@ -928,7 +938,7 @@ where
                     && requirement.check(cand.data_policy.as_deref()).is_ok()
             })
             .collect();
-        let eligible = match &provider_pref {
+        let mut eligible = match &provider_pref {
             Some(pref) => pref
                 .apply(eligible, |cand| {
                     cand.model.split('/').next().unwrap_or(&cand.model)
@@ -937,6 +947,56 @@ where
                 .map_err(RouterError::BadRequest)?,
             None => eligible,
         };
+        if let Some(pref) = &provider_pref {
+            if pref.require_parameters == Some(true) {
+                let needs_tools = request_needs_tools(&body);
+                let has_image = request_has_image(&body);
+                let total = eligible.len();
+                let mut counts = [0usize; 2];
+                eligible.retain(|cand| {
+                    let tools = needs_tools && cand.supports_tools == Some(false);
+                    let vision = has_image && cand.supports_vision == Some(false);
+                    counts[0] += usize::from(tools);
+                    counts[1] += usize::from(vision);
+                    !(tools || vision)
+                });
+                if eligible.is_empty() && total > 0 {
+                    return Err(RouterError::BadRequest(format!(
+                        "`provider.require_parameters` excludes every eligible                          candidate: {total} excluded by stated metadata (tools {},                          vision {}); unknown metadata is kept, so declare the                          capability on a candidate that can honor the request, or                          drop `require_parameters`",
+                        counts[0], counts[1],
+                    )));
+                }
+            }
+            if let Some(sort) = pref.sort {
+                if eligible.len() > 1 {
+                    // Sort within explicit order-rank segments,
+                    // as in the generating walk.
+                    let order_rank = |c: &Candidate| -> usize {
+                        let slug = c.model.split('/').next().unwrap_or(&c.model);
+                        pref.order
+                            .iter()
+                            .position(|s| s == slug)
+                            .unwrap_or(usize::MAX)
+                    };
+                    let mut ordered: Vec<Candidate> = Vec::with_capacity(eligible.len());
+                    let mut segment: Vec<Candidate> = Vec::new();
+                    let mut segment_rank: Option<usize> = None;
+                    for cand in eligible {
+                        let rank = order_rank(&cand);
+                        if segment_rank.is_some_and(|r| r != rank) {
+                            ordered.extend(vibe_router_core::sort_candidates(
+                                sort,
+                                std::mem::take(&mut segment),
+                            ));
+                        }
+                        segment_rank = Some(rank);
+                        segment.push(cand);
+                    }
+                    ordered.extend(vibe_router_core::sort_candidates(sort, segment));
+                    eligible = ordered;
+                }
+            }
+        }
         let Some(selected) = eligible.into_iter().next() else {
             // No eligible candidate: estimate locally without
             // sending the prompt anywhere. The count still
@@ -1466,6 +1526,8 @@ where
         // boundary operator heuristics must not cross
         // (wave 46 audit — they silently defeated it).
         let mut pref_order: Vec<String> = Vec::new();
+        let mut pref_sort: Option<vibe_router_core::ProviderSort> = None;
+        let mut require_parameters = false;
         if let Some(pref) = body
             .get("_vibe_provider_pref")
             .and_then(|v| v.as_str())
@@ -1492,6 +1554,8 @@ where
                     }
                     pre_skipped.extend(skipped.iter().map(|c| (c.index, c.model.clone())));
                     pref_order = pref.order.clone();
+                    pref_sort = pref.sort;
+                    require_parameters = pref.require_parameters == Some(true);
                     candidates = kept;
                 }
                 Err(detail) => {
@@ -1500,6 +1564,102 @@ where
                     return Err(RouterError::BadRequest(detail));
                 }
             }
+        }
+        // `provider.require_parameters: true` (wave 47 batch
+        // B): a candidate that cannot honor a request
+        // parameter per stated metadata is excluded, not
+        // demoted (tools/vision/context) and not served with
+        // the parameter coerced/stripped (reasoning effort) or
+        // conversion-refused (a `response_format` its wire
+        // format cannot express). Judged parameters, chat
+        // only: tools, image content, explicit reasoning
+        // effort against the stated effort subset, stated
+        // context window vs the estimate, and
+        // `response_format` expressibility per wire format.
+        // Unknown metadata is kept — it is not stated
+        // incapability, and there is no supported-parameters
+        // list to consult (the router does not invent one).
+        // Side endpoints are already stated-capability strict
+        // (the gate below) and carry no chat parameters to
+        // judge, so the flag adds nothing there. An empty
+        // remainder is a loud 400 counting exclusions by
+        // reason, before any upstream contact — never a
+        // silent route to a candidate the client ruled out.
+        let needs_tools = operation == UpstreamOperation::Chat && request_needs_tools(&body);
+        let has_image = operation == UpstreamOperation::Chat && request_has_image(&body);
+        if require_parameters && operation == UpstreamOperation::Chat {
+            let effort = explicit_effort(&body);
+            let needed = estimated_request_tokens(&body);
+            // (tools, vision, effort, response_format, context)
+            let mut counts = [0usize; 5];
+            let mut eligible: Vec<Candidate> = Vec::new();
+            let mut skipped: Vec<Candidate> = Vec::new();
+            for cand in candidates {
+                let mut reasons = [false; 5];
+                reasons[0] = needs_tools && cand.supports_tools == Some(false);
+                reasons[1] = has_image && cand.supports_vision == Some(false);
+                reasons[2] = effort.as_ref().is_some_and(|effort| {
+                    cand.effort_levels
+                        .as_ref()
+                        .is_some_and(|levels| !levels.iter().any(|level| level == effort))
+                });
+                reasons[3] =
+                    response_format_inexpressible(&body, self.registry.candidate_format(&cand));
+                reasons[4] = cand
+                    .context_length
+                    .is_some_and(|window| u64::from(window) < needed);
+                if reasons.iter().any(|r| *r) {
+                    for (count, reason) in counts.iter_mut().zip(reasons) {
+                        *count += usize::from(reason);
+                    }
+                    skipped.push(cand);
+                } else {
+                    eligible.push(cand);
+                }
+            }
+            if !skipped.is_empty() {
+                for cand in &skipped {
+                    explain_push!(explain_entry(
+                        cand,
+                        AttemptOutcomeCode::SkippedRequireParameters
+                    ));
+                }
+                if let Some(plan) = &mut affinity {
+                    if plan
+                        .prior
+                        .as_ref()
+                        .is_some_and(|pin| skipped.iter().any(|c| &c.model == pin))
+                    {
+                        plan.prior_blocked = true;
+                    }
+                }
+                pre_skipped.extend(skipped.iter().map(|c| (c.index, c.model.clone())));
+                tracing::info!(
+                    model = %requested,
+                    eligible = eligible.len(),
+                    excluded = skipped.len(),
+                    "require_parameters applied; excluding stated-incapable candidates"
+                );
+            }
+            if eligible.is_empty() {
+                if let Some(e) = explain.as_mut() {
+                    let passed: std::collections::HashSet<&str> =
+                        pre_skipped.iter().map(|(_, m)| m.as_str()).collect();
+                    e.failovers = passed.len().saturating_sub(1);
+                }
+                affinity_finalize!(None);
+                affinity_refresh_blocked!(None);
+                return Err(RouterError::BadRequest(format!(
+                    "`provider.require_parameters` excludes every eligible candidate:                      {} excluded by stated metadata (tools {}, vision {},                      reasoning_effort {}, response_format {}, context {}); unknown                      metadata is kept, so declare the capability/effort levels on a                      candidate that can honor the request, or drop                      `require_parameters`",
+                    skipped.len(),
+                    counts[0],
+                    counts[1],
+                    counts[2],
+                    counts[3],
+                    counts[4],
+                )));
+            }
+            candidates = eligible;
         }
         // Side-endpoint capability gate (see `route_operation`):
         // keep only candidates whose declaration states the
@@ -1538,8 +1698,6 @@ where
         // routing stricter than it was before the filter existed
         // (the old safety valve, generalised: if all are stated
         // incapable the original order stands).
-        let needs_tools = operation == UpstreamOperation::Chat && request_needs_tools(&body);
-        let has_image = operation == UpstreamOperation::Chat && request_has_image(&body);
         // Whether each demotion actually split the chain (its
         // safety valve did not keep the original list): only a
         // real split creates a tier latency ordering and
@@ -1736,7 +1894,44 @@ where
         let latency_exempt = candidates
             .iter()
             .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
-        if self.policy.combo_latency_ordering && is_chain && candidates.len() > 1 && !latency_exempt
+        // `provider.sort` (wave 47 batch B) occupies this
+        // stage: an explicit client sort orders each
+        // (tier, order-rank) segment by stated price/latency
+        // only (unknown last) and replaces the operator's
+        // measured-latency ordering for this request — a
+        // heuristic re-sort would silently defeat the sort
+        // the client asked for. Precedence, outermost first:
+        // data-policy / price-ceiling / preference /
+        // require-parameters exclusions, capability/context
+        // demotion tiers, the daily-budget gate, explicit
+        // `order` rank, then sort inside the segment. Sort
+        // applies to side-endpoint chains too (the preference
+        // does), and to `auto/cheap`/`auto/tiered`: an
+        // explicit client instruction beats the ladder
+        // heuristic, exactly as `order` does.
+        if let Some(sort) = pref_sort {
+            if candidates.len() > 1 {
+                let mut ordered: Vec<Candidate> = Vec::with_capacity(candidates.len());
+                let mut segment: Vec<Candidate> = Vec::new();
+                let mut segment_key: Option<(u8, usize)> = None;
+                for cand in candidates {
+                    let key = (tier_rank(&cand), order_rank(&cand));
+                    if segment_key.is_some_and(|k| k != key) {
+                        ordered.extend(vibe_router_core::sort_candidates(
+                            sort,
+                            std::mem::take(&mut segment),
+                        ));
+                    }
+                    segment_key = Some(key);
+                    segment.push(cand);
+                }
+                ordered.extend(vibe_router_core::sort_candidates(sort, segment));
+                candidates = ordered;
+            }
+        } else if self.policy.combo_latency_ordering
+            && is_chain
+            && candidates.len() > 1
+            && !latency_exempt
         {
             let stats = |model: &str| self.registry.measured_stats(model);
             // Consecutive (tier, order-rank) segments: the
@@ -1782,107 +1977,123 @@ where
         if let Some(plan) = &mut affinity {
             if let Some(pin) = &plan.prior {
                 if let Some(pos) = candidates.iter().position(|c| &c.model == pin) {
-                    // Tiers are contiguous here (see
-                    // `tier_rank`): the pin's tier is the
-                    // same-rank segment around it. A demoted
-                    // pin (rank > 0) is merely blocked. The
-                    // promotion segment is narrower still:
-                    // same tier AND same explicit order rank
-                    // (wave 46 audit) — a pin the client
-                    // ordered behind another provider (or left
-                    // unlisted behind listed ones) is blocked
-                    // by that order and kept, never promoted
-                    // past it.
-                    let pin_rank = tier_rank(&candidates[pos]);
-                    let pin_order_rank = order_rank(&candidates[pos]);
-                    let tier_start = candidates
-                        .iter()
-                        .position(|c| tier_rank(c) == pin_rank)
-                        .unwrap_or(pos);
-                    let mut segment_start = pos;
-                    while segment_start > tier_start
-                        && order_rank(&candidates[segment_start - 1]) == pin_order_rank
-                    {
-                        segment_start -= 1;
-                    }
-                    let mut segment_end = pos + 1;
-                    while segment_end < candidates.len()
-                        && tier_rank(&candidates[segment_end]) == pin_rank
-                        && order_rank(&candidates[segment_end]) == pin_order_rank
-                    {
-                        segment_end += 1;
-                    }
-                    if pin_rank > 0 || segment_start > tier_start {
-                        plan.prior_blocked = true;
-                    }
-                    if pos > segment_start {
-                        let pinned = candidates.remove(pos);
-                        candidates.insert(segment_start, pinned);
-                        plan.moved_from = Some(pos);
-                    }
-                    // Prefix-herding spill: a prefix-derived
-                    // pin is shared by every session with the
-                    // same stable prefix, so promotion can
-                    // herd a fleet onto one model. When the
-                    // pinned model is carrying far more
-                    // in-flight attempts than the candidate
-                    // directly behind it, divert a bounded
-                    // share (one request in four per pin, by
-                    // ticket) to that neighbour: demote the
-                    // pin exactly one position, so it stays
-                    // the immediate fallback if the neighbour
-                    // fails or blocks at reserve. Explicit
-                    // session/cache-key pins never spill —
-                    // that identity is the client's own, and
-                    // its cache warmth is not ours to trade.
-                    // The neighbour must be in the same
-                    // demotion tier (spill never promotes a
-                    // stated-incapable or stated-too-small
-                    // candidate), from a
-                    // different provider (same-provider spill
-                    // does not relieve the herd), in the same
-                    // stated free class (spill never spends
-                    // past a free/paid boundary), and Ready
-                    // by a non-consuming, non-minting peek —
-                    // as must the pin itself (a cooling pin
-                    // is blocked, not herding). In-flight
-                    // reads are likewise non-minting. A cache
-                    // pre-warm never spills (wave 38 audit),
-                    // exactly as it disables judge retry above:
-                    // it exists to warm the pinned candidate's
-                    // prompt cache, and spilling would warm the
-                    // neighbour's instead.
-                    if !prewarm
-                        && plan.source == AffinitySource::Prefix
-                        && segment_start + 1 < segment_end
-                    {
-                        let pinned = &candidates[segment_start];
-                        let alt = &candidates[segment_start + 1];
-                        let different_provider =
-                            match (split_model(&pinned.model), split_model(&alt.model)) {
-                                (Some((pin_provider, _)), Some((alt_provider, _))) => {
-                                    pin_provider != alt_provider
-                                }
-                                _ => false,
-                            };
-                        let pin_in_flight = self.health.in_flight(pinned);
-                        let alt_in_flight = self.health.in_flight(alt);
-                        let herding = pin_in_flight >= PREFIX_SPILL_MIN_IN_FLIGHT
-                            && u64::from(pin_in_flight)
-                                >= u64::from(alt_in_flight) * PREFIX_SPILL_ALT_MULTIPLIER
-                                    + PREFIX_SPILL_ALT_MARGIN;
-                        if different_provider
-                            && tier_rank(alt) == pin_rank
-                            && pinned.free == alt.free
-                            && herding
-                            && self.health.peek(pinned).is_ready()
-                            && self.health.peek(alt).is_ready()
+                    // An explicit client `provider.sort` is a
+                    // segment boundary of the same kind as
+                    // `order`: affinity promotion (and spill)
+                    // must not move the pin ahead of a
+                    // candidate the sort ranked first. A pin
+                    // the sort left behind the head is merely
+                    // blocked and kept, never overwritten by
+                    // whoever the sort put first.
+                    if pref_sort.is_some() {
+                        if pos > 0 {
+                            plan.prior_blocked = true;
+                        }
+                    } else {
+                        // Tiers are contiguous here (see
+                        // `tier_rank`): the pin's tier is the
+                        // same-rank segment around it. A demoted
+                        // pin (rank > 0) is merely blocked. The
+                        // promotion segment is narrower still:
+                        // same tier AND same explicit order rank
+                        // (wave 46 audit) — a pin the client
+                        // ordered behind another provider (or left
+                        // unlisted behind listed ones) is blocked
+                        // by that order and kept, never promoted
+                        // past it.
+                        let pin_rank = tier_rank(&candidates[pos]);
+                        let pin_order_rank = order_rank(&candidates[pos]);
+                        let tier_start = candidates
+                            .iter()
+                            .position(|c| tier_rank(c) == pin_rank)
+                            .unwrap_or(pos);
+                        let mut segment_start = pos;
+                        while segment_start > tier_start
+                            && order_rank(&candidates[segment_start - 1]) == pin_order_rank
                         {
-                            if let Some(store) = &self.affinity {
-                                let ticket = store.next_spill_ticket(&plan.key, Instant::now());
-                                if ticket.is_some_and(|t| t % PREFIX_SPILL_TICKET_MODULUS == 0) {
-                                    candidates.swap(segment_start, segment_start + 1);
-                                    plan.spilled_to = Some(candidates[segment_start].model.clone());
+                            segment_start -= 1;
+                        }
+                        let mut segment_end = pos + 1;
+                        while segment_end < candidates.len()
+                            && tier_rank(&candidates[segment_end]) == pin_rank
+                            && order_rank(&candidates[segment_end]) == pin_order_rank
+                        {
+                            segment_end += 1;
+                        }
+                        if pin_rank > 0 || segment_start > tier_start {
+                            plan.prior_blocked = true;
+                        }
+                        if pos > segment_start {
+                            let pinned = candidates.remove(pos);
+                            candidates.insert(segment_start, pinned);
+                            plan.moved_from = Some(pos);
+                        }
+                        // Prefix-herding spill: a prefix-derived
+                        // pin is shared by every session with the
+                        // same stable prefix, so promotion can
+                        // herd a fleet onto one model. When the
+                        // pinned model is carrying far more
+                        // in-flight attempts than the candidate
+                        // directly behind it, divert a bounded
+                        // share (one request in four per pin, by
+                        // ticket) to that neighbour: demote the
+                        // pin exactly one position, so it stays
+                        // the immediate fallback if the neighbour
+                        // fails or blocks at reserve. Explicit
+                        // session/cache-key pins never spill —
+                        // that identity is the client's own, and
+                        // its cache warmth is not ours to trade.
+                        // The neighbour must be in the same
+                        // demotion tier (spill never promotes a
+                        // stated-incapable or stated-too-small
+                        // candidate), from a
+                        // different provider (same-provider spill
+                        // does not relieve the herd), in the same
+                        // stated free class (spill never spends
+                        // past a free/paid boundary), and Ready
+                        // by a non-consuming, non-minting peek —
+                        // as must the pin itself (a cooling pin
+                        // is blocked, not herding). In-flight
+                        // reads are likewise non-minting. A cache
+                        // pre-warm never spills (wave 38 audit),
+                        // exactly as it disables judge retry above:
+                        // it exists to warm the pinned candidate's
+                        // prompt cache, and spilling would warm the
+                        // neighbour's instead.
+                        if !prewarm
+                            && plan.source == AffinitySource::Prefix
+                            && segment_start + 1 < segment_end
+                        {
+                            let pinned = &candidates[segment_start];
+                            let alt = &candidates[segment_start + 1];
+                            let different_provider =
+                                match (split_model(&pinned.model), split_model(&alt.model)) {
+                                    (Some((pin_provider, _)), Some((alt_provider, _))) => {
+                                        pin_provider != alt_provider
+                                    }
+                                    _ => false,
+                                };
+                            let pin_in_flight = self.health.in_flight(pinned);
+                            let alt_in_flight = self.health.in_flight(alt);
+                            let herding = pin_in_flight >= PREFIX_SPILL_MIN_IN_FLIGHT
+                                && u64::from(pin_in_flight)
+                                    >= u64::from(alt_in_flight) * PREFIX_SPILL_ALT_MULTIPLIER
+                                        + PREFIX_SPILL_ALT_MARGIN;
+                            if different_provider
+                                && tier_rank(alt) == pin_rank
+                                && pinned.free == alt.free
+                                && herding
+                                && self.health.peek(pinned).is_ready()
+                                && self.health.peek(alt).is_ready()
+                            {
+                                if let Some(store) = &self.affinity {
+                                    let ticket = store.next_spill_ticket(&plan.key, Instant::now());
+                                    if ticket.is_some_and(|t| t % PREFIX_SPILL_TICKET_MODULUS == 0)
+                                    {
+                                        candidates.swap(segment_start, segment_start + 1);
+                                        plan.spilled_to =
+                                            Some(candidates[segment_start].model.clone());
+                                    }
                                 }
                             }
                         }
@@ -3712,6 +3923,56 @@ fn estimate_count_tokens(body: &serde_json::Value) -> u64 {
         }
     }
     estimated_input_tokens(&serde_json::Value::Object(subset))
+}
+
+/// The client's explicit reasoning effort, flat
+/// (`reasoning_effort`) or nested (`reasoning.effort`),
+/// normalized like the translate crate's reader. `None` when
+/// the client did not ask, and for `"none"` (no thinking is
+/// honored by every stated subset, including accepts-none).
+fn explicit_effort(body: &serde_json::Value) -> Option<String> {
+    body.get("reasoning_effort")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            body.get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(|effort| effort.trim().to_ascii_lowercase())
+        .filter(|effort| !effort.is_empty() && effort != "none")
+}
+
+/// True when the request's `response_format` cannot be
+/// expressed in the candidate's wire format, mirroring the
+/// translate converters (the source of truth): Anthropic has
+/// no schema-less JSON mode; Gemini/Ollama need a schema
+/// object for `json_schema` and refuse unknown types.
+/// OpenAI-format candidates forward it verbatim, and an
+/// unknown format states nothing — neither is excluded.
+fn response_format_inexpressible(
+    body: &serde_json::Value,
+    format: Option<vibe_router_core::WireFormat>,
+) -> bool {
+    use vibe_router_core::WireFormat;
+    let Some(format_value) = body.get("response_format").filter(|v| !v.is_null()) else {
+        return false;
+    };
+    let kind = format_value.get("type").and_then(serde_json::Value::as_str);
+    let has_schema = format_value
+        .get("json_schema")
+        .and_then(|j| j.get("schema"))
+        .is_some_and(|schema| !schema.is_null());
+    match format {
+        Some(WireFormat::Anthropic) => {
+            kind == Some("json_object") || (kind == Some("json_schema") && !has_schema)
+        }
+        Some(WireFormat::Gemini | WireFormat::Ollama) => match kind {
+            Some("text" | "json_object") | None => false,
+            Some("json_schema") => !has_schema,
+            Some(_) => true,
+        },
+        Some(WireFormat::OpenAi) | None => false,
+    }
 }
 
 fn request_needs_tools(body: &serde_json::Value) -> bool {

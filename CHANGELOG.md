@@ -6,6 +6,42 @@ such change is called out below.
 
 ## Unreleased
 
+- **`provider.sort` + `provider.require_parameters`** (wave 47
+  batch B). The remaining OpenRouter `provider.*` fields are
+  implemented instead of loud-400 (other unknown keys stay
+  loud). `sort: "price" | "latency"` (string or
+  `{"by", "partition": "model" | "none"}`) orders each
+  (capability/context demotion tier, explicit order-rank)
+  segment by stated data only: judged stated price
+  (known-free/subscription state zero marginal price) or
+  catalog-stated `latency_p50_ms`; unknown price/latency
+  sorts last, never as free/fast. Precedence: hard gates
+  (data policy, price ceiling, preference exclusions,
+  require-parameters) → demotion tiers → daily-budget gate →
+  explicit `order` rank → sort inside the segment; an
+  explicit sort replaces measured-latency ordering for the
+  request and affinity promotion/spill do not defeat it (a
+  sort-blocked pin reports blocked and is kept). Default
+  partition is `none`, a documented divergence from
+  OpenRouter's `model` (this chain spans models; `model`
+  would silently no-op on a combo) — `partition: "model"`
+  groups by upstream model explicitly. `sort: "throughput"`
+  is a loud 400: no stated throughput data exists and none
+  is fabricated. `require_parameters: true` excludes a
+  candidate that cannot honor a request parameter per
+  stated metadata (tools/vision stated support, reasoning
+  effort vs the stated subset, stated context vs estimate,
+  `response_format` expressibility per wire format) instead
+  of demoting it or dropping/coercing the parameter;
+  unknown metadata is kept, an empty remainder is a loud
+  400 with exclusion counts by reason and no upstream
+  contact, `false`/absent is unchanged, and side endpoints
+  (already stated-capability strict) judge no chat
+  parameters. Applies on chat/Anthropic/Responses/side
+  endpoints and `count_tokens`; sort and
+  `require_parameters` ride the canonical preference marker
+  in the prompt-cache key.
+
 - **Effort-leakage audit** (wave 47 batch A). Effort coercion
   against a model's declared `effort_levels` now covers every
   spelling, not just flat `reasoning_effort`: nested

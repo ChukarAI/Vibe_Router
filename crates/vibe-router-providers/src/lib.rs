@@ -1728,7 +1728,9 @@ impl ModelRegistry for Registry {
                             )
                             .with_capabilities(spec.capabilities.clone())
                             .with_price(spec.price_micros, subscription)
-                            .with_context_length(spec.context),
+                            .with_context_length(spec.context)
+                            .with_stated_latency_p50_ms(spec.stated_latency.and_then(|s| s.p50_ms))
+                            .with_effort_levels(spec.effort_levels.clone()),
                         // Passthrough/undeclared member: metadata stays
                         // unknown, never guessed from the id. The
                         // subscription declaration still rides:
@@ -1769,7 +1771,9 @@ impl ModelRegistry for Registry {
                     )
                     .with_capabilities(spec.capabilities.clone())
                     .with_price(spec.price_micros, subscription)
-                    .with_context_length(spec.context),
+                    .with_context_length(spec.context)
+                    .with_stated_latency_p50_ms(spec.stated_latency.and_then(|s| s.p50_ms))
+                    .with_effort_levels(spec.effort_levels.clone()),
                 None => cand.with_price(None, subscription),
             };
             return Ok(Resolution::Single(cand));

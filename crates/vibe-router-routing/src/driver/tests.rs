@@ -44,6 +44,12 @@ pub struct MapRegistry {
     persisted: HashMap<String, vibe_router_core::PersistedRate>,
     /// Stated context window per `provider/model`.
     contexts: HashMap<String, u32>,
+    /// Catalog-stated latency p50 per `provider/model`.
+    latencies: HashMap<String, u64>,
+    /// Stated effort levels per `provider/model`.
+    efforts: HashMap<String, Option<Vec<String>>>,
+    /// Wire format per `provider/model`.
+    formats: HashMap<String, vibe_router_core::WireFormat>,
 }
 
 impl MapRegistry {
@@ -57,6 +63,9 @@ impl MapRegistry {
             prices: HashMap::new(),
             persisted: HashMap::new(),
             contexts: HashMap::new(),
+            latencies: HashMap::new(),
+            efforts: HashMap::new(),
+            formats: HashMap::new(),
         }
     }
 
@@ -107,6 +116,21 @@ impl MapRegistry {
         self
     }
 
+    pub fn with_latencies(mut self, latencies: HashMap<String, u64>) -> Self {
+        self.latencies = latencies;
+        self
+    }
+
+    pub fn with_efforts(mut self, efforts: HashMap<String, Option<Vec<String>>>) -> Self {
+        self.efforts = efforts;
+        self
+    }
+
+    pub fn with_formats(mut self, formats: HashMap<String, vibe_router_core::WireFormat>) -> Self {
+        self.formats = formats;
+        self
+    }
+
     fn annotate(&self, cand: Candidate) -> Candidate {
         let cand = match self.metadata.get(&cand.model) {
             Some(&(tools, vision, free)) => cand.with_stated_metadata(tools, vision, free),
@@ -125,7 +149,11 @@ impl MapRegistry {
             None => cand,
         };
         let context = self.contexts.get(&cand.model).copied();
-        cand.with_context_length(context)
+        let cand = cand.with_context_length(context);
+        let latency = self.latencies.get(&cand.model).copied();
+        let cand = cand.with_stated_latency_p50_ms(latency);
+        let efforts = self.efforts.get(&cand.model).cloned().unwrap_or_default();
+        cand.with_effort_levels(efforts)
     }
 }
 
@@ -154,6 +182,10 @@ impl ModelRegistry for MapRegistry {
 
     fn measured_stats(&self, model: &str) -> Option<MeasuredStats> {
         self.measured.get(model).copied()
+    }
+
+    fn candidate_format(&self, candidate: &Candidate) -> Option<vibe_router_core::WireFormat> {
+        self.formats.get(&candidate.model).copied()
     }
 }
 
@@ -5818,4 +5850,531 @@ async fn vision_and_tool_history_detection_demotes_incapable() {
         "a/x",
         "tools-incapable candidate demoted on tool history"
     );
+}
+
+// -- provider.sort / require_parameters (wave 47 batch B) ------------------
+
+fn pref_marker(provider: serde_json::Value) -> String {
+    vibe_router_core::ProviderPreference::parse_body_field(
+        &serde_json::json!({ "provider": provider }),
+    )
+    .unwrap()
+    .unwrap()
+    .canonical()
+}
+
+fn priced_map(
+    entries: &[(&str, u64, u64)],
+) -> HashMap<String, (Option<vibe_router_core::PriceMicros>, bool)> {
+    entries
+        .iter()
+        .map(|(model, prompt, completion)| {
+            (
+                model.to_string(),
+                (
+                    Some(vibe_router_core::PriceMicros {
+                        prompt: *prompt,
+                        completion: *completion,
+                    }),
+                    false,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn ok_scripts(models: &[&str]) -> HashMap<String, Vec<Script>> {
+    models
+        .iter()
+        .map(|m| (m.to_string(), vec![Script::Json(200, ok_body(m))]))
+        .collect()
+}
+
+#[tokio::test]
+async fn sort_price_orders_by_stated_price_unknown_last() {
+    // Chain order dear -> unknown -> cheap; sort:price must
+    // try cheap first, then dear, unknown last (never $0).
+    // Failovers prove the full order, not just the head.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "dear/d".to_string(),
+            "unknown/u".to_string(),
+            "cheap/c".to_string(),
+        ],
+    );
+    let prices = priced_map(&[("dear/d", 3_000_000, 9_000_000), ("cheap/c", 1, 1)]);
+    let registry = Arc::new(MapRegistry::new(chains).with_prices(prices));
+    let mut scripts = HashMap::new();
+    scripts.insert("c".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("d".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("u".to_string(), vec![Script::Json(200, ok_body("u"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "price"})));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "unknown/u");
+    let bodies = upstream.seen_bodies.lock();
+    assert_eq!(bodies.len(), 3, "cheap, dear, then unknown");
+    drop(bodies);
+    assert_eq!(routed.fell_back_past, 2);
+}
+
+#[tokio::test]
+async fn sort_latency_stated_only_and_beats_measured_ordering() {
+    // Measured p50 says a is fastest; stated p50 says b is.
+    // Explicit sort:latency uses stated figures only and the
+    // operator measured-latency ordering must not re-sort it.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(10, 10));
+    stats.insert("b/y".to_string(), measured(900, 10));
+    let mut latencies = HashMap::new();
+    latencies.insert("a/x".to_string(), 800u64);
+    latencies.insert("b/y".to_string(), 100u64);
+    // c/z unstated: last despite no measured data either.
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_measured(stats)
+            .with_latencies(latencies),
+    );
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y", "z"]))),
+        Policy {
+            combo_latency_ordering: true,
+            ..quick_policy()
+        },
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "latency"})));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "b/y", "stated latency wins");
+}
+
+#[tokio::test]
+async fn sort_applies_within_order_rank_segment_only() {
+    // Explicit order [b] is a segment boundary sort must not
+    // defeat: dear b serves before cheap unlisted a/c, and
+    // the unlisted segment itself is price-sorted behind b.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let prices = priced_map(&[
+        ("a/x", 2_000_000, 2_000_000),
+        ("b/y", 9_000_000, 9_000_000),
+        ("c/z", 1, 1),
+    ]);
+    let registry = Arc::new(MapRegistry::new(chains).with_prices(prices));
+    let mut scripts = HashMap::new();
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"order": ["b"], "sort": "price"}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "c/z",
+        "b first (order), then cheapest unlisted"
+    );
+}
+
+#[tokio::test]
+async fn sort_does_not_defeat_capability_demotion_tier() {
+    // Cheap but stated tool-incapable stays demoted behind a
+    // dear capable candidate on a tools request: sort orders
+    // inside tiers, never across them.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["cheap/c".to_string(), "dear/d".to_string()],
+    );
+    let prices = priced_map(&[("cheap/c", 1, 1), ("dear/d", 9_000_000, 9_000_000)]);
+    let mut metadata = HashMap::new();
+    metadata.insert("cheap/c".to_string(), (Some(false), None, None));
+    metadata.insert("dear/d".to_string(), (Some(true), None, None));
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_prices(prices)
+            .with_metadata(metadata),
+    );
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["c", "d"]))),
+        quick_policy(),
+    );
+    let mut body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    });
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "price"})));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "dear/d");
+}
+
+#[tokio::test]
+async fn sort_blocks_affinity_promotion_and_keeps_pin() {
+    // Pin is dear; sort:price puts cheap first. Affinity must
+    // not promote the pin past the client's sort, and the pin
+    // reports blocked and is kept.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["dear/d".to_string(), "cheap/c".to_string()],
+    );
+    let prices = priced_map(&[("dear/d", 9_000_000, 9_000_000), ("cheap/c", 1, 1)]);
+    let registry = Arc::new(MapRegistry::new(chains).with_prices(prices));
+    let store = affinity_store_with(Some("dear/d"));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["c", "d"]))),
+        quick_policy(),
+    )
+    .with_affinity_store(store.clone());
+    let mut body = affinity_body("chain");
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "price"})));
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.candidate.model, "cheap/c", "sort beats the pin");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("dear/d"),
+        "sort-blocked pin is kept, not overwritten"
+    );
+}
+
+#[tokio::test]
+async fn require_parameters_excludes_stated_incapable_not_demotes() {
+    // Tools request: stated-incapable a is excluded outright
+    // (not last-resort demoted — b failing must not land on
+    // a), unknown-metadata c is kept and serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let mut body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    });
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"require_parameters": true})));
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.candidate.model, "c/z",
+        "unknown kept, incapable excluded"
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "a never contacted"
+    );
+    assert!(
+        outcomes(&explain.unwrap()).contains(&"skipped_require_parameters"),
+        "exclusion is explained"
+    );
+}
+
+#[tokio::test]
+async fn require_parameters_empty_remainder_is_loud_and_contacts_nobody() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(false), None, None));
+    let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+    let upstream = Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"])));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let mut body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    });
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"require_parameters": true})));
+    let err = r.route(body).await.unwrap_err();
+    let detail = format!("{err:?}");
+    assert!(detail.contains("require_parameters"), "{detail}");
+    assert!(detail.contains("tools 2"), "{detail}");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0, "no upstream call");
+
+    // require_parameters: false keeps current behaviour: the
+    // demotion safety valve serves the head when all are
+    // stated-incapable.
+    let mut body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    });
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"require_parameters": false}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "a/x");
+}
+
+#[tokio::test]
+async fn require_parameters_judges_effort_response_format_and_context() {
+    // Effort: stated subset without the requested level is
+    // excluded instead of coerced; accepts-none too.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut efforts = HashMap::new();
+    efforts.insert("a/x".to_string(), Some(vec!["low".to_string()]));
+    efforts.insert("b/y".to_string(), Some(Vec::new()));
+    efforts.insert(
+        "c/z".to_string(),
+        Some(vec!["low".to_string(), "high".to_string()]),
+    );
+    let registry = Arc::new(MapRegistry::new(chains).with_efforts(efforts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y", "z"]))),
+        quick_policy(),
+    );
+    let mut body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "high",
+    });
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"require_parameters": true})));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "c/z");
+
+    // response_format: json_object cannot be expressed toward
+    // an Anthropic-format candidate; OpenAI-format serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    formats.insert("b/y".to_string(), vibe_router_core::WireFormat::OpenAi);
+    let registry = Arc::new(MapRegistry::new(chains).with_formats(formats));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        quick_policy(),
+    );
+    let mut body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"},
+    });
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"require_parameters": true})));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "b/y");
+
+    // Context: a stated window below the estimate is excluded
+    // instead of demoted to last resort.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 10u32);
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let mut body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hello there, a longer prompt"}],
+    });
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"require_parameters": true})));
+    let _err = r.route(body).await.unwrap_err();
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1, "only b contacted");
+}
+
+#[tokio::test]
+async fn count_tokens_sort_and_require_parameters() {
+    use super::CountTokensOutcome;
+    // Head is dear OpenAI-format (estimate); cheap Anthropic
+    // counts natively. sort:price selects the cheap head.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["dear/d".to_string(), "cheap/c".to_string()],
+    );
+    let prices = priced_map(&[("dear/d", 9_000_000, 9_000_000), ("cheap/c", 1, 1)]);
+    let mut formats = HashMap::new();
+    formats.insert(
+        "cheap/c".to_string(),
+        vibe_router_core::WireFormat::Anthropic,
+    );
+    formats.insert("dear/d".to_string(), vibe_router_core::WireFormat::OpenAi);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_prices(prices)
+            .with_formats(formats),
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "c".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 42}))],
+    );
+    scripts.insert("d".to_string(), vec![Script::Json(200, ok_body("d"))]);
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hello"}],
+    });
+    let pref = vibe_router_core::ProviderPreference::parse_body_field(
+        &serde_json::json!({"provider": {"sort": "price"}}),
+    )
+    .unwrap();
+    let outcome = r
+        .count_tokens(
+            body.clone(),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            pref,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted {
+            input_tokens,
+            native,
+            candidate,
+        } => {
+            assert_eq!(candidate, "cheap/c", "sort picks the head");
+            assert!(native);
+            assert_eq!(input_tokens, 42);
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+
+    // require_parameters with tools and every candidate stated
+    // tool-incapable: loud 400, not a silent estimate.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    let registry = Arc::new(MapRegistry::new(chains).with_metadata(metadata));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x"]))),
+        quick_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+    });
+    let pref = vibe_router_core::ProviderPreference::parse_body_field(
+        &serde_json::json!({"provider": {"require_parameters": true}}),
+    )
+    .unwrap();
+    let err = r
+        .count_tokens(
+            body,
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            pref,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("require_parameters"), "{err:?}");
 }

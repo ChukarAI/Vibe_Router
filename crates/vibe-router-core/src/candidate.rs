@@ -73,6 +73,20 @@ pub struct Candidate {
     /// demotes only a stated window too small for the estimated
     /// request, never an unknown.
     pub context_length: Option<u32>,
+    /// Catalog-stated median latency in milliseconds, copied
+    /// from the declaration at resolve time. `None` = not
+    /// stated, never inferred and never merged with measured
+    /// aggregates: `provider.sort: "latency"` orders stated
+    /// figures only and places an unstated candidate last.
+    pub stated_latency_p50_ms: Option<u64>,
+    /// Stated reasoning-effort levels the concrete model
+    /// accepts (see [`crate::ModelSpec::effort_levels`]),
+    /// copied at resolve time. `None` = unknown (effort passes
+    /// through untouched); `Some(vec![])` = accepts none.
+    /// `provider.require_parameters` excludes a candidate
+    /// whose stated subset does not contain the requested
+    /// effort instead of coercing/stripping it.
+    pub effort_levels: Option<Vec<String>>,
 }
 
 impl Candidate {
@@ -91,6 +105,8 @@ impl Candidate {
             persisted_rate: None,
             subscription: false,
             context_length: None,
+            stated_latency_p50_ms: None,
+            effort_levels: None,
         }
     }
 
@@ -109,6 +125,8 @@ impl Candidate {
             persisted_rate: None,
             subscription: false,
             context_length: None,
+            stated_latency_p50_ms: None,
+            effort_levels: None,
         }
     }
 
@@ -171,6 +189,20 @@ impl Candidate {
     /// the context-eligibility demotion.
     pub fn with_context_length(mut self, context_length: Option<u32>) -> Self {
         self.context_length = context_length;
+        self
+    }
+
+    /// Attach the concrete model's catalog-stated median
+    /// latency, for `provider.sort: "latency"`.
+    pub fn with_stated_latency_p50_ms(mut self, stated_latency_p50_ms: Option<u64>) -> Self {
+        self.stated_latency_p50_ms = stated_latency_p50_ms;
+        self
+    }
+
+    /// Attach the concrete model's stated reasoning-effort
+    /// levels, for `provider.require_parameters`.
+    pub fn with_effort_levels(mut self, effort_levels: Option<Vec<String>>) -> Self {
+        self.effort_levels = effort_levels;
         self
     }
 
