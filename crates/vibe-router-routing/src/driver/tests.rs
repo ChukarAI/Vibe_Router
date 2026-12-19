@@ -42,6 +42,8 @@ pub struct MapRegistry {
     prices: HashMap<String, (Option<vibe_router_core::PriceMicros>, bool)>,
     /// Persisted operator rate per `provider/model`.
     persisted: HashMap<String, vibe_router_core::PersistedRate>,
+    /// Stated context window per `provider/model`.
+    contexts: HashMap<String, u32>,
 }
 
 impl MapRegistry {
@@ -54,6 +56,7 @@ impl MapRegistry {
             capabilities: HashMap::new(),
             prices: HashMap::new(),
             persisted: HashMap::new(),
+            contexts: HashMap::new(),
         }
     }
 
@@ -99,6 +102,11 @@ impl MapRegistry {
         self
     }
 
+    pub fn with_contexts(mut self, contexts: HashMap<String, u32>) -> Self {
+        self.contexts = contexts;
+        self
+    }
+
     fn annotate(&self, cand: Candidate) -> Candidate {
         let cand = match self.metadata.get(&cand.model) {
             Some(&(tools, vision, free)) => cand.with_stated_metadata(tools, vision, free),
@@ -112,10 +120,12 @@ impl MapRegistry {
         };
         let persisted = self.persisted.get(&cand.model).copied();
         let cand = cand.with_persisted_rate(persisted);
-        match self.capabilities.get(&cand.model) {
+        let cand = match self.capabilities.get(&cand.model) {
             Some(capabilities) => cand.with_capabilities(capabilities.clone()),
             None => cand,
-        }
+        };
+        let context = self.contexts.get(&cand.model).copied();
+        cand.with_context_length(context)
     }
 }
 
@@ -2924,6 +2934,61 @@ async fn explanation_demoted_and_budget_skipped() {
     assert_eq!(e.chain_len, 3);
     assert_eq!(e.fell_back_past, Some(2));
     assert_eq!(e.failovers, 2);
+}
+
+#[tokio::test]
+async fn context_filter_demotes_stated_too_small_only() {
+    // a/x states a tiny window; the request estimate exceeds
+    // it, so b/y (unknown window, never demoted) serves first
+    // and the trail says why.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 8u32);
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let mut scripts = HashMap::new();
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    let routed = routed.unwrap();
+    assert_eq!(routed.candidate.model, "b/y");
+    assert_eq!(outcomes(&e), ["demoted_context", "served"]);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    // All stated-too-small: original order stands (estimate
+    // alone never makes routing stricter).
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 8u32);
+    contexts.insert("b/y".to_string(), 9u32);
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream,
+        quick_policy(),
+    );
+    let (routed, _e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap().candidate.model, "a/x");
 }
 
 #[tokio::test]

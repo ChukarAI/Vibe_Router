@@ -67,6 +67,7 @@ pub enum AttemptOutcomeCode {
     BlockedCooldown,
     BlockedRateLimited,
     DemotedCapability,
+    DemotedContext,
     SkippedBudget,
     SkippedCapability,
     SkippedDataPolicy,
@@ -87,6 +88,7 @@ impl AttemptOutcomeCode {
             Self::BlockedCooldown => "blocked_cooldown",
             Self::BlockedRateLimited => "blocked_rate_limited",
             Self::DemotedCapability => "demoted_capability",
+            Self::DemotedContext => "demoted_context",
             Self::SkippedBudget => "skipped_budget",
             Self::SkippedCapability => "skipped_capability",
             Self::SkippedDataPolicy => "skipped_data_policy",
@@ -113,6 +115,7 @@ impl AttemptOutcomeCode {
             Self::NotTriedAttemptCap | Self::NotTriedDeadline => 0,
             Self::SkippedCapability
             | Self::DemotedCapability
+            | Self::DemotedContext
             | Self::SkippedBudget
             | Self::SkippedDataPolicy
             | Self::SkippedPriceCeiling => 1,
@@ -1262,6 +1265,48 @@ where
                     pre_skipped.extend(demoted.iter().map(|c| (c.index, c.model.clone())));
                 }
                 candidates = capable.into_iter().chain(demoted).collect();
+            }
+        }
+
+        // Context-eligibility demotion: a candidate whose
+        // *stated* window cannot hold the estimated request
+        // (input estimate + stated output reserve) goes behind
+        // every candidate that can, instead of burning an
+        // attempt on a near-certain context-overflow 400 while
+        // a larger window remains. Demoted, not dropped — the
+        // estimate is conservative but not exact, so stated
+        // metadata alone never makes routing stricter than it
+        // was (all-too-small keeps the original order, and an
+        // unknown window is never demoted).
+        if operation == UpstreamOperation::Chat {
+            let needed = estimated_request_tokens(&body);
+            let too_small = |c: &Candidate| {
+                c.context_length
+                    .is_some_and(|window| u64::from(window) < needed)
+            };
+            if candidates.iter().any(&too_small) {
+                let (fits, demoted): (Vec<Candidate>, Vec<Candidate>) =
+                    candidates.into_iter().partition(|c| !too_small(c));
+                if fits.is_empty() {
+                    tracing::warn!(
+                        model = %requested,
+                        needed,
+                        "every candidate's stated context is below the estimate; keeping the original list"
+                    );
+                    candidates = demoted;
+                } else {
+                    tracing::info!(
+                        model = %requested,
+                        needed,
+                        demoted = demoted.len(),
+                        "context filter demoted stated-too-small candidates to last resort"
+                    );
+                    for cand in &demoted {
+                        explain_push!(explain_entry(cand, AttemptOutcomeCode::DemotedContext));
+                    }
+                    pre_skipped.extend(demoted.iter().map(|c| (c.index, c.model.clone())));
+                    candidates = fits.into_iter().chain(demoted).collect();
+                }
             }
         }
 
@@ -2821,6 +2866,22 @@ where
 /// string form, and the object form is accepted here too).
 /// Filtering a `"none"` request would skip stated-incapable
 /// candidates for a capability the request forbids using.
+/// Conservative token estimate for context eligibility:
+/// serialized body bytes / 3 (English averages ~4 bytes/token,
+/// code/JSON less; /3 overestimates rather than under) plus
+/// the client's stated output reserve (`max_tokens` /
+/// `max_completion_tokens`, whichever is present). An
+/// estimate, never a count: it only demotes, never drops.
+fn estimated_request_tokens(body: &serde_json::Value) -> u64 {
+    let bytes = serde_json::to_string(body).map_or(0, |s| s.len()) as u64;
+    let reserve = ["max_completion_tokens", "max_tokens"]
+        .iter()
+        .filter_map(|key| body.get(key).and_then(serde_json::Value::as_u64))
+        .max()
+        .unwrap_or(0);
+    bytes / 3 + reserve
+}
+
 fn request_needs_tools(body: &serde_json::Value) -> bool {
     let choice_none = |v: Option<&serde_json::Value>| match v {
         Some(serde_json::Value::String(s)) => s == "none",

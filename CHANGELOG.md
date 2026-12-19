@@ -6,6 +6,19 @@ such change is called out below.
 
 ## Unreleased
 
+- **Context-window eligibility** (wave 42 batch A). A
+  candidate whose *stated* context window cannot hold the
+  estimated request (serialized body bytes / 3 plus the
+  client's stated `max_tokens` / `max_completion_tokens`
+  reserve) is demoted behind every candidate that can,
+  instead of burning an attempt on a near-certain
+  context-overflow 400 while a larger window remains.
+  Demoted, not dropped: the estimate is conservative but
+  not exact, an unknown window is never demoted, and when
+  every candidate is stated-too-small the original order
+  stands. The route explanation gains `demoted_context`
+  (dashboard fa/en included).
+
 - **Docs/intro accuracy pass** (wave 41 batch C). README and
   ARCHITECTURE binary/RSS figures synced to the current build
   (12,704,280 bytes = 12.70 MB / 12.12 MiB, wave 41 batch B;

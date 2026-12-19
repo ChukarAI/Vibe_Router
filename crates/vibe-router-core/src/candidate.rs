@@ -67,6 +67,12 @@ pub struct Candidate {
     /// zero, so it passes any price ceiling whatever its
     /// stated list price says. Never inferred.
     pub subscription: bool,
+    /// Stated context window in tokens of the concrete model,
+    /// copied from its declaration at resolve time. `None` =
+    /// unknown, never inferred from the id: the context filter
+    /// demotes only a stated window too small for the estimated
+    /// request, never an unknown.
+    pub context_length: Option<u32>,
 }
 
 impl Candidate {
@@ -84,6 +90,7 @@ impl Candidate {
             price_micros: None,
             persisted_rate: None,
             subscription: false,
+            context_length: None,
         }
     }
 
@@ -101,6 +108,7 @@ impl Candidate {
             price_micros: None,
             persisted_rate: None,
             subscription: false,
+            context_length: None,
         }
     }
 
@@ -145,6 +153,13 @@ impl Candidate {
     /// [`Candidate::persisted_rate`]).
     pub fn with_persisted_rate(mut self, persisted_rate: Option<PersistedRate>) -> Self {
         self.persisted_rate = persisted_rate;
+        self
+    }
+
+    /// Attach the concrete model's stated context window, for
+    /// the context-eligibility demotion.
+    pub fn with_context_length(mut self, context_length: Option<u32>) -> Self {
+        self.context_length = context_length;
         self
     }
 
