@@ -151,7 +151,7 @@ pub enum EnvCommands {
         #[command(flatten)]
         args: CommonArgs,
     },
-    /// Print a Codex config.toml snippet (blocked: Codex needs /v1/responses)
+    /// Print a Codex config.toml snippet (Responses API, /v1/responses)
     Codex {
         /// Base URL of the running Vibe Router server
         #[arg(long)]

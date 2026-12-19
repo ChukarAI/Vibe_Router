@@ -7891,10 +7891,18 @@ async fn api_connect_admin_auth_and_no_literal_keys() {
             "{tool} placeholder: {v}"
         );
     }
-    // Honesty warnings ride along: Codex blocked, Cursor cannot
-    // reach the loopback endpoint.
+    // Codex is a working Responses integration now: no blocked
+    // warning, and the snippet names the endpoint. Cursor still
+    // warns it cannot reach the loopback endpoint.
     let codex_warnings = v["tools"]["codex"]["warnings"].to_string();
-    assert!(codex_warnings.contains("BLOCKED"), "{codex_warnings}");
+    assert!(!codex_warnings.contains("BLOCKED"), "{codex_warnings}");
+    assert!(
+        v["tools"]["codex"]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/responses"),
+        "{v}"
+    );
     let cursor_warnings = v["tools"]["cursor"]["warnings"].to_string();
     assert!(cursor_warnings.contains("Cursor"), "{cursor_warnings}");
 }
@@ -7928,4 +7936,252 @@ async fn api_connect_references_api_key_env_name_only() {
     );
     assert!(!text.contains("env-secret-value"), "resolved key leaked");
     assert!(!text.contains("admin-secret-value"), "admin key leaked");
+}
+
+// ---------------------------------------------------------------- responses
+
+const RESPONSES_TOOL_BODY: &str = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"plan","tool_calls":[{"id":"call_1","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":6,"prompt_tokens_details":{"cached_tokens":3}}}"#;
+
+fn codex_request(stream: bool) -> serde_json::Value {
+    serde_json::json!({
+        "model": "good/m",
+        "instructions": "You are Codex.",
+        "input": [
+            {"type": "message", "role": "developer",
+             "content": [{"type": "input_text", "text": "dev rules"}]},
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "patch it"}]}
+        ],
+        "tools": [
+            {"type": "custom", "name": "apply_patch",
+             "description": "patch files",
+             "format": {"type": "grammar", "syntax": "lark",
+                        "definition": "start: \"*** Begin Patch\""}},
+            {"type": "function", "name": "shell",
+             "parameters": {"type": "object",
+                            "properties": {"cmd": {"type": "string"}}}}
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {"effort": "high", "summary": "auto"},
+        "include": ["reasoning.encrypted_content"],
+        "store": false,
+        "stream": stream
+    })
+}
+
+#[tokio::test]
+async fn responses_codex_shaped_non_streaming_e2e() {
+    let mut mock = MockUpstream::json(200, "OK", RESPONSES_TOOL_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .header("x-vibe-role", "code")
+        .json(&codex_request(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vibe-router-cache").unwrap(), "MISS");
+    assert_eq!(
+        resp.headers().get("x-vibe-router-provider").unwrap(),
+        "good"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["object"], "response");
+    assert!(v["id"].as_str().unwrap().starts_with("resp_"), "{v}");
+    assert_eq!(v["status"], "completed");
+    assert_eq!(v["model"], "good/m");
+    assert_eq!(v["instructions"], "You are Codex.");
+    assert_eq!(v["store"], false);
+    assert_eq!(v["output"][0]["type"], "reasoning");
+    assert_eq!(v["output"][0]["summary"][0]["text"], "plan");
+    assert_eq!(v["output"][1]["type"], "custom_tool_call");
+    assert_eq!(v["output"][1]["call_id"], "call_1");
+    assert_eq!(v["output"][1]["input"], "*** Begin Patch");
+    assert_eq!(v["usage"]["input_tokens"], 11);
+    assert_eq!(v["usage"]["input_tokens_details"]["cached_tokens"], 3);
+    assert_eq!(v["usage"]["total_tokens"], 17);
+    // The upstream saw the canonical chat shape: system from
+    // instructions, nested tools, no _vibe_* extensions, no
+    // Responses-only fields.
+    let sent = mock.request_text(0).await;
+    assert!(sent.contains("\"role\":\"system\""), "{sent}");
+    assert!(sent.contains("You are Codex."), "{sent}");
+    assert!(sent.contains("\"reasoning_effort\":\"high\""), "{sent}");
+    assert!(!sent.contains("_vibe_"), "{sent}");
+    assert!(!sent.contains("previous_response_id"), "{sent}");
+    assert!(!sent.contains("\"instructions\""), "{sent}");
+}
+
+#[tokio::test]
+async fn responses_codex_shaped_streaming_e2e() {
+    let chunks = vec![
+        r#"data: {"id":"s1","choices":[{"delta":{"role":"assistant","reasoning_content":"plan"},"finish_reason":null}]}"#.to_string() + "\n\n",
+        r#"data: {"id":"s1","choices":[{"delta":{"content":"Patching"},"finish_reason":null}]}"#.to_string() + "\n\n",
+        r#"data: {"id":"s1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"apply_patch","arguments":""}}]},"finish_reason":null}]}"#.to_string() + "\n\n",
+        r#"data: {"id":"s1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"input\":\"*** Begin Patch\"}"}}]},"finish_reason":"tool_calls"}]}"#.to_string() + "\n\n",
+        r#"data: {"id":"s1","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}"#.to_string() + "\n\n",
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let mock = MockUpstream::sse(chunks).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&codex_request(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-router-provider").unwrap(),
+        "good"
+    );
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains("[DONE]"), "no [DONE] on responses: {text}");
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).expect("event json"))
+        .collect();
+    let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types.first().copied(),
+        Some("response.created"),
+        "{types:?}"
+    );
+    assert_eq!(types.get(1).copied(), Some("response.in_progress"));
+    assert_eq!(types.last().copied(), Some("response.completed"));
+    assert!(
+        types.contains(&"response.reasoning_summary_text.delta"),
+        "{types:?}"
+    );
+    assert!(types.contains(&"response.output_text.delta"), "{types:?}");
+    assert!(
+        types.contains(&"response.custom_tool_call_input.delta"),
+        "{types:?}"
+    );
+    assert!(
+        types.contains(&"response.custom_tool_call_input.done"),
+        "{types:?}"
+    );
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence_number"], i, "{event}");
+    }
+    let completed = events.last().unwrap();
+    assert_eq!(completed["response"]["usage"]["input_tokens"], 9);
+    assert_eq!(
+        completed["response"]["output"][2]["type"],
+        "custom_tool_call"
+    );
+    assert_eq!(
+        completed["response"]["output"][2]["input"],
+        "*** Begin Patch"
+    );
+}
+
+#[tokio::test]
+async fn responses_non_streaming_cache_hit_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m", "instructions": "sys", "input": "hi"
+    });
+    let r1 = c
+        .post(format!("{base}/v1/responses"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.headers().get("x-vr-cache").unwrap(), "MISS");
+    let v1: serde_json::Value = r1.json().await.unwrap();
+    assert_eq!(v1["output"][0]["content"][0]["text"], "hello");
+
+    let r2 = c
+        .post(format!("{base}/v1/responses"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    assert_eq!(r2.headers().get("x-vr-cache").unwrap(), "HIT");
+    let v2: serde_json::Value = r2.json().await.unwrap();
+    assert_eq!(v2["output"][0]["content"][0]["text"], "hello");
+    assert_eq!(v2["usage"]["input_tokens"], 7);
+    assert_eq!(mock.request_count(), 1, "second answer came from cache");
+}
+
+#[tokio::test]
+async fn responses_auth_rejects_and_method_shapes_e2e() {
+    // 401 without the inference key.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-secret".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({"model": "good/m", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(mock.request_count(), 0);
+
+    // Open server: loud 400s with param, upstream untouched.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m", "input": "hi",
+            "previous_response_id": "resp_123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["param"], "previous_response_id", "{v}");
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m", "input": "hi",
+            "tools": [{"type": "web_search"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["param"], "tools[0].type", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("web_search"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), 0, "rejects never reach upstream");
+
+    // Wrong method on the known path: 405 in the OpenAI envelope.
+    let resp = c.get(format!("{base}/v1/responses")).send().await.unwrap();
+    assert_eq!(resp.status(), 405);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "method_not_allowed", "{v}");
+
+    // Unknown paths under the surface: 404 envelope, both methods.
+    let resp = c
+        .post(format!("{base}/v1/responses/nope"))
+        .json(&serde_json::json!({"model": "good/m", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let resp = c.get(format!("{base}/v1/nope")).send().await.unwrap();
+    assert_eq!(resp.status(), 404);
 }

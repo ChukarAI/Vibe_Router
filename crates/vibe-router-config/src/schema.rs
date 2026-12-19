@@ -1404,7 +1404,8 @@ pub struct ServerConfig {
     #[serde(default = "default_body_read_timeout_ms")]
     pub body_read_timeout_ms: u64,
     /// Global cap on concurrently served inference requests
-    /// (`POST /v1/chat/completions` + `POST /v1/messages`).
+    /// (`POST /v1/chat/completions` + `POST /v1/messages` +
+    /// `POST /v1/responses`).
     /// Per-request resources are bounded (32 MiB body, body-read
     /// deadline) but the concurrent count was not: measured
     /// ~84 KB RSS + 2 FDs per sleeping request and ~5.9 MB per

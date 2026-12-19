@@ -444,7 +444,7 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
 /// stream relay/outcome task for streaming, dropped at return
 /// otherwise (cache hits included), and dropped with the
 /// handler task on client disconnect, releasing count and
-/// byte charge together. Only the two inference routes take a
+/// byte charge together. Only the three inference routes take a
 /// permit; dashboard, models, and admin routes are exempt.
 pub struct InferencePermit(pub ConcurrencyPermit);
 
@@ -617,7 +617,7 @@ fn resolve_caveman(
 }
 
 /// Apply the Caveman directive for `level` to a canonical body.
-/// Called before the cache key on both surfaces, so caveman and
+/// Called before the cache key on every surface, so caveman and
 /// non-caveman answers never share a cache entry. Logs the level
 /// only — never the directive text.
 fn apply_caveman_level(
@@ -633,7 +633,7 @@ fn apply_caveman_level(
 }
 
 /// Transparency headers for an applied Caveman level, on success,
-/// stream, and cache-hit responses of both surfaces (with the
+/// stream, and cache-hit responses of every surface (with the
 /// short `x-vr-` alias, like the other telemetry headers). Absent
 /// when Caveman did not apply.
 fn attach_caveman_headers(resp: &mut Response, level: Option<vibe_router_config::CavemanLevel>) {
@@ -745,6 +745,121 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Local shape check for a Responses body: the known fields the
+/// translator interprets, when present. The translator rejects
+/// wrong-typed values with a `param` too; this pre-check keeps the
+/// handler's contract identical to the other surfaces (shape
+/// first, translation second) and catches the fields whose
+/// wrong type would otherwise be read as absent. Unknown
+/// top-level fields stay allowed (forward compatibility).
+/// Returns `(message, param)`.
+fn validate_responses_shape(body: &Value) -> Option<(String, &'static str)> {
+    if !body.is_object() {
+        return Some(("request body must be a JSON object".into(), ""));
+    }
+    if body
+        .get("stream")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Some(("`stream` must be a boolean".into(), "stream"));
+    }
+    if body
+        .get("instructions")
+        .is_some_and(|v| !v.is_string() && !v.is_null())
+    {
+        return Some(("`instructions` must be a string".into(), "instructions"));
+    }
+    if let Some(input) = body.get("input").filter(|v| !v.is_null()) {
+        if !input.is_string() && !input.is_array() {
+            return Some((
+                "`input` must be a string or an array of items".into(),
+                "input",
+            ));
+        }
+        if let Some(items) = input.as_array() {
+            if let Some(i) = items.iter().position(|item| !item.is_object()) {
+                return Some((format!("`input[{i}]` must be an object"), "input"));
+            }
+        }
+    }
+    if body
+        .get("tools")
+        .is_some_and(|v| !v.is_array() && !v.is_null())
+    {
+        return Some(("`tools` must be an array".into(), "tools"));
+    }
+    if body
+        .get("parallel_tool_calls")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Some((
+            "`parallel_tool_calls` must be a boolean".into(),
+            "parallel_tool_calls",
+        ));
+    }
+    if let Some(max) = body.get("max_output_tokens").filter(|v| !v.is_null()) {
+        if max.as_u64().is_none_or(|n| n == 0) {
+            return Some((
+                "`max_output_tokens` must be a positive integer".into(),
+                "max_output_tokens",
+            ));
+        }
+    }
+    for field in ["temperature", "top_p"] {
+        if body
+            .get(field)
+            .is_some_and(|v| !v.is_number() && !v.is_null())
+        {
+            return Some((format!("`{field}` must be a number"), field));
+        }
+    }
+    if body
+        .get("store")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Some(("`store` must be a boolean".into(), "store"));
+    }
+    if body
+        .get("background")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Some(("`background` must be a boolean".into(), "background"));
+    }
+    if let Some(include) = body.get("include").filter(|v| !v.is_null()) {
+        let valid = include
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string));
+        if !valid {
+            return Some(("`include` must be an array of strings".into(), "include"));
+        }
+    }
+    for field in ["reasoning", "text", "metadata"] {
+        if body
+            .get(field)
+            .is_some_and(|v| !v.is_object() && !v.is_null())
+        {
+            return Some((format!("`{field}` must be an object"), field));
+        }
+    }
+    None
+}
+
+/// OpenAI-shaped 400 for a rejected Responses request, carrying
+/// the translator's `param`/`code` (the fields Responses clients
+/// branch on) instead of the generic envelope's null param.
+fn responses_error(err: &vibe_router_translate::ResponsesError) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": {
+            "message": err.message,
+            "type": "invalid_request_error",
+            "code": err.code,
+            "param": err.param
+        }})),
+    )
+        .into_response()
 }
 
 /// `POST /v1/chat/completions` — the entire product, one endpoint.
@@ -1556,6 +1671,334 @@ pub async fn anthropic_messages(
     }
 }
 
+/// `POST /v1/responses` — the OpenAI Responses surface (Codex).
+/// Mirrors [`anthropic_messages`]: translate to the canonical
+/// chat shape at ingress, route, translate back. The echo context
+/// stays server-side; the canonical body carries no extensions.
+/// Non-streaming answers cache on the canonical key (shared with
+/// the chat surface — same canonical request, same answer);
+/// streaming responses are not cached on this surface in v1.
+pub async fn responses(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    OpenAiJson(body): OpenAiJson,
+) -> Response {
+    let started = Instant::now();
+
+    // Auth already ran in the InferenceAuth extractor, before the
+    // body was read. Supports Bearer and X-API-Key.
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if requested_model.trim().is_empty() {
+        return responses_error(&vibe_router_translate::ResponsesError {
+            message: "`model` is required and must be a string".into(),
+            param: Some("model".into()),
+            code: Some("invalid_request".into()),
+        });
+    }
+    if requested_model.len() > MAX_MODEL_NAME_BYTES {
+        return responses_error(&vibe_router_translate::ResponsesError {
+            message: format!("`model` exceeds {MAX_MODEL_NAME_BYTES} bytes"),
+            param: Some("model".into()),
+            code: Some("invalid_request".into()),
+        });
+    }
+    let role = match capped_role(&headers) {
+        Ok(role) => role,
+        Err(()) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                &format!("`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"),
+            );
+        }
+    };
+    if let Some((message, param)) = validate_responses_shape(&body) {
+        return responses_error(&vibe_router_translate::ResponsesError {
+            message,
+            param: (!param.is_empty()).then(|| param.to_string()),
+            code: Some("invalid_request".into()),
+        });
+    }
+    let caveman = match resolve_caveman(&state, &headers) {
+        Ok(level) => level,
+        Err(()) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "`x-vibe-caveman` header must be one of off|light|medium|full",
+            );
+        }
+    };
+
+    let (openai_body, ctx) = match vibe_router_translate::responses_to_openai_request(&body) {
+        Ok(pair) => pair,
+        Err(e) => return responses_error(&e),
+    };
+
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    // The Responses-shaped original has been translated and its
+    // last field read; free it now instead of holding a second
+    // full Value tree through routing.
+    drop(body);
+
+    let router = state.router();
+    let effective_model = state.registry.resolve_alias(&requested_model);
+    let mut routed_body = openai_body;
+    // Caveman injection on the canonical body, before the cache
+    // key below, as on the other surfaces.
+    apply_caveman_level(&state, &mut routed_body, caveman);
+    if effective_model != requested_model {
+        routed_body["model"] = Value::String(effective_model.clone());
+    }
+    // Judge retry (rotate) vs cache bypass: separate signals,
+    // as on the OpenAI route.
+    let retry_ordinal = retry_ordinal(&headers);
+    let bypass_cache = retry_ordinal.is_some() || cache_bypass_requested(&headers);
+
+    // `_vibe_retry` is a router-internal marker set only from
+    // the retry headers (the translated body never carries one).
+    if let Some(ordinal) = retry_ordinal {
+        routed_body["_vibe_retry"] = Value::from(ordinal);
+    } else if let Some(obj) = routed_body.as_object_mut() {
+        obj.remove("_vibe_retry");
+    }
+
+    let cache_generation = state.cache.generation();
+    // Non-stream cache only: a Responses stream is not replayed
+    // from the stream cache in v1 (the canonical recording is
+    // chat-shaped; replaying it through the translator is future
+    // work, and a wrong replay is worse than a miss).
+    let cache_key = if !streaming && state.cache_enabled() && !bypass_cache {
+        request_cache_key(
+            &state,
+            router.combo_latency_ordering(),
+            &effective_model,
+            &requested_model,
+            &routed_body,
+        )
+    } else {
+        None
+    };
+
+    if let Some(key) = &cache_key {
+        if let Some(hit) = state.cache.get(key) {
+            tracing::info!(model = %requested_model, "Responses cache HIT");
+            record_cache_hit(&state, &requested_model, false, hit.usage, role.clone());
+            // Cached bodies are stored serialized; parse for translation.
+            let hit_body: serde_json::Value =
+                serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
+            let responses_resp =
+                vibe_router_translate::openai_to_responses_response(&hit_body, &ctx);
+            let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
+            attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_caveman_headers(&mut resp, caveman);
+            return resp;
+        }
+    }
+
+    // Same disconnect accounting as the other surfaces: armed
+    // after the cache lookup, disarmed on every terminal exit,
+    // handed to the early-commit race's own guard in between.
+    let mut disconnect_guard = HandlerDisconnectGuard::armed(DisconnectBooking {
+        state: state.clone(),
+        requested_model: requested_model.clone(),
+        role: role.clone(),
+        started,
+        streamed: streaming,
+    });
+    // Refresh the cached daily-spend total (throttled) so the
+    // budget gate answers from current recorded spend.
+    state.refresh_budget().await;
+    let routed = if streaming {
+        match state.stream_early_commit() {
+            Some(grace) => {
+                disconnect_guard.disarm();
+                match race_route(
+                    router,
+                    routed_body,
+                    grace,
+                    DisconnectBooking {
+                        state: state.clone(),
+                        requested_model: requested_model.clone(),
+                        role: role.clone(),
+                        started,
+                        streamed: true,
+                    },
+                )
+                .await
+                {
+                    Ok(routed) => {
+                        disconnect_guard.rearm(DisconnectBooking {
+                            state: state.clone(),
+                            requested_model: requested_model.clone(),
+                            role: role.clone(),
+                            started,
+                            streamed: true,
+                        });
+                        routed
+                    }
+                    Err(task) => {
+                        return responses_committed_stream(
+                            state,
+                            task,
+                            requested_model,
+                            ctx,
+                            role,
+                            started,
+                            permit,
+                            caveman,
+                        )
+                    }
+                }
+            }
+            None => router.route(routed_body).await,
+        }
+    } else {
+        router.route(routed_body).await
+    };
+
+    match routed {
+        Ok(routed) => {
+            let candidate = routed.candidate;
+            let provider = routed.provider;
+
+            match routed.response {
+                UpstreamResponse::Json {
+                    body: openai_resp_body,
+                    ..
+                } => {
+                    let mut final_openai = openai_resp_body;
+                    if final_openai.is_object() {
+                        final_openai["model"] = Value::String(requested_model.clone());
+                    }
+                    let usage = routed
+                        .usage
+                        .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
+                    // Fallback-served answers are not cached (see
+                    // the OpenAI path).
+                    if routed.fell_back_past == 0 {
+                        if let Some(key) = &cache_key {
+                            state.cache.put_if_generation(
+                                cache_generation,
+                                key.clone(),
+                                final_openai.clone(),
+                                Some(usage),
+                            );
+                        }
+                    }
+                    let rec = record_for(
+                        &requested_model,
+                        &candidate,
+                        &provider,
+                        StatusCode::OK.as_u16(),
+                        false,
+                        &usage,
+                        started,
+                        routed.fell_back_past as u32,
+                        role,
+                    );
+                    let cost = state.record_usage(rec).await;
+                    // Terminal row booked (see the OpenAI path).
+                    disconnect_guard.disarm();
+                    state
+                        .health
+                        .record_provider_latency(&provider, started.elapsed().as_millis() as u64);
+
+                    let responses_resp =
+                        vibe_router_translate::openai_to_responses_response(&final_openai, &ctx);
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
+                    attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
+                    attach_caveman_headers(&mut resp, caveman);
+                    resp
+                }
+                UpstreamResponse::Stream { events, .. } => {
+                    let combo = candidate.combo.clone();
+                    let served_model = candidate.model.clone();
+                    let provider_echo = provider.clone();
+                    let state2 = state.clone();
+                    let started2 = started;
+                    let failovers = routed.fell_back_past as u32;
+                    let request_model = requested_model.clone();
+                    let role_clone = role.clone();
+
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                    tokio::spawn(async move {
+                        // Hold the concurrency slot until the
+                        // stream task finishes (stream end).
+                        let _permit = permit;
+                        let (completed, client_disconnected, final_usage) =
+                            responses_stream_task(events, ctx, tx, sse::HEARTBEAT_INTERVAL).await;
+                        let mut cand_rec = Candidate::direct(&served_model);
+                        cand_rec.combo = combo;
+                        let mut rec = record_for(
+                            &request_model,
+                            &cand_rec,
+                            &provider_echo,
+                            stream_status(completed, client_disconnected),
+                            true,
+                            &final_usage,
+                            started2,
+                            failovers,
+                            role_clone,
+                        );
+                        if client_disconnected && !completed {
+                            rec.error_code = Some("client_disconnected".to_string());
+                        }
+                        let _ = state2.record_usage(rec).await;
+                        state2.health.record_provider_latency(
+                            &provider_echo,
+                            started2.elapsed().as_millis() as u64,
+                        );
+                    });
+                    // The stream task owns the terminal booking.
+                    disconnect_guard.disarm();
+
+                    let stream = tokio_stream_from_receiver(rx);
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let mut resp = Response::new(Body::from_stream(stream));
+                    attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
+                    attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
+                    attach_caveman_headers(&mut resp, caveman);
+                    resp
+                }
+                UpstreamResponse::Transport(e) => {
+                    disconnect_guard.disarm();
+                    error_response(&RouterError::Internal(format!(
+                        "upstream transport error: {}",
+                        e.message
+                    )))
+                }
+            }
+        }
+        Err(err) => {
+            // Record identically to the OpenAI error path: a routed
+            // failure is a usage row (status, requested model, zero
+            // usage, role) on every surface, or dashboards and
+            // aggregates silently undercount Responses traffic.
+            let mut rec = record_for(
+                &requested_model,
+                &Candidate::direct(&requested_model),
+                "",
+                err.status(),
+                streaming,
+                &vibe_router_core::Usage::default(),
+                started,
+                0,
+                role,
+            );
+            rec.error_code = Some(err.code().to_string());
+            state.record_usage_deferred(rec);
+            disconnect_guard.disarm();
+            error_response(&err)
+        }
+    }
+}
+
 // ------------------------------------------------- early commit (opt-in)
 
 type RouteTask =
@@ -2131,6 +2574,156 @@ fn anthropic_committed_stream(
     resp
 }
 
+/// `200` SSE response for an early-committed Responses stream:
+/// same contract as [`anthropic_committed_stream`], with the
+/// terminal failure as an `error` event followed by
+/// `response.failed`. No stream cache on this surface in v1.
+#[allow(clippy::too_many_arguments)]
+fn responses_committed_stream(
+    state: Arc<AppState>,
+    mut task: RouteTask,
+    requested_model: String,
+    ctx: vibe_router_translate::ResponsesContext,
+    role: Option<String>,
+    started: Instant,
+    permit: ConcurrencyPermit,
+    caveman: Option<vibe_router_config::CavemanLevel>,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    tokio::spawn(async move {
+        // The slot is held across committed silence and the
+        // relay, until the stream ends (or the client leaves).
+        let _permit = permit;
+        let routed = match wait_committed(&mut task, &tx).await {
+            CommittedWait::Disconnected => {
+                record_committed_disconnect(&state, &requested_model, role, started, true);
+                return;
+            }
+            CommittedWait::Routed(routed) => routed,
+        };
+        match routed {
+            Err(err) => {
+                let mut stream_state = vibe_router_translate::ResponsesStreamState::new(ctx);
+                for ev in vibe_router_translate::responses_stream_error_events_typed(
+                    &mut stream_state,
+                    &err.message(),
+                    err.code(),
+                ) {
+                    if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                record_committed_error(&state, &requested_model, role, started, &err).await;
+            }
+            Ok(routed) => {
+                let candidate = routed.candidate;
+                let provider = routed.provider;
+                let failovers = routed.fell_back_past as u32;
+                match routed.response {
+                    UpstreamResponse::Stream { events, .. } => {
+                        let combo = candidate.combo.clone();
+                        let served_model = candidate.model.clone();
+                        let (completed, client_disconnected, final_usage) =
+                            responses_stream_task(events, ctx, tx, sse::HEARTBEAT_INTERVAL).await;
+                        let mut cand_rec = Candidate::direct(&served_model);
+                        cand_rec.combo = combo;
+                        let mut rec = record_for(
+                            &requested_model,
+                            &cand_rec,
+                            &provider,
+                            stream_status(completed, client_disconnected),
+                            true,
+                            &final_usage,
+                            started,
+                            failovers,
+                            role,
+                        );
+                        if client_disconnected && !completed {
+                            rec.error_code = Some("client_disconnected".to_string());
+                        }
+                        let _ = state.record_usage(rec).await;
+                        state.health.record_provider_latency(
+                            &provider,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                    UpstreamResponse::Json { body, .. } => {
+                        // Defensive JSON-after-commit, Responses
+                        // shape: synthesize the event sequence
+                        // from the complete response.
+                        let mut final_openai = body;
+                        if final_openai.is_object() {
+                            final_openai["model"] = Value::String(requested_model.clone());
+                        }
+                        let usage = routed
+                            .usage
+                            .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
+                        let responses_resp = vibe_router_translate::openai_to_responses_response(
+                            &final_openai,
+                            &ctx,
+                        );
+                        for ev in vibe_router_translate::responses_response_to_stream_events(
+                            &responses_resp,
+                        ) {
+                            if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let rec = record_for(
+                            &requested_model,
+                            &candidate,
+                            &provider,
+                            StatusCode::OK.as_u16(),
+                            true,
+                            &usage,
+                            started,
+                            failovers,
+                            role,
+                        );
+                        let _ = state.record_usage(rec).await;
+                        state.health.record_provider_latency(
+                            &provider,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
+                    UpstreamResponse::Transport(e) => {
+                        let err = RouterError::Internal(format!(
+                            "upstream transport error: {}",
+                            e.message
+                        ));
+                        let mut stream_state =
+                            vibe_router_translate::ResponsesStreamState::new(ctx);
+                        for ev in vibe_router_translate::responses_stream_error_events_typed(
+                            &mut stream_state,
+                            &err.message(),
+                            err.code(),
+                        ) {
+                            if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        record_committed_error(&state, &requested_model, role, started, &err).await;
+                    }
+                }
+            }
+        }
+    });
+    let stream = tokio_stream_from_receiver(rx);
+    let mut resp = Response::new(Body::from_stream(stream));
+    attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
+    attach_caveman_headers(&mut resp, caveman);
+    resp
+}
+
 /// The presented API key, from `Authorization: Bearer …` or `X-API-Key`.
 fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
@@ -2164,7 +2757,8 @@ pub(crate) fn check_auth(
 /// same handler under `/api/assignment`) accept either an inference
 /// key or a configured admin key: the dashboard holds only the admin
 /// key, and listing models/assignments spends no inference quota.
-/// Inference endpoints (`/v1/chat/completions`, `/v1/messages`) keep
+/// Inference endpoints (`/v1/chat/completions`, `/v1/messages`,
+/// `/v1/responses`) keep
 /// requiring an inference key — an admin key alone cannot spend.
 pub(crate) fn check_auth_readonly(
     state: &Arc<AppState>,
@@ -2506,6 +3100,152 @@ pub(crate) async fn anthropic_stream_task(
             vibe_router_translate::anthropic_stream_finish_events(&mut stream_state)
         } else {
             vibe_router_translate::anthropic_stream_error_events(
+                &mut stream_state,
+                "upstream stream ended without any content",
+            )
+        };
+        for ev in terminal_evs {
+            if sse::send_frame(&tx, ev.into_bytes(), deadline)
+                .await
+                .is_err()
+            {
+                client_disconnected = true;
+                break;
+            }
+        }
+    }
+    (completed, client_disconnected, acc.finish())
+}
+
+/// Drive one Responses streaming response: translate upstream
+/// OpenAI chunks to Responses SSE events into `tx`, with the same
+/// reset-on-send keep-alive heartbeat as the Anthropic relay. The
+/// usable-payload gate keeps `response.created` /
+/// `response.in_progress` lazy: envelope-only chunks are withheld
+/// until real content flows, so a shapeless stream ends in error
+/// events and a 502 row, never a clean empty response. Returns
+/// `(completed, client_disconnected, usage)` like
+/// [`anthropic_stream_task`].
+pub(crate) async fn responses_stream_task(
+    mut events: tokio::sync::mpsc::Receiver<vibe_router_core::StreamEvent>,
+    ctx: vibe_router_translate::ResponsesContext,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    heartbeat: std::time::Duration,
+) -> (bool, bool, vibe_router_core::Usage) {
+    let mut stream_state = vibe_router_translate::ResponsesStreamState::new(ctx);
+    let mut acc = vibe_router_translate::UsageAccumulator::new();
+    let mut completed = false;
+    let mut client_disconnected = false;
+    let mut saw_usable = false;
+    let deadline = sse::send_deadline(heartbeat);
+    let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // interval's first tick is immediate; consume it
+    'stream: loop {
+        let event = tokio::select! {
+            event = events.recv() => match event {
+                Some(event) => event,
+                None => break 'stream,
+            },
+            _ = ticker.tick() => {
+                if sse::send_frame(&tx, sse::KEEPALIVE_FRAME.to_vec(), deadline)
+                    .await
+                    .is_err()
+                {
+                    client_disconnected = true;
+                    break 'stream;
+                }
+                ticker.reset();
+                continue 'stream;
+            }
+        };
+        match event {
+            vibe_router_core::StreamEvent::Chunk(chunk_data) => {
+                acc.observe(&chunk_data);
+                // Usable-payload gate, as on the Anthropic relay:
+                // error payloads always pass (they terminate the
+                // response as failed); the first usable chunk opens
+                // the response.
+                let parsed = serde_json::from_str::<Value>(&chunk_data).ok();
+                let is_error = parsed
+                    .as_ref()
+                    .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()));
+                if !is_error
+                    && parsed
+                        .as_ref()
+                        .is_some_and(vibe_router_core::openai_body_usable)
+                {
+                    saw_usable = true;
+                }
+                if !saw_usable && !is_error {
+                    ticker.reset();
+                    continue 'stream;
+                }
+                let responses_events = vibe_router_translate::openai_chunk_to_responses_events(
+                    &chunk_data,
+                    &mut stream_state,
+                );
+                for ev in responses_events {
+                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
+                        .await
+                        .is_err()
+                    {
+                        client_disconnected = true;
+                        break 'stream;
+                    }
+                }
+                ticker.reset();
+            }
+            vibe_router_core::StreamEvent::Done => {
+                let done_evs = if saw_usable || stream_state.errored {
+                    vibe_router_translate::openai_chunk_to_responses_events(
+                        "[DONE]",
+                        &mut stream_state,
+                    )
+                } else {
+                    vibe_router_translate::responses_stream_error_events(
+                        &mut stream_state,
+                        "upstream stream ended without any content",
+                    )
+                };
+                for ev in done_evs {
+                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
+                        .await
+                        .is_err()
+                    {
+                        client_disconnected = true;
+                        break 'stream;
+                    }
+                }
+                completed = saw_usable && !stream_state.errored;
+                break;
+            }
+            vibe_router_core::StreamEvent::Error(err) => {
+                tracing::warn!("responses stream error: {err}");
+                for ev in
+                    vibe_router_translate::responses_stream_error_events(&mut stream_state, &err)
+                {
+                    if sse::send_frame(&tx, ev.into_bytes(), deadline)
+                        .await
+                        .is_err()
+                    {
+                        client_disconnected = true;
+                        break 'stream;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // A stream that ended without [DONE] still owes the client
+    // its terminal event. No-op when Done/Error already
+    // terminated it; `completed` is untouched — an unterminated
+    // stream still records 502 (or 499 on client disconnect).
+    if !stream_state.finished {
+        let terminal_evs = if saw_usable || stream_state.errored {
+            vibe_router_translate::responses_stream_finish_events(&mut stream_state)
+        } else {
+            vibe_router_translate::responses_stream_error_events(
                 &mut stream_state,
                 "upstream stream ended without any content",
             )
@@ -5328,6 +6068,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/responses", post(responses))
         .route("/v1/models", get(models))
         .route("/v1/assignment", get(get_assignment))
         .nest("/api", api)

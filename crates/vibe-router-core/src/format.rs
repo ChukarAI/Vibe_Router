@@ -13,8 +13,12 @@ pub enum WireFormat {
     /// Anthropic Messages (`/v1/messages`). The transport translates OpenAI-shaped
     /// core traffic to/from this format for native Anthropic upstreams.
     Anthropic,
+    // No OpenAiResponses variant: `/v1/responses` is a client
+    // surface only — requests translate into the canonical
+    // OpenAI-chat shape at ingress (see vibe-router-translate's
+    // `responses` module) and no upstream speaks it, so it never
+    // reaches the transport as a wire format.
     // Reserved, deliberately unimplemented:
-    //   OpenAiResponses,    // /v1/responses
     //   Gemini,             // /v1beta/models/*:generateContent
 }
 

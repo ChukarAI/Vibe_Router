@@ -1,9 +1,12 @@
 //! Wire-format translation through a canonical representation.
 //!
 //! The routing core carries an OpenAI-shaped body. Anthropic clients
-//! (`/v1/messages`) are translated into that shape on the way in and
-//! back on the way out; Anthropic-shaped upstreams get the reverse
-//! conversion at the transport. The genuinely load-bearing pieces are
+//! (`/v1/messages`) and OpenAI Responses clients (`/v1/responses`)
+//! are translated into that shape on the way in and back on the way
+//! out; Anthropic-shaped upstreams get the reverse conversion at
+//! the transport. The Responses surface keeps its echo state
+//! server-side (`ResponsesContext`) and writes no `_vibe_*`
+//! extensions at all. The genuinely load-bearing pieces are
 //! the two Anthropic converters and the SSE machinery: an incremental
 //! decoder (bytes → events) and a frame writer (events → SSE bytes)
 //! with usage capture, both pure functions with no I/O so they test in
@@ -63,6 +66,7 @@ pub mod caveman;
 mod chat;
 mod common;
 pub mod effort;
+pub mod responses;
 mod sse;
 
 pub use anthropic::{
@@ -79,4 +83,10 @@ pub use chat::{
     strip_canonical_extensions, translate_request, translator_for, Translator, OPENAI_IDENTITY,
 };
 pub use effort::{clamp_reasoning_effort, coerce_reasoning_effort};
+pub use responses::{
+    openai_chunk_to_responses_events, openai_to_responses_response,
+    responses_response_to_stream_events, responses_stream_error_events,
+    responses_stream_error_events_typed, responses_stream_finish_events,
+    responses_to_openai_request, ResponsesContext, ResponsesError, ResponsesStreamState,
+};
 pub use sse::{encode_frame, SseDecoder, SseEvent, SseFailure, UsageAccumulator, DONE_TOKEN};

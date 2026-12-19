@@ -218,3 +218,40 @@ pub(crate) fn server_tool_placeholder(block: &Value) -> String {
         }
     }
 }
+
+/// One SSE frame: `event: <name>` + `data: <json>`.
+pub(crate) fn frame(event: &str, data: Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+/// Merge a tool-call id fragment into the accumulated value.
+/// Providers send identity three ways: complete once, as append
+/// fragments (`call_` + `1`), or cumulative (`call_` + `call_1`).
+/// A repeat of the accumulated value is a re-send, not a fragment.
+pub(crate) fn merge_identity_fragment(accumulated: &str, fragment: &str) -> String {
+    if fragment.is_empty() || fragment == accumulated {
+        return accumulated.to_string();
+    }
+    if accumulated.is_empty() {
+        return fragment.to_string();
+    }
+    if fragment.starts_with(accumulated) {
+        return fragment.to_string();
+    }
+    if accumulated.starts_with(fragment) {
+        return accumulated.to_string();
+    }
+    format!("{accumulated}{fragment}")
+}
+
+/// Merge a tool *name* fragment. Like ids, except a repeated
+/// fragment with no id beside it is an append fragment, not a
+/// re-send: `a` + `a` is the name `aa` arriving in two pieces. A
+/// repeat that arrives with the call's id is the provider
+/// re-stating the whole identity, and collapses.
+pub(crate) fn merge_name_fragment(accumulated: &str, fragment: &str, id_resent: bool) -> String {
+    if !fragment.is_empty() && fragment == accumulated && !id_resent {
+        return format!("{accumulated}{fragment}");
+    }
+    merge_identity_fragment(accumulated, fragment)
+}

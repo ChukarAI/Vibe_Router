@@ -331,26 +331,16 @@ pub fn render_connect_snippet(
                 .to_string(),
         });
     }
-    match tool {
-        ConnectTool::Codex => warnings.push(
-            "BLOCKED: Codex speaks the OpenAI Responses API (/v1/responses), which \
-             Vibe Router does not expose yet — this config will NOT work until \
-             that endpoint exists. It is shown so the shape is ready, not as a \
-             working integration."
-                .to_string(),
-        ),
-        ConnectTool::Cursor => {
-            if let Some(reason) = cursor_endpoint_problem(root) {
-                warnings.push(format!(
-                    "Cursor sends custom-endpoint requests through Cursor's own \
-                     servers, so it cannot reach {reason}: it needs a publicly \
-                     reachable HTTPS endpoint. A loopback/LAN/plain-HTTP Router \
-                     will not work from Cursor — expose the Router over public \
-                     HTTPS (with a real API key) first."
-                ));
-            }
+    if tool == ConnectTool::Cursor {
+        if let Some(reason) = cursor_endpoint_problem(root) {
+            warnings.push(format!(
+                "Cursor sends custom-endpoint requests through Cursor's own \
+                 servers, so it cannot reach {reason}: it needs a publicly \
+                 reachable HTTPS endpoint. A loopback/LAN/plain-HTTP Router \
+                 will not work from Cursor — expose the Router over public \
+                 HTTPS (with a real API key) first."
+            ));
         }
-        _ => {}
     }
 
     let v1 = format!("{root}/v1");
@@ -480,14 +470,15 @@ fn render_claude_code(root: &str, key: &KeyRef, model: Option<&str>) -> String {
     out
 }
 
-/// Codex `config.toml` provider block. Rendered for shape only:
-/// the blocked warning (added by the caller) states plainly that
-/// Codex needs `/v1/responses`, which the Router does not expose.
+/// Codex `config.toml` provider block. Codex speaks the OpenAI
+/// Responses API; the Router serves it at `/v1/responses`
+/// (`wire_api = "responses"`), translating to the canonical chat
+/// shape internally.
 fn render_codex(v1: &str, key: &KeyRef, model: Option<&str>) -> String {
     let mut out = String::new();
-    out.push_str("# ~/.codex/config.toml — NOT WORKING YET (see WARNING above):\n");
-    out.push_str("# Codex requires the Responses API; Vibe Router serves\n");
-    out.push_str("# /v1/chat/completions and /v1/messages only.\n\n");
+    out.push_str("# ~/.codex/config.toml\n");
+    out.push_str("# Codex speaks the Responses API; Vibe Router serves it at\n");
+    out.push_str("# /v1/responses.\n\n");
     if let Some(model) = model {
         out.push_str(&format!("model = \"{}\"\n", quoted_escape(model)));
     }
@@ -784,15 +775,11 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_explicitly_blocked() {
+    fn codex_snippet_is_a_working_responses_provider() {
         let (out, warnings) = render(ConnectTool::Codex, &KeyRef::Open, Some("fast"));
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("BLOCKED") && w.contains("/v1/responses")),
-            "{warnings:?}"
-        );
-        assert!(out.contains("NOT WORKING YET"), "{out}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!out.contains("BLOCKED"), "{out}");
+        assert!(out.contains("/v1/responses"), "{out}");
         assert!(out.contains("[model_providers.vibe-router]"), "{out}");
         assert!(
             out.contains("base_url = \"http://127.0.0.1:20128/v1\""),

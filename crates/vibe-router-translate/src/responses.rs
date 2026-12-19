@@ -1,0 +1,3400 @@
+//! OpenAI Responses (`/v1/responses`) protocol translation.
+//!
+//! The third client surface. Like the Anthropic surface, the
+//! canonical body stays OpenAI-chat-shaped: a Responses request is
+//! translated into chat-completions shape on the way in and the
+//! canonical answer is translated back on the way out. Unlike the
+//! Anthropic surface there are **no `_vibe_*` canonical
+//! extensions**: everything the response must echo (instructions,
+//! original flat tools, tool choice, reasoning/text config, custom
+//! tool names) rides server-side in [`ResponsesContext`], so the
+//! canonical body is exactly what an OpenAI-shaped upstream — or an
+//! Anthropic-shaped one, via the upstream converter — would have
+//! received from a chat client.
+//!
+//! Deliberate v1 limits, all loud `400`s with a `param` instead of
+//! silent degradation: server-side state (`previous_response_id`,
+//! `conversation`, `prompt`, `background: true`, `item_reference`
+//! input items — the Router stores no responses), built-in/server
+//! tools (`web_search`, `file_search`, … — the Router cannot
+//! execute them and must not pretend the client can), unknown or
+//! server input item types, and Files-API `file_id`-only image/file
+//! parts (the id is meaningless outside OpenAI's namespace).
+//! `store`/`include` are accepted and ignored (`store` echoes
+//! `false`: nothing is stored), `truncation: "auto"` is accepted
+//! and echoes `"disabled"` (the Router never truncates input).
+//!
+//! Custom tools (Codex's `apply_patch` is the load-bearing one)
+//! become canonical function tools with a single required string
+//! `input` parameter; their names ride the context so a canonical
+//! tool call can be unwrapped back into a `custom_tool_call` item
+//! on the way out, in both the JSON and streaming shapes.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Value};
+
+use crate::anthropic::{
+    ensure_object_schema, reasoning_text, MAX_TOOL_CALLS_PER_STREAM, MAX_TOOL_ID_BYTES,
+    MAX_TOOL_NAME_BYTES,
+};
+use crate::common::{frame, merge_identity_fragment, merge_name_fragment};
+
+/// Buffered-argument caps for one stream, mirroring the Anthropic
+/// translator: a provider withholding tool identity (or a custom
+/// tool's whole input, which buffers until the item closes) must
+/// not retain unbounded text. Retained output text/arguments for
+/// the terminal response snapshot share the total cap.
+const MAX_BUFFERED_ARGS_BYTES_PER_CALL: usize = 8 * 1024 * 1024;
+const MAX_RETAINED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// A rejected Responses request: the OpenAI error envelope's
+/// `message` / `param` / `code`, shaped by the server into a 400.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponsesError {
+    pub message: String,
+    pub param: Option<String>,
+    pub code: Option<String>,
+}
+
+impl ResponsesError {
+    fn new(message: impl Into<String>, param: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            param: Some(param.into()),
+            code: Some("invalid_request".to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for ResponsesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ResponsesError {}
+
+type Result<T> = std::result::Result<T, ResponsesError>;
+
+/// Server-side echo/context for one Responses request: everything
+/// the response object must carry that the canonical body cannot,
+/// plus the custom-tool names needed to unwrap tool calls. Built
+/// by [`responses_to_openai_request`]; never serialized upstream.
+#[derive(Debug, Clone)]
+pub struct ResponsesContext {
+    /// The requested model name, echoed verbatim.
+    pub model: String,
+    /// `resp_…` id minted for this request.
+    pub response_id: String,
+    /// Unix seconds at request translation, for `created_at`.
+    pub created_at: u64,
+    pub instructions: Option<String>,
+    /// Original flat tool definitions, echoed as sent.
+    pub tools: Vec<Value>,
+    /// Original `tool_choice`, echoed as sent (`"auto"` default).
+    pub tool_choice: Value,
+    pub parallel_tool_calls: bool,
+    /// Echo shape: `{"effort": …, "summary": …}` (nulls when unset).
+    pub reasoning: Value,
+    /// A reasoning summary was requested (`reasoning.summary` /
+    /// `generate_summary`): only then is a reasoning output item
+    /// emitted, however much reasoning text the upstream produced.
+    pub summary_requested: bool,
+    /// Echo shape: `{"format": …, "verbosity": …}`.
+    pub text: Value,
+    pub max_output_tokens: Option<u64>,
+    /// Echo values: the client's, or the API defaults (1 / 1) —
+    /// the canonical body only carries them when the client sent
+    /// them, so an upstream default is never overridden by an
+    /// echo default.
+    pub temperature: Value,
+    pub top_p: Value,
+    pub metadata: Value,
+    pub service_tier: String,
+    pub prompt_cache_key: Option<String>,
+    pub safety_identifier: Option<String>,
+    /// Names declared as `custom` tools: their canonical calls
+    /// unwrap back into `custom_tool_call` items.
+    pub custom_tool_names: HashSet<String>,
+}
+
+impl ResponsesContext {
+    fn is_custom(&self, name: &str) -> bool {
+        self.custom_tool_names.contains(name)
+    }
+}
+
+fn now_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn mint_id(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    // Mix in a process-wide counter so two ids minted inside one
+    // clock tick (cache hit + stream replay) still differ.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}_{:016x}{:08x}", nanos as u64 ^ (n << 32), n as u32)
+}
+
+/// Item id derived from a call id (`call_abc` → `fc_abc`), so the
+/// same call keeps a stable item id across the JSON and replayed
+/// stream shapes. Non-alphanumeric bytes fold to `_`.
+fn item_id(prefix: &str, call_id: &str, index: usize) -> String {
+    let stem = call_id.strip_prefix("call_").unwrap_or(call_id);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        format!("{prefix}_{index}")
+    } else {
+        format!("{prefix}_{cleaned}")
+    }
+}
+
+// ---------------------------------------------------------------- request
+
+/// Convert a Responses request body to the canonical OpenAI chat
+/// shape, returning the echo context beside it.
+pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesContext)> {
+    let obj = body.as_object().ok_or_else(|| ResponsesError {
+        message: "request body must be a JSON object".to_string(),
+        param: None,
+        code: Some("invalid_request".to_string()),
+    })?;
+
+    // Server-side state the Router does not keep. Each is a loud
+    // 400 naming the parameter: silently ignoring
+    // `previous_response_id` would answer without the history the
+    // client believes it referenced.
+    for field in ["previous_response_id", "conversation", "prompt"] {
+        if obj.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(ResponsesError::new(
+                format!(
+                    "`{field}` is not supported: Vibe Router stores no responses, \
+                     so send the full input history instead"
+                ),
+                field,
+            ));
+        }
+    }
+    match obj.get("background") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(ResponsesError::new(
+                "`background: true` is not supported: Vibe Router stores no responses",
+                "background",
+            ));
+        }
+        Some(_) => {
+            return Err(ResponsesError::new(
+                "`background` must be a boolean",
+                "background",
+            ));
+        }
+    }
+    // Accepted and ignored: nothing is stored (`store` echoes
+    // false) and no extra output fields are produced (`include`).
+    if obj
+        .get("store")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Err(ResponsesError::new("`store` must be a boolean", "store"));
+    }
+    if let Some(include) = obj.get("include").filter(|v| !v.is_null()) {
+        let valid = include
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string));
+        if !valid {
+            return Err(ResponsesError::new(
+                "`include` must be an array of strings",
+                "include",
+            ));
+        }
+    }
+    // `truncation: "auto"` is accepted; the echo is always
+    // `"disabled"` because the Router never truncates input — an
+    // over-long prompt fails at the upstream, visibly.
+    match obj.get("truncation") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(mode)) if mode == "auto" || mode == "disabled" => {}
+        Some(_) => {
+            return Err(ResponsesError::new(
+                "`truncation` must be \"auto\" or \"disabled\"",
+                "truncation",
+            ));
+        }
+    }
+
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+        .ok_or_else(|| ResponsesError::new("`model` is required and must be a string", "model"))?
+        .to_string();
+
+    let mut ctx = ResponsesContext {
+        model: model.clone(),
+        response_id: mint_id("resp"),
+        created_at: now_unix_seconds(),
+        instructions: None,
+        tools: Vec::new(),
+        tool_choice: json!("auto"),
+        parallel_tool_calls: true,
+        reasoning: json!({"effort": null, "summary": null}),
+        summary_requested: false,
+        text: json!({"format": {"type": "text"}, "verbosity": "medium"}),
+        max_output_tokens: None,
+        temperature: json!(1),
+        top_p: json!(1),
+        metadata: json!({}),
+        service_tier: "default".to_string(),
+        prompt_cache_key: None,
+        safety_identifier: None,
+        custom_tool_names: HashSet::new(),
+    };
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(instructions) = obj.get("instructions").filter(|v| !v.is_null()) {
+        let text = instructions.as_str().ok_or_else(|| {
+            ResponsesError::new("`instructions` must be a string", "instructions")
+        })?;
+        ctx.instructions = Some(text.to_string());
+        if !text.is_empty() {
+            messages.push(json!({"role": "system", "content": text}));
+        }
+    }
+
+    // Tools first: input translation needs the custom-tool names
+    // only for validation symmetry, but tool_choice filtering
+    // rewrites the canonical tool list, so build it before the
+    // body is assembled.
+    let (mut canonical_tools, tool_names) = translate_tools(obj, &mut ctx)?;
+    let canonical_tool_choice = translate_tool_choice(obj, &mut ctx, &tool_names)?;
+    if let Some(allowed) = &canonical_tool_choice.allowed_names {
+        canonical_tools.retain(|tool| {
+            tool.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| allowed.contains(name))
+        });
+    }
+
+    translate_input(obj, &mut messages)?;
+
+    let mut canonical = json!({"model": model, "messages": messages});
+    if let Some(stream) = obj.get("stream").filter(|v| !v.is_null()) {
+        let stream = stream
+            .as_bool()
+            .ok_or_else(|| ResponsesError::new("`stream` must be a boolean", "stream"))?;
+        canonical["stream"] = json!(stream);
+    }
+    if !canonical_tools.is_empty() {
+        canonical["tools"] = json!(canonical_tools);
+        if let Some(choice) = canonical_tool_choice.choice {
+            canonical["tool_choice"] = choice;
+        }
+        match obj.get("parallel_tool_calls").filter(|v| !v.is_null()) {
+            None => {}
+            Some(Value::Bool(parallel)) => {
+                ctx.parallel_tool_calls = *parallel;
+                canonical["parallel_tool_calls"] = json!(parallel);
+            }
+            Some(_) => {
+                return Err(ResponsesError::new(
+                    "`parallel_tool_calls` must be a boolean",
+                    "parallel_tool_calls",
+                ));
+            }
+        }
+    } else if obj
+        .get("parallel_tool_calls")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
+        return Err(ResponsesError::new(
+            "`parallel_tool_calls` must be a boolean",
+            "parallel_tool_calls",
+        ));
+    } else if let Some(parallel) = obj.get("parallel_tool_calls").and_then(Value::as_bool) {
+        // Echoed even without tools; only the canonical field is
+        // withheld (some upstreams reject it tool-less).
+        ctx.parallel_tool_calls = parallel;
+    }
+
+    translate_reasoning(obj, &mut ctx, &mut canonical)?;
+    translate_text(obj, &mut ctx, &mut canonical)?;
+
+    if let Some(max) = obj.get("max_output_tokens").filter(|v| !v.is_null()) {
+        let max = max.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+            ResponsesError::new(
+                "`max_output_tokens` must be a positive integer",
+                "max_output_tokens",
+            )
+        })?;
+        ctx.max_output_tokens = Some(max);
+        canonical["max_tokens"] = json!(max);
+    }
+    for field in ["temperature", "top_p"] {
+        if let Some(value) = obj.get(field).filter(|v| !v.is_null()) {
+            if !value.is_number() {
+                return Err(ResponsesError::new(
+                    format!("`{field}` must be a number"),
+                    field,
+                ));
+            }
+            canonical[field] = value.clone();
+            if field == "temperature" {
+                ctx.temperature = value.clone();
+            } else {
+                ctx.top_p = value.clone();
+            }
+        }
+    }
+    if let Some(metadata) = obj.get("metadata").filter(|v| !v.is_null()) {
+        let map = metadata.as_object().ok_or_else(|| {
+            ResponsesError::new("`metadata` must be an object of strings", "metadata")
+        })?;
+        if !map.values().all(Value::is_string) {
+            return Err(ResponsesError::new(
+                "`metadata` values must be strings",
+                "metadata",
+            ));
+        }
+        ctx.metadata = metadata.clone();
+        if !map.is_empty() {
+            canonical["metadata"] = metadata.clone();
+        }
+    }
+    if let Some(tier) = obj.get("service_tier").filter(|v| !v.is_null()) {
+        let tier = tier.as_str().ok_or_else(|| {
+            ResponsesError::new("`service_tier` must be a string", "service_tier")
+        })?;
+        if !matches!(tier, "auto" | "default" | "flex" | "priority" | "scale") {
+            return Err(ResponsesError::new(
+                format!("`service_tier` value `{tier}` is not supported"),
+                "service_tier",
+            ));
+        }
+        ctx.service_tier = tier.to_string();
+        canonical["service_tier"] = json!(tier);
+    }
+    for field in ["prompt_cache_key", "safety_identifier"] {
+        if let Some(value) = obj.get(field).filter(|v| !v.is_null()) {
+            let value = value
+                .as_str()
+                .ok_or_else(|| ResponsesError::new(format!("`{field}` must be a string"), field))?;
+            canonical[field] = json!(value);
+            if field == "prompt_cache_key" {
+                ctx.prompt_cache_key = Some(value.to_string());
+            } else {
+                ctx.safety_identifier = Some(value.to_string());
+            }
+        }
+    }
+
+    Ok((canonical, ctx))
+}
+
+/// Flat Responses tools → nested canonical function tools.
+/// Returns the canonical list and every declared name. Built-in /
+/// server tools are a 400 listing the type: the Router cannot
+/// execute them, and forwarding one as a client function tool
+/// would ask the client to run a search locally.
+fn translate_tools(
+    obj: &serde_json::Map<String, Value>,
+    ctx: &mut ResponsesContext,
+) -> Result<(Vec<Value>, HashSet<String>)> {
+    let Some(tools) = obj.get("tools").filter(|v| !v.is_null()) else {
+        return Ok((Vec::new(), HashSet::new()));
+    };
+    let tools = tools
+        .as_array()
+        .ok_or_else(|| ResponsesError::new("`tools` must be an array", "tools"))?;
+    ctx.tools = tools.clone();
+
+    let mut canonical = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
+    for (i, tool) in tools.iter().enumerate() {
+        let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "function" | "custom" => {
+                if name.is_empty() {
+                    return Err(ResponsesError::new(
+                        format!("`tools[{i}].name` is required"),
+                        format!("tools[{i}].name"),
+                    ));
+                }
+                if !names.insert(name.to_string()) {
+                    return Err(ResponsesError::new(
+                        format!("duplicate tool name `{name}`"),
+                        format!("tools[{i}].name"),
+                    ));
+                }
+            }
+            "" => {
+                return Err(ResponsesError::new(
+                    format!("`tools[{i}].type` is required"),
+                    format!("tools[{i}].type"),
+                ));
+            }
+            other => {
+                return Err(ResponsesError::new(
+                    format!(
+                        "tool type `{other}` is not supported: Vibe Router cannot \
+                         execute built-in/server tools; declare a function or \
+                         custom tool instead"
+                    ),
+                    format!("tools[{i}].type"),
+                ));
+            }
+        }
+        let description = match tool.get("description").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::String(desc)) => Some(desc.clone()),
+            Some(_) => {
+                return Err(ResponsesError::new(
+                    format!("`tools[{i}].description` must be a string"),
+                    format!("tools[{i}].description"),
+                ));
+            }
+        };
+        let mut function = json!({"name": name});
+        if kind == "function" {
+            if let Some(desc) = description {
+                function["description"] = json!(desc);
+            }
+            let mut schema = tool
+                .get("parameters")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            ensure_object_schema(&mut schema);
+            function["parameters"] = schema;
+            if let Some(strict) = tool.get("strict").filter(|v| !v.is_null()) {
+                let strict = strict.as_bool().ok_or_else(|| {
+                    ResponsesError::new(
+                        format!("`tools[{i}].strict` must be a boolean"),
+                        format!("tools[{i}].strict"),
+                    )
+                })?;
+                function["strict"] = json!(strict);
+            }
+        } else {
+            ctx.custom_tool_names.insert(name.to_string());
+            // A grammar format is the model's only spec for the
+            // free-form input (Codex's apply_patch): fold it into
+            // the description so it survives translation.
+            let mut desc = description.unwrap_or_default();
+            if let Some(format) = tool.get("format").filter(|v| !v.is_null()) {
+                match format.get("type").and_then(Value::as_str) {
+                    Some("text") | None => {}
+                    Some("grammar") => {
+                        let syntax = format
+                            .get("syntax")
+                            .and_then(Value::as_str)
+                            .unwrap_or("lark");
+                        let definition = format
+                            .get("definition")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !definition.is_empty() {
+                            if !desc.is_empty() {
+                                desc.push_str("\n\n");
+                            }
+                            desc.push_str(&format!(
+                                "Input format (grammar, syntax: {syntax}):\n{definition}"
+                            ));
+                        }
+                    }
+                    Some(other) => {
+                        return Err(ResponsesError::new(
+                            format!("custom tool format type `{other}` is not supported"),
+                            format!("tools[{i}].format.type"),
+                        ));
+                    }
+                }
+            }
+            if !desc.is_empty() {
+                function["description"] = json!(desc);
+            }
+            function["parameters"] = json!({
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": "The complete free-form input for this tool."
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": false
+            });
+        }
+        canonical.push(json!({"type": "function", "function": function}));
+    }
+    Ok((canonical, names))
+}
+
+struct CanonicalToolChoice {
+    choice: Option<Value>,
+    /// `allowed_tools`: canonical tools are filtered to this set
+    /// and the mode becomes the canonical choice — the constraint
+    /// is enforced by construction, not by hoping an upstream
+    /// honours a spelling it may not know.
+    allowed_names: Option<HashSet<String>>,
+}
+
+fn translate_tool_choice(
+    obj: &serde_json::Map<String, Value>,
+    ctx: &mut ResponsesContext,
+    tool_names: &HashSet<String>,
+) -> Result<CanonicalToolChoice> {
+    let Some(choice) = obj.get("tool_choice").filter(|v| !v.is_null()) else {
+        return Ok(CanonicalToolChoice {
+            choice: None,
+            allowed_names: None,
+        });
+    };
+    ctx.tool_choice = choice.clone();
+    if let Some(kind) = choice.as_str() {
+        return match kind {
+            "auto" | "none" | "required" => Ok(CanonicalToolChoice {
+                choice: Some(json!(kind)),
+                allowed_names: None,
+            }),
+            _ => Err(ResponsesError::new(
+                "`tool_choice` must be \"auto\", \"none\", \"required\", or an object",
+                "tool_choice",
+            )),
+        };
+    }
+    let kind = choice.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "function" | "custom" => {
+            let name = choice.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() {
+                return Err(ResponsesError::new(
+                    "`tool_choice.name` is required",
+                    "tool_choice.name",
+                ));
+            }
+            if !tool_names.contains(name) {
+                return Err(ResponsesError::new(
+                    format!("`tool_choice` names undeclared tool `{name}`"),
+                    "tool_choice.name",
+                ));
+            }
+            // A custom tool is a canonical function tool, so both
+            // spellings land on the same canonical choice.
+            Ok(CanonicalToolChoice {
+                choice: Some(json!({"type": "function", "function": {"name": name}})),
+                allowed_names: None,
+            })
+        }
+        "allowed_tools" => {
+            let mode = choice.get("mode").and_then(Value::as_str).unwrap_or("");
+            if !matches!(mode, "auto" | "required") {
+                return Err(ResponsesError::new(
+                    "`tool_choice.mode` must be \"auto\" or \"required\"",
+                    "tool_choice.mode",
+                ));
+            }
+            let entries = choice
+                .get("tools")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ResponsesError::new("`tool_choice.tools` must be an array", "tool_choice.tools")
+                })?;
+            if entries.is_empty() {
+                return Err(ResponsesError::new(
+                    "`tool_choice.tools` must not be empty",
+                    "tool_choice.tools",
+                ));
+            }
+            let mut allowed = HashSet::new();
+            for (i, entry) in entries.iter().enumerate() {
+                let entry_kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+                if !matches!(entry_kind, "function" | "custom") {
+                    return Err(ResponsesError::new(
+                        format!("tool type `{entry_kind}` in `tool_choice.tools` is not supported"),
+                        format!("tool_choice.tools[{i}].type"),
+                    ));
+                }
+                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                if !tool_names.contains(name) {
+                    return Err(ResponsesError::new(
+                        format!("`tool_choice.tools` names undeclared tool `{name}`"),
+                        format!("tool_choice.tools[{i}].name"),
+                    ));
+                }
+                allowed.insert(name.to_string());
+            }
+            Ok(CanonicalToolChoice {
+                choice: Some(json!(mode)),
+                allowed_names: Some(allowed),
+            })
+        }
+        "" => Err(ResponsesError::new(
+            "`tool_choice.type` is required",
+            "tool_choice.type",
+        )),
+        other => Err(ResponsesError::new(
+            format!("`tool_choice` type `{other}` is not supported"),
+            "tool_choice.type",
+        )),
+    }
+}
+
+fn translate_reasoning(
+    obj: &serde_json::Map<String, Value>,
+    ctx: &mut ResponsesContext,
+    canonical: &mut Value,
+) -> Result<()> {
+    let Some(reasoning) = obj.get("reasoning").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let reasoning = reasoning
+        .as_object()
+        .ok_or_else(|| ResponsesError::new("`reasoning` must be an object", "reasoning"))?;
+    let mut echo = json!({"effort": null, "summary": null});
+    if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
+        let effort = effort.as_str().ok_or_else(|| {
+            ResponsesError::new("`reasoning.effort` must be a string", "reasoning.effort")
+        })?;
+        let mapped = match effort {
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => effort,
+            // The canonical ladder tops out at xhigh.
+            "max" => "xhigh",
+            other => {
+                return Err(ResponsesError::new(
+                    format!("`reasoning.effort` value `{other}` is not supported"),
+                    "reasoning.effort",
+                ));
+            }
+        };
+        echo["effort"] = json!(effort);
+        canonical["reasoning_effort"] = json!(mapped);
+    }
+    // `generate_summary` is the deprecated spelling of `summary`.
+    let summary = reasoning
+        .get("summary")
+        .filter(|v| !v.is_null())
+        .or_else(|| reasoning.get("generate_summary").filter(|v| !v.is_null()));
+    if let Some(summary) = summary {
+        let summary = summary.as_str().ok_or_else(|| {
+            ResponsesError::new("`reasoning.summary` must be a string", "reasoning.summary")
+        })?;
+        if !matches!(summary, "auto" | "concise" | "detailed") {
+            return Err(ResponsesError::new(
+                format!("`reasoning.summary` value `{summary}` is not supported"),
+                "reasoning.summary",
+            ));
+        }
+        echo["summary"] = json!(summary);
+        ctx.summary_requested = true;
+    }
+    ctx.reasoning = echo;
+    Ok(())
+}
+
+fn translate_text(
+    obj: &serde_json::Map<String, Value>,
+    ctx: &mut ResponsesContext,
+    canonical: &mut Value,
+) -> Result<()> {
+    let Some(text) = obj.get("text").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let text = text
+        .as_object()
+        .ok_or_else(|| ResponsesError::new("`text` must be an object", "text"))?;
+    let mut echo = ctx.text.clone();
+    if let Some(format) = text.get("format").filter(|v| !v.is_null()) {
+        let kind = format.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            // Plain text is the canonical default; sending an
+            // explicit response_format for it only risks an
+            // upstream that rejects the spelling.
+            "text" => {}
+            "json_object" => {
+                canonical["response_format"] = json!({"type": "json_object"});
+            }
+            "json_schema" => {
+                let schema = format
+                    .get("schema")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| {
+                        ResponsesError::new(
+                            "`text.format.schema` is required for json_schema format",
+                            "text.format.schema",
+                        )
+                    })?;
+                let name = format
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("response");
+                let mut json_schema = json!({"name": name, "schema": schema});
+                if let Some(strict) = format.get("strict").filter(|v| !v.is_null()) {
+                    let strict = strict.as_bool().ok_or_else(|| {
+                        ResponsesError::new(
+                            "`text.format.strict` must be a boolean",
+                            "text.format.strict",
+                        )
+                    })?;
+                    json_schema["strict"] = json!(strict);
+                }
+                if let Some(desc) = format.get("description").and_then(Value::as_str) {
+                    json_schema["description"] = json!(desc);
+                }
+                canonical["response_format"] =
+                    json!({"type": "json_schema", "json_schema": json_schema});
+            }
+            "" => {
+                return Err(ResponsesError::new(
+                    "`text.format.type` is required",
+                    "text.format.type",
+                ));
+            }
+            other => {
+                return Err(ResponsesError::new(
+                    format!("`text.format` type `{other}` is not supported"),
+                    "text.format.type",
+                ));
+            }
+        }
+        echo["format"] = format.clone();
+    }
+    if let Some(verbosity) = text.get("verbosity").filter(|v| !v.is_null()) {
+        let verbosity = verbosity.as_str().ok_or_else(|| {
+            ResponsesError::new("`text.verbosity` must be a string", "text.verbosity")
+        })?;
+        if !matches!(verbosity, "low" | "medium" | "high") {
+            return Err(ResponsesError::new(
+                format!("`text.verbosity` value `{verbosity}` is not supported"),
+                "text.verbosity",
+            ));
+        }
+        echo["verbosity"] = json!(verbosity);
+        canonical["verbosity"] = json!(verbosity);
+    }
+    ctx.text = echo;
+    Ok(())
+}
+
+/// One in-flight assistant turn being assembled from consecutive
+/// reasoning / message / function_call / custom_tool_call items:
+/// Responses splits what chat keeps in one assistant message, so
+/// consecutive items merge back into one canonical message.
+#[derive(Default)]
+struct PendingAssistant {
+    content: Option<Value>,
+    reasoning: Option<String>,
+    tool_calls: Vec<Value>,
+}
+
+impl PendingAssistant {
+    fn is_empty(&self) -> bool {
+        self.content.is_none() && self.reasoning.is_none() && self.tool_calls.is_empty()
+    }
+
+    fn flush(&mut self, messages: &mut Vec<Value>) {
+        if self.is_empty() {
+            return;
+        }
+        let mut message = json!({
+            "role": "assistant",
+            "content": self.content.take().unwrap_or_else(|| json!("")),
+        });
+        if let Some(reasoning) = self.reasoning.take() {
+            if !reasoning.is_empty() {
+                message["reasoning_content"] = json!(reasoning);
+            }
+        }
+        if !self.tool_calls.is_empty() {
+            message["tool_calls"] = json!(std::mem::take(&mut self.tool_calls));
+        }
+        messages.push(message);
+    }
+}
+
+fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Value>) -> Result<()> {
+    let Some(input) = obj.get("input").filter(|v| !v.is_null()) else {
+        if messages.is_empty() {
+            return Err(ResponsesError::new(
+                "`input` is required and must be a string or an array of items",
+                "input",
+            ));
+        }
+        return Ok(());
+    };
+    if let Some(text) = input.as_str() {
+        messages.push(json!({"role": "user", "content": text}));
+        return Ok(());
+    }
+    let items = input.as_array().ok_or_else(|| {
+        ResponsesError::new("`input` must be a string or an array of items", "input")
+    })?;
+
+    let mut pending = PendingAssistant::default();
+    // Call ids declared by earlier items: a tool output naming a
+    // call this history never made is an orphan — forwarding it
+    // would earn an upstream 400 in the upstream's words, or worse,
+    // attach the output to nothing.
+    let mut seen_calls: HashSet<String> = HashSet::new();
+
+    for (i, item) in items.iter().enumerate() {
+        let param = format!("input[{i}]");
+        let Some(item_obj) = item.as_object() else {
+            return Err(ResponsesError::new(
+                format!("`input[{i}]` must be an object"),
+                param,
+            ));
+        };
+        // Easy-input messages omit `type` and carry `role`+`content`.
+        let kind = item_obj.get("type").and_then(Value::as_str).unwrap_or(
+            if item_obj.contains_key("role") {
+                "message"
+            } else {
+                ""
+            },
+        );
+        match kind {
+            "message" => {
+                let role = item_obj.get("role").and_then(Value::as_str).unwrap_or("");
+                if !matches!(role, "system" | "developer" | "user" | "assistant") {
+                    return Err(ResponsesError::new(
+                        format!("`input[{i}].role` value `{role}` is not supported"),
+                        format!("input[{i}].role"),
+                    ));
+                }
+                let content =
+                    translate_content(item_obj.get("content"), &format!("input[{i}].content"))?;
+                if role == "assistant" {
+                    if pending.content.is_some() {
+                        pending.flush(messages);
+                    }
+                    pending.content = Some(content);
+                } else {
+                    pending.flush(messages);
+                    messages.push(json!({"role": role, "content": content}));
+                }
+            }
+            "reasoning" => {
+                // Summary (and any plain reasoning text) becomes
+                // canonical reasoning_content on the assistant turn
+                // it precedes. `encrypted_content` is dropped: it
+                // is opaque to every upstream but its issuer. An
+                // encrypted-only item drops whole.
+                let mut pieces: Vec<String> = Vec::new();
+                for field in ["summary", "content"] {
+                    if let Some(parts) = item_obj.get(field).and_then(Value::as_array) {
+                        for part in parts {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    pieces.push(text.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if pieces.is_empty() {
+                    continue;
+                }
+                if pending.content.is_some() || !pending.tool_calls.is_empty() {
+                    pending.flush(messages);
+                }
+                let text = pieces.join("\n");
+                match &mut pending.reasoning {
+                    Some(existing) => {
+                        existing.push('\n');
+                        existing.push_str(&text);
+                    }
+                    None => pending.reasoning = Some(text),
+                }
+            }
+            "function_call" | "custom_tool_call" => {
+                let call_id = item_obj
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        item_obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                    })
+                    .ok_or_else(|| {
+                        ResponsesError::new(
+                            format!("`input[{i}].call_id` is required"),
+                            format!("input[{i}].call_id"),
+                        )
+                    })?;
+                let name = item_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| {
+                        ResponsesError::new(
+                            format!("`input[{i}].name` is required"),
+                            format!("input[{i}].name"),
+                        )
+                    })?;
+                let arguments = if kind == "function_call" {
+                    match item_obj.get("arguments") {
+                        None | Some(Value::Null) => "{}".to_string(),
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                    }
+                } else {
+                    let input = match item_obj.get("input") {
+                        None | Some(Value::Null) => String::new(),
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                    };
+                    json!({"input": input}).to_string()
+                };
+                seen_calls.insert(call_id.to_string());
+                pending.tool_calls.push(json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments}
+                }));
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                let call_id = item_obj
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        ResponsesError::new(
+                            format!("`input[{i}].call_id` is required"),
+                            format!("input[{i}].call_id"),
+                        )
+                    })?;
+                if !seen_calls.contains(call_id) {
+                    return Err(ResponsesError::new(
+                        format!(
+                            "`input[{i}]` is an output for call `{call_id}`, which \
+                             no earlier input item declared"
+                        ),
+                        format!("input[{i}].call_id"),
+                    ));
+                }
+                pending.flush(messages);
+                let content =
+                    translate_content(item_obj.get("output"), &format!("input[{i}].output"))?;
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": content
+                }));
+            }
+            "item_reference" => {
+                return Err(ResponsesError::new(
+                    "`item_reference` input items are not supported: Vibe Router \
+                     stores no responses, so send the referenced item inline",
+                    format!("input[{i}].type"),
+                ));
+            }
+            "" => {
+                return Err(ResponsesError::new(
+                    format!("`input[{i}].type` is required"),
+                    format!("input[{i}].type"),
+                ));
+            }
+            other => {
+                return Err(ResponsesError::new(
+                    format!(
+                        "input item type `{other}` is not supported: server-tool \
+                         history cannot be replayed through Vibe Router"
+                    ),
+                    format!("input[{i}].type"),
+                ));
+            }
+        }
+    }
+    pending.flush(messages);
+    Ok(())
+}
+
+/// Message/tool-output content: a plain string, or an array of
+/// Responses parts → canonical chat content (a lone text part
+/// collapses to a plain string, the shape every upstream takes).
+fn translate_content(content: Option<&Value>, param: &str) -> Result<Value> {
+    match content {
+        None | Some(Value::Null) => Ok(json!("")),
+        Some(Value::String(text)) => Ok(json!(text)),
+        Some(Value::Array(parts)) => {
+            let mut canonical: Vec<Value> = Vec::new();
+            for (j, part) in parts.iter().enumerate() {
+                canonical.push(translate_part(part, &format!("{param}[{j}]"))?);
+            }
+            if canonical.len() == 1
+                && canonical[0].get("type").and_then(Value::as_str) == Some("text")
+            {
+                return Ok(canonical[0]
+                    .get("text")
+                    .cloned()
+                    .unwrap_or_else(|| json!("")));
+            }
+            Ok(json!(canonical))
+        }
+        Some(_) => Err(ResponsesError::new(
+            format!("`{param}` must be a string or an array of content parts"),
+            param.to_string(),
+        )),
+    }
+}
+
+fn translate_part(part: &Value, param: &str) -> Result<Value> {
+    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "input_text" | "output_text" | "text" => {
+            let text = part.get("text").and_then(Value::as_str).ok_or_else(|| {
+                ResponsesError::new(
+                    format!("`{param}.text` is required"),
+                    format!("{param}.text"),
+                )
+            })?;
+            Ok(json!({"type": "text", "text": text}))
+        }
+        "refusal" => {
+            let refusal = part
+                .get("refusal")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Ok(json!({"type": "refusal", "refusal": refusal}))
+        }
+        "input_image" => {
+            let url = part
+                .get("image_url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty());
+            let Some(url) = url else {
+                if part
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+                {
+                    return Err(ResponsesError::new(
+                        "image parts with only a `file_id` are not supported: the id \
+                         is meaningless outside OpenAI's Files namespace; send \
+                         `image_url` instead",
+                        format!("{param}.file_id"),
+                    ));
+                }
+                return Err(ResponsesError::new(
+                    format!("`{param}.image_url` is required"),
+                    format!("{param}.image_url"),
+                ));
+            };
+            let mut image_url = json!({"url": url});
+            if let Some(detail) = part.get("detail").and_then(Value::as_str) {
+                if !detail.is_empty() && detail != "auto" {
+                    image_url["detail"] = json!(detail);
+                }
+            }
+            Ok(json!({"type": "image_url", "image_url": image_url}))
+        }
+        "input_file" => {
+            let file_data = part
+                .get("file_data")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+                .or_else(|| {
+                    part.get("file_url")
+                        .and_then(Value::as_str)
+                        .filter(|u| !u.is_empty())
+                });
+            let Some(file_data) = file_data else {
+                if part
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+                {
+                    return Err(ResponsesError::new(
+                        "file parts with only a `file_id` are not supported: the id \
+                         is meaningless outside OpenAI's Files namespace; send \
+                         `file_data` or `file_url` instead",
+                        format!("{param}.file_id"),
+                    ));
+                }
+                return Err(ResponsesError::new(
+                    format!("`{param}.file_data` or `{param}.file_url` is required"),
+                    format!("{param}.file_data"),
+                ));
+            };
+            let mut file = json!({"file_data": file_data});
+            if let Some(filename) = part
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+            {
+                file["filename"] = json!(filename);
+            }
+            Ok(json!({"type": "file", "file": file}))
+        }
+        "input_audio" => {
+            let data = part.get("data").and_then(Value::as_str).unwrap_or("");
+            let format = part.get("format").and_then(Value::as_str).unwrap_or("");
+            if data.is_empty() || format.is_empty() {
+                return Err(ResponsesError::new(
+                    format!("`{param}.data` and `{param}.format` are required"),
+                    param.to_string(),
+                ));
+            }
+            Ok(json!({
+                "type": "input_audio",
+                "input_audio": {"data": data, "format": format}
+            }))
+        }
+        "" => Err(ResponsesError::new(
+            format!("`{param}.type` is required"),
+            format!("{param}.type"),
+        )),
+        other => Err(ResponsesError::new(
+            format!("content part type `{other}` is not supported"),
+            format!("{param}.type"),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------- response
+
+/// Usage in Responses shape from a canonical usage object. Honest
+/// zeros when the upstream reported nothing — never estimated.
+fn responses_usage(usage: Option<&Value>) -> Value {
+    let get = |path: &[&str]| -> u64 {
+        let mut cur = usage;
+        for key in path {
+            cur = cur.and_then(|v| v.get(key));
+        }
+        cur.and_then(Value::as_u64).unwrap_or(0)
+    };
+    let input = get(&["prompt_tokens"]);
+    let output = get(&["completion_tokens"]);
+    let cached =
+        get(&["prompt_tokens_details", "cached_tokens"]).max(get(&["cache_read_input_tokens"]));
+    let reasoning = get(&["completion_tokens_details", "reasoning_tokens"]);
+    json!({
+        "input_tokens": input,
+        "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": output,
+        "output_tokens_details": {"reasoning_tokens": reasoning},
+        "total_tokens": input + output
+    })
+}
+
+/// The full response object. Echo fields come only from `ctx`;
+/// `output`/`usage`/`status`/`error`/`incomplete_details` are the
+/// caller's (the stream snapshots pass `output: []`, `usage: null`
+/// until the terminal event).
+fn response_snapshot(
+    ctx: &ResponsesContext,
+    response_id: &str,
+    status: &str,
+    output: Vec<Value>,
+    usage: Value,
+    error: Value,
+    incomplete_details: Value,
+) -> Value {
+    json!({
+        "id": response_id,
+        "object": "response",
+        "created_at": ctx.created_at,
+        "status": status,
+        "background": false,
+        "error": error,
+        "incomplete_details": incomplete_details,
+        "instructions": ctx.instructions,
+        "max_output_tokens": ctx.max_output_tokens,
+        "model": ctx.model,
+        "output": output,
+        "parallel_tool_calls": ctx.parallel_tool_calls,
+        "previous_response_id": null,
+        "reasoning": ctx.reasoning,
+        "store": false,
+        "temperature": ctx.temperature,
+        "text": ctx.text,
+        "tool_choice": ctx.tool_choice,
+        "tools": ctx.tools,
+        "top_logprobs": 0,
+        "top_p": ctx.top_p,
+        "truncation": "disabled",
+        "usage": usage,
+        "metadata": ctx.metadata,
+        "service_tier": ctx.service_tier,
+        "prompt_cache_key": ctx.prompt_cache_key,
+        "safety_identifier": ctx.safety_identifier
+    })
+}
+
+/// Unwrap a custom tool's canonical arguments (`{"input": …}`)
+/// back to the free-form input. Unparseable arguments surface
+/// verbatim — never a fabricated empty input.
+fn unwrap_custom_input(arguments: &str) -> String {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(map)) => match map.get("input") {
+            Some(Value::String(input)) => input.clone(),
+            Some(other) => other.to_string(),
+            None => arguments.to_string(),
+        },
+        _ => arguments.to_string(),
+    }
+}
+
+/// One canonical tool call → a `function_call` / `custom_tool_call`
+/// output item. `status` is `completed`, or `incomplete` when the
+/// finish was a truncation/filter.
+fn tool_call_item(
+    ctx: &ResponsesContext,
+    index: usize,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    status: &str,
+) -> Value {
+    if ctx.is_custom(name) {
+        json!({
+            "id": item_id("ctc", call_id, index),
+            "type": "custom_tool_call",
+            "call_id": call_id,
+            "name": name,
+            "input": unwrap_custom_input(arguments),
+            "status": status
+        })
+    } else {
+        json!({
+            "id": item_id("fc", call_id, index),
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+            "status": status
+        })
+    }
+}
+
+fn message_item(index: usize, text: &str, refusal: &str, status: &str) -> Value {
+    let mut content = Vec::new();
+    if !text.is_empty() || refusal.is_empty() {
+        content.push(json!({
+            "type": "output_text",
+            "text": text,
+            "annotations": [],
+            "logprobs": []
+        }));
+    }
+    if !refusal.is_empty() {
+        content.push(json!({"type": "refusal", "refusal": refusal}));
+    }
+    json!({
+        "id": format!("msg_{index}"),
+        "type": "message",
+        "status": status,
+        "role": "assistant",
+        "content": content
+    })
+}
+
+/// Assistant text/refusal from a canonical message (string content
+/// or text/refusal parts, plus the top-level `refusal` field).
+fn message_text_and_refusal(message: &Value) -> (String, String) {
+    let mut text = String::new();
+    let mut refusal = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    match message.get("content") {
+        Some(Value::String(s)) => text = s.clone(),
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text" | "output_text") => {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                    Some("refusal") => {
+                        if let Some(r) = part.get("refusal").and_then(Value::as_str) {
+                            if refusal.is_empty() {
+                                refusal = r.to_string();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (text, refusal)
+}
+
+/// Canonical tool calls of a message, legacy `function_call`
+/// included, as `(call_id, name, arguments)` triples. A missing
+/// call id is synthesized (`call_<index>`); a nameless call is not
+/// callable and is skipped here (the stream path surfaces it as
+/// text, like the Anthropic translator).
+fn canonical_tool_calls(message: &Value) -> Vec<(String, String, String)> {
+    let mut calls = Vec::new();
+    if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for (i, tc) in tool_calls.iter().enumerate() {
+            let func = tc.get("function").unwrap_or(&Value::Null);
+            let name = func.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let call_id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{i}"));
+            let arguments = match func.get("arguments") {
+                None | Some(Value::Null) => "{}".to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+            };
+            calls.push((call_id, name.to_string(), arguments));
+        }
+    } else if let Some(call) = message.get("function_call") {
+        let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+        if !name.is_empty() {
+            let arguments = match call.get("arguments") {
+                None | Some(Value::Null) => "{}".to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+            };
+            calls.push((format!("call_{name}"), name.to_string(), arguments));
+        }
+    }
+    calls
+}
+
+/// Convert a canonical (OpenAI chat) response body to a Responses
+/// response object. `finish_reason: "length"` / `"content_filter"`
+/// become `status: "incomplete"` with the matching
+/// `incomplete_details.reason`.
+pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> Value {
+    let choice = openai.get("choices").and_then(|c| c.get(0));
+    let message = choice
+        .and_then(|c| c.get("message"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let finish = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("stop");
+    let (status, incomplete_details) = match finish {
+        "length" => ("incomplete", json!({"reason": "max_output_tokens"})),
+        "content_filter" => ("incomplete", json!({"reason": "content_filter"})),
+        _ => ("completed", Value::Null),
+    };
+    let item_status = if status == "incomplete" {
+        "incomplete"
+    } else {
+        "completed"
+    };
+
+    let mut output: Vec<Value> = Vec::new();
+    if ctx.summary_requested {
+        if let Some(reasoning) = reasoning_text(&message).filter(|t| !t.is_empty()) {
+            output.push(json!({
+                "id": format!("rs_{}", output.len()),
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": reasoning}]
+            }));
+        }
+    }
+    let (text, refusal) = message_text_and_refusal(&message);
+    let calls = canonical_tool_calls(&message);
+    // A message item rides along when it carries text/refusal, and
+    // also when there is nothing else — an output with no items
+    // reads as a broken response to clients. Tool-only answers
+    // omit the empty message, as the real API does.
+    if !text.is_empty() || !refusal.is_empty() || calls.is_empty() {
+        let index = output.len();
+        output.push(message_item(index, &text, &refusal, item_status));
+    }
+    for (call_id, name, arguments) in &calls {
+        let index = output.len();
+        output.push(tool_call_item(
+            ctx,
+            index,
+            call_id,
+            name,
+            arguments,
+            item_status,
+        ));
+    }
+
+    response_snapshot(
+        ctx,
+        &ctx.response_id,
+        status,
+        output,
+        responses_usage(openai.get("usage")),
+        Value::Null,
+        incomplete_details,
+    )
+}
+
+// ---------------------------------------------------------------- streaming
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemKind {
+    Reasoning,
+    Message,
+    Tool,
+}
+
+/// One output item under construction. Items open lazily (the
+/// `response.output_item.added` event) and close exactly once;
+/// parallel tool items may be open together, reasoning/message
+/// items close before a different kind opens.
+#[derive(Debug)]
+struct StreamItem {
+    kind: ItemKind,
+    id: String,
+    output_index: usize,
+    open: bool,
+    done: bool,
+    /// A nameless tool call surfaced as message text instead: it
+    /// never becomes an output item.
+    discarded: bool,
+    // Reasoning summary text / message text.
+    text: String,
+    refusal: String,
+    text_part_started: bool,
+    text_part_open: bool,
+    refusal_part_started: bool,
+    refusal_part_open: bool,
+    // Tool identity + arguments.
+    call_id: String,
+    name: String,
+    arguments: String,
+    /// Argument bytes already emitted as deltas (function tools;
+    /// custom input buffers whole and emits once at close).
+    emitted_args: usize,
+    identity_stable: bool,
+}
+
+impl StreamItem {
+    fn new(kind: ItemKind) -> Self {
+        Self {
+            kind,
+            id: String::new(),
+            output_index: 0,
+            open: false,
+            done: false,
+            discarded: false,
+            text: String::new(),
+            refusal: String::new(),
+            text_part_started: false,
+            text_part_open: false,
+            refusal_part_started: false,
+            refusal_part_open: false,
+            call_id: String::new(),
+            name: String::new(),
+            arguments: String::new(),
+            emitted_args: 0,
+            identity_stable: false,
+        }
+    }
+
+    fn refusal_content_index(&self) -> usize {
+        usize::from(self.text_part_started)
+    }
+}
+
+/// State tracker for Responses SSE generation from canonical
+/// OpenAI chunks. Events carry a monotonic `sequence_number` and
+/// there is no `[DONE]` terminator: the terminal
+/// `response.completed` / `response.incomplete` /
+/// `response.failed` event ends the stream, deferred until the
+/// usage chunk (or `[DONE]` / stream end) so reported usage lands
+/// in it. `response.created` / `response.in_progress` emit lazily
+/// on the first chunk the server hands over — the server's
+/// usable-payload gate keeps envelope-only chunks away until real
+/// content flows, so a shapeless stream becomes error events, not
+/// a clean empty response.
+#[derive(Debug)]
+pub struct ResponsesStreamState {
+    ctx: ResponsesContext,
+    sequence: u64,
+    pub started: bool,
+    pub finished: bool,
+    /// True once an error event has been emitted for this stream.
+    pub errored: bool,
+    items: Vec<StreamItem>,
+    next_output_index: usize,
+    /// Tool-call key (explicit index, or synthetic for index-less
+    /// calls) → position in `items`.
+    tool_keys: HashMap<u64, usize>,
+    synthetic_keys: HashMap<String, u64>,
+    next_synthetic_key: u64,
+    last_tool_key: Option<u64>,
+    finish_reason: Option<String>,
+    finish_pending: bool,
+    /// Canonical usage fields as reported (merged across chunks).
+    usage_reported: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+    reasoning_tokens: u64,
+    retained_bytes: usize,
+}
+
+impl ResponsesStreamState {
+    pub fn new(ctx: ResponsesContext) -> Self {
+        Self {
+            ctx,
+            sequence: 0,
+            started: false,
+            finished: false,
+            errored: false,
+            items: Vec::new(),
+            next_output_index: 0,
+            tool_keys: HashMap::new(),
+            synthetic_keys: HashMap::new(),
+            next_synthetic_key: 1 << 32,
+            last_tool_key: None,
+            finish_reason: None,
+            finish_pending: false,
+            usage_reported: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            retained_bytes: 0,
+        }
+    }
+
+    fn emit(&mut self, out: &mut Vec<String>, event: &str, mut data: Value) {
+        data["type"] = json!(event);
+        data["sequence_number"] = json!(self.sequence);
+        self.sequence += 1;
+        out.push(frame(event, data));
+    }
+
+    fn ensure_started(&mut self, out: &mut Vec<String>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        for event in ["response.created", "response.in_progress"] {
+            let snapshot = response_snapshot(
+                &self.ctx,
+                &self.ctx.response_id.clone(),
+                "in_progress",
+                Vec::new(),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            );
+            self.emit(out, event, json!({"response": snapshot}));
+        }
+    }
+
+    fn usage_value(&self) -> Value {
+        responses_usage(Some(&json!({
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": self.cached_tokens},
+            "completion_tokens_details": {"reasoning_tokens": self.reasoning_tokens}
+        })))
+    }
+
+    /// Final shape of one item for `output_item.done` and the
+    /// terminal response's `output`.
+    fn item_final(&self, item: &StreamItem, status: &str) -> Value {
+        match item.kind {
+            ItemKind::Reasoning => json!({
+                "id": item.id,
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": item.text}]
+            }),
+            ItemKind::Message => {
+                let mut value = message_item(item.output_index, &item.text, &item.refusal, status);
+                value["id"] = json!(item.id);
+                value
+            }
+            ItemKind::Tool => tool_call_item(
+                &self.ctx,
+                item.output_index,
+                &item.call_id,
+                &item.name,
+                &item.arguments,
+                status,
+            ),
+        }
+    }
+
+    fn final_output(&self, status: &str) -> Vec<Value> {
+        let mut items: Vec<&StreamItem> = self
+            .items
+            .iter()
+            .filter(|item| item.open || item.done)
+            .filter(|item| !item.discarded)
+            .collect();
+        items.sort_by_key(|item| item.output_index);
+        items
+            .iter()
+            .map(|item| self.item_final(item, status))
+            .collect()
+    }
+
+    fn open_item(&mut self, out: &mut Vec<String>, pos: usize) {
+        if self.items[pos].open || self.items[pos].done {
+            return;
+        }
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let item = &mut self.items[pos];
+        item.output_index = output_index;
+        item.open = true;
+        item.id = match item.kind {
+            ItemKind::Reasoning => format!("rs_{output_index}"),
+            ItemKind::Message => format!("msg_{output_index}"),
+            ItemKind::Tool => {
+                if item.call_id.is_empty() {
+                    item.call_id = format!("call_{output_index}");
+                }
+                let prefix = if self.ctx.is_custom(&item.name) {
+                    "ctc"
+                } else {
+                    "fc"
+                };
+                item_id(prefix, &item.call_id.clone(), output_index)
+            }
+        };
+        let added = match item.kind {
+            ItemKind::Reasoning => json!({
+                "id": item.id, "type": "reasoning", "summary": []
+            }),
+            ItemKind::Message => json!({
+                "id": item.id, "type": "message", "status": "in_progress",
+                "role": "assistant", "content": []
+            }),
+            ItemKind::Tool => {
+                if self.ctx.is_custom(&item.name) {
+                    json!({
+                        "id": item.id, "type": "custom_tool_call",
+                        "call_id": item.call_id, "name": item.name,
+                        "input": "", "status": "in_progress"
+                    })
+                } else {
+                    json!({
+                        "id": item.id, "type": "function_call",
+                        "call_id": item.call_id, "name": item.name,
+                        "arguments": "", "status": "in_progress"
+                    })
+                }
+            }
+        };
+        self.emit(
+            out,
+            "response.output_item.added",
+            json!({"output_index": output_index, "item": added}),
+        );
+    }
+
+    /// Close one open item: part-done events, then
+    /// `output_item.done` with the final item.
+    fn close_item(&mut self, out: &mut Vec<String>, pos: usize, status: &str) {
+        if !self.items[pos].open || self.items[pos].done {
+            return;
+        }
+        // Snapshot the fields the events need; emitting borrows
+        // `self` mutably.
+        let (kind, id, output_index, text, arguments, name) = {
+            let item = &self.items[pos];
+            (
+                item.kind,
+                item.id.clone(),
+                item.output_index,
+                item.text.clone(),
+                item.arguments.clone(),
+                item.name.clone(),
+            )
+        };
+        match kind {
+            ItemKind::Reasoning => {
+                if self.items[pos].text_part_open {
+                    self.emit(
+                        out,
+                        "response.reasoning_summary_text.done",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "summary_index": 0, "text": text
+                        }),
+                    );
+                    self.emit(
+                        out,
+                        "response.reasoning_summary_part.done",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "summary_index": 0,
+                            "part": {"type": "summary_text", "text": text}
+                        }),
+                    );
+                }
+            }
+            ItemKind::Message => {
+                self.close_message_parts(out, pos);
+            }
+            ItemKind::Tool => {
+                if self.ctx.is_custom(&name) {
+                    // Custom input buffered whole: one delta at
+                    // close (the unwrapped free-form input), then
+                    // done. Streaming partial JSON-wrapper text as
+                    // input would hand the client garbage.
+                    let input = unwrap_custom_input(&arguments);
+                    if !input.is_empty() {
+                        self.emit(
+                            out,
+                            "response.custom_tool_call_input.delta",
+                            json!({
+                                "item_id": id, "output_index": output_index,
+                                "delta": input
+                            }),
+                        );
+                    }
+                    self.emit(
+                        out,
+                        "response.custom_tool_call_input.done",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "input": input
+                        }),
+                    );
+                } else {
+                    self.emit(
+                        out,
+                        "response.function_call_arguments.done",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "arguments": arguments
+                        }),
+                    );
+                }
+            }
+        }
+        let item = &mut self.items[pos];
+        item.open = false;
+        item.done = true;
+        item.text_part_open = false;
+        item.refusal_part_open = false;
+        let final_item = self.item_final(&self.items[pos], status);
+        self.emit(
+            out,
+            "response.output_item.done",
+            json!({"output_index": output_index, "item": final_item}),
+        );
+    }
+
+    fn close_message_parts(&mut self, out: &mut Vec<String>, pos: usize) {
+        let (id, output_index, text, refusal, refusal_index) = {
+            let item = &self.items[pos];
+            (
+                item.id.clone(),
+                item.output_index,
+                item.text.clone(),
+                item.refusal.clone(),
+                item.refusal_content_index(),
+            )
+        };
+        if self.items[pos].text_part_open {
+            self.items[pos].text_part_open = false;
+            self.emit(
+                out,
+                "response.output_text.done",
+                json!({
+                    "item_id": id, "output_index": output_index,
+                    "content_index": 0, "text": text, "logprobs": []
+                }),
+            );
+            self.emit(
+                out,
+                "response.content_part.done",
+                json!({
+                    "item_id": id, "output_index": output_index,
+                    "content_index": 0,
+                    "part": {
+                        "type": "output_text", "text": text,
+                        "annotations": [], "logprobs": []
+                    }
+                }),
+            );
+        }
+        if self.items[pos].refusal_part_open {
+            self.items[pos].refusal_part_open = false;
+            self.emit(
+                out,
+                "response.refusal.done",
+                json!({
+                    "item_id": id, "output_index": output_index,
+                    "content_index": refusal_index, "refusal": refusal
+                }),
+            );
+            self.emit(
+                out,
+                "response.content_part.done",
+                json!({
+                    "item_id": id, "output_index": output_index,
+                    "content_index": refusal_index,
+                    "part": {"type": "refusal", "refusal": refusal}
+                }),
+            );
+        }
+    }
+
+    /// Close every open item of the given kinds, in output order.
+    fn close_kinds(&mut self, out: &mut Vec<String>, kinds: &[ItemKind], status: &str) {
+        let mut positions: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.open && kinds.contains(&item.kind))
+            .map(|(pos, _)| pos)
+            .collect();
+        positions.sort_by_key(|&pos| self.items[pos].output_index);
+        for pos in positions {
+            self.close_item(out, pos, status);
+        }
+    }
+
+    fn retain(&mut self, bytes: usize) -> bool {
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        self.retained_bytes <= MAX_RETAINED_OUTPUT_BYTES
+    }
+
+    /// The open (or newly created) item of `kind` for
+    /// reasoning/message content. A closed item of the same kind
+    /// is not reopened: later content is a new item.
+    fn ensure_content_item(&mut self, out: &mut Vec<String>, kind: ItemKind) -> usize {
+        if let Some(pos) = self
+            .items
+            .iter()
+            .rposition(|item| item.kind == kind && item.open)
+        {
+            return pos;
+        }
+        self.items.push(StreamItem::new(kind));
+        let pos = self.items.len() - 1;
+        self.open_item(out, pos);
+        pos
+    }
+
+    fn push_reasoning(&mut self, out: &mut Vec<String>, delta: &str) -> bool {
+        if !self.ctx.summary_requested || delta.is_empty() {
+            return true;
+        }
+        if !self.retain(delta.len()) {
+            return false;
+        }
+        self.flush_pending_tools(out);
+        self.close_kinds(out, &[ItemKind::Tool, ItemKind::Message], "completed");
+        let pos = self.ensure_content_item(out, ItemKind::Reasoning);
+        if !self.items[pos].text_part_open {
+            self.items[pos].text_part_open = true;
+            self.items[pos].text_part_started = true;
+            let (id, output_index) = (self.items[pos].id.clone(), self.items[pos].output_index);
+            self.emit(
+                out,
+                "response.reasoning_summary_part.added",
+                json!({
+                    "item_id": id, "output_index": output_index,
+                    "summary_index": 0,
+                    "part": {"type": "summary_text", "text": ""}
+                }),
+            );
+        }
+        self.items[pos].text.push_str(delta);
+        let (id, output_index) = (self.items[pos].id.clone(), self.items[pos].output_index);
+        self.emit(
+            out,
+            "response.reasoning_summary_text.delta",
+            json!({
+                "item_id": id, "output_index": output_index,
+                "summary_index": 0, "delta": delta
+            }),
+        );
+        true
+    }
+
+    fn push_text(&mut self, out: &mut Vec<String>, delta: &str, refusal: bool) -> bool {
+        if delta.is_empty() {
+            return true;
+        }
+        if !self.retain(delta.len()) {
+            return false;
+        }
+        self.flush_pending_tools(out);
+        self.close_kinds(out, &[ItemKind::Tool, ItemKind::Reasoning], "completed");
+        let pos = self.ensure_content_item(out, ItemKind::Message);
+        let (id, output_index) = (self.items[pos].id.clone(), self.items[pos].output_index);
+        if refusal {
+            // Parts are sequential: close an open text part first.
+            if self.items[pos].text_part_open {
+                self.close_message_parts(out, pos);
+            }
+            if !self.items[pos].refusal_part_open {
+                self.items[pos].refusal_part_open = true;
+                self.items[pos].refusal_part_started = true;
+                let content_index = self.items[pos].refusal_content_index();
+                self.emit(
+                    out,
+                    "response.content_part.added",
+                    json!({
+                        "item_id": id, "output_index": output_index,
+                        "content_index": content_index,
+                        "part": {"type": "refusal", "refusal": ""}
+                    }),
+                );
+            }
+            self.items[pos].refusal.push_str(delta);
+            let content_index = self.items[pos].refusal_content_index();
+            self.emit(
+                out,
+                "response.refusal.delta",
+                json!({
+                    "item_id": id, "output_index": output_index,
+                    "content_index": content_index, "delta": delta
+                }),
+            );
+        } else {
+            if self.items[pos].refusal_part_open {
+                self.close_message_parts(out, pos);
+            }
+            if !self.items[pos].text_part_open {
+                // A text part after a refusal part would need a
+                // fresh content index; the refusal-first shape is
+                // rare enough that a second message item is the
+                // honest representation.
+                if self.items[pos].refusal_part_started {
+                    self.close_item(out, pos, "completed");
+                    return self.push_text(out, delta, false);
+                }
+                self.items[pos].text_part_open = true;
+                self.items[pos].text_part_started = true;
+                self.emit(
+                    out,
+                    "response.content_part.added",
+                    json!({
+                        "item_id": id, "output_index": output_index,
+                        "content_index": 0,
+                        "part": {
+                            "type": "output_text", "text": "",
+                            "annotations": [], "logprobs": []
+                        }
+                    }),
+                );
+            }
+            self.items[pos].text.push_str(delta);
+            self.emit(
+                out,
+                "response.output_text.delta",
+                json!({
+                    "item_id": id, "output_index": output_index,
+                    "content_index": 0, "delta": delta, "logprobs": []
+                }),
+            );
+        }
+        true
+    }
+
+    /// Open every pending (unopened) named tool call in first-seen
+    /// order, emitting buffered function arguments as one delta.
+    /// A nameless call is not callable: its argument text surfaces
+    /// as an incomplete-call message instead of a tool item with
+    /// an empty name.
+    fn flush_pending_tools(&mut self, out: &mut Vec<String>) {
+        let mut keys: Vec<u64> = self.tool_keys.keys().copied().collect();
+        keys.sort_by_key(|key| self.tool_keys[key]);
+        for key in keys {
+            let pos = self.tool_keys[&key];
+            if self.items[pos].open || self.items[pos].done {
+                continue;
+            }
+            if self.items[pos].name.is_empty() {
+                let args = std::mem::take(&mut self.items[pos].arguments);
+                self.items[pos].done = true;
+                self.items[pos].discarded = true;
+                if !args.is_empty() {
+                    self.push_text(out, &format!("[incomplete tool call: ({args})]"), false);
+                }
+                continue;
+            }
+            self.open_item(out, pos);
+            self.emit_buffered_args(out, pos);
+        }
+    }
+
+    fn emit_buffered_args(&mut self, out: &mut Vec<String>, pos: usize) {
+        let item = &self.items[pos];
+        if self.ctx.is_custom(&item.name) || item.emitted_args >= item.arguments.len() {
+            return;
+        }
+        let delta = item.arguments[item.emitted_args..].to_string();
+        let (id, output_index) = (item.id.clone(), item.output_index);
+        self.items[pos].emitted_args = self.items[pos].arguments.len();
+        self.emit(
+            out,
+            "response.function_call_arguments.delta",
+            json!({
+                "item_id": id, "output_index": output_index, "delta": delta
+            }),
+        );
+    }
+
+    fn tool_key(&mut self, tc: &Value) -> u64 {
+        if let Some(index) = tc.get("index").and_then(Value::as_u64) {
+            return index;
+        }
+        if let Some(id) = tc
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(&key) = self.synthetic_keys.get(id) {
+                return key;
+            }
+            let key = self.next_synthetic_key;
+            self.next_synthetic_key += 1;
+            self.synthetic_keys.insert(id.to_string(), key);
+            return key;
+        }
+        let name = tc
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if name.is_empty() {
+            if let Some(key) = self.last_tool_key {
+                return key;
+            }
+        }
+        let key = self.next_synthetic_key;
+        self.next_synthetic_key += 1;
+        key
+    }
+
+    /// Merge one tool-call delta. `Some(message)` when an
+    /// upstream-controlled cap is exceeded: the caller fails the
+    /// stream instead of retaining more state. Identity is
+    /// buffered like the Anthropic translator's — a fragmented
+    /// name / late id must be whole in `output_item.added`, which
+    /// cannot be amended once sent.
+    fn process_tool_delta(&mut self, out: &mut Vec<String>, tc: &Value) -> Option<&'static str> {
+        let func = tc.get("function");
+        let incoming_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+        let incoming_name = func
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let args_owned;
+        let args = match func.and_then(|f| f.get("arguments")) {
+            Some(Value::String(s)) => s.as_str(),
+            Some(Value::Null) | None => "",
+            Some(other) => {
+                args_owned = other.to_string();
+                &args_owned
+            }
+        };
+        if incoming_id.len() > MAX_TOOL_ID_BYTES || incoming_name.len() > MAX_TOOL_NAME_BYTES {
+            return Some("upstream tool-call id/name exceeded the per-stream size limit");
+        }
+        // Tool content closes reasoning/message items first, so
+        // item order matches production order.
+        self.close_kinds(out, &[ItemKind::Reasoning, ItemKind::Message], "completed");
+        let key = self.tool_key(tc);
+        self.last_tool_key = Some(key);
+
+        // The same index reused for a new call (a fresh, unrelated
+        // id after the old call settled): finalize the old item
+        // instead of merging two calls into one.
+        if let Some(&pos) = self.tool_keys.get(&key) {
+            let existing = &self.items[pos];
+            let settled = existing.open || existing.identity_stable;
+            let new_call = !existing.call_id.is_empty()
+                && !incoming_id.is_empty()
+                && existing.call_id != incoming_id
+                && ((!incoming_id.starts_with(&existing.call_id)
+                    && !existing.call_id.starts_with(incoming_id))
+                    || (settled
+                        && incoming_id.len() > existing.call_id.len()
+                        && incoming_id.starts_with(&existing.call_id)));
+            if new_call {
+                if existing.open {
+                    self.close_item(out, pos, "completed");
+                } else {
+                    self.items[pos].done = true;
+                    self.items[pos].discarded = true;
+                }
+                self.tool_keys.remove(&key);
+            }
+        }
+
+        let pos = match self.tool_keys.get(&key) {
+            Some(&pos) => pos,
+            None => {
+                if self.tool_keys.len() >= MAX_TOOL_CALLS_PER_STREAM {
+                    return Some("upstream exceeded the per-stream tool-call limit");
+                }
+                self.items.push(StreamItem::new(ItemKind::Tool));
+                let pos = self.items.len() - 1;
+                self.tool_keys.insert(key, pos);
+                pos
+            }
+        };
+
+        let id_resent = !incoming_id.is_empty() && incoming_id == self.items[pos].call_id;
+        let merged_id = merge_identity_fragment(&self.items[pos].call_id, incoming_id);
+        let merged_name = merge_name_fragment(&self.items[pos].name, incoming_name, id_resent);
+        if merged_id.len() > MAX_TOOL_ID_BYTES || merged_name.len() > MAX_TOOL_NAME_BYTES {
+            return Some("upstream tool-call id/name exceeded the per-stream size limit");
+        }
+        let identity_changed =
+            merged_id != self.items[pos].call_id || merged_name != self.items[pos].name;
+        // A nameless call already flushed as text can still open
+        // properly if its name arrives late.
+        if self.items[pos].discarded && !merged_name.is_empty() {
+            self.items[pos].discarded = false;
+            self.items[pos].done = false;
+        }
+        self.items[pos].call_id = merged_id;
+        self.items[pos].name = merged_name;
+        if identity_changed {
+            self.items[pos].identity_stable = false;
+        } else if !self.items[pos].call_id.is_empty() || !self.items[pos].name.is_empty() {
+            self.items[pos].identity_stable = true;
+        }
+
+        if self.items[pos].discarded {
+            if !args.is_empty() {
+                let text = args.to_string();
+                self.push_text(out, &text, false);
+            }
+            return None;
+        }
+
+        if self.items[pos].open && identity_changed {
+            // The added event already went out with the old
+            // identity: close it and reopen corrected under a new
+            // output index. Arguments already emitted stay with
+            // the old item; the new item starts fresh.
+            self.close_item(out, pos, "completed");
+            let (call_id, name) = (
+                self.items[pos].call_id.clone(),
+                self.items[pos].name.clone(),
+            );
+            self.items.push(StreamItem::new(ItemKind::Tool));
+            let new_pos = self.items.len() - 1;
+            self.items[new_pos].call_id = call_id;
+            self.items[new_pos].name = name;
+            self.items[new_pos].identity_stable = true;
+            self.tool_keys.insert(key, new_pos);
+            self.open_item(out, new_pos);
+            return self.append_tool_args(out, new_pos, args);
+        }
+
+        if !args.is_empty()
+            && self.items[pos].arguments.len() + args.len() > MAX_BUFFERED_ARGS_BYTES_PER_CALL
+            && !self.items[pos].open
+        {
+            return Some("upstream tool-call arguments exceeded the per-stream buffer limit");
+        }
+        self.append_tool_args(out, pos, args)
+    }
+
+    fn append_tool_args(
+        &mut self,
+        out: &mut Vec<String>,
+        pos: usize,
+        args: &str,
+    ) -> Option<&'static str> {
+        if !args.is_empty() {
+            if !self.retain(args.len()) {
+                return Some("upstream output exceeded the per-stream size limit");
+            }
+            self.items[pos].arguments.push_str(args);
+        }
+        let item = &self.items[pos];
+        if item.open {
+            self.emit_buffered_args(out, pos);
+        } else if !item.call_id.is_empty()
+            && !item.name.is_empty()
+            && item.identity_stable
+            && !item.arguments.is_empty()
+        {
+            self.open_item(out, pos);
+            self.emit_buffered_args(out, pos);
+        }
+        None
+    }
+
+    /// Terminal completed/incomplete event with the final output
+    /// and best-known usage. Idempotent once finished.
+    fn finish_terminal(&mut self, out: &mut Vec<String>) {
+        if self.finished {
+            return;
+        }
+        self.ensure_started(out);
+        self.flush_pending_tools(out);
+        let incomplete = matches!(
+            self.finish_reason.as_deref(),
+            Some("length" | "content_filter")
+        );
+        let item_status = if incomplete {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        self.close_kinds(
+            out,
+            &[ItemKind::Reasoning, ItemKind::Message, ItemKind::Tool],
+            item_status,
+        );
+        if self.final_output(item_status).is_empty() {
+            // Nothing usable became an item (e.g. reasoning the
+            // client did not ask to see): an empty message item,
+            // not an empty output.
+            let pos = self.ensure_content_item(out, ItemKind::Message);
+            self.close_item(out, pos, item_status);
+        }
+        let (status, event, details) = match self.finish_reason.as_deref() {
+            Some("length") => (
+                "incomplete",
+                "response.incomplete",
+                json!({"reason": "max_output_tokens"}),
+            ),
+            Some("content_filter") => (
+                "incomplete",
+                "response.incomplete",
+                json!({"reason": "content_filter"}),
+            ),
+            _ => ("completed", "response.completed", Value::Null),
+        };
+        let snapshot = response_snapshot(
+            &self.ctx,
+            &self.ctx.response_id.clone(),
+            status,
+            self.final_output(item_status),
+            self.usage_value(),
+            Value::Null,
+            details,
+        );
+        self.finished = true;
+        self.emit(out, event, json!({"response": snapshot}));
+    }
+}
+
+/// Convert one canonical OpenAI SSE chunk (or `[DONE]`) into
+/// Responses SSE events. No `[DONE]` is ever emitted.
+pub fn openai_chunk_to_responses_events(
+    chunk_str: &str,
+    state: &mut ResponsesStreamState,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if state.finished {
+        return out;
+    }
+    if chunk_str.trim() == "[DONE]" {
+        state.finish_terminal(&mut out);
+        return out;
+    }
+    let parsed: Value = match serde_json::from_str(chunk_str) {
+        Ok(v) => v,
+        Err(_) => return out,
+    };
+    state.ensure_started(&mut out);
+
+    if let Some(err) = parsed.get("error").filter(|e| !e.is_null()) {
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream stream error");
+        let code = err
+            .get("code")
+            .and_then(Value::as_str)
+            .or_else(|| err.get("type").and_then(Value::as_str))
+            .unwrap_or("server_error");
+        out.extend(responses_stream_error_events_typed(state, message, code));
+        return out;
+    }
+
+    // Capture reported usage whenever it arrives; the terminal
+    // event is deferred for it (see finish handling below).
+    let mut saw_usage = false;
+    if let Some(usage) = parsed.get("usage").filter(|u| u.is_object()) {
+        saw_usage =
+            usage.get("prompt_tokens").is_some() || usage.get("completion_tokens").is_some();
+        if let Some(v) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+            state.prompt_tokens = v;
+        }
+        if let Some(v) = usage.get("completion_tokens").and_then(Value::as_u64) {
+            state.completion_tokens = v;
+        }
+        let cached = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(
+                usage
+                    .get("cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+        if cached > 0 {
+            state.cached_tokens = cached;
+        }
+        if let Some(v) = usage
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+        {
+            state.reasoning_tokens = v;
+        }
+        if saw_usage {
+            state.usage_reported = true;
+        }
+    }
+
+    if state.finish_pending {
+        // Only the trailing usage chunk (or an error, handled
+        // above) may still arrive; content after finish_reason is
+        // not part of the response.
+        if saw_usage {
+            state.finish_terminal(&mut out);
+        }
+        return out;
+    }
+
+    let choice = parsed.get("choices").and_then(|c| c.get(0));
+    let delta = choice.and_then(|c| c.get("delta"));
+
+    if let Some(delta) = delta {
+        if let Some(reasoning) = reasoning_text(delta).filter(|t| !t.is_empty()) {
+            if !state.push_reasoning(&mut out, &reasoning) {
+                out.extend(responses_stream_error_events(
+                    state,
+                    "upstream output exceeded the per-stream size limit",
+                ));
+                return out;
+            }
+        }
+        let text = match delta.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.get("type").and_then(Value::as_str),
+                        Some("text" | "output_text")
+                    )
+                })
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => String::new(),
+        };
+        if !text.is_empty() && !state.push_text(&mut out, &text, false) {
+            out.extend(responses_stream_error_events(
+                state,
+                "upstream output exceeded the per-stream size limit",
+            ));
+            return out;
+        }
+        if let Some(refusal) = delta
+            .get("refusal")
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
+        {
+            if !state.push_text(&mut out, refusal, true) {
+                out.extend(responses_stream_error_events(
+                    state,
+                    "upstream output exceeded the per-stream size limit",
+                ));
+                return out;
+            }
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tc in tool_calls {
+                if let Some(message) = state.process_tool_delta(&mut out, tc) {
+                    out.extend(responses_stream_error_events(state, message));
+                    return out;
+                }
+            }
+        } else if let Some(call) = delta.get("function_call") {
+            // Legacy delta spelling, as one index-0 tool call.
+            let tc = json!({
+                "index": 0,
+                "function": {
+                    "name": call.get("name").cloned().unwrap_or_else(|| json!("")),
+                    "arguments": call.get("arguments").cloned().unwrap_or_else(|| json!(""))
+                }
+            });
+            if let Some(message) = state.process_tool_delta(&mut out, &tc) {
+                out.extend(responses_stream_error_events(state, message));
+                return out;
+            }
+        }
+    }
+
+    if let Some(finish) = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .filter(|f| !f.is_empty())
+    {
+        state.finish_reason = Some(finish.to_string());
+        // Close items now; defer only the terminal event so a
+        // trailing usage chunk lands in it.
+        state.flush_pending_tools(&mut out);
+        let item_status = if matches!(finish, "length" | "content_filter") {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        state.close_kinds(
+            &mut out,
+            &[ItemKind::Reasoning, ItemKind::Message, ItemKind::Tool],
+            item_status,
+        );
+        if state.usage_reported {
+            state.finish_terminal(&mut out);
+        } else {
+            state.finish_pending = true;
+        }
+    }
+    out
+}
+
+/// Error terminal: an `error` event followed by
+/// `response.failed` with whatever output had accumulated.
+pub fn responses_stream_error_events(
+    state: &mut ResponsesStreamState,
+    message: &str,
+) -> Vec<String> {
+    responses_stream_error_events_typed(state, message, "server_error")
+}
+
+/// [`responses_stream_error_events`] preserving an upstream error
+/// code.
+pub fn responses_stream_error_events_typed(
+    state: &mut ResponsesStreamState,
+    message: &str,
+    code: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if state.finished {
+        return out;
+    }
+    state.ensure_started(&mut out);
+    state.flush_pending_tools(&mut out);
+    state.close_kinds(
+        &mut out,
+        &[ItemKind::Reasoning, ItemKind::Message, ItemKind::Tool],
+        "incomplete",
+    );
+    let error = json!({"code": code, "message": message});
+    state.emit(
+        &mut out,
+        "error",
+        json!({"code": code, "message": message, "param": null}),
+    );
+    let usage = if state.usage_reported {
+        state.usage_value()
+    } else {
+        Value::Null
+    };
+    let snapshot = response_snapshot(
+        &state.ctx,
+        &state.ctx.response_id.clone(),
+        "failed",
+        state.final_output("incomplete"),
+        usage,
+        error,
+        Value::Null,
+    );
+    state.errored = true;
+    state.finished = true;
+    state.emit(&mut out, "response.failed", json!({"response": snapshot}));
+    out
+}
+
+/// Flush the deferred terminal event at stream end (channel
+/// closed without `[DONE]`): best-known usage, no fabricated
+/// content. No-op once a terminal event went out.
+pub fn responses_stream_finish_events(state: &mut ResponsesStreamState) -> Vec<String> {
+    let mut out = Vec::new();
+    if !state.finished {
+        state.finish_terminal(&mut out);
+    }
+    out
+}
+
+/// Synthesize a well-formed Responses SSE sequence from a
+/// complete response object — the defensive path for a stream
+/// request whose upstream answered plain JSON after the server
+/// committed to SSE (early commit). Each item replays as
+/// added / one delta / done with its full payload.
+pub fn responses_response_to_stream_events(response: &Value) -> Vec<String> {
+    let mut sequence = 0u64;
+    let mut out: Vec<String> = Vec::new();
+    let mut emit = |out: &mut Vec<String>, event: &str, mut data: Value| {
+        data["type"] = json!(event);
+        data["sequence_number"] = json!(sequence);
+        sequence += 1;
+        out.push(frame(event, data));
+    };
+
+    let mut in_progress = response.clone();
+    in_progress["status"] = json!("in_progress");
+    in_progress["output"] = json!([]);
+    in_progress["usage"] = Value::Null;
+    in_progress["error"] = Value::Null;
+    in_progress["incomplete_details"] = Value::Null;
+    emit(
+        &mut out,
+        "response.created",
+        json!({"response": in_progress.clone()}),
+    );
+    emit(
+        &mut out,
+        "response.in_progress",
+        json!({"response": in_progress}),
+    );
+
+    let items = response
+        .get("output")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (output_index, item) in items.iter().enumerate() {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = item.get("id").cloned().unwrap_or_else(|| json!(""));
+        let mut added = item.clone();
+        match kind {
+            "reasoning" => added["summary"] = json!([]),
+            "message" => {
+                added["status"] = json!("in_progress");
+                added["content"] = json!([]);
+            }
+            "function_call" => {
+                added["status"] = json!("in_progress");
+                added["arguments"] = json!("");
+            }
+            "custom_tool_call" => {
+                added["status"] = json!("in_progress");
+                added["input"] = json!("");
+            }
+            _ => {}
+        }
+        emit(
+            &mut out,
+            "response.output_item.added",
+            json!({"output_index": output_index, "item": added}),
+        );
+        match kind {
+            "reasoning" => {
+                let summary = item
+                    .get("summary")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for (summary_index, part) in summary.iter().enumerate() {
+                    let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                    emit(
+                        &mut out,
+                        "response.reasoning_summary_part.added",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "summary_index": summary_index,
+                            "part": {"type": "summary_text", "text": ""}
+                        }),
+                    );
+                    if !text.is_empty() {
+                        emit(
+                            &mut out,
+                            "response.reasoning_summary_text.delta",
+                            json!({
+                                "item_id": id, "output_index": output_index,
+                                "summary_index": summary_index, "delta": text
+                            }),
+                        );
+                    }
+                    emit(
+                        &mut out,
+                        "response.reasoning_summary_text.done",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "summary_index": summary_index, "text": text
+                        }),
+                    );
+                    emit(
+                        &mut out,
+                        "response.reasoning_summary_part.done",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "summary_index": summary_index, "part": part
+                        }),
+                    );
+                }
+            }
+            "message" => {
+                let parts = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for (content_index, part) in parts.iter().enumerate() {
+                    let part_kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    let mut added_part = part.clone();
+                    if part_kind == "output_text" {
+                        added_part["text"] = json!("");
+                    } else if part_kind == "refusal" {
+                        added_part["refusal"] = json!("");
+                    }
+                    emit(
+                        &mut out,
+                        "response.content_part.added",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "content_index": content_index, "part": added_part
+                        }),
+                    );
+                    match part_kind {
+                        "output_text" => {
+                            let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                            if !text.is_empty() {
+                                emit(
+                                    &mut out,
+                                    "response.output_text.delta",
+                                    json!({
+                                        "item_id": id, "output_index": output_index,
+                                        "content_index": content_index,
+                                        "delta": text, "logprobs": []
+                                    }),
+                                );
+                            }
+                            emit(
+                                &mut out,
+                                "response.output_text.done",
+                                json!({
+                                    "item_id": id, "output_index": output_index,
+                                    "content_index": content_index,
+                                    "text": text, "logprobs": []
+                                }),
+                            );
+                        }
+                        "refusal" => {
+                            let refusal = part.get("refusal").and_then(Value::as_str).unwrap_or("");
+                            if !refusal.is_empty() {
+                                emit(
+                                    &mut out,
+                                    "response.refusal.delta",
+                                    json!({
+                                        "item_id": id, "output_index": output_index,
+                                        "content_index": content_index, "delta": refusal
+                                    }),
+                                );
+                            }
+                            emit(
+                                &mut out,
+                                "response.refusal.done",
+                                json!({
+                                    "item_id": id, "output_index": output_index,
+                                    "content_index": content_index, "refusal": refusal
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                    emit(
+                        &mut out,
+                        "response.content_part.done",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "content_index": content_index, "part": part
+                        }),
+                    );
+                }
+            }
+            "function_call" => {
+                let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                if !arguments.is_empty() {
+                    emit(
+                        &mut out,
+                        "response.function_call_arguments.delta",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "delta": arguments
+                        }),
+                    );
+                }
+                emit(
+                    &mut out,
+                    "response.function_call_arguments.done",
+                    json!({
+                        "item_id": id, "output_index": output_index,
+                        "arguments": arguments
+                    }),
+                );
+            }
+            "custom_tool_call" => {
+                let input = item.get("input").and_then(Value::as_str).unwrap_or("");
+                if !input.is_empty() {
+                    emit(
+                        &mut out,
+                        "response.custom_tool_call_input.delta",
+                        json!({
+                            "item_id": id, "output_index": output_index,
+                            "delta": input
+                        }),
+                    );
+                }
+                emit(
+                    &mut out,
+                    "response.custom_tool_call_input.done",
+                    json!({
+                        "item_id": id, "output_index": output_index, "input": input
+                    }),
+                );
+            }
+            _ => {}
+        }
+        emit(
+            &mut out,
+            "response.output_item.done",
+            json!({"output_index": output_index, "item": item}),
+        );
+    }
+
+    let terminal = match response.get("status").and_then(Value::as_str) {
+        Some("incomplete") => "response.incomplete",
+        Some("failed") => "response.failed",
+        _ => "response.completed",
+    };
+    emit(&mut out, terminal, json!({"response": response}));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn translate(body: Value) -> (Value, ResponsesContext) {
+        responses_to_openai_request(&body).expect("translates")
+    }
+
+    fn reject(body: Value) -> ResponsesError {
+        responses_to_openai_request(&body).expect_err("rejected")
+    }
+
+    #[test]
+    fn instructions_and_string_input_become_system_and_user() {
+        let (canonical, ctx) = translate(json!({
+            "model": "m", "instructions": "be terse", "input": "hi"
+        }));
+        assert_eq!(
+            canonical["messages"],
+            json!([
+                {"role": "system", "content": "be terse"},
+                {"role": "user", "content": "hi"}
+            ])
+        );
+        assert_eq!(ctx.instructions.as_deref(), Some("be terse"));
+        assert!(ctx.response_id.starts_with("resp_"));
+    }
+
+    #[test]
+    fn codex_shaped_history_merges_calls_and_wraps_custom() {
+        // The Codex turn shape: developer message, user parts,
+        // reasoning + custom apply_patch call, its output, then a
+        // function call + output. Consecutive calls merge into one
+        // assistant message; the custom input wraps as {"input":…}.
+        let (canonical, ctx) = translate(json!({
+            "model": "m",
+            "instructions": "sys",
+            "input": [
+                {"type": "message", "role": "developer",
+                 "content": [{"type": "input_text", "text": "dev"}]},
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "patch it"},
+                             {"type": "input_image", "image_url": "data:image/png;base64,AA", "detail": "high"}]},
+                {"type": "reasoning", "id": "rs_1",
+                 "summary": [{"type": "summary_text", "text": "thinking"}],
+                 "encrypted_content": "opaque"},
+                {"type": "custom_tool_call", "call_id": "call_1",
+                 "name": "apply_patch", "input": "*** Begin Patch"},
+                {"type": "function_call", "call_id": "call_2",
+                 "name": "shell", "arguments": "{\"cmd\":\"ls\"}"},
+                {"type": "custom_tool_call_output", "call_id": "call_1",
+                 "output": "done"},
+                {"type": "function_call_output", "call_id": "call_2",
+                 "output": [{"type": "input_text", "text": "file.txt"}]}
+            ],
+            "tools": [
+                {"type": "custom", "name": "apply_patch",
+                 "description": "patch",
+                 "format": {"type": "grammar", "syntax": "lark",
+                            "definition": "start: \"*** Begin Patch\""}},
+                {"type": "function", "name": "shell",
+                 "parameters": {"type": "object",
+                                "properties": {"cmd": {"type": "string"}}},
+                 "strict": true}
+            ],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false,
+            "reasoning": {"effort": "max", "summary": "auto"},
+            "include": ["reasoning.encrypted_content"],
+            "store": true,
+            "stream": true
+        }));
+        let messages = canonical["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 6, "{canonical}");
+        assert_eq!(messages[1]["role"], "developer");
+        assert_eq!(messages[2]["content"][1]["type"], "image_url");
+        assert_eq!(messages[2]["content"][1]["image_url"]["detail"], "high");
+        // Reasoning + both calls merged into one assistant message.
+        assert_eq!(messages[3]["role"], "assistant");
+        assert_eq!(messages[3]["reasoning_content"], "thinking");
+        let calls = messages[3]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "call_1");
+        assert_eq!(
+            calls[0]["function"]["arguments"],
+            "{\"input\":\"*** Begin Patch\"}"
+        );
+        assert_eq!(calls[1]["function"]["arguments"], "{\"cmd\":\"ls\"}");
+        assert_eq!(messages[4]["role"], "tool");
+        assert_eq!(messages[4]["tool_call_id"], "call_1");
+        assert_eq!(messages[5]["content"], "file.txt");
+        // Tools nested; custom gains the input schema + grammar.
+        let tools = canonical["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["function"]["name"], "apply_patch");
+        assert_eq!(
+            tools[0]["function"]["parameters"]["required"],
+            json!(["input"])
+        );
+        assert!(tools[0]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("*** Begin Patch"));
+        assert_eq!(tools[1]["function"]["strict"], true);
+        assert_eq!(canonical["parallel_tool_calls"], false);
+        assert_eq!(canonical["reasoning_effort"], "xhigh");
+        assert_eq!(canonical["stream"], true);
+        assert!(ctx.summary_requested);
+        assert!(ctx.is_custom("apply_patch"));
+        // No canonical extensions anywhere.
+        assert!(!canonical.to_string().contains("_vibe_"), "{canonical}");
+    }
+
+    #[test]
+    fn encrypted_only_reasoning_and_assistant_message_merge() {
+        let (canonical, _) = translate(json!({
+            "model": "m",
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "reasoning", "encrypted_content": "opaque", "summary": []},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "hello"}]},
+                {"type": "function_call", "call_id": "call_9",
+                 "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_9", "output": "ok"}
+            ]
+        }));
+        let messages = canonical["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "{canonical}");
+        assert_eq!(messages[1]["content"], "hello");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_9");
+        assert!(messages[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn file_parts_and_file_id_only_reject() {
+        let (canonical, _) = translate(json!({
+            "model": "m",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_file", "filename": "a.pdf",
+                 "file_data": "data:application/pdf;base64,AA"},
+                {"type": "input_file", "file_url": "https://x.test/b.pdf"}
+            ]}]
+        }));
+        let content = &canonical["messages"][0]["content"];
+        assert_eq!(content[0]["type"], "file");
+        assert_eq!(content[0]["file"]["filename"], "a.pdf");
+        assert_eq!(content[1]["file"]["file_data"], "https://x.test/b.pdf");
+
+        let err = reject(json!({
+            "model": "m",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_file", "file_id": "file_1"}
+            ]}]
+        }));
+        assert_eq!(err.param.as_deref(), Some("input[0].content[0].file_id"));
+        let err = reject(json!({
+            "model": "m",
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "file_id": "file_1"}
+            ]}]
+        }));
+        assert_eq!(err.param.as_deref(), Some("input[0].content[0].file_id"));
+    }
+
+    #[test]
+    fn stateful_and_server_features_reject_with_param() {
+        for (field, value) in [
+            ("previous_response_id", json!("resp_1")),
+            ("conversation", json!("conv_1")),
+            ("prompt", json!({"id": "pmpt_1"})),
+            ("background", json!(true)),
+        ] {
+            let mut body = json!({"model": "m", "input": "hi"});
+            body[field] = value;
+            let err = reject(body);
+            assert_eq!(err.param.as_deref(), Some(field), "{field}");
+        }
+        let err = reject(json!({
+            "model": "m",
+            "input": [{"type": "item_reference", "id": "msg_1"}]
+        }));
+        assert_eq!(err.param.as_deref(), Some("input[0].type"));
+        assert!(err.message.contains("item_reference"), "{err}");
+        for kind in ["web_search_call", "file_search_call", "mcp_call", "banana"] {
+            let err = reject(json!({
+                "model": "m",
+                "input": [{"type": kind, "id": "x"}]
+            }));
+            assert_eq!(err.param.as_deref(), Some("input[0].type"), "{kind}");
+            assert!(err.message.contains(kind), "{err}");
+        }
+        // background: false / store / include / truncation auto pass.
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi", "background": false,
+            "store": true, "include": ["reasoning.encrypted_content"],
+            "truncation": "auto"
+        }));
+        let resp = openai_to_responses_response(&json!({"choices": []}), &ctx);
+        assert_eq!(resp["store"], false);
+        assert_eq!(resp["truncation"], "disabled");
+        assert_eq!(resp["background"], false);
+    }
+
+    #[test]
+    fn built_in_tools_reject_listing_type() {
+        for kind in [
+            "web_search",
+            "web_search_preview",
+            "file_search",
+            "code_interpreter",
+            "computer_use_preview",
+            "image_generation",
+            "local_shell",
+            "mcp",
+        ] {
+            let err = reject(json!({
+                "model": "m", "input": "hi",
+                "tools": [{"type": kind}]
+            }));
+            assert_eq!(err.param.as_deref(), Some("tools[0].type"), "{kind}");
+            assert!(err.message.contains(kind), "{err}");
+        }
+    }
+
+    #[test]
+    fn orphan_tool_output_rejects() {
+        let err = reject(json!({
+            "model": "m",
+            "input": [{"type": "function_call_output",
+                       "call_id": "call_nope", "output": "x"}]
+        }));
+        assert_eq!(err.param.as_deref(), Some("input[0].call_id"));
+    }
+
+    #[test]
+    fn tool_choice_forms() {
+        let tools = json!([
+            {"type": "function", "name": "a", "parameters": {"type": "object"}},
+            {"type": "custom", "name": "b"}
+        ]);
+        let (canonical, ctx) = translate(json!({
+            "model": "m", "input": "hi", "tools": tools.clone(),
+            "tool_choice": {"type": "custom", "name": "b"}
+        }));
+        assert_eq!(
+            canonical["tool_choice"],
+            json!({"type": "function", "function": {"name": "b"}})
+        );
+        assert_eq!(ctx.tool_choice["type"], "custom");
+
+        // allowed_tools filters the canonical list, mode enforced.
+        let (canonical, _) = translate(json!({
+            "model": "m", "input": "hi", "tools": tools.clone(),
+            "tool_choice": {"type": "allowed_tools", "mode": "required",
+                            "tools": [{"type": "function", "name": "a"}]}
+        }));
+        assert_eq!(canonical["tool_choice"], "required");
+        let kept = canonical["tools"].as_array().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["function"]["name"], "a");
+
+        let err = reject(json!({
+            "model": "m", "input": "hi", "tools": tools,
+            "tool_choice": {"type": "function", "name": "ghost"}
+        }));
+        assert_eq!(err.param.as_deref(), Some("tool_choice.name"));
+        let err = reject(json!({
+            "model": "m", "input": "hi", "tool_choice": "sometimes"
+        }));
+        assert_eq!(err.param.as_deref(), Some("tool_choice"));
+    }
+
+    #[test]
+    fn reasoning_text_and_sampling_mapping() {
+        let (canonical, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "reasoning": {"effort": "high", "summary": "concise"},
+            "text": {"format": {"type": "json_schema", "name": "out",
+                                "schema": {"type": "object"}, "strict": true},
+                     "verbosity": "low"},
+            "max_output_tokens": 512,
+            "temperature": 0.2, "top_p": 0.9
+        }));
+        assert_eq!(canonical["reasoning_effort"], "high");
+        assert_eq!(canonical["max_tokens"], 512);
+        assert_eq!(canonical["verbosity"], "low");
+        assert_eq!(canonical["response_format"]["json_schema"]["name"], "out");
+        assert_eq!(
+            ctx.reasoning,
+            json!({"effort": "high", "summary": "concise"})
+        );
+        assert_eq!(ctx.max_output_tokens, Some(512));
+
+        let err = reject(json!({
+            "model": "m", "input": "hi", "reasoning": {"effort": "ludicrous"}
+        }));
+        assert_eq!(err.param.as_deref(), Some("reasoning.effort"));
+        let err = reject(json!({
+            "model": "m", "input": "hi", "text": {"verbosity": "chatty"}
+        }));
+        assert_eq!(err.param.as_deref(), Some("text.verbosity"));
+        let err = reject(json!({
+            "model": "m", "input": "hi",
+            "text": {"format": {"type": "json_schema"}}
+        }));
+        assert_eq!(err.param.as_deref(), Some("text.format.schema"));
+    }
+
+    #[test]
+    fn response_shape_completed_with_tools_and_usage() {
+        let (_, ctx) = translate(json!({
+            "model": "good/m", "instructions": "sys", "input": "hi",
+            "tools": [{"type": "custom", "name": "apply_patch"},
+                      {"type": "function", "name": "shell"}],
+            "reasoning": {"effort": "low", "summary": "auto"}
+        }));
+        let resp = openai_to_responses_response(
+            &json!({
+                "id": "chatcmpl-1", "model": "m",
+                "choices": [{
+                    "message": {
+                        "role": "assistant", "content": "",
+                        "reasoning_content": "plan",
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function",
+                             "function": {"name": "apply_patch",
+                                          "arguments": "{\"input\":\"*** Begin Patch\"}"}},
+                            {"id": "call_2", "type": "function",
+                             "function": {"name": "shell",
+                                          "arguments": "{\"cmd\":\"ls\"}"}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                          "prompt_tokens_details": {"cached_tokens": 4},
+                          "completion_tokens_details": {"reasoning_tokens": 2}}
+            }),
+            &ctx,
+        );
+        assert!(resp["id"].as_str().unwrap().starts_with("resp_"));
+        assert_eq!(resp["object"], "response");
+        assert_eq!(resp["status"], "completed");
+        assert_eq!(resp["model"], "good/m");
+        assert_eq!(resp["instructions"], "sys");
+        assert_eq!(resp["previous_response_id"], Value::Null);
+        assert_eq!(resp["error"], Value::Null);
+        let output = resp["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3, "{resp}");
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["summary"][0]["text"], "plan");
+        assert_eq!(output[1]["type"], "custom_tool_call");
+        assert_eq!(output[1]["call_id"], "call_1");
+        assert_eq!(output[1]["input"], "*** Begin Patch");
+        assert_eq!(output[2]["type"], "function_call");
+        assert_eq!(output[2]["arguments"], "{\"cmd\":\"ls\"}");
+        assert_eq!(resp["usage"]["input_tokens"], 10);
+        assert_eq!(resp["usage"]["input_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(resp["usage"]["output_tokens"], 5);
+        assert_eq!(
+            resp["usage"]["output_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(resp["usage"]["total_tokens"], 15);
+        // Tools echo flat, as sent.
+        assert_eq!(resp["tools"][0]["type"], "custom");
+    }
+
+    #[test]
+    fn response_incomplete_and_honest_zero_usage() {
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi"}));
+        for (finish, reason) in [
+            ("length", "max_output_tokens"),
+            ("content_filter", "content_filter"),
+        ] {
+            let resp = openai_to_responses_response(
+                &json!({"choices": [{
+                    "message": {"role": "assistant", "content": "partial"},
+                    "finish_reason": finish
+                }]}),
+                &ctx,
+            );
+            assert_eq!(resp["status"], "incomplete", "{finish}");
+            assert_eq!(resp["incomplete_details"]["reason"], reason);
+            assert_eq!(resp["output"][0]["status"], "incomplete");
+            assert_eq!(resp["output"][0]["content"][0]["text"], "partial");
+            assert_eq!(resp["usage"]["input_tokens"], 0);
+            assert_eq!(resp["usage"]["total_tokens"], 0);
+        }
+        // Reasoning text without a summary request: no item.
+        let resp = openai_to_responses_response(
+            &json!({"choices": [{
+                "message": {"role": "assistant", "content": "hi",
+                            "reasoning_content": "secret"},
+                "finish_reason": "stop"
+            }]}),
+            &ctx,
+        );
+        assert_eq!(resp["output"].as_array().unwrap().len(), 1);
+        assert_eq!(resp["output"][0]["type"], "message");
+    }
+
+    fn parse_events(frames: &[String]) -> Vec<Value> {
+        frames
+            .iter()
+            .map(|frame| {
+                let data = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .expect("data line");
+                assert_ne!(data, "[DONE]", "responses streams have no [DONE]");
+                serde_json::from_str(data).expect("event json")
+            })
+            .collect()
+    }
+
+    fn event_types(frames: &[String]) -> Vec<String> {
+        parse_events(frames)
+            .iter()
+            .map(|e| e["type"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn stream_golden_sequence_reasoning_text_custom_tool() {
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi", "stream": true,
+            "tools": [{"type": "custom", "name": "apply_patch"}],
+            "reasoning": {"effort": "low", "summary": "auto"}
+        }));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"pla"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"n"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"content":"Patching"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"apply_patch","arguments":""}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"input\":\"*** Begin"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":" Patch\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}"#,
+            "[DONE]",
+        ] {
+            frames.extend(openai_chunk_to_responses_events(chunk, &mut state));
+        }
+        assert_eq!(
+            event_types(&frames),
+            vec![
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.custom_tool_call_input.delta",
+                "response.custom_tool_call_input.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        let events = parse_events(&frames);
+        // Monotonic sequence numbers from 0.
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event["sequence_number"], i, "{event}");
+        }
+        // Custom input arrives whole, unwrapped, in one delta.
+        let delta = events
+            .iter()
+            .find(|e| e["type"] == "response.custom_tool_call_input.delta")
+            .unwrap();
+        assert_eq!(delta["delta"], "*** Begin Patch");
+        let completed = events.last().unwrap();
+        assert_eq!(completed["response"]["status"], "completed");
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 9);
+        let output = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0]["summary"][0]["text"], "plan");
+        assert_eq!(output[1]["content"][0]["text"], "Patching");
+        assert_eq!(output[2]["type"], "custom_tool_call");
+        assert_eq!(output[2]["call_id"], "call_1");
+        assert_eq!(output[2]["input"], "*** Begin Patch");
+        assert!(state.finished && !state.errored);
+    }
+
+    #[test]
+    fn stream_function_arguments_and_incomplete_terminal() {
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi", "stream": true,
+            "tools": [{"type": "function", "name": "shell"}]
+        }));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"shell","arguments":"{\"cmd\":"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]},"finish_reason":"length"}]}"#,
+            "[DONE]",
+        ] {
+            frames.extend(openai_chunk_to_responses_events(chunk, &mut state));
+        }
+        let types = event_types(&frames);
+        assert_eq!(
+            types.last().map(String::as_str),
+            Some("response.incomplete")
+        );
+        let events = parse_events(&frames);
+        let terminal = events.last().unwrap();
+        assert_eq!(
+            terminal["response"]["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(terminal["response"]["output"][0]["status"], "incomplete");
+        assert_eq!(
+            terminal["response"]["output"][0]["arguments"],
+            "{\"cmd\":\"ls\"}"
+        );
+        // No usage reported: honest zeros in the terminal.
+        assert_eq!(terminal["response"]["usage"]["total_tokens"], 0);
+    }
+
+    #[test]
+    fn stream_error_and_finish_events() {
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi", "stream": true}));
+        let mut state = ResponsesStreamState::new(ctx.clone());
+        let frames =
+            responses_stream_error_events(&mut state, "upstream stream ended without any content");
+        assert_eq!(
+            event_types(&frames),
+            vec![
+                "response.created",
+                "response.in_progress",
+                "error",
+                "response.failed"
+            ]
+        );
+        assert!(state.errored && state.finished);
+        // Terminal already out: finish is a no-op.
+        assert!(responses_stream_finish_events(&mut state).is_empty());
+
+        // In-stream error payload keeps its code.
+        let mut state = ResponsesStreamState::new(ctx.clone());
+        let frames = openai_chunk_to_responses_events(
+            r#"{"error":{"message":"boom","code":"rate_limit"}}"#,
+            &mut state,
+        );
+        let events = parse_events(&frames);
+        assert_eq!(events[2]["code"], "rate_limit");
+        assert_eq!(events[3]["response"]["error"]["code"], "rate_limit");
+
+        // Channel closed mid-stream: finish flushes a terminal.
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = openai_chunk_to_responses_events(
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            &mut state,
+        );
+        frames.extend(responses_stream_finish_events(&mut state));
+        assert_eq!(
+            event_types(&frames).last().map(String::as_str),
+            Some("response.completed")
+        );
+    }
+
+    #[test]
+    fn response_replays_as_stream_events() {
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "tools": [{"type": "custom", "name": "apply_patch"}],
+            "reasoning": {"summary": "auto"}
+        }));
+        let resp = openai_to_responses_response(
+            &json!({"choices": [{
+                "message": {"role": "assistant", "content": "go",
+                            "reasoning_content": "plan",
+                            "tool_calls": [{"id": "call_1", "type": "function",
+                                "function": {"name": "apply_patch",
+                                             "arguments": "{\"input\":\"P\"}"}}]},
+                "finish_reason": "tool_calls"
+            }], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}),
+            &ctx,
+        );
+        let frames = responses_response_to_stream_events(&resp);
+        let types = event_types(&frames);
+        assert_eq!(types.first().map(String::as_str), Some("response.created"));
+        assert_eq!(types.last().map(String::as_str), Some("response.completed"));
+        assert!(types.contains(&"response.custom_tool_call_input.delta".to_string()));
+        let events = parse_events(&frames);
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event["sequence_number"], i);
+        }
+        assert_eq!(events.last().unwrap()["response"], resp);
+    }
+}

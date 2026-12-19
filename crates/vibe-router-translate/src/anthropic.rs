@@ -14,8 +14,9 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use crate::common::{
-    base64_encode, budget_to_effort, copy_cache_control, is_server_tool_block,
-    parse_tool_arguments, server_tool_placeholder, ToolArguments,
+    base64_encode, budget_to_effort, copy_cache_control, frame, is_server_tool_block,
+    merge_identity_fragment, merge_name_fragment, parse_tool_arguments, server_tool_placeholder,
+    ToolArguments,
 };
 
 /// Bounds on upstream-controlled tool-call state in one stream.
@@ -1547,10 +1548,6 @@ fn message_text(message: &Value) -> String {
 
 // ---------------------------------------------------------------- streaming
 
-fn frame(event: &str, data: Value) -> String {
-    format!("event: {event}\ndata: {data}\n\n")
-}
-
 /// Convert an incoming OpenAI SSE chunk (or `[DONE]`) into Anthropic SSE events.
 pub fn openai_chunk_to_anthropic_events(
     chunk_str: &str,
@@ -1965,38 +1962,6 @@ fn tool_key(state: &mut AnthropicStreamState, tc: &Value) -> u64 {
     let key = state.next_synthetic_key;
     state.next_synthetic_key += 1;
     key
-}
-
-/// Merge an id fragment into the accumulated value. Providers
-/// send identity three ways: complete once, as append fragments
-/// (`call_` + `1`), or cumulative (`call_` + `call_1`). A repeat
-/// of the accumulated value is a re-send, not a fragment.
-fn merge_identity_fragment(accumulated: &str, fragment: &str) -> String {
-    if fragment.is_empty() || fragment == accumulated {
-        return accumulated.to_string();
-    }
-    if accumulated.is_empty() {
-        return fragment.to_string();
-    }
-    if fragment.starts_with(accumulated) {
-        return fragment.to_string();
-    }
-    if accumulated.starts_with(fragment) {
-        return accumulated.to_string();
-    }
-    format!("{accumulated}{fragment}")
-}
-
-/// Merge a *name* fragment. Like ids, except a repeated fragment
-/// with no id beside it is an append fragment, not a re-send:
-/// `a` + `a` is the name `aa` arriving in two pieces. A repeat
-/// that arrives with the call's id is the provider re-stating
-/// the whole identity, and collapses.
-fn merge_name_fragment(accumulated: &str, fragment: &str, id_resent: bool) -> String {
-    if !fragment.is_empty() && fragment == accumulated && !id_resent {
-        return format!("{accumulated}{fragment}");
-    }
-    merge_identity_fragment(accumulated, fragment)
 }
 
 /// True when `incoming` is a *different* call reusing an index:

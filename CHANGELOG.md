@@ -6,6 +6,42 @@ such change is called out below.
 
 ## Unreleased
 
+- **OpenAI Responses endpoint** (wave 29 batch 1):
+  `POST /v1/responses` — the third client surface, for Codex.
+  Requests translate to the canonical OpenAI-chat shape at
+  ingress (no `_vibe_*` extensions; echo state rides server-side
+  in `ResponsesContext`) and answers translate back: `resp_`
+  ids, reasoning (only when a summary was requested) / message /
+  `function_call` / `custom_tool_call` output items, `length` /
+  `content_filter` finishes as `incomplete` with
+  `incomplete_details`, honest usage (cached/reasoning token
+  details, zero when unreported). Instructions, string/array
+  input (message, reasoning, function/custom call + output items;
+  consecutive calls merge into one assistant turn), flat function
+  tools, custom tools (canonical `{"input": …}` function wrapper,
+  grammar folded into the description — Codex's `apply_patch`),
+  `tool_choice` incl. `allowed_tools` (enforced by filtering),
+  `reasoning.effort` (`max` → `xhigh`), `text.format` /
+  `verbosity`, `max_output_tokens`. Streaming emits the full
+  Responses event lifecycle with monotonic `sequence_number` and
+  no `[DONE]`; `response.created`/`in_progress` stay lazy behind
+  the usable-payload gate, the terminal
+  completed/incomplete/failed event defers until usage lands,
+  and a shapeless stream books 502 with error events. Loud `400`
+  + `param` for what the Router cannot do: `previous_response_id`
+  / `conversation` / `prompt` / `background: true` /
+  `item_reference` (no stored responses), built-in server tools
+  (`web_search`, …), unknown/server input items, orphan tool
+  outputs, `file_id`-only image/file parts. `store`/`include`
+  accepted and ignored (`store` echoes `false`);
+  `truncation: "auto"` echoes `"disabled"`. Non-streaming
+  answers cache on the canonical key; Responses streams are not
+  stream-cached in v1. Auth, concurrency permit, alias, Caveman
+  (before the cache key), judge-retry, disconnect accounting,
+  early-commit, telemetry headers, and usage recording match the
+  other surfaces. The Codex connect snippet is unblocked
+  (`vibe-router env codex` now prints a working provider block).
+
 - **Tool connection snippets + Caveman mode** (wave 28 batch 3):
   one shared pure snippet renderer (`vibe-router-config::connect`)
   behind `vibe-router env <tool>` (`claude-code` — now also
