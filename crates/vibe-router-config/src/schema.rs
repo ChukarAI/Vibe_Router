@@ -2662,6 +2662,25 @@ pub struct StrategyConfig {
     /// [`Self::max_price_input_per_mtok`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_price_output_per_mtok: Option<f64>,
+    /// Honour a client-sent `models[]` fallback list
+    /// (`strategy.allow_client_model_lists`, wave 48): an
+    /// ordered chain across different models, each entry
+    /// resolved like a direct `model` request and
+    /// concatenated, with every operator gate (data policy,
+    /// price ceiling, daily budget, capability, provider
+    /// preference) applied per candidate. Default `false` —
+    /// the conservative default from
+    /// `docs/design/models-fallback-list.md`, pending the
+    /// owner's call: the list grants no new reach (any
+    /// authenticated client can address any entry directly),
+    /// but it changes spend shape, falling through to a paid
+    /// model an operator-curated combo would never have
+    /// included, bounded only by the budget gate and price
+    /// ceiling. While off, a request carrying `models` is a
+    /// loud 400 naming this switch — never forwarded for an
+    /// upstream to reinterpret, never silently dropped.
+    #[serde(default)]
+    pub allow_client_model_lists: bool,
 }
 
 impl StrategyConfig {
@@ -2796,6 +2815,7 @@ impl Default for StrategyConfig {
             data_policy: None,
             max_price_input_per_mtok: None,
             max_price_output_per_mtok: None,
+            allow_client_model_lists: false,
         }
     }
 }
@@ -3670,6 +3690,20 @@ id = "gpt-plain:free"
         let toml = format!("[server]\ncombo_latency_ordering = true\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(cfg.server.combo_latency_ordering);
+    }
+
+    #[test]
+    fn client_model_lists_default_off_and_opt_in_parses() {
+        // Wave 48: `models[]` is honoured only on operator
+        // opt-in (conservative default pending owner call).
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(
+            !cfg.strategy.allow_client_model_lists,
+            "client model lists are opt-in"
+        );
+        let toml = format!("[strategy]\nallow_client_model_lists = true\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert!(cfg.strategy.allow_client_model_lists);
     }
 
     #[test]

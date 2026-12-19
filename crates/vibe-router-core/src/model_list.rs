@@ -1,0 +1,259 @@
+//! Client `models[]` fallback list (wave 48 batch B).
+//!
+//! OpenRouter-style ordered fallback across *different*
+//! models: `models: ["a/model", "b/model"]` beside (or
+//! instead of) `model`. Provider preference
+//! ([`crate::ProviderPreference`]) reorders providers of one
+//! resolved chain; this chains the resolutions of several
+//! client-ranked model strings. Design and the owner
+//! decisions taken as conservative defaults:
+//! `docs/design/models-fallback-list.md`.
+//!
+//! Semantics implemented here (parsing only; resolution and
+//! gates live in the routing driver):
+//! - `models` must be a non-empty array of non-empty strings,
+//!   at most [`MAX_MODEL_LIST_ENTRIES`] entries; anything
+//!   else is a loud error naming the problem, never silently
+//!   ignored or forwarded. `null` is absent (the
+//!   `provider.allow_fallbacks: null` discipline: generated
+//!   clients spell "unset" that way).
+//! - Entries are trimmed; duplicates collapse to first
+//!   occurrence (the client's ranking of a model it named
+//!   twice is its first position).
+//! - When both `model` and `models` are present, `model`
+//!   must equal `models[0]` exactly: two different primaries
+//!   is a client bug, not a merge rule. When only `models`
+//!   is present, `models[0]` is the requested model.
+//!
+//! The list grants no new reach — any authenticated client
+//! can already address any entry directly, and every
+//! operator gate (data policy, price ceiling, daily budget,
+//! capability, provider preference) applies per candidate
+//! after concatenation — but it changes spend shape (a
+//! client chain can fall through to a paid model an
+//! operator-curated combo would never have included), so
+//! honouring it is an operator opt-in
+//! (`strategy.allow_client_model_lists`, default off: the
+//! conservative default from the design doc, pending the
+//! owner's call). A list sent while the opt-in is off is a
+//! loud 400, never forwarded for an upstream to reinterpret
+//! and never silently dropped.
+
+use serde_json::Value;
+
+/// Cap on `models[]` entries. 16 matches the design doc's
+/// proposal (the dropped-fields cap discipline): a fallback
+/// list longer than that is a catalog, not a ranking, and
+/// each entry expands a full candidate chain behind the
+/// attempt cap.
+pub const MAX_MODEL_LIST_ENTRIES: usize = 16;
+
+/// Per-entry byte cap, mirroring the server's `model` cap:
+/// an entry is a model string like any other.
+pub const MAX_MODEL_LIST_ENTRY_BYTES: usize = 512;
+
+/// A parsed, validated client fallback list. Non-empty by
+/// construction; `entries[0]` is the primary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelList {
+    entries: Vec<String>,
+}
+
+impl ModelList {
+    /// Parse the `models` field of a request body, checking
+    /// it against the body's `model` field. `Ok(None)` when
+    /// `models` is absent or `null`. Errors name the
+    /// offending field; the caller answers its surface's 400
+    /// envelope. The requested model string is *not*
+    /// returned: the caller derives it as `model` when
+    /// present, else [`Self::primary`].
+    pub fn parse_body_field(body: &Value) -> Result<Option<Self>, String> {
+        let Some(models) = body.get("models") else {
+            return Ok(None);
+        };
+        if models.is_null() {
+            return Ok(None);
+        }
+        let Some(array) = models.as_array() else {
+            return Err("`models` must be an array of model strings".to_string());
+        };
+        if array.is_empty() {
+            return Err("`models` must list at least one model".to_string());
+        }
+        if array.len() > MAX_MODEL_LIST_ENTRIES {
+            return Err(format!(
+                "`models` lists more than {MAX_MODEL_LIST_ENTRIES} models"
+            ));
+        }
+        let mut entries: Vec<String> = Vec::new();
+        for (i, entry) in array.iter().enumerate() {
+            let Some(raw) = entry.as_str() else {
+                return Err(format!("`models[{i}]` must be a string"));
+            };
+            let name = raw.trim();
+            if name.is_empty() {
+                return Err(format!("`models[{i}]` must be a non-empty string"));
+            }
+            if name.len() > MAX_MODEL_LIST_ENTRY_BYTES {
+                return Err(format!(
+                    "`models[{i}]` exceeds {MAX_MODEL_LIST_ENTRY_BYTES} bytes"
+                ));
+            }
+            if name.chars().any(char::is_control) {
+                return Err(format!("`models[{i}]` is not a model string"));
+            }
+            if !entries.iter().any(|seen| seen == name) {
+                entries.push(name.to_string());
+            }
+        }
+        // Relation to `model`: a present, non-empty `model`
+        // must be the list's primary, exactly. A wrong-typed
+        // `model` beside a list is loud too — silently
+        // preferring the list would hide which primary the
+        // client meant. (Absent/null/empty `model` defers to
+        // the list; the surface's missing-model check still
+        // runs on the derived requested string.)
+        match body.get("model") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(model)) => {
+                if !model.trim().is_empty() && model != &entries[0] {
+                    return Err(format!(
+                        "`model` must equal `models[0]` when both are sent \
+                         (`model` is `{model}`, `models[0]` is `{}`)",
+                        entries[0]
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err("`model` must be a string".to_string());
+            }
+        }
+        Ok(Some(Self { entries }))
+    }
+
+    /// The ordered entries, duplicates collapsed.
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
+    /// `models[0]` — the requested model when `model` is
+    /// absent, and the identity echo/usage/affinity use.
+    pub fn primary(&self) -> &str {
+        &self.entries[0]
+    }
+
+    /// Canonical marker form (JSON array) carried in the
+    /// internal `_vibe_models` body field: part of the cache
+    /// key (a different fallback list is a different routing
+    /// request), stripped before any upstream send.
+    pub fn canonical(&self) -> String {
+        serde_json::Value::Array(
+            self.entries
+                .iter()
+                .cloned()
+                .map(serde_json::Value::String)
+                .collect(),
+        )
+        .to_string()
+    }
+
+    /// Parse a canonical marker back. `None` on anything the
+    /// ingress parser would not have produced (the marker is
+    /// server-set; a malformed one is inert, like the other
+    /// internal markers).
+    pub fn parse_canonical(marker: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(marker).ok()?;
+        let body = serde_json::json!({ "models": value });
+        Self::parse_body_field(&body).ok().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(body: Value) -> Result<Option<ModelList>, String> {
+        ModelList::parse_body_field(&body)
+    }
+
+    #[test]
+    fn absent_and_null_are_none() {
+        assert_eq!(parse(json!({"model": "a/m"})).unwrap(), None);
+        assert_eq!(
+            parse(json!({"model": "a/m", "models": null})).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_trims_and_collapses_duplicates_to_first() {
+        let list = parse(json!({"models": [" a/m ", "b/n", "a/m", "c/o", "b/n"]}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(list.entries(), ["a/m", "b/n", "c/o"]);
+        assert_eq!(list.primary(), "a/m");
+    }
+
+    #[test]
+    fn model_must_equal_primary_when_both_sent() {
+        assert!(parse(json!({"model": "a/m", "models": ["a/m", "b/n"]}))
+            .unwrap()
+            .is_some());
+        // Only `models`: primary is the requested model.
+        assert!(parse(json!({"models": ["a/m"]})).unwrap().is_some());
+        // Empty/null `model` defers to the list.
+        assert!(parse(json!({"model": "", "models": ["a/m"]}))
+            .unwrap()
+            .is_some());
+        assert!(parse(json!({"model": null, "models": ["a/m"]}))
+            .unwrap()
+            .is_some());
+        let err = parse(json!({"model": "b/n", "models": ["a/m", "b/n"]})).unwrap_err();
+        assert!(err.contains("models[0]"), "{err}");
+        // Wrong-typed `model` beside a list is loud, not
+        // silently overridden by the list.
+        assert!(parse(json!({"model": 3, "models": ["a/m"]})).is_err());
+    }
+
+    #[test]
+    fn malformed_lists_are_loud() {
+        for bad in [
+            json!({"models": "a/m"}),
+            json!({"models": []}),
+            json!({"models": [3]}),
+            json!({"models": [""]}),
+            json!({"models": ["  "]}),
+            json!({"models": ["a/m", null]}),
+            json!({"models": ["a\u{7}/m"]}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+        let over: Vec<String> = (0..=MAX_MODEL_LIST_ENTRIES)
+            .map(|i| format!("p{i}/m"))
+            .collect();
+        assert!(parse(json!({"models": over})).is_err());
+        let at_cap: Vec<String> = (0..MAX_MODEL_LIST_ENTRIES)
+            .map(|i| format!("p{i}/m"))
+            .collect();
+        assert!(parse(json!({"models": at_cap})).unwrap().is_some());
+        let long = "x".repeat(MAX_MODEL_LIST_ENTRY_BYTES + 1);
+        assert!(parse(json!({"models": [long]})).is_err());
+    }
+
+    #[test]
+    fn canonical_round_trip_and_distinct_lists_distinct_markers() {
+        let list = parse(json!({"models": ["a/m", "b/n"]})).unwrap().unwrap();
+        assert_eq!(
+            ModelList::parse_canonical(&list.canonical()),
+            Some(list.clone())
+        );
+        let reordered = parse(json!({"models": ["b/n", "a/m"]})).unwrap().unwrap();
+        assert_ne!(list.canonical(), reordered.canonical());
+        // A marker the ingress parser would not produce is
+        // inert.
+        assert_eq!(ModelList::parse_canonical("[]"), None);
+        assert_eq!(ModelList::parse_canonical("not json"), None);
+        assert_eq!(ModelList::parse_canonical("\"a/m\""), None);
+    }
+}

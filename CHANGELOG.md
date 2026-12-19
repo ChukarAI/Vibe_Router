@@ -6,6 +6,40 @@ such change is called out below.
 
 ## Unreleased
 
+- **Client `models[]` fallback list** (wave 48 batch B).
+  OpenRouter-style ordered `models: ["a/model", "b/model"]`
+  beside `model` (which must equal `models[0]`, else loud
+  400) or instead of it (`models[0]` becomes the requested
+  model), on chat, Anthropic, Responses, JSON side
+  endpoints, and `count_tokens`; multipart transcriptions
+  carry no JSON list (documented exception). Honouring it
+  is the operator opt-in
+  `strategy.allow_client_model_lists`, **default off** —
+  the design doc's conservative default pending the
+  owner's call, since a client chain changes spend shape
+  even though it grants no new reach. While off, a list is
+  a loud 400 naming the switch (checked before the prompt
+  cache and again in the driver), never forwarded or
+  silently dropped — this replaces the old
+  forward-verbatim / dropped-field signal. While on, each
+  entry resolves exactly like a direct request (combo,
+  alias, auto, concrete), chains concatenate deduplicated
+  by concrete candidate, and data-policy, price-ceiling,
+  daily-budget, capability/context, and provider-preference
+  gates apply per candidate exactly as for a combo.
+  Malformed lists (non-array, empty, >16 entries,
+  non-string/empty entries) and entries resolving to
+  nothing are loud 400s naming the entry. List order is a
+  segment boundary: `provider.sort`, measured-latency
+  ordering, affinity promotion, and spill reorder only
+  inside one entry's chain; explicit `provider.order`,
+  demotion gates, and judge-retry rotation keep their
+  precedence. The list is part of the prompt-cache key
+  (internal `_vibe_models` marker, stripped upstream),
+  affinity-active multi-entry lists skip the prompt cache
+  like multi-member combos, and the route explanation
+  labels the chain `models[0] (+N fallback)`.
+
 - **`provider.sort` + `provider.require_parameters`** (wave 47
   batch B). The remaining OpenRouter `provider.*` fields are
   implemented instead of loud-400 (other unknown keys stay

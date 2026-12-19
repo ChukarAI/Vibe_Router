@@ -774,6 +774,60 @@ impl<H: HealthView> Drop for ReservationGuard<H> {
 }
 
 /// The router. Generic over the concrete implementations the server wires in.
+/// The loud refusal for a `models[]` list while the
+/// operator opt-in is off, shared by the generating walk,
+/// `count_tokens`, and (via the same wording) the server's
+/// pre-cache check.
+pub const MODEL_LIST_DISABLED_MESSAGE: &str =
+    "`models` fallback lists are disabled by the operator      (`strategy.allow_client_model_lists` is off); send a single `model`,      or ask the operator to enable client model lists";
+
+/// Resolve a client `models[]` list (wave 48 batch B): each
+/// entry resolves exactly like a direct `model` request
+/// (combo, alias, auto, or concrete `provider/model` — the
+/// uniform-resolution default from the design doc), chains
+/// concatenate in list order, deduplicated by concrete
+/// candidate with first occurrence winning. Returns the
+/// candidates plus each candidate's list-entry rank, the
+/// segment boundary latency ordering / affinity promotion /
+/// spill / provider sort must not cross (list order is the
+/// client's stated ranking, stronger than a warm cache or a
+/// measured-latency heuristic).
+///
+/// An entry that resolves to nothing is a loud 400 naming
+/// it — silently skipping a typo'd fallback would hide
+/// exactly the failure the list exists to survive (the
+/// design doc's proposed default, matching unknown
+/// `provider.only` slugs). No upstream is contacted.
+fn resolve_model_list<R: ModelRegistry>(
+    registry: &R,
+    list: &vibe_router_core::ModelList,
+) -> RouterResult<(Vec<Candidate>, std::collections::HashMap<String, usize>)> {
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut entry_rank: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (rank, entry) in list.entries().iter().enumerate() {
+        let resolved = registry.resolve(entry).map_err(|err| match err {
+            RouterError::ModelNotFound { detail, .. } => RouterError::BadRequest(format!(
+                "`models[{rank}]` entry `{entry}` does not resolve: {detail}"
+            )),
+            other => other,
+        })?;
+        let chain = resolved.into_candidates();
+        if chain.is_empty() {
+            return Err(RouterError::BadRequest(format!(
+                "`models[{rank}]` entry `{entry}` does not resolve: combo is empty"
+            )));
+        }
+        for cand in chain {
+            if entry_rank.contains_key(&cand.model) {
+                continue;
+            }
+            entry_rank.insert(cand.model.clone(), rank);
+            candidates.push(cand);
+        }
+    }
+    Ok((candidates, entry_rank))
+}
+
 pub struct Router<R, H, C, U>
 where
     R: ModelRegistry,
@@ -903,7 +957,10 @@ where
     /// incapable of the body's tools/image content (the
     /// parameters a count body carries); an empty remainder
     /// under `require_parameters` is a loud 400, not a silent
-    /// local estimate.
+    /// local estimate. A `models[]` list (wave 48, operator
+    /// opt-in) concatenates each entry's chain exactly as
+    /// the generating walk does, so the selected head is the
+    /// candidate a generating request would try first.
     pub async fn count_tokens(
         &self,
         body: serde_json::Value,
@@ -911,6 +968,7 @@ where
         data_policy_requirement: vibe_router_core::DataPolicyRequirement,
         allow_native: bool,
         provider_pref: Option<vibe_router_core::ProviderPreference>,
+        model_list: Option<vibe_router_core::ModelList>,
     ) -> RouterResult<CountTokensOutcome> {
         let requested = body
             .get("model")
@@ -920,7 +978,23 @@ where
         if requested.is_empty() {
             return Err(RouterError::BadRequest("missing `model` field".to_string()));
         }
-        let candidates = self.registry.resolve(&requested)?.into_candidates();
+        // A `models[]` list (wave 48) selects from the same
+        // concatenated chain a generating request would walk,
+        // under the same operator opt-in: the head after the
+        // gates below is the candidate that would try first.
+        // Unknown entries are the same loud 400 as on the
+        // generating path, before any native forward.
+        let candidates = match &model_list {
+            Some(list) => {
+                if !self.policy.allow_client_model_lists {
+                    return Err(RouterError::BadRequest(
+                        MODEL_LIST_DISABLED_MESSAGE.to_string(),
+                    ));
+                }
+                resolve_model_list(&*self.registry, list)?.0
+            }
+            None => self.registry.resolve(&requested)?.into_candidates(),
+        };
         let requirement = self
             .policy
             .data_policy_requirement
@@ -1161,22 +1235,76 @@ where
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-        let (mut candidates, is_chain) = match self.registry.resolve(&requested)? {
-            Resolution::Single(c) => (vec![c], false),
-            Resolution::Chain(cs) if cs.is_empty() => {
-                if let Some(e) = explain.as_mut() {
-                    e.combo = Some(requested.clone());
+        // Client `models[]` fallback list (wave 48 batch B),
+        // carried in the internal `_vibe_models` marker
+        // (canonical form; part of the cache key, stripped
+        // before any upstream send; client-supplied `_vibe_*`
+        // fields are stripped at ingress, so only the
+        // server-parsed list can reach here). Honouring it is
+        // the operator opt-in
+        // `strategy.allow_client_model_lists` (default off —
+        // the design doc's conservative default): while off
+        // the list is a loud 400 naming the switch, checked
+        // here against the snapshot this request routes
+        // through (the server checks before the prompt cache
+        // too, so a cached list answer cannot outlive the
+        // opt-in being turned off). While on, each entry
+        // resolves like a direct request and the chains
+        // concatenate deduplicated; every gate below then
+        // applies per candidate exactly as for a combo — the
+        // list cannot widen past operator policy. List order
+        // is a segment boundary for the ordering heuristics
+        // below (`entry_rank`): latency ordering, affinity
+        // promotion, spill, and provider sort move candidates
+        // only inside one entry's chain, never a later entry
+        // ahead of an earlier one. Explicit client/provider
+        // instructions that already reorder whole chains
+        // (`provider.order`, capability/context demotion,
+        // judge-retry rotation) keep their existing
+        // precedence.
+        let model_list = body
+            .get("_vibe_models")
+            .and_then(|v| v.as_str())
+            .and_then(vibe_router_core::ModelList::parse_canonical);
+        let (mut candidates, is_chain, entry_rank) = match &model_list {
+            Some(list) => {
+                if !self.policy.allow_client_model_lists {
+                    return Err(RouterError::BadRequest(
+                        MODEL_LIST_DISABLED_MESSAGE.to_string(),
+                    ));
                 }
-                return Err(RouterError::ModelNotFound {
-                    requested,
-                    detail: "combo is empty".into(),
-                });
+                let (candidates, entry_rank) = resolve_model_list(&*self.registry, list)?;
+                (candidates, true, entry_rank)
             }
-            Resolution::Chain(cs) => (cs, true),
+            None => match self.registry.resolve(&requested)? {
+                Resolution::Single(c) => (vec![c], false, std::collections::HashMap::new()),
+                Resolution::Chain(cs) if cs.is_empty() => {
+                    if let Some(e) = explain.as_mut() {
+                        e.combo = Some(requested.clone());
+                    }
+                    return Err(RouterError::ModelNotFound {
+                        requested,
+                        detail: "combo is empty".into(),
+                    });
+                }
+                Resolution::Chain(cs) => (cs, true, std::collections::HashMap::new()),
+            },
         };
         if let Some(e) = explain.as_mut() {
             e.chain_len = candidates.len();
-            e.combo = candidates.first().and_then(|c| c.combo.clone());
+            // The explanation's combo label names the list
+            // (`models[0]` + fallback count) so a usage row
+            // shows the chain came from a client list, not an
+            // operator combo; a single-entry list keeps the
+            // entry's own label.
+            e.combo = match &model_list {
+                Some(list) if list.entries().len() > 1 => Some(format!(
+                    "{} (+{} fallback)",
+                    list.primary(),
+                    list.entries().len() - 1
+                )),
+                _ => candidates.first().and_then(|c| c.combo.clone()),
+            };
         }
         // The sink is always `Some` from here; the helper keeps
         // every push one line without an unwrap per site.
@@ -1891,6 +2019,18 @@ where
                 .position(|s| s == slug)
                 .unwrap_or(usize::MAX)
         };
+        // Client `models[]` entry rank (wave 48): like the
+        // demotion tier and the explicit order rank, a
+        // segment boundary — provider sort, latency ordering,
+        // affinity promotion, and spill move candidates only
+        // inside one list entry's chain. The client's stated
+        // model ranking is stronger than a stated-price sort
+        // across entries, a measured-latency heuristic, or a
+        // warm cache (the design doc's affinity decision,
+        // applied to every heuristic reorder). Without a
+        // list every candidate shares rank 0 and behaviour is
+        // unchanged.
+        let list_rank = |c: &Candidate| -> usize { entry_rank.get(&c.model).copied().unwrap_or(0) };
         let latency_exempt = candidates
             .iter()
             .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
@@ -1913,9 +2053,9 @@ where
             if candidates.len() > 1 {
                 let mut ordered: Vec<Candidate> = Vec::with_capacity(candidates.len());
                 let mut segment: Vec<Candidate> = Vec::new();
-                let mut segment_key: Option<(u8, usize)> = None;
+                let mut segment_key: Option<(u8, usize, usize)> = None;
                 for cand in candidates {
-                    let key = (tier_rank(&cand), order_rank(&cand));
+                    let key = (tier_rank(&cand), order_rank(&cand), list_rank(&cand));
                     if segment_key.is_some_and(|k| k != key) {
                         ordered.extend(vibe_router_core::sort_candidates(
                             sort,
@@ -1941,9 +2081,9 @@ where
             // candidate across an intervening one regardless.
             let mut ordered: Vec<Candidate> = Vec::with_capacity(candidates.len());
             let mut segment: Vec<Candidate> = Vec::new();
-            let mut segment_key: Option<(u8, usize)> = None;
+            let mut segment_key: Option<(u8, usize, usize)> = None;
             for cand in candidates {
-                let key = (tier_rank(&cand), order_rank(&cand));
+                let key = (tier_rank(&cand), order_rank(&cand), list_rank(&cand));
                 if segment_key.is_some_and(|k| k != key) {
                     ordered.extend(order_by_measured_latency(
                         std::mem::take(&mut segment),
@@ -2003,6 +2143,13 @@ where
                         // past it.
                         let pin_rank = tier_rank(&candidates[pos]);
                         let pin_order_rank = order_rank(&candidates[pos]);
+                        // A `models[]` pin promotes only inside
+                        // its own list entry (wave 48): list
+                        // order wins over a warm cache, so a
+                        // pin in a later entry is merely
+                        // blocked and kept, never promoted
+                        // ahead of an earlier entry.
+                        let pin_list_rank = list_rank(&candidates[pos]);
                         let tier_start = candidates
                             .iter()
                             .position(|c| tier_rank(c) == pin_rank)
@@ -2010,6 +2157,7 @@ where
                         let mut segment_start = pos;
                         while segment_start > tier_start
                             && order_rank(&candidates[segment_start - 1]) == pin_order_rank
+                            && list_rank(&candidates[segment_start - 1]) == pin_list_rank
                         {
                             segment_start -= 1;
                         }
@@ -2017,6 +2165,7 @@ where
                         while segment_end < candidates.len()
                             && tier_rank(&candidates[segment_end]) == pin_rank
                             && order_rank(&candidates[segment_end]) == pin_order_rank
+                            && list_rank(&candidates[segment_end]) == pin_list_rank
                         {
                             segment_end += 1;
                         }
@@ -3091,6 +3240,7 @@ where
             obj.remove("_vibe_data_policy");
             obj.remove("_vibe_max_price");
             obj.remove("_vibe_provider_pref");
+            obj.remove("_vibe_models");
             obj.remove("_vibe_anthropic_beta");
             obj.remove("_vibe_require_anthropic_format");
         }

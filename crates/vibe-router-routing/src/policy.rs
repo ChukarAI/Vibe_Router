@@ -91,6 +91,20 @@ pub struct Policy {
     /// `provider.max_price` or the `x-vibe-max-price` header,
     /// carried in the internal marker) can only tighten it.
     pub price_ceiling: PriceCeiling,
+    /// Honour a client-sent `models[]` fallback list
+    /// (`strategy.allow_client_model_lists`, default off —
+    /// the design doc's conservative default pending the
+    /// owner's call). The server checks it before the prompt
+    /// cache and the driver checks it again against the
+    /// snapshot it routes through: while off, a list is a
+    /// loud 400 naming the switch. While on, each entry
+    /// resolves like a direct `model` request, chains
+    /// concatenate deduplicated by concrete candidate, and
+    /// every gate applies per candidate exactly as for a
+    /// combo; list order is a segment boundary operator
+    /// heuristics (latency ordering, affinity promotion,
+    /// spill, provider sort) must not cross.
+    pub allow_client_model_lists: bool,
 }
 
 impl Default for Policy {
@@ -110,6 +124,7 @@ impl Default for Policy {
             affinity_ttl: Duration::from_secs(600),
             data_policy_requirement: DataPolicyRequirement::default(),
             price_ceiling: PriceCeiling::default(),
+            allow_client_model_lists: false,
         }
     }
 }

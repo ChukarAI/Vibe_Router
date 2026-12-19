@@ -6327,6 +6327,7 @@ async fn count_tokens_sort_and_require_parameters() {
             vibe_router_core::DataPolicyRequirement::default(),
             true,
             pref,
+            None,
         )
         .await
         .unwrap();
@@ -6373,8 +6374,340 @@ async fn count_tokens_sort_and_require_parameters() {
             vibe_router_core::DataPolicyRequirement::default(),
             true,
             pref,
+            None,
         )
         .await
         .unwrap_err();
     assert!(format!("{err:?}").contains("require_parameters"), "{err:?}");
+}
+
+// -- client `models[]` fallback list (wave 48 batch B) ---------------------
+
+fn list_marker(entries: &[&str]) -> String {
+    vibe_router_core::ModelList::parse_body_field(&serde_json::json!({ "models": entries }))
+        .unwrap()
+        .unwrap()
+        .canonical()
+}
+
+fn list_policy() -> Policy {
+    Policy {
+        allow_client_model_lists: true,
+        ..quick_policy()
+    }
+}
+
+fn list_body(entries: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "model": entries[0],
+        "messages": [{"role": "user", "content": "hi"}],
+        "_vibe_models": list_marker(entries),
+    })
+}
+
+#[tokio::test]
+async fn model_list_disabled_by_default_is_loud_and_contacts_nobody() {
+    // Conservative default (design doc): opt-in off. The
+    // list is a loud 400 naming the switch — never
+    // forwarded, never silently dropped to `model` alone.
+    let (r, upstream) = chain_router(&["a/x", "b/y"], HashMap::new(), quick_policy());
+    let err = r.route(list_body(&["a/x", "b/y"])).await.unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(
+        err.message().contains("allow_client_model_lists"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn model_list_concatenates_entries_dedupes_and_falls_back_in_order() {
+    // Entry 1 is a combo, entry 2 repeats a combo member
+    // (deduped to its first occurrence), entry 3 is
+    // concrete. Failover walks the concatenated chain in
+    // list order; the marker never reaches an upstream; the
+    // explanation labels the list.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "combo1".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        list_policy(),
+    );
+    let mut explain = None;
+    let routed = r
+        .route_operation(
+            list_body(&["combo1", "b/y", "c/z"]),
+            UpstreamOperation::Chat,
+            None,
+            &mut explain,
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.candidate.model, "c/z");
+    assert_eq!(routed.fell_back_past, 2, "deduped b/y counted once");
+    let e = explain.unwrap();
+    assert_eq!(e.chain_len, 3);
+    assert_eq!(e.combo.as_deref(), Some("combo1 (+2 fallback)"));
+    assert_eq!(e.served.as_deref(), Some("c/z"));
+    let bodies = upstream.seen_bodies.lock();
+    assert_eq!(bodies.len(), 3);
+    for body in bodies.iter() {
+        assert!(body.get("_vibe_models").is_none(), "{body}");
+        assert!(body.get("models").is_none(), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn model_list_unknown_or_empty_entry_is_loud_400_naming_it() {
+    // Silently skipping a typo'd fallback would hide the
+    // failure the list exists to survive.
+    let mut chains = HashMap::new();
+    chains.insert("empty".to_string(), Vec::new());
+    let upstream = Arc::new(ScriptedUpstream::new(ok_scripts(&["x"])));
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        list_policy(),
+    );
+    for entries in [&["a/x", "nope"][..], &["a/x", "empty"][..]] {
+        let err = r.route(list_body(entries)).await.unwrap_err();
+        assert_eq!(err.status(), 400, "{entries:?}");
+        assert!(
+            err.message().contains(entries[1]),
+            "{} should name {}",
+            err.message(),
+            entries[1]
+        );
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn model_list_gates_apply_per_candidate() {
+    // Provider preference narrows the concatenated chain
+    // exactly as a combo's: `only: [c]` leaves the third
+    // entry, and the earlier entries are never contacted.
+    let mut body = list_body(&["a/x", "b/y", "c/z"]);
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"only": ["c"]})));
+    let upstream = Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y", "z"])));
+    let r = Router::new(
+        Arc::new(MapRegistry::new(HashMap::new())),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        list_policy(),
+    );
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "c/z");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    // Capability demotion crosses entries (a gate, not a
+    // heuristic): a tools request demotes the stated
+    // tool-incapable primary behind the capable fallback.
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let registry = Arc::new(MapRegistry::new(HashMap::new()).with_metadata(metadata));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        list_policy(),
+    );
+    let mut body = list_body(&["a/x", "b/y"]);
+    body["tools"] = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "b/y", "demotion is a gate");
+}
+
+#[tokio::test]
+async fn model_list_order_beats_sort_latency_and_affinity_across_entries() {
+    // provider.sort: price must not pull a cheaper later
+    // entry ahead of the client's primary; it still sorts
+    // inside one entry's combo chain.
+    let prices = priced_map(&[("dear/d", 9_000_000, 9_000_000), ("cheap/c", 1, 1)]);
+    let mut chains = HashMap::new();
+    chains.insert(
+        "combo1".to_string(),
+        vec!["dear/d".to_string(), "cheap/c".to_string()],
+    );
+    let registry = Arc::new(MapRegistry::new(chains).with_prices(prices));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["d", "c"]))),
+        list_policy(),
+    );
+    let mut body = list_body(&["dear/d", "cheap/c"]);
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "price"})));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "dear/d",
+        "list order wins over sort"
+    );
+    let mut body = list_body(&["combo1"]);
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "price"})));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "cheap/c",
+        "sort still orders inside one entry"
+    );
+
+    // Measured-latency ordering likewise stays inside an
+    // entry: the fast fallback never jumps the slow primary.
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert("b/y".to_string(), measured(10, 10));
+    let registry = Arc::new(MapRegistry::new(HashMap::new()).with_measured(stats));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        Policy {
+            combo_latency_ordering: true,
+            ..list_policy()
+        },
+    );
+    let routed = r.route(list_body(&["a/x", "b/y"])).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "a/x",
+        "list order wins over latency"
+    );
+
+    // Affinity: a pin in a later entry is blocked and kept,
+    // never promoted ahead of the primary; a pin inside the
+    // primary entry's combo still promotes within it.
+    let store = affinity_store_with(Some("b/y"));
+    let upstream = Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"])));
+    let r = Router::new(
+        Arc::new(MapRegistry::new(HashMap::new())),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream,
+        list_policy(),
+    )
+    .with_affinity_store(store.clone());
+    let mut body = list_body(&["a/x", "b/y"]);
+    body["_vibe_affinity"] = affinity_body("a/x")["_vibe_affinity"].clone();
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, UpstreamOperation::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.candidate.model, "a/x",
+        "list order wins over affinity"
+    );
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("b/y"),
+        "blocked pin is kept, not overwritten"
+    );
+}
+
+#[tokio::test]
+async fn model_list_side_operation_and_count_tokens() {
+    use vibe_router_core::Capability;
+    // Side endpoint: stated-capability gate over the
+    // concatenated chain, fallback in list order.
+    let mut capabilities = HashMap::new();
+    capabilities.insert("a/x".to_string(), vec![Capability::Embeddings]);
+    capabilities.insert("b/y".to_string(), vec![Capability::Embeddings]);
+    let registry = Arc::new(MapRegistry::new(HashMap::new()).with_capabilities(capabilities));
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        list_policy(),
+    );
+    let mut body = list_body(&["a/x", "b/y"]);
+    body["input"] = serde_json::json!("hi");
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, UpstreamOperation::Embeddings, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.candidate.model, "b/y");
+
+    // count_tokens: same opt-in, same concatenation; the
+    // selected head is the primary entry's head.
+    let list = vibe_router_core::ModelList::parse_body_field(
+        &serde_json::json!({"models": ["a/x", "b/y"]}),
+    )
+    .unwrap();
+    let body = serde_json::json!({
+        "model": "a/x",
+        "messages": [{"role": "user", "content": "hello"}],
+    });
+    let r = Router::new(
+        Arc::new(MapRegistry::new(HashMap::new())),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        quick_policy(),
+    );
+    let err = r
+        .count_tokens(
+            body.clone(),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            list.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 400, "opt-in off binds count_tokens too");
+    let r = Router::new(
+        Arc::new(MapRegistry::new(HashMap::new())),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        list_policy(),
+    );
+    let outcome = r
+        .count_tokens(
+            body,
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            list,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        super::CountTokensOutcome::Counted { candidate, .. } => {
+            assert_eq!(candidate, "a/x", "head of the concatenated chain");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
 }

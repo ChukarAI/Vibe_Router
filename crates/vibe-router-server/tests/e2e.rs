@@ -14807,3 +14807,193 @@ async fn count_tokens_honours_provider_preference_e2e() {
     assert_eq!(native.as_deref(), Some("estimate"), "{v}");
     assert_eq!(anthropic.request_count(), 1, "sort did not invent a price");
 }
+
+// ------------------------------------------- `models[]` fallback list (wave 48)
+
+#[tokio::test]
+async fn client_model_list_opt_in_and_surfaces_e2e() {
+    // bad/m 503s, good/m answers: a `models[]` list must
+    // fall through in order on every JSON surface — but
+    // only under the operator opt-in (default off, the
+    // design doc's conservative default). While off, every
+    // surface answers a loud 400 naming the switch and no
+    // upstream is contacted; malformed lists and a `model`
+    // disagreeing with `models[0]` are loud 400s either way.
+    let bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"down"}}"#,
+    )
+    .await;
+    let good_body = OK_BODY.replace("hello", "from-good");
+    let good = MockUpstream::json(200, "OK", &good_body).await;
+    // Embeddings-shaped answer for the side-surface check.
+    let emb = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}"#,
+    )
+    .await;
+    let c = client();
+
+    // --- opt-in off (default) ---
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    cfg.providers[0].models[0].capabilities = vec!["embeddings".to_string()];
+    cfg.providers[1].models[0].capabilities = vec!["embeddings".to_string()];
+    let mut emb_provider = provider("emb", &emb.url());
+    emb_provider.models[0].capabilities = vec!["embeddings".to_string()];
+    cfg.providers.push(emb_provider);
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let post = |path: &str, body: serde_json::Value| {
+        let c = c.clone();
+        let url = format!("{base}{path}");
+        async move {
+            let resp = c.post(url).json(&body).send().await.unwrap();
+            let status = resp.status().as_u16();
+            let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+            (status, v)
+        }
+    };
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"models": ["bad/m", "good/m"],
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({"models": ["bad/m", "good/m"], "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"models": ["bad/m", "good/m"], "input": "hi"}),
+        ),
+        (
+            "/v1/embeddings",
+            serde_json::json!({"models": ["bad/m", "good/m"], "input": "hi"}),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            serde_json::json!({"models": ["bad/m", "good/m"],
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ] {
+        let (status, v) = post(path, body).await;
+        assert_eq!(status, 400, "{path}: {v}");
+        assert!(
+            v.to_string().contains("allow_client_model_lists"),
+            "{path}: {v}"
+        );
+    }
+    assert_eq!(bad.request_count(), 0, "disabled list contacts nobody");
+    assert_eq!(good.request_count(), 0);
+
+    // Malformed / contradictory lists are loud even while
+    // disabled (shape first, never a silent drop).
+    for body in [
+        serde_json::json!({"model": "bad/m", "models": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"model": "bad/m", "models": [],
+            "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"model": "good/m", "models": ["bad/m", "good/m"],
+            "messages": [{"role": "user", "content": "hi"}]}),
+    ] {
+        let (status, v) = post("/v1/chat/completions", body).await;
+        assert_eq!(status, 400, "{v}");
+    }
+
+    // --- opt-in on ---
+    cfg.strategy.allow_client_model_lists = true;
+    cfg.router.strategy.allow_client_model_lists = true;
+    let (base, _state) = spawn_server(&cfg).await;
+    let post = |path: &str, body: serde_json::Value| {
+        let c = c.clone();
+        let url = format!("{base}{path}");
+        async move {
+            let resp = c.post(url).json(&body).send().await.unwrap();
+            let status = resp.status().as_u16();
+            let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+            (status, v)
+        }
+    };
+
+    // Chat, list only (no `model`): falls through bad -> good,
+    // echoes the primary as the requested model.
+    let (status, v) = post(
+        "/v1/chat/completions",
+        serde_json::json!({"models": ["bad/m", "good/m"],
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(v["model"], "bad/m", "echo is models[0]: {v}");
+
+    // Chat, `model` == `models[0]` plus a combo entry: the
+    // combo expands in place (bad, good) and serves.
+    let (status, v) = post(
+        "/v1/chat/completions",
+        serde_json::json!({"model": "resilient", "models": ["resilient", "good/m"],
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+
+    // Unknown entry: loud 400 naming it, no silent skip.
+    let good_before = good.request_count();
+    let (status, v) = post(
+        "/v1/chat/completions",
+        serde_json::json!({"models": ["good/m", "nope"],
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("nope"), "{v}");
+    assert_eq!(
+        good.request_count(),
+        good_before,
+        "unknown entry: no contact"
+    );
+
+    // Anthropic + Responses surfaces fall through the same way.
+    let (status, v) = post(
+        "/v1/messages",
+        serde_json::json!({"models": ["bad/m", "good/m"], "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v.to_string().contains("from-good"), "{v}");
+    let (status, v) = post(
+        "/v1/responses",
+        serde_json::json!({"models": ["bad/m", "good/m"], "input": "hi"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v.to_string().contains("from-good"), "{v}");
+
+    // Side surface (embeddings): stated-capability chain
+    // over the concatenated list, falling through to the
+    // embeddings-shaped provider.
+    let (status, v) = post(
+        "/v1/embeddings",
+        serde_json::json!({"models": ["bad/m", "emb/m"], "input": "hi"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["data"][0]["embedding"][0], 0.1, "{v}");
+
+    // count_tokens selects the head of the concatenated
+    // chain (bad, OpenAI dialect -> local estimate).
+    let (status, v) = post(
+        "/v1/messages/count_tokens",
+        serde_json::json!({"models": ["bad/m", "good/m"],
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["input_tokens"].as_u64().is_some(), "{v}");
+}

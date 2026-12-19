@@ -1,15 +1,18 @@
 # `models[]` fallback list — design
 
-> **Status: design only. NOT implemented.** A client-sent
-> top-level `models` array today is not interpreted: toward an
-> OpenAI-shaped upstream it forwards verbatim (the upstream
-> may reject it), and toward a native Anthropic/Gemini/Ollama
-> candidate it is dropped and named in
-> `x-vibe-dropped-fields`. This doc records the shape an
-> implementation should take once the open decisions at the
-> end are approved. Half-implementing it (interpreting the
-> list on one surface, or without the gate interactions
-> below) would be worse than the current loud signal.
+> **Status: implemented (wave 48 batch B), operator opt-in
+> default off.** `strategy.allow_client_model_lists = true`
+> enables it; while off, a request carrying `models` is a
+> loud 400 naming the switch (never forwarded verbatim,
+> never dropped-and-signalled as before). The four open
+> decisions below were taken as the conservative/proposed
+> defaults and are recorded under "Decisions taken" — the
+> owner can flip the opt-in default (or the switch in a
+> deployment config) without further code. Multipart
+> transcriptions are the one surface exception: a form
+> carries no JSON list (the `provider.max_price`
+> precedent), so a `models` form part still forwards
+> verbatim there.
 
 ## Demand
 
@@ -21,12 +24,12 @@ shipped wave 45): preference reorders *providers of one
 model*; `models[]` chains *different models*, which only the
 client can rank for its own quality/cost trade-off.
 
-## Proposed semantics
+## Semantics (as implemented)
 
-- **Ingress (all surfaces):** parse `models` at the same
+- **Ingress (all JSON surfaces):** parse `models` at the same
   place provider preference is parsed. It must be a non-empty
-  array of non-empty strings, capped (proposed: 16 entries,
-  matching the dropped-fields cap discipline); anything else
+  array of non-empty strings, capped at 16 entries
+  (matching the dropped-fields cap discipline); anything else
   is a loud 400 in the surface envelope, never silently
   ignored. Duplicates collapse to first occurrence.
 - **Relation to `model`:** if both are present, `model` must
@@ -63,7 +66,7 @@ client can rank for its own quality/cost trade-off.
   failovers report as today. `x-vibe-dropped-fields` no
   longer names `models` once interpreted.
 
-## Caller-access question (the blocker)
+## Caller-access question
 
 There is no per-client-key model ACL today: any authenticated
 client can already address any `provider/model` directly, so
@@ -71,20 +74,44 @@ client can already address any `provider/model` directly, so
 shape: a client-defined chain can fall through to a paid
 model an operator-curated combo would never have included,
 bounded only by the daily budget gate and price ceiling.
-Whether that needs an operator opt-in
-(`strategy.allow_client_model_lists`, proposed default off
-for parity with other client-routing controls, or on for
-OpenRouter compatibility) is an owner decision, as is
-whether list entries may name combos/auto (proposed: yes,
-resolution is uniform) or only concrete models.
+That is why honouring it is an operator opt-in
+(`strategy.allow_client_model_lists`), default off for
+parity with other client-routing controls — see
+"Decisions taken" below.
 
-## Open decisions
+## Decisions taken (wave 48, conservative defaults)
 
-1. Operator opt-in default (off vs on).
-2. Entry cap (16 proposed) and whether combos/auto entries
-   are allowed.
-3. Unknown entry: loud 400 (proposed) vs skip-and-signal.
-4. Affinity vs list order (list order wins, proposed).
+1. **Operator opt-in default: off**
+   (`strategy.allow_client_model_lists = false`). The
+   proposed default, kept pending the owner's call: the
+   implementation is complete and tested with the switch
+   on, but no deployment honours client lists until the
+   operator enables it. While off the refusal is loud and
+   names the switch, checked before the prompt cache (a
+   cached list answer must not outlive the opt-in being
+   turned off) and again in the driver.
+2. **Entry cap 16; combos/auto entries allowed.**
+   Resolution is uniform, as proposed. Entries are
+   trimmed, duplicates collapse to first occurrence,
+   per-entry cap 512 bytes (the `model` cap).
+3. **Unknown entry: loud 400 naming it** (including an
+   entry resolving to an empty combo), as proposed —
+   never skip-and-signal, no upstream contacted.
+4. **Affinity vs list order: list order wins**, as
+   proposed — and the same segment boundary binds
+   measured-latency ordering, prefix spill, and
+   `provider.sort` (sort orders inside one entry's chain,
+   never a cheaper later entry ahead of the primary).
+   Explicit whole-chain instructions keep their existing
+   precedence: `provider.order`/`only`/`ignore`,
+   capability/context demotion, the budget gate, and
+   judge-retry rotation. Affinity-active multi-entry lists
+   skip the prompt cache get+put, like multi-member
+   combos.
+
+Left for the owner: only decision 1's default (flip the
+config switch per deployment, or change the default in
+code). Nothing else in this design is unimplemented.
 
 ## Related deferral: prompt-cache key provider opt-in
 

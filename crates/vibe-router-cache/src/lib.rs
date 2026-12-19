@@ -50,7 +50,11 @@ use vibe_router_core::{openai_choice_usable, Usage};
 /// the cached answer's identity. `_vibe_max_price` is likewise NOT
 /// excluded: it carries the effective price ceiling, and a
 /// cached answer produced by an over-ceiling provider must
-/// never serve a capped request. `stream_options` stays IN the key: `include_usage: false`
+/// never serve a capped request. `_vibe_models` (the client
+/// `models[]` fallback list, wave 48) is likewise NOT
+/// excluded: a different fallback list is a different
+/// routing request, and its answer must not replay for
+/// another list (or a plain `model` request). `stream_options` stays IN the key: `include_usage: false`
 /// vs `true` produce different streams, and absent vs explicit
 /// `true` merely miss against each other (the transport injects
 /// `true` when absent), which is acceptable.

@@ -1339,6 +1339,90 @@ fn inject_provider_pref_marker(
     }
 }
 
+/// Parse the client's `models[]` fallback list (wave 48
+/// batch B) at ingress, beside provider preference, and
+/// derive the requested model string: `model` when sent,
+/// else `models[0]`, else empty (the surface's existing
+/// missing-model check then answers in its envelope).
+/// Malformed lists and a `model` that disagrees with
+/// `models[0]` are loud `Err(message)` for the caller's
+/// surface 400 — never silently ignored, forwarded, or
+/// merged. Whether the list is honoured at all is the
+/// operator opt-in (`strategy.allow_client_model_lists`,
+/// default off), checked against the routing snapshot
+/// before the prompt cache on caching surfaces and again in
+/// the driver.
+fn parse_model_list_ingress(
+    body: &Value,
+) -> Result<(String, Option<vibe_router_core::ModelList>), String> {
+    let list = vibe_router_core::ModelList::parse_body_field(body)?;
+    let requested = match body.get("model").and_then(Value::as_str) {
+        Some(model) if !model.trim().is_empty() => model.to_string(),
+        _ => list
+            .as_ref()
+            .map(|list| list.primary().to_string())
+            .unwrap_or_default(),
+    };
+    Ok((requested, list))
+}
+
+/// Apply a parsed `models[]` list to the ingress body:
+/// remove the client's `models` field (the router enforces
+/// the list itself; forwarding it would let an upstream
+/// apply its own reading, and toward native shapes it would
+/// surface as a dropped field) and materialise `model` as
+/// `models[0]` when the client sent only the list, so
+/// translators, the cache key, and echo all see the primary
+/// exactly as if it had been sent directly.
+fn apply_model_list_ingress(body: &mut Value, list: &Option<vibe_router_core::ModelList>) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("models");
+        // A client-supplied internal marker never survives
+        // ingress either (the `_vibe_*` strip covers chat;
+        // the translated surfaces rebuild the body, and side
+        // surfaces retain-strip — this is the belt to those
+        // braces, before the server injects its own).
+        obj.remove("_vibe_models");
+    }
+    if let Some(list) = list {
+        let model_missing = body
+            .get("model")
+            .and_then(Value::as_str)
+            .is_none_or(|model| model.trim().is_empty());
+        if model_missing {
+            body["model"] = Value::String(list.primary().to_string());
+        }
+    }
+}
+
+/// Inject (or remove) the internal `_vibe_models` marker
+/// carrying the client's fallback list (canonical form;
+/// part of the cache key — a different list is a different
+/// routing request — stripped before any upstream send).
+fn inject_model_list_marker(body: &mut Value, list: &Option<vibe_router_core::ModelList>) {
+    match list {
+        Some(list) => body["_vibe_models"] = Value::String(list.canonical()),
+        None => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("_vibe_models");
+            }
+        }
+    }
+}
+
+/// The pre-cache opt-in check: a `models[]` list while
+/// `strategy.allow_client_model_lists` is off is a loud 400
+/// naming the switch, answered before any cache lookup so a
+/// cached list answer cannot outlive the opt-in being
+/// turned off. The driver re-checks against the snapshot it
+/// routes through.
+fn model_list_disabled(
+    list: &Option<vibe_router_core::ModelList>,
+    policy: &vibe_router_routing::Policy,
+) -> bool {
+    list.is_some() && !policy.allow_client_model_lists
+}
+
 fn inject_price_ceiling_marker(
     body: &mut Value,
     operator_ceiling: &vibe_router_core::PriceCeiling,
@@ -1625,11 +1709,13 @@ pub async fn chat_completions(
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
     let started = Instant::now();
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    // `models[]` fallback list (wave 48): parsed loud at
+    // ingress; `models[0]` is the requested model when
+    // `model` is absent.
+    let (requested_model, model_list) = match parse_model_list_ingress(&body) {
+        Ok(pair) => pair,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
 
     // Auth already ran in the InferenceAuth extractor, before the
     // body was read. Supports Bearer and X-API-Key.
@@ -1656,6 +1742,7 @@ pub async fn chat_completions(
     // key, so forged markers cannot mint distinct entries either.
     let mut body = body;
     vibe_router_translate::strip_canonical_extensions(&mut body);
+    apply_model_list_ingress(&mut body, &model_list);
 
     // Price ceiling: parse the client's cap (body
     // `provider.max_price` / `x-vibe-max-price` header) at
@@ -1776,9 +1863,22 @@ pub async fn chat_completions(
         &client_price_ceiling,
     );
     inject_provider_pref_marker(&mut body, &provider_pref);
+    inject_model_list_marker(&mut body, &model_list);
+    if model_list_disabled(&model_list, router.policy()) {
+        return error_response(&RouterError::BadRequest(
+            vibe_router_routing::MODEL_LIST_DISABLED_MESSAGE.into(),
+        ));
+    }
     let bypass_cache = retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
-        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
+        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
+        // Affinity promotion inside a later list entry's
+        // chain reorders candidates beyond the cache key's
+        // reach, like a multi-member combo: skip get+put.
+        || (model_list
+            .as_ref()
+            .is_some_and(|list| list.entries().len() > 1)
+            && affinity_marker.is_some());
 
     // Cache lookup keyed by the full response-shaping surface of the request.
     // Bypassed on a judge retry or Cache-Control: no-cache/no-store.
@@ -2275,11 +2375,13 @@ pub async fn anthropic_messages(
     // Auth already ran in the AnthropicAuth extractor (Anthropic
     // envelope on failure), before the body was read.
 
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    // `models[]` fallback list (wave 48), as on chat.
+    let (requested_model, model_list) = match parse_model_list_ingress(&body) {
+        Ok(pair) => pair,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
     if requested_model.trim().is_empty() {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
@@ -2325,6 +2427,12 @@ pub async fn anthropic_messages(
         }
     };
     strip_provider_max_price(&mut body);
+    // The translator preserves unknown top-level fields as
+    // Anthropic-only features; `models` is router-enforced,
+    // so it leaves the original body here (and `model`
+    // materialises as `models[0]` when only the list was
+    // sent).
+    apply_model_list_ingress(&mut body, &model_list);
 
     let caveman = match resolve_caveman(&state, &headers) {
         Ok(level) => level,
@@ -2476,7 +2584,11 @@ pub async fn anthropic_messages(
     let bypass_cache = prewarm
         || retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
-        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
+        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
+        || (model_list
+            .as_ref()
+            .is_some_and(|list| list.entries().len() > 1)
+            && affinity_marker.is_some());
 
     // `_vibe_retry` is a router-internal marker set only from
     // the retry headers. A client-supplied body field must not
@@ -2505,6 +2617,14 @@ pub async fn anthropic_messages(
         &client_price_ceiling,
     );
     inject_provider_pref_marker(&mut routed_body, &provider_pref);
+    inject_model_list_marker(&mut routed_body, &model_list);
+    if model_list_disabled(&model_list, router.policy()) {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            vibe_router_routing::MODEL_LIST_DISABLED_MESSAGE,
+        );
+    }
 
     // Requested stop strings, for reporting a matched
     // stop_sequence back to Anthropic clients.
@@ -2895,11 +3015,14 @@ pub async fn anthropic_count_tokens(
     headers: axum::http::HeaderMap,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    // `models[]` fallback list (wave 48), as on chat: the
+    // count selects from the concatenated chain.
+    let (requested_model, model_list) = match parse_model_list_ingress(&body) {
+        Ok(pair) => pair,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
     if requested_model.trim().is_empty() {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
@@ -2957,6 +3080,7 @@ pub async fn anthropic_count_tokens(
     // Router-internal markers and the client price-ceiling
     // carrier are not Anthropic fields: never forward them
     // verbatim, never count them.
+    apply_model_list_ingress(&mut body, &model_list);
     if let Some(obj) = body.as_object_mut() {
         obj.retain(|key, _| !key.starts_with("_vibe_") && key != "provider");
     }
@@ -2995,6 +3119,7 @@ pub async fn anthropic_count_tokens(
             data_policy_requirement,
             guardrails.is_none(),
             provider_pref,
+            model_list,
         )
         .await
     {
@@ -3058,11 +3183,11 @@ pub async fn responses(
 
     // Auth already ran in the InferenceAuth extractor, before the
     // body was read. Supports Bearer and X-API-Key.
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    // `models[]` fallback list (wave 48), as on chat.
+    let (requested_model, model_list) = match parse_model_list_ingress(&body) {
+        Ok(pair) => pair,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
     if requested_model.trim().is_empty() {
         return responses_error(&vibe_router_translate::ResponsesError {
             message: "`model` is required and must be a string".into(),
@@ -3099,6 +3224,11 @@ pub async fn responses(
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
     strip_provider_max_price(&mut body);
+    // The translator allowlists top-level fields; `models`
+    // is router-enforced and leaves here (`model`
+    // materialises as `models[0]` when only the list was
+    // sent).
+    apply_model_list_ingress(&mut body, &model_list);
     if let Some((message, param)) = validate_responses_shape(&body) {
         return responses_error(&vibe_router_translate::ResponsesError {
             message,
@@ -3197,7 +3327,11 @@ pub async fn responses(
     };
     let bypass_cache = retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
-        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
+        || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
+        || (model_list
+            .as_ref()
+            .is_some_and(|list| list.entries().len() > 1)
+            && affinity_marker.is_some());
 
     // `_vibe_retry` is a router-internal marker set only from
     // the retry headers (the translated body never carries one).
@@ -3221,6 +3355,13 @@ pub async fn responses(
         &client_price_ceiling,
     );
     inject_provider_pref_marker(&mut routed_body, &provider_pref);
+    inject_model_list_marker(&mut routed_body, &model_list);
+    if model_list_disabled(&model_list, router.policy()) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            vibe_router_routing::MODEL_LIST_DISABLED_MESSAGE,
+        );
+    }
 
     // Non-stream cache only: a Responses stream is not replayed
     // from the stream cache in v1 (the canonical recording is
@@ -3791,6 +3932,7 @@ async fn side_route(
     operation: UpstreamOperation,
     mut multipart: Option<Vec<MultipartPart>>,
     guardrails: Option<vibe_router_config::GuardrailsConfig>,
+    model_list: Option<vibe_router_core::ModelList>,
 ) -> Response {
     // Held until the response is built, exactly like chat.
     let _permit = permit;
@@ -3871,6 +4013,18 @@ async fn side_route(
         &client_price_ceiling,
     );
     inject_provider_pref_marker(&mut body, &provider_pref);
+    // `models[]` (wave 48) on JSON side surfaces: strip the
+    // client field, inject the marker, honour the opt-in.
+    // Multipart transcriptions carry no JSON list (the
+    // `provider.max_price` precedent: header/JSON spellings
+    // only) and pass `None` here.
+    apply_model_list_ingress(&mut body, &model_list);
+    inject_model_list_marker(&mut body, &model_list);
+    if model_list_disabled(&model_list, router.policy()) {
+        let mut resp = side_bad_request(vibe_router_routing::MODEL_LIST_DISABLED_MESSAGE.into());
+        attach_guardrails_headers(&mut resp, guardrails_stats);
+        return resp;
+    }
     let effective_model = state.registry.resolve_alias(&requested_model);
     if effective_model != requested_model {
         body["model"] = Value::String(effective_model);
@@ -4012,11 +4166,11 @@ async fn side_json(
             return side_bad_request("`x-vibe-guardrails` header must be one of off|on".into());
         }
     };
-    let requested_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    // `models[]` fallback list (wave 48), as on chat.
+    let (requested_model, model_list) = match parse_model_list_ingress(&body) {
+        Ok(pair) => pair,
+        Err(message) => return side_bad_request(message),
+    };
     if requested_model.trim().is_empty() {
         return side_bad_request("`model` is required and must be a string".into());
     }
@@ -4035,6 +4189,7 @@ async fn side_json(
         operation,
         None,
         guardrails,
+        model_list,
     )
     .await
 }
@@ -4189,6 +4344,7 @@ pub async fn audio_transcriptions(
         UpstreamOperation::AudioTranscriptions,
         Some(parts),
         guardrails,
+        None,
     )
     .await
 }

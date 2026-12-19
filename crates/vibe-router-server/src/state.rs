@@ -2915,6 +2915,7 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
         affinity_ttl: Duration::from_secs(cfg.strategy.affinity.ttl_seconds),
         data_policy_requirement: cfg.strategy.data_policy.clone().unwrap_or_default(),
         price_ceiling: cfg.strategy.price_ceiling(),
+        allow_client_model_lists: cfg.strategy.allow_client_model_lists,
     }
 }
 

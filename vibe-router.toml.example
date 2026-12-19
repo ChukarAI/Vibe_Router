@@ -418,6 +418,20 @@ max_blocked_wait_ms = 2000
 # x-vibe-max-price header) can only tighten this floor.
 # max_price_input_per_mtok = 1.5
 # max_price_output_per_mtok = 6
+# Client `models[]` fallback lists (opt-in, default off):
+# honour an OpenRouter-style ordered `models: ["a/model",
+# "b/model"]` request field (beside `model`, which must
+# equal `models[0]`, or instead of it) by resolving each
+# entry like a direct request and concatenating the chains,
+# deduplicated, with every operator gate (data policy,
+# price ceiling, daily budget, capability, provider
+# preference) applied per candidate. List order beats
+# latency ordering, affinity promotion, and provider.sort
+# across entries. While off, a request carrying `models`
+# is a loud 400 naming this switch. Enable only if client
+# chains may fall through to models your combos would not
+# have included (bounded by the budget gate and ceiling).
+# allow_client_model_lists = true
 
 [strategy.affinity]
 enabled = false
