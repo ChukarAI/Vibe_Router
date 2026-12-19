@@ -862,8 +862,21 @@ fn opaque_value(
 }
 
 fn is_data_uri(text: &str) -> bool {
-    text.get(..5)
-        .is_some_and(|head| head.eq_ignore_ascii_case("data:"))
+    // Only a base64 payload is opaque binary. A plain-text
+    // data URI (`data:text/plain,sk-...`) is readable text
+    // and must scan like any other string (wave 42 audit).
+    let Some(rest) = text.get(5..) else {
+        return false;
+    };
+    if !text[..5].eq_ignore_ascii_case("data:") {
+        return false;
+    }
+    let Some((meta, _payload)) = rest.split_once(',') else {
+        return false;
+    };
+    meta.rsplit(';')
+        .next()
+        .is_some_and(|last| last.eq_ignore_ascii_case("base64"))
 }
 
 /// The (mode, position) a child subtree scans/redacts in.
@@ -3508,6 +3521,11 @@ mod tests {
             json!({"messages": [{"role": "user", "content": [
                 {"type": "image_url",
                  "image_url": {"url": format!("https://img.example.com/?k={fake_key}")}}]}]}),
+            // Plain-text data URI is readable text, not opaque
+            // binary (wave 42 audit).
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url",
+                 "image_url": {"url": format!("data:text/plain,{email}")}}]}]}),
             json!({"messages": [{"role": "user", "content": [
                 {"type": "text", "text": "hi",
                  "cache_control": {"type": "ephemeral", "note": email}}]}]}),

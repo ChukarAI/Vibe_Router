@@ -2992,6 +2992,51 @@ async fn context_filter_demotes_stated_too_small_only() {
 }
 
 #[tokio::test]
+async fn budget_gate_persisted_nonzero_rate_is_not_free() {
+    // Wave 42 audit: stated-free + nonzero persisted rate
+    // meter-bills, so over-budget it is skipped like paid.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("b/y".to_string(), (None, None, Some(true)));
+    let mut persisted = HashMap::new();
+    persisted.insert(
+        "a/x".to_string(),
+        vibe_router_core::PersistedRate {
+            prompt_micros: 100,
+            completion_micros: 100,
+            cache_read_micros: None,
+            cache_creation_micros: None,
+        },
+    );
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_metadata(metadata)
+            .with_persisted(persisted),
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    )
+    .with_budget_gate(Arc::new(FixedBudget(true)));
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.unwrap().candidate.model, "b/y");
+    assert_eq!(outcomes(&e), ["skipped_budget", "served"]);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn explanation_budget_gate_early_return() {
     let mut metadata = HashMap::new();
     metadata.insert("a/x".to_string(), (None, None, Some(false)));

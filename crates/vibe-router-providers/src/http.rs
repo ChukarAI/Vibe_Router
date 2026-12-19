@@ -1389,7 +1389,12 @@ impl UpstreamClient for HttpUpstream {
         // health verdict, the driver fails over.
         if req.require_free || req.require_tools || req.require_vision {
             let spec = provider.models.iter().find(|m| m.id == req.model);
-            let refused = if req.require_free && spec.and_then(|m| m.effective_free()) != Some(true)
+            let refused = if req.require_free
+                && (spec.and_then(|m| m.effective_free()) != Some(true)
+                    || self
+                        .registry
+                        .persisted_rate(&req.provider_id, &req.model)
+                        .is_some_and(|rate| rate.is_nonzero()))
             {
                 Some("provider is no longer known-free")
             } else if req.require_tools

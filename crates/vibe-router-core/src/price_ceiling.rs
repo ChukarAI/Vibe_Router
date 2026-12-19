@@ -210,13 +210,21 @@ pub fn persisted_rate_for(
     };
     let bare = served.rsplit_once('/').map_or(served, |(_, m)| m);
     let qualified;
-    let exact = if served.contains('/') {
+    // Exact is the qualified id whenever the provider is
+    // known and `served` is not already qualified by it: an
+    // upstream id containing `/` (`vendor/model` served by
+    // `prov`) must not shadow `prov/vendor/model`, the key
+    // charging and candidate construction judge (wave 42
+    // audit).
+    let already_qualified = !provider.is_empty()
+        && served
+            .strip_prefix(provider)
+            .is_some_and(|rest| rest.starts_with('/'));
+    let exact = if already_qualified || provider.is_empty() {
         served
-    } else if !provider.is_empty() {
+    } else {
         qualified = format!("{provider}/{served}");
         &qualified
-    } else {
-        served
     };
     if let Some(rate) = rates.get(exact) {
         return Some(*rate);
@@ -584,6 +592,34 @@ mod tests {
 
     fn price(prompt: u64, completion: u64) -> Option<PriceMicros> {
         Some(PriceMicros { prompt, completion })
+    }
+
+    #[test]
+    fn persisted_lookup_qualified_key_wins_over_upstream_id() {
+        // Wave 42 audit: `vendor/model` served by `prov` must
+        // judge the `prov/vendor/model` rate (charging's key),
+        // not a bare `vendor/model` rate.
+        let mut rates = std::collections::HashMap::new();
+        let cheap = PersistedRate {
+            prompt_micros: 10,
+            completion_micros: 10,
+            cache_read_micros: None,
+            cache_creation_micros: None,
+        };
+        let dear = PersistedRate {
+            prompt_micros: 999,
+            ..cheap
+        };
+        rates.insert("prov/vendor/model".to_string(), cheap);
+        rates.insert("vendor/model".to_string(), dear);
+        assert_eq!(
+            persisted_rate_for(&rates, "prov", "vendor/model"),
+            Some(cheap)
+        );
+        assert_eq!(
+            persisted_rate_for(&rates, "prov", "prov/vendor/model"),
+            Some(cheap)
+        );
     }
 
     #[test]

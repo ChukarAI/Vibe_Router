@@ -123,7 +123,15 @@ impl Candidate {
     ) -> Self {
         self.supports_tools = supports_tools;
         self.supports_vision = supports_vision;
-        self.free = free;
+        // A nonzero persisted operator rate meter-bills even
+        // a stated-free model (wave 42 audit): it is not free
+        // for the budget gate / free-only chains.
+        self.free =
+            if free == Some(true) && self.persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
+                Some(false)
+            } else {
+                free
+            };
         self
     }
 
@@ -153,6 +161,9 @@ impl Candidate {
     /// [`Candidate::persisted_rate`]).
     pub fn with_persisted_rate(mut self, persisted_rate: Option<PersistedRate>) -> Self {
         self.persisted_rate = persisted_rate;
+        if self.free == Some(true) && persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
+            self.free = Some(false);
+        }
         self
     }
 

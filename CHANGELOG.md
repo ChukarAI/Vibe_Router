@@ -6,6 +6,17 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 42 batch B). A nonzero persisted
+  operator rate now meter-bills everywhere, not only under
+  the price ceiling: stated-free/subscription candidates
+  carrying one are no longer free for the daily-budget
+  gate, `auto_free_only` generation, or execution-time
+  `require_free` revalidation. Persisted-rate lookup
+  judges the qualified `provider/vendor/model` key over a
+  bare upstream id, matching charging. Guardrails treat
+  only base64 data URIs as opaque media; a plain-text
+  data URI scans like any other string.
+
 - **Context-window eligibility** (wave 42 batch A). A
   candidate whose *stated* context window cannot hold the
   estimated request (serialized body bytes / 3 plus the

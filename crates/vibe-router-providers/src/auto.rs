@@ -233,7 +233,10 @@ impl AutoMember {
 /// unknown is not free. The `server.auto_free_only` filter
 /// keeps only the first kind in generated chains.
 fn unmetered(member: &AutoMember) -> bool {
-    member.free == Some(true) || member.subscription
+    // A nonzero persisted operator rate meter-bills even a
+    // stated-free / subscription member (wave 42 audit).
+    (member.free == Some(true) || member.subscription)
+        && !member.persisted_rate.is_some_and(|rate| rate.is_nonzero())
 }
 
 /// Description suffix stating the free-only filter, so a chain
