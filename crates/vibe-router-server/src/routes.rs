@@ -4644,9 +4644,10 @@ fn record_for(
 /// never puts a detail string, URL, or credential in it, and
 /// this serializer adds none. Byte-capped at
 /// `MAX_ROUTE_EXPLANATION_BYTES` by dropping attempt entries
-/// (marking `truncated`): earliest non-contacted entries
-/// (blocked / skipped / demoted / not-tried) first, then
-/// earliest entries generally — never the terminal attempt,
+/// (marking `truncated`) in information-value order
+/// (`AttemptOutcomeCode::truncation_rank`: not-tried first,
+/// then policy skips, malformed/format, blocked, contacted
+/// failures; earliest on ties) — never the terminal attempt,
 /// which is the served or client-error entry the trail exists
 /// to show (wave 33 audit L2; tail-pop dropped it first). If
 /// even the empty trail exceeds the cap (pathological
@@ -4654,11 +4655,12 @@ fn record_for(
 /// rather than stored truncated into invalid JSON.
 fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> Option<String> {
     let e = explain.as_ref()?;
-    let mut attempts: Vec<Value> = e
+    let mut attempts: Vec<(Value, u8)> = e
         .attempts
         .iter()
         .map(|a| {
-            json!({
+            (
+                json!({
                 "candidate": a.candidate,
                 "provider": a.provider,
                 "model": a.model,
@@ -4670,7 +4672,9 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
                 "cooldown_ms": a.cooldown_ms,
                 "blocked_for_ms": a.blocked_for_ms,
                 "sends": a.sends,
-            })
+                }),
+                a.outcome.truncation_rank(),
+            )
         })
         .collect();
     let mut truncated = e.truncated;
@@ -4691,7 +4695,7 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
                 "source": a.source.as_str(),
                 "promoted_from_index": a.promoted_from_index,
             })),
-            "attempts": attempts,
+            "attempts": attempts.iter().map(|(v, _)| v).collect::<Vec<_>>(),
         });
         let text = value.to_string();
         if text.len() <= vibe_router_storage::MAX_ROUTE_EXPLANATION_BYTES {
@@ -4700,13 +4704,15 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
         if attempts.is_empty() {
             return None;
         }
-        // Drop the earliest non-contacted entry; failing that
-        // the earliest entry — but keep the last (terminal)
-        // attempt while anything else remains.
+        // Drop the least informative entry (earliest on
+        // ties) — but keep the last (terminal) attempt while
+        // anything else remains.
         let droppable = attempts.len().saturating_sub(1);
         let pos = attempts[..droppable]
             .iter()
-            .position(|a| a.get("contacted").and_then(Value::as_bool) != Some(true))
+            .enumerate()
+            .min_by_key(|(_, (_, rank))| *rank)
+            .map(|(i, _)| i)
             .unwrap_or(0);
         attempts.remove(pos);
         truncated = true;
@@ -4780,6 +4786,46 @@ mod explanation_truncation_tests {
             kept.iter().any(|a| a["outcome"] == "failed"),
             "failed attempt kept: {kept:?}"
         );
+    }
+
+    #[test]
+    fn truncation_drops_not_tried_before_blocked_explanation() {
+        // Wave 35 (explanation truncation quality): the old
+        // earliest-non-contacted rule dropped the blocked entry
+        // — the one explaining why the preferred candidate did
+        // not serve — before later not-tried filler that says
+        // nothing chain_len does not. Drop order is by
+        // information value now: not-tried first.
+        let long = "x".repeat(600);
+        let mut attempts = vec![attempt(
+            format!("blocked-favourite-{long}"),
+            AttemptOutcomeCode::BlockedCooldown,
+        )];
+        attempts.extend((0..20).map(|i| {
+            attempt(
+                format!("not-tried-{i}-{long}"),
+                AttemptOutcomeCode::NotTriedAttemptCap,
+            )
+        }));
+        attempts.push(attempt("winner/model".into(), AttemptOutcomeCode::Served));
+        let explain = Some(RouteExplanation {
+            combo: Some("chain".into()),
+            chain_len: 22,
+            served: Some("winner/model".into()),
+            fell_back_past: Some(21),
+            failovers: 21,
+            attempts,
+            affinity: None,
+            truncated: false,
+        });
+        let text = explanation_json(&explain).expect("explanation fits after truncation");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let kept = value["attempts"].as_array().unwrap();
+        assert!(
+            kept.iter().any(|a| a["outcome"] == "blocked_cooldown"),
+            "blocked explanation kept ahead of not-tried filler: {kept:?}"
+        );
+        assert_eq!(kept.last().unwrap()["outcome"], "served");
     }
 }
 
@@ -7241,8 +7287,9 @@ struct ProviderRollupSeed {
 /// p50s do not pool into an honest provider p50.
 fn provider_rollup_json(
     seed: &ProviderRollupSeed,
-    health_by_model: &HashMap<String, &vibe_router_health::ModelHealth>,
-    circuits_by_provider: &HashMap<String, &vibe_router_health::CircuitSnapshot>,
+    tracked: &[&str],
+    health_by_model: &HashMap<&str, &vibe_router_health::ModelHealth>,
+    circuits_by_provider: &HashMap<&str, &vibe_router_health::CircuitSnapshot>,
     aggregates: Option<&HashMap<String, vibe_router_storage::ModelUsageAggregate>>,
     now_ms: u64,
 ) -> Value {
@@ -7251,14 +7298,14 @@ fn provider_rollup_json(
     // be untracked). A disabled provider serves nothing: its
     // stale tracked entries are history, so health/quota read
     // unknown/none and only declared keys pool measured rows.
-    let mut union: std::collections::BTreeSet<String> =
-        seed.declared_models.iter().cloned().collect();
+    // `tracked` is pre-grouped by provider in the handler:
+    // scanning every tracked name per provider made the
+    // dashboard poll O(providers × tracked), with the tracked
+    // set client-mintable within the prune age.
+    let mut union: std::collections::BTreeSet<&str> =
+        seed.declared_models.iter().map(String::as_str).collect();
     if seed.enabled {
-        for model in health_by_model.keys() {
-            if provider_of_model(model) == seed.id {
-                union.insert(model.clone());
-            }
-        }
+        union.extend(tracked.iter().copied());
     }
 
     let mut health_counts = json!({
@@ -7267,7 +7314,7 @@ fn provider_rollup_json(
     for model in &union {
         let word = if seed.enabled {
             health_by_model
-                .get(model)
+                .get(*model)
                 .map(|h| h.health_word())
                 .unwrap_or("unknown")
         } else {
@@ -7285,7 +7332,7 @@ fn provider_rollup_json(
     if seed.enabled {
         for model in &union {
             let Some(observed) = health_by_model
-                .get(model)
+                .get(*model)
                 .and_then(|h| h.observed_limit.as_ref())
             else {
                 continue;
@@ -7315,7 +7362,7 @@ fn provider_rollup_json(
     let measured = aggregates.and_then(|aggregates| {
         let (mut samples, mut success_samples) = (0u64, 0u64);
         for model in &union {
-            if let Some(a) = aggregates.get(model) {
+            if let Some(a) = aggregates.get(*model) {
                 samples = samples.saturating_add(a.samples);
                 success_samples = success_samples.saturating_add(a.success_samples);
             }
@@ -7333,7 +7380,7 @@ fn provider_rollup_json(
         "id": seed.id,
         "display_name": seed.display_name,
         "enabled": seed.enabled,
-        "circuit": circuits_by_provider.get(&seed.id).map(|c| json!({
+        "circuit": circuits_by_provider.get(seed.id.as_str()).map(|c| json!({
             "state": c.state,
             "consecutive_failures": c.consecutive_failures,
             "tripped_until_ms": c.tripped_until_ms,
@@ -7365,6 +7412,16 @@ fn provider_rollup_json(
 /// to unavailable (`measured_available: false`, measured
 /// blocks null) with a 200 — health itself must not go dark
 /// because the usage store did.
+/// Caps on the `/api/health` arrays. Tracked models/circuits
+/// include client-minted passthrough names retained for the
+/// prune age, so without a cap the 5s dashboard poll response
+/// is client-sized. Cooling/degraded/in-flight models and
+/// non-closed circuits are kept first; omitted counts are
+/// reported exactly (`models_omitted` / `circuits_omitted`)
+/// and totals (`tracked_models`) stay exact.
+const MAX_HEALTH_MODELS: usize = 1024;
+const MAX_HEALTH_CIRCUITS: usize = 512;
+
 pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     let circuits = state.health.circuit_snapshots();
     let models = state.health.snapshot();
@@ -7384,12 +7441,47 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
             (None, false)
         }
     };
-    let health_by_model: HashMap<String, &vibe_router_health::ModelHealth> =
-        models.iter().map(|m| (m.model.clone(), m)).collect();
-    let circuits_by_provider: HashMap<String, &vibe_router_health::CircuitSnapshot> =
-        circuits.iter().map(|c| (c.provider.clone(), c)).collect();
+    let health_by_model: HashMap<&str, &vibe_router_health::ModelHealth> =
+        models.iter().map(|m| (m.model.as_str(), m)).collect();
+    let circuits_by_provider: HashMap<&str, &vibe_router_health::CircuitSnapshot> =
+        circuits.iter().map(|c| (c.provider.as_str(), c)).collect();
+    // Tracked names grouped by provider once (see
+    // provider_rollup_json): the rollup must not rescan the
+    // whole tracked set per provider.
+    let mut tracked_by_provider: HashMap<&str, Vec<&str>> = HashMap::new();
+    for m in &models {
+        tracked_by_provider
+            .entry(provider_of_model(&m.model))
+            .or_default()
+            .push(m.model.as_str());
+    }
+    // Capped model selection: cooling/degraded/in-flight
+    // first, then the rest (snapshot order is name-sorted);
+    // emission re-sorted by name for a stable dashboard.
+    let selected_models: Vec<&vibe_router_health::ModelHealth> = {
+        let (active, quiet): (Vec<_>, Vec<_>) = models
+            .iter()
+            .partition(|m| m.in_flight > 0 || matches!(m.health_word(), "cooling" | "degraded"));
+        let mut selected: Vec<_> = active
+            .into_iter()
+            .chain(quiet)
+            .take(MAX_HEALTH_MODELS)
+            .collect();
+        selected.sort_by(|a, b| a.model.cmp(&b.model));
+        selected
+    };
+    let selected_circuits: Vec<&vibe_router_health::CircuitSnapshot> = {
+        let (active, quiet): (Vec<_>, Vec<_>) = circuits.iter().partition(|c| c.state != "closed");
+        let mut selected: Vec<_> = active
+            .into_iter()
+            .chain(quiet)
+            .take(MAX_HEALTH_CIRCUITS)
+            .collect();
+        selected.sort_by(|a, b| a.provider.cmp(&b.provider));
+        selected
+    };
 
-    let models_json: Vec<Value> = models
+    let models_json: Vec<Value> = selected_models
         .iter()
         .map(|m| {
             let mut entry = json!({
@@ -7530,6 +7622,10 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
         .map(|seed| {
             provider_rollup_json(
                 seed,
+                tracked_by_provider
+                    .get(seed.id.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
                 &health_by_model,
                 &circuits_by_provider,
                 aggregates.as_deref(),
@@ -7544,8 +7640,10 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     // yet", not "nothing is registered" or "health is broken".
     let now_unix = now_ms / 1000;
     Json(json!({
-        "circuits": circuits,
-        "tracked_models": models_json.len(),
+        "circuits": selected_circuits,
+        "circuits_omitted": circuits.len() - selected_circuits.len(),
+        "tracked_models": models.len(),
+        "models_omitted": models.len() - selected_models.len(),
         "registry_models": state.registry.list().len(),
         "started_at_unix": state.started_at_unix,
         "uptime_secs": now_unix.saturating_sub(state.started_at_unix),

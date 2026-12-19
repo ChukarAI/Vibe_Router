@@ -1306,19 +1306,21 @@ impl HealthState {
         let now = Instant::now();
         let mut cg = self.circuits.write();
         cg.iter_mut()
-            .map(|(p, cb)| {
-                let state = cb.current_state().to_string();
-                let tripped_until_ms = cb
-                    .tripped_until
-                    .and_then(|t| t.checked_duration_since(now).map(|d| d.as_millis() as u64));
-                CircuitSnapshot {
-                    provider: p.clone(),
-                    state,
-                    consecutive_failures: cb.consecutive_failures,
-                    tripped_until_ms,
-                    last_latency_ms: cb.last_latency_ms,
-                }
-            })
+            .map(|(p, cb)| circuit_snapshot(p, cb, now))
+            .collect()
+    }
+
+    /// Circuit snapshots for exactly `providers` that have a
+    /// tracked breaker, in input order. The metrics scrape
+    /// intersects with the registry this way instead of
+    /// cloning every client-minted provider circuit per
+    /// scrape (the tracked set is only prune-age bounded).
+    pub fn circuit_snapshots_for(&self, providers: &[&str]) -> Vec<CircuitSnapshot> {
+        let now = Instant::now();
+        let mut cg = self.circuits.write();
+        providers
+            .iter()
+            .filter_map(|p| cg.get_mut(*p).map(|cb| circuit_snapshot(p, cb, now)))
             .collect()
     }
 
@@ -1340,26 +1342,22 @@ impl HealthState {
         let g = self.inner.read();
         let now = Instant::now();
         g.iter()
-            .map(|(model, e)| ModelHealth {
-                model: model.clone(),
-                cooling_until: e.active_cooldown(now),
-                backoff_level: e.backoff_level,
-                in_flight: e.in_flight,
-                rpm_used: e.rpm.used(),
-                // The tracker's unbounded sentinel is not a stated
-                // limit; snapshot reports 0 = "no configured limit".
-                rpm_limit: match e.rpm.limit() {
-                    u32::MAX => 0,
-                    limit => limit,
-                },
-                rpm_reset_after_ms: e.rpm.reset_after().map(|d| d.as_millis() as u64),
-                last_error: e.last_error.clone(),
-                last_success_at: e.last_success_at,
-                observed_limit: e
-                    .observed_limit
-                    .clone()
-                    .filter(|o| !o.is_expired(now_unix_ms())),
-            })
+            .map(|(model, e)| model_health(model, e, now))
+            .collect()
+    }
+
+    /// Snapshot for exactly `models` that have a tracked
+    /// entry, in input order. The metrics scrape intersects
+    /// with the registry this way instead of cloning every
+    /// client-minted passthrough entry per scrape (the
+    /// tracked set is only prune-age bounded, so its size is
+    /// client-controlled within that window).
+    pub fn snapshot_for(&self, models: &[&str]) -> Vec<ModelHealth> {
+        let g = self.inner.read();
+        let now = Instant::now();
+        models
+            .iter()
+            .filter_map(|m| g.get(*m).map(|e| model_health(m, e, now)))
             .collect()
     }
 
@@ -1481,6 +1479,45 @@ impl HealthState {
         prune_slice(&mut g, &mut cursors.entries, |e| {
             entry_prunable(e, now, age)
         });
+    }
+}
+
+/// One tracked entry as a [`ModelHealth`] snapshot row.
+fn model_health(model: &str, e: &Entry, now: Instant) -> ModelHealth {
+    ModelHealth {
+        model: model.to_string(),
+        cooling_until: e.active_cooldown(now),
+        backoff_level: e.backoff_level,
+        in_flight: e.in_flight,
+        rpm_used: e.rpm.used(),
+        // The tracker's unbounded sentinel is not a stated
+        // limit; snapshot reports 0 = "no configured limit".
+        rpm_limit: match e.rpm.limit() {
+            u32::MAX => 0,
+            limit => limit,
+        },
+        rpm_reset_after_ms: e.rpm.reset_after().map(|d| d.as_millis() as u64),
+        last_error: e.last_error.clone(),
+        last_success_at: e.last_success_at,
+        observed_limit: e
+            .observed_limit
+            .clone()
+            .filter(|o| !o.is_expired(now_unix_ms())),
+    }
+}
+
+/// One tracked breaker as a [`CircuitSnapshot`] row. Takes
+/// `&mut` because reading the state lazily advances an
+/// expired open breaker to half-open.
+fn circuit_snapshot(provider: &str, cb: &mut CircuitBreaker, now: Instant) -> CircuitSnapshot {
+    CircuitSnapshot {
+        provider: provider.to_string(),
+        state: cb.current_state().to_string(),
+        consecutive_failures: cb.consecutive_failures,
+        tripped_until_ms: cb
+            .tripped_until
+            .and_then(|t| t.checked_duration_since(now).map(|d| d.as_millis() as u64)),
+        last_latency_ms: cb.last_latency_ms,
     }
 }
 

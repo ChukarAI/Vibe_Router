@@ -47,7 +47,8 @@ pub struct Routed {
 
 /// Cap on explained attempt entries per route. Longer trails
 /// (64-member chains, repeated blocked wait passes) evict the
-/// earliest non-contacted entries (then earliest generally)
+/// least informative entries first
+/// ([`AttemptOutcomeCode::truncation_rank`], earliest on ties)
 /// and set [`RouteExplanation::truncated`] — the terminal
 /// served/client-error entry is never the one dropped (wave
 /// 33 audit L2); the counts (`chain_len`, `fell_back_past`,
@@ -91,6 +92,26 @@ impl AttemptOutcomeCode {
             Self::BudgetBlocked => "budget_blocked",
             Self::NotTriedAttemptCap => "not_tried_attempt_cap",
             Self::NotTriedDeadline => "not_tried_deadline",
+        }
+    }
+
+    /// How much trail information this entry carries, for
+    /// truncation at the explanation caps (the driver's
+    /// attempt cap and the server's byte cap share this
+    /// order): lower drops first. Not-tried entries say
+    /// nothing `chain_len` does not; local policy skips
+    /// (capability/budget) explain less than a blocked
+    /// favourite with its reopen time; contacted failures
+    /// are the evidence the trail exists for and drop last
+    /// (the terminal entry is protected separately).
+    pub fn truncation_rank(self) -> u8 {
+        match self {
+            Self::NotTriedAttemptCap | Self::NotTriedDeadline => 0,
+            Self::SkippedCapability | Self::DemotedCapability | Self::SkippedBudget => 1,
+            Self::Malformed | Self::FormatMismatch => 2,
+            Self::BlockedCooldown | Self::BlockedRateLimited | Self::BudgetBlocked => 3,
+            Self::Failed | Self::ClientError => 4,
+            Self::Served => 5,
         }
     }
 }
@@ -224,7 +245,17 @@ impl RouteExplanation {
     fn push(&mut self, entry: AttemptExplanation) {
         if self.attempts.len() >= MAX_EXPLAINED_ATTEMPTS {
             self.truncated = true;
-            let pos = self.attempts.iter().position(|a| !a.contacted).unwrap_or(0);
+            // Drop the least informative entry (earliest on
+            // ties), not merely the earliest non-contacted:
+            // a blocked favourite explains the route, a
+            // not-tried tail entry does not.
+            let pos = self
+                .attempts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, a)| a.outcome.truncation_rank())
+                .map(|(i, _)| i)
+                .unwrap_or(0);
             self.attempts.remove(pos);
         }
         self.attempts.push(entry);

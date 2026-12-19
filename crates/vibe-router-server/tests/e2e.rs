@@ -12234,3 +12234,114 @@ async fn affinity_prefix_identity_on_anthropic_and_responses_surfaces() {
         let _ = resp.text().await.unwrap();
     }
 }
+
+/// Wave 35 audit: per-model metrics series were unbounded — a
+/// discovery/catalog registry with thousands of concrete models
+/// produced six series per model per scrape (Prometheus
+/// cardinality explosion). The scrape now caps labelled models
+/// (prioritising non-unknown health over alphabetical order) and
+/// reports the omitted count instead of silently dropping.
+#[tokio::test]
+async fn metrics_model_series_capped_with_omitted_count() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    // 1100 declared models on `good` (plus bad/m = 1101 concrete).
+    cfg.providers[1].models = (0..1100)
+        .map(|i| ModelConfig {
+            id: format!("m{i:04}"),
+            name: None,
+            context: None,
+            max_output: None,
+            effort_levels: None,
+            supports_tools: None,
+            supports_vision: None,
+            free: None,
+            price_micros: None,
+            tier: None,
+            quality_score: None,
+            quality_source: None,
+            capabilities: Vec::new(),
+        })
+        .collect();
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    // The alphabetically-last model is cooling: it must survive
+    // the cap ahead of unknown-health models.
+    state.health.record(
+        "good/m1099",
+        vibe_router_core::Outcome::Fallback(vibe_router_core::Fallback::new(503)),
+    );
+    let (status, _, body) = scrape(&base, None).await;
+    assert_eq!(status, 200, "{body}");
+    let health_series = body
+        .lines()
+        .filter(|l| l.starts_with("vibe_router_model_health{"))
+        .count();
+    assert_eq!(
+        health_series,
+        1024 * 4,
+        "model_health series capped at 1024 models x 4 states"
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_metrics_omitted{kind=\"model\"}"),
+        1101 - 1024,
+        "omitted model count reported"
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_models{kind=\"concrete\"}"),
+        1101,
+        "registry totals stay exact"
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_model_health{model=\"good/m1099\",state=\"cooling\"}"
+        ),
+        1,
+        "cooling model prioritised over alphabetical unknowns"
+    );
+}
+
+/// Wave 35 audit: `/api/health` returned every tracked model and
+/// circuit — client-minted passthrough names (retained for the
+/// prune age) made the 5s dashboard poll unbounded. The arrays
+/// are now capped (cooling/degraded/in-flight first) with exact
+/// omitted counts; totals stay exact.
+#[tokio::test]
+async fn api_health_arrays_capped_with_omitted_counts() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = combo_cfg(&mock.url(), &mock.url());
+    let (base, state) = spawn_server(&cfg).await;
+    for i in 0..1100 {
+        state
+            .health
+            .record(&format!("minted{i}/x"), vibe_router_core::Outcome::Success);
+    }
+    // One cooling entry that sorts last: must survive the cap.
+    state.health.record(
+        "zzz-cooling/x",
+        vibe_router_core::Outcome::Fallback(vibe_router_core::Fallback::new(503)),
+    );
+    let resp = client()
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1024, "models array capped");
+    assert_eq!(body["tracked_models"].as_u64().unwrap(), 1101);
+    assert_eq!(body["models_omitted"].as_u64().unwrap(), 1101 - 1024);
+    assert!(
+        models.iter().any(|m| m["model"] == "zzz-cooling/x"),
+        "cooling model prioritised over alphabetical healthy filler"
+    );
+    let circuits = body["circuits"].as_array().unwrap();
+    assert!(circuits.len() <= 512, "circuits array capped");
+    assert_eq!(
+        body["circuits_omitted"].as_u64().unwrap(),
+        (1101 - circuits.len()) as u64,
+        "circuit omitted count exact"
+    );
+}

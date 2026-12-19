@@ -29,6 +29,22 @@
 //! the registry's provider list, not from whatever the circuit
 //! tracker happens to remember.
 //!
+//! Cardinality is capped, not merely registry-bound: a
+//! discovery/catalog registry can declare tens of thousands of
+//! concrete models, and six series per model would explode a
+//! Prometheus target. Per-model series cover at most
+//! [`MAX_LABELLED_MODELS`] models and per-provider series at
+//! most [`MAX_LABELLED_PROVIDERS`] providers, prioritising
+//! entries with observed state (non-unknown health, non-closed
+//! or failing circuits) over alphabetical order, so the models
+//! an operator is alerting on survive the cap. The omitted
+//! counts are exported (`vibe_router_metrics_omitted`) —
+//! truncation is never silent — and the registry totals
+//! (`vibe_router_models`, `vibe_router_providers`) stay exact.
+//! Health/circuit reads are intersected with the registry
+//! inside the health crate, so client-minted tracked names are
+//! not even cloned per scrape.
+//!
 //! Two counter lifetimes, named so they cannot be confused:
 //! process counters (`*_total` without the `recorded_` prefix)
 //! count since process start and reset on restart; `recorded_*`
@@ -51,6 +67,14 @@ use axum::response::{IntoResponse, Response};
 use vibe_router_core::ModelRegistry;
 
 use crate::state::{AppState, BODY_WEIGHT_UNIT_BYTES};
+
+/// Cap on models carrying per-model series (6 series each:
+/// 4 health states + backoff + cooling), so a scrape stays
+/// under ~7k labelled series however large the registry grew.
+pub(crate) const MAX_LABELLED_MODELS: usize = 1024;
+/// Cap on providers carrying per-provider series (5 each:
+/// 3 circuit states + failures + key states are 2 more).
+pub(crate) const MAX_LABELLED_PROVIDERS: usize = 256;
 
 /// One sample: label pairs (possibly empty) and an unsigned value.
 type Sample<'a> = (&'a [(&'a str, &'a str)], u64);
@@ -416,14 +440,31 @@ async fn render(state: &Arc<AppState>) -> String {
     // Registry-intersected concrete models only (see module docs).
     // A concrete model the health tracker has never seen reads
     // state=unknown — absence of evidence, not health.
-    let health = state.health.snapshot();
+    let health = state.health.snapshot_for(&concrete);
     let health_by_model: HashMap<&str, &vibe_router_health::ModelHealth> =
         health.iter().map(|h| (h.model.as_str(), h)).collect();
+    // Cardinality cap (see module docs): models with observed
+    // health first, then the rest, alphabetical within each
+    // group (concrete is sorted); emission stays alphabetical.
+    let labelled_models: Vec<&str> = {
+        let (observed, unobserved): (Vec<&str>, Vec<&str>) = concrete.iter().partition(|m| {
+            health_by_model
+                .get(**m)
+                .is_some_and(|h| h.health_word() != "unknown")
+        });
+        let mut selected: Vec<&str> = observed
+            .into_iter()
+            .chain(unobserved)
+            .take(MAX_LABELLED_MODELS)
+            .collect();
+        selected.sort_unstable();
+        selected
+    };
     let now = Instant::now();
     let mut health_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
     let mut backoff_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
     let mut cooling_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
-    for model in &concrete {
+    for model in &labelled_models {
         let entry = health_by_model.get(model);
         let word = entry.map(|h| h.health_word()).unwrap_or("unknown");
         for state_word in ["healthy", "cooling", "degraded", "unknown"] {
@@ -450,9 +491,11 @@ async fn render(state: &Arc<AppState>) -> String {
     enc.gauge(
         "vibe_router_model_health",
         "Per-model health state set over registered concrete models: exactly \
-         one state is 1 per model. unknown means no success or provider fault \
-         observed by this process. Combos, aliases, and unregistered \
-         (client-minted) model names never appear.",
+         one state is 1 per labelled model. unknown means no success or \
+         provider fault observed by this process. Combos, aliases, and \
+         unregistered (client-minted) model names never appear. Capped at \
+         1024 models (observed health first); see \
+         vibe_router_metrics_omitted.",
         &health_refs,
     );
     let backoff_refs: Vec<Sample<'_>> = backoff_samples
@@ -476,25 +519,56 @@ async fn render(state: &Arc<AppState>) -> String {
     );
 
     // ------------------------------------------------ gauges: providers
-    let circuits = state.health.circuit_snapshots();
+    let provider_refs: Vec<&str> = provider_ids.iter().map(String::as_str).collect();
+    let circuits = state.health.circuit_snapshots_for(&provider_refs);
     let circuits_by_provider: HashMap<&str, &vibe_router_health::CircuitSnapshot> =
         circuits.iter().map(|c| (c.provider.as_str(), c)).collect();
+    // Same cardinality cap for providers: non-closed or
+    // failing circuits first, then alphabetical.
+    let labelled_providers: Vec<&str> = {
+        let (active, quiet): (Vec<&str>, Vec<&str>) = provider_refs.iter().partition(|id| {
+            circuits_by_provider
+                .get(**id)
+                .is_some_and(|c| c.state != "closed" || c.consecutive_failures > 0)
+        });
+        let mut selected: Vec<&str> = active
+            .into_iter()
+            .chain(quiet)
+            .take(MAX_LABELLED_PROVIDERS)
+            .collect();
+        selected.sort_unstable();
+        selected
+    };
+    enc.gauge(
+        "vibe_router_metrics_omitted",
+        "Registered models/providers omitted from the per-model and          per-provider series by the cardinality caps (1024 models,          256 providers; observed-state entries are kept first).          0 means every registered entry is labelled.",
+        &[
+            (
+                &[("kind", "model")],
+                (concrete.len() - labelled_models.len()) as u64,
+            ),
+            (
+                &[("kind", "provider")],
+                (provider_ids.len() - labelled_providers.len()) as u64,
+            ),
+        ],
+    );
     let mut circuit_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
     let mut failure_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
     let mut key_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
-    for id in &provider_ids {
+    for &id in &labelled_providers {
         // No circuit entry yet means no failure was ever recorded
         // for this provider by this process: closed, honestly.
-        let circuit = circuits_by_provider.get(id.as_str());
+        let circuit = circuits_by_provider.get(id);
         let state_word = circuit.map(|c| c.state.as_str()).unwrap_or("closed");
         for word in ["closed", "open", "half-open"] {
             circuit_samples.push((
-                vec![("provider", id.as_str()), ("state", word)],
+                vec![("provider", id), ("state", word)],
                 u64::from(state_word == word),
             ));
         }
         failure_samples.push((
-            vec![("provider", id.as_str())],
+            vec![("provider", id)],
             circuit
                 .map(|c| u64::from(c.consecutive_failures))
                 .unwrap_or(0),
@@ -502,12 +576,9 @@ async fn render(state: &Arc<AppState>) -> String {
         if let Some(provider) = registry.provider(id) {
             let total = provider.key_pool.total_keys();
             let healthy = provider.key_pool.healthy_keys();
+            key_samples.push((vec![("provider", id), ("state", "healthy")], healthy as u64));
             key_samples.push((
-                vec![("provider", id.as_str()), ("state", "healthy")],
-                healthy as u64,
-            ));
-            key_samples.push((
-                vec![("provider", id.as_str()), ("state", "cooling")],
+                vec![("provider", id), ("state", "cooling")],
                 total.saturating_sub(healthy) as u64,
             ));
         }
@@ -519,7 +590,9 @@ async fn render(state: &Arc<AppState>) -> String {
     enc.gauge(
         "vibe_router_provider_circuit_state",
         "Per-provider circuit breaker state set over registered providers: \
-         exactly one state is 1 per provider.",
+         exactly one state is 1 per labelled provider. Capped at 256 \
+         providers (non-closed/failing first); see \
+         vibe_router_metrics_omitted.",
         &circuit_refs,
     );
     let failure_refs: Vec<Sample<'_>> = failure_samples
