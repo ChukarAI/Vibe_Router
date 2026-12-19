@@ -1168,6 +1168,36 @@ fn affinity_skips_combo_cache(
             .is_some_and(|combo| combo.models.len() > 1)
 }
 
+/// Whether a `models[]` list must skip the prompt cache
+/// because a *fallback* entry resolves to a multi-member
+/// combo whose member order the cache key cannot see
+/// (wave 49 audit): the key hashes the primary combo's
+/// members only, so a generated auto-combo fallback (members
+/// regenerate with measured stats, no identity purge) or a
+/// latency-ordered fallback chain (measured-latency reorder
+/// inside the entry, no `provider.sort` replacing it) could
+/// replay an answer produced under a different member order.
+/// A file/runtime combo fallback without latency ordering
+/// caches as usual: its reorder purges the cache by routing
+/// identity, like the primary's.
+fn model_list_skips_cache(
+    state: &AppState,
+    list: &Option<vibe_router_core::ModelList>,
+    combo_latency_ordering: bool,
+    has_provider_sort: bool,
+) -> bool {
+    let Some(list) = list else { return false };
+    list.entries()[1..].iter().any(|entry| {
+        let resolved = state.registry.resolve_alias(entry);
+        let generated = resolved == "auto" || resolved.starts_with("auto/");
+        (generated || (combo_latency_ordering && !has_provider_sort))
+            && state
+                .registry
+                .combo(&resolved)
+                .is_some_and(|combo| combo.models.len() > 1)
+    })
+}
+
 /// Inject (or remove) the internal `_vibe_affinity` marker
 /// beside `_vibe_retry`: set only from the server-derived
 /// fingerprint, so a client-supplied body field can never
@@ -1319,11 +1349,16 @@ fn strip_provider_max_price(body: &mut Value) {
             provider.remove(key);
         }
     }
-    if body
-        .get("provider")
-        .and_then(Value::as_object)
-        .is_some_and(|provider| provider.is_empty())
+    if body.get("provider").is_some_and(Value::is_null)
+        || body
+            .get("provider")
+            .and_then(Value::as_object)
+            .is_some_and(|provider| provider.is_empty())
     {
+        // `provider: null` spells "unset" and is stripped
+        // like an emptied object (wave 49 audit: it forwarded
+        // upstream verbatim, and on the Anthropic surface was
+        // bagged as an Anthropic-only field).
         if let Some(obj) = body.as_object_mut() {
             obj.remove("provider");
         }
@@ -1368,7 +1403,9 @@ fn parse_model_list_ingress(
 ) -> Result<(String, Option<vibe_router_core::ModelList>), String> {
     let list = vibe_router_core::ModelList::parse_body_field(body)?;
     let requested = match body.get("model").and_then(Value::as_str) {
-        Some(model) if !model.trim().is_empty() => model.to_string(),
+        // Trimmed like list entries and the multipart model
+        // field (wave 49 audit).
+        Some(model) if !model.trim().is_empty() => model.trim().to_string(),
         _ => list
             .as_ref()
             .map(|list| list.primary().to_string())
@@ -1396,13 +1433,10 @@ fn apply_model_list_ingress(body: &mut Value, list: &Option<vibe_router_core::Mo
         obj.remove("_vibe_models");
     }
     if let Some(list) = list {
-        let model_missing = body
-            .get("model")
-            .and_then(Value::as_str)
-            .is_none_or(|model| model.trim().is_empty());
-        if model_missing {
-            body["model"] = Value::String(list.primary().to_string());
-        }
+        // Materialise (or normalize a whitespace spelling of)
+        // the primary, so translators/cache/echo see exactly
+        // `models[0]`.
+        body["model"] = Value::String(list.primary().to_string());
     }
 }
 
@@ -1889,7 +1923,15 @@ pub async fn chat_completions(
         || (model_list
             .as_ref()
             .is_some_and(|list| list.entries().len() > 1)
-            && affinity_marker.is_some());
+            && affinity_marker.is_some())
+        || model_list_skips_cache(
+            &state,
+            &model_list,
+            router.combo_latency_ordering(),
+            provider_pref
+                .as_ref()
+                .is_some_and(|pref| pref.sort.is_some()),
+        );
 
     // Cache lookup keyed by the full response-shaping surface of the request.
     // Bypassed on a judge retry or Cache-Control: no-cache/no-store.
@@ -2599,7 +2641,15 @@ pub async fn anthropic_messages(
         || (model_list
             .as_ref()
             .is_some_and(|list| list.entries().len() > 1)
-            && affinity_marker.is_some());
+            && affinity_marker.is_some())
+        || model_list_skips_cache(
+            &state,
+            &model_list,
+            router.combo_latency_ordering(),
+            provider_pref
+                .as_ref()
+                .is_some_and(|pref| pref.sort.is_some()),
+        );
 
     // `_vibe_retry` is a router-internal marker set only from
     // the retry headers. A client-supplied body field must not
@@ -3342,7 +3392,15 @@ pub async fn responses(
         || (model_list
             .as_ref()
             .is_some_and(|list| list.entries().len() > 1)
-            && affinity_marker.is_some());
+            && affinity_marker.is_some())
+        || model_list_skips_cache(
+            &state,
+            &model_list,
+            router.combo_latency_ordering(),
+            provider_pref
+                .as_ref()
+                .is_some_and(|pref| pref.sort.is_some()),
+        );
 
     // `_vibe_retry` is a router-internal marker set only from
     // the retry headers (the translated body never carries one).
@@ -10988,6 +11046,84 @@ mod panic_guard_tests {
         });
         strip_provider_max_price(&mut original);
         assert!(original.get("provider").is_none(), "{original}");
+    }
+
+    #[tokio::test]
+    async fn wave49_null_provider_strip_model_trim_and_list_cache_skip() {
+        // `provider: null` is stripped, not forwarded/bagged.
+        let mut body = json!({"model": "a/m", "provider": null});
+        strip_provider_max_price(&mut body);
+        assert!(body.get("provider").is_none(), "{body}");
+        // A whitespace `model` beside a list normalizes to
+        // the trimmed primary everywhere.
+        let mut body = json!({"model": " a/m ", "models": ["a/m", "b/n"]});
+        let (requested, list) = parse_model_list_ingress(&body).unwrap();
+        assert_eq!(requested, "a/m");
+        apply_model_list_ingress(&mut body, &list);
+        assert_eq!(body["model"], "a/m");
+        assert!(body.get("models").is_none(), "{body}");
+
+        // Cache skip: a fallback combo's member order is not
+        // in the key when latency ordering reorders it or it
+        // is a generated auto-combo; a plain file/runtime
+        // combo fallback (identity-purged on reorder) and a
+        // concrete fallback cache as usual, and provider.sort
+        // replaces latency ordering.
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "chain",
+                vec!["a/x".into(), "b/y".into()],
+            ));
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "auto/fast",
+                vec!["a/x".into(), "b/y".into()],
+            ));
+        let list = |entries: &[&str]| {
+            vibe_router_core::ModelList::parse_body_field(&json!({"models": entries})).unwrap()
+        };
+        assert!(model_list_skips_cache(
+            &state,
+            &list(&["a/x", "chain"]),
+            true,
+            false
+        ));
+        assert!(!model_list_skips_cache(
+            &state,
+            &list(&["a/x", "chain"]),
+            true,
+            true
+        ));
+        assert!(!model_list_skips_cache(
+            &state,
+            &list(&["a/x", "chain"]),
+            false,
+            false
+        ));
+        assert!(model_list_skips_cache(
+            &state,
+            &list(&["a/x", "auto/fast"]),
+            false,
+            false
+        ));
+        assert!(!model_list_skips_cache(
+            &state,
+            &list(&["chain", "b/y"]),
+            true,
+            false
+        ));
+        assert!(!model_list_skips_cache(
+            &state,
+            &list(&["a/x", "b/y"]),
+            true,
+            false
+        ));
+        assert!(!model_list_skips_cache(&state, &None, true, false));
     }
 
     /// Regression (wave 38 audit): the cache generation was

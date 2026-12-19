@@ -6,6 +6,25 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 49 audit fixes** (batch A). `count_tokens` now keeps
+  the `models[]` entry-rank segment boundary under
+  `provider.sort` (it discarded the ranks, so sort pulled a
+  cheaper later entry ahead of the primary and the count head
+  diverged from the generating head). The terminal
+  `Retry-After` is the earliest stated reopen across real
+  failures, not only a 429 pair (two 504s advertised the
+  longer first wait; a stated 503 wait was lost behind a
+  later generic/client-error verdict). Null spells "unset"
+  for `provider` itself, `provider.order`/`only`/`ignore`,
+  `provider.sort.partition`, and `provider.max_price` (the
+  boolean/sort/`models` discipline), and `provider: null` is
+  stripped instead of forwarded or bagged as an
+  Anthropic-only field. A whitespace `model` beside a list
+  matches the trimmed primary and normalizes to it. A
+  `models[]` request skips the prompt cache when a fallback
+  entry is a generated auto-combo or a latency-ordered combo
+  chain, whose member order the cache key cannot see.
+
 - **Wave 48 audit fixes** (batch A). `provider.sort` /
   `provider.require_parameters` are now stripped with every
   other router-enforced `provider.*` key: the strip list

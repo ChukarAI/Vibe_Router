@@ -122,7 +122,10 @@ impl ProviderPreference {
     /// when absent or carrying only `max_price`. Errors name
     /// the offending field.
     pub fn parse_body_field(body: &Value) -> Result<Option<Self>, String> {
-        let Some(provider) = body.get("provider") else {
+        let Some(provider) = body.get("provider").filter(|v| !v.is_null()) else {
+            // `provider: null` spells "unset" (wave 49 audit:
+            // the allow_fallbacks/sort/require_parameters null
+            // discipline, extended to the object itself).
             return Ok(None);
         };
         let Some(obj) = provider.as_object() else {
@@ -381,6 +384,7 @@ fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
                 })?;
                 by = Some(parse_by(raw)?);
             }
+            "partition" if entry.is_null() => {}
             "partition" => {
                 let raw = entry.as_str().ok_or_else(|| {
                     "`provider.sort.partition` must be \"model\" or \"none\"".to_string()
@@ -407,6 +411,11 @@ fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
 }
 
 fn parse_slugs(field: &str, value: &Value) -> Result<Vec<String>, String> {
+    if value.is_null() {
+        // Null spells "unset", like the boolean/sort fields
+        // (wave 49 audit).
+        return Ok(Vec::new());
+    }
     let Some(array) = value.as_array() else {
         return Err(format!("`{field}` must be an array of provider slugs"));
     };
@@ -516,6 +525,27 @@ mod tests {
         let p = pref(json!({"provider": {"require_parameters": true}}));
         assert_eq!(p.require_parameters, Some(true));
         assert!(!p.is_empty());
+    }
+
+    #[test]
+    fn null_provider_and_null_lists_are_absent() {
+        // Wave 49 audit: generated clients spell "unset" as
+        // null (the allow_fallbacks/sort/require_parameters
+        // discipline, and models:null in wave 48), but
+        // `provider: null` and null order/only/ignore lists
+        // were loud 400s.
+        for body in [
+            json!({"provider": null}),
+            json!({"provider": {"order": null, "only": null, "ignore": null}}),
+            json!({"provider": {"order": null, "sort": "price"}}),
+        ] {
+            let parsed = ProviderPreference::parse_body_field(&body).unwrap();
+            if body["provider"].get("sort").is_some() {
+                assert!(parsed.is_some(), "{body}");
+            } else {
+                assert!(parsed.is_none(), "{body}");
+            }
+        }
     }
 
     #[test]

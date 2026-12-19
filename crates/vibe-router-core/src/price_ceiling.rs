@@ -439,7 +439,8 @@ impl PriceCeiling {
         let Some(provider) = body.get("provider") else {
             return Ok(None);
         };
-        let Some(max_price) = provider.get("max_price") else {
+        let Some(max_price) = provider.get("max_price").filter(|v| !v.is_null()) else {
+            // `max_price: null` spells "unset" (wave 49 audit).
             // A non-object `provider` carries no max_price;
             // it forwards as before. Only a stated max_price
             // is judged.
@@ -919,6 +920,10 @@ mod tests {
             serde_json::json!({"model": "auto"}),
             serde_json::json!({"provider": {"order": ["a"]}}),
             serde_json::json!({"provider": "a"}),
+            // Wave 49 audit: null spells "unset" (the
+            // provider-preference discipline).
+            serde_json::json!({"provider": null}),
+            serde_json::json!({"provider": {"max_price": null}}),
         ] {
             assert_eq!(PriceCeiling::parse_body_field(&body), Ok(None));
         }

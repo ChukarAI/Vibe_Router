@@ -479,21 +479,25 @@ fn record_failure(
     // concrete members is still the actionable verdict (an
     // all-malformed chain is reported first, as 404).
     *all_format_mismatch = *all_format_mismatch && (f.format_mismatch || f.malformed);
-    // Two upstream 429s: the first detail stands (equal rank),
-    // but the advertised wait is the earliest stated reopen —
-    // a retry then may reach the candidate that asked for the
-    // shorter wait, and a stated wait must not be lost because
-    // the first 429 carried none.
-    if f.status == 429 && !f.budget {
-        if let Some(b) = best.as_mut() {
-            if b.status == 429 && !b.budget {
-                b.retry_after = match (b.retry_after, f.retry_after) {
-                    (Some(a), Some(c)) => Some(a.min(c)),
-                    (a, c) => a.or(c),
-                };
-            }
-        }
-    }
+    // The advertised wait is the earliest stated reopen
+    // across real failures (wave 49 audit: only a 429 pair
+    // merged, so two 504s advertised the longer first wait
+    // and a stated 503 wait was lost when a later generic
+    // failure replaced its detail). A retry at the earliest
+    // reopen may reach the candidate that asked for it,
+    // whatever status the terminal verdict carries.
+    // Budget/format/malformed failures are neither sources
+    // nor targets: their terminal arms do not advertise a
+    // stated wait.
+    let real = |x: &TerminalFailure| !x.budget && !x.format_mismatch && !x.malformed;
+    let earliest_stated = [
+        best.as_ref().filter(|b| real(b)),
+        Some(&f).filter(|x| real(x)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|x| x.retry_after)
+    .min();
     let replace = match best {
         None => true,
         Some(b) => {
@@ -513,6 +517,11 @@ fn record_failure(
     };
     if replace {
         *best = Some(f);
+    }
+    if let Some(b) = best.as_mut() {
+        if real(b) {
+            b.retry_after = earliest_stated;
+        }
     }
 }
 
@@ -984,16 +993,19 @@ where
         // gates below is the candidate that would try first.
         // Unknown entries are the same loud 400 as on the
         // generating path, before any native forward.
-        let candidates = match &model_list {
+        let (candidates, entry_rank) = match &model_list {
             Some(list) => {
                 if !self.policy.allow_client_model_lists {
                     return Err(RouterError::BadRequest(
                         MODEL_LIST_DISABLED_MESSAGE.to_string(),
                     ));
                 }
-                resolve_model_list(&*self.registry, list)?.0
+                resolve_model_list(&*self.registry, list)?
             }
-            None => self.registry.resolve(&requested)?.into_candidates(),
+            None => (
+                self.registry.resolve(&requested)?.into_candidates(),
+                std::collections::HashMap::new(),
+            ),
         };
         let requirement = self
             .policy
@@ -1043,18 +1055,26 @@ where
             }
             if let Some(sort) = pref.sort {
                 if eligible.len() > 1 {
-                    // Sort within explicit order-rank segments,
-                    // as in the generating walk.
-                    let order_rank = |c: &Candidate| -> usize {
+                    // Sort within (explicit order-rank,
+                    // models[] entry-rank) segments, as in
+                    // the generating walk (wave 49 audit: the
+                    // entry rank was discarded here, so sort
+                    // pulled a later list entry ahead of the
+                    // primary and the count head diverged
+                    // from the generating head).
+                    let order_rank = |c: &Candidate| -> (usize, usize) {
                         let slug = c.model.split('/').next().unwrap_or(&c.model);
-                        pref.order
-                            .iter()
-                            .position(|s| s == slug)
-                            .unwrap_or(usize::MAX)
+                        (
+                            pref.order
+                                .iter()
+                                .position(|s| s == slug)
+                                .unwrap_or(usize::MAX),
+                            entry_rank.get(&c.model).copied().unwrap_or(0),
+                        )
                     };
                     let mut ordered: Vec<Candidate> = Vec::with_capacity(eligible.len());
                     let mut segment: Vec<Candidate> = Vec::new();
-                    let mut segment_rank: Option<usize> = None;
+                    let mut segment_rank: Option<(usize, usize)> = None;
                     for cand in eligible {
                         let rank = order_rank(&cand);
                         if segment_rank.is_some_and(|r| r != rank) {
@@ -2662,7 +2682,32 @@ where
                             }
                             affinity_finalize!(None);
                             affinity_refresh_blocked!(None);
-                            return Err(f.err);
+                            // Wave 49 audit: an earlier
+                            // candidate's stated wait (or a
+                            // blocked reopen) is still when a
+                            // retry may reach it; the
+                            // chain-stopping error must not
+                            // drop it.
+                            let mut err = f.err;
+                            if let RouterError::Upstream {
+                                retry_after_secs, ..
+                            } = &mut err
+                            {
+                                let earliest = [
+                                    best_failure.as_ref().and_then(|b| b.retry_after),
+                                    blocked_rate_limited,
+                                    blocked_cooldown,
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .min()
+                                .map(secs_until);
+                                *retry_after_secs = match (*retry_after_secs, earliest) {
+                                    (Some(a), Some(b)) => Some(a.min(b)),
+                                    (a, b) => a.or(b),
+                                };
+                            }
+                            return Err(err);
                         }
                         explain_push!((*f.explanation).clone());
                         if let Some(plan) = &mut affinity {

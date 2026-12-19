@@ -116,7 +116,10 @@ impl ModelList {
         match body.get("model") {
             None | Some(Value::Null) => {}
             Some(Value::String(model)) => {
-                if !model.trim().is_empty() && model != &entries[0] {
+                // Entries are trimmed; the primary comparison
+                // trims too (wave 49 audit: `" a/m "` beside
+                // `["a/m"]` read as a different primary).
+                if !model.trim().is_empty() && model.trim() != entries[0] {
                     return Err(format!(
                         "`model` must equal `models[0]` when both are sent \
                          (`model` is `{model}`, `models[0]` is `{}`)",
@@ -214,6 +217,17 @@ mod tests {
         // Wrong-typed `model` beside a list is loud, not
         // silently overridden by the list.
         assert!(parse(json!({"model": 3, "models": ["a/m"]})).is_err());
+    }
+
+    #[test]
+    fn model_whitespace_matches_trimmed_primary() {
+        // Wave 49 audit: entries are trimmed, so a `model`
+        // spelling the same primary with surrounding
+        // whitespace must not read as a different primary.
+        assert!(parse(json!({"model": " a/m ", "models": ["a/m", "b/n"]}))
+            .unwrap()
+            .is_some());
+        assert!(parse(json!({"model": " b/n ", "models": ["a/m", "b/n"]})).is_err());
     }
 
     #[test]

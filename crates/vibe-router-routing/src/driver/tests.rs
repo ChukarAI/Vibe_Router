@@ -6789,3 +6789,116 @@ async fn model_list_side_operation_and_count_tokens() {
         other => panic!("expected counted, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn wave49_count_tokens_sort_stays_inside_model_list_entry() {
+    // Wave 49 audit: count_tokens discarded the list-entry
+    // ranks, so provider.sort pulled a cheaper later entry
+    // ahead of the primary — the count head was not the
+    // candidate a generating request would try first, and a
+    // native count could send the prompt to the fallback
+    // provider first. Sort still orders inside one entry.
+    let prices = priced_map(&[("dear/d", 9_000_000, 9_000_000), ("cheap/c", 1, 1)]);
+    let mut chains = HashMap::new();
+    chains.insert(
+        "combo1".to_string(),
+        vec!["dear/d".to_string(), "cheap/c".to_string()],
+    );
+    let registry = Arc::new(MapRegistry::new(chains).with_prices(prices));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["d", "c"]))),
+        list_policy(),
+    );
+    let pref = vibe_router_core::ProviderPreference::parse_body_field(
+        &serde_json::json!({"provider": {"sort": "price"}}),
+    )
+    .unwrap();
+    for (entries, model, expected) in [
+        (vec!["dear/d", "cheap/c"], "dear/d", "dear/d"),
+        (vec!["combo1"], "combo1", "cheap/c"),
+    ] {
+        let list =
+            vibe_router_core::ModelList::parse_body_field(&serde_json::json!({"models": entries}))
+                .unwrap();
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hello"}],
+        });
+        let outcome = r
+            .count_tokens(
+                body,
+                None,
+                vibe_router_core::DataPolicyRequirement::default(),
+                true,
+                pref.clone(),
+                list,
+            )
+            .await
+            .unwrap();
+        match outcome {
+            super::CountTokensOutcome::Counted { candidate, .. } => {
+                assert_eq!(candidate, expected, "entries {entries:?}");
+            }
+            other => panic!("expected counted, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn wave49_terminal_wait_is_earliest_stated_across_failures() {
+    // Wave 49 audit: only a 429 pair merged stated waits.
+    // Two 504s advertised the first (longer) wait, and a
+    // stated 503 wait was lost when a later generic failure
+    // replaced it as the terminal detail — a retry at the
+    // earliest stated reopen may reach that candidate.
+    for (first, second, expected_status, expected_wait) in [
+        (
+            Script::JsonRetryAfter(504, err_body("slow one"), Duration::from_secs(90)),
+            Script::JsonRetryAfter(504, err_body("slow two"), Duration::from_secs(10)),
+            504,
+            10,
+        ),
+        (
+            Script::JsonRetryAfter(503, err_body("overloaded"), Duration::from_secs(45)),
+            Script::Json(502, err_body("empty")),
+            503,
+            45,
+        ),
+        (
+            Script::JsonRetryAfter(503, err_body("overloaded"), Duration::from_secs(10)),
+            Script::JsonRetryAfter(429, err_body("quota"), Duration::from_secs(3600)),
+            429,
+            10,
+        ),
+        // A chain-stopping client error after a stated wait:
+        // the wait still names when a retry may reach the
+        // first candidate.
+        (
+            Script::JsonRetryAfter(503, err_body("overloaded"), Duration::from_secs(10)),
+            Script::Json(400, err_body("invalid request: bad field")),
+            400,
+            10,
+        ),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/y".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![first]);
+        scripts.insert("y".to_string(), vec![second]);
+        let r = router_with(chains, scripts, quick_policy());
+        let body = serde_json::json!({"model": "chain", "messages": []});
+        let err = r.route(body).await.unwrap_err();
+        assert_eq!(err.status(), expected_status, "{}", err.message());
+        let retry = err.retry_after_secs().expect("stated wait advertised");
+        assert!(
+            retry <= expected_wait && retry + 10 >= expected_wait,
+            "retry-after {retry}, expected ~{expected_wait}"
+        );
+    }
+}
