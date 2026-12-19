@@ -6,6 +6,19 @@ such change is called out below.
 
 ## Unreleased
 
+- **Observability cardinality caps + explanation truncation
+  quality** (wave 35 batch A). `/metrics` per-model series cap
+  at 1024 models and per-provider at 256, prioritising observed
+  state over alphabetical, with a
+  `vibe_router_metrics_omitted{kind}` gauge so truncation is
+  never silent and registry totals stay exact; scrapes intersect
+  with the registry instead of cloning client-minted health
+  entries. `/api/health` caps `models` at 1024 and `circuits`
+  at 512 (cooling/degraded/non-closed first) with additive exact
+  `models_omitted`/`circuits_omitted` and a true `tracked_models`
+  total. Explanation truncation now drops least-informative
+  attempts first (`not_tried` filler before `blocked_cooldown`
+  evidence) in both the driver cap and the byte-cap serializer.
 - **`server.auto_free_only`** (wave 35 batch B; OmniRoute
   `hidePaidModels` demand, tightened fail-closed). Opt-in,
   default off: every generated chain — same-model combos,
