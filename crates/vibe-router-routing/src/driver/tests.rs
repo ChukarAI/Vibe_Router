@@ -8023,6 +8023,24 @@ async fn round_robin_sticky_one_rotates_per_request() {
 }
 
 #[tokio::test]
+async fn round_robin_duplicate_members_dedupe_for_rotation() {
+    // Wave 52 audit: a stored combo declaring [a, a, b]
+    // rotates over [a, b] — advancing past a lands on b,
+    // not on the duplicate a slot.
+    let r = rr_router(
+        &["a/x", "a/x", "b/y"],
+        1,
+        ok_scripts(&["x", "y"]),
+        quick_policy(),
+    );
+    let mut served = Vec::new();
+    for _ in 0..4 {
+        served.push(r.route(rr_body()).await.unwrap().candidate.model);
+    }
+    assert_eq!(served, ["a/x", "b/y", "a/x", "b/y"]);
+}
+
+#[tokio::test]
 async fn fallback_combo_never_rotates_and_reports_no_strategy() {
     // The default is unchanged: declared order every time,
     // no strategy in the explanation.

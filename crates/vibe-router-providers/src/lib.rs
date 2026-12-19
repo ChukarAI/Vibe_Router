@@ -911,6 +911,17 @@ impl Registry {
         for name in combo_names {
             field(&mut out, "combo");
             field(&mut out, name);
+            // Strategy + sticky batch are routing identity
+            // (wave 52 audit): flipping a combo between
+            // fallback and round-robin (or resizing its
+            // batch) changes who answers next, so a sync or
+            // reload changing only the strategy must purge
+            // exactly as a member change does.
+            field(&mut out, combos[name].strategy.as_str());
+            match combos[name].strategy.sticky_limit() {
+                Some(limit) => field(&mut out, &limit.to_string()),
+                None => field(&mut out, "sticky:none"),
+            }
             field(&mut out, &combos[name].models.len().to_string());
             for model in &combos[name].models {
                 field(&mut out, model);
@@ -2312,6 +2323,30 @@ mod tests {
             before_combo,
             r.identity_fingerprint(),
             "combo member reorder is an identity change"
+        );
+
+        // Combo strategy + sticky batch (wave 52 audit):
+        // same members, different selection = identity
+        // change; resizing the batch alone also moves it.
+        let before_strategy = r.identity_fingerprint();
+        let mut rr = Combo::new(
+            "chain",
+            vec!["b/shared-model".into(), "a/shared-model".into()],
+        );
+        rr.strategy = vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 2 };
+        r.set_runtime_combo(rr.clone());
+        assert_ne!(
+            before_strategy,
+            r.identity_fingerprint(),
+            "fallback -> round_robin is an identity change"
+        );
+        let before_sticky = r.identity_fingerprint();
+        rr.strategy = vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 5 };
+        r.set_runtime_combo(rr);
+        assert_ne!(
+            before_sticky,
+            r.identity_fingerprint(),
+            "sticky batch resize is an identity change"
         );
 
         // Provider endpoint via reload.

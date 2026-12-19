@@ -15593,3 +15593,130 @@ async fn runtime_combo_strategy_api_validates_and_preserves_on_omit() {
     let echo: serde_json::Value = resp.json().await.unwrap();
     assert!(echo.get("strategy").is_none(), "cleared: {echo}");
 }
+
+#[tokio::test]
+async fn runtime_combo_explicit_fallback_drops_preserved_sticky_and_file_preserve() {
+    // Wave 52 audit: an explicit fallback/null strategy with
+    // sticky omitted drops the merely-preserved sticky batch
+    // instead of 400ing on the pair the client never stated;
+    // explicit fallback + explicit sticky stays a loud 400.
+    // Preserve-on-omit with no stored runtime combo falls
+    // back to the effective file combo it shadows.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.combos = vec![ComboConfig {
+        name: "file-spread".into(),
+        description: Some("file desc".into()),
+        models: vec!["good/m".into(), "bad/m".into()],
+        strategy: Some("round_robin".into()),
+        sticky_limit: Some(2),
+    }];
+    cfg.router.combos = cfg.combos.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let post = |payload: serde_json::Value| {
+        let c = c.clone();
+        let base = base.clone();
+        async move {
+            let resp = c
+                .post(format!("{base}/api/combos"))
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let echo: serde_json::Value = resp.json().await.unwrap_or_default();
+            (status, echo)
+        }
+    };
+    // Shadow the file combo omitting strategy/sticky/
+    // description: all preserve from the file combo.
+    let (status, echo) = post(serde_json::json!({
+        "name": "file-spread", "models": ["good/m", "bad/m"]
+    }))
+    .await;
+    assert_eq!(status, 201, "{echo}");
+    assert_eq!(echo["strategy"], "round_robin", "file strategy preserved");
+    assert_eq!(echo["sticky_limit"], 2, "file sticky preserved");
+    assert_eq!(
+        echo["description"], "file desc",
+        "file description preserved"
+    );
+    // Explicit fallback, sticky omitted: preserved sticky
+    // drops, no 400.
+    let (status, echo) = post(serde_json::json!({
+        "name": "file-spread", "models": ["good/m", "bad/m"],
+        "strategy": "fallback"
+    }))
+    .await;
+    assert_eq!(status, 201, "{echo}");
+    assert!(echo.get("strategy").is_none(), "fallback: {echo}");
+    // Explicit fallback + explicit sticky: still loud.
+    let (status, _) = post(serde_json::json!({
+        "name": "file-spread", "models": ["good/m", "bad/m"],
+        "strategy": "fallback", "sticky_limit": 2
+    }))
+    .await;
+    assert_eq!(status, 400);
+    // Back to round-robin, then explicit null strategy with
+    // sticky omitted drops the preserved batch too.
+    let (status, _) = post(serde_json::json!({
+        "name": "file-spread", "models": ["good/m", "bad/m"],
+        "strategy": "round_robin", "sticky_limit": 2
+    }))
+    .await;
+    assert_eq!(status, 201);
+    let (status, echo) = post(serde_json::json!({
+        "name": "file-spread", "models": ["good/m", "bad/m"],
+        "strategy": null
+    }))
+    .await;
+    assert_eq!(status, 201, "{echo}");
+    assert!(echo.get("strategy").is_none(), "cleared: {echo}");
+}
+
+#[tokio::test]
+async fn cache_hit_on_round_robin_combo_carries_strategy_header() {
+    // Wave 52 audit: a prompt-cache hit on a round-robin
+    // combo states the combo strategy like a routed serve
+    // does, instead of dropping it because no walk ran.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.combos = vec![ComboConfig {
+        name: "spread".into(),
+        description: None,
+        models: vec!["good/m".into(), "bad/m".into()],
+        strategy: Some("round_robin".into()),
+        sticky_limit: Some(1),
+    }];
+    cfg.router.combos = cfg.combos.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let mut cache_headers = Vec::new();
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "spread",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("x-vibe-router-combo-strategy").unwrap(),
+            "round_robin"
+        );
+        cache_headers.push(
+            resp.headers()
+                .get("x-vibe-router-cache")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert_eq!(cache_headers, ["MISS", "HIT"]);
+}

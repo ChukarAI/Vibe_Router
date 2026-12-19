@@ -3044,31 +3044,47 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
 
 /// Cohere-shape rerank usage: the answer carries no `usage`
 /// object; token counts live under `meta.billed_units`
-/// (`input_tokens` / `output_tokens`, the billed spelling,
-/// preferred) or `meta.tokens` (same field names). A
-/// `search_units`-only bill states no token count the
-/// per-token rate table can price, so it stays unpriced
-/// (`None`) rather than inventing a token figure from a
-/// search unit.
+/// (`input_tokens` / `output_tokens`, the billed spelling)
+/// or `meta.tokens` (same field names). `billed_units`
+/// present is authoritative (wave 52 audit): it states what
+/// was charged, so a `search_units` bill — search-only, or
+/// zero tokens beside a search unit — stays unpriced
+/// (`None`) even when `meta.tokens` states raw counts,
+/// rather than inventing a token price for a search-unit
+/// charge. `meta.tokens` prices only when `billed_units`
+/// is absent entirely.
 fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
     let meta = body.get("meta")?;
-    for section in ["billed_units", "tokens"] {
-        let Some(units) = meta.get(section) else {
-            continue;
-        };
+    let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    if let Some(units) = meta.get("billed_units") {
         let p = units
             .get("input_tokens")
             .and_then(serde_json::Value::as_u64);
         let c = units
             .get("output_tokens")
             .and_then(serde_json::Value::as_u64);
+        let search = units
+            .get("search_units")
+            .and_then(serde_json::Value::as_u64);
         if p.is_none() && c.is_none() {
-            continue;
+            return None;
         }
-        let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        if search.is_some_and(|n| n > 0) && p.unwrap_or(0) == 0 && c.unwrap_or(0) == 0 {
+            return None;
+        }
         return Some(Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0))));
     }
-    None
+    let units = meta.get("tokens")?;
+    let p = units
+        .get("input_tokens")
+        .and_then(serde_json::Value::as_u64);
+    let c = units
+        .get("output_tokens")
+        .and_then(serde_json::Value::as_u64);
+    if p.is_none() && c.is_none() {
+        return None;
+    }
+    Some(Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0))))
 }
 
 fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> Option<Usage> {
@@ -3097,19 +3113,29 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
     // split counts as prompt-side input for side operations
     // (that is what an embeddings total is), while chat keeps
     // its established prompt/completion-only reading.
-    let p = u
+    let stated_p = u
         .get("prompt_tokens")
         .and_then(serde_json::Value::as_u64)
-        .or_else(|| u.get("input_tokens").and_then(serde_json::Value::as_u64))
-        .or_else(|| {
-            (operation != UpstreamOperation::Chat)
-                .then(|| u.get("total_tokens").and_then(serde_json::Value::as_u64))
-                .flatten()
-        });
-    let c = u
+        .or_else(|| u.get("input_tokens").and_then(serde_json::Value::as_u64));
+    let stated_c = u
         .get("completion_tokens")
         .and_then(serde_json::Value::as_u64)
         .or_else(|| u.get("output_tokens").and_then(serde_json::Value::as_u64));
+    // Side operations (wave 52 audit): one stated side plus
+    // `total_tokens` states the missing side by saturating
+    // subtraction; a total alone is prompt-side (above). An
+    // inconsistent total (below the stated side) derives 0,
+    // never a wrap. Chat keeps its prompt/completion-only
+    // reading — no derivation there.
+    let total = (operation != UpstreamOperation::Chat)
+        .then(|| u.get("total_tokens").and_then(serde_json::Value::as_u64))
+        .flatten();
+    let (p, c) = match (stated_p, stated_c, total) {
+        (Some(p), None, Some(total)) => (Some(p), Some(total.saturating_sub(p))),
+        (None, Some(c), Some(total)) => (Some(total.saturating_sub(c)), Some(c)),
+        (None, None, Some(total)) => (Some(total), None),
+        (p, c, _) => (p, c),
+    };
     // Cache-write spellings, as in the stream accumulator:
     // Anthropic `cache_creation_input_tokens`, OpenAI
     // `prompt_tokens_details.cache_write_tokens` (Responses:
@@ -3690,6 +3716,31 @@ mod tests {
             "meta": {"billed_units": {"search_units": 1}}
         });
         assert!(extract_usage_for(UpstreamOperation::Rerank, &search_only).is_none());
+        // Wave 52 audit: `billed_units` present is
+        // authoritative — a search-units-only bill stays
+        // unpriced even when `meta.tokens` states counts
+        // (the bill says what was charged; raw tokens beside
+        // a search-unit bill must not invent a token price).
+        let search_billed_tokens_stated = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "meta": {
+                "billed_units": {"search_units": 1},
+                "tokens": {"input_tokens": 40, "output_tokens": 2}
+            }
+        });
+        assert!(
+            extract_usage_for(UpstreamOperation::Rerank, &search_billed_tokens_stated).is_none()
+        );
+        // Zero billed tokens beside a search unit is the
+        // same search-unit bill spelled out: unpriced, not
+        // a priced zero.
+        let zero_plus_search = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "meta": {"billed_units": {
+                "search_units": 1, "input_tokens": 0, "output_tokens": 0
+            }}
+        });
+        assert!(extract_usage_for(UpstreamOperation::Rerank, &zero_plus_search).is_none());
         // The meta shape is rerank-only: a chat body carrying
         // it gains no usage from it.
         assert!(extract_usage_for(UpstreamOperation::Chat, &billed).is_none());
@@ -3701,6 +3752,56 @@ mod tests {
         });
         let usage = extract_usage_for(UpstreamOperation::Rerank, &both).unwrap();
         assert_eq!(usage.prompt_tokens, 5);
+    }
+
+    #[test]
+    fn side_usage_total_tokens_derives_missing_side() {
+        // Wave 52 audit: a side operation stating one side
+        // plus `total_tokens` states the other side by
+        // subtraction (saturating); a total alone stays
+        // prompt-side; chat keeps its prompt/completion-only
+        // reading (no derivation).
+        let case = |op, usage: serde_json::Value| {
+            extract_usage_for(op, &serde_json::json!({"usage": usage}))
+                .map(|u| (u.prompt_tokens, u.completion_tokens))
+        };
+        assert_eq!(
+            case(
+                UpstreamOperation::Embeddings,
+                serde_json::json!({"prompt_tokens": 10, "total_tokens": 15})
+            ),
+            Some((10, 5))
+        );
+        assert_eq!(
+            case(
+                UpstreamOperation::Embeddings,
+                serde_json::json!({"output_tokens": 5, "total_tokens": 15})
+            ),
+            Some((10, 5))
+        );
+        assert_eq!(
+            case(
+                UpstreamOperation::Embeddings,
+                serde_json::json!({"total_tokens": 15})
+            ),
+            Some((15, 0))
+        );
+        assert_eq!(
+            case(
+                UpstreamOperation::Embeddings,
+                serde_json::json!({"prompt_tokens": 20, "total_tokens": 15})
+            ),
+            Some((20, 0)),
+            "inconsistent total saturates, never wraps"
+        );
+        assert_eq!(
+            case(
+                UpstreamOperation::Chat,
+                serde_json::json!({"prompt_tokens": 10, "total_tokens": 15})
+            ),
+            Some((10, 0)),
+            "chat does not derive"
+        );
     }
 
     #[test]

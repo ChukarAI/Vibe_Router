@@ -149,6 +149,16 @@ impl ComboRotationStore {
         }
     }
 
+    /// Drop `combo`'s cursor entirely (combo deleted,
+    /// wave 52 audit): a later combo reusing the name
+    /// starts at its first declared member instead of
+    /// inheriting the deleted combo's position.
+    pub fn remove(&self, combo: &str) {
+        let mut inner = self.inner.lock().expect("rotation store poisoned");
+        inner.states.remove(combo);
+        inner.insertion_order.retain(|name| name != combo);
+    }
+
     /// Current cursor for `combo` as `(member, successes)`,
     /// for tests and operator surfaces. `None` when the
     /// combo has recorded no success yet.
@@ -271,6 +281,22 @@ mod tests {
         store.record_success("solo", &m, "a/x", 1);
         assert_eq!(store.start_index("solo", &m), 0);
         assert_eq!(store.cursor("solo"), Some(("a/x".into(), 0)));
+    }
+
+    #[test]
+    fn remove_drops_cursor_and_insertion_slot() {
+        let store = ComboRotationStore::new();
+        let m = members();
+        store.record_success("spread", &m, "b/y", 3);
+        assert_eq!(store.start_index("spread", &m), 1);
+        store.remove("spread");
+        assert_eq!(store.cursor("spread"), None);
+        assert_eq!(store.start_index("spread", &m), 0);
+        // Removing an unknown combo is a no-op; recording
+        // again after removal starts fresh.
+        store.remove("spread");
+        store.record_success("spread", &m, "a/x", 3);
+        assert_eq!(store.cursor("spread"), Some(("a/x".into(), 1)));
     }
 
     #[test]

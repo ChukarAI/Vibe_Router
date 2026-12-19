@@ -880,11 +880,37 @@ fn round_robin_chain(candidates: &[Candidate]) -> Option<(String, Vec<String>, u
     {
         return None;
     }
-    Some((
-        combo,
-        candidates.iter().map(|c| c.model.clone()).collect(),
-        sticky_limit,
-    ))
+    // Duplicate stored members dedupe order-preserving
+    // (wave 52 audit): a combo declaring [a, a, b] rotates
+    // over [a, b] — advancing past `a` must land on `b`,
+    // not on the second `a` slot, and the cursor member
+    // list the store advances over names each member once.
+    let mut members: Vec<String> = Vec::new();
+    for cand in candidates {
+        if !members.contains(&cand.model) {
+            members.push(cand.model.clone());
+        }
+    }
+    Some((combo, members, sticky_limit))
+}
+
+/// Drop duplicate candidates order-preserving (first
+/// occurrence wins). Applied to a round-robin chain before
+/// rotation (wave 52 audit): the deduped member list
+/// `round_robin_chain` returns indexes rotation, so the
+/// candidate chain it rotates must name each member once
+/// too — otherwise `rotate_left` by a deduped index lands
+/// on a duplicate slot and the same member serves again.
+fn dedupe_candidates(candidates: &mut Vec<Candidate>) {
+    let mut seen: Vec<String> = Vec::new();
+    candidates.retain(|cand| {
+        if seen.contains(&cand.model) {
+            false
+        } else {
+            seen.push(cand.model.clone());
+            true
+        }
+    });
 }
 
 pub struct Router<R, H, C, U>
@@ -1124,6 +1150,7 @@ where
             None
         };
         if let Some((combo, members, _)) = &round_robin {
+            dedupe_candidates(&mut candidates);
             let start = self.rotation.start_index(combo, members);
             if start > 0 {
                 candidates.rotate_left(start);
@@ -1578,6 +1605,7 @@ where
             None
         };
         if let Some((combo, members, sticky_limit)) = &round_robin {
+            dedupe_candidates(&mut candidates);
             let start = self.rotation.start_index(combo, members);
             if start > 0 {
                 candidates.rotate_left(start);

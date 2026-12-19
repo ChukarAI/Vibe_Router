@@ -2033,7 +2033,12 @@ pub async fn chat_completions(
                 HeaderValue::from_static("application/json"),
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(&mut resp, 0, Some("cache"), None);
+            attach_route_headers(
+                &mut resp,
+                0,
+                Some("cache"),
+                cache_hit_combo_strategy(&state, &effective_model),
+            );
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2063,7 +2068,12 @@ pub async fn chat_completions(
             let mut resp = Response::new(Body::from_stream(stream));
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(&mut resp, 0, Some("cache"), None);
+            attach_route_headers(
+                &mut resp,
+                0,
+                Some("cache"),
+                cache_hit_combo_strategy(&state, &effective_model),
+            );
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2780,7 +2790,12 @@ pub async fn anthropic_messages(
             inject_usage_cost(&mut anthropic_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(&mut resp, 0, Some("cache"), None);
+            attach_route_headers(
+                &mut resp,
+                0,
+                Some("cache"),
+                cache_hit_combo_strategy(&state, &effective_model),
+            );
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -3529,7 +3544,12 @@ pub async fn responses(
             inject_usage_cost(&mut responses_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(&mut resp, 0, Some("cache"), None);
+            attach_route_headers(
+                &mut resp,
+                0,
+                Some("cache"),
+                cache_hit_combo_strategy(&state, &effective_model),
+            );
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -6050,8 +6070,24 @@ fn explanation_failovers(explain: &Option<vibe_router_routing::RouteExplanation>
 /// only when the combo's strategy is not the default
 /// fallback — the combo strategy (`round_robin`), so a
 /// client can tell a rotated serve from a ladder serve
-/// without reading the usage trail. Cache hits and counts
-/// pass no strategy: no combo walk happened.
+/// without reading the usage trail. Cache hits pass the
+/// effective combo's strategy (no walk happened, but the
+/// combo identity is the same); counts pass none.
+/// Combo strategy header value for a cache hit on
+/// `effective_model`: the effective combo's stated strategy
+/// when it is not the default fallback (wave 52 audit — a
+/// hit used to drop the header a routed serve carries, so
+/// clients could not tell a rotated combo's replay from a
+/// ladder's). `None` for direct models and fallback combos,
+/// exactly as on a routed serve.
+fn cache_hit_combo_strategy(state: &AppState, effective_model: &str) -> Option<&'static str> {
+    let combo = state.registry.combo(effective_model)?;
+    combo
+        .strategy
+        .sticky_limit()
+        .map(|_| combo.strategy.as_str())
+}
+
 fn attach_route_headers(
     resp: &mut Response,
     failovers: u32,
@@ -8841,23 +8877,60 @@ pub async fn api_combo_create(
     }
     // Preserve-on-omit: an absent description/strategy/
     // sticky_limit keeps the stored one; explicit null
-    // clears; a value replaces.
+    // clears; a value replaces. With no stored runtime
+    // combo, preserve falls back to the effective combo
+    // being shadowed (wave 52 audit): shadowing a file
+    // round-robin combo from an editor that omits strategy
+    // must not silently reset it to fallback. (Auto/catalog
+    // combos carry no strategy to preserve; their
+    // description is generated text, never preserved.)
     let stored = match state.store.list_combos() {
         Ok(stored) => stored.into_iter().find(|c| c.name == name),
         Err(e) => return persistence_error(&e.to_string()),
     };
+    let effective = if stored.is_none() && registry.is_file_combo(&name) {
+        registry.combo(&name)
+    } else {
+        None
+    };
     let description = match &input.description {
         Some(description) => description.clone(),
-        None => stored.as_ref().and_then(|c| c.description.clone()),
+        None => stored
+            .as_ref()
+            .and_then(|c| c.description.clone())
+            .or_else(|| effective.as_ref().and_then(|c| c.description.clone())),
     };
     let strategy = match &input.strategy {
         Some(strategy) => strategy.clone(),
-        None => stored.as_ref().and_then(|c| c.strategy.clone()),
+        None => stored
+            .as_ref()
+            .and_then(|c| c.strategy.clone())
+            .or_else(|| {
+                effective.as_ref().and_then(|c| {
+                    c.strategy
+                        .sticky_limit()
+                        .map(|_| c.strategy.as_str().to_string())
+                })
+            }),
     };
-    let sticky_limit = match &input.sticky_limit {
+    let mut sticky_limit = match &input.sticky_limit {
         Some(sticky_limit) => *sticky_limit,
-        None => stored.as_ref().and_then(|c| c.sticky_limit),
+        None => stored
+            .as_ref()
+            .and_then(|c| c.sticky_limit)
+            .or_else(|| effective.as_ref().and_then(|c| c.strategy.sticky_limit())),
     };
+    // An explicit fallback/null strategy drops a merely
+    // preserved sticky batch (wave 52 audit): the client
+    // stated the strategy change, not the invalid pair, so
+    // it must not 400 on a batch it never sent. An explicit
+    // sticky beside explicit fallback still validates loud
+    // below.
+    let explicit_fallback = matches!(&input.strategy, Some(None))
+        || matches!(&input.strategy, Some(Some(v)) if v.trim().eq_ignore_ascii_case("fallback"));
+    if explicit_fallback && input.sticky_limit.is_none() {
+        sticky_limit = None;
+    }
     // Validate the effective pair loudly, exactly as config
     // load does: an unknown strategy, a zero batch, or a
     // batch without round-robin is a 400, never a silent
@@ -8961,6 +9034,12 @@ pub async fn api_combo_delete(
                 || state.cache.purge(),
                 || state.registry.remove_runtime_combo(&name),
             );
+            // The combo is gone (or back to its file form):
+            // drop its rotation cursor so a later combo of
+            // the same name starts at its first member
+            // instead of inheriting a stale position
+            // (wave 52 audit).
+            state.rotation.remove(&name);
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => not_found_error(format!("no combo `{name}`")),
