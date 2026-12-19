@@ -244,6 +244,16 @@ pub struct UpstreamRequest {
     /// removed or weakened between resolution and execution
     /// must not serve a constrained request.
     pub data_policy_requirement: crate::DataPolicyRequirement,
+    /// Effective price ceiling for this request (operator
+    /// floor tightened by the client's `provider.max_price`
+    /// / `x-vibe-max-price`; empty = unrestricted).
+    /// Re-validated at execution against the current provider
+    /// generation's stated price / free state / subscription
+    /// declaration like `require_free`: a candidate whose
+    /// price rose above the ceiling (or became unknown)
+    /// between resolution and execution must not serve a
+    /// capped request.
+    pub price_ceiling: crate::PriceCeiling,
     /// The Anthropic client's `anthropic-beta` header value, to
     /// forward to Anthropic-shaped upstreams only. Beta features
     /// (extended thinking variants, structured outputs, …) are

@@ -9970,6 +9970,330 @@ async fn data_policy_operator_floor_e2e() {
 }
 
 #[tokio::test]
+async fn price_ceiling_routing_e2e() {
+    // Wave 40 batch B: per-request ceiling (body
+    // `provider.max_price` + `x-vibe-max-price` header) +
+    // cache isolation + loud malformed values. `bad` is
+    // expensive, `good` is cheap; the combo tries bad first.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.providers[0].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 50_000_000,
+        completion: 50_000_000,
+    });
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 2_000_000,
+    });
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let body = serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // Unconstrained: expensive primary serves and caches.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "bad");
+    assert_eq!(mock.request_count(), 1);
+
+    // Header ceiling, same body: must NOT replay the
+    // expensive provider's cached answer; routes to cheap.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-max-price", "input=1.5,output=6")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+    assert_eq!(
+        mock.request_count(),
+        2,
+        "capped request missed the unconstrained entry"
+    );
+
+    // Body ceiling (OpenRouter shape): same verdict.
+    let mut capped = body.clone();
+    capped["provider"] = serde_json::json!({"max_price": {"prompt": 1.5, "completion": 6}});
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&capped)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+
+    // Direct expensive request under the header: loud 403
+    // price_ceiling naming the ceiling, no contact.
+    let count = mock.request_count();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-max-price", "input=1.5")
+        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "price_ceiling", "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("input <= $1.5/MTok"), "{v}");
+    assert!(message.contains("over_ceiling 1"), "{v}");
+    assert_eq!(mock.request_count(), count);
+
+    // Malformed ceilings are loud 400s, never ignored:
+    // negative body value, unknown body key, garbage header.
+    for capped in [
+        serde_json::json!({"model": "resilient", "messages": [],
+            "provider": {"max_price": {"prompt": -1}}}),
+        serde_json::json!({"model": "resilient", "messages": [],
+            "provider": {"max_price": {"request": 1}}}),
+        serde_json::json!({"model": "resilient", "messages": [],
+            "provider": {"max_price": {"prompt": "1.5"}}}),
+    ] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&capped)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{capped}");
+    }
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-max-price", "input=abc")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(mock.request_count(), count, "malformed never contacts");
+
+    // No operator floor: status states null, not a cap.
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["price_ceiling"].is_null(), "{status}");
+}
+
+#[tokio::test]
+async fn price_ceiling_operator_floor_e2e() {
+    // strategy.max_price_*_per_mtok floor: even without a
+    // client ceiling, over-ceiling members are ineligible
+    // and auto chains exclude them; a client ceiling cannot
+    // loosen the floor; status advertises it.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[0].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 50_000_000,
+        completion: 50_000_000,
+    });
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 2_000_000,
+    });
+    cfg.router.providers = cfg.providers.clone();
+    cfg.strategy.max_price_input_per_mtok = Some(1.5);
+    cfg.strategy.max_price_output_per_mtok = Some(6.0);
+    cfg.router.strategy.max_price_input_per_mtok = Some(1.5);
+    cfg.router.strategy.max_price_output_per_mtok = Some(6.0);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Combo routes past the expensive primary to the cheap one.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+
+    // Direct expensive: 403 even with a client ceiling far
+    // above the floor (tighten-only).
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-max-price", "input=100,output=100")
+        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "price_ceiling", "{v}");
+
+    // Auto chains exclude the expensive member; status
+    // advertises the operator floor.
+    let v: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let auto = model_entry(&v, "auto");
+    assert_eq!(auto["models"], serde_json::json!(["good/m"]), "{auto}");
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["price_ceiling"]["max_price_input_per_mtok"], 1.5,
+        "{status}"
+    );
+    assert_eq!(
+        status["price_ceiling"]["max_price_output_per_mtok"], 6.0,
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn price_ceiling_surfaces_e2e() {
+    // Wave 40 batch B: the ceiling binds every surface —
+    // Anthropic messages (incl. pre-warm), Responses, and
+    // side endpoints — via body field and header, with
+    // malformed values a loud 400 in each envelope and
+    // `provider.max_price` never forwarded upstream.
+    // One mock body usable on every surface: chat choices
+    // plus an embeddings `data` payload.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":7,"completion_tokens":5}}"#,
+    )
+    .await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[0].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 50_000_000,
+        completion: 50_000_000,
+    });
+    cfg.providers[0].models[0].capabilities = vec!["embeddings".to_string()];
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 2_000_000,
+    });
+    cfg.providers[1].models[0].capabilities = vec!["embeddings".to_string()];
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Anthropic messages with a body ceiling: cheap serves.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "resilient", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "provider": {"max_price": {"prompt": 1.5, "completion": 6}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains("max_price"), "ceiling forwarded: {sent}");
+    assert!(!sent.contains("_vibe_max_price"), "marker leaked: {sent}");
+
+    // Anthropic pre-warm direct to the expensive model under
+    // a header ceiling: loud 403, no contact.
+    let count = mock.request_count();
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-max-price", "input=1.5")
+        .json(&serde_json::json!({
+            "model": "bad/m", "max_tokens": 0,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(mock.request_count(), count, "pre-warm never contacted");
+
+    // Malformed Anthropic body ceiling: loud 400.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "resilient", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "provider": {"max_price": {"prompt": -1}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(mock.request_count(), count);
+
+    // Responses with a body ceiling: cheap serves;
+    // malformed is a loud 400.
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "resilient", "input": "hi",
+            "provider": {"max_price": {"input": 1.5, "output": 6}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .header("x-vibe-max-price", "input=-1")
+        .json(&serde_json::json!({"model": "resilient", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    // Side endpoint (embeddings) under a header ceiling:
+    // expensive member excluded, cheap serves; the body
+    // spelling works and is stripped before forwarding.
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .header("x-vibe-max-price", "input=1.5")
+        .json(&serde_json::json!({"model": "resilient", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-provider").unwrap(), "good");
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({
+            "model": "bad/m", "input": "hello",
+            "provider": {"max_price": {"prompt": 1.5}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "price_ceiling", "{v}");
+}
+
+#[tokio::test]
 async fn api_connect_admin_auth_and_no_literal_keys() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let mut cfg = combo_cfg(&mock.url(), &mock.url());

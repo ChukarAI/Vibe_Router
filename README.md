@@ -314,7 +314,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - **Codex (`/v1/responses`)**: OpenAI Responses API adapter (JSON + SSE streaming with `sequence_number` events, function and custom tools — Codex's `apply_patch` included) translated onto the same canonical routing as chat. Server-side state is not stored: `previous_response_id` / `conversation` / `prompt` / `background: true` / `item_reference`, built-in server tools (`web_search`, …), unknown top-level fields, unsupported `include` values, and `top_logprobs > 0` answer a loud `400` with `param` instead of silently degrading (`include: ["reasoning.encrypted_content"]` is handled: reasoning items carry `encrypted_content: null`); `store` echoes `false`. Honesty note: a requested reasoning summary is the upstream's reasoning text **verbatim**, not a summary the Router produced — every reasoning item (JSON and stream) says so in-band with `x-vibe-reasoning-source: verbatim_upstream_reasoning`. Run `vibe-router env codex` for the `config.toml` provider block.
   - **Translation Fidelity (loud, not lossy)**: conversions between client surfaces (OpenAI chat, Anthropic messages, Responses) and native Anthropic/Gemini/Ollama upstreams refuse what they cannot express instead of silently degrading it — the combo fails over, and a client error answers `400`. Unenumerated Anthropic top-level fields (`cache_control`, `inference_geo`, `speed`, `diagnostics`, `fallbacks`, future fields) are preserved verbatim and restored toward Anthropic upstreams (the request requires an Anthropic-format candidate, as do non-standard `thinking` types such as `between_tools`/`compaction`). A `required`/`any`/named `tool_choice` with no declared tools — or naming an undeclared tool — is an error on every surface, never a silent `auto`; non-function tools, duplicate tool names, and non-object tool schemas likewise fail loudly toward native shapes. Non-text `modalities`, output `audio`, `prediction`, non-default `verbosity`, `safety_identifier`, `prompt_cache_key`, and non-`auto` `service_tier` (Anthropic also expresses `standard_only`) fail over toward native shapes. Declared known loss: `cache_control` breakpoints and tool `strict` toward Gemini/Ollama are dropped (no spelling there; rejecting them would block Claude Code failover — a cache breakpoint is a cost hint, not a semantic constraint). Usage extras survive: Anthropic `service_tier`/`inference_geo` reach Anthropic clients (JSON and stream), Gemini thought tokens report as `completion_tokens_details.reasoning_tokens`, and Responses usage carries `input_tokens_details.cache_write_tokens`. Anthropic `max_tokens: 0` cache pre-warm is served end-to-end on `/v1/messages` only: it requires an Anthropic-format candidate (non-Anthropic members are skipped pre-contact), emits exactly `0` upstream (never the 4096 default; a bare zero from an OpenAI-shaped client stays loud, and OpenAI/Responses zero handling is unchanged), and refuses locally — before any contact — combined with `stream: true`, non-disabled thinking, structured outputs (`output_config.format`), or a forced `tool_choice`. The empty-content `stop_reason: "max_tokens"` answer is a success with usage (cache creation/read included) preserved; absent usage stays unknown, never reported zero. A pre-warm bypasses the prompt cache get and put, disables judge retry, and otherwise follows the generating-request rules (affinity pin honoured/recorded, guardrails/transforms, daily budget gate). The table-driven conformance suite (`crates/vibe-router-translate/tests/conformance.rs`) pins every case per shape, including the known-loss declarations.
   - **Side Endpoints (stated-capability gated)**: `POST /v1/embeddings`, `POST /v1/rerank` (the Cohere/Jina shape — OpenAI has no rerank endpoint), `POST /v1/moderations`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` (multipart, 26 MiB bound), and `POST /v1/images/generations` route through the same auth, permit, combo resolution, failover, and usage accounting as chat — but only to models whose declaration *states* the matching capability (`capabilities = ["embeddings"]` per model in config or the admin API, or a `capabilities` array in the catalog/discovery feed). Capability is never inferred from the model id: a chat-only model named `text-embedding-3` is not an embedding model, and when nothing states the capability the answer is an honest `404` before any upstream contact. Bodies forward verbatim to OpenAI-format providers (URL derived from `base_url`: `.../chat/completions` → `.../embeddings`), a 2xx without usable payload fails over instead of fabricating success, and `GET /v1/models` advertises each model's stated `capabilities` (a combo reports the member intersection).
-  - **Route Explanation**: every routed request records why each candidate did or did not serve — combo, chain length, served candidate, `fell_back_past`, failover count, and a chronological attempt trail (candidate, chain index, outcome code — `served`, `failed`, `client_error`, `blocked_cooldown`, `blocked_rate_limited`, `demoted_capability`, `skipped_budget`, `skipped_capability`, `skipped_data_policy`, `malformed`, `format_mismatch`, `budget_blocked`, `not_tried_attempt_cap`, `not_tried_deadline` — plus HTTP status where one honestly exists, contacted flag, health verdict, classifier-stated cooldown, known blocked-for time, and contacted sends including same-candidate retries; a streamed attempt that merely opened books `outcome: served` with no verdict — the pump judges the stream when it ends, so the trail never claims `success` on a row that finishes 502/499), and the affinity disposition (`affinity {outcome, source, promoted_from_index}`) when session affinity engaged. Codes, statuses, and counts only: an explanation never carries an upstream detail string, URL, or credential. It is stored as byte-capped (8 KiB) versioned JSON (`{"v":1,...}`, trail capped at 32 entries with a `truncated` flag; counts stay exact) in the nullable `usage.route_explanation` column (schema v4, additive migration; older rows, cache hits, and disconnect rows read `null`), returned as `route` (object or `null`, alongside `error_code` and `cached`) on each `GET /api/usage/recent` row, and shown in the dashboard's Recent Request Log as a failovers badge with an expandable attempt trail (English/Persian). Failed rows book the real failover count instead of `0`, early-committed streams book the trail when routing resolves, and a disconnect that aborts routing books its 499 row without one.
+  - **Route Explanation**: every routed request records why each candidate did or did not serve — combo, chain length, served candidate, `fell_back_past`, failover count, and a chronological attempt trail (candidate, chain index, outcome code — `served`, `failed`, `client_error`, `blocked_cooldown`, `blocked_rate_limited`, `demoted_capability`, `skipped_budget`, `skipped_capability`, `skipped_data_policy`, `skipped_price_ceiling`, `malformed`, `format_mismatch`, `budget_blocked`, `not_tried_attempt_cap`, `not_tried_deadline` — plus HTTP status where one honestly exists, contacted flag, health verdict, classifier-stated cooldown, known blocked-for time, and contacted sends including same-candidate retries; a streamed attempt that merely opened books `outcome: served` with no verdict — the pump judges the stream when it ends, so the trail never claims `success` on a row that finishes 502/499), and the affinity disposition (`affinity {outcome, source, promoted_from_index}`) when session affinity engaged. Codes, statuses, and counts only: an explanation never carries an upstream detail string, URL, or credential. It is stored as byte-capped (8 KiB) versioned JSON (`{"v":1,...}`, trail capped at 32 entries with a `truncated` flag; counts stay exact) in the nullable `usage.route_explanation` column (schema v4, additive migration; older rows, cache hits, and disconnect rows read `null`), returned as `route` (object or `null`, alongside `error_code` and `cached`) on each `GET /api/usage/recent` row, and shown in the dashboard's Recent Request Log as a failovers badge with an expandable attempt trail (English/Persian). Failed rows book the real failover count instead of `0`, early-committed streams book the trail when routing resolves, and a disconnect that aborts routing books its 499 row without one.
   - **Tool Connection Snippets**: `vibe-router env <tool>` (`claude-code`, `codex`, `cursor`, `cline`, `opencode`, `openai`) and the dashboard Connect tab (`GET /api/connect`, admin-guarded) render the same server-side snippet for your endpoint, key reference, and first combo/model. Keys are referenced by `$ENV_NAME` or placeholder — a literal configured key (and never the admin key) is never printed. Codex's snippet points `wire_api = "responses"` at the Router's `/v1/responses` endpoint.
   - **RTK Tool-Result Compression (opt-in)**: `[rtk] enabled = true` shrinks oversized tool results (over `min_bytes`, default 16384, and at least 50 lines) on every surface before the cache key: consecutive duplicate-line runs (≥4) collapse behind an exact-count marker, then the middle is omitted behind a marker stating exactly how many bytes/lines were dropped, keeping whole head/tail lines (`head_bytes`/`tail_bytes`, default 6144 each). Only `tool`/`function` text is touched; `cache_control`-bearing and already-marked results skip, and with `keep_latest` (default) the newest results after the last assistant message stay whole. A per-request `x-vibe-rtk: off|on` header overrides the config either way (invalid = 400); responses that saved bytes carry `x-vibe-router-rtk-saved-bytes` (alias `x-vr-rtk-saved-bytes`) on success, stream, and cache hit; `GET /api/status` reports the `[rtk]` config plus cumulative exact `saved_bytes_total`; hot reload applies live. Savings are exact bytes only — no token or dollar figure is derived.
   - **Guardrails (opt-in)**: `[guardrails] enabled = true` scans outbound request text on every surface (after Caveman/RTK, before the cache key) for PII/secret patterns — the model id included, PII-only, since a passthrough provider forwards its suffix verbatim (under `redact` a matching id refuses locally rather than being rewritten, which would break routing) — email, phone, Luhn-valid card-like numbers, well-known API-key prefixes (`sk-…`, `ghp_…`, `AKIA…`), mod-97 IBANs — and conservative prompt-injection override phrases in user/tool text and tool/function definitions (quoted or discussed phrases do not match). Side endpoints (embeddings, moderations, rerank, speech, images, transcription `prompt`) scan **PII only** over their outbound text — injection phrases there are data to classify/embed, and moderations input must reach the classifier — with the same header rules (invalid `x-vibe-guardrails` = 400) and transparency headers on success and error; binary side responses carry an allowlisted `Content-Type` (speech `audio/*`, transcription `text/plain`/`text/vtt`/SRT, else `application/octet-stream`) plus `X-Content-Type-Options: nosniff` on every side success. `pii_action = "warn"` (default; report only) `| "redact"` (replace with `[REDACTED:<kind>]`; the redacted form is cached and sent) `| "block"` (local 400, no upstream contact); `injection_action = "warn"` (default) `| "block"`. A per-request `x-vibe-guardrails: on` header opts a request in; `off` disables scanning only when the operator sets `allow_header_override = true` (default `false`) or every action is `warn` — an inference client cannot switch off operator block/redact (invalid value = 400); scanned responses carry `x-vibe-guardrails-action` / `-matches` / `-kinds` (plus `x-vr-` aliases) — counts and kinds only, a matched value is never logged or reported; `GET /api/status` and the dashboard report the config plus cumulative counters; hot reload applies live.
@@ -346,6 +346,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
 - **Auto Models (`auto` + four ladders)**: five generated models over every declared model — `auto` (known-free first), `auto/coding`, `auto/fast`, `auto/cheap`, and `auto/tiered` (subscription → priced → unknown → known-free cost ladder) — each a bounded failover chain (cap 64) ordered by stated metadata and measured reliability, demoting never dropping. Detail under Budgets, Ordering & Stated Model Metadata below.
 - **Session Affinity (opt-in, `[strategy.affinity]`)**: pins a session to the concrete model that last served it and promotes that model to the front of its capability tier next turn, so provider-side prompt/KV caches stay warm; identity is hashed server-side and never stored or logged, cost ladders are exempt, and `x-vibe-affinity: off` always opts one request out. Detail under Budgets, Ordering & Stated Model Metadata below.
 - **Data-Policy Routing (operator-declared, default off)**: route only to providers whose operator-declared data policy (no training, retention ceiling incl. zero data retention, processing regions) satisfies an operator floor (`[strategy.data_policy]`) or a per-request `x-vibe-data-policy` tightening header. Declarations are operator-declared, not verified, and never inferred; unknown is ineligible under any requirement needing the unstated field, and an empty eligible set is a loud `403`, never a silent fallback. Detail under Data-Policy Routing below.
+- **Price Ceiling (hard, default off)**: failover never silently escalates cost — an operator floor (`strategy.max_price_input_per_mtok` / `max_price_output_per_mtok`) and/or a per-request ceiling (OpenRouter-compatible `provider.max_price` body field or `x-vibe-max-price` header, tighten-only) excludes over-ceiling and unknown-price candidates from every hop; known-free and subscription candidates always pass, and an empty eligible set is a loud `403`, never a silent fallback. Detail under Price Ceiling below.
 - **Free Tiers View (honest, stated-only)**: the dashboard Free Tiers tab and `GET /api/free-tiers` show catalog-stated free-tier limits exactly as stated — an unstated dimension is unknown, never unlimited or zero, and identical stated sets are never multiplied by model count. Detail under Remote Catalog Sync & Auto-Combo below.
 - **Circuit Breakers & Health Probes**:
   - Per-provider circuit breaker automatically trips to `OPEN` after repeated 5xx errors or timeouts, transitions to `HALF_OPEN` for probing, and resets to `CLOSED` on success. Model health on `GET /api/providers` (and the dashboard) is reported as observed, never assumed: `cooling` while a cooldown runs, `degraded` when the freshest verdict is a provider fault (5xx/timeout, 429, 401/402/403) with no success after it — including after the cooldown lapses with the circuit still closed — `healthy` only once a success has been observed, and `unknown` when nothing has been observed yet.
@@ -778,6 +779,98 @@ Differing plans on one upstream (a ZDR enterprise tier beside
 a standard tier) are two provider entries with different
 declarations and credentials. A declared provider is operator
 authorship: catalog sync never overwrites or deregisters it.
+
+## Price Ceiling (hard, fail-closed)
+
+Failover must never silently escalate cost. A hard price
+ceiling caps the **stated** per-million-token price of any
+candidate that may serve a request — the primary, every
+failover hop, auto combos, direct `provider/model`
+requests, side endpoints, and cache pre-warms alike. This
+generalizes `server.auto_free_only` (a ceiling of zero,
+generation only) to an arbitrary ceiling enforced per
+request. Default off — with no operator floor and no
+client ceiling, routing is exactly as before.
+
+Three sources, tightest wins per side:
+
+```toml
+[strategy]
+# The operator floor: every request, every surface.
+# Dollars per 1M tokens; either side may be omitted.
+max_price_input_per_mtok = 1.5
+max_price_output_per_mtok = 6
+```
+
+```json
+{"model": "auto", "messages": ["..."],
+ "provider": {"max_price": {"prompt": 1.5, "completion": 6}}}
+```
+
+or the header `x-vibe-max-price: input=1.5,output=6`
+(`prompt`/`completion` spellings accepted in both). The
+body field works on chat, Anthropic messages, Responses,
+and JSON side endpoints; the header works everywhere,
+including multipart bodies. A client ceiling can only
+**tighten** the operator floor, never loosen it. Malformed
+values — unknown keys, non-numeric, negative, non-finite,
+or absurdly huge figures — are a loud `400` naming the
+problem, never silently ignored. `provider.max_price` is
+stripped before any upstream send (the router enforces it
+itself); other `provider` keys pass through untouched.
+
+Semantics are fail-closed, like the daily-budget gate:
+
+- **Over-ceiling is excluded.** A candidate whose stated
+  input or output price exceeds the cap on that side never
+  serves, on any hop. An uncapped side is unrestricted.
+- **Unknown price is ineligible** whenever a ceiling is
+  set — unknown is not cheap. Passthrough/undeclared
+  models state no price, so they cannot serve a capped
+  request.
+- **Unmetered passes any ceiling**, including zero:
+  known-free models and operator-declared subscription
+  providers (`billing = "subscription"`, flat already
+  paid; their stated list price is ignored for this gate).
+- The gate runs beside the data-policy gate — before
+  capability demotion, the daily-budget gate, latency
+  ordering, and affinity. An excluded affinity pin is
+  blocked and kept, not overwritten. Exclusions appear in
+  the route explanation as `skipped_price_ceiling`, and
+  eligibility is re-validated at execution against the
+  provider generation that actually runs.
+- An empty eligible set is a loud `403` with code
+  `price_ceiling`, naming the ceiling and counting
+  exclusions by reason (`over_ceiling` / `unknown_price`)
+  — no upstream is contacted, never a silent fallback to
+  an excluded candidate. (403 mirrors `data_policy`: the
+  request is well-formed, a routing constraint excludes
+  every candidate.)
+- With an operator floor set, generated auto chains
+  exclude over-ceiling/unknown-price members (like
+  `server.auto_free_only`) and their descriptions state
+  the excluded count; a per-request tightening is handled
+  by the driver gate alone. `GET /v1/assignment` respects
+  the floor the same way (`price_ceiling_ineligible`
+  readiness basis), and `GET /api/status` advertises the
+  floor as `price_ceiling` (null when unset). Startup and
+  reload log a loud warning when a floor is set but no
+  declared model can serve under it.
+- The effective ceiling is part of the prompt-cache key:
+  an answer cached from an over-ceiling provider never
+  replays for a capped request.
+
+**Honesty caveats.** The ceiling judges *stated* prices —
+config/catalog declarations, the same figures `/v1/models`
+advertises and usage pricing charges. It cannot see a
+price an upstream changes without telling the catalog, a
+per-request surcharge, or cache-token pricing splits
+(prompt-cache reads/writes price off the input rate as
+documented under pricing). Dollar figures convert to
+micro-dollars per 1M tokens by flooring, so the enforced
+ceiling never exceeds what was stated; sub-micro ceilings
+floor to zero (free-only). Declare prices for the models
+you cap, or the honest answer is `unknown_price`.
 
 ## Prometheus Metrics
 

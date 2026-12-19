@@ -407,6 +407,17 @@ max_blocked_wait_ms = 2000
 # require_no_training = true
 # max_retention = "safety_only"  # zero | safety_only | retained
 # regions = ["eu", "us"]  # candidate regions must be a subset
+# Operator price-ceiling floor (opt-in; absent = no floor):
+# no candidate whose stated price exceeds this may serve any
+# request, on any failover hop. Dollars per 1M tokens, either
+# side omittable. Unknown-price candidates are ineligible
+# while either side is set (unknown is not cheap); known-free
+# and billing = "subscription" providers pass any ceiling.
+# An empty eligible set is a loud 403 `price_ceiling`. A
+# per-request ceiling (body provider.max_price or the
+# x-vibe-max-price header) can only tighten this floor.
+# max_price_input_per_mtok = 1.5
+# max_price_output_per_mtok = 6
 
 [strategy.affinity]
 enabled = false

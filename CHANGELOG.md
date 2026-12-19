@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **Per-request hard price ceiling** (wave 40 batch B).
+  Failover never silently escalates cost: an operator floor
+  (`strategy.max_price_input_per_mtok` /
+  `strategy.max_price_output_per_mtok`, dollars per 1M
+  tokens, absent = no restriction, today's behaviour) and/or
+  a per-request ceiling — OpenRouter-compatible
+  `provider.max_price` (`prompt`/`input`,
+  `completion`/`output`) in chat/Anthropic/Responses/side
+  bodies, or the `x-vibe-max-price: input=<dollars>,output=<dollars>`
+  header on every surface — caps the stated price of any
+  candidate that may serve: primary, every failover hop,
+  auto combos, direct requests, side endpoints, pre-warms.
+  Client ceilings tighten only, never loosen the operator
+  floor; malformed values (unknown keys, non-numeric,
+  negative, non-finite, huge) are a loud 400. Eligibility is
+  fail-closed in the driver hard gate beside data policy:
+  over-ceiling stated prices and unknown prices are
+  ineligible (unknown is not cheap; passthrough models state
+  no price), known-free and operator-declared subscription
+  providers pass any ceiling including zero (generalizing
+  `server.auto_free_only`). An empty eligible set is a loud
+  403 `price_ceiling` naming the ceiling and counting
+  `over_ceiling`/`unknown_price` exclusions, with no
+  upstream contact; exclusions explain as
+  `skipped_price_ceiling`, the effective ceiling keys the
+  prompt cache, `provider.max_price` and the internal marker
+  are stripped before any upstream send, and eligibility is
+  re-validated at execution. Generated auto chains exclude
+  over-floor members with the excluded count stated (no
+  double-counting against the free-only/data-policy notes),
+  `GET /api/status` advertises the operator floor,
+  `GET /v1/assignment` respects it
+  (`price_ceiling_ineligible`), and startup/reload warn when
+  a floor admits no declared model.
+
 - **Docs/intro accuracy pass** (wave 39 batch C). README and
   ARCHITECTURE binary/RSS figures synced to the current build
   (12,597,432 bytes = 12.60 MB / 12.01 MiB, wave 39 batch B;

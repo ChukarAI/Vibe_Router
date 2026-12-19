@@ -2881,6 +2881,7 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
         affinity_allow_header_override: cfg.strategy.affinity.allow_header_override,
         affinity_ttl: Duration::from_secs(cfg.strategy.affinity.ttl_seconds),
         data_policy_requirement: cfg.strategy.data_policy.clone().unwrap_or_default(),
+        price_ceiling: cfg.strategy.price_ceiling(),
     }
 }
 

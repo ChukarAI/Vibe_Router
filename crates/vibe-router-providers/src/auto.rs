@@ -85,6 +85,15 @@
 //!     description states the filter and the excluded count.
 //!     Direct `provider/model` requests and config/runtime
 //!     combos are untouched.
+//!   * An operator price ceiling
+//!     (`strategy.max_price_*_per_mtok`, default absent)
+//!     filters generated chains the same way: members over
+//!     the ceiling and members with unknown price are
+//!     excluded (known-free and subscription members are
+//!     unmetered and stay), and each description states the
+//!     excluded count. A per-request ceiling tightening is
+//!     not generation's business; the driver gate handles it
+//!     per request.
 //!   * An operator data-policy requirement
 //!     (`[strategy.data_policy]`, default absent) filters
 //!     generated chains the same way: members whose provider
@@ -245,6 +254,36 @@ fn data_policy_note(
     }
 }
 
+/// Description suffix stating the price-ceiling filter and
+/// how many of `total` declared models it excluded, so a
+/// chain that silently shrank says why on `/v1/models`.
+/// Empty when no operator ceiling is set. The count is this
+/// filter's own exclusions only — a member also excluded by
+/// free-only or the data-policy requirement is counted by
+/// each note that excludes it, never charged to a filter
+/// that admits it (the wave 40 audit A2 discipline).
+fn price_ceiling_note(
+    ceiling: &vibe_router_core::PriceCeiling,
+    excluded: usize,
+    total: usize,
+) -> String {
+    if ceiling.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; price ceiling on ({}); {excluded} of {total} declared models excluded as over-ceiling/unknown-price",
+            ceiling.describe()
+        )
+    }
+}
+
+/// Is this member eligible under the operator price ceiling?
+fn ceiling_eligible(ceiling: &vibe_router_core::PriceCeiling, member: &AutoMember) -> bool {
+    ceiling
+        .check(member.price_micros, member.free, member.subscription)
+        .is_ok()
+}
+
 /// Generate auto-combos from served entries: the same-model groups,
 /// the `others` bucket, and the five auto models. `reserved` holds
 /// every name generation must not take (config/runtime combos,
@@ -255,9 +294,12 @@ fn data_policy_note(
 /// restricts every generated chain to [`unmetered`] members:
 /// known-paid and unknown-price members are dropped, a same-model
 /// group left under two providers is omitted, and the five auto
-/// models are omitted when nothing eligible is declared. Returns
-/// the combos (sorted by name) and the names skipped on collision
-/// (sorted).
+/// models are omitted when nothing eligible is declared.
+/// `price_ceiling` (the operator floor, default empty)
+/// likewise restricts every generated chain to members at
+/// or under it (unknown price excluded, known-free and
+/// subscription members kept). Returns the combos (sorted
+/// by name) and the names skipped on collision (sorted).
 pub fn generate_auto_combos(
     members: &[AutoMember],
     reserved: &HashSet<String>,
@@ -265,6 +307,7 @@ pub fn generate_auto_combos(
     measured: &HashMap<String, MeasuredStats>,
     free_only: bool,
     data_policy_requirement: &vibe_router_core::DataPolicyRequirement,
+    price_ceiling: &vibe_router_core::PriceCeiling,
 ) -> (Vec<Combo>, Vec<String>) {
     let policy_eligible = |m: &AutoMember| {
         data_policy_requirement
@@ -278,6 +321,7 @@ pub fn generate_auto_combos(
         .filter(|m| m.chat_capable())
         .filter(|m| !free_only || unmetered(m))
         .filter(|m| policy_eligible(m))
+        .filter(|m| ceiling_eligible(price_ceiling, m))
     {
         match &member.identity {
             Some(identity) => groups.entry(identity.as_str()).or_default().push(member),
@@ -304,7 +348,7 @@ pub fn generate_auto_combos(
         combos.push(Combo {
             name: identity.to_string(),
             description: Some(format!(
-                "Auto-generated same-model combo: {identity} across {} providers{}{}",
+                "Auto-generated same-model combo: {identity} across {} providers{}{}{}",
                 providers.len(),
                 if free_only { FREE_ONLY_NOTE } else { "" },
                 data_policy_note(
@@ -313,6 +357,18 @@ pub fn generate_auto_combos(
                         .iter()
                         .filter(|m| m.chat_capable() && m.identity.as_deref() == Some(identity))
                         .filter(|m| !policy_eligible(m))
+                        .count(),
+                    members
+                        .iter()
+                        .filter(|m| m.chat_capable() && m.identity.as_deref() == Some(identity))
+                        .count(),
+                ),
+                price_ceiling_note(
+                    price_ceiling,
+                    members
+                        .iter()
+                        .filter(|m| m.chat_capable() && m.identity.as_deref() == Some(identity))
+                        .filter(|m| !ceiling_eligible(price_ceiling, m))
                         .count(),
                     members
                         .iter()
@@ -331,7 +387,7 @@ pub fn generate_auto_combos(
             combos.push(Combo {
                 name: OTHERS_COMBO.to_string(),
                 description: Some(format!(
-                    "Auto-generated combo: free entries whose model identity is unclear{}{}",
+                    "Auto-generated combo: free entries whose model identity is unclear{}{}{}",
                     if free_only { FREE_ONLY_NOTE } else { "" },
                     data_policy_note(
                         data_policy_requirement,
@@ -341,6 +397,22 @@ pub fn generate_auto_combos(
                                 m.chat_capable() && m.identity.is_none() && m.free == Some(true)
                             })
                             .filter(|m| !policy_eligible(m))
+                            .count(),
+                        members
+                            .iter()
+                            .filter(|m| {
+                                m.chat_capable() && m.identity.is_none() && m.free == Some(true)
+                            })
+                            .count(),
+                    ),
+                    price_ceiling_note(
+                        price_ceiling,
+                        members
+                            .iter()
+                            .filter(|m| {
+                                m.chat_capable() && m.identity.is_none() && m.free == Some(true)
+                            })
+                            .filter(|m| !ceiling_eligible(price_ceiling, m))
                             .count(),
                         members
                             .iter()
@@ -362,6 +434,7 @@ pub fn generate_auto_combos(
         measured,
         free_only,
         data_policy_requirement,
+        price_ceiling,
         &mut combos,
         &mut skipped,
     );
@@ -381,6 +454,7 @@ fn generate_auto_models(
     measured: &HashMap<String, MeasuredStats>,
     free_only: bool,
     data_policy_requirement: &vibe_router_core::DataPolicyRequirement,
+    price_ceiling: &vibe_router_core::PriceCeiling,
     combos: &mut Vec<Combo>,
     skipped: &mut Vec<String>,
 ) {
@@ -403,6 +477,7 @@ fn generate_auto_models(
                 .check(m.data_policy.as_deref())
                 .is_ok()
         })
+        .filter(|m| ceiling_eligible(price_ceiling, m))
         .collect();
     if declared.is_empty() {
         // Nothing (eligible) declared to route to: omit the five
@@ -420,6 +495,14 @@ fn generate_auto_models(
                     .check(m.data_policy.as_deref())
                     .is_err()
             })
+            .count(),
+        all_declared.len(),
+    );
+    let ceiling_note = price_ceiling_note(
+        price_ceiling,
+        all_declared
+            .iter()
+            .filter(|m| !ceiling_eligible(price_ceiling, m))
             .count(),
         all_declared.len(),
     );
@@ -499,7 +582,7 @@ fn generate_auto_models(
         combos.push(Combo {
             name: name.to_string(),
             description: Some(format!(
-                "Auto-generated model `{name}`: {what}{class_counts}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models){free_only_note}{policy_note}",
+                "Auto-generated model `{name}`: {what}{class_counts}; failover chain capped at {AUTO_MODEL_MEMBER_CAP} members ({} of {} declared models){free_only_note}{policy_note}{ceiling_note}",
                 group.len(),
                 declared.len()
             )),
@@ -863,6 +946,7 @@ mod tests {
             measured,
             false,
             &vibe_router_core::DataPolicyRequirement::default(),
+            &vibe_router_core::PriceCeiling::default(),
         )
     }
 
@@ -874,6 +958,7 @@ mod tests {
             &HashMap::new(),
             true,
             &vibe_router_core::DataPolicyRequirement::default(),
+            &vibe_router_core::PriceCeiling::default(),
         )
     }
 
@@ -1416,6 +1501,7 @@ mod tests {
             &HashMap::new(),
             false,
             &vibe_router_core::DataPolicyRequirement::default(),
+            &vibe_router_core::PriceCeiling::default(),
         );
         assert!(
             combos
@@ -1679,6 +1765,7 @@ mod tests {
             &HashMap::new(),
             false,
             &requirement,
+            &vibe_router_core::PriceCeiling::default(),
         );
         for name in AUTO_MODELS {
             let models = &combo(&combos, name).models;
@@ -1712,6 +1799,7 @@ mod tests {
             &HashMap::new(),
             false,
             &requirement,
+            &vibe_router_core::PriceCeiling::default(),
         );
         assert!(combos.is_empty(), "{combos:?}");
         // No requirement: today's chains, unknown included.
@@ -1752,6 +1840,7 @@ mod tests {
             &HashMap::new(),
             true,
             &requirement,
+            &vibe_router_core::PriceCeiling::default(),
         );
         for name in AUTO_MODELS {
             let description = combo(&combos, name).description.as_deref().unwrap();
@@ -1796,5 +1885,157 @@ mod tests {
             vec!["freeco/deepseek-chat"],
             "the auto models still generate over the eligible member"
         );
+    }
+
+    #[test]
+    fn price_ceiling_excludes_over_and_unknown_from_generated_chains() {
+        // Wave 40 batch B: under an operator ceiling,
+        // generated chains keep only at-or-under members
+        // (unknown price excluded, known-free/subscription
+        // kept), descriptions state the count, and an
+        // all-ineligible set generates nothing.
+        let mut cheap = member("cheapco", "deepseek-chat");
+        cheap.price_micros = Some(PriceMicros {
+            prompt: 1_000_000,
+            completion: 2_000_000,
+        });
+        cheap.free = Some(false);
+        let mut pricey = member("priceyco", "deepseek-chat");
+        pricey.price_micros = Some(PriceMicros {
+            prompt: 50_000_000,
+            completion: 50_000_000,
+        });
+        pricey.free = Some(false);
+        let unknown = member("mystery", "deepseek-chat");
+        let mut sub = member("subco", "deepseek-chat");
+        sub.subscription = true;
+        sub.price_micros = Some(PriceMicros {
+            prompt: 99_000_000,
+            completion: 99_000_000,
+        });
+        let members = vec![cheap, pricey, unknown, sub];
+        let ceiling = vibe_router_core::PriceCeiling {
+            prompt_micros: Some(1_500_000),
+            completion_micros: Some(6_000_000),
+        };
+        let (combos, _) = generate_auto_combos(
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            false,
+            &vibe_router_core::DataPolicyRequirement::default(),
+            &ceiling,
+        );
+        for name in AUTO_MODELS {
+            let models = &combo(&combos, name).models;
+            assert_eq!(models.len(), 2, "{name}: {models:?}");
+            assert!(
+                models
+                    .iter()
+                    .all(|m| !m.starts_with("priceyco/") && !m.starts_with("mystery/")),
+                "{name} must not carry over-ceiling/unknown members: {models:?}"
+            );
+            let description = combo(&combos, name).description.as_deref().unwrap();
+            assert!(
+                description.contains("price ceiling on")
+                    && description
+                        .contains("2 of 4 declared models excluded as over-ceiling/unknown-price"),
+                "{name} description states the filter: {description}"
+            );
+        }
+        let group = combo(&combos, "deepseek-chat");
+        assert_eq!(group.models.len(), 2);
+        assert!(
+            group
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("2 of 4 declared models excluded as over-ceiling/unknown-price"),
+            "same-model description states the count"
+        );
+        // Nothing eligible: no auto models, no group — never
+        // a fallback to the over-ceiling pool.
+        let (combos, _) = generate_auto_combos(
+            &[member("mystery", "deepseek-chat")],
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            false,
+            &vibe_router_core::DataPolicyRequirement::default(),
+            &ceiling,
+        );
+        assert!(combos.is_empty(), "{combos:?}");
+        // No ceiling: today's chains, unknown included.
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        assert_eq!(combo(&combos, "auto").models.len(), 4);
+    }
+
+    #[test]
+    fn ceiling_free_only_and_policy_counts_do_not_double_count() {
+        // Each note counts only its own filter's exclusions:
+        // a member excluded by several filters is counted by
+        // each note that excludes it, and by none that admit
+        // it — the notes never charge one filter's exclusions
+        // to another.
+        let declared_policy = Some(std::sync::Arc::new(vibe_router_core::DataPolicy {
+            training: Some(false),
+            ..Default::default()
+        }));
+        // Free + declared + unpriced: admitted by all three.
+        let mut free_declared = free_member("freeco", "m");
+        free_declared.data_policy = declared_policy.clone();
+        // Free but undeclared: policy excludes (1), others admit.
+        let free_unknown = free_member("mystery", "m");
+        // Cheap priced + declared: free-only excludes (1),
+        // ceiling and policy admit.
+        let mut cheap_declared = member("cheapco", "m");
+        cheap_declared.free = Some(false);
+        cheap_declared.price_micros = Some(PriceMicros {
+            prompt: 1_000_000,
+            completion: 1_000_000,
+        });
+        cheap_declared.data_policy = declared_policy;
+        // Expensive + undeclared: all three exclude.
+        let mut pricey_unknown = member("darkco", "m");
+        pricey_unknown.free = Some(false);
+        pricey_unknown.price_micros = Some(PriceMicros {
+            prompt: 50_000_000,
+            completion: 50_000_000,
+        });
+        let members = vec![free_declared, free_unknown, cheap_declared, pricey_unknown];
+        let requirement = vibe_router_core::DataPolicyRequirement {
+            require_no_training: true,
+            ..Default::default()
+        };
+        let ceiling = vibe_router_core::PriceCeiling {
+            prompt_micros: Some(2_000_000),
+            completion_micros: None,
+        };
+        let (combos, _) = generate_auto_combos(
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            true,
+            &requirement,
+            &ceiling,
+        );
+        for name in AUTO_MODELS {
+            let description = combo(&combos, name).description.as_deref().unwrap();
+            assert!(
+                description.contains("2 of 4 declared models excluded as paid/unknown"),
+                "{name} free-only count: {description}"
+            );
+            assert!(
+                description.contains("2 of 4 declared models excluded as ineligible/unknown"),
+                "{name} policy count: {description}"
+            );
+            assert!(
+                description
+                    .contains("1 of 4 declared models excluded as over-ceiling/unknown-price"),
+                "{name} ceiling count is its own filter only: {description}"
+            );
+        }
     }
 }

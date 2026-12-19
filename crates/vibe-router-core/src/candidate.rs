@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{Capability, ComboStrategy, DataPolicy};
+use crate::{Capability, ComboStrategy, DataPolicy, PriceMicros};
 
 /// One place a request could be sent, with enough context to fail over.
 ///
@@ -45,6 +45,18 @@ pub struct Candidate {
     /// declaration). `None` = unknown — never inferred — and
     /// ineligible under any data-policy requirement.
     pub data_policy: Option<Arc<DataPolicy>>,
+    /// Stated per-million-token price of the concrete model,
+    /// copied from its declaration at resolve time. `None` =
+    /// price unknown, never "free": under a price ceiling an
+    /// unknown-price candidate is ineligible unless it is
+    /// known-free or subscription (see [`crate::PriceCeiling`]).
+    pub price_micros: Option<PriceMicros>,
+    /// The serving provider is operator-declared
+    /// `billing = "subscription"` (flat, already paid), copied
+    /// at resolve time. Its marginal per-request cost is
+    /// zero, so it passes any price ceiling whatever its
+    /// stated list price says. Never inferred.
+    pub subscription: bool,
 }
 
 impl Candidate {
@@ -59,6 +71,8 @@ impl Candidate {
             free: None,
             capabilities: Vec::new(),
             data_policy: None,
+            price_micros: None,
+            subscription: false,
         }
     }
 
@@ -73,6 +87,8 @@ impl Candidate {
             free: None,
             capabilities: Vec::new(),
             data_policy: None,
+            price_micros: None,
+            subscription: false,
         }
     }
 
@@ -100,6 +116,15 @@ impl Candidate {
     /// Attach the serving provider's declared data policy.
     pub fn with_data_policy(mut self, data_policy: Option<Arc<DataPolicy>>) -> Self {
         self.data_policy = data_policy;
+        self
+    }
+
+    /// Attach the concrete model's stated price and the
+    /// serving provider's subscription declaration, for the
+    /// price-ceiling gate.
+    pub fn with_price(mut self, price_micros: Option<PriceMicros>, subscription: bool) -> Self {
+        self.price_micros = price_micros;
+        self.subscription = subscription;
         self
     }
 

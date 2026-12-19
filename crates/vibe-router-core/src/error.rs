@@ -92,6 +92,17 @@ pub enum RouterError {
     /// provider the requirement excludes. `detail` counts the
     /// exclusions by reason (unknown/trains/retention/region).
     DataPolicy { requested: String, detail: String },
+    /// 403 — every candidate was excluded by the effective
+    /// price ceiling (operator floor, possibly tightened per
+    /// request): over-ceiling and unknown-price candidates
+    /// are ineligible, and there is no silent fallback to a
+    /// candidate the ceiling excludes — failover must never
+    /// silently escalate cost. `detail` names the ceiling
+    /// and counts exclusions by reason
+    /// (over_ceiling/unknown_price). 403 like
+    /// [`Self::DataPolicy`]: the request is well-formed, a
+    /// routing constraint excludes every candidate.
+    PriceCeiling { requested: String, detail: String },
     /// 500 — an internal invariant was violated.
     Internal(String),
     /// An upstream 4xx that is the *client's* problem: passed through with
@@ -117,6 +128,7 @@ impl RouterError {
             RouterError::ClientConcurrencyLimit { .. } => 503,
             RouterError::ClientRateLimited { .. } => 429,
             RouterError::DataPolicy { .. } => 403,
+            RouterError::PriceCeiling { .. } => 403,
             RouterError::Internal(_) => 500,
             RouterError::Upstream { status, .. } => *status,
         }
@@ -138,6 +150,7 @@ impl RouterError {
             RouterError::ClientRateLimited { .. } => "rate_limit_error",
             RouterError::Timeout { .. } => "server_error",
             RouterError::DataPolicy { .. } => "permission_error",
+            RouterError::PriceCeiling { .. } => "permission_error",
             RouterError::Internal(_) => "server_error",
             RouterError::Upstream { status, .. } => {
                 if *status >= 500 {
@@ -165,6 +178,7 @@ impl RouterError {
             RouterError::ClientRateLimited { .. } => "client_rate_limit_exceeded",
             RouterError::Timeout { .. } => "gateway_timeout",
             RouterError::DataPolicy { .. } => "data_policy",
+            RouterError::PriceCeiling { .. } => "price_ceiling",
             RouterError::Internal(_) => "internal_server_error",
             RouterError::Upstream { .. } => "upstream_error",
         }
@@ -212,6 +226,9 @@ impl RouterError {
             ),
             RouterError::DataPolicy { requested, detail } => {
                 format!("No candidate for `{requested}` satisfies the data-policy requirement: {detail}")
+            }
+            RouterError::PriceCeiling { requested, detail } => {
+                format!("No candidate for `{requested}` satisfies the price ceiling: {detail}")
             }
             RouterError::Internal(m) => m.clone(),
             RouterError::Upstream { message, .. } => message.clone(),

@@ -58,7 +58,7 @@ use crate::proxy::{
     no_proxy_entries_from_env, redact_proxy_url, should_bypass_proxy, ProxyEntry, ProxyOrigin,
     ProxyTag,
 };
-use crate::{ConfigProvider, Registry};
+use crate::{ConfigProvider, ProviderBilling, Registry};
 
 /// RAII owner of an extra RPM slot booked for a key-rotation
 /// send. Refunds on drop only when that send never dispatched
@@ -1434,6 +1434,38 @@ impl UpstreamClient for HttpUpstream {
                     req.provider_id, req.model
                 ),
             ));
+        }
+
+        // Price-ceiling re-validation against this
+        // generation, same discipline: the candidate was
+        // gated at resolve time against an earlier stated
+        // price, and a provider whose price rose above the
+        // ceiling (or whose price/free/subscription statement
+        // was removed) since must not serve a capped request
+        // — failover must never silently escalate cost.
+        // Local refusal, no contact, no health verdict; the
+        // driver fails over.
+        if !req.price_ceiling.is_empty() {
+            let spec = provider.models.iter().find(|m| m.id == req.model);
+            let subscription = provider.billing == Some(ProviderBilling::Subscription);
+            if req
+                .price_ceiling
+                .check(
+                    spec.and_then(|m| m.price_micros),
+                    spec.and_then(|m| m.effective_free()),
+                    subscription,
+                )
+                .is_err()
+            {
+                return UpstreamResponse::Transport(transport(
+                    TransportErrorKind::NotContacted,
+                    format!(
+                        "execution refused for `{}/{}`: provider no longer states a \
+                         price at or under the request's price ceiling",
+                        req.provider_id, req.model
+                    ),
+                ));
+            }
         }
 
         // Request-time SSRF check (DNS rebinding): a runtime-authored

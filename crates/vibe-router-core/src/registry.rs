@@ -106,6 +106,13 @@ pub struct ModelInfo {
     /// members ([`crate::combo_data_policy`]) — present only
     /// when every member's provider declares one.
     pub data_policy: Option<Arc<DataPolicy>>,
+    /// The serving provider is operator-declared
+    /// `billing = "subscription"` (flat, already paid; never
+    /// inferred). For a combo: `true` only when every member
+    /// is subscription — the guarantee aggregation the
+    /// price-ceiling check needs (a combo passes a ceiling
+    /// as unmetered only when every landing is unmetered).
+    pub subscription: bool,
 }
 
 impl ModelInfo {
@@ -133,6 +140,7 @@ impl ModelInfo {
             stated_samples: None,
             capabilities: Vec::new(),
             data_policy: None,
+            subscription: false,
         }
     }
 }

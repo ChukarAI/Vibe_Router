@@ -801,6 +801,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - Structured logging (tracing) to stderr; usage in SQLite (no request-log file)
 - Usage logging (prompt/completion tokens, model, latency, status, cost)
 - Operator-declared data-policy routing (default off; declarations not verified, never inferred; unknown ineligible under a requirement; empty eligible set is a loud 403)
+- Hard price ceiling (default off; operator floor and/or per-request `provider.max_price` / `x-vibe-max-price`, tighten-only; over-ceiling and unknown-price candidates ineligible on every failover hop, known-free/subscription pass; empty eligible set is a loud 403)
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
 - Graceful shutdown; single binary (dynamically linked against glibc on Linux; 12.60 MB / 12.01 MiB (12,597,432 bytes) stripped x86_64 as measured 2026-12-19 (wave 39 batch B), ~14 MiB typical live RSS — mean 13.80 MiB, median 13.45 MiB, range 7.6–20.6 MiB over 1161 live one-minute sampler samples, 2026-12-18T15:05Z–2026-12-19T12:14Z, assignment 200 on 1161/1161 live rows)

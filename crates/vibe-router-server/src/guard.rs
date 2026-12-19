@@ -161,7 +161,7 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
     x-api-key, anthropic-version, anthropic-beta, openai-beta, \
     openai-organization, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
     x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry, \
-    x-vibe-data-policy";
+    x-vibe-data-policy, x-vibe-max-price";
 
 /// Response headers browser JS may read cross-origin: the
 /// router's own transparency headers (long names, the short
@@ -651,6 +651,7 @@ mod tests {
             "x-vibe-role",
             "x-vibe-retry",
             "x-vibe-data-policy",
+            "x-vibe-max-price",
         ];
         let allowed: Vec<&str> = CORS_ALLOW_HEADERS.split(',').map(|h| h.trim()).collect();
         for header in supported {

@@ -37,6 +37,9 @@ pub struct MapRegistry {
     policies: HashMap<String, vibe_router_core::DataPolicy>,
     /// Stated capabilities per `provider/model`.
     capabilities: HashMap<String, Vec<vibe_router_core::Capability>>,
+    /// Stated (price, subscription) per `provider/model`
+    /// (absent = unknown price, not subscription).
+    prices: HashMap<String, (Option<vibe_router_core::PriceMicros>, bool)>,
 }
 
 impl MapRegistry {
@@ -47,6 +50,7 @@ impl MapRegistry {
             measured: HashMap::new(),
             policies: HashMap::new(),
             capabilities: HashMap::new(),
+            prices: HashMap::new(),
         }
     }
 
@@ -76,6 +80,14 @@ impl MapRegistry {
         self
     }
 
+    pub fn with_prices(
+        mut self,
+        prices: HashMap<String, (Option<vibe_router_core::PriceMicros>, bool)>,
+    ) -> Self {
+        self.prices = prices;
+        self
+    }
+
     fn annotate(&self, cand: Candidate) -> Candidate {
         let cand = match self.metadata.get(&cand.model) {
             Some(&(tools, vision, free)) => cand.with_stated_metadata(tools, vision, free),
@@ -83,6 +95,10 @@ impl MapRegistry {
         };
         let policy = self.policies.get(&cand.model).cloned().map(Arc::new);
         let cand = cand.with_data_policy(policy);
+        let cand = match self.prices.get(&cand.model) {
+            Some(&(price, subscription)) => cand.with_price(price, subscription),
+            None => cand,
+        };
         match self.capabilities.get(&cand.model) {
             Some(capabilities) => cand.with_capabilities(capabilities.clone()),
             None => cand,
@@ -4304,6 +4320,345 @@ async fn no_data_policy_requirement_keeps_todays_behaviour() {
         &["a/x", "b/y"],
         HashMap::new(),
         vibe_router_core::DataPolicyRequirement::default(),
+    );
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a");
+    assert_eq!(routed.fell_back_past, 0);
+}
+
+// -- price-ceiling routing (wave 40 batch B) ---------------------------------
+
+fn stated_price(prompt: u64, completion: u64) -> (Option<vibe_router_core::PriceMicros>, bool) {
+    (
+        Some(vibe_router_core::PriceMicros { prompt, completion }),
+        false,
+    )
+}
+
+fn ceiling_router(
+    members: &[&str],
+    prices: HashMap<String, (Option<vibe_router_core::PriceMicros>, bool)>,
+    metadata: HashMap<String, StatedMetadata>,
+    ceiling: vibe_router_core::PriceCeiling,
+) -> (
+    Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream>,
+    Arc<ScriptedUpstream>,
+) {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        members.iter().map(|m| m.to_string()).collect(),
+    );
+    let mut scripts = HashMap::new();
+    for m in members {
+        let upstream = m.split_once('/').unwrap().1;
+        scripts.insert(
+            upstream.to_string(),
+            vec![Script::Json(200, ok_body(upstream))],
+        );
+    }
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_prices(prices)
+            .with_metadata(metadata),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let router = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            price_ceiling: ceiling,
+            ..quick_policy()
+        },
+    );
+    (router, upstream)
+}
+
+#[tokio::test]
+async fn price_ceiling_binds_every_failover_hop_not_just_the_primary() {
+    // a/x cheap but failing, b/y expensive, c/z cheap: the
+    // failover hop must skip b/y (never silently escalate
+    // cost) and land on c/z. d/w unknown-priced is excluded
+    // too — unknown is not cheap.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "a/x".to_string(),
+            "b/y".to_string(),
+            "d/w".to_string(),
+            "c/z".to_string(),
+        ],
+    );
+    let mut prices = HashMap::new();
+    prices.insert("a/x".to_string(), stated_price(1_000_000, 2_000_000));
+    prices.insert("b/y".to_string(), stated_price(50_000_000, 50_000_000));
+    prices.insert("c/z".to_string(), stated_price(1_500_000, 6_000_000));
+    // d/w: no stated price.
+    let registry = Arc::new(MapRegistry::new(chains).with_prices(prices));
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(503, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("w".to_string(), vec![Script::Json(200, ok_body("w"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            price_ceiling: vibe_router_core::PriceCeiling {
+                prompt_micros: Some(1_500_000),
+                completion_micros: Some(6_000_000),
+            },
+            ..quick_policy()
+        },
+    );
+    let mut explain = None;
+    let routed = r
+        .route_operation(
+            serde_json::json!({"model": "chain", "messages": []}),
+            vibe_router_core::UpstreamOperation::Chat,
+            None,
+            &mut explain,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.provider, "c",
+        "expensive hop skipped, cheap hop serves"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2, "a/x and c/z only");
+    assert_eq!(
+        outcomes(&explain.unwrap()),
+        [
+            "skipped_price_ceiling",
+            "skipped_price_ceiling",
+            "failed",
+            "served"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn price_ceiling_empty_eligible_set_is_loud_403_with_counts() {
+    // a/x over the ceiling, b/y unknown-priced: nothing may
+    // serve, no upstream is contacted, and the error names
+    // the ceiling and counts exclusions by reason.
+    let mut prices = HashMap::new();
+    prices.insert("a/x".to_string(), stated_price(50_000_000, 1_000_000));
+    let ceiling = vibe_router_core::PriceCeiling {
+        prompt_micros: Some(1_500_000),
+        completion_micros: Some(6_000_000),
+    };
+    let (r, upstream) = ceiling_router(&["a/x", "b/y"], prices, HashMap::new(), ceiling);
+    let err = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 403);
+    assert_eq!(err.code(), "price_ceiling");
+    let message = err.message();
+    assert!(
+        message.contains("input <= $1.5/MTok, output <= $6/MTok"),
+        "{message}"
+    );
+    assert!(
+        message.contains("over_ceiling 1, unknown_price 1"),
+        "{message}"
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        0,
+        "no silent fallback contact"
+    );
+}
+
+#[tokio::test]
+async fn price_ceiling_marker_tightens_but_never_loosens() {
+    // Operator floor input <= $2: a/x at $1.5 serves without
+    // a client ceiling; a client ceiling of $1 excludes it
+    // (tighten); a client ceiling of $100 cannot loosen the
+    // floor to admit b/y at $50 when a/x is capped out by
+    // the tighter side... b/y is over the floor either way,
+    // so the $100 request still serves a/x, never b/y.
+    let mut prices = HashMap::new();
+    prices.insert("a/x".to_string(), stated_price(1_500_000, 1_500_000));
+    prices.insert("b/y".to_string(), stated_price(50_000_000, 50_000_000));
+    prices.insert("c/z".to_string(), stated_price(500_000, 500_000));
+    let floor = vibe_router_core::PriceCeiling {
+        prompt_micros: Some(2_000_000),
+        completion_micros: None,
+    };
+    let (r, upstream) = ceiling_router(&["a/x", "b/y", "c/z"], prices, HashMap::new(), floor);
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "floor alone admits a/x, excludes b/y");
+    let routed = r
+        .route(serde_json::json!({
+            "model": "chain",
+            "messages": [],
+            "_vibe_max_price": "input<=1000000",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "c", "client tightening excludes a/x too");
+    let routed = r
+        .route(serde_json::json!({
+            "model": "chain",
+            "messages": [],
+            "_vibe_max_price": "input<=100000000",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.provider, "a",
+        "client ceiling never loosens the floor"
+    );
+    // The marker never reaches the upstream body.
+    let bodies = upstream.seen_bodies.lock();
+    assert!(
+        bodies.iter().all(|b| b.get("_vibe_max_price").is_none()),
+        "{bodies:?}"
+    );
+}
+
+#[tokio::test]
+async fn price_ceiling_free_and_subscription_pass_zero_ceiling() {
+    // Zero ceiling generalizes auto_free_only: known-free
+    // (no stated price) and subscription (stated list price
+    // ignored) pass; priced and unknown do not.
+    let mut prices = HashMap::new();
+    prices.insert("a/x".to_string(), stated_price(1, 1));
+    prices.insert(
+        "c/z".to_string(),
+        (
+            Some(vibe_router_core::PriceMicros {
+                prompt: 99_000_000,
+                completion: 99_000_000,
+            }),
+            true,
+        ),
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("b/y".to_string(), (None, None, Some(true)));
+    let zero = vibe_router_core::PriceCeiling {
+        prompt_micros: Some(0),
+        completion_micros: Some(0),
+    };
+    let (r, _upstream) = ceiling_router(&["a/x", "b/y", "c/z"], prices, metadata, zero);
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.provider, "b",
+        "known-free serves under a zero ceiling"
+    );
+    assert_eq!(routed.fell_back_past, 1);
+    // Direct subscription request under the zero ceiling.
+    let routed = r
+        .route(serde_json::json!({"model": "c/z", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "c", "subscription is unmetered");
+}
+
+#[tokio::test]
+async fn price_ceiling_gate_applies_to_direct_side_and_prewarm() {
+    use vibe_router_core::{Capability, UpstreamOperation};
+    let ceiling = vibe_router_core::PriceCeiling {
+        prompt_micros: Some(1_000_000),
+        completion_micros: None,
+    };
+    // Direct provider/model over the ceiling: loud 403.
+    let mut prices = HashMap::new();
+    prices.insert("a/x".to_string(), stated_price(5_000_000, 5_000_000));
+    let (r, upstream) = ceiling_router(&["a/x"], prices, HashMap::new(), ceiling);
+    let err = r
+        .route(serde_json::json!({"model": "a/x", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "price_ceiling");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    // Pre-warm over the ceiling: same gate, no contact.
+    let err = r
+        .route(serde_json::json!({
+            "model": "a/x",
+            "messages": [],
+            "max_tokens": 0,
+            "_vibe_prewarm": true,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "price_ceiling");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+
+    // Side endpoint: capability-stated but unknown-priced is
+    // excluded; the cheap stated-price member serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut capabilities = HashMap::new();
+    capabilities.insert("a/x".to_string(), vec![Capability::Embeddings]);
+    capabilities.insert("b/y".to_string(), vec![Capability::Embeddings]);
+    let mut prices = HashMap::new();
+    prices.insert("b/y".to_string(), stated_price(500_000, 0));
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_capabilities(capabilities)
+            .with_prices(prices),
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream,
+        Policy {
+            price_ceiling: ceiling,
+            ..quick_policy()
+        },
+    );
+    let mut explain = None;
+    let routed = r
+        .route_operation(
+            serde_json::json!({"model": "chain", "input": "hi"}),
+            UpstreamOperation::Embeddings,
+            None,
+            &mut explain,
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(
+        outcomes(&explain.unwrap()),
+        ["skipped_price_ceiling", "served"]
+    );
+}
+
+#[tokio::test]
+async fn no_price_ceiling_keeps_todays_behaviour() {
+    // Default off: unknown-priced and expensive candidates
+    // serve exactly as before.
+    let (r, _upstream) = ceiling_router(
+        &["a/x", "b/y"],
+        HashMap::new(),
+        HashMap::new(),
+        vibe_router_core::PriceCeiling::default(),
     );
     let routed = r
         .route(serde_json::json!({"model": "chain", "messages": []}))

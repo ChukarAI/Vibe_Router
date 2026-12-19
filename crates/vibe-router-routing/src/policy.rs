@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use vibe_router_core::DataPolicyRequirement;
+use vibe_router_core::{DataPolicyRequirement, PriceCeiling};
 
 /// Per-request and per-attempt budgets. Plain durations so `vibe-router-routing` does
 /// not depend on `vibe-router-config`.
@@ -80,6 +80,17 @@ pub struct Policy {
     /// a per-request `x-vibe-data-policy` header (carried in
     /// the internal marker) can only tighten it.
     pub data_policy_requirement: DataPolicyRequirement,
+    /// Operator price-ceiling floor
+    /// (`strategy.max_price_input_per_mtok` /
+    /// `strategy.max_price_output_per_mtok`, default empty =
+    /// no restriction). The driver partitions candidates on
+    /// it beside the data-policy gate — before capability
+    /// demotion, the budget gate, latency ordering, and
+    /// affinity — so no failover hop can silently escalate
+    /// cost past it. A per-request ceiling (body
+    /// `provider.max_price` or the `x-vibe-max-price` header,
+    /// carried in the internal marker) can only tighten it.
+    pub price_ceiling: PriceCeiling,
 }
 
 impl Default for Policy {
@@ -98,6 +109,7 @@ impl Default for Policy {
             affinity_allow_header_override: false,
             affinity_ttl: Duration::from_secs(600),
             data_policy_requirement: DataPolicyRequirement::default(),
+            price_ceiling: PriceCeiling::default(),
         }
     }
 }

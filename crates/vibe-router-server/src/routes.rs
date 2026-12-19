@@ -1241,6 +1241,94 @@ fn inject_data_policy_marker(body: &mut Value, marker: &Option<String>) {
     }
 }
 
+/// Parse the client's per-request price ceiling from the
+/// `x-vibe-max-price` header (every value merged — the
+/// data-policy duplicate-header discipline: honouring only
+/// the first would silently drop a cap named in a later
+/// line; tightening merges cannot loosen anything) and the
+/// OpenRouter-compatible `provider.max_price` body field,
+/// tightened together. `source_body` is the body as the
+/// client sent it (the Anthropic/Responses translators drop
+/// `provider`, so those surfaces parse the original; chat
+/// and side surfaces pass the canonical body itself).
+/// Malformed values are a loud `Err(message)` for the
+/// caller's surface 400 — never silently served without the
+/// cap the client asked for. The operator floor is applied
+/// later, at injection, against the router snapshot the
+/// request actually routes through.
+fn parse_client_price_ceiling(
+    headers: &axum::http::HeaderMap,
+    source_body: &Value,
+) -> Result<vibe_router_core::PriceCeiling, String> {
+    let mut ceiling = vibe_router_core::PriceCeiling::default();
+    for value in headers.get_all("x-vibe-max-price") {
+        let raw = value
+            .to_str()
+            .map_err(|_| "`x-vibe-max-price` header must be valid UTF-8".to_string())?;
+        let parsed = vibe_router_core::PriceCeiling::parse_header(raw)?;
+        ceiling = ceiling.tightened(&parsed);
+    }
+    if let Some(body_ceiling) = vibe_router_core::PriceCeiling::parse_body_field(source_body)? {
+        ceiling = ceiling.tightened(&body_ceiling);
+    }
+    Ok(ceiling)
+}
+
+/// Inject the effective price ceiling (operator floor
+/// tightened by the client's) into the canonical body as
+/// the internal `_vibe_max_price` marker (canonical form),
+/// or remove it when unrestricted. The marker rides the
+/// body into the cache key (deliberately not a non-shaping
+/// field: a cached answer from an over-ceiling provider
+/// must not serve a capped request) and the driver strips
+/// it before any upstream send. The client's
+/// `provider.max_price` is stripped from the canonical body
+/// here too: the router enforces the ceiling itself, and
+/// forwarding it would let an upstream apply its own
+/// (different) reading — other `provider` keys pass through
+/// untouched, and an emptied `provider` object is removed.
+/// Client-supplied `_vibe_max_price` fields are stripped at
+/// ingress with every other `_vibe_*` marker, so only this
+/// server-derived value can cap (or key) a request.
+/// Remove `provider.max_price` from a body (and an emptied
+/// `provider` object), leaving other `provider` keys
+/// untouched. The Anthropic/Responses surfaces strip it
+/// from the *original* body before translation: the
+/// Anthropic translator preserves unknown top-level fields
+/// as Anthropic-only features, so a leftover `provider`
+/// would refuse every non-Anthropic candidate.
+fn strip_provider_max_price(body: &mut Value) {
+    if let Some(provider) = body.get_mut("provider").and_then(Value::as_object_mut) {
+        provider.remove("max_price");
+    }
+    if body
+        .get("provider")
+        .and_then(Value::as_object)
+        .is_some_and(|provider| provider.is_empty())
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("provider");
+        }
+    }
+}
+
+fn inject_price_ceiling_marker(
+    body: &mut Value,
+    operator_ceiling: &vibe_router_core::PriceCeiling,
+    client_ceiling: &vibe_router_core::PriceCeiling,
+) {
+    strip_provider_max_price(body);
+    let effective = operator_ceiling.tightened(client_ceiling);
+    match (!effective.is_empty()).then(|| effective.canonical()) {
+        Some(marker) => body["_vibe_max_price"] = Value::String(marker),
+        None => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("_vibe_max_price");
+            }
+        }
+    }
+}
+
 /// Transparency headers for an affinity-active routed
 /// response (with the short `x-vr-` alias, like the other
 /// telemetry headers): what affinity did — `hit`, `promoted`,
@@ -1542,6 +1630,18 @@ pub async fn chat_completions(
     let mut body = body;
     vibe_router_translate::strip_canonical_extensions(&mut body);
 
+    // Price ceiling: parse the client's cap (body
+    // `provider.max_price` / `x-vibe-max-price` header) at
+    // ingress, before transforms; a malformed cap is a loud
+    // 400, never silently dropped. Injected as the internal
+    // marker beside the data-policy marker below, before
+    // the cache key, tightened against the operator floor
+    // of the router snapshot this request routes through.
+    let client_price_ceiling = match parse_client_price_ceiling(&headers, &body) {
+        Ok(ceiling) => ceiling,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
+
     // Caveman mode: resolve (header overrides `[caveman]`) and
     // inject BEFORE the cache key below, so the directive is part
     // of the cached request identity.
@@ -1639,6 +1739,11 @@ pub async fn chat_completions(
             Err(message) => return error_response(&RouterError::BadRequest(message)),
         };
     inject_data_policy_marker(&mut body, &data_policy_marker);
+    inject_price_ceiling_marker(
+        &mut body,
+        &router.policy().price_ceiling,
+        &client_price_ceiling,
+    );
     let bypass_cache = retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
@@ -2093,7 +2198,7 @@ pub async fn anthropic_messages(
     auth: AnthropicAuth,
     AnthropicPermit(permit): AnthropicPermit,
     headers: axum::http::HeaderMap,
-    AnthropicJson(body): AnthropicJson,
+    AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
     let started = Instant::now();
 
@@ -2132,6 +2237,18 @@ pub async fn anthropic_messages(
     if let Some(message) = validate_anthropic_shape(&body) {
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
     }
+    // Price ceiling from the original body (the translator
+    // drops `provider`) and/or the header; malformed is a
+    // loud 400 in the Anthropic envelope. Injected beside
+    // the data-policy marker below (pre-warms included: a
+    // pre-warm is a routed request under the same ceiling).
+    let client_price_ceiling = match parse_client_price_ceiling(&headers, &body) {
+        Ok(ceiling) => ceiling,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
+    strip_provider_max_price(&mut body);
 
     let caveman = match resolve_caveman(&state, &headers) {
         Ok(level) => level,
@@ -2306,6 +2423,11 @@ pub async fn anthropic_messages(
             }
         };
     inject_data_policy_marker(&mut routed_body, &data_policy_marker);
+    inject_price_ceiling_marker(
+        &mut routed_body,
+        &router.policy().price_ceiling,
+        &client_price_ceiling,
+    );
 
     // Requested stop strings, for reporting a matched
     // stop_sequence back to Anthropic clients.
@@ -2668,7 +2790,7 @@ pub async fn responses(
     auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     headers: axum::http::HeaderMap,
-    OpenAiJson(body): OpenAiJson,
+    OpenAiJson(mut body): OpenAiJson,
 ) -> Response {
     let started = Instant::now();
 
@@ -2702,6 +2824,15 @@ pub async fn responses(
             );
         }
     };
+    // Price ceiling from the original body (the translator
+    // drops `provider`) and/or the header; malformed is a
+    // loud 400. Injected beside the data-policy marker
+    // below, before the cache key.
+    let client_price_ceiling = match parse_client_price_ceiling(&headers, &body) {
+        Ok(ceiling) => ceiling,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
+    strip_provider_max_price(&mut body);
     if let Some((message, param)) = validate_responses_shape(&body) {
         return responses_error(&vibe_router_translate::ResponsesError {
             message,
@@ -2818,6 +2949,11 @@ pub async fn responses(
             Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
         };
     inject_data_policy_marker(&mut routed_body, &data_policy_marker);
+    inject_price_ceiling_marker(
+        &mut routed_body,
+        &router.policy().price_ceiling,
+        &client_price_ceiling,
+    );
 
     // Non-stream cache only: a Responses stream is not replayed
     // from the stream cache in v1 (the canonical recording is
@@ -3413,6 +3549,26 @@ async fn side_route(
             }
         };
     inject_data_policy_marker(&mut body, &data_policy_marker);
+    // Price ceiling applies to side endpoints too: the
+    // header always works; a JSON body's `provider.max_price`
+    // is honoured and stripped (multipart bodies carry no
+    // such field — the header is their spelling). Side
+    // models state prices through the same declarations as
+    // chat models; an unknown-price side candidate is
+    // ineligible under a ceiling, never silently billed.
+    let client_price_ceiling = match parse_client_price_ceiling(headers, &body) {
+        Ok(ceiling) => ceiling,
+        Err(message) => {
+            let mut resp = side_bad_request(message);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            return resp;
+        }
+    };
+    inject_price_ceiling_marker(
+        &mut body,
+        &router.policy().price_ceiling,
+        &client_price_ceiling,
+    );
     let effective_model = state.registry.resolve_alias(&requested_model);
     if effective_model != requested_model {
         body["model"] = Value::String(effective_model);
@@ -6162,6 +6318,16 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "providers_declared": data_policy_declared,
             "providers_unknown": data_policy_unknown,
         },
+        // Price ceiling (`strategy.max_price_*_per_mtok`):
+        // the operator floor in dollars per 1M tokens (null
+        // when no floor is set, null per unrestricted side).
+        // A per-request ceiling (`provider.max_price` body
+        // field or `x-vibe-max-price` header) can only
+        // tighten this; over-ceiling and unknown-price
+        // candidates are ineligible under it, known-free and
+        // subscription candidates always pass.
+        "price_ceiling": (!state.router().policy().price_ceiling.is_empty())
+            .then(|| state.router().policy().price_ceiling.to_json()),
         // Guardrails (`[guardrails]`): config state plus
         // cumulative counters since process start. Counts
         // and kinds only — a matched value is never reported.
@@ -9534,6 +9700,73 @@ mod panic_guard_tests {
         headers.append("x-vibe-data-policy", "private".parse().unwrap());
         let err = resolve_data_policy_marker(&floor, &headers).expect_err("unknown token");
         assert!(err.contains("`private`"), "{err}");
+    }
+
+    #[test]
+    fn price_ceiling_parse_merges_and_inject_strips_and_tightens() {
+        // Wave 40 batch B: header values merge (never weaken),
+        // body and header tighten together, malformed values
+        // are loud, and injection strips `provider.max_price`
+        // while the effective marker can only tighten the
+        // operator floor.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-vibe-max-price", "input=2".parse().unwrap());
+        headers.append("x-vibe-max-price", "output=6".parse().unwrap());
+        let body = json!({"provider": {"max_price": {"prompt": 1.5}, "order": ["a"]}});
+        let ceiling = parse_client_price_ceiling(&headers, &body).expect("both known");
+        assert_eq!(
+            ceiling.prompt_micros,
+            Some(1_500_000),
+            "body tightens header"
+        );
+        assert_eq!(ceiling.completion_micros, Some(6_000_000));
+
+        // Malformed in any source is a loud error.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-vibe-max-price", "input=1".parse().unwrap());
+        headers.append("x-vibe-max-price", "input=abc".parse().unwrap());
+        assert!(parse_client_price_ceiling(&headers, &json!({})).is_err());
+        assert!(parse_client_price_ceiling(
+            &axum::http::HeaderMap::new(),
+            &json!({"provider": {"max_price": {"prompt": -1}}})
+        )
+        .is_err());
+
+        // Injection: max_price stripped, other provider keys
+        // kept, marker is the tightened effective ceiling.
+        let operator = vibe_router_core::PriceCeiling {
+            prompt_micros: Some(2_000_000),
+            completion_micros: Some(8_000_000),
+        };
+        let mut body = json!({
+            "model": "auto",
+            "provider": {"max_price": {"prompt": 100}, "order": ["a"]},
+        });
+        let client = vibe_router_core::PriceCeiling {
+            prompt_micros: Some(100_000_000),
+            completion_micros: Some(4_000_000),
+        };
+        inject_price_ceiling_marker(&mut body, &operator, &client);
+        assert_eq!(body["provider"], json!({"order": ["a"]}));
+        assert_eq!(
+            body["_vibe_max_price"],
+            json!("input<=2000000;output<=4000000"),
+            "floor holds on input, client tightens output"
+        );
+        // Emptied provider object is removed; unrestricted
+        // removes the marker (incl. a forged one).
+        let mut body = json!({
+            "model": "auto",
+            "provider": {"max_price": {"prompt": 1}},
+            "_vibe_max_price": "input<=1",
+        });
+        inject_price_ceiling_marker(
+            &mut body,
+            &vibe_router_core::PriceCeiling::default(),
+            &vibe_router_core::PriceCeiling::default(),
+        );
+        assert!(body.get("provider").is_none(), "{body}");
+        assert!(body.get("_vibe_max_price").is_none(), "{body}");
     }
 
     /// Regression (wave 38 audit): the cache generation was

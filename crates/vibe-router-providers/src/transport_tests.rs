@@ -112,6 +112,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         require_tools: false,
         require_vision: false,
         data_policy_requirement: Default::default(),
+        price_ceiling: Default::default(),
         anthropic_beta: None,
         require_anthropic_format: false,
         prewarm: false,
@@ -2061,6 +2062,72 @@ async fn execute_revalidates_free_and_capability_against_current_generation() {
         .execute(req("mock", false, Duration::from_secs(5)))
         .await;
     assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert_eq!(mock.request_count(), 1);
+}
+
+#[tokio::test]
+async fn execute_revalidates_price_ceiling_against_current_generation() {
+    // Wave 40 batch B: candidate resolved under the ceiling
+    // in an earlier generation; the live provider now states
+    // an over-ceiling price. Execution must refuse locally
+    // without contacting upstream — failover must never
+    // silently escalate cost. Unknown price refuses too;
+    // subscription passes whatever the list price says.
+    let mock = MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 50_000_000,
+        completion: 50_000_000,
+    });
+    let upstream = HttpUpstream::new(registry_for(p));
+    let ceiling = vibe_router_core::PriceCeiling {
+        prompt_micros: Some(1_500_000),
+        completion_micros: Some(6_000_000),
+    };
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.price_ceiling = ceiling;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(
+            resp,
+            UpstreamResponse::Transport(ref e)
+                if e.kind == TransportErrorKind::NotContacted
+        ),
+        "now-expensive provider must refuse a capped execute: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 0, "upstream never contacted");
+
+    // Unknown price under a ceiling refuses the same way.
+    let p = provider("mock", &mock.url(), "");
+    let upstream = HttpUpstream::new(registry_for(p));
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.price_ceiling = ceiling;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(
+            resp,
+            UpstreamResponse::Transport(ref e)
+                if e.kind == TransportErrorKind::NotContacted
+        ),
+        "unknown-price provider must refuse a capped execute: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 0);
+
+    // Subscription is unmetered: serves under any ceiling.
+    let mut p = provider("mock", &mock.url(), "");
+    p.billing = Some(crate::ProviderBilling::Subscription);
+    p.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 99_000_000,
+        completion: 99_000_000,
+    });
+    let upstream = HttpUpstream::new(registry_for(p));
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.price_ceiling = ceiling;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
     assert_eq!(mock.request_count(), 1);
 }
 

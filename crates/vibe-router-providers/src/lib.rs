@@ -185,6 +185,14 @@ pub struct Registry {
     /// config on load. Per-request header tightening is the
     /// driver's gate, not generation's.
     data_policy_requirement: Arc<RwLock<vibe_router_core::DataPolicyRequirement>>,
+    /// Operator price-ceiling floor
+    /// (`strategy.max_price_*_per_mtok`, default empty):
+    /// generated auto chains exclude over-ceiling and
+    /// unknown-price members under it, like
+    /// `auto_free_only`. Read on every rebuild; set from
+    /// config on load. Per-request tightening is the
+    /// driver's gate, not generation's.
+    price_ceiling: Arc<RwLock<vibe_router_core::PriceCeiling>>,
     /// Latest measured serving stats per `provider/model`, fed by the
     /// server for auto-combo member ordering and combo latency
     /// ordering. Empty = no samples.
@@ -285,6 +293,7 @@ impl Registry {
             data_policy_requirement: Arc::new(RwLock::new(
                 vibe_router_core::DataPolicyRequirement::default(),
             )),
+            price_ceiling: Arc::new(RwLock::new(vibe_router_core::PriceCeiling::default())),
             measured: Arc::new(RwLock::new(HashMap::new())),
             measured_refreshed: Arc::new(RwLock::new(None)),
             logged_collisions: Arc::new(RwLock::new(HashSet::new())),
@@ -338,6 +347,7 @@ impl Registry {
             .store(cfg.server.auto_free_only, Ordering::Relaxed);
         *self.data_policy_requirement.write() =
             cfg.strategy.data_policy.clone().unwrap_or_default();
+        *self.price_ceiling.write() = cfg.strategy.price_ceiling();
         self.rebuild(file_providers, file_combos);
         // Loud warning when a requirement is set but no
         // registered provider can satisfy it: every request
@@ -356,6 +366,39 @@ impl Registry {
                 tracing::warn!(
                     requirement = %requirement.canonical(),
                     "data-policy requirement is set but zero registered providers                      declare a satisfying [providers.data_policy]; constrained                      requests will fail with 403 data_policy (unknown is ineligible)"
+                );
+            }
+        }
+        // Same loud warning for the operator price ceiling:
+        // set, but no declared model can serve under it
+        // (over-ceiling or unknown price everywhere, nothing
+        // known-free/subscription) — every request will 403
+        // `price_ceiling` until a price is declared or the
+        // ceiling raised. Passthrough models state no price,
+        // so they cannot satisfy it either.
+        let ceiling = *self.price_ceiling.read();
+        if !ceiling.is_empty() {
+            let eligible = self
+                .inner
+                .read()
+                .providers
+                .values()
+                .flat_map(|p| {
+                    let subscription = p.billing == Some(ProviderBilling::Subscription);
+                    p.models
+                        .iter()
+                        .map(move |m| (m.price_micros, m.effective_free(), subscription))
+                })
+                .filter(|(price, free, subscription)| {
+                    ceiling.check(*price, *free, *subscription).is_ok()
+                })
+                .count();
+            if eligible == 0 {
+                tracing::warn!(
+                    ceiling = %ceiling.canonical(),
+                    "operator price ceiling is set but zero declared models can \
+                     serve under it; requests will fail with 403 price_ceiling \
+                     (unknown price is ineligible)"
                 );
             }
         }
@@ -475,6 +518,7 @@ impl Registry {
                 &measured,
                 self.auto_free_only.load(Ordering::Relaxed),
                 &self.data_policy_requirement.read(),
+                &self.price_ceiling.read(),
             );
             (
                 combos.into_iter().map(|c| (c.name.clone(), c)).collect(),
@@ -1586,10 +1630,12 @@ impl ModelRegistry for Registry {
                     // model or passthrough alike; an absent
                     // provider (member kept for reload) is
                     // unknown.
-                    let provider_policy = m
+                    let provider = m
                         .split_once('/')
-                        .and_then(|(provider_id, _)| data.providers.get(provider_id))
-                        .and_then(|p| p.data_policy.clone());
+                        .and_then(|(provider_id, _)| data.providers.get(provider_id));
+                    let provider_policy = provider.and_then(|p| p.data_policy.clone());
+                    let subscription =
+                        provider.is_some_and(|p| p.billing == Some(ProviderBilling::Subscription));
                     let cand = Candidate::combo(&combo.name, m)
                         .with_index(i)
                         .with_data_policy(provider_policy);
@@ -1600,10 +1646,13 @@ impl ModelRegistry for Registry {
                                 spec.effective_supports_vision(),
                                 spec.effective_free(),
                             )
-                            .with_capabilities(spec.capabilities.clone()),
+                            .with_capabilities(spec.capabilities.clone())
+                            .with_price(spec.price_micros, subscription),
                         // Passthrough/undeclared member: metadata stays
-                        // unknown, never guessed from the id.
-                        None => cand,
+                        // unknown, never guessed from the id. The
+                        // subscription declaration still rides:
+                        // it is the provider's, not the model's.
+                        None => cand.with_price(None, subscription),
                     }
                 })
                 .collect();
@@ -1626,6 +1675,7 @@ impl ModelRegistry for Registry {
                     detail: format!("provider `{provider_id}` does not declare model `{model_id}`"),
                 });
             }
+            let subscription = p.billing == Some(ProviderBilling::Subscription);
             let cand = Candidate::direct(target).with_data_policy(p.data_policy.clone());
             let cand = match p.models.iter().find(|m| m.id == model_id) {
                 Some(spec) => cand
@@ -1634,8 +1684,9 @@ impl ModelRegistry for Registry {
                         spec.effective_supports_vision(),
                         spec.effective_free(),
                     )
-                    .with_capabilities(spec.capabilities.clone()),
-                None => cand,
+                    .with_capabilities(spec.capabilities.clone())
+                    .with_price(spec.price_micros, subscription),
+                None => cand.with_price(None, subscription),
             };
             return Ok(Resolution::Single(cand));
         }
@@ -1672,6 +1723,7 @@ impl ModelRegistry for Registry {
                     stated_samples: m.stated_latency.and_then(|s| s.samples),
                     capabilities: m.capabilities.clone(),
                     data_policy: p.data_policy.clone(),
+                    subscription: p.billing == Some(ProviderBilling::Subscription),
                 };
                 concrete.insert(info.id.clone(), info.clone());
                 out.push(info);
@@ -1747,6 +1799,11 @@ impl ModelRegistry for Registry {
                         .collect::<Vec<_>>(),
                 )
                 .map(Arc::new),
+                // Guarantee aggregation, like `free`: unmetered
+                // only when every member is subscription (an
+                // undeclared member is not).
+                subscription: !members.is_empty()
+                    && members.iter().all(|m| m.is_some_and(|i| i.subscription)),
                 capabilities: {
                     let mut iter = members.iter();
                     match iter.next() {
@@ -2564,6 +2621,75 @@ mod tests {
             Some(false),
             "combo guarantee: every member states no-train"
         );
+    }
+
+    #[test]
+    fn price_ceiling_filters_auto_and_rides_candidates() {
+        // Wave 40 batch B: the operator ceiling reaches
+        // generation through the registry (over-ceiling and
+        // unknown-price excluded from auto chains,
+        // subscription kept), and candidates carry stated
+        // price + subscription for the driver gate (direct
+        // and passthrough alike).
+        let mut cheap = provider("cheapco", vec!["deepseek-chat"], false);
+        cheap.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+            prompt: 1_000_000,
+            completion: 2_000_000,
+        });
+        let mut pricey = provider("priceyco", vec!["deepseek-chat"], false);
+        pricey.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+            prompt: 50_000_000,
+            completion: 50_000_000,
+        });
+        let unknown = provider("mystery", vec!["deepseek-chat"], false);
+        let mut sub = provider("subco", vec!["deepseek-chat"], false);
+        sub.billing = Some(ProviderBilling::Subscription);
+        sub.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+            prompt: 99_000_000,
+            completion: 99_000_000,
+        });
+        let mut c = cfg(vec![cheap, pricey, unknown, sub], vec![]);
+        c.strategy.max_price_input_per_mtok = Some(1.5);
+        c.strategy.max_price_output_per_mtok = Some(6.0);
+        let r = Registry::from_config(&c);
+        for name in vibe_router_core::AUTO_MODELS {
+            let combo = r.combo(name).unwrap_or_else(|| panic!("{name} generated"));
+            assert_eq!(combo.models.len(), 2, "{name}: {:?}", combo.models);
+            assert!(
+                combo
+                    .models
+                    .iter()
+                    .all(|m| !m.starts_with("priceyco/") && !m.starts_with("mystery/")),
+                "{name} carries only ceiling-eligible members: {:?}",
+                combo.models
+            );
+        }
+        // Direct resolution still resolves (the driver gate
+        // decides), carrying price and subscription.
+        match r.resolve("priceyco/deepseek-chat").unwrap() {
+            Resolution::Single(cand) => {
+                assert_eq!(cand.price_micros.map(|p| p.prompt), Some(50_000_000));
+                assert!(!cand.subscription);
+            }
+            other => panic!("direct resolves single, got {other:?}"),
+        }
+        match r.resolve("subco/deepseek-chat").unwrap() {
+            Resolution::Single(cand) => assert!(cand.subscription),
+            other => panic!("direct resolves single, got {other:?}"),
+        }
+        match r.resolve("mystery/deepseek-chat").unwrap() {
+            Resolution::Single(cand) => assert!(cand.price_micros.is_none()),
+            other => panic!("direct resolves single, got {other:?}"),
+        }
+        // list(): subscription verbatim on concrete entries.
+        let list = r.list();
+        let sub_entry = list.iter().find(|m| m.id == "subco/deepseek-chat").unwrap();
+        assert!(sub_entry.subscription);
+        let cheap_entry = list
+            .iter()
+            .find(|m| m.id == "cheapco/deepseek-chat")
+            .unwrap();
+        assert!(!cheap_entry.subscription);
     }
 
     #[test]

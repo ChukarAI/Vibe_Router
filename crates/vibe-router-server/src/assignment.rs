@@ -19,7 +19,11 @@
 //! count toward status/readiness, unconfigured picks rank
 //! eligible entries only, and a configured role with no
 //! eligible member is `unavailable` with readiness basis
-//! `data_policy_ineligible` — never `ready`.
+//! `data_policy_ineligible` — never `ready`. The operator
+//! price-ceiling floor (`strategy.max_price_*_per_mtok`)
+//! binds the same way, with basis
+//! `price_ceiling_ineligible` when it is the excluding
+//! floor.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,7 +34,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
-use vibe_router_core::{DataPolicy, DataPolicyRequirement, ModelInfo, ModelRegistry, QualityTier};
+use vibe_router_core::{
+    DataPolicy, DataPolicyRequirement, ModelInfo, ModelRegistry, PriceCeiling, QualityTier,
+    Resolution,
+};
 use vibe_router_health::{ReadinessEvidence, Usability};
 use vibe_router_storage::ModelUsageAggregate;
 
@@ -126,19 +133,39 @@ fn floor_members(
     model_str: &str,
     state: &AppState,
     floor: &DataPolicyRequirement,
+    ceiling: &PriceCeiling,
     policies: &HashMap<String, Option<Arc<DataPolicy>>>,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, bool) {
     let members = resolvable_members(model_str, state);
+    let mut policy_any = false;
     let eligible = members
         .iter()
         .filter(|m| {
             let target = state.registry.resolve_alias(m);
             let policy = policies.get(&target).and_then(|p| p.as_deref());
-            floor.check(policy).is_ok()
+            if floor.check(policy).is_err() {
+                return false;
+            }
+            policy_any = true;
+            // Price eligibility is member-level exactly like
+            // the driver's candidate partition: the resolved
+            // candidate carries the stated price / free state
+            // / subscription declaration the gate judges.
+            match state.registry.resolve(&target) {
+                Ok(Resolution::Single(cand)) => ceiling
+                    .check(cand.price_micros, cand.free, cand.subscription)
+                    .is_ok(),
+                // A member that resolves to a chain (stored
+                // data naming a combo) or no longer resolves
+                // states no single price: ineligible under a
+                // ceiling, eligible without one — the same
+                // unknown-is-not-cheap rule.
+                _ => ceiling.is_empty(),
+            }
         })
         .cloned()
         .collect();
-    (members, eligible)
+    (members, eligible, policy_any)
 }
 
 /// True when some resolvable member may serve under the
@@ -147,9 +174,10 @@ fn floor_eligible_model(
     model_str: &str,
     state: &AppState,
     floor: &DataPolicyRequirement,
+    ceiling: &PriceCeiling,
     policies: &HashMap<String, Option<Arc<DataPolicy>>>,
 ) -> bool {
-    !floor_members(model_str, state, floor, policies)
+    !floor_members(model_str, state, floor, ceiling, policies)
         .1
         .is_empty()
 }
@@ -170,9 +198,11 @@ pub fn get_model_status(
     model_str: &str,
     state: &AppState,
     floor: &DataPolicyRequirement,
+    ceiling: &PriceCeiling,
     policies: &HashMap<String, Option<Arc<DataPolicy>>>,
 ) -> String {
-    let (_members, eligible) = floor_members(model_str, state, floor, policies);
+    let (_members, eligible, _policy_any) =
+        floor_members(model_str, state, floor, ceiling, policies);
     let mut any_rate_limited = false;
     let mut any_cooling = false;
     for m in &eligible {
@@ -205,20 +235,28 @@ pub fn get_model_readiness(
     model_str: &str,
     state: &AppState,
     floor: &DataPolicyRequirement,
+    ceiling: &PriceCeiling,
     policies: &HashMap<String, Option<Arc<DataPolicy>>>,
 ) -> serde_json::Value {
-    let (members, eligible) = floor_members(model_str, state, floor, policies);
+    let (members, eligible, policy_any) = floor_members(model_str, state, floor, ceiling, policies);
     if members.is_empty() {
         return readiness_json("unavailable", None, None, None);
     }
     if eligible.is_empty() {
-        // Resolvable but every member is excluded by the
-        // operator data-policy floor: a distinct honest
-        // basis, so an orchestrator can tell "fix the
-        // declaration/floor" from "provider down". Evidence
-        // from ineligible members is not reported — that
-        // route will never serve under the floor.
-        return readiness_json("data_policy_ineligible", None, None, None);
+        // Resolvable but every member is excluded by an
+        // operator floor: a distinct honest basis naming the
+        // excluding floor, so an orchestrator can tell "fix
+        // the declaration/floor/ceiling" from "provider
+        // down". Evidence from ineligible members is not
+        // reported — that route will never serve under the
+        // floor. Data policy is judged first, like the
+        // driver gates.
+        let basis = if policy_any {
+            "price_ceiling_ineligible"
+        } else {
+            "data_policy_ineligible"
+        };
+        return readiness_json(basis, None, None, None);
     }
     let members = eligible;
     let evidence: Vec<ReadinessEvidence> =
@@ -362,6 +400,8 @@ pub async fn get_assignment(
     // against the same floor the driver partitions candidates
     // on, read from the live router generation.
     let floor = state.router().policy().data_policy_requirement.clone();
+    // Operator price-ceiling floor snapshot, same discipline.
+    let ceiling = state.router().policy().price_ceiling;
     let policies: HashMap<String, Option<Arc<DataPolicy>>> = models_list
         .iter()
         .map(|m| (m.id.clone(), m.data_policy.clone()))
@@ -371,16 +411,21 @@ pub async fn get_assignment(
     // so a combo whose guarantee states nothing is not
     // ranked — its eligible members rank as themselves).
     // No floor: rank the list as-is, no clone.
-    let eligible_infos: Vec<ModelInfo> = if floor.is_empty() {
+    let eligible_infos: Vec<ModelInfo> = if floor.is_empty() && ceiling.is_empty() {
         Vec::new()
     } else {
         models_list
             .iter()
-            .filter(|m| floor.check(m.data_policy.as_deref()).is_ok())
+            .filter(|m| {
+                floor.check(m.data_policy.as_deref()).is_ok()
+                    && ceiling
+                        .check(m.price_micros, m.free, m.subscription)
+                        .is_ok()
+            })
             .cloned()
             .collect()
     };
-    let ranked_infos: &[ModelInfo] = if floor.is_empty() {
+    let ranked_infos: &[ModelInfo] = if floor.is_empty() && ceiling.is_empty() {
         &models_list
     } else {
         &eligible_infos
@@ -440,7 +485,7 @@ pub async fn get_assignment(
         if let Some(cached) = status_snapshot.borrow().get(id) {
             return cached.clone();
         }
-        let status = get_model_status(id, &state, &floor, &policies);
+        let status = get_model_status(id, &state, &floor, &ceiling, &policies);
         status_snapshot
             .borrow_mut()
             .insert(id.to_string(), status.clone());
@@ -459,7 +504,7 @@ pub async fn get_assignment(
         if let Some(cached) = readiness_snapshot.borrow().get(model) {
             return cached.clone();
         }
-        let readiness = get_model_readiness(model, &state, &floor, &policies);
+        let readiness = get_model_readiness(model, &state, &floor, &ceiling, &policies);
         readiness_snapshot
             .borrow_mut()
             .insert(model.to_string(), readiness.clone());
@@ -475,7 +520,7 @@ pub async fn get_assignment(
     let pick_unconfigured = |role: Role, heuristic: String| -> String {
         ranked_pick(role, ranked_infos, &aggregates, &ready, &heuristic)
             .or_else(|| {
-                floor_eligible_model(&heuristic, &state, &floor, &policies)
+                floor_eligible_model(&heuristic, &state, &floor, &ceiling, &policies)
                     .then(|| heuristic.clone())
             })
             .or_else(|| {
@@ -1504,6 +1549,39 @@ mod tests {
         assert_eq!(v["roles"]["code"]["status"], "ready", "{v}");
         assert_eq!(v["roles"]["debug"]["status"], "ready", "{v}");
         assert_eq!(v["offline_fallback_recommended"], false, "{v}");
+    }
+
+    #[tokio::test]
+    async fn assignment_respects_operator_price_ceiling() {
+        // Wave 40 batch B: the operator price ceiling binds
+        // assignment like the data-policy floor — a configured
+        // role on an over-ceiling model is unavailable with
+        // basis `price_ceiling_ineligible`, never ready; a
+        // combo with an eligible member serves through it.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [strategy]\nmax_price_input_per_mtok = 1.5\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\n\
+             price_micros = { prompt = 50000000, completion = 50000000 }\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"weak\"\n\
+             price_micros = { prompt = 1000000, completion = 2000000 }\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"q/m\"\n\
+             [roles.debug]\nmodel = \"chain\"\n\
+             [roles.chat]\nmodel = \"p/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["model"], "p/m", "configured name kept");
+        assert_eq!(v["roles"]["boss"]["status"], "unavailable", "{v}");
+        let r = &v["roles"]["boss"]["readiness"];
+        assert_eq!(r["basis"], "price_ceiling_ineligible", "{r}");
+        assert_eq!(v["roles"]["code"]["status"], "ready", "{v}");
+        assert_eq!(v["roles"]["debug"]["status"], "ready", "{v}");
     }
 
     #[tokio::test]

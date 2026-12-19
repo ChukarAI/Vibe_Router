@@ -47,7 +47,10 @@ use vibe_router_core::{openai_choice_usable, Usage};
 /// data-policy requirement, and a cached answer produced by a
 /// provider ineligible under that requirement must never
 /// serve a constrained request — the requirement is part of
-/// the cached answer's identity. `stream_options` stays IN the key: `include_usage: false`
+/// the cached answer's identity. `_vibe_max_price` is likewise NOT
+/// excluded: it carries the effective price ceiling, and a
+/// cached answer produced by an over-ceiling provider must
+/// never serve a capped request. `stream_options` stays IN the key: `include_usage: false`
 /// vs `true` produce different streams, and absent vs explicit
 /// `true` merely miss against each other (the transport injects
 /// `true` when absent), which is acceptable.
@@ -2285,6 +2288,27 @@ mod tests {
         assert_ne!(
             compute_request_cache_key("m", "m", &constrained),
             compute_request_cache_key("m", "m", &other)
+        );
+    }
+
+    #[test]
+    fn price_ceiling_marker_is_a_cache_shaping_field() {
+        // Wave 40 batch B: the effective ceiling keys the
+        // entry, so an unconstrained cached answer (possibly
+        // from an over-ceiling provider) never replays for a
+        // capped request, and different caps key apart.
+        let base = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        let mut capped = base.clone();
+        capped["_vibe_max_price"] = serde_json::json!("input<=1500000;output<=6000000");
+        assert_ne!(
+            compute_request_cache_key("m", "m", &base),
+            compute_request_cache_key("m", "m", &capped)
+        );
+        let mut tighter = base.clone();
+        tighter["_vibe_max_price"] = serde_json::json!("input<=1000000;output<=6000000");
+        assert_ne!(
+            compute_request_cache_key("m", "m", &capped),
+            compute_request_cache_key("m", "m", &tighter)
         );
     }
 

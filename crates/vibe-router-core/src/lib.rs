@@ -22,6 +22,7 @@ pub mod format;
 pub mod identity;
 pub mod model;
 pub mod payload;
+pub mod price_ceiling;
 pub mod provider;
 pub mod registry;
 pub mod runtime;
@@ -47,6 +48,9 @@ pub use model::{
 pub use payload::{
     anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
     ollama_body_usable, openai_body_usable, openai_choice_usable,
+};
+pub use price_ceiling::{
+    dollars_to_micros, PriceCeiling, PriceCeilingExclusion, MAX_PRICE_CEILING_DOLLARS,
 };
 pub use provider::{
     parse_secret_reference, redact_url_for_log, Auth, HeaderScheme, KeyPool, KeySelectionStrategy,

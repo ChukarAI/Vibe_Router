@@ -532,6 +532,26 @@ impl RouterConfig {
                 .validate_config()
                 .map_err(ConfigError::invalid)?;
         }
+        // Operator price-ceiling floor shape
+        // (`strategy.max_price_*_per_mtok`): a negative,
+        // non-finite, or huge figure is a config error naming
+        // the field — never a silently ignored or clamped
+        // ceiling (TOML spells infinity `inf`, NaN `nan`).
+        for (field, value) in [
+            (
+                "strategy.max_price_input_per_mtok",
+                self.strategy.max_price_input_per_mtok,
+            ),
+            (
+                "strategy.max_price_output_per_mtok",
+                self.strategy.max_price_output_per_mtok,
+            ),
+        ] {
+            if let Some(dollars) = value {
+                vibe_router_core::dollars_to_micros(dollars)
+                    .map_err(|e| ConfigError::invalid(format!("{field} {e}")))?;
+            }
+        }
         // CORS allowlist: bare origins only, no wildcard, no
         // duplicates (after normalization, so `HTTPS://A.com/`
         // and `https://a.com` collide), bounded count. A bad
@@ -2620,6 +2640,47 @@ pub struct StrategyConfig {
     /// header can only tighten this floor, never loosen it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_policy: Option<vibe_router_core::DataPolicyRequirement>,
+    /// Operator price-ceiling floor, input side
+    /// (`strategy.max_price_input_per_mtok`, dollars per 1M
+    /// prompt tokens): no candidate whose stated input price
+    /// exceeds this may serve any request — primary, every
+    /// failover hop, auto combos, direct requests, side
+    /// endpoints, pre-warms. Unknown-price candidates are
+    /// ineligible while either side is set (unknown is not
+    /// cheap); known-free and operator-declared subscription
+    /// providers pass any ceiling. Absent (the default) = no
+    /// floor on this side, today's behaviour. A per-request
+    /// ceiling (`provider.max_price` body field or
+    /// `x-vibe-max-price` header) can only tighten this
+    /// floor, never loosen it. Negative / non-finite / huge
+    /// values are config errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_price_input_per_mtok: Option<f64>,
+    /// Operator price-ceiling floor, output side
+    /// (`strategy.max_price_output_per_mtok`, dollars per 1M
+    /// completion tokens). See
+    /// [`Self::max_price_input_per_mtok`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_price_output_per_mtok: Option<f64>,
+}
+
+impl StrategyConfig {
+    /// The operator price-ceiling floor as the routing core
+    /// judges it (micro-dollars per 1M tokens, floored from
+    /// the stated dollars). Empty when neither side is set.
+    /// Infallible after validation; an unvalidated value that
+    /// does not convert reads as no cap on that side rather
+    /// than panicking a reload path — validation is the loud
+    /// boundary, this is the total one.
+    pub fn price_ceiling(&self) -> vibe_router_core::PriceCeiling {
+        let side = |value: Option<f64>| {
+            value.and_then(|dollars| vibe_router_core::dollars_to_micros(dollars).ok())
+        };
+        vibe_router_core::PriceCeiling {
+            prompt_micros: side(self.max_price_input_per_mtok),
+            completion_micros: side(self.max_price_output_per_mtok),
+        }
+    }
 }
 
 /// `[strategy.affinity]` — cache-aware session affinity.
@@ -2733,6 +2794,8 @@ impl Default for StrategyConfig {
             max_blocked_wait_ms: default_max_blocked_wait_ms(),
             affinity: AffinityConfig::default(),
             data_policy: None,
+            max_price_input_per_mtok: None,
+            max_price_output_per_mtok: None,
         }
     }
 }
@@ -3402,6 +3465,37 @@ id = "gpt-plain:free"
         let toml = format!("[server]\nauto_free_only = true\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(cfg.server.auto_free_only);
+    }
+
+    #[test]
+    fn price_ceiling_floor_defaults_unset_parses_and_validates() {
+        // Wave 40 batch B: absent = no operator floor,
+        // today's behaviour.
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(cfg.strategy.price_ceiling().is_empty());
+        let toml = format!(
+            "[strategy]\nmax_price_input_per_mtok = 1.5\n\
+             max_price_output_per_mtok = 6\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        let ceiling = cfg.strategy.price_ceiling();
+        assert_eq!(ceiling.prompt_micros, Some(1_500_000));
+        assert_eq!(ceiling.completion_micros, Some(6_000_000));
+        // One side only, zero allowed (free-only floor).
+        let toml = format!("[strategy]\nmax_price_input_per_mtok = 0\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert_eq!(cfg.strategy.price_ceiling().prompt_micros, Some(0));
+        assert_eq!(cfg.strategy.price_ceiling().completion_micros, None);
+        // Negative / non-finite / huge are config errors
+        // naming the field, never a clamped ceiling.
+        for bad in ["-1", "inf", "nan", "1e30", "1000001"] {
+            let toml = format!("[strategy]\nmax_price_output_per_mtok = {bad}\n{MINIMAL_PROVIDER}");
+            let err = RouterConfig::parse_str(&toml).expect_err("bad ceiling rejected");
+            assert!(
+                err.to_string().contains("max_price_output_per_mtok"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
