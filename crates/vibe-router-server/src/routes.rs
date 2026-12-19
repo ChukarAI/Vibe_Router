@@ -1300,7 +1300,13 @@ fn parse_client_price_ceiling(
 /// would refuse every non-Anthropic candidate.
 fn strip_provider_max_price(body: &mut Value) {
     if let Some(provider) = body.get_mut("provider").and_then(Value::as_object_mut) {
-        provider.remove("max_price");
+        // Every supported `provider.*` routing key is enforced
+        // by the router itself (price ceiling, provider
+        // preference); none is forwarded for an upstream to
+        // reinterpret. Unsupported keys already 400ed at parse.
+        for key in ["max_price", "order", "only", "ignore", "allow_fallbacks"] {
+            provider.remove(key);
+        }
     }
     if body
         .get("provider")
@@ -1309,6 +1315,26 @@ fn strip_provider_max_price(body: &mut Value) {
     {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("provider");
+        }
+    }
+}
+
+/// Inject (or remove) the internal `_vibe_provider_pref`
+/// marker carrying the client's provider preference
+/// (canonical form; part of the cache key, stripped before
+/// any upstream send), and strip the client's `provider.*`
+/// routing keys from the canonical body.
+fn inject_provider_pref_marker(
+    body: &mut Value,
+    pref: &Option<vibe_router_core::ProviderPreference>,
+) {
+    strip_provider_max_price(body);
+    match pref {
+        Some(pref) => body["_vibe_provider_pref"] = Value::String(pref.canonical()),
+        None => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("_vibe_provider_pref");
+            }
         }
     }
 }
@@ -1642,6 +1668,10 @@ pub async fn chat_completions(
         Ok(ceiling) => ceiling,
         Err(message) => return error_response(&RouterError::BadRequest(message)),
     };
+    let provider_pref = match vibe_router_core::ProviderPreference::parse_body_field(&body) {
+        Ok(pref) => pref,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
 
     // Caveman mode: resolve (header overrides `[caveman]`) and
     // inject BEFORE the cache key below, so the directive is part
@@ -1745,6 +1775,7 @@ pub async fn chat_completions(
         &router.policy().price_ceiling,
         &client_price_ceiling,
     );
+    inject_provider_pref_marker(&mut body, &provider_pref);
     let bypass_cache = retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
@@ -2284,6 +2315,12 @@ pub async fn anthropic_messages(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
+    let provider_pref = match vibe_router_core::ProviderPreference::parse_body_field(&body) {
+        Ok(pref) => pref,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
     strip_provider_max_price(&mut body);
 
     let caveman = match resolve_caveman(&state, &headers) {
@@ -2464,6 +2501,7 @@ pub async fn anthropic_messages(
         &router.policy().price_ceiling,
         &client_price_ceiling,
     );
+    inject_provider_pref_marker(&mut routed_body, &provider_pref);
 
     // Requested stop strings, for reporting a matched
     // stop_sequence back to Anthropic clients.
@@ -3037,6 +3075,10 @@ pub async fn responses(
         Ok(ceiling) => ceiling,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
+    let provider_pref = match vibe_router_core::ProviderPreference::parse_body_field(&body) {
+        Ok(pref) => pref,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
     strip_provider_max_price(&mut body);
     if let Some((message, param)) = validate_responses_shape(&body) {
         return responses_error(&vibe_router_translate::ResponsesError {
@@ -3159,6 +3201,7 @@ pub async fn responses(
         &router.policy().price_ceiling,
         &client_price_ceiling,
     );
+    inject_provider_pref_marker(&mut routed_body, &provider_pref);
 
     // Non-stream cache only: a Responses stream is not replayed
     // from the stream cache in v1 (the canonical recording is
@@ -3792,11 +3835,20 @@ async fn side_route(
             return resp;
         }
     };
+    let provider_pref = match vibe_router_core::ProviderPreference::parse_body_field(&body) {
+        Ok(pref) => pref,
+        Err(message) => {
+            let mut resp = side_bad_request(message);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            return resp;
+        }
+    };
     inject_price_ceiling_marker(
         &mut body,
         &router.policy().price_ceiling,
         &client_price_ceiling,
     );
+    inject_provider_pref_marker(&mut body, &provider_pref);
     let effective_model = state.registry.resolve_alias(&requested_model);
     if effective_model != requested_model {
         body["model"] = Value::String(effective_model);
@@ -10657,8 +10709,10 @@ mod panic_guard_tests {
         )
         .is_err());
 
-        // Injection: max_price stripped, other provider keys
-        // kept, marker is the tightened effective ceiling.
+        // Injection: max_price and the preference keys the
+        // router enforces itself are stripped (wave 45: order
+        // rides the `_vibe_provider_pref` marker instead),
+        // marker is the tightened effective ceiling.
         let operator = vibe_router_core::PriceCeiling {
             prompt_micros: Some(2_000_000),
             completion_micros: Some(8_000_000),
@@ -10672,7 +10726,7 @@ mod panic_guard_tests {
             completion_micros: Some(4_000_000),
         };
         inject_price_ceiling_marker(&mut body, &operator, &client);
-        assert_eq!(body["provider"], json!({"order": ["a"]}));
+        assert!(body.get("provider").is_none(), "{body}");
         assert_eq!(
             body["_vibe_max_price"],
             json!("input<=2000000;output<=4000000"),

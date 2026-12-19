@@ -94,6 +94,7 @@ pub enum AttemptOutcomeCode {
     SkippedCapability,
     SkippedDataPolicy,
     SkippedPriceCeiling,
+    SkippedProviderPreference,
     Malformed,
     FormatMismatch,
     BudgetBlocked,
@@ -116,6 +117,7 @@ impl AttemptOutcomeCode {
             Self::SkippedCapability => "skipped_capability",
             Self::SkippedDataPolicy => "skipped_data_policy",
             Self::SkippedPriceCeiling => "skipped_price_ceiling",
+            Self::SkippedProviderPreference => "skipped_provider_preference",
             Self::Malformed => "malformed",
             Self::FormatMismatch => "format_mismatch",
             Self::BudgetBlocked => "budget_blocked",
@@ -141,7 +143,8 @@ impl AttemptOutcomeCode {
             | Self::DemotedContext
             | Self::SkippedBudget
             | Self::SkippedDataPolicy
-            | Self::SkippedPriceCeiling => 1,
+            | Self::SkippedPriceCeiling
+            | Self::SkippedProviderPreference => 1,
             Self::Malformed | Self::FormatMismatch => 2,
             Self::BlockedCooldown | Self::BlockedRateLimited | Self::BudgetBlocked => 3,
             Self::Failed | Self::ClientError | Self::ContextOverflow => 4,
@@ -1384,6 +1387,51 @@ where
             );
             pre_skipped.extend(skipped.iter().map(|c| (c.index, c.model.clone())));
             candidates = eligible;
+        }
+        // Provider-preference gate (wave 45 batch B): the
+        // OpenRouter `provider: {order, only, ignore,
+        // allow_fallbacks}` subset, carried in the internal
+        // `_vibe_provider_pref` marker (canonical form;
+        // stripped before any upstream send, part of the
+        // cache key). Applied AFTER the data-policy and
+        // price-ceiling hard gates: a preference can only
+        // narrow/reorder what those gates left eligible,
+        // never widen past them. Unknown `only`/`order`
+        // slugs and an empty remainder are loud 400s naming
+        // the problem, never a silent route elsewhere.
+        if let Some(pref) = body
+            .get("_vibe_provider_pref")
+            .and_then(|v| v.as_str())
+            .and_then(vibe_router_core::ProviderPreference::parse_canonical)
+        {
+            match pref.apply(candidates, |cand| {
+                cand.model.split('/').next().unwrap_or(&cand.model)
+            }) {
+                Ok((kept, skipped)) => {
+                    for cand in &skipped {
+                        explain_push!(explain_entry(
+                            cand,
+                            AttemptOutcomeCode::SkippedProviderPreference
+                        ));
+                    }
+                    if let Some(plan) = &mut affinity {
+                        if plan
+                            .prior
+                            .as_ref()
+                            .is_some_and(|pin| skipped.iter().any(|c| &c.model == pin))
+                        {
+                            plan.prior_blocked = true;
+                        }
+                    }
+                    pre_skipped.extend(skipped.iter().map(|c| (c.index, c.model.clone())));
+                    candidates = kept;
+                }
+                Err(detail) => {
+                    affinity_finalize!(None);
+                    affinity_refresh_blocked!(None);
+                    return Err(RouterError::BadRequest(detail));
+                }
+            }
         }
         // Side-endpoint capability gate (see `route_operation`):
         // keep only candidates whose declaration states the
@@ -2687,6 +2735,7 @@ where
             obj.remove("_vibe_affinity");
             obj.remove("_vibe_data_policy");
             obj.remove("_vibe_max_price");
+            obj.remove("_vibe_provider_pref");
             obj.remove("_vibe_anthropic_beta");
             obj.remove("_vibe_require_anthropic_format");
         }

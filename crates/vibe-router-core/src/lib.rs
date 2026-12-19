@@ -24,6 +24,7 @@ pub mod model;
 pub mod payload;
 pub mod price_ceiling;
 pub mod provider;
+pub mod provider_preference;
 pub mod registry;
 pub mod runtime;
 pub mod upstream;
@@ -57,6 +58,7 @@ pub use provider::{
     parse_secret_reference, redact_url_for_log, Auth, HeaderScheme, KeyPool, KeySelectionStrategy,
     Provider, ProviderKind, SecretRef, Transport,
 };
+pub use provider_preference::ProviderPreference;
 pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
 pub use runtime::{
     expand_portable_path, normalize_to_portable, setup_portable_temp, HardwareProfile,

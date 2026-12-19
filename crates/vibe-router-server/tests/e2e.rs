@@ -14243,6 +14243,87 @@ async fn usage_cost_streamed_responses_terminal_carries_recorded_cost_e2e() {
     assert!(text.contains("response.completed"), "{text}");
 }
 
+// ------------------------------------------------- provider preference (wave 45 batch B)
+
+#[tokio::test]
+async fn provider_preference_only_order_ignore_and_loud_errors_e2e() {
+    // Combo resilient = [bad/m, good/m]; distinct contents tell
+    // who served. Preference narrows/reorders, never widens.
+    let bad_body = OK_BODY.replace("hello", "from-bad");
+    let good_body = OK_BODY.replace("hello", "from-good");
+    let bad = MockUpstream::json(200, "OK", &bad_body).await;
+    let good = MockUpstream::json(200, "OK", &good_body).await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let c = client();
+    let ask = |provider: serde_json::Value| {
+        let c = c.clone();
+        let url = format!("{base}/v1/chat/completions");
+        async move {
+            let resp = c
+                .post(url)
+                .json(&serde_json::json!({
+                    "model": "resilient",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "provider": provider
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let v: serde_json::Value = resp.json().await.unwrap();
+            (status, v)
+        }
+    };
+
+    // only: bad never contacted.
+    let (status, v) = ask(serde_json::json!({"only": ["good"]})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(bad.request_count(), 0, "only excluded bad");
+
+    // order: good promoted ahead of bad.
+    let (status, v) = ask(serde_json::json!({"order": ["good", "bad"]})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(bad.request_count(), 0, "order tried good first");
+
+    // ignore: good excluded, bad serves.
+    let (status, v) = ask(serde_json::json!({"ignore": ["good"]})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+
+    // allow_fallbacks false with order: stays inside the list.
+    let (status, v) = ask(serde_json::json!({"order": ["bad"], "allow_fallbacks": false})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+
+    // Unknown only slug: loud 400 naming it, no silent route.
+    let (status, v) = ask(serde_json::json!({"only": ["nope"]})).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("nope"), "{v}");
+
+    // Unsupported provider key: loud 400, never silently dropped.
+    let (status, v) = ask(serde_json::json!({"sort": "price"})).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("provider.sort"), "{v}");
+
+    // Anthropic surface honours the same preference.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "provider": {"only": ["good"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v.to_string().contains("from-good"), "{v}");
+}
+
 // ------------------------------------------------- /v1/models filters (wave 41 batch B)
 
 #[tokio::test]
