@@ -3183,6 +3183,186 @@ async fn context_overflow_bounded_by_attempt_cap() {
 }
 
 #[tokio::test]
+async fn latency_and_affinity_do_not_repromote_context_demoted() {
+    // Wave 43 audit: latency ordering and affinity promotion
+    // respected the capability tier but not the context
+    // tier, so a fast / pinned stated-too-small candidate
+    // jumped back ahead of every fit, undoing the demotion.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 8u32);
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(10, 10));
+    stats.insert("b/y".to_string(), measured(900, 10));
+    stats.insert("c/z".to_string(), measured(100, 10));
+    let mut scripts = HashMap::new();
+    for m in ["x", "y", "z"] {
+        scripts.insert(m.to_string(), vec![Script::Json(200, ok_body(m))]);
+    }
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_contexts(contexts)
+            .with_measured(stats),
+    );
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        Policy {
+            combo_latency_ordering: true,
+            ..quick_policy()
+        },
+    );
+    let routed = r.route(chain_body()).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "c/z",
+        "fastest fit serves; context-demoted a/x stays last resort"
+    );
+
+    // Affinity: pin c/z is stated-too-small for this
+    // request; the fit a/x serves, the pin reports blocked
+    // and is kept for smaller requests.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("b/y".to_string(), 8u32);
+    contexts.insert("c/z".to_string(), 9u32);
+    let mut scripts = HashMap::new();
+    for m in ["x", "y", "z"] {
+        scripts.insert(m.to_string(), vec![Script::Json(200, ok_body(m))]);
+    }
+    let store = affinity_store_with(Some("c/z"));
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    )
+    .with_affinity_store(store.clone());
+    let mut explain = None;
+    let routed = r
+        .route_operation(affinity_body("chain"), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "fit tier serves before the pin");
+    assert_eq!(
+        explain.unwrap().affinity.unwrap().outcome,
+        AffinityOutcome::Blocked
+    );
+    assert_eq!(
+        store.lookup(&AFF_KEY, std::time::Instant::now()).as_deref(),
+        Some("c/z"),
+        "context-demoted pin is kept, not overwritten"
+    );
+}
+
+#[tokio::test]
+async fn context_estimate_counts_media_payload_by_allowance() {
+    // Wave 43 audit: a base64 image counted at bytes/3
+    // inflated the estimate past ordinary stated windows,
+    // demoting them behind unknown windows on vision
+    // requests. The payload counts a flat media allowance.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 8_000u32);
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {
+                "url": format!("data:image/png;base64,{}", "A".repeat(90_000))}},
+        ]}],
+    });
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.candidate.model, "a/x",
+        "stated 8k window fits the media allowance estimate"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn context_overflow_blocked_larger_before_still_tries_tail() {
+    // Wave 43 audit: a larger window blocked *ahead* of the
+    // overflowing candidate did not count as remaining, so
+    // the chain answered terminal 400 without the demoted
+    // tail's last-resort attempt the same chain would get
+    // with the blocked candidate behind.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("b/y", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["b/y".to_string(), "a/x".to_string(), "c/z".to_string()],
+    );
+    let mut contexts = HashMap::new();
+    contexts.insert("b/y".to_string(), 128_000u32);
+    contexts.insert("a/x".to_string(), 8_000u32);
+    contexts.insert("c/z".to_string(), 4_000u32);
+    let registry = Arc::new(MapRegistry::new(chains).with_contexts(contexts));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            400,
+            err_body("prompt is too long: 9000 tokens > 8000 maximum"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        health,
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    let routed = routed.unwrap();
+    assert_eq!(routed.candidate.model, "c/z");
+    assert_eq!(
+        outcomes(&e),
+        [
+            "blocked_cooldown",
+            "context_overflow",
+            "demoted_context",
+            "served"
+        ]
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn budget_gate_persisted_nonzero_rate_is_not_free() {
     // Wave 42 audit: stated-free + nonzero persisted rate
     // meter-bills, so over-budget it is skipped like paid.

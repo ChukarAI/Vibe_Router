@@ -1248,6 +1248,14 @@ where
         // incapable the original order stands).
         let needs_tools = operation == UpstreamOperation::Chat && request_needs_tools(&body);
         let has_image = operation == UpstreamOperation::Chat && request_has_image(&body);
+        // Whether each demotion actually split the chain (its
+        // safety valve did not keep the original list): only a
+        // real split creates a tier latency ordering and
+        // affinity promotion must stay inside (wave 43 audit —
+        // both respected the capability tier but re-promoted
+        // context-demoted candidates ahead of fits).
+        let mut capability_demoted_active = false;
+        let mut context_needed: Option<u64> = None;
         if needs_tools || has_image {
             let incapable = |c: &Candidate| {
                 (needs_tools && c.supports_tools == Some(false))
@@ -1264,6 +1272,7 @@ where
                 );
                 candidates = demoted;
             } else {
+                capability_demoted_active = !demoted.is_empty();
                 if !demoted.is_empty() {
                     tracing::info!(
                         model = %requested,
@@ -1306,6 +1315,7 @@ where
                     );
                     candidates = demoted;
                 } else {
+                    context_needed = Some(needed);
                     tracing::info!(
                         model = %requested,
                         needed,
@@ -1381,7 +1391,7 @@ where
         // candidates (≥5 success samples with a p50) first by ascending p50,
         // unmeasured candidates keep their relative order after them,
         // known-bad candidates last. Ordering never drops a candidate.
-        // It runs *within* capability tiers: ordering the whole
+        // It runs *within* demotion tiers: ordering the whole
         // list after the capability partition re-promoted a
         // stated-incapable candidate with a fast p50 ahead of
         // every capable one, undoing the demotion.
@@ -1393,70 +1403,81 @@ where
         // of known-free). Capability demotion and the budget
         // gate above still apply to them; only the latency
         // reorder does not.
+        //
+        // Demotion tier of a candidate, in the order the two
+        // partitions above produced: capable+fits, then
+        // incapable+fits, then capable+too-small, then
+        // incapable+too-small. A demotion whose safety valve
+        // kept the original list creates no tier. The chain
+        // is tier-monotonic here (stable partitions, budget
+        // gate only removes), and latency ordering / affinity
+        // promotion below must never move a candidate across
+        // a tier boundary — a fast or pinned stated-too-small
+        // candidate jumping ahead of every fit would undo
+        // the context demotion exactly as whole-list latency
+        // ordering once undid the capability demotion.
+        let tier_rank = |c: &Candidate| -> u8 {
+            let too_small = context_needed.is_some_and(|needed| {
+                c.context_length
+                    .is_some_and(|window| u64::from(window) < needed)
+            });
+            let incapable = capability_demoted_active
+                && ((needs_tools && c.supports_tools == Some(false))
+                    || (has_image && c.supports_vision == Some(false)));
+            u8::from(too_small) * 2 + u8::from(incapable)
+        };
         let latency_exempt = candidates
             .iter()
             .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
         if self.policy.combo_latency_ordering && is_chain && candidates.len() > 1 && !latency_exempt
         {
-            let incapable = |c: &Candidate| {
-                (needs_tools && c.supports_tools == Some(false))
-                    || (has_image && c.supports_vision == Some(false))
-            };
             let stats = |model: &str| self.registry.measured_stats(model);
-            if (needs_tools || has_image) && candidates.iter().any(&incapable) {
-                let (capable, demoted): (Vec<Candidate>, Vec<Candidate>) =
-                    candidates.into_iter().partition(|c| !incapable(c));
-                if capable.is_empty() {
-                    // Safety valve above kept the original list
-                    // (every candidate stated-incapable): one
-                    // tier, order it whole.
-                    candidates = order_by_measured_latency(demoted, stats);
-                } else {
-                    candidates = order_by_measured_latency(capable, stats)
-                        .into_iter()
-                        .chain(order_by_measured_latency(demoted, stats))
-                        .collect();
-                }
-            } else {
-                candidates = order_by_measured_latency(candidates, stats);
+            let mut tiers: [Vec<Candidate>; 4] = Default::default();
+            for cand in candidates {
+                tiers[usize::from(tier_rank(&cand))].push(cand);
             }
+            candidates = tiers
+                .into_iter()
+                .flat_map(|tier| order_by_measured_latency(tier, stats))
+                .collect();
         }
 
         // Affinity promotion: move the pinned candidate to
-        // the front of its capability tier. After the budget
+        // the front of its demotion tier. After the budget
         // gate (a budget-skipped pin is already gone and
         // merely blocked) and after latency ordering (a warm
         // prompt cache beats a faster cold prefill — latency
         // ordering still decides the order *behind* the pin),
         // before the judge-retry rotation (which disables
         // affinity entirely, so the two never compose). A pin
-        // demoted by the capability filter promotes only
-        // within the demoted tier: affinity never puts a
-        // stated-incapable candidate ahead of a capable one.
+        // demoted by the capability or context filter
+        // promotes only within its demoted tier: affinity
+        // never puts a stated-incapable candidate ahead of a
+        // capable one, nor a stated-too-small pin ahead of a
+        // candidate whose window fits this request — the
+        // pin is merely blocked for this oversized request
+        // and kept for the smaller ones that follow.
         // A direct single-candidate request records the pin
         // without reordering anything.
         if let Some(plan) = &mut affinity {
             if let Some(pin) = &plan.prior {
                 if let Some(pos) = candidates.iter().position(|c| &c.model == pin) {
-                    let incapable = |c: &Candidate| {
-                        (needs_tools && c.supports_tools == Some(false))
-                            || (has_image && c.supports_vision == Some(false))
-                    };
-                    // Tiers are contiguous here: the capability
-                    // partition (and latency ordering within
-                    // tiers) keeps capable before demoted, and
-                    // the budget gate only removes. A first
-                    // demoted index of 0 means every candidate
-                    // is stated-incapable (the safety valve kept
-                    // the original list): one tier, no block.
-                    let (tier_start, tier_end) = match candidates.iter().position(&incapable) {
-                        Some(first_demoted) if first_demoted > 0 && pos >= first_demoted => {
-                            plan.prior_blocked = true;
-                            (first_demoted, candidates.len())
-                        }
-                        Some(first_demoted) if first_demoted > 0 => (0, first_demoted),
-                        _ => (0, candidates.len()),
-                    };
+                    // Tiers are contiguous here (see
+                    // `tier_rank`): the pin's tier is the
+                    // same-rank segment around it. A demoted
+                    // pin (rank > 0) is merely blocked.
+                    let pin_rank = tier_rank(&candidates[pos]);
+                    if pin_rank > 0 {
+                        plan.prior_blocked = true;
+                    }
+                    let tier_start = candidates
+                        .iter()
+                        .position(|c| tier_rank(c) == pin_rank)
+                        .unwrap_or(pos);
+                    let tier_end = candidates
+                        .iter()
+                        .rposition(|c| tier_rank(c) == pin_rank)
+                        .map_or(pos + 1, |last| last + 1);
                     if pos > tier_start {
                         let pinned = candidates.remove(pos);
                         candidates.insert(tier_start, pinned);
@@ -1478,8 +1499,9 @@ where
                     // that identity is the client's own, and
                     // its cache warmth is not ours to trade.
                     // The neighbour must be in the same
-                    // capability tier (spill never promotes a
-                    // stated-incapable candidate), from a
+                    // demotion tier (spill never promotes a
+                    // stated-incapable or stated-too-small
+                    // candidate), from a
                     // different provider (same-provider spill
                     // does not relieve the herd), in the same
                     // stated free class (spill never spends
@@ -1513,6 +1535,7 @@ where
                                 >= u64::from(alt_in_flight) * PREFIX_SPILL_ALT_MULTIPLIER
                                     + PREFIX_SPILL_ALT_MARGIN;
                         if different_provider
+                            && tier_rank(alt) == pin_rank
                             && pinned.free == alt.free
                             && herding
                             && self.health.peek(pinned).is_ready()
@@ -1868,12 +1891,23 @@ where
                         } else {
                             overflow_floor
                         };
+                        // A larger window blocked earlier in
+                        // the walk (cooldown / rate limit)
+                        // counts too: whether it stood ahead
+                        // of or behind the overflowing
+                        // candidate must not decide if the
+                        // demoted tail gets its last-resort
+                        // attempt (wave 43 audit).
                         let larger_remains = f.context_overflow
-                            && candidates[pos + 1..].iter().any(|c| {
+                            && (candidates[pos + 1..].iter().any(|c| {
                                 !attempted.contains(&c.model)
                                     && !seen_this_pass.contains(&c.model)
                                     && c.context_length.is_none_or(|w| w > overflow_floor_now)
-                            });
+                            }) || candidates.iter().any(|c| {
+                                !attempted.contains(&c.model)
+                                    && blocked_ever.contains(&c.model)
+                                    && c.context_length.is_none_or(|w| w > overflow_floor_now)
+                            }));
                         if matches!(f.err, RouterError::Upstream { .. }) && !larger_remains {
                             explain_push!(*f.explanation);
                             // Parity with the success path (wave 33
@@ -2003,13 +2037,25 @@ where
                                     pre_skipped.push((rest.index, rest.model.clone()));
                                 }
                             }
+                            // Capability tier stays primary:
+                            // a larger window that is stated
+                            // incapable of this request (tools
+                            // / vision) must not jump ahead of
+                            // a capable candidate on window
+                            // size alone.
                             candidates[pos + 1..].sort_by_key(|c| {
+                                let incapable = (needs_tools && c.supports_tools == Some(false))
+                                    || (has_image && c.supports_vision == Some(false));
                                 let rank = match c.context_length {
                                     Some(w) if w > floor => 0u8,
                                     None => 1,
                                     Some(_) => 2,
                                 };
-                                (rank, std::cmp::Reverse(c.context_length.unwrap_or(0)))
+                                (
+                                    incapable,
+                                    rank,
+                                    std::cmp::Reverse(c.context_length.unwrap_or(0)),
+                                )
                             });
                             tracing::info!(
                                 candidate = %cand,
@@ -3016,14 +3062,82 @@ where
 /// the client's stated output reserve (`max_tokens` /
 /// `max_completion_tokens`, whichever is present). An
 /// estimate, never a count: it only demotes, never drops.
+///
+/// Base64 media payloads are the exception (wave 43 audit):
+/// a 1 MB image is not ~333k tokens — providers bill media
+/// by tile/page, orders of magnitude below its byte size —
+/// so counting payload bytes demoted every stated window
+/// under the inflated estimate behind unknown windows on
+/// ordinary vision requests. Each base64 payload (a
+/// `;base64` data URI anywhere, or raw base64 under a
+/// `data` key whose sibling `type` states `base64` /
+/// `input_audio`) counts a flat media allowance instead.
+/// Plain-text data URIs count in full: they are text.
 fn estimated_request_tokens(body: &serde_json::Value) -> u64 {
-    let bytes = serde_json::to_string(body).map_or(0, |s| s.len()) as u64;
+    /// Flat per-payload media allowance in tokens: generous
+    /// for an image's tile billing, still far below the
+    /// byte count of any real payload. Under-counting only
+    /// risks an overflow attempt the retry then handles;
+    /// over-counting demotes windows that would have fit.
+    const MEDIA_ALLOWANCE_TOKENS: u64 = 4096;
+    fn is_base64_data_uri(text: &str) -> bool {
+        let Some(rest) = text.get(5..) else {
+            return false;
+        };
+        if !text[..5].eq_ignore_ascii_case("data:") {
+            return false;
+        }
+        let Some((meta, _payload)) = rest.split_once(',') else {
+            return false;
+        };
+        meta.rsplit(';')
+            .next()
+            .is_some_and(|last| last.eq_ignore_ascii_case("base64"))
+    }
+    fn estimated_bytes(value: &serde_json::Value) -> u64 {
+        match value {
+            serde_json::Value::String(text) => {
+                if is_base64_data_uri(text) {
+                    MEDIA_ALLOWANCE_TOKENS * 3
+                } else {
+                    // +2 for the serialized quotes.
+                    text.len() as u64 + 2
+                }
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().map(estimated_bytes).sum::<u64>() + items.len() as u64 + 2
+            }
+            serde_json::Value::Object(map) => {
+                let raw_base64_data = matches!(
+                    map.get("type").and_then(serde_json::Value::as_str),
+                    Some("base64" | "input_audio")
+                );
+                map.iter()
+                    .map(|(key, val)| {
+                        let val_bytes = if raw_base64_data
+                            && key == "data"
+                            && val.as_str().is_some_and(|s| s.len() > 1024)
+                        {
+                            MEDIA_ALLOWANCE_TOKENS * 3
+                        } else {
+                            estimated_bytes(val)
+                        };
+                        key.len() as u64 + val_bytes + 4
+                    })
+                    .sum::<u64>()
+                    + 2
+            }
+            serde_json::Value::Number(n) => n.to_string().len() as u64,
+            serde_json::Value::Bool(_) => 5,
+            serde_json::Value::Null => 4,
+        }
+    }
     let reserve = ["max_completion_tokens", "max_tokens"]
         .iter()
         .filter_map(|key| body.get(key).and_then(serde_json::Value::as_u64))
         .max()
         .unwrap_or(0);
-    bytes / 3 + reserve
+    estimated_bytes(body) / 3 + reserve
 }
 
 fn request_needs_tools(body: &serde_json::Value) -> bool {

@@ -6,6 +6,21 @@ such change is called out below.
 
 ## Unreleased
 
+- **Audit fixes** (wave 43 batch B). Latency ordering and
+  affinity promotion now stay inside the context-demotion
+  tier as they already did the capability tier: a fast or
+  pinned stated-too-small candidate no longer jumps ahead
+  of every candidate whose window fits (a context-demoted
+  pin reports blocked and is kept for smaller requests).
+  The context estimate counts base64 media payloads by a
+  flat allowance instead of bytes/3, so an ordinary vision
+  request no longer demotes stated windows behind unknown
+  ones. Overflow retry: a larger window blocked ahead of
+  the overflowing candidate counts as remaining (the
+  demoted tail keeps its last-resort attempt either way),
+  and the tail reorder keeps the capability tier primary
+  over window size.
+
 - **Context-overflow retry to a larger window** (wave 43
   batch A). An upstream 400/413 whose wording clearly names
   a context-window overflow (`context_length_exceeded`,
