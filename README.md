@@ -669,6 +669,83 @@ logged, headed, counted by value, or shown.
 
 ---
 
+## Prometheus Metrics
+
+`GET /api/metrics` serves Prometheus text exposition
+(`text/plain; version=0.0.4`) for scraping. It lives inside the
+admin surface on purpose — there is no top-level `/metrics` — so
+it inherits admin auth (`server.admin_keys`, falling back to the
+inference keys when no admin keys are set) and the loopback
+host guard, exactly like `GET /api/status`.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: vibe-router
+    metrics_path: /api/metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/vibe-router-admin-key
+    static_configs:
+      - targets: ["localhost:20128"]
+```
+
+> **Open-mode warning:** with no keys configured, `/api/metrics`
+> is as open as the rest of `/api/*` — anyone who can reach the
+> port can read provider/model inventory and traffic totals (the
+> loopback host guard still applies on loopback binds). Set
+> `server.admin_keys` (or at least `server.api_keys`) before
+> exposing the port beyond a trusted network.
+
+What is exported:
+
+- **Process counters** (reset on restart): auth failures by
+  surface (`inference` / `anthropic` / `readonly` / `admin`; the
+  sum is `auth.failed_total` on `/api/status`), prompt-cache
+  lookups hit/miss plus stream hits counted separately and
+  evictions, concurrency/connection gate rejections, RTK saved
+  bytes, guardrails counters and matches by kind, and deferred
+  usage records dropped at their bound.
+- **Recorded counters** (`vibe_router_recorded_*`, persisted):
+  requests by outcome (`succeeded` 2xx / `failed` 400+ except
+  499 / `other`), prompt/completion/cache-read/cache-creation
+  tokens as separate series, estimated-usage rows, streamed
+  requests, failovers, priced cost in micro-dollars, and
+  unpriced rows (whose cost is unknown, not zero — so the cost
+  series is a floor while unpriced rows exist). These read the
+  usage store (raw rows plus the retention rollup) over all
+  retained history, through the same TTL-cached read as the
+  dashboard costs view, so a scrape can lag the newest rows by
+  that TTL. They count *recorded* rows: dropped deferred
+  records and crashes can lose rows. If the store cannot answer,
+  the scrape still succeeds with process metrics and gauges,
+  `vibe_router_usage_metrics_available` reads `0`, and the
+  `recorded_*` families are omitted — never rendered as zeros.
+- **Gauges:** build info and process start time, registered
+  model/provider counts, cache entries/memory/limit,
+  gate in-flight/limit plus the inference byte budget, the
+  daily budget (cap only when configured; spent/remaining
+  omitted while the same-day total is unknown), per-model
+  health state sets, and per-provider circuit state and
+  healthy/cooling key counts.
+
+Label discipline: labels are fixed vocabularies (surface, gate,
+outcome, state, …), the build version, and registered identity
+only — concrete `provider/model` ids and provider ids. Roles,
+base URLs, keys, proxies, and error text never appear, and
+client-minted passthrough model names are intersected out of
+the per-model series (combos and aliases too), so scrape
+cardinality is bounded by your registry, not by your clients.
+
+Counter lifetimes in one line: process counters count since
+this process started (`vibe_router_process_start_time_seconds`
+says when); `recorded_*` counters count since the usage store
+began retaining history and survive restarts. Prometheus
+`rate()` handles the process-counter resets; do not sum the two
+kinds together.
+
+---
+
 ## Local Discovery & Remote Catalog
 
 Both discovery features are configured under `[server]` and are

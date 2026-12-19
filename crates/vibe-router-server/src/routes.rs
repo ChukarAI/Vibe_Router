@@ -7699,6 +7699,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         .route("/assignment", get(get_assignment))
         .route("/status", get(api_status))
+        .route("/metrics", get(crate::metrics::api_metrics))
         .route("/connect", get(api_connect))
         .route("/providers", get(api_providers).post(api_provider_create))
         .route("/providers/:id", delete(api_provider_delete))
@@ -8249,6 +8250,43 @@ mod storage_error_tests {
             .expect("tracked model");
         assert_eq!(entry["provider"], "p", "{entry}");
         assert_eq!(entry["measured"], Value::Null, "{entry}");
+    }
+
+    /// A storage failure degrades `/api/metrics` instead of
+    /// erroring it: process metrics still render, availability
+    /// reads 0, the `recorded_*` families are omitted (unknown,
+    /// never zero traffic), and the storage error text — which
+    /// can carry store paths — never reaches the scrape body.
+    #[tokio::test]
+    async fn metrics_degrades_on_storage_error() {
+        let state = failing_state().await;
+        state.note_failed_auth("admin");
+        let resp = crate::metrics::api_metrics(State(state)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "metrics stays up");
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "text/plain; version=0.0.4"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            body.contains("vibe_router_usage_metrics_available 0"),
+            "{body}"
+        );
+        assert!(
+            body.contains("vibe_router_auth_failures_total{surface=\"admin\"} 1"),
+            "process counters still render: {body}"
+        );
+        assert!(
+            !body.contains("vibe_router_recorded_"),
+            "recorded families omitted, not zeroed: {body}"
+        );
+        assert!(
+            !body.contains("stub storage down"),
+            "storage error text leaked: {body}"
+        );
     }
 
     /// A failed usage record has no known cost: `None`, never $0.

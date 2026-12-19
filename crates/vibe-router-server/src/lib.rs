@@ -45,6 +45,7 @@
 pub mod assignment;
 pub mod error;
 pub mod guard;
+pub mod metrics;
 pub mod routes;
 pub mod sse;
 pub mod state;

@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Prometheus metrics** (wave 32 batch A): `GET /api/metrics`
+  serves hand-rolled Prometheus text exposition
+  (`text/plain; version=0.0.4`, zero new dependencies) from
+  inside the admin router — admin auth and the host guard
+  apply, and there is no top-level `/metrics`. Process counters
+  (auth failures now split by inference/anthropic/readonly/
+  admin surface, cache lookups with stream hits separate and
+  evictions, gate rejections, RTK saved bytes, guardrails,
+  deferred-record drops) count since process start;
+  `vibe_router_recorded_*` counters read persisted usage
+  through the TTL-cached costs path (requests by outcome,
+  tokens as separate series, estimated/streamed/failovers,
+  priced cost micros plus unpriced rows) with the
+  recorded-rows caveat in HELP. Gauges cover build/start,
+  registry, cache, gates with byte budget, daily budget
+  (omitted when unconfigured/unknown), per-model health
+  (registry-intersected concrete models only), and
+  per-provider circuit/keys. Labels never carry role,
+  base_url, keys, proxy, or error text. A storage failure
+  degrades to process metrics plus
+  `vibe_router_usage_metrics_available 0` with the recorded
+  families omitted. README documents the scrape config, the
+  open-mode warning, and counter lifetimes.
+
 - **Stranger-friction fixes** (wave 31 batch B): an upstream
   404 (JSON model-not-found or non-JSON error page) is now a
   candidate fault that fails over and cools, instead of

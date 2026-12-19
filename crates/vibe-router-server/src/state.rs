@@ -184,13 +184,14 @@ pub struct AppState {
     deferred_records: Arc<tokio::sync::Semaphore>,
     /// Deferred records dropped because the bound above was full.
     deferred_records_dropped: AtomicU64,
-    /// Authentication failures (401s) across every surface —
-    /// inference, Anthropic, readonly, admin — since process
-    /// start, surfaced on `GET /api/status` as
-    /// `auth.failed_total`. Without it, credential probing
-    /// against any surface was completely silent: no counter,
-    /// no log line. Counting only; no lockout or delay.
-    failed_auth: AtomicU64,
+    /// Authentication failures (401s) since process start, one
+    /// atomic per surface — inference, Anthropic, readonly,
+    /// admin — so `GET /api/metrics` can say which surface is
+    /// being probed while `GET /api/status` keeps reporting the
+    /// summed `auth.failed_total`. Without it, credential
+    /// probing against any surface was completely silent: no
+    /// counter, no log line. Counting only; no lockout or delay.
+    failed_auth: FailedAuthAtomics,
     /// Serializes admin mutations (provider/combo/alias/proxy
     /// create/delete) across validate + persist + publish, so
     /// concurrent mutations cannot lose updates: an alias cycle
@@ -469,9 +470,9 @@ impl ConcurrencyGate {
     }
 
     /// `(byte_limit_units, held_weight_units)`, or `None` for
-    /// a count-only gate. Test observability only; the byte
-    /// dimension is not part of the status wire shape.
-    #[cfg(test)]
+    /// a count-only gate. Surfaced on `GET /api/metrics`; the
+    /// byte dimension is deliberately not part of the
+    /// `GET /api/status` wire shape.
     pub(crate) fn byte_snapshot(&self) -> Option<(usize, usize)> {
         let inner = self.inner.lock();
         inner
@@ -1255,6 +1256,54 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Authentication-failure counters, one atomic per surface.
+/// The surface names are the fixed vocabulary every caller
+/// passes to [`AppState::note_failed_auth`]; an unknown name is
+/// a programming error (counted nowhere, debug-asserted) rather
+/// than a fifth bucket a typo could silently mint.
+#[derive(Default)]
+struct FailedAuthAtomics {
+    inference: AtomicU64,
+    anthropic: AtomicU64,
+    readonly: AtomicU64,
+    admin: AtomicU64,
+}
+
+impl FailedAuthAtomics {
+    /// Count one failure on `surface`; returns the new
+    /// all-surface total for the throttled warning.
+    fn record(&self, surface: &str) -> u64 {
+        let counter = match surface {
+            "inference" => &self.inference,
+            "anthropic" => &self.anthropic,
+            "readonly" => &self.readonly,
+            "admin" => &self.admin,
+            other => {
+                debug_assert!(false, "unknown failed-auth surface: {other}");
+                return self.total();
+            }
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.total()
+    }
+
+    fn total(&self) -> u64 {
+        self.surface_counts()
+            .iter()
+            .fold(0u64, |acc, (_, count)| acc.saturating_add(*count))
+    }
+
+    fn surface_counts(&self) -> [(&'static str, u64); 4] {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        [
+            ("inference", load(&self.inference)),
+            ("anthropic", load(&self.anthropic)),
+            ("readonly", load(&self.readonly)),
+            ("admin", load(&self.admin)),
+        ]
+    }
+}
+
 /// Cumulative guardrails counters since process start, as
 /// reported on `GET /api/status`. Counts and kinds only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1456,7 +1505,7 @@ impl AppState {
             ),
             deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
             deferred_records_dropped: AtomicU64::new(0),
-            failed_auth: AtomicU64::new(0),
+            failed_auth: FailedAuthAtomics::default(),
             admin_mutations: tokio::sync::Mutex::new(()),
             started_at_unix: now_unix_secs().max(0) as u64,
             aggregates_cache: tokio::sync::Mutex::new(None),
@@ -1873,7 +1922,8 @@ impl AppState {
         self.deferred_records.clone()
     }
 
-    #[cfg(test)]
+    /// Deferred usage records dropped at the bound since
+    /// process start, for `GET /api/metrics`.
     pub(crate) fn deferred_records_dropped_total(&self) -> u64 {
         self.deferred_records_dropped.load(Ordering::Relaxed)
     }
@@ -1886,7 +1936,7 @@ impl AppState {
     /// received here, let alone logged. Visibility only: no
     /// lockout, no delay.
     pub fn note_failed_auth(&self, surface: &'static str) {
-        let total = self.failed_auth.fetch_add(1, Ordering::Relaxed) + 1;
+        let total = self.failed_auth.record(surface);
         if total == 1 || total % 100 == 0 {
             tracing::warn!(
                 surface,
@@ -1897,10 +1947,19 @@ impl AppState {
         }
     }
 
-    /// Authentication failures since process start, for
-    /// `GET /api/status` (`auth.failed_total`).
+    /// Authentication failures since process start across every
+    /// surface, for `GET /api/status` (`auth.failed_total`).
+    /// Derived as the sum of the per-surface atomics, so the
+    /// total and the `GET /api/metrics` surface split can never
+    /// disagree.
     pub fn failed_auth_total(&self) -> u64 {
-        self.failed_auth.load(Ordering::Relaxed)
+        self.failed_auth.total()
+    }
+
+    /// Authentication failures since process start per surface,
+    /// in fixed order, for `GET /api/metrics`.
+    pub(crate) fn failed_auth_surface_counts(&self) -> [(&'static str, u64); 4] {
+        self.failed_auth.surface_counts()
     }
 
     /// Offer measured aggregates to the registry for auto-combo

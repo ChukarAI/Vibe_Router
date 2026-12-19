@@ -10028,3 +10028,434 @@ async fn transcription_text_format_passes_through_as_text() {
     assert_eq!(resp.headers()["content-type"], "text/plain");
     assert_eq!(resp.text().await.unwrap(), "hello text");
 }
+
+// ---------------------------------------------------------------- metrics
+
+/// Value of the sample line starting with `prefix` (exact name +
+/// label set), e.g. `vibe_router_auth_failures_total{surface="admin"}`.
+fn metric_value(body: &str, prefix: &str) -> u64 {
+    body.lines()
+        .find_map(|line| {
+            line.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or_else(|| panic!("metric {prefix} missing from scrape:\n{body}"))
+}
+
+async fn scrape(base: &str, key: Option<&str>) -> (u16, Option<String>, String) {
+    let mut req = client().get(format!("{base}/api/metrics"));
+    if let Some(key) = key {
+        req = req.header("authorization", format!("Bearer {key}"));
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    (status, content_type, resp.text().await.unwrap())
+}
+
+/// `/api/metrics` sits inside the nested admin router: open mode
+/// serves it (and the host guard still applies), inference-only
+/// keys unlock it via the admin fallback, and with distinct admin
+/// keys the inference key is refused. There is no top-level
+/// `/metrics`.
+#[tokio::test]
+async fn metrics_auth_matrix_open_inference_only_distinct_admin() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+
+    // Open mode: no keys anywhere.
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let (status, content_type, body) = scrape(&base, None).await;
+    assert_eq!(status, 200, "open scrape: {body}");
+    assert_eq!(
+        content_type.as_deref(),
+        Some("text/plain; version=0.0.4"),
+        "prometheus content type"
+    );
+    assert!(body.contains("# TYPE vibe_router_auth_failures_total counter"));
+    assert_eq!(
+        metric_value(&body, "vibe_router_usage_metrics_available"),
+        1
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_build_info{version=\"0.1.0\"}"),
+        1
+    );
+    // No top-level scrape endpoint.
+    let resp = client()
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "top-level /metrics must not exist");
+    // Host guard: a rebound hostname is refused on the open surface.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = base.strip_prefix("http://").unwrap();
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(
+            b"GET /api/metrics HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw = String::new();
+        sock.read_to_string(&mut raw).await.unwrap();
+        assert!(
+            raw.starts_with("HTTP/1.1 403"),
+            "host guard on open metrics: {raw}"
+        );
+    }
+
+    // Inference-only: the inference key is the admin fallback.
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-infer".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    assert_eq!(scrape(&base, None).await.0, 401, "no key");
+    assert_eq!(scrape(&base, Some("wrong")).await.0, 401, "wrong key");
+    assert_eq!(
+        scrape(&base, Some("sk-infer")).await.0,
+        200,
+        "inference key"
+    );
+
+    // Distinct admin keys: inference key no longer unlocks admin.
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-infer".into()];
+    cfg.server.admin_keys = vec!["sk-admin".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    assert_eq!(scrape(&base, None).await.0, 401, "no key");
+    assert_eq!(
+        scrape(&base, Some("sk-infer")).await.0,
+        401,
+        "inference key"
+    );
+    let (status, _, body) = scrape(&base, Some("sk-admin")).await;
+    assert_eq!(status, 200, "admin key: {body}");
+    // The two refusals above counted on the admin surface only.
+    assert_eq!(
+        metric_value(&body, "vibe_router_auth_failures_total{surface=\"admin\"}"),
+        2
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_auth_failures_total{surface=\"inference\"}"
+        ),
+        0
+    );
+}
+
+/// Sentinel absence + process counters move after scripted
+/// traffic: credentialed base_url, provider/server/admin keys, a
+/// proxy, a role, upstream error text, and a client-minted
+/// passthrough model must never appear in the scrape, while auth
+/// failures by surface and cache lookups move exactly as driven.
+#[tokio::test]
+async fn metrics_sentinels_absent_and_process_counters_move() {
+    let bad = MockUpstream::json(
+        503,
+        "overloaded",
+        r#"{"error":{"message":"SENTINEL-ERROR-TEXT"}}"#,
+    )
+    .await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&good.url(), &bad.url());
+    cfg.server.api_keys = vec!["SENTINEL-INFER-KEY".into()];
+    cfg.server.admin_keys = vec!["SENTINEL-ADMIN-KEY".into()];
+    // Credentialed base_url + provider key + passthrough on good.
+    cfg.providers[1].base_url =
+        good.url()
+            .replacen("http://", "http://SENTINEL-URL-USER:SENTINEL-URL-PASS@", 1);
+    cfg.providers[1].api_keys = vec!["SENTINEL-PROVIDER-KEY".into()];
+    cfg.providers[1].passthrough = true;
+    cfg.router.providers = cfg.providers.clone();
+    cfg.roles = Some(vibe_router_config::RolesConfig {
+        boss: Some(vibe_router_config::RoleConfig {
+            model: "good/m".into(),
+            class: Some("SENTINEL-ROLE-CLASS".into()),
+            context_window: None,
+            recommended_ticket_size: None,
+        }),
+        ..Default::default()
+    });
+    cfg.router.roles = cfg.roles.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Baseline: every surface at zero, cache untouched.
+    let (status, _, body) = scrape(&base, Some("SENTINEL-ADMIN-KEY")).await;
+    assert_eq!(status, 200, "{body}");
+    for surface in ["inference", "anthropic", "readonly", "admin"] {
+        assert_eq!(
+            metric_value(
+                &body,
+                &format!("vibe_router_auth_failures_total{{surface=\"{surface}\"}}")
+            ),
+            0,
+            "baseline {surface}"
+        );
+    }
+    assert_eq!(
+        metric_value(&body, "vibe_router_cache_lookups_total{result=\"hit\"}"),
+        0
+    );
+
+    // One inference failure, one admin failure (inference key on
+    // the admin surface), then good traffic: a cache miss + hit
+    // pair and a client-minted passthrough model.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer wrong")
+        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(scrape(&base, Some("SENTINEL-INFER-KEY")).await.0, 401);
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", "Bearer SENTINEL-INFER-KEY")
+            .json(&serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "cache me"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        assert_eq!(status, 200, "good/m: {text}");
+    }
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer SENTINEL-INFER-KEY")
+        .json(&serde_json::json!({
+            "model": "good/SENTINEL-MINTED-MODEL",
+            "messages": [{"role": "user", "content": "minted"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "passthrough minted model serves");
+    let _ = resp.text().await.unwrap();
+
+    // Registered after traffic: a stored proxy would (rightly)
+    // refuse the loopback upstream above; its mere presence in
+    // the registry is what the scrape must not leak.
+    state
+        .registry
+        .proxies()
+        .add(vibe_router_providers::ProxyEntry::new(
+            "SENTINEL-PROXY-ID",
+            "http://SENTINEL-PROXY-USER:SENTINEL-PROXY-PASS@127.0.0.1:9",
+            vibe_router_providers::ProxyTag::Direct,
+        ));
+    let (status, _, body) = scrape(&base, Some("SENTINEL-ADMIN-KEY")).await;
+    assert_eq!(status, 200, "{body}");
+    for sentinel in [
+        "SENTINEL-URL-USER",
+        "SENTINEL-URL-PASS",
+        "SENTINEL-PROVIDER-KEY",
+        "SENTINEL-INFER-KEY",
+        "SENTINEL-ADMIN-KEY",
+        "SENTINEL-PROXY-ID",
+        "SENTINEL-PROXY-USER",
+        "SENTINEL-PROXY-PASS",
+        "SENTINEL-ROLE-CLASS",
+        "SENTINEL-MINTED-MODEL",
+        "SENTINEL-ERROR-TEXT",
+        "role=",
+        "base_url",
+        "proxy",
+    ] {
+        assert!(
+            !body.contains(sentinel),
+            "sentinel {sentinel} in scrape:\n{body}"
+        );
+    }
+    // Combos/aliases/auto models are not concrete-model series.
+    assert!(!body.contains("model=\"resilient\""), "{body}");
+    assert!(!body.contains("model=\"auto\""), "{body}");
+
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_auth_failures_total{surface=\"inference\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_auth_failures_total{surface=\"admin\"}"),
+        1
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_auth_failures_total{surface=\"anthropic\"}"
+        ),
+        0
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_auth_failures_total{surface=\"readonly\"}"
+        ),
+        0
+    );
+    assert!(
+        metric_value(&body, "vibe_router_cache_lookups_total{result=\"hit\"}") >= 1,
+        "second identical request hits: {body}"
+    );
+    assert!(
+        metric_value(&body, "vibe_router_cache_lookups_total{result=\"miss\"}") >= 1,
+        "first request misses: {body}"
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_model_health{model=\"good/m\",state=\"healthy\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_provider_keys{provider=\"good\",state=\"healthy\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_provider_keys{provider=\"good\",state=\"cooling\"}"
+        ),
+        0
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_provider_circuit_state{provider=\"good\",state=\"closed\"}"
+        ),
+        1
+    );
+}
+
+/// Recorded (persisted) counters reflect scripted traffic on the
+/// first scrape after it: failover + success, a streamed success,
+/// and a failure, with tokens and priced cost. The daily-budget
+/// gauges appear because a cap is configured.
+#[tokio::test]
+async fn metrics_recorded_counters_reflect_scripted_traffic() {
+    let bad = MockUpstream::json(503, "overloaded", r#"{"error":{"message":"x"}}"#).await;
+    let good = MockUpstream::sequence(vec![
+        Reply::Json(200, OK_BODY.into()),
+        Reply::Sse {
+            chunks: sse_chunks(),
+            silence: None,
+        },
+    ])
+    .await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    cfg.router.providers = cfg.providers.clone();
+    cfg.limits.daily_budget_micros = Some(1_000_000);
+    cfg.router.limits.daily_budget_micros = Some(1_000_000);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Failover: bad 503 -> good 200 (7 prompt / 5 completion).
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    // Streamed success on good/m (3 prompt / 2 completion).
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "stream"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    // Terminal failure on bad/m.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "bad/m",
+            "messages": [{"role": "user", "content": "fail"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let _ = resp.text().await.unwrap();
+
+    let (status, _, body) = scrape(&base, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        metric_value(&body, "vibe_router_usage_metrics_available"),
+        1
+    );
+    assert_eq!(
+        metric_value(
+            &body,
+            "vibe_router_recorded_requests_total{outcome=\"succeeded\"}"
+        ),
+        2
+    );
+    assert!(
+        metric_value(
+            &body,
+            "vibe_router_recorded_requests_total{outcome=\"failed\"}"
+        ) >= 1,
+        "failed outcome recorded: {body}"
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_recorded_prompt_tokens_total"),
+        10
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_recorded_completion_tokens_total"),
+        7
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_recorded_streamed_requests_total"),
+        1
+    );
+    assert!(
+        metric_value(&body, "vibe_router_recorded_failovers_total") >= 1,
+        "failover recorded: {body}"
+    );
+    assert!(
+        metric_value(&body, "vibe_router_recorded_cost_micros_total") > 0,
+        "priced cost recorded: {body}"
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_daily_budget_cap_micros"),
+        1_000_000
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_models{kind=\"concrete\"}"),
+        2,
+        "bad/m + good/m concrete"
+    );
+    assert_eq!(metric_value(&body, "vibe_router_providers"), 2);
+}

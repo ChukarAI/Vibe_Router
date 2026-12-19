@@ -456,6 +456,36 @@ each `GET /api/usage/recent` row, and the `GET /api/costs` metrics
 and breakdown lines; the dashboard's Recent Request Log shows them
 per request when nonzero.
 
+### Prometheus metrics
+
+`GET /api/metrics` (hand-rolled encoder in
+`crates/vibe-router-server/src/metrics.rs`, zero new
+dependencies) is registered inside the nested `/api` router, so
+it inherits admin auth + CSRF middleware and the outer host
+guard; there is deliberately no top-level `/metrics`. In open
+mode it is as open as the rest of `/api/*` (README carries the
+warning next to the scrape example). Two counter lifetimes are
+named apart: process counters count since start (auth failures
+split per surface — inference/anthropic/readonly/admin, summed
+for `/api/status` — cache lookups with stream hits separate,
+gate rejections, RTK saved bytes, guardrails, deferred-record
+drops), while `vibe_router_recorded_*` counters read persisted
+usage only, through `AppState::costs_cached()` (the dashboard
+costs TTL cache), with HELP text stating the recorded-rows and
+lag caveats. A storage failure degrades: process metrics and
+gauges render, `vibe_router_usage_metrics_available` is 0, and
+the recorded families are omitted rather than zeroed. Gauges
+cover build/start, registry counts, cache, gates (including
+the byte budget), the daily budget (omitted when unconfigured
+or unknown), per-model health, and per-provider circuit/keys.
+Labels are fixed vocabularies plus registered identity only:
+per-model series are intersected with the registry's concrete
+models (client-minted passthrough names, combos, and aliases
+never become labels), per-provider series come from the
+registry provider list, and role/base_url/keys/proxy/error
+text are never labels. Label values and HELP text are escaped
+by the encoder; all values are unsigned integers.
+
 ### Configuration
 
 - `vibe-router.toml` — providers, models, combos, error rules, auth, ports.

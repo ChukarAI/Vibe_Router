@@ -1,0 +1,667 @@
+//! Prometheus text exposition at `GET /api/metrics`.
+//!
+//! The route is registered inside the nested `/api` router, so it
+//! inherits the admin auth + CSRF middleware and the outer
+//! host guard exactly like every other dashboard route. There is
+//! deliberately no top-level `/metrics`: an unauthenticated scrape
+//! endpoint would publish provider/model inventory and traffic
+//! totals to anyone who can reach the port. In open mode (no keys
+//! configured) `/api/metrics` is as open as the rest of `/api/*` —
+//! the README says so next to the scrape example.
+//!
+//! The encoder is hand-rolled (zero new dependencies): HELP/TYPE
+//! lines plus `name{label="value"} value` samples, all values
+//! unsigned integers (counts, bytes, micro-dollars, unix seconds,
+//! 0/1 state sets), so no float formatting can drift.
+//!
+//! Label discipline is the security contract of this module.
+//! Labels are only ever: fixed vocabularies owned by this file
+//! (surface, result, gate, kind, outcome, state, partition), the
+//! build version, and registry identity — concrete
+//! `provider/model` ids and provider ids that are currently
+//! registered. Never a role, a base URL, a key, a proxy, or error
+//! text. Per-model health is intersected with the registry's
+//! concrete models, so a client-minted passthrough model name
+//! tracked by the health state never becomes a label (unbounded
+//! cardinality and a client-controlled string in the scrape);
+//! combos and aliases are excluded for the same reason — they are
+//! not concrete models. Per-provider series likewise come from
+//! the registry's provider list, not from whatever the circuit
+//! tracker happens to remember.
+//!
+//! Two counter lifetimes, named so they cannot be confused:
+//! process counters (`*_total` without the `recorded_` prefix)
+//! count since process start and reset on restart; `recorded_*`
+//! counters are read from the persisted usage store through
+//! `AppState::costs_cached` (TTL-cached, so a scrape can lag the
+//! newest rows by that TTL) and survive restarts for as long as
+//! the store retains history. A storage failure degrades instead
+//! of erroring: process metrics and gauges still render,
+//! `vibe_router_usage_metrics_available` reads 0, and the
+//! `recorded_*` families are omitted entirely — unknown is never
+//! rendered as zero traffic.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::State;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use vibe_router_core::ModelRegistry;
+
+use crate::state::{AppState, BODY_WEIGHT_UNIT_BYTES};
+
+/// One sample: label pairs (possibly empty) and an unsigned value.
+type Sample<'a> = (&'a [(&'a str, &'a str)], u64);
+
+/// Minimal Prometheus text encoder. Families are emitted in call
+/// order; callers keep that order deterministic (sorted registry
+/// identity, fixed vocabularies).
+#[derive(Default)]
+struct Encoder {
+    buf: String,
+}
+
+impl Encoder {
+    fn family(&mut self, name: &str, kind: &str, help: &str, samples: &[Sample<'_>]) {
+        debug_assert!(
+            name.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':'),
+            "metric name must be exposition-safe: {name}"
+        );
+        self.buf.push_str("# HELP ");
+        self.buf.push_str(name);
+        self.buf.push(' ');
+        escape_help(&mut self.buf, help);
+        self.buf.push('\n');
+        self.buf.push_str("# TYPE ");
+        self.buf.push_str(name);
+        self.buf.push(' ');
+        self.buf.push_str(kind);
+        self.buf.push('\n');
+        for (labels, value) in samples {
+            self.buf.push_str(name);
+            if !labels.is_empty() {
+                self.buf.push('{');
+                for (i, (key, val)) in labels.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push(',');
+                    }
+                    self.buf.push_str(key);
+                    self.buf.push_str("=\"");
+                    escape_label_value(&mut self.buf, val);
+                    self.buf.push('"');
+                }
+                self.buf.push('}');
+            }
+            self.buf.push(' ');
+            self.buf.push_str(&value.to_string());
+            self.buf.push('\n');
+        }
+    }
+
+    fn counter(&mut self, name: &str, help: &str, samples: &[Sample<'_>]) {
+        self.family(name, "counter", help, samples);
+    }
+
+    fn gauge(&mut self, name: &str, help: &str, samples: &[Sample<'_>]) {
+        self.family(name, "gauge", help, samples);
+    }
+}
+
+/// HELP text escaping per the exposition format: backslash and
+/// newline. Other control characters cannot appear in our static
+/// HELP strings; replace them defensively so a future string can
+/// never break the line structure.
+fn escape_help(out: &mut String, help: &str) {
+    for ch in help.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Label value escaping per the exposition format: backslash,
+/// double quote, and newline. Any other control character (a
+/// carriage return smuggled into a model id, say) has no valid
+/// escape in the format and would make the scrape unparseable, so
+/// it is replaced rather than emitted raw.
+fn escape_label_value(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+}
+
+/// `GET /api/metrics` — Prometheus text exposition. Admin-guarded
+/// by the nested `/api` router's middleware; see module docs.
+pub async fn api_metrics(State(state): State<Arc<AppState>>) -> Response {
+    let body = render(&state).await;
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+}
+
+async fn render(state: &Arc<AppState>) -> String {
+    let mut enc = Encoder::default();
+
+    // ------------------------------------------------ process counters
+    let auth = state.failed_auth_surface_counts();
+    let auth_owned: Vec<(Vec<(&str, &str)>, u64)> = auth
+        .iter()
+        .map(|(surface, count)| (vec![("surface", *surface)], *count))
+        .collect();
+    let auth_samples: Vec<Sample<'_>> = auth_owned
+        .iter()
+        .map(|(labels, value)| (labels.as_slice(), *value))
+        .collect();
+    enc.counter(
+        "vibe_router_auth_failures_total",
+        "Authentication failures (401 responses) since process start, by surface. \
+         The sum over surfaces is auth.failed_total on GET /api/status.",
+        &auth_samples,
+    );
+
+    let cache = state.cache.stats();
+    enc.counter(
+        "vibe_router_cache_lookups_total",
+        "Prompt-cache lookups since process start. A stream-cache hit is counted \
+         in result=hit here and again in vibe_router_cache_stream_hits_total.",
+        &[
+            (&[("result", "hit")], cache.hits),
+            (&[("result", "miss")], cache.misses),
+        ],
+    );
+    enc.counter(
+        "vibe_router_cache_stream_hits_total",
+        "Stream-cache hits since process start (a subset of cache lookups with \
+         result=hit).",
+        &[(&[], cache.stream_hits)],
+    );
+    enc.counter(
+        "vibe_router_cache_evictions_total",
+        "Prompt-cache entries evicted or expired since process start.",
+        &[(&[], cache.evictions)],
+    );
+
+    let (conc_limit, conc_in_flight, conc_rejected) = state.concurrency.snapshot();
+    let (conn_limit, conn_open, conn_rejected) = state.connections.snapshot();
+    enc.counter(
+        "vibe_router_concurrency_rejected_total",
+        "Acquisitions rejected by a saturated gate since process start: \
+         gate=inference is the concurrent-request gate (503 responses), \
+         gate=connections is the accepted-connection cap (connections closed \
+         at accept).",
+        &[
+            (&[("gate", "inference")], conc_rejected),
+            (&[("gate", "connections")], conn_rejected),
+        ],
+    );
+
+    enc.counter(
+        "vibe_router_rtk_saved_bytes_total",
+        "Exact tool-result bytes removed by RTK compression since process \
+         start. Bytes only; no token or dollar derivation.",
+        &[(&[], state.rtk_saved_total())],
+    );
+
+    let guardrails = state.guardrails_counters();
+    enc.counter(
+        "vibe_router_guardrails_requests_scanned_total",
+        "Requests scanned by guardrails since process start.",
+        &[(&[], guardrails.requests_scanned)],
+    );
+    enc.counter(
+        "vibe_router_guardrails_requests_with_matches_total",
+        "Scanned requests with at least one guardrails match since process start.",
+        &[(&[], guardrails.requests_with_matches)],
+    );
+    enc.counter(
+        "vibe_router_guardrails_blocked_requests_total",
+        "Requests refused locally by a guardrails block action since process start.",
+        &[(&[], guardrails.blocked_requests)],
+    );
+    enc.counter(
+        "vibe_router_guardrails_redacted_total",
+        "Guardrails matches replaced under the redact action since process start.",
+        &[(&[], guardrails.redacted_total)],
+    );
+    enc.counter(
+        "vibe_router_guardrails_matches_total",
+        "Guardrails matches since process start, by kind. Counts and kinds only; \
+         a matched value is never recorded.",
+        &[
+            (&[("kind", "email")], guardrails.email),
+            (&[("kind", "phone")], guardrails.phone),
+            (&[("kind", "credit_card")], guardrails.credit_card),
+            (&[("kind", "api_key")], guardrails.api_key),
+            (&[("kind", "iban")], guardrails.iban),
+            (&[("kind", "injection")], guardrails.injection),
+        ],
+    );
+
+    enc.counter(
+        "vibe_router_deferred_usage_records_dropped_total",
+        "Deferred usage records dropped at the in-flight bound since process \
+         start; each drop is a usage row that was never recorded.",
+        &[(&[], state.deferred_records_dropped_total())],
+    );
+
+    // ------------------------------------------------ gauges: process
+    enc.gauge(
+        "vibe_router_build_info",
+        "Build information; always 1, the version is in the label.",
+        &[(&[("version", env!("CARGO_PKG_VERSION"))], 1)],
+    );
+    enc.gauge(
+        "vibe_router_process_start_time_seconds",
+        "Process start time as seconds since the Unix epoch.",
+        &[(&[], state.started_at_unix)],
+    );
+
+    // ------------------------------------------------ gauges: registry
+    let registry = state.registry.clone();
+    let list = registry.list();
+    let mut concrete: Vec<&str> = list
+        .iter()
+        .filter(|m| m.owned_by != "combo" && m.owned_by != "alias")
+        .map(|m| m.id.as_str())
+        .collect();
+    concrete.sort_unstable();
+    concrete.dedup();
+    let provider_ids = registry.provider_ids();
+    enc.gauge(
+        "vibe_router_models",
+        "Registered models: kind=addressable counts every listed id (concrete \
+         models, combos, aliases); kind=concrete counts provider/model ids only.",
+        &[
+            (&[("kind", "addressable")], list.len() as u64),
+            (&[("kind", "concrete")], concrete.len() as u64),
+        ],
+    );
+    enc.gauge(
+        "vibe_router_providers",
+        "Registered serving providers.",
+        &[(&[], provider_ids.len() as u64)],
+    );
+
+    // ------------------------------------------------ gauges: cache
+    enc.gauge(
+        "vibe_router_cache_enabled",
+        "Whether the prompt cache is consulted (1) or disabled (0).",
+        &[(&[], u64::from(state.cache_enabled()))],
+    );
+    enc.gauge(
+        "vibe_router_cache_entries",
+        "Entries currently held by the prompt cache, by partition.",
+        &[
+            (&[("partition", "prompt")], cache.cached_prompts as u64),
+            (&[("partition", "stream")], cache.cached_streams as u64),
+        ],
+    );
+    enc.gauge(
+        "vibe_router_cache_memory_bytes",
+        "Approximate bytes held by the prompt cache (both partitions).",
+        &[(&[], cache.memory_bytes as u64)],
+    );
+    enc.gauge(
+        "vibe_router_cache_memory_limit_bytes",
+        "Prompt-cache memory limit in bytes (both partitions).",
+        &[(&[], cache.max_memory_bytes as u64)],
+    );
+
+    // ------------------------------------------------ gauges: gates
+    enc.gauge(
+        "vibe_router_concurrency_in_flight",
+        "Permits currently held: gate=inference is in-flight inference \
+         requests, gate=connections is open accepted connections.",
+        &[
+            (&[("gate", "inference")], conc_in_flight as u64),
+            (&[("gate", "connections")], conn_open as u64),
+        ],
+    );
+    enc.gauge(
+        "vibe_router_concurrency_limit",
+        "Effective permit cap of each gate.",
+        &[
+            (&[("gate", "inference")], conc_limit as u64),
+            (&[("gate", "connections")], conn_limit as u64),
+        ],
+    );
+    if let Some((byte_limit_units, held_units)) = state.concurrency.byte_snapshot() {
+        enc.gauge(
+            "vibe_router_concurrency_held_bytes",
+            "Declared request-body bytes currently charged against the \
+             inference gate byte budget (64 KiB accounting units, so this \
+             rounds each held request up to a whole unit).",
+            &[(
+                &[("gate", "inference")],
+                (held_units as u64).saturating_mul(BODY_WEIGHT_UNIT_BYTES as u64),
+            )],
+        );
+        enc.gauge(
+            "vibe_router_concurrency_byte_limit_bytes",
+            "Inference gate byte budget over summed declared request-body sizes.",
+            &[(
+                &[("gate", "inference")],
+                (byte_limit_units as u64).saturating_mul(BODY_WEIGHT_UNIT_BYTES as u64),
+            )],
+        );
+    }
+
+    // ------------------------------------------------ gauges: budget
+    // Omitted entirely when no cap is configured; spend/remaining
+    // omitted when no same-day total is cached (unknown, never a
+    // fabricated zero) — the same honesty rule as /api/status.
+    if let Some(budget) = state.budget.snapshot() {
+        enc.gauge(
+            "vibe_router_daily_budget_cap_micros",
+            "Configured daily spend cap in micro-dollars. Absent when no cap \
+             is configured.",
+            &[(&[], budget.cap_micros)],
+        );
+        if let Some(spent) = budget.spent_today_micros {
+            enc.gauge(
+                "vibe_router_daily_budget_spent_today_micros",
+                "Recorded spend today (UTC) in micro-dollars, from the budget \
+                 gate's cached total. Absent when the total is unknown.",
+                &[(&[], spent)],
+            );
+        }
+        if let Some(remaining) = budget.remaining_micros {
+            enc.gauge(
+                "vibe_router_daily_budget_remaining_micros",
+                "Daily budget remaining in micro-dollars. Absent when the \
+                 spent total is unknown.",
+                &[(&[], remaining)],
+            );
+        }
+    }
+
+    // ------------------------------------------------ gauges: model health
+    // Registry-intersected concrete models only (see module docs).
+    // A concrete model the health tracker has never seen reads
+    // state=unknown — absence of evidence, not health.
+    let health = state.health.snapshot();
+    let health_by_model: HashMap<&str, &vibe_router_health::ModelHealth> =
+        health.iter().map(|h| (h.model.as_str(), h)).collect();
+    let now = Instant::now();
+    let mut health_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
+    let mut backoff_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
+    let mut cooling_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
+    for model in &concrete {
+        let entry = health_by_model.get(model);
+        let word = entry.map(|h| h.health_word()).unwrap_or("unknown");
+        for state_word in ["healthy", "cooling", "degraded", "unknown"] {
+            health_samples.push((
+                vec![("model", model), ("state", state_word)],
+                u64::from(word == state_word),
+            ));
+        }
+        backoff_samples.push((
+            vec![("model", model)],
+            entry.map(|h| u64::from(h.backoff_level)).unwrap_or(0),
+        ));
+        let cooling_ms = entry
+            .and_then(|h| h.cooling_until)
+            .and_then(|t| t.checked_duration_since(now))
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        cooling_samples.push((vec![("model", model)], cooling_ms));
+    }
+    let health_refs: Vec<Sample<'_>> = health_samples
+        .iter()
+        .map(|(labels, value)| (labels.as_slice(), *value))
+        .collect();
+    enc.gauge(
+        "vibe_router_model_health",
+        "Per-model health state set over registered concrete models: exactly \
+         one state is 1 per model. unknown means no success or provider fault \
+         observed by this process. Combos, aliases, and unregistered \
+         (client-minted) model names never appear.",
+        &health_refs,
+    );
+    let backoff_refs: Vec<Sample<'_>> = backoff_samples
+        .iter()
+        .map(|(labels, value)| (labels.as_slice(), *value))
+        .collect();
+    enc.gauge(
+        "vibe_router_model_backoff_level",
+        "Current cooldown backoff level per registered concrete model.",
+        &backoff_refs,
+    );
+    let cooling_refs: Vec<Sample<'_>> = cooling_samples
+        .iter()
+        .map(|(labels, value)| (labels.as_slice(), *value))
+        .collect();
+    enc.gauge(
+        "vibe_router_model_cooling_remaining_milliseconds",
+        "Milliseconds until the model's cooldown or pacing window lifts; \
+         0 when not cooling.",
+        &cooling_refs,
+    );
+
+    // ------------------------------------------------ gauges: providers
+    let circuits = state.health.circuit_snapshots();
+    let circuits_by_provider: HashMap<&str, &vibe_router_health::CircuitSnapshot> =
+        circuits.iter().map(|c| (c.provider.as_str(), c)).collect();
+    let mut circuit_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
+    let mut failure_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
+    let mut key_samples: Vec<(Vec<(&str, &str)>, u64)> = Vec::new();
+    for id in &provider_ids {
+        // No circuit entry yet means no failure was ever recorded
+        // for this provider by this process: closed, honestly.
+        let circuit = circuits_by_provider.get(id.as_str());
+        let state_word = circuit.map(|c| c.state.as_str()).unwrap_or("closed");
+        for word in ["closed", "open", "half-open"] {
+            circuit_samples.push((
+                vec![("provider", id.as_str()), ("state", word)],
+                u64::from(state_word == word),
+            ));
+        }
+        failure_samples.push((
+            vec![("provider", id.as_str())],
+            circuit
+                .map(|c| u64::from(c.consecutive_failures))
+                .unwrap_or(0),
+        ));
+        if let Some(provider) = registry.provider(id) {
+            let total = provider.key_pool.total_keys();
+            let healthy = provider.key_pool.healthy_keys();
+            key_samples.push((
+                vec![("provider", id.as_str()), ("state", "healthy")],
+                healthy as u64,
+            ));
+            key_samples.push((
+                vec![("provider", id.as_str()), ("state", "cooling")],
+                total.saturating_sub(healthy) as u64,
+            ));
+        }
+    }
+    let circuit_refs: Vec<Sample<'_>> = circuit_samples
+        .iter()
+        .map(|(labels, value)| (labels.as_slice(), *value))
+        .collect();
+    enc.gauge(
+        "vibe_router_provider_circuit_state",
+        "Per-provider circuit breaker state set over registered providers: \
+         exactly one state is 1 per provider.",
+        &circuit_refs,
+    );
+    let failure_refs: Vec<Sample<'_>> = failure_samples
+        .iter()
+        .map(|(labels, value)| (labels.as_slice(), *value))
+        .collect();
+    enc.gauge(
+        "vibe_router_provider_circuit_consecutive_failures",
+        "Consecutive upstream failures counted by each registered provider's \
+         circuit breaker.",
+        &failure_refs,
+    );
+    let key_refs: Vec<Sample<'_>> = key_samples
+        .iter()
+        .map(|(labels, value)| (labels.as_slice(), *value))
+        .collect();
+    enc.gauge(
+        "vibe_router_provider_keys",
+        "API keys per registered provider by state: healthy keys are selectable \
+         now, cooling keys are in a cooldown or pacing window. Counts only; \
+         key material never appears.",
+        &key_refs,
+    );
+
+    // ------------------------------------------------ recorded counters
+    // Persisted usage only, through the same TTL-cached read the
+    // dashboard costs view uses. On storage failure the recorded
+    // families are omitted and availability reads 0; everything
+    // above still renders.
+    match state.costs_cached().await {
+        Ok((breakdown, summary)) => {
+            enc.gauge(
+                "vibe_router_usage_metrics_available",
+                "Whether the persisted usage store answered for this scrape \
+                 (1) or the recorded_* families were omitted (0).",
+                &[(&[], 1)],
+            );
+            let other = summary
+                .requests
+                .saturating_sub(summary.succeeded)
+                .saturating_sub(summary.failed);
+            enc.counter(
+                "vibe_router_recorded_requests_total",
+                "Requests recorded in the persisted usage store (raw rows plus \
+                 the retention rollup) over all retained history, by outcome: \
+                 succeeded is a 2xx final status, failed is a final status of \
+                 400 or above except 499, other is everything else (including \
+                 client disconnects). Recorded rows only: dropped deferred \
+                 records and crashes can lose rows, and the read is TTL-cached \
+                 so it can lag the newest rows.",
+                &[
+                    (&[("outcome", "succeeded")], summary.succeeded),
+                    (&[("outcome", "failed")], summary.failed),
+                    (&[("outcome", "other")], other),
+                ],
+            );
+            enc.counter(
+                "vibe_router_recorded_prompt_tokens_total",
+                "Prompt tokens over all recorded usage rows. Estimated rows \
+                 contribute their estimate; see \
+                 vibe_router_recorded_estimated_usage_rows_total.",
+                &[(&[], summary.prompt_tokens)],
+            );
+            enc.counter(
+                "vibe_router_recorded_completion_tokens_total",
+                "Completion tokens over all recorded usage rows. Estimated rows \
+                 contribute their estimate.",
+                &[(&[], summary.completion_tokens)],
+            );
+            enc.counter(
+                "vibe_router_recorded_cache_read_input_tokens_total",
+                "Cache-read input tokens over all recorded usage rows (a subset \
+                 of prompt tokens, as reported by upstreams).",
+                &[(&[], summary.cache_read_input_tokens)],
+            );
+            enc.counter(
+                "vibe_router_recorded_cache_creation_input_tokens_total",
+                "Cache-creation input tokens over all recorded usage rows (a \
+                 subset of prompt tokens, as reported by upstreams).",
+                &[(&[], summary.cache_creation_input_tokens)],
+            );
+            enc.counter(
+                "vibe_router_recorded_estimated_usage_rows_total",
+                "Recorded usage rows whose token counts were estimated rather \
+                 than reported by the upstream.",
+                &[(&[], summary.estimated_rows)],
+            );
+            enc.counter(
+                "vibe_router_recorded_streamed_requests_total",
+                "Recorded requests that streamed.",
+                &[(&[], summary.streamed_requests)],
+            );
+            enc.counter(
+                "vibe_router_recorded_failovers_total",
+                "Candidates skipped via failover across all recorded requests.",
+                &[(&[], summary.failovers)],
+            );
+            enc.counter(
+                "vibe_router_recorded_cost_micros_total",
+                "Priced recorded cost in micro-dollars over all retained \
+                 history. Rows with no matching rate contribute nothing here \
+                 and are counted in vibe_router_recorded_unpriced_rows_total, \
+                 so this is a floor, not a total, while unpriced rows exist.",
+                &[(&[], breakdown.total_micros)],
+            );
+            enc.counter(
+                "vibe_router_recorded_unpriced_rows_total",
+                "Recorded usage rows priced with no matching rate; their cost \
+                 is unknown, not zero.",
+                &[(&[], breakdown.unpriced_rows)],
+            );
+        }
+        Err(e) => {
+            // The error text stays in the log; it can carry store
+            // paths and must never reach the scrape body.
+            tracing::warn!("metrics: persisted usage unavailable, recorded_* omitted: {e}");
+            enc.gauge(
+                "vibe_router_usage_metrics_available",
+                "Whether the persisted usage store answered for this scrape \
+                 (1) or the recorded_* families were omitted (0).",
+                &[(&[], 0)],
+            );
+        }
+    }
+
+    enc.buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoder_escapes_label_values_and_help() {
+        let mut enc = Encoder::default();
+        enc.counter(
+            "vibe_router_test_total",
+            "back\\slash and\nnewline",
+            &[(&[("model", "p/\"quoted\"\\back\nline\rreturn\u{1}ctl")], 7)],
+        );
+        assert_eq!(
+            enc.buf,
+            "# HELP vibe_router_test_total back\\\\slash and\\nnewline\n\
+             # TYPE vibe_router_test_total counter\n\
+             vibe_router_test_total{model=\"p/\\\"quoted\\\"\\\\back\\nline\u{fffd}return\u{fffd}ctl\"} 7\n"
+        );
+    }
+
+    #[test]
+    fn encoder_renders_unlabelled_and_multi_label_samples() {
+        let mut enc = Encoder::default();
+        enc.gauge("vibe_router_plain", "plain", &[(&[], 0)]);
+        enc.gauge(
+            "vibe_router_labelled",
+            "labelled",
+            &[
+                (&[("a", "1"), ("b", "2")], 3),
+                (&[("a", "1"), ("b", "3")], 4),
+            ],
+        );
+        assert_eq!(
+            enc.buf,
+            "# HELP vibe_router_plain plain\n\
+             # TYPE vibe_router_plain gauge\n\
+             vibe_router_plain 0\n\
+             # HELP vibe_router_labelled labelled\n\
+             # TYPE vibe_router_labelled gauge\n\
+             vibe_router_labelled{a=\"1\",b=\"2\"} 3\n\
+             vibe_router_labelled{a=\"1\",b=\"3\"} 4\n"
+        );
+    }
+}
