@@ -2781,6 +2781,32 @@ impl UsageStore for SqliteStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
+    fn export_folded_in_range(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+    ) -> StorageResult<bool> {
+        self.check_writer_alive().map_err(StorageError::from)?;
+        // Rollup `day` is the UTC day start in epoch
+        // seconds; a folded day overlaps the inclusive ms
+        // range when its [day, day+86400) interval touches
+        // it. Day-granular on purpose (see the trait doc).
+        let conn = self.conn.lock();
+        let folded: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM usage_rollup
+                     WHERE requests > 0
+                       AND (?1 IS NULL OR (day + 86400) * 1000 - 1 >= ?1)
+                       AND (?2 IS NULL OR day * 1000 <= ?2)
+                 )",
+                rusqlite::params![from_ms, to_ms],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        Ok(folded)
+    }
+
     fn totals(&self) -> StorageResult<Totals> {
         self.check_writer_alive().map_err(StorageError::from)?;
         totals_conn(&self.conn.lock()).map_err(StorageError::from)
@@ -4856,6 +4882,44 @@ mod tests {
         assert!(!r.usage_estimated);
         assert_eq!(r.latency, Duration::from_millis(42));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn export_folded_in_range_tracks_rollup_days() {
+        // Wave 54 audit: an export whose range touches a
+        // retention-folded UTC day must signal the folded
+        // history; a range clear of every folded day must
+        // not. Bounds are inclusive epoch ms, either open.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let day = 1_700_006_400i64; // a UTC day start
+        assert!(!store.export_folded_in_range(None, None).unwrap());
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO usage_rollup (day, provider, served_model, requests)
+                 VALUES (?1, 'paid', 'paid/m', 7)",
+                [day],
+            )
+            .unwrap();
+        }
+        let day_ms = day * 1000;
+        let day_end_ms = (day + 86_400) * 1000 - 1;
+        assert!(store.export_folded_in_range(None, None).unwrap());
+        assert!(store
+            .export_folded_in_range(Some(day_ms), Some(day_ms))
+            .unwrap());
+        assert!(store
+            .export_folded_in_range(Some(day_end_ms), None)
+            .unwrap());
+        assert!(store.export_folded_in_range(None, Some(day_ms)).unwrap());
+        // A range starting the next day, or ending the ms
+        // before the folded day, is clear.
+        assert!(!store
+            .export_folded_in_range(Some(day_end_ms + 1), None)
+            .unwrap());
+        assert!(!store
+            .export_folded_in_range(None, Some(day_ms - 1))
+            .unwrap());
     }
 
     #[tokio::test]

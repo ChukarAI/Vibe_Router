@@ -15730,6 +15730,117 @@ async fn cache_hit_on_round_robin_combo_carries_strategy_header() {
 }
 
 #[tokio::test]
+async fn cache_hit_models_list_no_strategy_header_and_row_stores_combo() {
+    // Wave 54 audit: a cache hit for a client `models[]`
+    // list must not carry the combo-strategy header — the
+    // list never rotates (list order is the client's
+    // ranking), exactly as on a routed serve. And the
+    // cache-hit usage row stores the combo (plus strategy
+    // on a direct combo hit) so the export can state it,
+    // instead of a null combo/strategy on every hit.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.strategy.allow_client_model_lists = true;
+    cfg.router.strategy.allow_client_model_lists = true;
+    cfg.combos = vec![ComboConfig {
+        name: "spread".into(),
+        description: None,
+        models: vec!["good/m".into(), "bad/m".into()],
+        strategy: Some("round_robin".into()),
+        sticky_limit: Some(1),
+    }];
+    cfg.router.combos = cfg.combos.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    // Direct combo: MISS then HIT, both state the strategy.
+    for want_cache in ["MISS", "HIT"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "spread",
+                "messages": [{"role": "user", "content": "direct"}],
+                "temperature": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-vibe-router-cache"], want_cache);
+        assert_eq!(
+            resp.headers().get("x-vibe-router-combo-strategy").unwrap(),
+            "round_robin"
+        );
+        let _ = resp.text().await.unwrap();
+    }
+    // Single-entry list naming the same combo: MISS then
+    // HIT, neither states a strategy.
+    for want_cache in ["MISS", "HIT"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "models": ["spread"],
+                "messages": [{"role": "user", "content": "listed"}],
+                "temperature": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-vibe-router-cache"], want_cache);
+        assert!(
+            resp.headers().get("x-vibe-router-combo-strategy").is_none(),
+            "models[] {want_cache} carries no combo strategy"
+        );
+        assert!(resp.headers().get("x-vr-combo-strategy").is_none());
+        let _ = resp.text().await.unwrap();
+    }
+    // Export: the direct hit row states combo + strategy +
+    // sticky limit; the list hit row states the combo with
+    // no strategy. Cache-hit recording is deferred, so poll
+    // the export until both hit rows land.
+    let mut hit_rows: Vec<serde_json::Value> = Vec::new();
+    for _ in 0..100 {
+        state.sqlite.flush().await.unwrap();
+        let resp = c
+            .get(format!("{base}/api/usage/export?limit=100"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let text = resp.text().await.unwrap();
+        hit_rows = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &serde_json::Value| row["cached"] == true)
+            .collect();
+        if hit_rows.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(hit_rows.len(), 2, "both hit rows recorded: {hit_rows:?}");
+    assert!(
+        hit_rows.iter().all(|row| row["combo"] == "spread"),
+        "hit rows store the combo: {hit_rows:?}"
+    );
+    let strategies: Vec<&serde_json::Value> =
+        hit_rows.iter().map(|row| &row["combo_strategy"]).collect();
+    assert!(
+        strategies.contains(&&serde_json::json!("round_robin")),
+        "direct hit stores the strategy: {hit_rows:?}"
+    );
+    assert!(
+        strategies.contains(&&serde_json::Value::Null),
+        "list hit stores no strategy: {hit_rows:?}"
+    );
+    let direct = hit_rows
+        .iter()
+        .find(|row| row["combo_strategy"] == "round_robin")
+        .unwrap();
+    assert_eq!(direct["sticky_limit"], 1);
+}
+
+#[tokio::test]
 async fn affinity_exempt_on_direct_round_robin_combo() {
     // Wave 53 audit: the driver already exempted a
     // round-robin combo from session affinity (a pin would
@@ -15932,6 +16043,9 @@ async fn usage_export_csv_jsonl_range_cap_and_admin_auth_e2e() {
     );
     assert_eq!(resp.headers()["x-vibe-export-rows"], "3");
     assert_eq!(resp.headers()["x-vibe-export-truncated"], "false");
+    // Wave 54 audit: retention-folded history in range is
+    // stated separately from the row cap; none here.
+    assert_eq!(resp.headers()["x-vibe-export-retention-truncated"], "false");
     let text = resp.text().await.unwrap();
     assert!(!text.contains("prompt\""), "no prompt field: {text}");
     let rows: Vec<serde_json::Value> = text
@@ -15995,6 +16109,11 @@ async fn usage_export_csv_jsonl_range_cap_and_admin_auth_e2e() {
         "from_ms=2000&to_ms=1000",
         "limit=0",
         "from_ms=banana",
+        // Wave 54 audit: a duplicate parameter is a loud
+        // 400, never last-one-wins silently.
+        "format=csv&format=jsonl",
+        "limit=1&limit=2",
+        "from_ms=0&from_ms=1",
     ] {
         let resp = c
             .get(format!("{url}?{query}"))
@@ -16004,6 +16123,45 @@ async fn usage_export_csv_jsonl_range_cap_and_admin_auth_e2e() {
             .unwrap();
         assert_eq!(resp.status(), 400, "{query}");
         let _ = resp.text().await.unwrap();
+    }
+    // Wave 54 audit: a limit past u32 clamps to the 10,000
+    // cap like any over-cap limit, not a 400.
+    let resp = c
+        .get(format!("{url}?limit=99999999999999999999"))
+        .bearer_auth("sk-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-export-rows"], "3");
+    assert_eq!(resp.headers()["x-vibe-export-truncated"], "false");
+    let _ = resp.text().await.unwrap();
+    // Wave 54 audit: the CSV formula guard sees through
+    // leading whitespace/control characters and covers
+    // `|` (a spreadsheet can still treat the trimmed cell
+    // as a formula / DDE entry).
+    for name in [" =evil2", "\t+evil3", "\u{1}=evil4", "|pipe", " @at"] {
+        state.store.append(vibe_router_storage::UsageRecord {
+            requested_model: name.into(),
+            served_model: "good/m".into(),
+            provider: "good".into(),
+            status: 200,
+            ts: 1_700_100_000,
+            operation: "chat".into(),
+            ..Default::default()
+        });
+    }
+    state.sqlite.flush().await.unwrap();
+    let resp = c
+        .get(format!("{url}?format=csv&limit=100"))
+        .bearer_auth("sk-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    for guarded in ["' =evil2", "'\t+evil3", "'\u{1}=evil4", "'|pipe", "' @at"] {
+        assert!(text.contains(guarded), "guarded {guarded:?} in: {text:?}");
     }
 }
 

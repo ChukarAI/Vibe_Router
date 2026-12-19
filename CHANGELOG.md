@@ -6,6 +6,25 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 54 audit fixes** (batch A). Rerank: a nonzero
+  `meta.billed_units.search_units` bill — any spelling
+  (`1`, `1.0`, `"1"`) — stays unpriced beside a
+  nonzero/cache-only top-level `usage` object too, not
+  just beside billed tokens; an explicit-zero `usage`
+  beside `meta.tokens` prices the meta tokens, not $0.
+  Usage export: `x-vibe-export-retention-truncated`
+  states whether retention-folded history sits inside
+  the requested range; duplicate query params are loud
+  `400`s; an over-cap `limit` past u32 clamps to 10,000;
+  the CSV formula guard sees through leading
+  whitespace/control characters and covers `|`; the
+  README auth claim is scoped to the actual `/api/*`
+  guard (admin key only when `server.admin_keys` is
+  configured). A cache hit for a client `models[]` list
+  no longer carries the combo-strategy header, and
+  cache-hit rows store their combo (plus strategy on a
+  direct combo hit) for the export.
+
 - **Wave 53 design docs + numbers** (batch C).
   `docs/design/weighted-combo-strategy.md` and
   `docs/design/per-combo-budget.md` record the decisions

@@ -392,6 +392,24 @@ pub trait UsageStore: Send + Sync {
         to_ms: Option<i64>,
         limit: u32,
     ) -> StorageResult<Vec<StoredUsage>>;
+    /// Whether history inside the inclusive
+    /// `[from_ms, to_ms]` range (either bound open) was
+    /// folded out of the raw rows an export can state —
+    /// the SQLite retention rollup, or the memory ring's
+    /// eviction (wave 54 audit: an export over a folded
+    /// range must signal its incompleteness instead of
+    /// reading as the complete record). Day-granular on
+    /// SQLite (the rollup keys by UTC day), so a range
+    /// touching a folded day reports `true` even if the
+    /// folded rows that day may all sit outside the exact
+    /// bounds — honest over-statement, never a silent gap.
+    fn export_folded_in_range(
+        &self,
+        _from_ms: Option<i64>,
+        _to_ms: Option<i64>,
+    ) -> StorageResult<bool> {
+        Ok(false)
+    }
     fn totals(&self) -> StorageResult<Totals>;
 }
 

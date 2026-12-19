@@ -2037,6 +2037,8 @@ pub async fn chat_completions(
     if let Some(key) = &cache_key {
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "cache HIT");
+            let hit_combo = cache_hit_combo(&state, &effective_model, model_list.is_some());
+            let hit_strategy = hit_combo.as_ref().and_then(|c| c.strategy.map(|(s, _)| s));
             record_cache_hit(
                 &state,
                 &requested_model,
@@ -2044,6 +2046,7 @@ pub async fn chat_completions(
                 hit.usage,
                 role.clone(),
                 started.elapsed(),
+                hit_combo,
             );
             // Cached bodies are stored serialized with no router
             // cost (the put precedes recording/injection on a
@@ -2064,12 +2067,7 @@ pub async fn chat_completions(
                 HeaderValue::from_static("application/json"),
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(
-                &mut resp,
-                0,
-                Some("cache"),
-                cache_hit_combo_strategy(&state, &effective_model),
-            );
+            attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2080,6 +2078,8 @@ pub async fn chat_completions(
     if let Some(key) = &stream_cache_key {
         if let Some(hit) = state.cache.get_stream(key) {
             tracing::info!(model = %requested_model, "stream cache HIT");
+            let hit_combo = cache_hit_combo(&state, &effective_model, model_list.is_some());
+            let hit_strategy = hit_combo.as_ref().and_then(|c| c.strategy.map(|(s, _)| s));
             record_cache_hit(
                 &state,
                 &requested_model,
@@ -2087,6 +2087,7 @@ pub async fn chat_completions(
                 hit.usage,
                 role.clone(),
                 started.elapsed(),
+                hit_combo,
             );
             // Recorded frames are pre-injection; the replay
             // states the hit's true 0 in the terminal usage
@@ -2099,12 +2100,7 @@ pub async fn chat_completions(
             let mut resp = Response::new(Body::from_stream(stream));
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(
-                &mut resp,
-                0,
-                Some("cache"),
-                cache_hit_combo_strategy(&state, &effective_model),
-            );
+            attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2803,6 +2799,8 @@ pub async fn anthropic_messages(
     if let Some(key) = &cache_key {
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "Anthropic cache HIT");
+            let hit_combo = cache_hit_combo(&state, &effective_model, model_list.is_some());
+            let hit_strategy = hit_combo.as_ref().and_then(|c| c.strategy.map(|(s, _)| s));
             record_cache_hit(
                 &state,
                 &requested_model,
@@ -2810,6 +2808,7 @@ pub async fn anthropic_messages(
                 hit.usage,
                 role.clone(),
                 started.elapsed(),
+                hit_combo,
             );
             // Cached bodies are stored serialized; parse for translation.
             let hit_body: serde_json::Value =
@@ -2822,12 +2821,7 @@ pub async fn anthropic_messages(
             inject_usage_cost(&mut anthropic_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(
-                &mut resp,
-                0,
-                Some("cache"),
-                cache_hit_combo_strategy(&state, &effective_model),
-            );
+            attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -3570,6 +3564,8 @@ pub async fn responses(
     if let Some(key) = &cache_key {
         if let Some(hit) = state.cache.get(key) {
             tracing::info!(model = %requested_model, "Responses cache HIT");
+            let hit_combo = cache_hit_combo(&state, &effective_model, model_list.is_some());
+            let hit_strategy = hit_combo.as_ref().and_then(|c| c.strategy.map(|(s, _)| s));
             record_cache_hit(
                 &state,
                 &requested_model,
@@ -3577,6 +3573,7 @@ pub async fn responses(
                 hit.usage,
                 role.clone(),
                 started.elapsed(),
+                hit_combo,
             );
             // Cached bodies are stored serialized; parse for translation.
             let hit_body: serde_json::Value =
@@ -3586,12 +3583,7 @@ pub async fn responses(
             inject_usage_cost(&mut responses_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(
-                &mut resp,
-                0,
-                Some("cache"),
-                cache_hit_combo_strategy(&state, &effective_model),
-            );
+            attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -5766,6 +5758,48 @@ pub(crate) fn check_auth_anthropic(
     }
 }
 
+/// Combo context of a cache hit, stored on its usage row
+/// (wave 54 audit): a hit on a combo stores the combo
+/// (and, on a direct combo request, its non-default
+/// strategy), so the usage export states the same combo /
+/// strategy a routed serve's row does instead of nulls.
+/// The trail carries no attempts — no walk happened.
+struct CacheHitCombo {
+    name: String,
+    chain_len: usize,
+    /// `(strategy, sticky_limit)` when the combo's
+    /// strategy is not the default fallback and the
+    /// request named the combo directly.
+    strategy: Option<(&'static str, Option<u32>)>,
+}
+
+/// The combo context of a cache hit on `effective_model`:
+/// the effective combo when there is one. A client
+/// `models[]` list never rotates (list order is the
+/// client's ranking), so a list hit states the combo with
+/// no strategy — header and stored row alike, exactly as
+/// on a routed serve (wave 54 audit).
+fn cache_hit_combo(
+    state: &AppState,
+    effective_model: &str,
+    has_model_list: bool,
+) -> Option<CacheHitCombo> {
+    let combo = state.registry.combo(effective_model)?;
+    let strategy = (!has_model_list)
+        .then(|| {
+            combo
+                .strategy
+                .sticky_limit()
+                .map(|limit| (combo.strategy.as_str(), Some(limit)))
+        })
+        .flatten();
+    Some(CacheHitCombo {
+        name: combo.name,
+        chain_len: combo.models.len(),
+        strategy,
+    })
+}
+
 /// Record a cache hit as a zero-cost usage row so dashboards and totals reflect
 /// cached traffic. `cached = true` keeps it distinct from a reported upstream
 /// response, and pricing forces cost to zero. Deferred (bounded
@@ -5779,12 +5813,34 @@ fn record_cache_hit(
     usage: Option<vibe_router_core::Usage>,
     role: Option<String>,
     latency: std::time::Duration,
+    combo: Option<CacheHitCombo>,
 ) {
     let usage = usage.unwrap_or_default();
+    let route_explanation = combo.as_ref().map(|combo| {
+        let mut value = json!({
+            "v": 1,
+            "combo": combo.name,
+            "chain_len": combo.chain_len,
+            "served": "cache",
+            "fell_back_past": Value::Null,
+            "failovers": 0,
+            "truncated": false,
+            "affinity": Value::Null,
+            "attempts": [],
+        });
+        if let Some((strategy, sticky_limit)) = combo.strategy {
+            value["combo_strategy"] = json!(strategy);
+            if let Some(limit) = sticky_limit {
+                value["sticky_limit"] = json!(limit);
+            }
+        }
+        value.to_string()
+    });
     let rec = vibe_router_storage::UsageRecord {
         requested_model: requested.to_string(),
         served_model: "cache".to_string(),
         provider: "cache".to_string(),
+        combo: combo.map(|combo| combo.name),
         status: 200,
         streamed,
         prompt_tokens: usage.prompt_tokens,
@@ -5798,6 +5854,7 @@ fn record_cache_hit(
         // bucket no request was measured in.
         latency,
         role,
+        route_explanation,
         ..vibe_router_storage::UsageRecord::default()
     };
     state.record_usage_deferred(rec);
@@ -6130,21 +6187,19 @@ fn explanation_failovers(explain: &Option<vibe_router_routing::RouteExplanation>
 /// client can tell a rotated serve from a ladder serve
 /// without reading the usage trail. Cache hits pass the
 /// effective combo's strategy (no walk happened, but the
-/// combo identity is the same); counts pass the directly
-/// requested combo's strategy the same way.
-/// Combo strategy header value for a cache hit on
-/// `effective_model`: the effective combo's stated strategy
-/// when it is not the default fallback (wave 52 audit — a
-/// hit used to drop the header a routed serve carries, so
-/// clients could not tell a rotated combo's replay from a
-/// ladder's). `None` for direct models and fallback combos,
-/// exactly as on a routed serve.
+/// combo identity is the same) unless the request carried
+/// a client `models[]` list, which never rotates (wave 54
+/// audit); counts pass the directly requested combo's
+/// strategy the same way.
+/// Combo strategy header value for a directly requested
+/// combo on `effective_model` (the count-tokens surface):
+/// the combo's stated strategy when it is not the default
+/// fallback. `None` for direct models and fallback
+/// combos, exactly as on a routed serve.
 fn cache_hit_combo_strategy(state: &AppState, effective_model: &str) -> Option<&'static str> {
-    let combo = state.registry.combo(effective_model)?;
-    combo
-        .strategy
-        .sticky_limit()
-        .map(|_| combo.strategy.as_str())
+    cache_hit_combo(state, effective_model, false)
+        .and_then(|combo| combo.strategy)
+        .map(|(strategy, _)| strategy)
 }
 
 fn attach_route_headers(
@@ -9301,7 +9356,9 @@ pub async fn api_usage_recent(
                         // or the side operation's name.
                         "operation": r.record.operation,
                         // Route explanation object, or null for
-                        // cache hits / disconnects / pre-v4 rows.
+                        // direct-model cache hits / disconnects /
+                        // pre-v4 rows (a combo cache hit carries
+                        // the combo/strategy trail, no attempts).
                         "route": route_explanation_value(
                             r.record.route_explanation.as_deref()
                         ),
@@ -9379,17 +9436,24 @@ fn usage_export_row(row: &vibe_router_storage::StoredUsage) -> Value {
 }
 
 /// One CSV cell: RFC 4180 quoting, plus a spreadsheet
-/// formula guard — a client-stated model/role name
-/// starting with `=`, `+`, `-`, `@`, tab, or CR is
-/// prefixed with `'` so opening the export in a
-/// spreadsheet cannot execute it.
+/// formula guard — a client-stated model/role name whose
+/// first non-whitespace/control character is `=`, `+`,
+/// `-`, `@`, or `|` is prefixed with `'` so opening the
+/// export in a spreadsheet cannot execute it (wave 54
+/// audit: leading spaces/control characters must not
+/// smuggle a formula past the guard, and `|` opens a
+/// DDE-style entry in some spreadsheets).
 fn usage_export_csv_cell(value: &Value) -> String {
     let raw = match value {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(text) => {
-            if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            let first = text
+                .trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+                .chars()
+                .next();
+            if matches!(first, Some('=' | '+' | '-' | '@' | '|')) {
                 format!("'{text}")
             } else {
                 text.clone()
@@ -9405,17 +9469,33 @@ fn usage_export_csv_cell(value: &Value) -> String {
 }
 
 /// `GET /api/usage/export?format=csv|jsonl&from_ms=&to_ms=&limit=`
-/// (wave 53 batch B) — admin-authed usage/audit export.
-/// Chronological rows in the inclusive epoch-ms range
-/// (either bound open), bounded by `limit` (default
-/// 1,000, max 10,000; one extra row is read so
-/// `x-vibe-export-truncated` states honestly whether the
-/// cap cut the range). Unknown params and malformed
-/// values are loud 400s, like `/api/usage/recent`.
+/// (wave 53 batch B) — usage/audit export behind the
+/// `/api/*` admin guard (an admin key when
+/// `server.admin_keys` is configured, else the inference
+/// key, else open in no-key mode). Chronological rows in
+/// the inclusive epoch-ms range (either bound open),
+/// bounded by `limit` (default 1,000, max 10,000; one
+/// extra row is read so `x-vibe-export-truncated` states
+/// honestly whether the cap cut the range, and
+/// `x-vibe-export-retention-truncated` states whether
+/// retention-folded history sits inside the range, so a
+/// folded export never reads as the complete record —
+/// wave 54 audit). Unknown params, duplicate params, and
+/// malformed values are loud 400s, like
+/// `/api/usage/recent`; an over-cap limit (even past
+/// u32) clamps to 10,000.
 pub async fn api_usage_export(
     State(state): State<Arc<AppState>>,
-    EnvelopeQuery(params): EnvelopeQuery<std::collections::HashMap<String, String>>,
+    EnvelopeQuery(pairs): EnvelopeQuery<Vec<(String, String)>>,
 ) -> Response {
+    // Pairs, not a map: a duplicate parameter must be a
+    // loud 400, never last-one-wins silently (wave 54).
+    let mut params: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (key, value) in pairs {
+        if params.insert(key.clone(), value).is_some() {
+            return bad_request(&format!("duplicate query parameter: `{key}`"));
+        }
+    }
     if let Some(unknown) = params
         .keys()
         .find(|k| !matches!(k.as_str(), "format" | "from_ms" | "to_ms" | "limit"))
@@ -9466,6 +9546,20 @@ pub async fn api_usage_export(
                 )
             }
             Ok(n) => n.min(10_000),
+            // Wave 54 audit: a digit string past u32 is an
+            // over-cap limit and clamps like any other,
+            // not a 400. Anything else unparsable stays
+            // loud.
+            Err(_)
+                if {
+                    let digits = raw.strip_prefix('+').unwrap_or(raw);
+                    !digits.is_empty()
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                        && digits.bytes().any(|b| b != b'0')
+                } =>
+            {
+                10_000
+            }
             Err(_) => {
                 return bad_request(&format!(
                     "invalid `limit` query parameter: `{raw}` (expected a positive integer)"
@@ -9483,6 +9577,13 @@ pub async fn api_usage_export(
     };
     let truncated = rows.len() > limit as usize;
     rows.truncate(limit as usize);
+    // Retention-folded history inside the range is a
+    // different incompleteness from the row cap: state
+    // it on its own header (wave 54 audit).
+    let retention_truncated = match state.store.export_folded_in_range(from_ms, to_ms) {
+        Ok(folded) => folded,
+        Err(e) => return persistence_error(&e.to_string()),
+    };
     let values: Vec<Value> = rows.iter().map(usage_export_row).collect();
     let (content_type, filename, body) = if format == "csv" {
         let mut body = USAGE_EXPORT_FIELDS.join(",");
@@ -9521,6 +9622,10 @@ pub async fn api_usage_export(
     headers.insert(
         "x-vibe-export-truncated",
         HeaderValue::from_static(if truncated { "true" } else { "false" }),
+    );
+    headers.insert(
+        "x-vibe-export-retention-truncated",
+        HeaderValue::from_static(if retention_truncated { "true" } else { "false" }),
     );
     resp
 }

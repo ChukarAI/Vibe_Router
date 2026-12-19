@@ -31,6 +31,11 @@ pub struct MemoryStore {
     combos: Mutex<Vec<RuntimeCombo>>,
     providers: Mutex<Vec<RuntimeProvider>>,
     next_id: std::sync::atomic::AtomicI64,
+    /// Inclusive `[min, max]` `ts_ms` span of rows the
+    /// ring has evicted, so an export over that span can
+    /// signal its incompleteness like the SQLite rollup
+    /// does (wave 54 audit).
+    evicted_range_ms: Mutex<Option<(i64, i64)>>,
 }
 
 fn now_secs() -> i64 {
@@ -63,7 +68,13 @@ impl UsageStore for MemoryStore {
         let mut g = self.rows.lock();
         g.push_front(row);
         while g.len() > MAX_ROWS {
-            g.pop_back();
+            if let Some(evicted) = g.pop_back() {
+                let mut range = self.evicted_range_ms.lock();
+                *range = Some(match *range {
+                    Some((min, max)) => (min.min(evicted.ts_ms), max.max(evicted.ts_ms)),
+                    None => (evicted.ts_ms, evicted.ts_ms),
+                });
+            }
         }
     }
 
@@ -97,6 +108,16 @@ impl UsageStore for MemoryStore {
         rows.reverse();
         rows.truncate(limit as usize);
         Ok(rows)
+    }
+
+    fn export_folded_in_range(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+    ) -> StorageResult<bool> {
+        Ok(self.evicted_range_ms.lock().is_some_and(|(min, max)| {
+            from_ms.is_none_or(|from| max >= from) && to_ms.is_none_or(|to| min <= to)
+        }))
     }
 
     fn totals(&self) -> StorageResult<Totals> {
@@ -277,6 +298,11 @@ mod tests {
         assert_eq!(s.rows.lock().len(), MAX_ROWS);
         // The newest row is still first.
         assert_eq!(s.recent(1).unwrap()[0].record.requested_model, "m2547");
+        // Wave 54 audit: evicted history is signalled to
+        // an export over its span, not silently absent.
+        assert!(s.export_folded_in_range(None, None).unwrap());
+        let far_future = now_secs() * 1000 + 86_400_000;
+        assert!(!s.export_folded_in_range(Some(far_future), None).unwrap());
     }
 
     #[test]
