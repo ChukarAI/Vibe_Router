@@ -30,11 +30,46 @@ pub struct ObservedLimit {
     /// Milliseconds from a `Retry-After` header, clamped the same way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// True when the stated reset hint exceeded
+    /// [`MAX_OBSERVED_COOLDOWN_MS`] and `reset_after_ms` was
+    /// clamped down to it: the real reset is at least that far
+    /// out, so a countdown to the clamped value would promise a
+    /// reset earlier than the provider stated. Omitted when
+    /// false (the common case) so existing consumers see the
+    /// old shape; `#[serde(default)]` keeps observations
+    /// serialized before this field existed readable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reset_clamped: bool,
     /// When this observation was taken (Unix epoch milliseconds).
     pub observed_at_ms: u64,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 impl ObservedLimit {
+    /// Age of this observation at `now_ms` (saturating: a clock
+    /// reading before `observed_at_ms` reports 0, never wraps).
+    pub fn age_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.observed_at_ms)
+    }
+
+    /// Milliseconds from `now_ms` until the stated window
+    /// reset, when a reset hint was reported. `None` when the
+    /// provider stated no reset (unknown, not zero); `Some(0)`
+    /// once the stated reset has passed. When
+    /// [`Self::reset_clamped`] is set this counts down the
+    /// clamped horizon, which is a floor on the real wait —
+    /// consumers must not present it as the reset instant.
+    pub fn reset_in_ms(&self, now_ms: u64) -> Option<u64> {
+        self.reset_after_ms.map(|reset| {
+            self.observed_at_ms
+                .saturating_add(reset)
+                .saturating_sub(now_ms)
+        })
+    }
+
     /// The cooldown the upstream is asking for, if it stated one:
     /// a positive `Retry-After` wins over the window-reset hint.
     /// `Retry-After: 0` ("retry now") must not suppress a valid
@@ -124,11 +159,15 @@ impl ObservedLimit {
         // must not shadow a valid generic reset carrying the
         // real window. A positive specific still wins, and a
         // lone zero specific is preserved as stated.
-        let reset_after_ms = reset_ms
+        let reset_raw_ms = reset_ms
             .filter(|&ms| ms > 0)
             .or(reset_generic_ms)
-            .or(reset_ms)
-            .map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
+            .or(reset_ms);
+        // Remember the clamp: the dashboard must not count down
+        // to a reset the provider placed further out than the
+        // 10-minute ceiling (see `reset_clamped`).
+        let reset_clamped = reset_raw_ms.is_some_and(|ms| ms > MAX_OBSERVED_COOLDOWN_MS);
+        let reset_after_ms = reset_raw_ms.map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
         let retry_after_ms = retry_ms.map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
 
         if limit_requests.is_none()
@@ -143,6 +182,7 @@ impl ObservedLimit {
             remaining_requests,
             reset_after_ms,
             retry_after_ms,
+            reset_clamped,
             observed_at_ms: now_ms,
         })
     }
@@ -544,6 +584,66 @@ mod tests {
         assert_eq!(o.retry_after_ms, Some(MAX_OBSERVED_COOLDOWN_MS));
         let o = parse(vec![("x-ratelimit-reset-requests", "99999999999")]).unwrap();
         assert_eq!(o.reset_after_ms, Some(MAX_OBSERVED_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn reset_clamped_marks_only_over_ceiling_reset_hints() {
+        // Over the 10-minute ceiling: clamped value + the flag,
+        // serialized so the dashboard can say ">=10m hint capped"
+        // instead of counting down to a reset that is not coming.
+        let o = parse(vec![("x-ratelimit-reset-requests", "2h")]).unwrap();
+        assert_eq!(o.reset_after_ms, Some(MAX_OBSERVED_COOLDOWN_MS));
+        assert!(o.reset_clamped);
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v["reset_clamped"], true);
+        // Exactly at the ceiling is not a clamp.
+        let o = parse(vec![("x-ratelimit-reset-requests", "600")]).unwrap();
+        assert_eq!(o.reset_after_ms, Some(MAX_OBSERVED_COOLDOWN_MS));
+        assert!(!o.reset_clamped);
+        // Under it: no flag, and the field is omitted on the wire.
+        let o = parse(vec![("x-ratelimit-reset-requests", "30")]).unwrap();
+        assert!(!o.reset_clamped);
+        let v = serde_json::to_value(&o).unwrap();
+        assert!(v.get("reset_clamped").is_none(), "{v}");
+        // A clamped Retry-After alone does not set it: the flag
+        // describes the reset hint specifically.
+        let o = parse(vec![("retry-after", "3600")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(MAX_OBSERVED_COOLDOWN_MS));
+        assert!(!o.reset_clamped);
+        // The generic fallback carrying the over-ceiling hint
+        // sets it too (the chosen hint is what counts).
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "soon"),
+            ("x-ratelimit-reset", "3600"),
+        ])
+        .unwrap();
+        assert!(o.reset_clamped);
+        // Pre-field serialized observations still deserialize.
+        let old: ObservedLimit = serde_json::from_value(serde_json::json!({
+            "remaining_requests": 3,
+            "observed_at_ms": NOW,
+        }))
+        .unwrap();
+        assert!(!old.reset_clamped);
+    }
+
+    #[test]
+    fn reset_in_and_age_are_server_computed_from_observation() {
+        let o = parse(vec![
+            ("x-ratelimit-remaining-requests", "0"),
+            ("x-ratelimit-reset-requests", "90"),
+        ])
+        .unwrap();
+        assert_eq!(o.age_ms(NOW), 0);
+        assert_eq!(o.age_ms(NOW + 5_000), 5_000);
+        assert_eq!(o.reset_in_ms(NOW), Some(90_000));
+        assert_eq!(o.reset_in_ms(NOW + 30_000), Some(60_000));
+        assert_eq!(o.reset_in_ms(NOW + 120_000), Some(0), "reset passed");
+        // No reset hint: unknown, never a fabricated zero.
+        let o = parse(vec![("x-ratelimit-remaining-requests", "7")]).unwrap();
+        assert_eq!(o.reset_in_ms(NOW), None);
+        // Clock skew saturates instead of wrapping.
+        assert_eq!(o.age_ms(NOW - 1_000), 0);
     }
 
     #[test]

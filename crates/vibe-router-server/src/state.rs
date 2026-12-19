@@ -711,6 +711,21 @@ impl Drop for RefreshGuard<'_> {
     }
 }
 
+/// Read-only daily-budget view for `GET /api/status` (see
+/// [`DailyBudget::snapshot`]). Spend fields are `None` when no
+/// same-day total is cached: unknown, never a fabricated zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyBudgetSnapshot {
+    pub cap_micros: u64,
+    pub spent_today_micros: Option<u64>,
+    pub remaining_micros: Option<u64>,
+    /// Milliseconds until the UTC day rolls over and the cap
+    /// resets. Always in `(0, 86_400_000]`.
+    pub reset_in_ms: u64,
+    /// Age of the cached spend total, when one is reported.
+    pub spend_as_of_age_ms: Option<u64>,
+}
+
 impl DailyBudget {
     pub fn new(cap_micros: Option<u64>) -> Self {
         Self {
@@ -770,6 +785,57 @@ impl DailyBudget {
         if credited {
             inner.note_generation = inner.note_generation.wrapping_add(1);
         }
+    }
+
+    /// Read-only snapshot for dashboards: never refreshes, so a
+    /// 5s status poll cannot turn into a storage query (the
+    /// request path owns refresh; between requests the cached
+    /// total plus `note_spend` folds are what the gate itself
+    /// would answer from). `None` when no cap is configured.
+    /// With a cap but no same-day cached total — startup, day
+    /// rollover, a pending forced refresh after re-enabling —
+    /// spend and remaining are `None` (unknown), not zero: the
+    /// gate fails closed in exactly that state, and a dashboard
+    /// claiming "$0 spent, full cap remaining" would contradict
+    /// it.
+    pub fn snapshot(&self) -> Option<DailyBudgetSnapshot> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.snapshot_at(now_ms, Instant::now())
+    }
+
+    /// [`DailyBudget::snapshot`] with the clock explicit (tests
+    /// pin the UTC-midnight reset range deterministically).
+    fn snapshot_at(&self, now_ms: u64, now: Instant) -> Option<DailyBudgetSnapshot> {
+        // Cap lock before inner, matching `set_cap`, so the pair
+        // (cap, cached total) is one generation.
+        let cap = (*self.cap_micros.lock())?;
+        let day_start = utc_day_start((now_ms / 1000) as i64);
+        // Next UTC midnight in epoch ms; `now_ms` inside the day
+        // keeps the result in (0, 86_400_000].
+        let reset_in_ms = ((day_start + 86_400) as u64)
+            .saturating_mul(1000)
+            .saturating_sub(now_ms);
+        let inner = self.inner.lock();
+        // A pending forced refresh means the cached total
+        // predates the cap being enabled and may miss spend
+        // accrued while it was off: unknown until it lands.
+        let cached = match inner.cached {
+            Some(c) if c.day_start == day_start && !inner.force_refresh => Some(c),
+            _ => None,
+        };
+        Some(DailyBudgetSnapshot {
+            cap_micros: cap,
+            spent_today_micros: cached.map(|c| c.spend_micros),
+            remaining_micros: cached.map(|c| cap.saturating_sub(c.spend_micros)),
+            reset_in_ms,
+            spend_as_of_age_ms: cached.map(|c| {
+                now.checked_duration_since(c.refreshed_at)
+                    .map_or(0, |d| d.as_millis() as u64)
+            }),
+        })
     }
 
     /// Re-read today's recorded spend when the cache is stale
@@ -3343,6 +3409,78 @@ mod tests {
 
     fn cached_spend(budget: &DailyBudget) -> Option<u64> {
         budget.inner.lock().cached.map(|c| c.spend_micros)
+    }
+
+    #[test]
+    fn budget_snapshot_null_unknown_remaining_and_reset_range() {
+        // No cap: no snapshot at all (the status field is null,
+        // not a zero cap).
+        assert_eq!(DailyBudget::new(None).snapshot(), None);
+
+        // Cap set, nothing cached: spend/remaining unknown, not
+        // 0 / full-cap — the gate fails closed in this state.
+        let budget = DailyBudget::new(Some(1_000));
+        let snap = budget.snapshot().expect("cap set");
+        assert_eq!(snap.cap_micros, 1_000);
+        assert_eq!(snap.spent_today_micros, None);
+        assert_eq!(snap.remaining_micros, None);
+        assert_eq!(snap.spend_as_of_age_ms, None);
+        assert!(
+            snap.reset_in_ms > 0 && snap.reset_in_ms <= 86_400_000,
+            "reset in (0, 24h]: {}",
+            snap.reset_in_ms
+        );
+
+        // Same-day cache: spend, remaining (saturating at the
+        // cap), and the cache age are reported.
+        let today = utc_day_start(now_unix_secs());
+        budget.inner.lock().cached = Some(CachedSpend {
+            day_start: today,
+            refreshed_at: Instant::now(),
+            spend_micros: 250,
+        });
+        let snap = budget.snapshot().unwrap();
+        assert_eq!(snap.spent_today_micros, Some(250));
+        assert_eq!(snap.remaining_micros, Some(750));
+        assert!(snap.spend_as_of_age_ms.is_some());
+        budget.inner.lock().cached.as_mut().unwrap().spend_micros = 1_500;
+        assert_eq!(
+            budget.snapshot().unwrap().remaining_micros,
+            Some(0),
+            "overspend saturates remaining at zero"
+        );
+
+        // Yesterday's total and a pending forced refresh both
+        // read unknown again.
+        budget.inner.lock().cached.as_mut().unwrap().day_start = today - 86_400;
+        assert_eq!(budget.snapshot().unwrap().spent_today_micros, None);
+        budget.inner.lock().cached.as_mut().unwrap().day_start = today;
+        budget.inner.lock().force_refresh = true;
+        assert_eq!(
+            budget.snapshot().unwrap().spent_today_micros,
+            None,
+            "pre-enable total cannot answer for today"
+        );
+
+        // Reset range pinned at the day boundary: 1ms before UTC
+        // midnight resets in 1ms; exactly at midnight a full day
+        // remains (the new day has just started).
+        let budget = DailyBudget::new(Some(10));
+        let midnight_ms = (today as u64) * 1000;
+        assert_eq!(
+            budget
+                .snapshot_at(midnight_ms - 1, Instant::now())
+                .unwrap()
+                .reset_in_ms,
+            1
+        );
+        assert_eq!(
+            budget
+                .snapshot_at(midnight_ms, Instant::now())
+                .unwrap()
+                .reset_in_ms,
+            86_400_000
+        );
     }
 
     #[tokio::test]

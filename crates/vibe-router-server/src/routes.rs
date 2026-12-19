@@ -2841,6 +2841,17 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "open": connections_open,
             "rejected_total": connections_rejected,
         },
+        // Daily spend cap snapshot (read-only; the poll never
+        // triggers a budget refresh). Null when no cap is
+        // configured; spend/remaining null when no same-day
+        // total is cached — unknown, not zero.
+        "daily_budget": state.budget.snapshot().map(|b| json!({
+            "cap_micros": b.cap_micros,
+            "spent_today_micros": b.spent_today_micros,
+            "remaining_micros": b.remaining_micros,
+            "reset_in_ms": b.reset_in_ms,
+            "spend_as_of_age_ms": b.spend_as_of_age_ms,
+        })),
         // Authentication failures across every surface since
         // process start: credential probing must not be silent.
         "auth": {
@@ -4122,50 +4133,363 @@ pub async fn api_rate_delete(
     }
 }
 
+/// Provider part of a `provider/model` health key (the whole
+/// string when there is no `/`, matching health's own
+/// `provider_of`).
+fn provider_of_model(model: &str) -> &str {
+    model.split_once('/').map(|(p, _)| p).unwrap_or(model)
+}
+
+/// Measured block for one model from its trailing-24h
+/// aggregate: `null` when there are no samples (absence is
+/// "no evidence", never a fabricated 0% / 0ms).
+fn measured_model_json(aggregate: Option<&vibe_router_storage::ModelUsageAggregate>) -> Value {
+    match aggregate.filter(|a| a.samples >= 1) {
+        Some(a) => json!({
+            "samples": a.samples,
+            "success_samples": a.success_samples,
+            "success_rate": a.success_rate,
+            "latency_p50_ms": a.latency_p50_ms,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// One provider's seed for the `/api/health` rollup: identity,
+/// declared models (qualified), and key-pool state, gathered
+/// from the registry (serving) or storage (disabled).
+struct ProviderRollupSeed {
+    id: String,
+    display_name: String,
+    enabled: bool,
+    declared_models: Vec<String>,
+    keys_healthy: usize,
+    keys_total: usize,
+    earliest_cooldown_ms: Option<u64>,
+}
+
+/// Build one `providers[]` rollup entry for `GET /api/health`.
+///
+/// Quota is the *lowest* provider-reported remaining among
+/// reporting models — never summed across models or keys,
+/// because each report describes one model's window on
+/// whichever key served it and a sum would promise capacity
+/// failover cannot guarantee. Measured pools the aggregates of
+/// the provider's served model keys only (declared ∪ tracked):
+/// combo/alias-addressed rows also aggregate under the
+/// requested name, and pooling those keys too would count one
+/// request twice. No provider latency is reported: per-model
+/// p50s do not pool into an honest provider p50.
+fn provider_rollup_json(
+    seed: &ProviderRollupSeed,
+    health_by_model: &HashMap<String, &vibe_router_health::ModelHealth>,
+    circuits_by_provider: &HashMap<String, &vibe_router_health::CircuitSnapshot>,
+    aggregates: Option<&HashMap<String, vibe_router_storage::ModelUsageAggregate>>,
+    now_ms: u64,
+) -> Value {
+    // Declared ∪ tracked for a serving provider (passthrough
+    // models are tracked but undeclared; declared models may
+    // be untracked). A disabled provider serves nothing: its
+    // stale tracked entries are history, so health/quota read
+    // unknown/none and only declared keys pool measured rows.
+    let mut union: std::collections::BTreeSet<String> =
+        seed.declared_models.iter().cloned().collect();
+    if seed.enabled {
+        for model in health_by_model.keys() {
+            if provider_of_model(model) == seed.id {
+                union.insert(model.clone());
+            }
+        }
+    }
+
+    let mut health_counts = json!({
+        "healthy": 0, "cooling": 0, "degraded": 0, "unknown": 0,
+    });
+    for model in &union {
+        let word = if seed.enabled {
+            health_by_model
+                .get(model)
+                .map(|h| h.health_word())
+                .unwrap_or("unknown")
+        } else {
+            "unknown"
+        };
+        health_counts[word] = json!(health_counts[word].as_u64().unwrap_or(0) + 1);
+    }
+
+    // Quota: models reporting a remaining figure, and the
+    // lowest such report (ties break by model name via the
+    // BTreeSet walk, so the answer is deterministic).
+    let mut models_reporting = 0usize;
+    let mut lowest: Option<Value> = None;
+    let mut lowest_remaining = u64::MAX;
+    if seed.enabled {
+        for model in &union {
+            let Some(observed) = health_by_model
+                .get(model)
+                .and_then(|h| h.observed_limit.as_ref())
+            else {
+                continue;
+            };
+            let Some(remaining) = observed.remaining_requests else {
+                continue;
+            };
+            models_reporting += 1;
+            if remaining < lowest_remaining {
+                lowest_remaining = remaining;
+                lowest = Some(json!({
+                    "model": model,
+                    "remaining_requests": remaining,
+                    "limit_requests": observed.limit_requests,
+                    "reset_in_ms": observed.reset_in_ms(now_ms),
+                    "age_ms": observed.age_ms(now_ms),
+                    "reset_clamped": observed.reset_clamped,
+                }));
+            }
+        }
+    }
+
+    // Measured: pool samples/successes over served keys only.
+    // `null` when storage failed (aggregates `None`) or no
+    // pooled samples exist — the top-level `measured_available`
+    // distinguishes the two.
+    let measured = aggregates.and_then(|aggregates| {
+        let (mut samples, mut success_samples) = (0u64, 0u64);
+        for model in &union {
+            if let Some(a) = aggregates.get(model) {
+                samples = samples.saturating_add(a.samples);
+                success_samples = success_samples.saturating_add(a.success_samples);
+            }
+        }
+        (samples >= 1).then(|| {
+            json!({
+                "samples": samples,
+                "success_samples": success_samples,
+                "success_rate": success_samples as f64 / samples as f64,
+            })
+        })
+    });
+
+    json!({
+        "id": seed.id,
+        "display_name": seed.display_name,
+        "enabled": seed.enabled,
+        "circuit": circuits_by_provider.get(&seed.id).map(|c| json!({
+            "state": c.state,
+            "consecutive_failures": c.consecutive_failures,
+            "tripped_until_ms": c.tripped_until_ms,
+            "last_latency_ms": c.last_latency_ms,
+        })),
+        "keys": {
+            "healthy": seed.keys_healthy,
+            "total": seed.keys_total,
+            "earliest_cooldown_ms": seed.earliest_cooldown_ms,
+        },
+        "health_counts": health_counts,
+        "quota": {
+            "models_reporting": models_reporting,
+            "models_declared": seed.declared_models.len(),
+            "lowest_remaining": lowest,
+        },
+        "measured": measured,
+    })
+}
+
 /// `GET /api/health` — provider health, latencies, and circuit breaker states.
+///
+/// Additive quota/health surface for the dashboard cards:
+/// per-model provider/cooling/RPM-remaining/last-success/
+/// in-flight/measured fields, a top-level `providers[]` rollup
+/// (keys, circuit, health counts, lowest-reported quota,
+/// pooled measured success), and `measured_window_secs` /
+/// `measured_available`. A storage failure degrades measured
+/// to unavailable (`measured_available: false`, measured
+/// blocks null) with a 200 — health itself must not go dark
+/// because the usage store did.
 pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     let circuits = state.health.circuit_snapshots();
     let models = state.health.snapshot();
+    let now = Instant::now();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    // TTL-cached + single-flight (45s), shared with
+    // /v1/models: the 5s dashboard poll costs no scan.
+    let (aggregates, measured_available) = match state.model_aggregates_cached().await {
+        Ok(aggregates) => (Some(aggregates), true),
+        Err(e) => {
+            tracing::warn!(
+                "health measured aggregates unavailable, reporting measured as unknown: {e}"
+            );
+            (None, false)
+        }
+    };
+    let health_by_model: HashMap<String, &vibe_router_health::ModelHealth> =
+        models.iter().map(|m| (m.model.clone(), m)).collect();
+    let circuits_by_provider: HashMap<String, &vibe_router_health::CircuitSnapshot> =
+        circuits.iter().map(|c| (c.provider.clone(), c)).collect();
+
     let models_json: Vec<Value> = models
-        .into_iter()
+        .iter()
         .map(|m| {
             let mut entry = json!({
                 "model": m.model,
+                "provider": provider_of_model(&m.model),
                 "cooling": m.is_cooling(),
+                // Milliseconds until the cooldown/pacing window
+                // lifts (same remaining-duration semantics as
+                // /api/status), null when not cooling.
+                "cooling_until_ms": m.cooling_until.map(|t| {
+                    t.checked_duration_since(now)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0)
+                }),
                 "health": m.health_word(),
                 "backoff_level": m.backoff_level,
+                "in_flight": m.in_flight,
+                // Age of the last success this process observed;
+                // null = never observed succeeding, not "just now".
+                "last_success_age_secs": m.last_success_at.map(|t| {
+                    now.checked_duration_since(t)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                }),
                 // Untracked (no configured limit) reports 0, not
                 // the unbounded tracker's raw count — consistent
                 // with /api/status and GET /v1/models.
                 "rpm_used": if m.rpm_limit > 0 { m.rpm_used } else { 0 },
                 "rpm_limit": (m.rpm_limit > 0).then_some(m.rpm_limit),
-                "last_error": m.last_error.map(|e| json!({"status": e.status})),
+                // Configured-RPM headroom; null when no limit is
+                // configured (unknown, not zero remaining).
+                "rpm_remaining": (m.rpm_limit > 0)
+                    .then(|| m.rpm_limit.saturating_sub(m.rpm_used)),
+                "rpm_reset_after_ms": m.rpm_reset_after_ms,
+                "last_error": m.last_error.as_ref().map(|e| json!({"status": e.status})),
+                "measured": measured_model_json(
+                    aggregates.as_deref().and_then(|a| a.get(&m.model)),
+                ),
             });
             // Backwards-compatible addition: `observed_limit` appears only
             // once the upstream has actually sent rate-limit headers for
             // this model; consumers written before it see the old shape.
+            // Server-computed `reset_in_ms` (null = reset unknown) and
+            // `age_ms` ride along so clients never do clock math
+            // against `observed_at_ms`.
             if let Some(observed) = &m.observed_limit {
-                if let Ok(v) = serde_json::to_value(observed) {
+                if let Ok(mut v) = serde_json::to_value(observed) {
+                    v["reset_in_ms"] = json!(observed.reset_in_ms(now_ms));
+                    v["age_ms"] = json!(observed.age_ms(now_ms));
                     entry["observed_limit"] = v;
                 }
             }
             entry
         })
         .collect();
+
+    // Provider rollup seeds: serving providers from the
+    // registry, then disabled runtime providers from storage
+    // (absent from the registry by design, but the operator
+    // must still see them — same merge as /api/providers). A
+    // storage failure degrades to serving-only rather than
+    // darkening health, matching the measured degradation.
+    let stored = match state.store.list_providers() {
+        Ok(stored) => stored,
+        Err(e) => {
+            tracing::warn!(
+                "health provider rollup: stored providers unavailable, \
+                 disabled providers omitted: {e}"
+            );
+            Vec::new()
+        }
+    };
+    let stored_enabled: HashMap<&str, Option<bool>> = stored
+        .iter()
+        .map(|rp| (rp.id.as_str(), rp.enabled))
+        .collect();
+    let registry = state.registry.clone();
+    let mut seeds: Vec<ProviderRollupSeed> = Vec::new();
+    for id in registry.provider_ids() {
+        let Some(p) = registry.provider(&id) else {
+            continue;
+        };
+        // A file provider always serves; a runtime registration
+        // serves unless explicitly disabled in storage.
+        let enabled = registry.is_file_provider(&p.id)
+            || stored_enabled
+                .get(p.id.as_str())
+                .copied()
+                .flatten()
+                .unwrap_or(true);
+        seeds.push(ProviderRollupSeed {
+            declared_models: p
+                .models
+                .iter()
+                .map(|m| format!("{}/{}", p.id, m.id))
+                .collect(),
+            keys_healthy: p.key_pool.healthy_keys(),
+            keys_total: p.key_pool.total_keys(),
+            earliest_cooldown_ms: p.key_pool.earliest_cooldown().map(|d| d.as_millis() as u64),
+            id: p.id.clone(),
+            display_name: p.display_name.clone(),
+            enabled,
+        });
+    }
+    let mut disabled: Vec<&vibe_router_storage::RuntimeProvider> = stored
+        .iter()
+        .filter(|rp| {
+            rp.enabled == Some(false)
+                && !registry.is_file_provider(&rp.id)
+                && registry.provider(&rp.id).is_none()
+        })
+        .collect();
+    disabled.sort_by(|a, b| a.id.cmp(&b.id));
+    for rp in disabled {
+        let built = vibe_router_providers::build_provider(&crate::state::provider_from_runtime(rp));
+        seeds.push(ProviderRollupSeed {
+            declared_models: rp
+                .models
+                .iter()
+                .map(|m| format!("{}/{}", rp.id, m.id))
+                .collect(),
+            // Not serving: no key is healthy in service, and the
+            // discarded live pool's cooldowns are unknown (null),
+            // not a fabricated "all clear".
+            keys_healthy: 0,
+            keys_total: built.key_pool.total_keys(),
+            earliest_cooldown_ms: None,
+            id: rp.id.clone(),
+            display_name: built.display_name,
+            enabled: false,
+        });
+    }
+    let providers_json: Vec<Value> = seeds
+        .iter()
+        .map(|seed| {
+            provider_rollup_json(
+                seed,
+                &health_by_model,
+                &circuits_by_provider,
+                aggregates.as_deref(),
+                now_ms,
+            )
+        })
+        .collect();
+
     // Additive disambiguation: health only tracks models it has
     // seen traffic or limits for, so an empty `models` beside a
     // non-zero registry and a fresh uptime means "no traffic
     // yet", not "nothing is registered" or "health is broken".
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(state.started_at_unix);
+    let now_unix = now_ms / 1000;
     Json(json!({
         "circuits": circuits,
         "tracked_models": models_json.len(),
         "registry_models": state.registry.list().len(),
         "started_at_unix": state.started_at_unix,
         "uptime_secs": now_unix.saturating_sub(state.started_at_unix),
+        "measured_window_secs": crate::state::MODEL_AGGREGATE_WINDOW.as_secs(),
+        "measured_available": measured_available,
+        "providers": providers_json,
         "models": models_json,
     }))
     .into_response()
@@ -5311,6 +5635,33 @@ mod storage_error_tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "/api/providers"
         );
+    }
+
+    /// Wave 28 batch 2: a storage failure degrades
+    /// `/api/health` measured to unavailable with a 200 —
+    /// health must not go dark because the usage store did,
+    /// and unknown measured is null, never zero traffic.
+    #[tokio::test]
+    async fn api_health_degrades_measured_on_storage_error() {
+        let state = failing_state().await;
+        let _ = state.health.reserve("p/m");
+        let resp = api_health(State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK, "health stays up");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["measured_available"], false, "{v}");
+        assert_eq!(v["measured_window_secs"], 86_400, "{v}");
+        assert!(v["providers"].is_array(), "{v}");
+        let entry = v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model"] == "p/m")
+            .expect("tracked model");
+        assert_eq!(entry["provider"], "p", "{entry}");
+        assert_eq!(entry["measured"], Value::Null, "{entry}");
     }
 
     /// A failed usage record has no known cost: `None`, never $0.
@@ -6774,5 +7125,336 @@ mod wave24_admin_tests {
                 .collect();
         let resp = api_usage_recent(State(state), EnvelopeQuery(params)).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod wave28_quota_tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn state_from(toml: &str) -> Arc<AppState> {
+        let cfg = vibe_router_config::AppConfig::parse_str(toml).expect("fixture config");
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    fn find<'a>(rows: &'a Value, key: &str, want: &str) -> &'a Value {
+        rows.as_array()
+            .expect("array")
+            .iter()
+            .find(|r| r[key] == want)
+            .unwrap_or_else(|| panic!("no row {key}={want} in {rows}"))
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    const WITH_PROVIDERS: &str = "[storage]\nsqlite_path = \"\"\n\
+        [limits.rate_limits.\"p/m1\"]\nscope = \"RequestsPerMinute\"\nlimit = 10\nsafety_margin_pct = 100\n\
+        [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\napi_keys = [\"k1\", \"k2\"]\n\
+        [[providers.models]]\nid = \"m1\"\n\
+        [[providers.models]]\nid = \"m2\"\n\
+        [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+        [[providers.models]]\nid = \"n\"\n";
+
+    /// Wave 28 batch 2: per-model health fields and the
+    /// providers[] rollup — lowest reported quota (never
+    /// summed), key cooldowns, circuit null vs closed, and
+    /// unknown measured/quota as nulls, not zeros.
+    #[tokio::test]
+    async fn health_fields_and_provider_rollup_lowest_not_sum() {
+        let state = state_from(WITH_PROVIDERS).await;
+        // m1: one RPM slot booked, attempt still in flight, no
+        // success observed yet.
+        let _ = state.health.reserve("p/m1");
+        // m2: success observed, then an observed pacing window.
+        state
+            .health
+            .record("p/m2", vibe_router_core::Outcome::Success);
+        state
+            .health
+            .apply_observed_cooldown("p/m2", Duration::from_secs(30));
+        // Quota reports: m1 has 40/100 left resetting in 90s;
+        // m2 has 7/50 left with an over-ceiling reset hint.
+        let observed = |limit: &str, remaining: &str, reset: &str| {
+            vibe_router_health::ObservedLimit::from_headers(
+                [
+                    ("x-ratelimit-limit-requests", limit),
+                    ("x-ratelimit-remaining-requests", remaining),
+                    ("x-ratelimit-reset-requests", reset),
+                ],
+                now_ms(),
+            )
+            .expect("observed limit parses")
+        };
+        state
+            .health
+            .record_observed_limit("p/m1", observed("100", "40", "90"));
+        state
+            .health
+            .record_observed_limit("p/m2", observed("50", "7", "3600"));
+        // One of p's two keys cooling.
+        state
+            .registry
+            .provider("p")
+            .expect("provider p")
+            .key_pool
+            .mark_cooldown(0, Some(Duration::from_secs(60)));
+
+        let resp = api_health(State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["measured_window_secs"], 86_400, "{body}");
+        assert_eq!(body["measured_available"], true, "{body}");
+
+        // Per-model fields.
+        let m1 = find(&body["models"], "model", "p/m1");
+        assert_eq!(m1["provider"], "p", "{m1}");
+        assert_eq!(m1["cooling"], false);
+        assert_eq!(m1["cooling_until_ms"], Value::Null);
+        assert_eq!(m1["in_flight"], 1, "{m1}");
+        assert_eq!(
+            m1["last_success_age_secs"],
+            Value::Null,
+            "never observed succeeding is null, not 0: {m1}"
+        );
+        assert_eq!(m1["rpm_limit"], 10);
+        assert_eq!(m1["rpm_used"], 1);
+        assert_eq!(m1["rpm_remaining"], 9, "{m1}");
+        let rpm_reset = m1["rpm_reset_after_ms"].as_u64().expect("rpm reset");
+        assert!(rpm_reset > 0 && rpm_reset <= 60_000, "{m1}");
+        assert_eq!(m1["measured"], Value::Null, "no rows yet: {m1}");
+        let reset_in = m1["observed_limit"]["reset_in_ms"]
+            .as_u64()
+            .expect("server-computed reset_in_ms");
+        assert!(reset_in > 80_000 && reset_in <= 90_000, "{m1}");
+        assert!(
+            m1["observed_limit"]["age_ms"].as_u64().expect("age_ms") < 5_000,
+            "{m1}"
+        );
+        assert!(
+            m1["observed_limit"].get("reset_clamped").is_none(),
+            "unclamped hint omits the flag: {m1}"
+        );
+
+        let m2 = find(&body["models"], "model", "p/m2");
+        assert_eq!(m2["cooling"], true, "{m2}");
+        let cooling = m2["cooling_until_ms"].as_u64().expect("cooling ms");
+        assert!(cooling > 0 && cooling <= 30_000, "{m2}");
+        assert!(
+            m2["last_success_age_secs"].as_u64().expect("success age") <= 1,
+            "{m2}"
+        );
+        assert_eq!(
+            m2["rpm_remaining"],
+            Value::Null,
+            "no configured limit: remaining unknown, not zero: {m2}"
+        );
+        assert_eq!(m2["observed_limit"]["reset_clamped"], true, "{m2}");
+
+        // Provider rollup: lowest reported (7), never the sum (47).
+        let p = find(&body["providers"], "id", "p");
+        assert_eq!(p["enabled"], true, "{p}");
+        assert_eq!(p["circuit"]["state"], "closed", "{p}");
+        assert_eq!(p["keys"]["healthy"], 1, "{p}");
+        assert_eq!(p["keys"]["total"], 2, "{p}");
+        let earliest = p["keys"]["earliest_cooldown_ms"]
+            .as_u64()
+            .expect("earliest key cooldown");
+        assert!(earliest > 0 && earliest <= 60_000, "{p}");
+        assert_eq!(
+            p["health_counts"],
+            json!({"healthy": 0, "cooling": 1, "degraded": 0, "unknown": 1}),
+            "{p}"
+        );
+        assert_eq!(p["quota"]["models_reporting"], 2, "{p}");
+        assert_eq!(p["quota"]["models_declared"], 2, "{p}");
+        let lowest = &p["quota"]["lowest_remaining"];
+        assert_eq!(lowest["model"], "p/m2", "{p}");
+        assert_eq!(
+            lowest["remaining_requests"], 7,
+            "lowest reported, never summed across models: {p}"
+        );
+        assert_eq!(lowest["limit_requests"], 50, "{p}");
+        assert_eq!(lowest["reset_clamped"], true, "{p}");
+        assert!(
+            lowest["reset_in_ms"].as_u64().expect("reset_in_ms") <= 600_000,
+            "{p}"
+        );
+        assert_eq!(p["measured"], Value::Null, "no measured rows: {p}");
+
+        // q: nothing observed at all — every unknown stays null.
+        let q = find(&body["providers"], "id", "q");
+        assert_eq!(q["enabled"], true, "{q}");
+        assert_eq!(q["circuit"], Value::Null, "no circuit evidence: {q}");
+        assert_eq!(q["keys"]["total"], 0, "{q}");
+        assert_eq!(q["keys"]["earliest_cooldown_ms"], Value::Null, "{q}");
+        assert_eq!(
+            q["health_counts"],
+            json!({"healthy": 0, "cooling": 0, "degraded": 0, "unknown": 1}),
+            "{q}"
+        );
+        assert_eq!(q["quota"]["models_reporting"], 0, "{q}");
+        assert_eq!(q["quota"]["models_declared"], 1, "{q}");
+        assert_eq!(
+            q["quota"]["lowest_remaining"],
+            Value::Null,
+            "no headers seen: quota unknown, not zero: {q}"
+        );
+        assert_eq!(q["measured"], Value::Null, "{q}");
+    }
+
+    /// Measured joins pool served model keys only: combo- and
+    /// alias-addressed rows aggregate under both the requested
+    /// name and the served `provider/model`, and pooling both
+    /// would count one request twice.
+    #[tokio::test]
+    async fn health_measured_pools_served_keys_only() {
+        let state = state_from(WITH_PROVIDERS).await;
+        // No rows: measured null everywhere, but available.
+        let body = body_json(api_health(State(state.clone())).await).await;
+        assert_eq!(body["measured_available"], true);
+        assert_eq!(find(&body["providers"], "id", "p")["measured"], Value::Null);
+
+        let record = |requested: &str, served: &str, provider: &str, status: u16, ms: u64| {
+            let state = state.clone();
+            let rec = vibe_router_storage::UsageRecord {
+                requested_model: requested.into(),
+                served_model: served.into(),
+                provider: provider.into(),
+                status,
+                latency: Duration::from_millis(ms),
+                ..Default::default()
+            };
+            async move { state.record_usage(rec).await }
+        };
+        // Combo-addressed success served by p/m1, a direct p/m1
+        // failure, an alias-addressed success served by p/m2,
+        // and one q/n success.
+        assert!(record("chain", "p/m1", "p", 200, 100).await.is_some());
+        assert!(record("p/m1", "p/m1", "p", 500, 999).await.is_some());
+        assert!(record("alias-x", "p/m2", "p", 200, 300).await.is_some());
+        assert!(record("q/n", "q/n", "q", 200, 50).await.is_some());
+        // Health entries so both p models appear in models[].
+        let _ = state.health.reserve("p/m1");
+        let _ = state.health.reserve("p/m2");
+        state.invalidate_aggregates_cache().await;
+
+        let body = body_json(api_health(State(state.clone())).await).await;
+        let m1 = find(&body["models"], "model", "p/m1");
+        assert_eq!(m1["measured"]["samples"], 2, "{m1}");
+        assert_eq!(m1["measured"]["success_samples"], 1, "{m1}");
+        assert_eq!(m1["measured"]["success_rate"], 0.5, "{m1}");
+        assert_eq!(m1["measured"]["latency_p50_ms"], 100, "{m1}");
+        let m2 = find(&body["models"], "model", "p/m2");
+        assert_eq!(m2["measured"]["samples"], 1, "{m2}");
+        assert_eq!(m2["measured"]["latency_p50_ms"], 300, "{m2}");
+
+        let p = find(&body["providers"], "id", "p");
+        assert_eq!(
+            p["measured"]["samples"], 3,
+            "served keys only: combo/alias keys must not double-count: {p}"
+        );
+        assert_eq!(p["measured"]["success_samples"], 2, "{p}");
+        let rate = p["measured"]["success_rate"].as_f64().expect("rate");
+        assert!((rate - 2.0 / 3.0).abs() < 1e-9, "{p}");
+        assert!(
+            p["measured"].get("latency_p50_ms").is_none(),
+            "no pooled provider latency: {p}"
+        );
+        let q = find(&body["providers"], "id", "q");
+        assert_eq!(q["measured"]["samples"], 1, "{q}");
+        assert_eq!(q["measured"]["success_rate"], 1.0, "{q}");
+    }
+
+    /// A disabled runtime provider still appears in the rollup
+    /// (enabled: false, health unknown, quota none) instead of
+    /// vanishing with the registry entry.
+    #[tokio::test]
+    async fn health_rollup_includes_disabled_provider() {
+        let state = state_from(WITH_PROVIDERS).await;
+        let create: ProviderInput = serde_json::from_value(json!({
+            "id": "dyn",
+            "base_url": "https://93.184.216.36/v1",
+            "api_keys": ["k"],
+            "models": [{"id": "d1"}]
+        }))
+        .unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(create)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let disable: ProviderInput =
+            serde_json::from_value(json!({"id": "dyn", "enabled": false})).unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(disable)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert!(state.registry.provider("dyn").is_none(), "not serving");
+
+        let body = body_json(api_health(State(state.clone())).await).await;
+        let dynp = find(&body["providers"], "id", "dyn");
+        assert_eq!(dynp["enabled"], false, "{dynp}");
+        assert_eq!(dynp["keys"]["healthy"], 0, "{dynp}");
+        assert_eq!(dynp["keys"]["total"], 1, "{dynp}");
+        assert_eq!(dynp["keys"]["earliest_cooldown_ms"], Value::Null, "{dynp}");
+        assert_eq!(
+            dynp["health_counts"],
+            json!({"healthy": 0, "cooling": 0, "degraded": 0, "unknown": 1}),
+            "{dynp}"
+        );
+        assert_eq!(dynp["quota"]["models_reporting"], 0, "{dynp}");
+        assert_eq!(dynp["quota"]["models_declared"], 1, "{dynp}");
+        assert_eq!(dynp["quota"]["lowest_remaining"], Value::Null, "{dynp}");
+        assert_eq!(dynp["measured"], Value::Null, "{dynp}");
+        // Serving providers are unaffected.
+        assert_eq!(find(&body["providers"], "id", "p")["enabled"], true);
+    }
+
+    /// `/api/status` daily_budget: null without a cap, unknown
+    /// spend with a cap but no cached total (and the poll must
+    /// not refresh it into existence), then known figures once
+    /// the request-path refresh has run.
+    #[tokio::test]
+    async fn status_daily_budget_null_unknown_then_known() {
+        let state = state_from(WITH_PROVIDERS).await;
+        let body = body_json(api_status(State(state.clone())).await).await;
+        assert_eq!(body["daily_budget"], Value::Null, "no cap: {body}");
+
+        let with_budget = "[storage]\nsqlite_path = \"\"\n\
+            [limits]\ndaily_budget_micros = 1000000\n\
+            [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+            [[providers.models]]\nid = \"m\"\n";
+        let state = state_from(with_budget).await;
+        for poll in 0..2 {
+            let body = body_json(api_status(State(state.clone())).await).await;
+            let budget = &body["daily_budget"];
+            assert_eq!(budget["cap_micros"], 1_000_000, "poll {poll}: {body}");
+            assert_eq!(
+                budget["spent_today_micros"],
+                Value::Null,
+                "cap set, no cache: spend unknown, not 0 (poll {poll}): {body}"
+            );
+            assert_eq!(budget["remaining_micros"], Value::Null, "{body}");
+            assert_eq!(budget["spend_as_of_age_ms"], Value::Null, "{body}");
+            let reset = budget["reset_in_ms"].as_u64().expect("reset_in_ms");
+            assert!(reset > 0 && reset <= 86_400_000, "{body}");
+        }
+
+        // The request path refreshes; note_spend folds after it.
+        state.budget.refresh(&state.backend).await;
+        state.budget.note_spend(250_000);
+        let body = body_json(api_status(State(state.clone())).await).await;
+        let budget = &body["daily_budget"];
+        assert_eq!(budget["spent_today_micros"], 250_000, "{body}");
+        assert_eq!(budget["remaining_micros"], 750_000, "{body}");
+        assert!(budget["spend_as_of_age_ms"].as_u64().is_some(), "{body}");
     }
 }

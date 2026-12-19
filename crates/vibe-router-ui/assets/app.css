@@ -346,6 +346,93 @@ h3 {
   color: var(--warn);
 }
 
+/* Provider Quota & Health cards (wave 28) */
+.quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 14px;
+}
+
+.quota-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quota-card:hover { border-color: rgba(245, 184, 0, 0.35); }
+
+.quota-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quota-provider {
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 14px;
+  word-break: break-all;
+}
+
+.quota-display {
+  color: var(--text-muted);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.quota-line {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-family: var(--mono);
+  word-break: break-word;
+}
+
+.quota-line b { color: var(--text); }
+
+.quota-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.quota-fill {
+  height: 100%;
+  background: var(--ok);
+  border-radius: 4px;
+}
+
+.quota-fill.mid { background: var(--warn); }
+.quota-fill.low { background: var(--err); }
+
+.quota-unknown {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-style: italic;
+}
+
+.budget-strip {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--warn);
+  border-radius: 10px;
+  padding: 12px 18px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.budget-strip .quota-line { font-size: 13px; }
+
 /* Roles Allocation Cards */
 .roles-grid {
   display: grid;

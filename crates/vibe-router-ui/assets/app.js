@@ -366,9 +366,16 @@ async function loadStatus() {
       cacheBadge.className = `badge ${cacheHits > cacheMisses ? "ok" : ""}`;
     }
 
+    // Quota/health cards + daily-budget strip. Countdowns and
+    // ages are server-computed durations anchored at fetch
+    // time (see fmtCountdown), refreshed by this 5s poll.
+    renderQuota(healthData, statusData, Date.now());
+
     loadAssignmentPreview();
   } catch (e) {
     console.error("Failed to load status:", e);
+    // Stale quota cards must not stand as current.
+    renderQuotaUnavailable();
     const circuitBadge = $("circuit-summary-badge");
     if (circuitBadge) {
       circuitBadge.textContent = "Status unavailable (stale)";
@@ -409,6 +416,302 @@ async function loadStatus() {
     loadAssignmentPreview();
   } finally {
     statusLoadInFlight = false;
+  }
+}
+
+// ---------------------------------------------------------------- PROVIDER QUOTA & HEALTH
+
+// Server durations (reset_in_ms, age_ms, earliest_cooldown_ms)
+// are anchored at fetch: the client clock never has to agree
+// with the server's, only measure elapsed time since the poll.
+function fmtDurationMs(ms) {
+  const secs = Math.max(0, Math.round(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return secs % 60 ? `${mins}m ${secs % 60}s` : `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  return mins % 60 ? `${hours}h ${mins % 60}m` : `${hours}h`;
+}
+
+function fmtCountdown(resetInMs, fetchedAt) {
+  const remaining = resetInMs - (Date.now() - fetchedAt);
+  return remaining <= 0 ? "due" : fmtDurationMs(remaining);
+}
+
+function fmtAge(ageMs, fetchedAt) {
+  return fmtDurationMs(ageMs + (Date.now() - fetchedAt));
+}
+
+function bareModel(providerId, model) {
+  const prefix = providerId + "/";
+  return model && model.startsWith(prefix) ? model.slice(prefix.length) : model;
+}
+
+function quotaBar(fraction, label) {
+  const pct = Math.max(0, Math.min(100, fraction * 100));
+  const bar = el("div", "quota-bar");
+  bar.title = label;
+  const fill = el("div", "quota-fill" + (pct < 10 ? " low" : pct < 25 ? " mid" : ""));
+  fill.style.width = pct + "%";
+  bar.appendChild(fill);
+  return bar;
+}
+
+function renderDailyBudget(budget, fetchedAt) {
+  const strip = $("daily-budget-strip");
+  if (!strip) return;
+  if (!budget) {
+    strip.hidden = true;
+    strip.replaceChildren();
+    return;
+  }
+  strip.hidden = false;
+  strip.replaceChildren();
+  const line = el("div", "quota-line");
+  line.appendChild(el("b", "", "Daily budget"));
+  if (budget.spent_today_micros == null || budget.remaining_micros == null) {
+    // Cap set but no cached same-day total: unknown, not $0.
+    line.appendChild(
+      document.createTextNode(
+        ` · cap ${fmtUsd(budget.cap_micros)} · spend unknown — no cached total yet (not $0)`
+      )
+    );
+  } else {
+    line.appendChild(
+      document.createTextNode(
+        ` · ${fmtUsd(budget.spent_today_micros)} spent of ${fmtUsd(budget.cap_micros)} cap · ${fmtUsd(budget.remaining_micros)} remaining`
+      )
+    );
+  }
+  strip.appendChild(line);
+  if (budget.spent_today_micros != null && budget.cap_micros > 0) {
+    // Spent fraction: colour by how much cap is left, matching
+    // the quota bars (low remaining = red).
+    const left = budget.remaining_micros / budget.cap_micros;
+    const bar = el("div", "quota-bar");
+    bar.title = "Daily budget remaining";
+    const fill = el(
+      "div",
+      "quota-fill" + (left < 0.1 ? " low" : left < 0.25 ? " mid" : "")
+    );
+    fill.style.width = Math.max(0, Math.min(100, left * 100)) + "%";
+    bar.appendChild(fill);
+    strip.appendChild(bar);
+  }
+  const meta = [`resets in ${fmtCountdown(budget.reset_in_ms, fetchedAt)} (UTC midnight)`];
+  if (budget.spend_as_of_age_ms != null) {
+    meta.push(`spend as of ${fmtAge(budget.spend_as_of_age_ms, fetchedAt)} ago`);
+  }
+  strip.appendChild(el("div", "quota-line", meta.join(" · ")));
+}
+
+// Worst-state badge: disabled/open/no-keys outrank cooling and
+// degraded, which outrank unknown; green only when every model
+// in view is healthy (unknown is not healthy).
+function quotaWorstBadge(p) {
+  const counts = p.health_counts || {};
+  const keys = p.keys || {};
+  const circuit = p.circuit || null;
+  if (p.enabled === false) return badge("disabled", "err", "Stored but not serving");
+  if (circuit && circuit.state === "open") return badge("circuit open", "err");
+  if (keys.total > 0 && keys.healthy === 0) return badge("no healthy keys", "err");
+  if (circuit && circuit.state === "half-open") return badge("circuit half-open", "warn");
+  if (counts.cooling > 0) return badge(`cooling (${counts.cooling})`, "cooling");
+  if (
+    counts.degraded > 0 ||
+    (circuit && circuit.state === "closed" && circuit.consecutive_failures > 0)
+  ) {
+    return badge("degraded", "degraded");
+  }
+  if (keys.total > 0 && keys.healthy < keys.total) return badge("keys cooling", "warn");
+  if (counts.unknown > 0) return badge("unknown", "", "No health evidence for some models");
+  if (counts.healthy > 0) return badge("healthy", "ok");
+  return badge("unknown", "", "No health evidence yet");
+}
+
+function renderQuotaCard(p, models, healthData, fetchedAt) {
+  const card = el("div", "quota-card");
+
+  const head = el("div", "quota-head");
+  const title = el("div");
+  title.appendChild(el("span", "quota-provider", p.id));
+  if (p.display_name && p.display_name !== p.id) {
+    title.appendChild(el("div", "quota-display", p.display_name));
+  }
+  head.appendChild(title);
+  head.appendChild(quotaWorstBadge(p));
+  card.appendChild(head);
+
+  // Keys / circuit / in-flight line.
+  const keys = p.keys || { healthy: 0, total: 0, earliest_cooldown_ms: null };
+  const parts = [];
+  if (p.enabled === false) {
+    parts.push(`disabled — not serving · ${keys.total} keys configured`);
+  } else {
+    parts.push(keys.total === 0 ? "no keys" : `keys ${keys.healthy}/${keys.total} healthy`);
+    if (keys.earliest_cooldown_ms != null && keys.healthy < keys.total) {
+      parts.push(`next key back in ${fmtCountdown(keys.earliest_cooldown_ms, fetchedAt)}`);
+    }
+    if (!p.circuit) {
+      parts.push("circuit unknown");
+    } else if (p.circuit.state === "open" && p.circuit.tripped_until_ms != null) {
+      parts.push(`circuit open · probes in ${fmtCountdown(p.circuit.tripped_until_ms, fetchedAt)}`);
+    } else if (p.circuit.state === "closed" && p.circuit.consecutive_failures > 0) {
+      parts.push(`circuit closed · ${p.circuit.consecutive_failures} recent failures`);
+    } else {
+      parts.push(`circuit ${p.circuit.state}`);
+    }
+  }
+  const inFlight = models.reduce((sum, m) => sum + (m.in_flight || 0), 0);
+  if (inFlight > 0) parts.push(`${inFlight} in flight`);
+  card.appendChild(el("div", "quota-line", parts.join(" · ")));
+
+  // Model health counts (declared + tracked union, server-side).
+  const counts = p.health_counts || {};
+  const countParts = ["healthy", "cooling", "degraded", "unknown"]
+    .filter((word) => counts[word] > 0)
+    .map((word) => `${counts[word]} ${word}`);
+  card.appendChild(
+    el(
+      "div",
+      "quota-line",
+      countParts.length ? `models: ${countParts.join(" · ")}` : "models: none declared or tracked"
+    )
+  );
+
+  // Quota: lowest reported remaining, never summed. The bar
+  // exists only when both limit and remaining are known.
+  const quota = p.quota || {};
+  const reporting =
+    quota.models_declared > 0
+      ? `${quota.models_reporting || 0} of ${quota.models_declared} models reporting quota`
+      : quota.models_reporting > 0
+        ? `${quota.models_reporting} passthrough models reporting quota · 0 declared`
+        : "0 models declared";
+  const lowest = quota.lowest_remaining || null;
+  if (!lowest) {
+    card.appendChild(
+      el("div", "quota-unknown", `Quota unknown — no rate-limit headers seen · ${reporting}`)
+    );
+  } else {
+    if (lowest.limit_requests != null && lowest.limit_requests > 0) {
+      card.appendChild(
+        quotaBar(
+          lowest.remaining_requests / lowest.limit_requests,
+          `${lowest.remaining_requests} of ${lowest.limit_requests} requests remaining (lowest reported)`
+        )
+      );
+    }
+    const resetPart = lowest.reset_clamped
+      ? "reset ≥10m after report (≥10m hint capped)"
+      : lowest.reset_in_ms == null
+        ? "reset unknown"
+        : `resets in ${fmtCountdown(lowest.reset_in_ms, fetchedAt)}`;
+    card.appendChild(
+      el(
+        "div",
+        "quota-line",
+        `Lowest reported: ${bareModel(p.id, lowest.model)} · ${lowest.remaining_requests}` +
+          `${lowest.limit_requests != null ? ` of ${lowest.limit_requests}` : ""} requests left · ` +
+          `${resetPart} · reported ${fmtAge(lowest.age_ms, fetchedAt)} ago · ${reporting}`
+      )
+    );
+  }
+
+  // Configured RPM is the router's own cap, labelled as such
+  // and kept separate from provider-reported quota above.
+  const capped = models
+    .filter((m) => m.rpm_limit != null)
+    .sort((a, b) => String(a.model).localeCompare(String(b.model)));
+  if (capped.length > 0) {
+    const shown = capped.slice(0, 3).map((m) => {
+      const left = m.rpm_remaining != null ? m.rpm_remaining : m.rpm_limit - (m.rpm_used || 0);
+      const reset =
+        m.rpm_reset_after_ms != null
+          ? ` · resets in ${fmtCountdown(m.rpm_reset_after_ms, fetchedAt)}`
+          : "";
+      return `${bareModel(p.id, m.model)} ${m.rpm_used || 0}/${m.rpm_limit} used · ${left} left${reset}`;
+    });
+    if (capped.length > shown.length) shown.push(`+${capped.length - shown.length} more`);
+    card.appendChild(
+      el("div", "quota-line", `Router cap (configured RPM): ${shown.join("; ")}`)
+    );
+  }
+
+  // Measured trailing-24h outcomes, pooled over served models.
+  if (healthData.measured_available === false) {
+    card.appendChild(
+      el("div", "quota-unknown", "Measured unavailable — storage error (not zero traffic)")
+    );
+  } else if (!p.measured) {
+    card.appendChild(el("div", "quota-unknown", "No measured traffic in 24h — unknown"));
+  } else {
+    const p50s = models
+      .filter((m) => m.measured && m.measured.latency_p50_ms != null)
+      .sort((a, b) => (b.measured.samples || 0) - (a.measured.samples || 0))
+      .slice(0, 3)
+      .map((m) => `${bareModel(p.id, m.model)} p50 ${m.measured.latency_p50_ms}ms`);
+    const p50Part = p50s.length
+      ? ` · ${p50s.join(" · ")}`
+      : p.measured.success_samples === 0
+        ? " · p50 unknown (no successes)"
+        : "";
+    card.appendChild(
+      el(
+        "div",
+        "quota-line",
+        `Measured 24h: ${(p.measured.success_rate * 100).toFixed(1)}% success · ${p.measured.samples} samples${p50Part}`
+      )
+    );
+  }
+
+  return card;
+}
+
+function renderQuota(healthData, statusData, fetchedAt) {
+  // The budget strip rides /api/status, so it renders even
+  // when /api/health failed.
+  renderDailyBudget(statusData ? statusData.daily_budget : null, fetchedAt);
+  const grid = $("quota-grid");
+  const note = $("quota-note");
+  if (!grid || !note) return;
+  if (!healthData || !Array.isArray(healthData.providers)) {
+    // Failed health fetch: clear the grid rather than leaving
+    // stale cards standing as current.
+    note.textContent = "unavailable (stale)";
+    note.className = "badge err";
+    grid.replaceChildren();
+    return;
+  }
+  note.textContent = `${healthData.providers.length} providers`;
+  note.className = "badge";
+  const modelsByProvider = {};
+  for (const m of healthData.models || []) {
+    const provider = m.provider || String(m.model || "").split("/")[0];
+    (modelsByProvider[provider] = modelsByProvider[provider] || []).push(m);
+  }
+  grid.replaceChildren(
+    ...healthData.providers.map((p) =>
+      renderQuotaCard(p, modelsByProvider[p.id] || [], healthData, fetchedAt)
+    )
+  );
+  if (healthData.providers.length === 0) {
+    grid.appendChild(el("p", "muted", "No providers configured — quota unknown."));
+  }
+}
+
+function renderQuotaUnavailable() {
+  const strip = $("daily-budget-strip");
+  if (strip) {
+    strip.hidden = true;
+    strip.replaceChildren();
+  }
+  const grid = $("quota-grid");
+  const note = $("quota-note");
+  if (grid) grid.replaceChildren();
+  if (note) {
+    note.textContent = "unavailable (stale)";
+    note.className = "badge err";
   }
 }
 

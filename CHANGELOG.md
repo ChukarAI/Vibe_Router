@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Quota/health dashboard cards** (wave 28 batch 2):
+  `GET /api/health` gains per-model `provider`,
+  `cooling_until_ms`, `rpm_reset_after_ms`, `rpm_remaining`
+  (null without a configured limit), `last_success_age_secs`
+  (null when never observed), `in_flight`, server-computed
+  `observed_limit.reset_in_ms` / `age_ms`, and a trailing-24h
+  `measured` block (null with no samples), plus top-level
+  `measured_window_secs`, `measured_available`, and a
+  `providers[]` rollup (enabled, circuit, key health with
+  earliest cooldown, health counts, quota as the *lowest*
+  reported remaining — never summed across models or keys —
+  and measured success pooled over served model keys only, so
+  combo/alias-addressed rows are not double-counted; disabled
+  runtime providers are included). A storage failure degrades
+  measured to unavailable with a 200 instead of darkening
+  health. `ObservedLimit` gains `reset_clamped` (omitted when
+  false) when a reset hint exceeded the 10-minute clamp.
+  `GET /api/status` gains `daily_budget` (null without a cap;
+  spend/remaining null when no same-day total is cached —
+  unknown, not zero; the poll never triggers a refresh). The
+  dashboard Status page renders Provider Quota & Health cards
+  and a daily-budget strip from these fields, stating unknown
+  quota/measured/spend as unknown.
+
 - **Generated `auto` models** (wave 28 batch 1): with
   `server.auto_combos` on (the default), the registry now also
   generates `auto`, `auto/coding`, `auto/fast`, and `auto/cheap`

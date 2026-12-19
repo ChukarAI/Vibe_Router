@@ -287,11 +287,58 @@ mod tests {
             !js.contains("url.replace(/^https?:\\/\\//, \"\")"),
             "proxy id must not derive from the raw URL (password in id)"
         );
+        // Wave 28 batch 2 quota/health cards: lowest-reported
+        // quota (never summed), unknown stated as unknown,
+        // router cap labelled separate from provider quota,
+        // measured-24h honesty (no traffic vs storage error),
+        // daily-budget unknown spend, countdowns anchored at
+        // fetch, and a failed health fetch clearing the grid.
+        for needle in [
+            "Quota unknown — no rate-limit headers seen",
+            "Lowest reported:",
+            "reset unknown",
+            "≥10m hint capped",
+            "reported ${fmtAge(lowest.age_ms, fetchedAt)} ago",
+            "Router cap (configured RPM):",
+            "No measured traffic in 24h — unknown",
+            "Measured unavailable — storage error (not zero traffic)",
+            "Measured 24h:",
+            "p50 unknown (no successes)",
+            "daily_budget",
+            "spend unknown — no cached total yet (not $0)",
+            "resetInMs - (Date.now() - fetchedAt)",
+            "renderQuota(healthData, statusData, Date.now())",
+            "renderQuotaUnavailable()",
+            "healthData.providers",
+            "models_reporting",
+            "lowest_remaining",
+            "earliest_cooldown_ms",
+            "quotaWorstBadge",
+            "no healthy keys",
+            "circuit unknown",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        // Dynamic values go through el()/textContent only.
+        assert!(
+            !js.contains(".innerHTML"),
+            "dashboard must never assign innerHTML"
+        );
+        assert!(html.contains("Provider Quota &amp; Health"));
+        assert!(html.contains("never summed across models or keys"));
+        assert!(html.contains("id=\"quota-grid\""));
+        assert!(html.contains("id=\"daily-budget-strip\""));
+        assert!(html.contains("id=\"quota-note\">loading…"));
         let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
         assert!(
             css.contains("overflow-x: auto"),
             "tab bar scrolls at phone width"
         );
         assert!(css.contains("white-space: nowrap"), "title does not wrap");
+        // Wave 28 quota grid: phone-safe auto-fit columns.
+        assert!(
+            css.contains("repeat(auto-fit, minmax(min(260px, 100%), 1fr))"),
+            "quota grid must fit a 390px phone without overflow"
+        );
     }
 }

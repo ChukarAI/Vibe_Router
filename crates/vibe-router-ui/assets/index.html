@@ -139,6 +139,21 @@
       </div>
     </div>
 
+    <!-- Provider quota & health cards (wave 28): quota is the
+         lowest provider-reported remaining among reporting
+         models (never summed across models/keys); measured is
+         trailing-24h recorded outcomes. Unknown is stated as
+         unknown, never as zero. -->
+    <div class="section-head" style="margin-top: 28px;">
+      <h2>Provider Quota &amp; Health</h2>
+      <span class="badge" id="quota-note">loading…</span>
+    </div>
+    <p class="section-desc" id="quota-basis">
+      Quota shows the lowest remaining reported by any model of the provider — reported figures are never summed across models or keys, and no headers seen means unknown, not zero. Measured success is trailing-24h recorded outcomes; the configured RPM is the router&rsquo;s own cap, separate from provider quota.
+    </p>
+    <div id="daily-budget-strip" class="budget-strip" hidden></div>
+    <div id="quota-grid" class="quota-grid"></div>
+
     <!-- Live Roles Assignment Banner Preview -->
     <div class="section-head" style="margin-top: 28px;">
       <h2>Active Orchestration Roles</h2>
