@@ -588,6 +588,54 @@ async fn combo_fails_over_on_503() {
 }
 
 #[tokio::test]
+async fn combo_fails_over_on_non_json_404() {
+    // Wave-31 rehearsal: a catalog candidate returning a bare
+    // non-JSON 404 stopped the free/auto chain as
+    // invalid_request_error. The candidate is router-chosen, so
+    // 404 is its fault: fail over to the backup. A client 400
+    // still stops the chain (next test half).
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad = MockUpstream::bytes(
+        404,
+        "text/html",
+        b"<html><body>404 Not Found</body></html>".to_vec(),
+    )
+    .await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "backup serves past the 404");
+    assert_eq!(
+        resp.headers()["x-vibe-router-provider"],
+        "good",
+        "failover is visible"
+    );
+
+    // Client-error half: upstream 400 is the request's fault and
+    // must NOT burn the backup.
+    let good2 = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad2 = MockUpstream::json(
+        400,
+        "Bad Request",
+        r#"{"error":{"message":"bad params","type":"invalid_request_error"}}"#,
+    )
+    .await;
+    let (base2, _state2) = spawn_server(&combo_cfg(&good2.url(), &bad2.url())).await;
+    let resp = client()
+        .post(format!("{base2}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(good2.request_count(), 0, "400 stops the chain");
+}
+
+#[tokio::test]
 async fn same_candidate_retry_then_failover() {
     // Retry row for 503 is absent by default, so this exercises the plain
     // failover path twice; a retry-config test below covers attempts.

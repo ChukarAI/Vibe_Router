@@ -2343,6 +2343,7 @@ fn build_router(
 fn policy_from_config(cfg: &AppConfig) -> Policy {
     Policy {
         request_budget: Duration::from_millis(cfg.strategy.request_budget_ms),
+        max_attempts: cfg.strategy.max_attempts,
         connect_timeout: Duration::from_millis(cfg.strategy.connect_timeout_ms),
         first_chunk_timeout: Duration::from_millis(cfg.strategy.first_chunk_timeout_ms),
         chunk_stall_timeout: Duration::from_millis(cfg.strategy.stall_timeout_ms),

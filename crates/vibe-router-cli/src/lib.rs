@@ -1939,9 +1939,10 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     ));
     for p in &cfg.providers {
         out.push_str(&format!(
-            "    - {:<16} ({} declared models)\n",
+            "    - {:<16} ({} declared model{})\n",
             sanitize_terminal(&p.id),
-            p.models.len()
+            p.models.len(),
+            if p.models.len() == 1 { "" } else { "s" }
         ));
     }
     out.push_str(&format!("  Combos configured:    {}\n", cfg.combos.len()));
@@ -4107,7 +4108,10 @@ fn render_tui(state: &TuiState, width: usize) -> String {
         lines.push(Some("• none".to_string()));
     }
     for (id, models) in &state.providers {
-        lines.push(Some(format!("• {id} ({models} declared models)")));
+        lines.push(Some(format!(
+            "• {id} ({models} declared model{})",
+            if *models == 1 { "" } else { "s" }
+        )));
     }
     lines.push(None);
     lines.push(Some(format!("VIRTUAL ALIASES: ({})", state.aliases.len())));

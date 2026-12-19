@@ -321,6 +321,77 @@ async fn client_error_stops_the_chain() {
 }
 
 #[tokio::test]
+async fn attempt_cap_bounds_combo_walk() {
+    // Wave 31 bounded failover: a long dead chain stops at
+    // max_attempts contacted sends, not at chain end / budget.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        (0..10).map(|i| format!("p{i}/m{i}")).collect(),
+    );
+    let mut scripts = HashMap::new();
+    for i in 0..10 {
+        scripts.insert(format!("m{i}"), vec![Script::Json(503, err_body("down"))]);
+    }
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 3,
+            ..quick_policy()
+        },
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 3, "cap is exact");
+    assert!(
+        err.message().contains("attempt cap 3 reached"),
+        "{}",
+        err.message()
+    );
+}
+
+#[tokio::test]
+async fn attempt_cap_counts_same_candidate_retries() {
+    // 502 retries once per TestClassifier; with cap 1 the retry
+    // send must not happen, and the chain must not advance.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 1,
+            ..quick_policy()
+        },
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let err = r.route(body).await.unwrap_err();
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert!(err.message().contains("attempt cap 1"), "{}", err.message());
+}
+
+#[tokio::test]
 async fn transport_failure_falls_over() {
     let mut chains = HashMap::new();
     chains.insert(

@@ -745,6 +745,18 @@ impl RouterConfig {
                 return Err(ConfigError::invalid(format!("{name} must be > 0")));
             }
         }
+        if s.max_attempts == 0 {
+            return Err(ConfigError::invalid("strategy.max_attempts must be > 0"));
+        }
+        // A cap past any real chain (auto chains cap at 64
+        // members) only disables the bound it names; 1024 is a
+        // generous typo guard, not a policy.
+        if s.max_attempts > 1024 {
+            return Err(ConfigError::invalid(format!(
+                "strategy.max_attempts {} exceeds the maximum 1024",
+                s.max_attempts
+            )));
+        }
         // Magnitude bounds: an absurd budget/delay (extra zeros
         // are the usual cause) would overflow Instant arithmetic
         // or pin a request far beyond any sane horizon. A week
@@ -2116,8 +2128,19 @@ pub struct StrategyConfig {
     #[serde(default)]
     pub retry: RetryConfig,
     /// Ceiling on total wall-clock spent on one request across all candidates.
-    #[serde(default = "default_request_budget_ms")]
+    /// `max_elapsed_ms` is accepted as an alias (set one, not both).
+    #[serde(default = "default_request_budget_ms", alias = "max_elapsed_ms")]
     pub request_budget_ms: u64,
+    /// Cap on contacted upstream sends for one client request
+    /// across the whole combo chain, same-candidate retries
+    /// included (multi-key rotation inside one send counts as
+    /// that send; blocked/malformed candidates never contacted
+    /// do not count). Default 16: a 64-member auto chain of dead
+    /// free endpoints must fail bounded, not walk every member
+    /// inside the wall-clock budget. `0` is a config error —
+    /// raise the cap explicitly for a longer chain.
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
     /// Time-to-first-byte budget per candidate.
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
@@ -2173,6 +2196,9 @@ pub struct StrategyConfig {
 fn default_request_budget_ms() -> u64 {
     180_000
 }
+fn default_max_attempts() -> u32 {
+    16
+}
 fn default_connect_timeout_ms() -> u64 {
     60_000
 }
@@ -2191,6 +2217,7 @@ impl Default for StrategyConfig {
         Self {
             retry: RetryConfig::default(),
             request_budget_ms: default_request_budget_ms(),
+            max_attempts: default_max_attempts(),
             connect_timeout_ms: default_connect_timeout_ms(),
             first_chunk_timeout_ms: default_first_chunk_timeout_ms(),
             stall_timeout_ms: default_stall_timeout_ms(),
@@ -2894,6 +2921,28 @@ id = "gpt-plain:free"
         let toml = format!("[server]\ncombo_latency_ordering = true\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(cfg.server.combo_latency_ordering);
+    }
+
+    #[test]
+    fn bounded_failover_defaults_and_alias_parse() {
+        // Wave 31: wall-clock bound is request_budget_ms (alias
+        // max_elapsed_ms); attempt cap defaults to 16.
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert_eq!(cfg.strategy.request_budget_ms, 180_000);
+        assert_eq!(cfg.strategy.max_attempts, 16);
+        let toml =
+            format!("[strategy]\nmax_elapsed_ms = 45000\nmax_attempts = 4\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("alias parses");
+        assert_eq!(cfg.strategy.request_budget_ms, 45_000);
+        assert_eq!(cfg.strategy.max_attempts, 4);
+        for bad in [
+            "[strategy]\nmax_attempts = 0\n",
+            "[strategy]\nmax_attempts = 1025\n",
+        ] {
+            let toml = format!("{bad}{MINIMAL_PROVIDER}");
+            let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+            assert!(err.to_string().contains("max_attempts"), "{err}");
+        }
     }
 
     #[test]

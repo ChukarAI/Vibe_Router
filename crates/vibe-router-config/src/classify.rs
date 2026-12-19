@@ -14,7 +14,12 @@
 //!   2. Status rules, in declaration order.
 //!   3. Built-in fallbacks: non-account 4xx are request-scoped (do NOT fall
 //!      over, do NOT cool down — that would remove a healthy connection from
-//!      rotation and hide the real cause); anything else is transient.
+//!      rotation and hide the real cause), except 404: the candidate was
+//!      chosen by the router from config/catalog, so an upstream 404 (JSON
+//!      model-not-found or a non-JSON error page alike) means that
+//!      candidate's model/endpoint is gone — fall over and cool it, or a
+//!      dead catalog entry stops the whole free/auto chain. Anything else
+//!      is transient. An explicit operator rule for 404 still wins.
 //!
 //! The classifier returns an [`Outcome`] carrying the cooldown and backoff
 //! level it decided, so the routing loop passes one value to health accounting
@@ -89,6 +94,20 @@ impl ConfigClassifier {
         // is never a reason to stop the chain or cool the model.
         if matches!(status, 401 | 403) {
             return Outcome::FailoverNoCooldown { status };
+        }
+        // Upstream 404 is a candidate fault, not a client fault:
+        // the client asked for a combo/auto model (or a declared
+        // provider/model) and the router picked this candidate.
+        // A catalog model that vanished — JSON `model_not_found`
+        // or a bare non-JSON 404 page — must fail over to the
+        // next chain member and cool briefly, not stop the chain
+        // as `invalid_request_error`. The client's own bad
+        // request is 400/422 and still stops the chain below.
+        if status == 404 {
+            return Outcome::Fallback(
+                Fallback::new(status)
+                    .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
+            );
         }
         if (400..500).contains(&status) && !matches!(status, 402 | 429) {
             return Outcome::ClientError { status };
@@ -341,6 +360,34 @@ mod tests {
                 "{status} {body} backs off from the previous level"
             );
         }
+    }
+
+    #[test]
+    fn upstream_404_fails_over_but_client_400_stops_chain() {
+        // Wave-31 rehearsal: a free/auto chain died when a
+        // catalog candidate returned a non-JSON 404, classified
+        // invalid_request_error. The candidate is router-chosen,
+        // so 404 (non-JSON page or JSON model-not-found) is a
+        // candidate fault: fall over + cool. A genuine client
+        // 400 still stops the chain.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for body in [
+            "upstream returned a non-JSON error response (HTTP 404)",
+            "model_not_found: the model does not exist",
+            "Not Found",
+        ] {
+            let o = c.classify(404, body, 0);
+            assert_eq!(o.status(), 404, "{body}");
+            assert!(fb(&o).cooldown.is_some(), "404 cools the candidate: {body}");
+        }
+        assert_eq!(
+            c.classify(400, "invalid parameter", 0),
+            Outcome::ClientError { status: 400 }
+        );
+        // Defaults replaced: the builtin agrees on 404.
+        let c = classifier(vec![]);
+        assert_eq!(fb(&c.classify(404, "gone", 0)).status, 404);
     }
 
     #[test]

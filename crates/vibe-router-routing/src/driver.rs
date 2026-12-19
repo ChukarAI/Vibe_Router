@@ -608,6 +608,13 @@ where
         // 429/503 + Retry-After, never as an upstream 504 — no
         // upstream was ever asked anything.
         let mut contacted_ever = false;
+        // Bounded failover: contacted upstream sends across the
+        // whole chain (same-candidate retries included), capped
+        // by `policy.max_attempts` alongside the wall-clock
+        // deadline. Blocked/malformed candidates never contacted
+        // do not count.
+        let mut attempts_used = 0u32;
+        let mut attempt_cap_hit = false;
 
         // Bounded wait passes: staggered reopens may need more
         // than one wait (the earliest reopen can move, or a
@@ -669,6 +676,22 @@ where
                         }
                         if blocked_cooldown.is_none() {
                             blocked_cooldown = prev_blocked.1;
+                        }
+                    }
+                    break;
+                }
+                if attempts_used >= self.policy.max_attempts {
+                    // Attempt cap reached: stop walking the chain
+                    // and surface the best failure so far. Note it
+                    // in the detail once so the bound is visible,
+                    // not a mystery truncation.
+                    if !attempt_cap_hit {
+                        attempt_cap_hit = true;
+                        if let Some(best) = &mut best_failure {
+                            best.detail.push_str(&format!(
+                                " (attempt cap {} reached; remaining candidates not tried)",
+                                self.policy.max_attempts
+                            ));
                         }
                     }
                     break;
@@ -744,6 +767,7 @@ where
                             needs_tools,
                             has_image,
                         },
+                        &mut attempts_used,
                     )
                     .await
                 {
@@ -840,7 +864,7 @@ where
             // candidate still blocked (keys reopen one by one),
             // and a reopen that already elapsed during the pass
             // retries immediately rather than failing terminally.
-            if !contacted_any && pass + 1 < MAX_PASSES {
+            if !contacted_any && !attempt_cap_hit && pass + 1 < MAX_PASSES {
                 let reopen = [blocked_rate_limited, blocked_cooldown]
                     .into_iter()
                     .flatten()
@@ -986,6 +1010,7 @@ where
         deadline: Instant,
         attempt_started: Instant,
         mut gate: AttemptGate,
+        attempts_used: &mut u32,
     ) -> Result<Routed, AttemptFailure> {
         // Owns the reserve's RPM slot (refundable until contact)
         // and the canary claim until a verdict is recorded. Every
@@ -1232,6 +1257,7 @@ where
             let response = self.upstream.execute(req.clone()).await;
             match classify_response(&response) {
                 ResponseClass::Ok => {
+                    *attempts_used = attempts_used.saturating_add(1);
                     guard.contacted();
                     // Verdict recorded below (JSON) or owned by
                     // the stream pump from here (Stream): the
@@ -1268,6 +1294,7 @@ where
                     });
                 }
                 ResponseClass::Fail { status: s, body: m } => {
+                    *attempts_used = attempts_used.saturating_add(1);
                     guard.contacted();
                     status = s;
                     detail = m;
@@ -1275,6 +1302,7 @@ where
                     transport_failure = false;
                 }
                 ResponseClass::Transport { timeout, message } => {
+                    *attempts_used = attempts_used.saturating_add(1);
                     // Connect/DNS/timeout: the send happened (or
                     // was attempted against the network) — its
                     // slot is spent, unlike a local refusal.
@@ -1353,7 +1381,7 @@ where
             failures += 1;
             // Retry the *same* candidate only while the retry table says to.
             if let Some(hint) = self.classifier.retry_for(status) {
-                if failures <= hint.attempts {
+                if failures <= hint.attempts && *attempts_used < self.policy.max_attempts {
                     let delay = hint.delay;
                     if delay >= deadline.saturating_duration_since(Instant::now()) {
                         // The retry would overrun the budget, so stop

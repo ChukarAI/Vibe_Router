@@ -9,6 +9,13 @@ pub struct Policy {
     /// Total wall-clock a single client request may spend across all
     /// candidates, including any wait for a rate-limit window.
     pub request_budget: Duration,
+    /// Cap on contacted upstream sends for one client request
+    /// across the whole chain, same-candidate retries included
+    /// (`strategy.max_attempts`, default 16). Blocked/malformed
+    /// candidates that are never contacted do not count. The
+    /// wall-clock bound is `request_budget`; whichever hits
+    /// first ends failover with the best failure so far.
+    pub max_attempts: u32,
     /// Abort an attempt if upstream response headers do not arrive in time.
     pub connect_timeout: Duration,
     /// Abort a stream if the first chunk does not arrive in time.
@@ -47,6 +54,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             request_budget: Duration::from_secs(180),
+            max_attempts: 16,
             connect_timeout: Duration::from_secs(60),
             first_chunk_timeout: Duration::from_secs(200),
             chunk_stall_timeout: Duration::from_secs(360),
