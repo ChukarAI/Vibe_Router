@@ -113,7 +113,8 @@ between your AI tools and every model you can reach:
 
 Known limits, stated plainly: free upstreams are flaky by nature
 (failover is the answer, not a promise), no OAuth subscription
-pooling, Anthropic `max_tokens: 0` pre-warm not yet expressible,
+pooling, Anthropic `max_tokens: 0` pre-warm only toward
+Anthropic-format upstreams (other shapes refuse it locally),
 per-key spend caps not yet (fairness caps yes; named-client spend
 caps are designed, not shipped).
 

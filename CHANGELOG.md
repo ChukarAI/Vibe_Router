@@ -6,6 +6,36 @@ such change is called out below.
 
 ## Unreleased
 
+- **Anthropic `max_tokens: 0` cache pre-warm** (wave 37
+  batch C). On `/v1/messages` only, `max_tokens: 0` is now
+  served end-to-end as a prompt-cache pre-warm instead of
+  refusing: the translator marks it (`_vibe_prewarm`, set
+  only for that exact spelling — a client-supplied marker is
+  never copied) and requires an Anthropic-format candidate,
+  so non-Anthropic combo members are skipped pre-contact and
+  a direct non-Anthropic model is an honest 400. The
+  Anthropic upstream converter emits `max_tokens: 0` only
+  with the marker (never the 4096 default; a bare canonical
+  zero from an OpenAI-shaped client stays loud, and
+  OpenAI/Responses zero handling is unchanged).
+  Incompatible combinations refuse locally with a 400 before
+  any contact: `stream: true`, thinking that is not
+  explicitly disabled, structured outputs
+  (`output_config.format`), and a forced `tool_choice`
+  (`any`/named). The expected empty-content
+  `stop_reason: "max_tokens"` answer is a success (no
+  failover on empty), reported back as `content: []` with
+  usage — cache creation/read included — preserved for
+  cost accounting; absent usage stays unknown (estimated
+  flag, no synthesized zero usage in the response), never
+  reported zero. A pre-warm bypasses the prompt cache get
+  and put (every pre-warm contacts upstream; the empty
+  answer is never replayed), disables judge retry
+  (rotating would warm the wrong candidate), and otherwise
+  behaves like a generating request: session affinity pins
+  are honoured and recorded, guardrails/transforms apply,
+  and the daily budget gate applies.
+
 - **Health-map hard cap + prefix-herding spill** (wave 37
   batch B). Tracked health state is now hard-capped:
   65,536 per-model entries, 8,192 per-provider circuits,

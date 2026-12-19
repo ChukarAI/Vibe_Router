@@ -1233,13 +1233,25 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
 /// a newer Anthropic field must not 400 here). (`messages` itself
 /// is validated by the translator, and a missing `max_tokens`
 /// stays allowed: OpenAI-format upstreams do not need one.)
+/// `max_tokens: 0` is the one zero allowed — Anthropic's cache
+/// pre-warm spelling, on this surface only (an OpenAI chat or
+/// Responses zero keeps its existing handling) — and only in a
+/// compatible combination: stream/thinking/structured-output/
+/// forced-tool-choice pre-warms refuse locally here, before any
+/// candidate is contacted.
 fn validate_anthropic_shape(body: &Value) -> Option<String> {
     if body.get("stream").is_some_and(|v| !v.is_boolean()) {
         return Some("`stream` must be a boolean".into());
     }
     if let Some(max_tokens) = body.get("max_tokens") {
-        if max_tokens.as_u64().is_none_or(|n| n == 0) {
-            return Some("`max_tokens` must be a positive integer".into());
+        match max_tokens.as_u64() {
+            None => return Some("`max_tokens` must be a positive integer".into()),
+            Some(0) => {
+                if let Some(message) = vibe_router_translate::anthropic_prewarm_error(body) {
+                    return Some(message);
+                }
+            }
+            Some(_) => {}
         }
     }
     if let Some(system) = body.get("system") {
@@ -2120,9 +2132,23 @@ pub async fn anthropic_messages(
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
+    // Cache pre-warm (`max_tokens: 0`, marker set only by the
+    // translator): guardrails/transforms above applied exactly
+    // as for a generating request. Below, a pre-warm disables
+    // judge retry (rotating would warm the wrong candidate's
+    // cache; affinity therefore still engages and its pin is
+    // honoured/recorded as usual), bypasses the prompt cache
+    // get AND put (a replayed empty answer warms nothing, and
+    // the empty answer must never be replayed as one), and
+    // still passes the budget gate before routing.
+    let prewarm = routed_body.get("_vibe_prewarm").and_then(Value::as_bool) == Some(true);
     // Judge retry (rotate) vs cache bypass: separate signals,
     // as on the OpenAI route.
-    let retry_ordinal = retry_ordinal(&headers);
+    let retry_ordinal = if prewarm {
+        None
+    } else {
+        retry_ordinal(&headers)
+    };
     // Session affinity on the canonical body (after
     // Caveman/RTK/guardrails), as on the OpenAI route.
     let affinity_marker = match resolve_affinity_marker(
@@ -2139,7 +2165,8 @@ pub async fn anthropic_messages(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
-    let bypass_cache = retry_ordinal.is_some()
+    let bypass_cache = prewarm
+        || retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker);
 
@@ -2305,6 +2332,11 @@ pub async fn anthropic_messages(
                     if final_openai.is_object() {
                         final_openai["model"] = Value::String(requested_model.clone());
                     }
+                    // Absent usage stays unknown (estimated
+                    // flag), never reported zeros — for a
+                    // pre-warm that is the difference between
+                    // "free" and "cache write unpriced".
+                    let usage_reported = routed.usage.is_some();
                     let usage = routed
                         .usage
                         .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
@@ -2339,12 +2371,31 @@ pub async fn anthropic_messages(
                         .health
                         .record_provider_latency(&provider, started.elapsed().as_millis() as u64);
 
-                    let anthropic_resp =
+                    let mut anthropic_resp =
                         vibe_router_translate::openai_to_anthropic_response_with_stops(
                             &final_openai,
                             &requested_model,
                             &requested_stops,
                         );
+                    if prewarm {
+                        // The expected pre-warm answer is empty
+                        // content stopped by `max_tokens`: report
+                        // exactly that, not the synthesized empty
+                        // text block a generating answer gets.
+                        // A non-empty answer (a non-compliant
+                        // upstream generated anyway) is preserved
+                        // as served.
+                        if anthropic_resp.get("content")
+                            == Some(&serde_json::json!([{"type": "text", "text": ""}]))
+                        {
+                            anthropic_resp["content"] = serde_json::json!([]);
+                        }
+                        if !usage_reported {
+                            if let Some(obj) = anthropic_resp.as_object_mut() {
+                                obj.remove("usage");
+                            }
+                        }
+                    }
                     let latency_ms = started.elapsed().as_millis() as u64;
                     let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);

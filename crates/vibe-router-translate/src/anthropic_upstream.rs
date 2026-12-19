@@ -229,17 +229,90 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
         }
     }
     // Anthropic requires `max_tokens`; when the client omitted
-    // it a default must be fabricated (4096). An explicit 0 is
-    // not a request for the default — it is inexpressible, and
-    // fails loudly so the combo can fail over.
-    let max_tokens = openai
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| openai.get("max_completion_tokens").and_then(Value::as_u64));
-    if max_tokens == Some(0) {
-        return Err("`max_tokens: 0` cannot be expressed in Anthropic shape".to_string());
+    // it a default must be fabricated (4096). The one explicit
+    // zero that is expressible is a cache pre-warm, and only
+    // with the internal `_vibe_prewarm` marker the Anthropic
+    // translator sets for that exact spelling: marker + `0`
+    // emits `0` (never the 4096 default), a bare `0` without
+    // the marker (an OpenAI-shaped client's zero) stays loud,
+    // and a marker whose `max_tokens` is missing or positive
+    // is an internal inconsistency, also loud — a pre-warm
+    // must never silently become a generating request.
+    let prewarm = openai.get("_vibe_prewarm").and_then(Value::as_bool) == Some(true);
+    if prewarm {
+        // Defense in depth, mirroring the ingress refusals in
+        // canonical spelling: a transform or a future caller
+        // must not smuggle an output-requiring combination
+        // into a zero-output request.
+        if openai.get("stream").and_then(Value::as_bool) == Some(true) {
+            return Err(
+                "`max_tokens: 0` cache pre-warm cannot be combined with `stream: true`".to_string(),
+            );
+        }
+        if let Some(thinking) = openai.get("_vibe_thinking").filter(|v| !v.is_null()) {
+            if thinking.get("type").and_then(Value::as_str) != Some("disabled") {
+                return Err(
+                    "`max_tokens: 0` cache pre-warm cannot be combined with enabled thinking"
+                        .to_string(),
+                );
+            }
+        }
+        let structured = openai
+            .get("_vibe_output_config")
+            .and_then(|config| config.get("format"))
+            .is_some_and(|format| !format.is_null())
+            || matches!(
+                openai
+                    .get("response_format")
+                    .and_then(|format| format.get("type"))
+                    .and_then(Value::as_str),
+                Some("json_schema" | "json_object")
+            );
+        if structured {
+            return Err(
+                "`max_tokens: 0` cache pre-warm cannot be combined with structured outputs"
+                    .to_string(),
+            );
+        }
+        let forced_tool_choice = match openai.get("tool_choice") {
+            Some(Value::String(kind)) => matches!(kind.as_str(), "required" | "any"),
+            Some(choice) => {
+                matches!(
+                    choice.get("type").and_then(Value::as_str),
+                    Some("function" | "custom" | "tool" | "any" | "required")
+                ) || allowed_tools_parts(choice)
+                    .and_then(|(mode, _)| mode)
+                    .and_then(Value::as_str)
+                    == Some("required")
+            }
+            None => false,
+        };
+        if forced_tool_choice {
+            return Err(
+                "`max_tokens: 0` cache pre-warm cannot be combined with a forced `tool_choice`"
+                    .to_string(),
+            );
+        }
     }
-    let max_tokens = max_tokens.unwrap_or(4096);
+    let stated_max_tokens = openai.get("max_tokens").and_then(Value::as_u64);
+    let max_tokens = if prewarm {
+        match stated_max_tokens {
+            Some(0) => 0,
+            _ => {
+                return Err(
+                    "cache pre-warm marker without `max_tokens: 0` cannot be expressed in Anthropic shape"
+                        .to_string(),
+                )
+            }
+        }
+    } else {
+        let max_tokens = stated_max_tokens
+            .or_else(|| openai.get("max_completion_tokens").and_then(Value::as_u64));
+        if max_tokens == Some(0) {
+            return Err("`max_tokens: 0` cannot be expressed in Anthropic shape".to_string());
+        }
+        max_tokens.unwrap_or(4096)
+    };
     req["max_tokens"] = json!(max_tokens);
 
     // Anthropic-only request fields preserved through canonical
@@ -2638,6 +2711,81 @@ mod tests {
         assert_eq!(out["metadata"]["user_id"], "user-123", "{out}");
         assert_eq!(out["thinking"]["type"], "enabled", "{out}");
         assert_eq!(out["thinking"]["budget_tokens"], 16384, "{out}");
+    }
+
+    #[test]
+    fn prewarm_emits_zero_only_with_marker() {
+        let base = |extra: Value| {
+            let mut body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            body.as_object_mut().unwrap().extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            body
+        };
+        // Marker + 0: emits exactly 0, never the 4096 default,
+        // and the marker itself never reaches the wire.
+        let out = openai_to_anthropic_request(&base(json!({
+            "max_tokens": 0, "_vibe_prewarm": true
+        })))
+        .unwrap();
+        assert_eq!(out["max_tokens"], 0, "{out}");
+        assert!(out.get("_vibe_prewarm").is_none(), "{out}");
+        assert!(out.get("stream").is_none(), "{out}");
+        // Bare 0 without the marker stays loud (an OpenAI
+        // client's zero is not a pre-warm).
+        let err = openai_to_anthropic_request(&base(json!({"max_tokens": 0}))).unwrap_err();
+        assert!(err.contains("max_tokens"), "{err}");
+        // Marker without 0 is an inconsistency, never a
+        // generating request at the default or the stated cap.
+        for extra in [
+            json!({"_vibe_prewarm": true}),
+            json!({"_vibe_prewarm": true, "max_tokens": 64}),
+        ] {
+            let err = openai_to_anthropic_request(&base(extra.clone())).unwrap_err();
+            assert!(err.contains("pre-warm"), "{extra}: {err}");
+        }
+        // Canonical spellings of the incompatible combinations
+        // refuse here too (defense in depth).
+        for extra in [
+            json!({"max_tokens": 0, "_vibe_prewarm": true, "stream": true}),
+            json!({"max_tokens": 0, "_vibe_prewarm": true,
+                   "_vibe_thinking": {"type": "enabled", "budget_tokens": 2048}}),
+            json!({"max_tokens": 0, "_vibe_prewarm": true,
+                   "_vibe_output_config": {"format": {"type": "json_schema",
+                                                       "schema": {"type": "object"}}}}),
+            json!({"max_tokens": 0, "_vibe_prewarm": true,
+                   "response_format": {"type": "json_schema",
+                                       "json_schema": {"schema": {"type": "object"}}}}),
+            json!({"max_tokens": 0, "_vibe_prewarm": true,
+                   "tools": [{"type": "function",
+                              "function": {"name": "f",
+                                           "parameters": {"type": "object"}}}],
+                   "tool_choice": "required"}),
+        ] {
+            assert!(
+                openai_to_anthropic_request(&base(extra.clone())).is_err(),
+                "{extra} must refuse"
+            );
+        }
+        // Disabled thinking + auto tool choice stay compatible.
+        let out = openai_to_anthropic_request(&base(json!({
+            "max_tokens": 0, "_vibe_prewarm": true,
+            "_vibe_thinking": {"type": "disabled"},
+            "tools": [{"type": "function",
+                       "function": {"name": "f", "parameters": {"type": "object"}}}],
+            "tool_choice": "auto"
+        })))
+        .unwrap();
+        assert_eq!(out["max_tokens"], 0, "{out}");
+        assert_eq!(out["thinking"]["type"], "disabled", "{out}");
+        assert_eq!(out["tool_choice"]["type"], "auto", "{out}");
     }
 
     #[test]

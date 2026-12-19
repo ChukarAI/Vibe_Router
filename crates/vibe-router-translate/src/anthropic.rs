@@ -246,12 +246,74 @@ impl AnthropicStreamState {
 
 // ---------------------------------------------------------------- request
 
+/// Why an Anthropic `max_tokens: 0` cache pre-warm cannot be
+/// served as spelled, or `None` when the body is not a pre-warm
+/// or the pre-warm is compatible. A pre-warm generates no
+/// output, so combinations that require output are refused
+/// locally (the server's shape check and the translator share
+/// this one definition): streaming, thinking that is not
+/// explicitly disabled (enabled/adaptive and non-standard
+/// types alike), structured outputs
+/// (`output_config.format`), and a forced tool choice
+/// (`any`/`tool`, or the string spellings `any`/`required`).
+/// `tool_choice: auto`/`none`, disabled thinking, and an
+/// `output_config` carrying only effort stay compatible.
+pub fn anthropic_prewarm_error(anthropic: &Value) -> Option<String> {
+    if anthropic.get("max_tokens").and_then(Value::as_u64) != Some(0) {
+        return None;
+    }
+    if anthropic.get("stream").and_then(Value::as_bool) == Some(true) {
+        return Some(
+            "`max_tokens: 0` cache pre-warm cannot be combined with `stream: true`".into(),
+        );
+    }
+    if let Some(thinking) = anthropic.get("thinking").filter(|v| !v.is_null()) {
+        if thinking.get("type").and_then(Value::as_str) != Some("disabled") {
+            return Some(
+                "`max_tokens: 0` cache pre-warm cannot be combined with enabled thinking".into(),
+            );
+        }
+    }
+    if anthropic
+        .get("output_config")
+        .and_then(|config| config.get("format"))
+        .is_some_and(|format| !format.is_null())
+    {
+        return Some(
+            "`max_tokens: 0` cache pre-warm cannot be combined with structured outputs (`output_config.format`)"
+                .into(),
+        );
+    }
+    let forced_tool_choice = match anthropic.get("tool_choice") {
+        Some(Value::String(kind)) => matches!(kind.as_str(), "any" | "required"),
+        Some(choice) => matches!(
+            choice.get("type").and_then(Value::as_str),
+            Some("any" | "tool")
+        ),
+        None => false,
+    };
+    if forced_tool_choice {
+        return Some(
+            "`max_tokens: 0` cache pre-warm cannot be combined with a forced `tool_choice`".into(),
+        );
+    }
+    None
+}
+
 /// Convert an Anthropic `/v1/messages` request body to OpenAI chat completions.
 pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     let model = anthropic
         .get("model")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing `model` in Anthropic request".to_string())?;
+    // `max_tokens: 0` is Anthropic's cache pre-warm spelling:
+    // incompatible combinations refuse locally here (and in
+    // the server's shape check, same helper), before any
+    // candidate is contacted.
+    if let Some(message) = anthropic_prewarm_error(anthropic) {
+        return Err(message);
+    }
+    let prewarm = anthropic.get("max_tokens").and_then(Value::as_u64) == Some(0);
 
     let mut openai_messages = Vec::new();
     let mut system_verbatim: Option<Value> = None;
@@ -385,13 +447,13 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         openai_req["_vibe_anthropic_fields"] = Value::Object(anthropic_fields);
         require_anthropic_format = true;
     }
-    // `max_tokens: 0` is Anthropic's cache pre-warm spelling.
-    // Deferred (documented): no upstream shape here can express
-    // a zero-output pre-warm end-to-end yet, so mark it
-    // require-anthropic-format and let the Anthropic converter
-    // refuse loudly (failover) instead of forwarding a `0` an
-    // OpenAI-shaped upstream would reinterpret.
-    if anthropic.get("max_tokens").and_then(Value::as_u64) == Some(0) {
+    // A pre-warm only means anything to an Anthropic-shaped
+    // upstream: require that format so non-Anthropic
+    // candidates are skipped pre-contact instead of
+    // reinterpreting the `0`. The explicit `_vibe_prewarm`
+    // marker itself is set below, beside the
+    // require-anthropic marker.
+    if prewarm {
         require_anthropic_format = true;
     }
 
@@ -552,6 +614,14 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
 
     if require_anthropic_format {
         openai_req["_vibe_require_anthropic_format"] = json!(true);
+    }
+    if prewarm {
+        // Set only here, only for the exact Anthropic
+        // `max_tokens: 0` spelling: a client-supplied
+        // `_vibe_prewarm` is never copied (unknown `_vibe_*`
+        // fields are excluded from the bag above), so the
+        // marker cannot be forged from any surface.
+        openai_req["_vibe_prewarm"] = json!(true);
     }
 
     if let Some(choice) = anthropic.get("tool_choice").filter(|v| !v.is_null()) {
@@ -2762,6 +2832,86 @@ mod tests {
         assert_eq!(out["tool_choice"], "required");
         assert_eq!(out["messages"][0]["role"], "system");
         assert_eq!(out["max_tokens"], 512);
+    }
+
+    #[test]
+    fn prewarm_marks_require_anthropic_and_rejects_incompatible() {
+        let base = |extra: Value| {
+            let mut body = json!({
+                "model": "m", "max_tokens": 0,
+                "system": [{"type": "text", "text": "sys",
+                            "cache_control": {"type": "ephemeral"}}],
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            body.as_object_mut().unwrap().extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            body
+        };
+        let out = anthropic_to_openai_request(&base(json!({}))).unwrap();
+        assert_eq!(out["max_tokens"], 0, "{out}");
+        assert_eq!(out["_vibe_prewarm"], true, "{out}");
+        assert_eq!(out["_vibe_require_anthropic_format"], true, "{out}");
+        // Compatible combinations stay compatible.
+        for extra in [
+            json!({"stream": false}),
+            json!({"thinking": {"type": "disabled"}}),
+            json!({"output_config": {"effort": "low"}}),
+            json!({"tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                   "tool_choice": {"type": "auto"}}),
+            json!({"tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                   "tool_choice": {"type": "none"}}),
+        ] {
+            let out = anthropic_to_openai_request(&base(extra.clone()))
+                .unwrap_or_else(|e| panic!("{extra} must be compatible: {e}"));
+            assert_eq!(out["_vibe_prewarm"], true, "{extra}: {out}");
+        }
+        // Incompatible combinations refuse locally, each named.
+        for (extra, needle) in [
+            (json!({"stream": true}), "stream"),
+            (
+                json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+                "thinking",
+            ),
+            (json!({"thinking": {"type": "adaptive"}}), "thinking"),
+            (
+                json!({"output_config": {"format": {"type": "json_schema",
+                        "schema": {"type": "object"}}}}),
+                "structured",
+            ),
+            (
+                json!({"tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                    "tool_choice": {"type": "any"}}),
+                "tool_choice",
+            ),
+            (
+                json!({"tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                    "tool_choice": {"type": "tool", "name": "f"}}),
+                "tool_choice",
+            ),
+        ] {
+            let err = anthropic_to_openai_request(&base(extra.clone()))
+                .expect_err(&format!("{extra} must refuse"));
+            assert!(err.contains(needle), "{extra}: {err}");
+            assert_eq!(
+                anthropic_prewarm_error(&base(extra.clone())).as_deref(),
+                Some(err.as_str()),
+                "shape check and translator share one definition"
+            );
+        }
+        // A client-supplied marker is never copied: only the
+        // exact `max_tokens: 0` spelling mints it.
+        let forged = json!({
+            "model": "m", "max_tokens": 64, "_vibe_prewarm": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = anthropic_to_openai_request(&forged).unwrap();
+        assert!(out.get("_vibe_prewarm").is_none(), "{out}");
+        assert!(anthropic_prewarm_error(&forged).is_none());
     }
 
     #[test]

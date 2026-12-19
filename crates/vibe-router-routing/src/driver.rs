@@ -902,7 +902,15 @@ where
         // not spend past a cheaper tier. The server does not
         // inject the marker for exempt/retry requests either;
         // this is the driver-side guarantee.
-        let ordinal = retry_ordinal(&body);
+        // A cache pre-warm disables judge retry: it warms one
+        // candidate's prompt cache, so rotating to a different
+        // candidate (or turning affinity off for the rotation)
+        // would warm the wrong cache. The server does not set
+        // the retry marker for a pre-warm either; this is the
+        // driver-side guarantee, and affinity below therefore
+        // still engages for a pre-warm.
+        let prewarm = body.get("_vibe_prewarm").and_then(|v| v.as_bool()) == Some(true);
+        let ordinal = if prewarm { 0 } else { retry_ordinal(&body) };
         let mut affinity: Option<AffinityPlan> = None;
         if operation == UpstreamOperation::Chat && ordinal == 0 {
             if let (Some(store), Some((key, source))) = (&self.affinity, affinity_marker(&body)) {
@@ -1943,6 +1951,21 @@ where
             .get("_vibe_require_anthropic_format")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // Cache pre-warm marker, set only by the Anthropic
+        // translator for `max_tokens: 0` (client-supplied
+        // `_vibe_*` fields are stripped at ingress on the
+        // other surfaces and never copied on this one):
+        // extracted into the request for the transport's
+        // empty-success gate, and kept in the body because the
+        // Anthropic converter emits `max_tokens: 0` only with
+        // the marker present. The converter builds a fresh
+        // body, so the marker itself never reaches the wire;
+        // toward any other shape execution refuses first
+        // (a pre-warm always requires Anthropic format).
+        let prewarm = upstream_body
+            .get("_vibe_prewarm")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if let Some(obj) = upstream_body.as_object_mut() {
             obj.remove("_vibe_retry");
             obj.remove("_vibe_affinity");
@@ -1980,7 +2003,8 @@ where
             require_tools: gate.needs_tools && cand.supports_tools != Some(false),
             require_vision: gate.has_image && cand.supports_vision != Some(false),
             anthropic_beta,
-            require_anthropic_format,
+            require_anthropic_format: require_anthropic_format || prewarm,
+            prewarm,
             // Replaced with a fresh signal per send below; the
             // guard holds the same signal to decide refunds.
             contact: ContactSignal::new(),

@@ -540,6 +540,38 @@ fn anthropic_ingress_unknown_fields_bag_and_restore() {
 }
 
 #[test]
+fn anthropic_prewarm_round_trip_and_other_shapes_refuse() {
+    // `max_tokens: 0` pre-warm: canonical marker +
+    // require-anthropic, Anthropic upstream emits exactly 0
+    // with no `_vibe_` leak, and the other native shapes
+    // refuse the zero loudly instead of reinterpreting it.
+    let body = json!({
+        "model": "claude", "max_tokens": 0,
+        "system": [{"type": "text", "text": "sys",
+                    "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let canonical = anthropic_to_openai_request(&body).unwrap();
+    assert_eq!(canonical["max_tokens"], 0, "{canonical}");
+    assert_eq!(canonical["_vibe_prewarm"], true, "{canonical}");
+    assert_eq!(
+        canonical["_vibe_require_anthropic_format"], true,
+        "{canonical}"
+    );
+    let restored = openai_to_anthropic_request(&canonical).unwrap();
+    assert_eq!(restored["max_tokens"], 0, "{restored}");
+    assert_no_vibe_leak(&restored, "prewarm", "Anthropic");
+    assert!(openai_to_gemini_request(&canonical).is_err());
+    assert!(openai_to_ollama_request(&canonical).is_err());
+    // A bare canonical zero (no marker) is not a pre-warm.
+    let bare = json!({
+        "model": "m", "max_tokens": 0,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    assert!(openai_to_anthropic_request(&bare).is_err());
+}
+
+#[test]
 fn anthropic_ingress_thinking_types_require_anthropic_format() {
     for kind in ["between_tools", "compaction", "some_future_type"] {
         let body = json!({

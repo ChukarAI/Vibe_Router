@@ -827,7 +827,9 @@ impl HttpUpstream {
             // (booked 200, cached, synthesized into empty Anthropic
             // messages). Require usable payload (core predicate).
             if req.operation == UpstreamOperation::Chat {
-                if !usable_json_completion(format, &body) {
+                if !usable_json_completion(format, &body)
+                    && !prewarm_empty_success(req.prewarm, format, &body)
+                {
                     return (unusable_json_response(format, &body), observed);
                 }
             } else if !usable_side_json(req.operation, &body) {
@@ -839,11 +841,12 @@ impl HttpUpstream {
         // OpenAI shape so the router's usage extraction and
         // classification stay format-agnostic.
         if is_success {
-            let converted = if req.operation == UpstreamOperation::Chat {
+            let mut converted = if req.operation == UpstreamOperation::Chat {
                 convert_json_response(format, &body, &req.model)
             } else {
                 body.clone()
             };
+            strip_absent_prewarm_usage(req.prewarm, format, &body, &mut converted);
             let usage = extract_usage_for(req.operation, &converted);
             return (
                 UpstreamResponse::Json {
@@ -985,17 +988,20 @@ impl HttpUpstream {
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
             };
             if req.operation == UpstreamOperation::Chat {
-                if !usable_json_completion(format, &body) {
+                if !usable_json_completion(format, &body)
+                    && !prewarm_empty_success(req.prewarm, format, &body)
+                {
                     return (unusable_json_response(format, &body), observed);
                 }
             } else if !usable_side_json(req.operation, &body) {
                 return (unusable_side_response(req.operation), observed);
             }
-            let converted = if req.operation == UpstreamOperation::Chat {
+            let mut converted = if req.operation == UpstreamOperation::Chat {
                 convert_json_response(format, &body, &req.model)
             } else {
                 body.clone()
             };
+            strip_absent_prewarm_usage(req.prewarm, format, &body, &mut converted);
             let usage = extract_usage_for(req.operation, &converted);
             return (
                 UpstreamResponse::Json {
@@ -1060,6 +1066,68 @@ fn usable_json_completion(format: WireFormat, body: &serde_json::Value) -> bool 
         WireFormat::Anthropic => anthropic_body_usable(body),
         WireFormat::Gemini => gemini_body_usable(body),
         WireFormat::Ollama => ollama_body_usable(body),
+    }
+}
+
+/// The expected answer to an Anthropic cache pre-warm: a
+/// message with empty content stopped by `max_tokens` (the
+/// zero the client asked for). Only a request the driver
+/// marked `prewarm`, only from an Anthropic-format upstream,
+/// and only that exact shape — an empty `end_turn`, a
+/// shapeless body, or the same body answering an ordinary
+/// request stays an unusable 2xx the driver fails over from.
+/// Usage, when present, is preserved by the conversion and
+/// extraction below; its absence is handled there too.
+fn prewarm_empty_success(prewarm: bool, format: WireFormat, body: &serde_json::Value) -> bool {
+    prewarm
+        && format == WireFormat::Anthropic
+        && matches!(
+            body.get("type").and_then(serde_json::Value::as_str),
+            None | Some("message")
+        )
+        && body
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|blocks| blocks.is_empty())
+        && body.get("stop_reason").and_then(serde_json::Value::as_str) == Some("max_tokens")
+}
+
+/// Whether an Anthropic body states any usage token count.
+/// A pre-warm answer without one has unknown usage: the
+/// canonical conversion synthesizes a zero usage object, and
+/// extraction would book it as reported zeros — a free
+/// pre-warm that actually wrote cache tokens. Stripping the
+/// synthesized object keeps absence unknown (`None`, booked
+/// estimated) instead of zero. Stated counts, cache reads/
+/// creations included, are preserved untouched.
+fn strip_absent_prewarm_usage(
+    prewarm: bool,
+    format: WireFormat,
+    original: &serde_json::Value,
+    converted: &mut serde_json::Value,
+) {
+    if !prewarm || format != WireFormat::Anthropic {
+        return;
+    }
+    let stated = original.get("usage").is_some_and(|usage| {
+        [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .any(|field| {
+            usage
+                .get(field)
+                .and_then(serde_json::Value::as_u64)
+                .is_some()
+        })
+    });
+    if !stated {
+        if let Some(obj) = converted.as_object_mut() {
+            obj.remove("usage");
+        }
     }
 }
 
@@ -1228,15 +1296,36 @@ impl UpstreamClient for HttpUpstream {
         };
         let format = provider.transport.format;
 
+        // A pre-warm is Anthropic-only by definition, whatever
+        // the require flag says, and never streams or serves a
+        // side operation: refuse locally, pre-contact, so the
+        // driver skips to an Anthropic candidate (or surfaces
+        // the 400) instead of another shape reinterpreting
+        // `max_tokens: 0`.
+        if req.prewarm
+            && (format != WireFormat::Anthropic
+                || req.stream
+                || req.operation != UpstreamOperation::Chat)
+        {
+            return UpstreamResponse::Transport(transport(
+                TransportErrorKind::FormatMismatch,
+                format!(
+                    "execution refused for `{}/{}`: an Anthropic `max_tokens: 0` cache \
+                     pre-warm requires a non-streaming Anthropic-format candidate and \
+                     this candidate is {format}-format",
+                    req.provider_id, req.model
+                ),
+            ));
+        }
         // Anthropic-only features (server tools,
         // mcp_servers/container/context_management, server-tool
         // history, Files-API file_id blocks, url-sourced
         // documents, assistant-turn image/document blocks) have
-        // no OpenAI shape: toward a non-Anthropic
-        // candidate they would silently degrade, so refuse locally
-        // before any contact — the driver fails over to an
-        // Anthropic candidate, and a chain with none surfaces a
-        // 400. Checked against this generation's format, like the
+        // no OpenAI shape: toward a non-Anthropic candidate
+        // they would silently degrade, so refuse locally before
+        // any contact — the driver fails over to an Anthropic
+        // candidate, and a chain with none surfaces a 400.
+        // Checked against this generation's format, like the
         // re-validation below.
         if req.require_anthropic_format && format != WireFormat::Anthropic {
             return UpstreamResponse::Transport(transport(

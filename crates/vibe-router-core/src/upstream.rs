@@ -254,6 +254,18 @@ pub struct UpstreamRequest {
     /// degrading the features (a server tool sent as a plain
     /// function tool, verbatim fields stripped, history dropped).
     pub require_anthropic_format: bool,
+    /// Anthropic cache pre-warm (`max_tokens: 0` on
+    /// `/v1/messages` only): the canonical body carries the
+    /// internal `_vibe_prewarm` marker and
+    /// `require_anthropic_format` is set. Execution refuses a
+    /// non-Anthropic candidate pre-contact, the Anthropic
+    /// converter emits `max_tokens: 0` only for this request,
+    /// and an empty-content `stop_reason: "max_tokens"` answer
+    /// is the expected success — not a shapeless 2xx to fail
+    /// over from. `false` for every other request, including
+    /// an OpenAI/Responses zero, which keeps its existing
+    /// meaning on those surfaces.
+    pub prewarm: bool,
     /// Dispatch signal for this attempt's booked RPM slot: the
     /// transport marks a child of it at the moment a send is
     /// dispatched (see [`ContactSignal`]). The driver creates a

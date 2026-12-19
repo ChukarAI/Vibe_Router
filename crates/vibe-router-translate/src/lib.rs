@@ -51,6 +51,16 @@
 //!   carries the client's `anthropic-beta` header value to the
 //!   transport (extracted by the routing driver, never sent in a
 //!   body);
+//! * `_vibe_prewarm` marks an Anthropic `max_tokens: 0` cache
+//!   pre-warm (set only by the Anthropic translator, only for
+//!   that exact spelling; incompatible stream/thinking/
+//!   structured-output/forced-tool-choice combinations are
+//!   refused locally there). It always rides with
+//!   `_vibe_require_anthropic_format`, the driver extracts it
+//!   into `UpstreamRequest::prewarm`, and the Anthropic
+//!   upstream converter emits `max_tokens: 0` only when the
+//!   marker is present — a bare canonical `0` (e.g. an OpenAI
+//!   client) stays loud, never the 4096 default;
 //! * `_vibe_require_anthropic_format` marks a request carrying
 //!   Anthropic-only features (server tools,
 //!   `mcp_servers`/`container`/`context_management`, assistant
@@ -89,7 +99,7 @@ pub mod rtk;
 mod sse;
 
 pub use anthropic::{
-    anthropic_response_to_stream_events, anthropic_stream_error_events,
+    anthropic_prewarm_error, anthropic_response_to_stream_events, anthropic_stream_error_events,
     anthropic_stream_error_events_typed, anthropic_stream_finish_events,
     anthropic_to_openai_request, openai_chunk_to_anthropic_events, openai_to_anthropic_response,
     openai_to_anthropic_response_with_stops, AnthropicStreamState,

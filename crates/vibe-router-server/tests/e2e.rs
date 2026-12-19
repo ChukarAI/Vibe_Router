@@ -3574,6 +3574,305 @@ async fn anthropic_only_features_fail_over_to_anthropic_candidate_e2e() {
     assert!(sent.contains("example-mcp"), "{sent}");
 }
 
+const PREWARM_EMPTY_BODY: &str = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":"max_tokens","stop_sequence":null,"usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":2,"output_tokens":0}}"#;
+
+fn prewarm_payload(model: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "max_tokens": 0,
+        "system": [{"type": "text", "text": "You are helpful.",
+                    "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+}
+
+#[tokio::test]
+async fn anthropic_prewarm_skips_non_anthropic_and_bypasses_prompt_cache_e2e() {
+    // Combo [OpenAI, Anthropic] with the prompt cache ON: the
+    // OpenAI candidate is skipped pre-contact, the Anthropic
+    // candidate receives `max_tokens: 0` (never 4096, never the
+    // internal marker), the empty `max_tokens` answer is a
+    // success with usage preserved, and a second identical
+    // pre-warm contacts upstream again (cache get AND put
+    // bypassed — a replay warms nothing).
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut anthropic = MockUpstream::json(200, "OK", PREWARM_EMPTY_BODY).await;
+    let mut cfg = cached_cfg(&anthropic.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+
+    for attempt in 1..=2 {
+        let resp = c
+            .post(format!("{base}/v1/messages"))
+            // Transforms apply to a pre-warm exactly as to a
+            // generating request (Caveman header honoured).
+            .header("x-vibe-caveman", "light")
+            .json(&prewarm_payload("resilient"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "attempt {attempt}");
+        assert_eq!(
+            resp.headers().get("x-vibe-router-provider").unwrap(),
+            "good"
+        );
+        assert_eq!(resp.headers().get("x-vibe-router-cache").unwrap(), "MISS");
+        assert_eq!(
+            resp.headers().get("x-vibe-router-caveman").unwrap(),
+            "light"
+        );
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["content"], serde_json::json!([]), "{v}");
+        assert_eq!(v["stop_reason"], "max_tokens", "{v}");
+        assert_eq!(v["usage"]["input_tokens"], 3, "{v}");
+        assert_eq!(v["usage"]["cache_creation_input_tokens"], 10, "{v}");
+        assert_eq!(v["usage"]["cache_read_input_tokens"], 2, "{v}");
+        assert_eq!(v["usage"]["output_tokens"], 0, "{v}");
+        assert_eq!(openai.request_count(), 0, "non-Anthropic never contacted");
+        assert_eq!(
+            anthropic.request_count(),
+            attempt,
+            "every pre-warm contacts"
+        );
+    }
+    let sent = anthropic.request_text(0).await;
+    assert!(sent.contains("\"max_tokens\":0"), "{sent}");
+    assert!(!sent.contains("4096"), "{sent}");
+    assert!(!sent.contains("_vibe_"), "marker leaked: {sent}");
+    assert!(
+        sent.contains("cache_control"),
+        "breakpoint preserved: {sent}"
+    );
+
+    // Usage/cost accounting: reported (not estimated), prompt
+    // total includes the cache tokens the pre-warm wrote/read.
+    let rows = wait_rows(&state, 2).await;
+    assert_eq!(rows[0].record.status, 200);
+    assert_eq!(rows[0].record.prompt_tokens, 15);
+    assert_eq!(rows[0].record.completion_tokens, 0);
+    assert_eq!(rows[0].record.cache_creation_input_tokens, 10);
+    assert_eq!(rows[0].record.cache_read_input_tokens, 2);
+    assert!(!rows[0].record.usage_estimated);
+}
+
+#[tokio::test]
+async fn anthropic_prewarm_affinity_pin_honoured_and_judge_retry_disabled_e2e() {
+    // Both members Anthropic-format; the first fails once.
+    // With `x-vibe-retry: 1` a generating request would rotate
+    // past it and affinity would not engage — a pre-warm must
+    // do neither: declared order first (pin recorded on the
+    // server), then the pin promoted ahead of the recovered
+    // first member.
+    let bad = MockUpstream::sequence(vec![
+        Reply::Json(503, r#"{"error":{"message":"overloaded"}}"#.to_string()),
+        Reply::Json(200, PREWARM_EMPTY_BODY.to_string()),
+    ])
+    .await;
+    let good = MockUpstream::json(200, "OK", PREWARM_EMPTY_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    cfg.providers[0].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    set_affinity(&mut cfg, true);
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-session", "sess-prewarm")
+        .header("x-vibe-retry", "1")
+        .json(&prewarm_payload("resilient"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "miss");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    assert_eq!(
+        (bad.request_count(), good.request_count()),
+        (1, 1),
+        "judge retry did not rotate past the first member"
+    );
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-session", "sess-prewarm")
+        .header("x-vibe-retry", "1")
+        .json(&prewarm_payload("resilient"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-affinity"], "promoted");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let _ = resp.text().await.unwrap();
+    assert_eq!(
+        (bad.request_count(), good.request_count()),
+        (1, 2),
+        "pin honoured: recovered first member not contacted"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_prewarm_incompatible_local_400_and_other_surfaces_zero_unchanged_e2e() {
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let anthropic_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":"max_tokens"}"#;
+    let anthropic = MockUpstream::json(200, "OK", anthropic_body).await;
+    let mut cfg = combo_cfg(&anthropic.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Incompatible combinations: local 400 in the Anthropic
+    // envelope, no upstream contacted.
+    let tool = serde_json::json!({"name": "f", "input_schema": {"type": "object"}});
+    for extra in [
+        serde_json::json!({"stream": true}),
+        serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+        serde_json::json!({"thinking": {"type": "adaptive"}}),
+        serde_json::json!({"output_config": {"format": {"type": "json_schema",
+                            "schema": {"type": "object"}}}}),
+        serde_json::json!({"tools": [tool.clone()], "tool_choice": {"type": "any"}}),
+        serde_json::json!({"tools": [tool.clone()],
+                           "tool_choice": {"type": "tool", "name": "f"}}),
+    ] {
+        let mut payload = prewarm_payload("good/m");
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let resp = c
+            .post(format!("{base}/v1/messages"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{extra}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("pre-warm"),
+            "{v}"
+        );
+    }
+    assert_eq!(anthropic.request_count(), 0);
+    assert_eq!(openai.request_count(), 0);
+
+    // Compatible pre-warm, upstream states no usage: success
+    // with empty content, usage absent (unknown, not zero),
+    // and the usage row flagged estimated.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&prewarm_payload("good/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["content"], serde_json::json!([]), "{v}");
+    assert_eq!(v["stop_reason"], "max_tokens", "{v}");
+    assert!(v.get("usage").is_none(), "absent usage stays unknown: {v}");
+    let rows = wait_rows(&state, 1).await;
+    assert!(rows[0].record.usage_estimated, "unknown usage flagged");
+    assert_eq!(anthropic.request_count(), 1);
+
+    // OpenAI chat zero is unchanged: forwarded as spelled to
+    // the OpenAI upstream, and a forged `_vibe_prewarm` body
+    // field is stripped at ingress, never honoured.
+    let mut openai = openai;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "bad/m", "max_tokens": 0, "_vibe_prewarm": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let sent = openai.request_text(0).await;
+    assert!(sent.contains("\"max_tokens\":0"), "{sent}");
+    assert!(!sent.contains("_vibe_"), "forged marker leaked: {sent}");
+
+    // Responses zero is unchanged: still a local 400.
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "bad/m", "input": "hi", "max_output_tokens": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(openai.request_count(), 1, "Responses zero never contacted");
+}
+
+#[tokio::test]
+async fn anthropic_prewarm_budget_gate_applies_e2e() {
+    // A pre-warm spends real input/cache-write tokens, so the
+    // daily budget gate applies exactly as for a generating
+    // request: over the cap, a known-paid Anthropic candidate
+    // is never contacted.
+    let paid_mock = MockUpstream::json(200, "OK", PREWARM_EMPTY_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    cfg.limits.daily_budget_micros = Some(1);
+    cfg.router.limits.daily_budget_micros = Some(1);
+    let mut paid = provider("paid", &paid_mock.url());
+    paid.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    paid.models[0].free = Some(false);
+    cfg.providers = vec![paid];
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    state
+        .backend
+        .set_rate(
+            "paid/m",
+            vibe_router_storage::Rates {
+                prompt_micros: 1_000_000,
+                completion_micros: 1_000_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .backend
+        .record_usage(&vibe_router_storage::UsageRecord {
+            requested_model: "paid/m".into(),
+            served_model: "paid/m".into(),
+            provider: "paid".into(),
+            status: 200,
+            prompt_tokens: 1000,
+            completion_tokens: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&prewarm_payload("paid/m"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "rate_limit_error", "{v}");
+    assert_eq!(
+        paid_mock.request_count(),
+        0,
+        "budget gate held the pre-warm"
+    );
+}
+
 #[tokio::test]
 async fn anthropic_wrong_typed_known_fields_are_400_e2e() {
     // Wrong-typed known fields used to vanish silently in

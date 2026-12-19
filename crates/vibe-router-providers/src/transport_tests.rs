@@ -111,6 +111,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         require_vision: false,
         anthropic_beta: None,
         require_anthropic_format: false,
+        prewarm: false,
         contact: ContactSignal::new(),
     }
 }
@@ -3102,6 +3103,127 @@ async fn require_anthropic_refuses_gemini_and_ollama_uncontacted() {
         }
         assert_eq!(mock.request_count(), 0, "{format} never contacted");
     }
+}
+
+#[tokio::test]
+async fn prewarm_empty_max_tokens_answer_is_success_with_usage() {
+    // The expected pre-warm answer — empty content stopped by
+    // `max_tokens` — is success, not a shapeless 2xx: usage
+    // (cache creation included) is preserved, the wire body
+    // carries `max_tokens: 0` and no internal marker.
+    let body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[],"stop_reason":"max_tokens","stop_sequence":null,"usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":2,"output_tokens":0}}"#;
+    let mut mock = MockUpstream::json(200, "OK", body).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.prewarm = true;
+    r.require_anthropic_format = true;
+    r.body = serde_json::json!({
+        "model": "m1", "max_tokens": 0, "_vibe_prewarm": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    match resp {
+        UpstreamResponse::Json {
+            status,
+            body,
+            usage,
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(body["choices"][0]["finish_reason"], "length", "{body}");
+            assert_eq!(body["choices"][0]["message"]["content"], "", "{body}");
+            // Prompt total includes cache tokens (3 + 10 + 2).
+            assert_eq!(
+                usage,
+                Some(Usage::reported_with_cache(15, 0, 10, 2)),
+                "usage preserved, not zeroed"
+            );
+        }
+        other => panic!("pre-warm empty answer must succeed, got {other:?}"),
+    }
+    let sent = sent_body(&mut mock).await;
+    assert_eq!(sent["max_tokens"], 0, "{sent}");
+    assert!(sent.get("_vibe_prewarm").is_none(), "marker leaked: {sent}");
+}
+
+#[tokio::test]
+async fn prewarm_absent_usage_is_unknown_not_zero() {
+    let body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[],"stop_reason":"max_tokens"}"#;
+    let mock = MockUpstream::json(200, "OK", body).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.prewarm = true;
+    r.require_anthropic_format = true;
+    r.body = serde_json::json!({
+        "model": "m1", "max_tokens": 0, "_vibe_prewarm": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    match resp {
+        UpstreamResponse::Json {
+            status,
+            body,
+            usage,
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(usage, None, "absent usage is unknown, not reported zero");
+            assert!(body.get("usage").is_none(), "{body}");
+        }
+        other => panic!("pre-warm empty answer must succeed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn prewarm_empty_gate_is_narrow_and_non_anthropic_skipped() {
+    // Empty + end_turn answering a pre-warm, and empty +
+    // max_tokens answering an ordinary request, both stay
+    // unusable 502s the driver can fail over from.
+    for (prewarm, stop) in [(true, "end_turn"), (false, "max_tokens")] {
+        let body = format!(
+            r#"{{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[],"stop_reason":"{stop}","usage":{{"input_tokens":3,"output_tokens":0}}}}"#
+        );
+        let mock = MockUpstream::json(200, "OK", &body).await;
+        let mut r = req("mock", false, Duration::from_secs(5));
+        r.prewarm = prewarm;
+        r.require_anthropic_format = prewarm;
+        r.body = if prewarm {
+            serde_json::json!({
+                "model": "m1", "max_tokens": 0, "_vibe_prewarm": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+        } else {
+            serde_json::json!({
+                "model": "m1", "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+        };
+        let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+            .execute(r)
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 502, .. }),
+            "prewarm={prewarm} stop={stop} must stay unusable, got {resp:?}"
+        );
+    }
+    // A pre-warm toward a non-Anthropic candidate refuses
+    // pre-contact even without the require flag.
+    let mock = MockUpstream::json(200, "OK", "{}").await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.prewarm = true;
+    r.body = serde_json::json!({
+        "model": "m1", "max_tokens": 0, "_vibe_prewarm": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = upstream_for(&mock).execute(r).await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::FormatMismatch);
+            assert!(e.message.contains("pre-warm"), "{}", e.message);
+        }
+        other => panic!("non-Anthropic pre-warm must refuse, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0, "never contacted");
 }
 
 #[tokio::test]

@@ -735,9 +735,18 @@ non-text `modalities`, `audio`, `prediction`, non-default
 instead of serving a mutilated request. The one declared known
 loss is `cache_control`/`strict` toward Gemini/Ollama (dropped,
 never blocking Claude Code failover). Anthropic
-`max_tokens: 0` pre-warm is deferred: it marks
-require-anthropic-format and the Anthropic converter refuses it
-loudly. `tests/conformance.rs` in the translate crate is the
+`max_tokens: 0` cache pre-warm (wave 37 batch C) rides the
+`_vibe_prewarm` marker plus require-anthropic-format: the
+Anthropic converter emits `0` only with the marker (never the
+4096 default; a bare canonical zero stays loud),
+stream/thinking/structured-output/forced-tool-choice
+combinations refuse locally at ingress, non-Anthropic
+candidates are skipped pre-contact, the transport accepts the
+empty-content `stop_reason: "max_tokens"` answer as success
+with usage preserved (absent usage unknown, not zero), and
+the server bypasses prompt-cache get/put and judge retry
+while affinity, guardrails/transforms, and the budget gate
+apply as usual. `tests/conformance.rs` in the translate crate is the
 table-driven fixture suite pinning outcomes per shape, the
 no-`_vibe_`-leak invariant, and the known-loss declarations.
 
