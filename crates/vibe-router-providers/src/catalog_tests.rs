@@ -2935,6 +2935,7 @@ async fn file_combo_daily_free_survives_catalog_sync_and_empty_chain() {
         name: "daily-free".into(),
         description: Some("operator chain".into()),
         models: vec!["mine/own".into()],
+        ..Default::default()
     }];
     let registry = Registry::from_config(&cfg);
     let mock = MockUpstream::sequence(daily_free_feeds()).await;
@@ -3169,6 +3170,7 @@ async fn file_combo_daily_free_added_after_catalog_runtime_unmasks_on_sync() {
         name: "daily-free".into(),
         description: Some("operator chain".into()),
         models: vec!["mine/own".into()],
+        ..Default::default()
     }];
     registry.reload(&cfg);
 

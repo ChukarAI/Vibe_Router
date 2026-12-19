@@ -34,7 +34,7 @@ pub use candidate::{Candidate, Resolution};
 pub use classify::{ErrorClassifier, RetryHint};
 pub use combo::{
     is_auto_model, is_reserved_provider_id, Combo, ComboStrategy, AUTO_MODEL, AUTO_MODELS,
-    RESERVED_PROVIDER_IDS,
+    DEFAULT_STICKY_LIMIT, RESERVED_PROVIDER_IDS,
 };
 pub use data_policy::{
     combo_data_policy, DataPolicy, DataPolicyExclusion, DataPolicyRequirement, Retention,

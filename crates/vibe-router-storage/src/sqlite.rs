@@ -5029,6 +5029,7 @@ mod tests {
                 models: vec!["a/x".into(), "b/y".into()],
                 created_at: None,
                 updated_at: None,
+                ..Default::default()
             })
             .unwrap();
         let listed = store.list_combos().unwrap();
@@ -5046,6 +5047,7 @@ mod tests {
                 models: vec!["c/z".into()],
                 created_at: None,
                 updated_at: None,
+                ..Default::default()
             })
             .unwrap();
         let listed = store.list_combos().unwrap();
@@ -5152,6 +5154,7 @@ mod tests {
                 models: vec!["a/x".into()],
                 created_at: None,
                 updated_at: None,
+                ..Default::default()
             })
             .unwrap();
         let async_view = store.get_combos().await.unwrap();
@@ -5933,6 +5936,7 @@ mod tests {
             models: vec!["a/x".into()],
             created_at: Some(1000),
             updated_at: None,
+            ..Default::default()
         };
         store.upsert_combo(&combo).unwrap();
         assert_eq!(store.list_combos().unwrap()[0].created_at, Some(1000));

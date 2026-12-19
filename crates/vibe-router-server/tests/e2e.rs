@@ -71,6 +71,7 @@ fn combo_cfg(good_url: &str, bad_url: &str) -> AppConfig {
         name: "resilient".into(),
         description: None,
         models: vec!["bad/m".into(), "good/m".into()],
+        ..Default::default()
     }];
     cfg.router.combos = cfg.combos.clone();
     cfg
@@ -2069,11 +2070,13 @@ async fn assignment_nonexistent_configured_models_report_unavailable() {
         name: "ghost-chain".into(),
         description: None,
         models: vec!["ghost/a".into(), "ghost/b".into()],
+        ..Default::default()
     });
     cfg.combos.push(ComboConfig {
         name: "mixed-chain".into(),
         description: None,
         models: vec!["ghost/a".into(), "good/m".into()],
+        ..Default::default()
     });
     cfg.router.combos = cfg.combos.clone();
     let role = |model: &str| {
@@ -2168,6 +2171,7 @@ async fn daily_budget_cap_fails_over_to_known_free_e2e() {
         name: "chain".into(),
         description: None,
         models: vec!["paid/m".into(), "freeprov/m".into()],
+        ..Default::default()
     }];
     cfg.router.combos = cfg.combos.clone();
 
@@ -2260,6 +2264,7 @@ async fn daily_budget_declared_price_real_first_request_trips_gate_e2e() {
         name: "chain".into(),
         description: None,
         models: vec!["paid/m".into(), "freeprov/m".into()],
+        ..Default::default()
     }];
     cfg.router.combos = cfg.combos.clone();
 
@@ -8249,6 +8254,7 @@ async fn judge_retry_header_ordinal_advances_past_second_candidate() {
         name: "trio".into(),
         description: None,
         models: vec!["one/m".into(), "two/m".into(), "three/m".into()],
+        ..Default::default()
     }];
     cfg.router.combos = cfg.combos.clone();
     let (base, _state) = spawn_server(&cfg).await;
@@ -11165,6 +11171,7 @@ async fn side_endpoint_never_routes_to_chat_only_model() {
             name: "side-combo".into(),
             description: None,
             models: vec!["chatty/text-embedding-3".into()],
+            ..Default::default()
         }],
     );
     let (base, _state) = spawn_server(&cfg).await;
@@ -11209,6 +11216,7 @@ async fn side_combo_skips_incapable_and_fails_over() {
             name: "emb-combo".into(),
             description: None,
             models: vec!["chatty/m".into(), "bad/m".into(), "good/m".into()],
+            ..Default::default()
         }],
     );
     let (base, _state) = spawn_server(&cfg).await;
@@ -15393,4 +15401,195 @@ async fn wave50_multipart_models_and_provider_parts_are_loud_400_e2e() {
         assert!(message.contains(name), "400 names the part `{name}`: {v}");
     }
     assert_eq!(mock.request_count(), 0, "nothing reached upstream");
+}
+
+#[tokio::test]
+async fn round_robin_combo_rotates_over_http_with_strategy_header() {
+    // Two healthy providers, one round-robin combo with a
+    // sticky batch of 2: serves rotate good,good,bad,bad,
+    // good — the served-model header proves who served and
+    // the additive strategy header names the rotation. A
+    // fallback combo response carries no strategy header.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.combos = vec![
+        ComboConfig {
+            name: "spread".into(),
+            description: None,
+            models: vec!["good/m".into(), "bad/m".into()],
+            strategy: Some("round_robin".into()),
+            sticky_limit: Some(2),
+        },
+        ComboConfig {
+            name: "ladder".into(),
+            description: None,
+            models: vec!["good/m".into(), "bad/m".into()],
+            ..Default::default()
+        },
+    ];
+    cfg.router.combos = cfg.combos.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let mut served = Vec::new();
+    for _ in 0..5 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "spread",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("x-vibe-router-combo-strategy").unwrap(),
+            "round_robin"
+        );
+        assert_eq!(
+            resp.headers().get("x-vr-combo-strategy").unwrap(),
+            "round_robin"
+        );
+        served.push(
+            resp.headers()
+                .get("x-vibe-router-served-model")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert_eq!(served, ["good/m", "good/m", "bad/m", "bad/m", "good/m"]);
+    // Fallback combo: declared order, no strategy header.
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "ladder",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers().get("x-vibe-router-combo-strategy").is_none());
+        assert_eq!(
+            resp.headers().get("x-vibe-router-served-model").unwrap(),
+            "good/m"
+        );
+    }
+    // GET /api/combos exposes the strategy additively:
+    // present on the round-robin row, absent on fallback.
+    let combos: serde_json::Value = c
+        .get(format!("{base}/api/combos"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = |name: &str| {
+        combos
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap_or_else(|| panic!("combo {name} missing from {combos}"))
+            .clone()
+    };
+    assert_eq!(row("spread")["strategy"], "round_robin");
+    assert_eq!(row("spread")["sticky_limit"], 2);
+    assert!(row("ladder").get("strategy").is_none());
+}
+
+#[tokio::test]
+async fn runtime_combo_strategy_api_validates_and_preserves_on_omit() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    // Create a round-robin runtime combo via the API.
+    let resp = c
+        .post(format!("{base}/api/combos"))
+        .json(&serde_json::json!({
+            "name": "ui-spread",
+            "models": ["good/m", "bad/m"],
+            "strategy": "round_robin",
+            "sticky_limit": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let echo: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(echo["strategy"], "round_robin");
+    assert_eq!(echo["sticky_limit"], 1);
+    // It rotates per request (sticky 1).
+    let mut served = Vec::new();
+    for _ in 0..3 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "ui-spread",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        served.push(
+            resp.headers()
+                .get("x-vibe-router-served-model")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert_eq!(served, ["good/m", "bad/m", "good/m"]);
+    // A dashboard-style save that omits strategy preserves it.
+    let resp = c
+        .post(format!("{base}/api/combos"))
+        .json(&serde_json::json!({
+            "name": "ui-spread",
+            "models": ["good/m", "bad/m"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let echo: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        echo["strategy"], "round_robin",
+        "omitted strategy preserved"
+    );
+    assert_eq!(echo["sticky_limit"], 1);
+    // Invalid pairs are loud 400s, never silent fallback.
+    for payload in [
+        serde_json::json!({"name": "x1", "models": ["good/m"], "strategy": "weighted"}),
+        serde_json::json!({"name": "x2", "models": ["good/m"], "strategy": "round_robin", "sticky_limit": 0}),
+        serde_json::json!({"name": "x3", "models": ["good/m"], "sticky_limit": 5}),
+    ] {
+        let resp = c
+            .post(format!("{base}/api/combos"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{payload}");
+    }
+    // Explicit null clears back to fallback.
+    let resp = c
+        .post(format!("{base}/api/combos"))
+        .json(&serde_json::json!({
+            "name": "ui-spread",
+            "models": ["good/m", "bad/m"],
+            "strategy": null,
+            "sticky_limit": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let echo: serde_json::Value = resp.json().await.unwrap();
+    assert!(echo.get("strategy").is_none(), "cleared: {echo}");
 }

@@ -215,6 +215,13 @@ pub struct Combo {
     pub description: Option<String>,
     /// `provider/model` strings in priority order.
     pub models: Vec<String>,
+    /// Selection strategy (`"round_robin"`; absent =
+    /// fallback, including older stored JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    /// Round-robin sticky batch (absent = default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_limit: Option<u32>,
     /// Epoch seconds.
     #[serde(default)]
     pub created_at: Option<i64>,
@@ -228,6 +235,8 @@ impl Combo {
             name: name.into(),
             description: None,
             models,
+            strategy: None,
+            sticky_limit: None,
             created_at: None,
             updated_at: None,
         }

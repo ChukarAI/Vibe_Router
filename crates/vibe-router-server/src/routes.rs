@@ -2033,7 +2033,7 @@ pub async fn chat_completions(
                 HeaderValue::from_static("application/json"),
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(&mut resp, 0, Some("cache"));
+            attach_route_headers(&mut resp, 0, Some("cache"), None);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2063,7 +2063,7 @@ pub async fn chat_completions(
             let mut resp = Response::new(Body::from_stream(stream));
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(&mut resp, 0, Some("cache"));
+            attach_route_headers(&mut resp, 0, Some("cache"), None);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2189,6 +2189,10 @@ pub async fn chat_completions(
     };
     let route_failovers = explanation_failovers(&explain);
     let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
+    let combo_strategy_header = explain
+        .as_ref()
+        .and_then(|e| e.combo_strategy)
+        .map(|strategy| strategy.as_str());
 
     match routed {
         Ok(routed) => {
@@ -2282,7 +2286,12 @@ pub async fn chat_completions(
                 let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                 attach_dropped_fields_header(&mut resp, &dropped_fields);
-                attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+                attach_route_headers(
+                    &mut resp,
+                    route_failovers,
+                    served_model_header.as_deref(),
+                    combo_strategy_header,
+                );
                 attach_caveman_headers(&mut resp, caveman);
                 attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                 attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2406,7 +2415,12 @@ pub async fn chat_completions(
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
             attach_dropped_fields_header(&mut resp, &dropped_fields);
-            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            attach_route_headers(
+                &mut resp,
+                route_failovers,
+                served_model_header.as_deref(),
+                combo_strategy_header,
+            );
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2436,7 +2450,12 @@ pub async fn chat_completions(
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = error_response(&err);
-            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            attach_route_headers(
+                &mut resp,
+                route_failovers,
+                served_model_header.as_deref(),
+                combo_strategy_header,
+            );
             attach_guardrails_headers(&mut resp, guardrails_stats);
             attach_affinity_headers(&mut resp, &explain);
             resp
@@ -2761,7 +2780,7 @@ pub async fn anthropic_messages(
             inject_usage_cost(&mut anthropic_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(&mut resp, 0, Some("cache"));
+            attach_route_headers(&mut resp, 0, Some("cache"), None);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -2854,6 +2873,10 @@ pub async fn anthropic_messages(
     };
     let route_failovers = explanation_failovers(&explain);
     let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
+    let combo_strategy_header = explain
+        .as_ref()
+        .and_then(|e| e.combo_strategy)
+        .map(|strategy| strategy.as_str());
 
     match routed {
         Ok(routed) => {
@@ -2947,6 +2970,7 @@ pub async fn anthropic_messages(
                         &mut resp,
                         route_failovers,
                         served_model_header.as_deref(),
+                        combo_strategy_header,
                     );
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -3031,6 +3055,7 @@ pub async fn anthropic_messages(
                         &mut resp,
                         route_failovers,
                         served_model_header.as_deref(),
+                        combo_strategy_header,
                     );
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -3079,7 +3104,12 @@ pub async fn anthropic_messages(
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = anthropic_error_for(&err);
-            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            attach_route_headers(
+                &mut resp,
+                route_failovers,
+                served_model_header.as_deref(),
+                combo_strategy_header,
+            );
             attach_guardrails_headers(&mut resp, guardrails_stats);
             attach_affinity_headers(&mut resp, &explain);
             resp
@@ -3227,7 +3257,7 @@ pub async fn anthropic_count_tokens(
                 "x-vibe-count-tokens",
                 HeaderValue::from_static(if native { "native" } else { "estimate" }),
             );
-            attach_route_headers(&mut resp, 0, Some(&candidate));
+            attach_route_headers(&mut resp, 0, Some(&candidate), None);
             resp
         }
         Ok(vibe_router_routing::CountTokensOutcome::UpstreamError { status, body }) => {
@@ -3499,7 +3529,7 @@ pub async fn responses(
             inject_usage_cost(&mut responses_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_route_headers(&mut resp, 0, Some("cache"));
+            attach_route_headers(&mut resp, 0, Some("cache"), None);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_guardrails_headers(&mut resp, guardrails_stats);
@@ -3592,6 +3622,10 @@ pub async fn responses(
     };
     let route_failovers = explanation_failovers(&explain);
     let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
+    let combo_strategy_header = explain
+        .as_ref()
+        .and_then(|e| e.combo_strategy)
+        .map(|strategy| strategy.as_str());
 
     match routed {
         Ok(routed) => {
@@ -3653,6 +3687,7 @@ pub async fn responses(
                         &mut resp,
                         route_failovers,
                         served_model_header.as_deref(),
+                        combo_strategy_header,
                     );
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -3735,6 +3770,7 @@ pub async fn responses(
                         &mut resp,
                         route_failovers,
                         served_model_header.as_deref(),
+                        combo_strategy_header,
                     );
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -3778,7 +3814,12 @@ pub async fn responses(
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = error_response(&err);
-            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            attach_route_headers(
+                &mut resp,
+                route_failovers,
+                served_model_header.as_deref(),
+                combo_strategy_header,
+            );
             attach_guardrails_headers(&mut resp, guardrails_stats);
             attach_affinity_headers(&mut resp, &explain);
             resp
@@ -4148,6 +4189,10 @@ async fn side_route(
         .await;
     let route_failovers = explanation_failovers(&explain);
     let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
+    let combo_strategy_header = explain
+        .as_ref()
+        .and_then(|e| e.combo_strategy)
+        .map(|strategy| strategy.as_str());
     match routed {
         Ok(routed) => {
             let candidate = routed.candidate;
@@ -4218,7 +4263,12 @@ async fn side_route(
             };
             attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
             attach_dropped_fields_header(&mut resp, &dropped_fields);
-            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            attach_route_headers(
+                &mut resp,
+                route_failovers,
+                served_model_header.as_deref(),
+                combo_strategy_header,
+            );
             attach_guardrails_headers(&mut resp, guardrails_stats);
             // Side success bodies are upstream-shaped bytes
             // (audio, transcript text, JSON): never let a
@@ -4248,7 +4298,12 @@ async fn side_route(
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = error_response(&err);
-            attach_route_headers(&mut resp, route_failovers, served_model_header.as_deref());
+            attach_route_headers(
+                &mut resp,
+                route_failovers,
+                served_model_header.as_deref(),
+                combo_strategy_header,
+            );
             attach_guardrails_headers(&mut resp, guardrails_stats);
             resp
         }
@@ -5782,7 +5837,7 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
         .collect();
     let mut truncated = e.truncated;
     loop {
-        let value = json!({
+        let mut value = json!({
             "v": 1,
             "combo": e.combo,
             "chain_len": e.chain_len,
@@ -5800,6 +5855,16 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
             })),
             "attempts": attempts.iter().map(|(v, _)| v).collect::<Vec<_>>(),
         });
+        // Additive in v1 (wave 51 batch B): present only
+        // when the combo's strategy is not the default
+        // fallback, so existing trails serialize
+        // byte-identically.
+        if let Some(strategy) = e.combo_strategy {
+            value["combo_strategy"] = json!(strategy.as_str());
+            if let Some(limit) = strategy.sticky_limit() {
+                value["sticky_limit"] = json!(limit);
+            }
+        }
         let text = value.to_string();
         if text.len() <= vibe_router_storage::MAX_ROUTE_EXPLANATION_BYTES {
             return Some(text);
@@ -5866,6 +5931,7 @@ mod explanation_truncation_tests {
         attempts.push(attempt("winner/model".into(), AttemptOutcomeCode::Served));
         let explain = Some(RouteExplanation {
             combo: Some("chain".into()),
+            combo_strategy: None,
             chain_len: 22,
             served: Some("winner/model".into()),
             fell_back_past: Some(21),
@@ -5901,6 +5967,7 @@ mod explanation_truncation_tests {
         bound.member_budget_exhausted = true;
         let explain = Some(RouteExplanation {
             combo: Some("chain".into()),
+            combo_strategy: None,
             chain_len: 2,
             served: Some("b/y".into()),
             fell_back_past: Some(1),
@@ -5941,6 +6008,7 @@ mod explanation_truncation_tests {
         attempts.push(attempt("winner/model".into(), AttemptOutcomeCode::Served));
         let explain = Some(RouteExplanation {
             combo: Some("chain".into()),
+            combo_strategy: None,
             chain_len: 22,
             served: Some("winner/model".into()),
             fell_back_past: Some(21),
@@ -5977,7 +6045,19 @@ fn explanation_failovers(explain: &Option<vibe_router_routing::RouteExplanation>
 /// an error. Absent on early-committed streams, where the
 /// outcome is unknown when headers are sent, and on
 /// pre-routing rejections (auth/validation/guardrails).
-fn attach_route_headers(resp: &mut Response, failovers: u32, served_model: Option<&str>) {
+/// Route transparency headers: failover count, the concrete
+/// `provider/model` that served, and — additive, present
+/// only when the combo's strategy is not the default
+/// fallback — the combo strategy (`round_robin`), so a
+/// client can tell a rotated serve from a ladder serve
+/// without reading the usage trail. Cache hits and counts
+/// pass no strategy: no combo walk happened.
+fn attach_route_headers(
+    resp: &mut Response,
+    failovers: u32,
+    served_model: Option<&str>,
+    combo_strategy: Option<&str>,
+) {
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&failovers.to_string()) {
         h.insert("x-vibe-router-failovers", v.clone());
@@ -5987,6 +6067,12 @@ fn attach_route_headers(resp: &mut Response, failovers: u32, served_model: Optio
         if let Ok(v) = HeaderValue::from_str(model) {
             h.insert("x-vibe-router-served-model", v.clone());
             h.insert("x-vr-served-model", v);
+        }
+    }
+    if let Some(strategy) = combo_strategy {
+        if let Ok(v) = HeaderValue::from_str(strategy) {
+            h.insert("x-vibe-router-combo-strategy", v.clone());
+            h.insert("x-vr-combo-strategy", v);
         }
     }
 }
@@ -8649,7 +8735,7 @@ fn combo_json(
     // and origin="runtime" simultaneously, and the dashboard
     // hid its delete button — deleting the runtime shadow is
     // exactly how the file combo is restored).
-    json!({
+    let mut value = json!({
         "name": combo.name,
         "description": combo.description,
         "models": combo.models,
@@ -8663,7 +8749,15 @@ fn combo_json(
             "file"
         },
         "shadowed_file": is_runtime && is_file,
-    })
+    });
+    // Additive: present only for a round-robin combo, so
+    // fallback rows (and generated chains, always fallback)
+    // serialize exactly as before.
+    if let Some(limit) = combo.strategy.sticky_limit() {
+        value["strategy"] = json!(combo.strategy.as_str());
+        value["sticky_limit"] = json!(limit);
+    }
+    value
 }
 
 /// `GET /api/combos` — file and runtime combos with provenance.
@@ -8696,6 +8790,17 @@ pub struct ComboInput {
     #[serde(default, deserialize_with = "double_option")]
     pub description: Option<Option<String>>,
     pub models: Vec<String>,
+    /// Selection strategy (`"fallback"` / `"round_robin"`),
+    /// preserve-on-omit like `description`: the dashboard
+    /// combo editor does not send it yet, and its save must
+    /// not silently reset a strategy set via the API.
+    /// Explicit `null` clears to fallback.
+    #[serde(default, deserialize_with = "double_option")]
+    pub strategy: Option<Option<String>>,
+    /// Round-robin sticky batch, preserve-on-omit like
+    /// `strategy`. Explicit `null` clears to the default.
+    #[serde(default, deserialize_with = "double_option")]
+    pub sticky_limit: Option<Option<u32>>,
 }
 
 /// `POST /api/combos` — create or replace a runtime combo. Model ids are
@@ -8734,18 +8839,35 @@ pub async fn api_combo_create(
     if let Err(e) = registry.validate_combo_members(&name, &input.models) {
         return bad_request(&e);
     }
-    // Preserve-on-omit: an absent description keeps the stored
-    // one; explicit null clears; a value replaces.
+    // Preserve-on-omit: an absent description/strategy/
+    // sticky_limit keeps the stored one; explicit null
+    // clears; a value replaces.
+    let stored = match state.store.list_combos() {
+        Ok(stored) => stored.into_iter().find(|c| c.name == name),
+        Err(e) => return persistence_error(&e.to_string()),
+    };
     let description = match &input.description {
         Some(description) => description.clone(),
-        None => match state.store.list_combos() {
-            Ok(stored) => stored
-                .iter()
-                .find(|c| c.name == name)
-                .and_then(|c| c.description.clone()),
-            Err(e) => return persistence_error(&e.to_string()),
-        },
+        None => stored.as_ref().and_then(|c| c.description.clone()),
     };
+    let strategy = match &input.strategy {
+        Some(strategy) => strategy.clone(),
+        None => stored.as_ref().and_then(|c| c.strategy.clone()),
+    };
+    let sticky_limit = match &input.sticky_limit {
+        Some(sticky_limit) => *sticky_limit,
+        None => stored.as_ref().and_then(|c| c.sticky_limit),
+    };
+    // Validate the effective pair loudly, exactly as config
+    // load does: an unknown strategy, a zero batch, or a
+    // batch without round-robin is a 400, never a silent
+    // fallback. (Preserved stored values re-validate too, so
+    // a hand-edited store cannot publish an invalid pair.)
+    let parsed_strategy =
+        match vibe_router_core::ComboStrategy::parse(strategy.as_deref(), sticky_limit) {
+            Ok(parsed) => parsed,
+            Err(detail) => return bad_request(&format!("combo `{name}`: {detail}")),
+        };
     // Persist the trimmed name first; only publish once durable.
     if let Err(e) = state
         .store
@@ -8753,6 +8875,8 @@ pub async fn api_combo_create(
             name: name.clone(),
             description: description.clone(),
             models: input.models.clone(),
+            strategy: strategy.clone(),
+            sticky_limit,
             // Server-managed: None preserves the stored created_at.
             created_at: None,
             updated_at: None,
@@ -8767,25 +8891,27 @@ pub async fn api_combo_create(
                 name: name.clone(),
                 description: description.clone(),
                 models: input.models.clone(),
-                strategy: Default::default(),
+                strategy: parsed_strategy,
             });
         },
     );
     tracing::info!(combo = %name, "runtime combo saved");
     // Echo the effective state, including whether this runtime
-    // combo shadows a file combo of the same name.
+    // combo shadows a file combo of the same name. Strategy
+    // fields are additive: present only for round-robin.
     let shadowed_file = registry.is_file_combo(&name);
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "name": name,
-            "description": description,
-            "models": input.models,
-            "origin": "runtime",
-            "shadowed_file": shadowed_file,
-        })),
-    )
-        .into_response()
+    let mut echo = json!({
+        "name": name,
+        "description": description,
+        "models": input.models,
+        "origin": "runtime",
+        "shadowed_file": shadowed_file,
+    });
+    if let Some(limit) = parsed_strategy.sticky_limit() {
+        echo["strategy"] = json!(parsed_strategy.as_str());
+        echo["sticky_limit"] = json!(limit);
+    }
+    (StatusCode::CREATED, Json(echo)).into_response()
 }
 
 /// `DELETE /api/combos/:name` — remove a stored runtime combo.

@@ -2535,7 +2535,7 @@ fn config_combo_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
         .filter_map(|m| registry.combo(&m.id))
         .map(|c| {
             let is_auto = auto.contains(&c.name) && !registry.is_file_combo(&c.name);
-            serde_json::json!({
+            let mut value = serde_json::json!({
                 "name": c.name,
                 "description": c.description,
                 "models": c.models,
@@ -2543,7 +2543,14 @@ fn config_combo_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
                 "auto": is_auto,
                 "origin": if is_auto { "auto" } else { "file" },
                 "shadowed_file": false,
-            })
+            });
+            // Additive, mirroring GET /api/combos: present
+            // only for a round-robin combo.
+            if let Some(limit) = c.strategy.sticky_limit() {
+                value["strategy"] = serde_json::json!(c.strategy.as_str());
+                value["sticky_limit"] = serde_json::json!(limit);
+            }
+            value
         })
         .collect()
 }
@@ -7427,6 +7434,7 @@ models = ["deepseek/deepseek-chat"]
                 name: "fast".into(),
                 description: None,
                 models: vec!["p/m".into()],
+                ..Default::default()
             });
         };
         // api_key_env set in config, unset in invoking shell:

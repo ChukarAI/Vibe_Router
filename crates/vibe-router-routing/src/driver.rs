@@ -19,15 +19,17 @@ use std::time::Instant;
 
 use tokio::time::sleep;
 use vibe_router_core::{
-    Candidate, ContactSignal, DataPolicyExclusion, ErrorClassifier, ModelRegistry, MultipartPart,
-    Outcome, PriceCeilingExclusion, Resolution, RouterError, RouterResult, TransportErrorKind,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage,
+    Candidate, ComboStrategy, ContactSignal, DataPolicyExclusion, ErrorClassifier, ModelRegistry,
+    MultipartPart, Outcome, PriceCeilingExclusion, Resolution, RouterError, RouterResult,
+    TransportErrorKind, UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse,
+    Usage,
 };
 use vibe_router_health::{HealthView, Usability};
 
 use crate::affinity::{AffinityExplanation, AffinityOutcome, AffinitySource, AffinityStore};
 use crate::budget::{BudgetGate, NoBudget};
 use crate::policy::Policy;
+use crate::rotation::ComboRotationStore;
 
 /// A completed route: what to send to the client, and what we learned.
 #[derive(Debug)]
@@ -257,6 +259,13 @@ pub struct RouteExplanation {
     /// Combo the chain came from; `None` for a direct
     /// `provider/model` request (and before resolution).
     pub combo: Option<String>,
+    /// The combo's selection strategy when it is not the
+    /// default fallback — today only round-robin (with its
+    /// sticky batch). `None` for fallback combos, direct
+    /// requests, and client `models[]` lists, so existing
+    /// trails serialize byte-identically (additive in the
+    /// explanation JSON, like `member_budget_exhausted`).
+    pub combo_strategy: Option<ComboStrategy>,
     /// Resolved chain length, before capability/budget
     /// filtering removed or demoted anyone.
     pub chain_len: usize,
@@ -290,6 +299,7 @@ impl RouteExplanation {
     fn new() -> Self {
         Self {
             combo: None,
+            combo_strategy: None,
             chain_len: 0,
             served: None,
             fell_back_past: None,
@@ -849,6 +859,34 @@ fn resolve_model_list<R: ModelRegistry>(
     Ok((candidates, entry_rank))
 }
 
+/// Recognise a round-robin combo chain: every candidate
+/// came from the same combo and carries the same round-robin
+/// strategy. Returns `(combo, members in declared order,
+/// sticky_limit)`. Anything else — direct request, fallback
+/// combo, generated auto chain, a client `models[]`
+/// concatenation mixing entries — is `None` and keeps
+/// exactly its existing ordering. (The driver additionally
+/// requires the chain to come from a single combo request,
+/// not a `models[]` list whose sole entry is a round-robin
+/// combo: list order is the client's stated ranking, and
+/// rotation inside one entry of it is not defined.)
+fn round_robin_chain(candidates: &[Candidate]) -> Option<(String, Vec<String>, u32)> {
+    let first = candidates.first()?;
+    let combo = first.combo.clone()?;
+    let sticky_limit = first.strategy.sticky_limit()?;
+    if candidates
+        .iter()
+        .any(|c| c.combo.as_deref() != Some(combo.as_str()) || c.strategy != first.strategy)
+    {
+        return None;
+    }
+    Some((
+        combo,
+        candidates.iter().map(|c| c.model.clone()).collect(),
+        sticky_limit,
+    ))
+}
+
 pub struct Router<R, H, C, U>
 where
     R: ModelRegistry,
@@ -866,6 +904,13 @@ where
     /// generations by the server. `None` = affinity never
     /// engages (no store wired).
     affinity: Option<Arc<AffinityStore>>,
+    /// Round-robin combo cursors. Unlike affinity (an
+    /// operator opt-in needing a wired store), a round-robin
+    /// combo is its own opt-in stated on the candidates, so
+    /// a fresh store exists by default; the server replaces
+    /// it with one shared across router generations so a
+    /// config reload keeps rotation position.
+    rotation: Arc<ComboRotationStore>,
 }
 
 impl<R, H, C, U> Router<R, H, C, U>
@@ -890,6 +935,7 @@ where
             policy,
             budget: Arc::new(NoBudget),
             affinity: None,
+            rotation: Arc::new(ComboRotationStore::new()),
         }
     }
 
@@ -907,6 +953,21 @@ where
     pub fn with_affinity_store(mut self, store: Arc<AffinityStore>) -> Self {
         self.affinity = Some(store);
         self
+    }
+
+    /// Wire the round-robin rotation store (server-owned,
+    /// shared across config reloads). Without one, this
+    /// router generation rotates from a fresh store —
+    /// correct, but a reload would restart rotation at the
+    /// first member.
+    pub fn with_rotation_store(mut self, store: Arc<ComboRotationStore>) -> Self {
+        self.rotation = store;
+        self
+    }
+
+    /// The rotation store this generation reads/writes.
+    pub fn rotation_store(&self) -> &Arc<ComboRotationStore> {
+        &self.rotation
     }
 
     pub fn health(&self) -> &Arc<H> {
@@ -976,7 +1037,10 @@ where
     /// order-rank, list-entry-rank) segment before the head
     /// is picked; without a sort, combo latency ordering
     /// orders the same segments by measured p50 (wave 51
-    /// audit), cost ladders exempt as in the walk.
+    /// audit), cost ladders exempt as in the walk. A
+    /// round-robin combo's head starts at its rotation
+    /// cursor (pure read — a count records no success) and
+    /// is latency-exempt, as in the walk.
     /// Selection then mirrors the generating
     /// walk's head-shaping stages (wave 50 audit: it diverged
     /// here): `require_parameters` excludes a candidate
@@ -1049,6 +1113,22 @@ where
             .data_policy_requirement
             .tightened(&data_policy_requirement)
             .tightened(&pref_requirement);
+        // Round-robin rotation is the generating walk's base
+        // order, so the count head starts from the same
+        // cursor member. Pure read: a count never moves
+        // rotation state (no success is recorded here).
+        let mut candidates = candidates;
+        let round_robin = if model_list.is_none() {
+            round_robin_chain(&candidates)
+        } else {
+            None
+        };
+        if let Some((combo, members, _)) = &round_robin {
+            let start = self.rotation.start_index(combo, members);
+            if start > 0 {
+                candidates.rotate_left(start);
+            }
+        }
         // Head of chain after data-policy eligibility; a
         // malformed member (no `provider/model` slash) can
         // never be contacted and is passed over like the
@@ -1179,9 +1259,13 @@ where
         // comes from a chain/list, so the generating walk's
         // `is_chain` condition is implied by `len() > 1`.
         let pref_sort = provider_pref.as_ref().and_then(|pref| pref.sort);
-        let latency_exempt = eligible
-            .iter()
-            .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
+        // Round-robin combos are latency-exempt in the walk,
+        // so they are here too — the count head must be the
+        // candidate the walk would try first.
+        let latency_exempt = round_robin.is_some()
+            || eligible
+                .iter()
+                .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
         if eligible.len() > 1
             && (pref_sort.is_some() || (self.policy.combo_latency_ordering && !latency_exempt))
         {
@@ -1470,6 +1554,40 @@ where
                 _ => candidates.first().and_then(|c| c.combo.clone()),
             };
         }
+        // Round-robin combo rotation: the cursor member
+        // starts this request and the declared order wraps
+        // behind it, so failover walks each member once
+        // (the per-request attempted set below) starting
+        // from the cursor. Rotation is the *base* order,
+        // applied before every gate: data-policy / price /
+        // budget exclusions, capability and context
+        // demotion, and an explicit client `provider.order`
+        // or `provider.sort` still narrow/reorder exactly
+        // as they do over a fallback chain. Two operator
+        // heuristics are exempted below because they would
+        // silently defeat the stated rotation, like the
+        // cost ladders: combo latency ordering and session
+        // affinity. A client `models[]` list never rotates
+        // (list order is the client's ranking). Ordering
+        // reads the cursor at dispatch; the sticky batch
+        // counts successes at completion (see
+        // `crate::rotation`).
+        let round_robin = if model_list.is_none() {
+            round_robin_chain(&candidates)
+        } else {
+            None
+        };
+        if let Some((combo, members, sticky_limit)) = &round_robin {
+            let start = self.rotation.start_index(combo, members);
+            if start > 0 {
+                candidates.rotate_left(start);
+            }
+            if let Some(e) = explain.as_mut() {
+                e.combo_strategy = Some(ComboStrategy::RoundRobin {
+                    sticky_limit: *sticky_limit,
+                });
+            }
+        }
         // The sink is always `Some` from here; the helper keeps
         // every push one line without an unwrap per site.
         macro_rules! explain_push {
@@ -1520,7 +1638,11 @@ where
         // judge asked for a *different* candidate); the cost
         // ladders `auto/cheap` / `auto/tiered` are exempt,
         // exactly as for latency ordering — a warm cache must
-        // not spend past a cheaper tier. The server does not
+        // not spend past a cheaper tier. A round-robin combo
+        // is exempt for the same reason: the operator stated
+        // load-spreading rotation, and a session pin would
+        // hold that session on one member past its sticky
+        // batch indefinitely. The server does not
         // inject the marker for exempt/retry requests either;
         // this is the driver-side guarantee.
         // A cache pre-warm disables judge retry: it warms one
@@ -1535,9 +1657,10 @@ where
         let mut affinity: Option<AffinityPlan> = None;
         if operation == UpstreamOperation::Chat && ordinal == 0 {
             if let (Some(store), Some((key, source))) = (&self.affinity, affinity_marker(&body)) {
-                let exempt = candidates
-                    .iter()
-                    .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
+                let exempt = round_robin.is_some()
+                    || candidates
+                        .iter()
+                        .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
                 if !exempt {
                     let prior = store.lookup(&key, Instant::now());
                     let prior_in_chain = prior
@@ -2211,9 +2334,17 @@ where
         // list every candidate shares rank 0 and behaviour is
         // unchanged.
         let list_rank = |c: &Candidate| -> usize { entry_rank.get(&c.model).copied().unwrap_or(0) };
-        let latency_exempt = candidates
-            .iter()
-            .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
+        // A round-robin combo is latency-exempt for the same
+        // reason as the ladders: measured-latency ordering
+        // would pin the fastest member at the head and
+        // silently defeat the operator's stated rotation.
+        // An explicit client `provider.sort` still applies
+        // (below) — a stated client instruction beats the
+        // operator's rotation, exactly as it beats a ladder.
+        let latency_exempt = round_robin.is_some()
+            || candidates
+                .iter()
+                .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
         // `provider.sort` (wave 47 batch B) occupies this
         // stage: an explicit client sort orders each
         // (tier, order-rank) segment by stated price/latency
@@ -2779,6 +2910,30 @@ where
                                     &cand.model,
                                     self.policy.affinity_ttl,
                                     Instant::now(),
+                                );
+                            }
+                        }
+                        // Round-robin sticky batch: count this
+                        // success at completion (a stream that
+                        // opened counts, like the affinity
+                        // pin; a later mid-stream failure does
+                        // not un-count it). The serving member
+                        // becomes current — after a failover
+                        // that is the member that actually
+                        // served, and the failed member's
+                        // batch is untouched. A cache pre-warm
+                        // never counts: it is not client load
+                        // to spread, and counting it would
+                        // rotate away from the cache it just
+                        // warmed. Failures and client errors
+                        // record nothing.
+                        if !prewarm {
+                            if let Some((combo, members, sticky_limit)) = &round_robin {
+                                self.rotation.record_success(
+                                    combo,
+                                    members,
+                                    &cand.model,
+                                    *sticky_limit,
                                 );
                             }
                         }

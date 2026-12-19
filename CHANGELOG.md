@@ -6,6 +6,34 @@ such change is called out below.
 
 ## Unreleased
 
+- **Combo round-robin strategy with sticky batch**
+  (wave 51 batch B). A declared combo can now state
+  `strategy = "round_robin"` (default remains the fallback
+  ladder, unchanged) with an optional `sticky_limit`
+  (default 3, `1` rotates per successful request): the
+  current member serves that many consecutive successes,
+  counted at completion, then rotation advances to the
+  next member, wrapping. Failures never consume the
+  batch — failover, cooldown/capability/budget skips, and
+  the per-request attempted set behave exactly as in
+  fallback, and the member that actually serves becomes
+  current. Combo latency ordering and session affinity do
+  not engage on a round-robin combo (they would defeat
+  the stated rotation, like the cost ladders); explicit
+  client `provider.order`/`sort` still reorder, client
+  `models[]` lists never rotate, and generated auto
+  combos keep their generated ordering. Rotation state
+  is in-memory only (reload keeps the cursor by member
+  id, restart restarts at the first member). Responses
+  carry additive `x-vibe-router-combo-strategy:
+  round_robin`; the route explanation gains additive
+  `combo_strategy`/`sticky_limit`; `GET /api/combos` and
+  the CLI combo list expose the same fields additively.
+  Runtime combos accept `strategy`/`sticky_limit` via
+  `POST /api/combos` (preserve-on-omit, `null` clears).
+  Unknown strategy, `sticky_limit = 0`, or a batch
+  without round-robin is a loud config/API error.
+
 - **Wave 51 audit fixes** (batch A). Three proven bugs:
   a malformed tail combo member (no `provider/model`
   slash) counted as the "real alternative" arming the

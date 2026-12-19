@@ -1508,6 +1508,16 @@ impl RouterConfig {
                     c.name
                 )));
             }
+            // A strategy typo must not silently become
+            // fallback (same rule as key_strategy): unknown
+            // names, a zero sticky batch, and a sticky batch
+            // without round-robin all fail the load.
+            if let Err(detail) = c.combo_strategy() {
+                return Err(ConfigError::invalid(format!(
+                    "combo `{}`: {detail}",
+                    c.name
+                )));
+            }
             let mut seen_members = std::collections::HashSet::new();
             for m in &c.models {
                 if !seen_members.insert(m.clone()) {
@@ -3274,13 +3284,37 @@ impl ProviderConfig {
 // Combos
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComboConfig {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
     pub models: Vec<String>,
+    /// Selection strategy: absent/`"fallback"` (declared
+    /// order is a priority ladder, the default) or
+    /// `"round_robin"` (rotate the starting member across
+    /// requests so load spreads; `round-robin` also parses).
+    /// Unknown values are a config error, never a silent
+    /// fallback — see `ComboStrategy::parse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    /// Round-robin sticky batch: consecutive successes on
+    /// the current member before rotation advances (default
+    /// 3; `1` rotates per successful request). Only valid
+    /// with `strategy = "round_robin"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_limit: Option<u32>,
+}
+
+impl ComboConfig {
+    /// The parsed selection strategy. Config validation
+    /// rejects an unparseable pair at load; a programmatically
+    /// built config that bypassed validation surfaces the
+    /// same error here instead of silently routing fallback.
+    pub fn combo_strategy(&self) -> Result<vibe_router_core::ComboStrategy, String> {
+        vibe_router_core::ComboStrategy::parse(self.strategy.as_deref(), self.sticky_limit)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3708,6 +3742,63 @@ id = "gpt-plain:free"
             assert!(
                 err.to_string().contains("generated auto model"),
                 "{member}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn combo_strategy_parses_and_validates_loudly() {
+        use vibe_router_core::ComboStrategy;
+        // Absent = fallback, the pre-existing behaviour.
+        let toml = format!(
+            "{MINIMAL_PROVIDER}[[combos]]\nname = \"plain\"\nmodels = [\"openai/gpt-x\"]\n"
+        );
+        let cfg = RouterConfig::parse_str(&toml).unwrap();
+        assert_eq!(cfg.combos[0].combo_strategy(), Ok(ComboStrategy::Fallback));
+        // Round-robin with the default sticky batch, and with
+        // an explicit one (both spellings).
+        let toml = format!(
+            "{MINIMAL_PROVIDER}[[combos]]\nname = \"spread\"\nmodels = [\"openai/gpt-x\"]\n\
+             strategy = \"round_robin\"\n"
+        );
+        let cfg = RouterConfig::parse_str(&toml).unwrap();
+        assert_eq!(
+            cfg.combos[0].combo_strategy(),
+            Ok(ComboStrategy::RoundRobin { sticky_limit: 3 })
+        );
+        let toml = format!(
+            "{MINIMAL_PROVIDER}[[combos]]\nname = \"spread\"\nmodels = [\"openai/gpt-x\"]\n\
+             strategy = \"round-robin\"\nsticky_limit = 1\n"
+        );
+        let cfg = RouterConfig::parse_str(&toml).unwrap();
+        assert_eq!(
+            cfg.combos[0].combo_strategy(),
+            Ok(ComboStrategy::RoundRobin { sticky_limit: 1 })
+        );
+        // Loud rejections: unknown strategy, zero batch, and a
+        // batch size without round-robin never silently
+        // become fallback.
+        for (extra, needle) in [
+            ("strategy = \"weighted\"\n", "unknown combo strategy"),
+            (
+                "strategy = \"round_robin\"\nsticky_limit = 0\n",
+                "at least 1",
+            ),
+            ("sticky_limit = 5\n", "only applies"),
+            (
+                "strategy = \"fallback\"\nsticky_limit = 5\n",
+                "only applies",
+            ),
+        ] {
+            let toml = format!(
+                "{MINIMAL_PROVIDER}[[combos]]\nname = \"spread\"\n\
+                 models = [\"openai/gpt-x\"]\n{extra}"
+            );
+            let err =
+                RouterConfig::parse_str(&toml).expect_err("invalid combo strategy must reject");
+            assert!(
+                err.to_string().contains("spread") && err.to_string().contains(needle),
+                "{extra}: {err}"
             );
         }
     }

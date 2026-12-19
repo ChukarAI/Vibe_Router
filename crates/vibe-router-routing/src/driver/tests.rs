@@ -29,6 +29,8 @@ type StatedMetadata = (Option<bool>, Option<bool>, Option<bool>);
 
 pub struct MapRegistry {
     chains: HashMap<String, Vec<String>>,
+    /// Selection strategy per combo name (absent = fallback).
+    strategies: HashMap<String, vibe_router_core::ComboStrategy>,
     /// Stated (supports_tools, supports_vision, free) per `provider/model`.
     metadata: HashMap<String, StatedMetadata>,
     measured: HashMap<String, MeasuredStats>,
@@ -56,6 +58,7 @@ impl MapRegistry {
     pub fn new(chains: HashMap<String, Vec<String>>) -> Self {
         Self {
             chains,
+            strategies: HashMap::new(),
             metadata: HashMap::new(),
             measured: HashMap::new(),
             policies: HashMap::new(),
@@ -67,6 +70,14 @@ impl MapRegistry {
             efforts: HashMap::new(),
             formats: HashMap::new(),
         }
+    }
+
+    pub fn with_strategies(
+        mut self,
+        strategies: HashMap<String, vibe_router_core::ComboStrategy>,
+    ) -> Self {
+        self.strategies = strategies;
+        self
     }
 
     pub fn with_metadata(mut self, metadata: HashMap<String, StatedMetadata>) -> Self {
@@ -160,10 +171,17 @@ impl MapRegistry {
 impl ModelRegistry for MapRegistry {
     fn resolve(&self, model: &str) -> Result<Resolution, RouterError> {
         if let Some(chain) = self.chains.get(model) {
+            let strategy = self.strategies.get(model).copied().unwrap_or_default();
             let cands: Vec<Candidate> = chain
                 .iter()
                 .enumerate()
-                .map(|(i, m)| self.annotate(Candidate::combo(model, m).with_index(i)))
+                .map(|(i, m)| {
+                    self.annotate(
+                        Candidate::combo(model, m)
+                            .with_index(i)
+                            .with_strategy(strategy),
+                    )
+                })
                 .collect();
             return Ok(Resolution::Chain(cands));
         }
@@ -7927,4 +7945,399 @@ fn wave50_require_parameters_non_string_response_format_type_is_inexpressible() 
     ] {
         assert!(!response_format_inexpressible(&body, Some(format)));
     }
+}
+
+// -- combo round-robin strategy with sticky batch (wave 51 batch B) --------
+
+fn rr_router(
+    members: &[&str],
+    sticky_limit: u32,
+    scripts: HashMap<String, Vec<Script>>,
+    policy: Policy,
+) -> Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream> {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "spread".to_string(),
+        members.iter().map(|m| m.to_string()).collect(),
+    );
+    let mut strategies = HashMap::new();
+    strategies.insert(
+        "spread".to_string(),
+        vibe_router_core::ComboStrategy::RoundRobin { sticky_limit },
+    );
+    Router::new(
+        Arc::new(MapRegistry::new(chains).with_strategies(strategies)),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        policy,
+    )
+}
+
+fn rr_body() -> serde_json::Value {
+    serde_json::json!({"model": "spread", "messages": [{"role": "user", "content": "hi"}]})
+}
+
+#[tokio::test]
+async fn round_robin_sticky_batch_rotates_after_limit_successes() {
+    let r = rr_router(
+        &["a/x", "b/y", "c/z"],
+        3,
+        ok_scripts(&["x", "y", "z"]),
+        quick_policy(),
+    );
+    let mut served = Vec::new();
+    for _ in 0..10 {
+        let mut explain = None;
+        let routed = r
+            .route_operation(rr_body(), UpstreamOperation::Chat, None, &mut explain)
+            .await
+            .unwrap();
+        // The cursor member serving is not a fallback: it
+        // counts 0 passed over, so its answer caches as the
+        // combo's own.
+        assert_eq!(routed.fell_back_past, 0);
+        let e = explain.unwrap();
+        assert_eq!(
+            e.combo_strategy,
+            Some(vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 3 }),
+            "explanation names the strategy"
+        );
+        served.push(routed.candidate.model);
+    }
+    assert_eq!(
+        served,
+        ["a/x", "a/x", "a/x", "b/y", "b/y", "b/y", "c/z", "c/z", "c/z", "a/x"],
+        "batch of 3 per member, wrapping"
+    );
+}
+
+#[tokio::test]
+async fn round_robin_sticky_one_rotates_per_request() {
+    let r = rr_router(&["a/x", "b/y"], 1, ok_scripts(&["x", "y"]), quick_policy());
+    let mut served = Vec::new();
+    for _ in 0..4 {
+        served.push(r.route(rr_body()).await.unwrap().candidate.model);
+    }
+    assert_eq!(served, ["a/x", "b/y", "a/x", "b/y"]);
+}
+
+#[tokio::test]
+async fn fallback_combo_never_rotates_and_reports_no_strategy() {
+    // The default is unchanged: declared order every time,
+    // no strategy in the explanation.
+    let (r, _upstream) = chain_router(&["a/x", "b/y"], HashMap::new(), quick_policy());
+    for _ in 0..4 {
+        let mut explain = None;
+        let routed = r
+            .route_operation(
+                serde_json::json!({"model": "chain", "messages": []}),
+                UpstreamOperation::Chat,
+                None,
+                &mut explain,
+            )
+            .await
+            .unwrap();
+        assert_eq!(routed.candidate.model, "a/x");
+        assert_eq!(explain.unwrap().combo_strategy, None);
+    }
+}
+
+#[tokio::test]
+async fn round_robin_failure_fails_over_without_consuming_batch() {
+    // a/x fails once, then recovers. Batch 2: the failover
+    // serve makes b/y current with count 1 (the failure
+    // consumed nothing and a/x's batch does not carry), one
+    // more b/y completes the batch, c/z takes its batch,
+    // then rotation wraps back to the recovered a/x.
+    let mut scripts = ok_scripts(&["y", "z"]);
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(503, err_body("down")),
+            Script::Json(200, ok_body("x")),
+        ],
+    );
+    let r = rr_router(&["a/x", "b/y", "c/z"], 2, scripts, quick_policy());
+    let mut served = Vec::new();
+    for _ in 0..6 {
+        served.push(r.route(rr_body()).await.unwrap().candidate.model);
+    }
+    assert_eq!(served, ["b/y", "b/y", "c/z", "c/z", "a/x", "a/x"]);
+}
+
+#[tokio::test]
+async fn round_robin_wrap_around_tries_each_member_once() {
+    // Cursor on c/z (after a batch), c/z and a/x both down:
+    // the walk wraps c -> a -> b, each exactly once, and
+    // b/y's serve becomes current.
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(200, ok_body("x")),
+            Script::Json(503, err_body("down")),
+        ],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert(
+        "z".to_string(),
+        vec![
+            Script::Json(200, ok_body("z")),
+            Script::Json(503, err_body("down")),
+        ],
+    );
+    // sticky 1: a, then b would be next — serve a, fail b
+    // over... simpler: drive cursor to c via two serves
+    // where b fails over to c.
+    scripts.insert(
+        "y".to_string(),
+        vec![
+            Script::Json(503, err_body("down")),
+            Script::Json(200, ok_body("y")),
+        ],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "spread".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut strategies = HashMap::new();
+    strategies.insert(
+        "spread".to_string(),
+        vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 1 },
+    );
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains).with_strategies(strategies)),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    // a/x serves (cursor -> b), b/y down -> c/z serves
+    // (cursor -> a), a/x down -> b/y serves. Each request
+    // contacts each member at most once.
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "a/x");
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "c/z");
+    let calls_before = upstream.calls.load(Ordering::SeqCst);
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "b/y");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst) - calls_before,
+        2,
+        "a/x tried once, then b/y — no wrap-around retry of a/x"
+    );
+}
+
+#[tokio::test]
+async fn round_robin_skips_cooling_member_like_fallback() {
+    // The cursor member is in health cooldown: the walk
+    // skips it exactly as a fallback walk does, the next
+    // member serves and becomes current.
+    use vibe_router_health::{HealthState, Usability};
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("a/x", Outcome::fallback(429));
+    assert!(
+        !matches!(health.peek("a/x"), Usability::Ready),
+        "precondition: a/x is cooling"
+    );
+    let mut chains = HashMap::new();
+    chains.insert(
+        "spread".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut strategies = HashMap::new();
+    strategies.insert(
+        "spread".to_string(),
+        vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 3 },
+    );
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains).with_strategies(strategies)),
+        health,
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        quick_policy(),
+    );
+    let routed = r.route(rr_body()).await.unwrap();
+    assert_eq!(routed.candidate.model, "b/y");
+    assert_eq!(
+        routed.fell_back_past, 1,
+        "cooling cursor member passed over"
+    );
+    assert_eq!(
+        r.rotation_store().cursor("spread"),
+        Some(("b/y".to_string(), 1)),
+        "serving member becomes current; the block consumed no batch"
+    );
+}
+
+#[tokio::test]
+async fn round_robin_completion_counting_under_concurrency() {
+    // Counting is at completion, ordering at dispatch: two
+    // requests dispatched while the cursor is on a/x both
+    // start (and serve) on a/x even with sticky_limit 1 —
+    // a member can overshoot its batch under concurrency.
+    // Once both complete, rotation has advanced and the
+    // next dispatch starts on b/y.
+    let mut scripts = ok_scripts(&["y"]);
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_millis(200),
+            200,
+            ok_body("x"),
+        )],
+    );
+    let r = rr_router(&["a/x", "b/y"], 1, scripts, quick_policy());
+    let (first, second) = tokio::join!(r.route(rr_body()), r.route(rr_body()));
+    assert_eq!(first.unwrap().candidate.model, "a/x");
+    assert_eq!(second.unwrap().candidate.model, "a/x");
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "b/y");
+}
+
+#[tokio::test]
+async fn round_robin_exempt_from_latency_ordering_and_affinity() {
+    // Latency ordering would pin the fast b/y at the head;
+    // a round-robin combo's stated rotation wins, exactly
+    // like the cost ladders.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "spread".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut strategies = HashMap::new();
+    strategies.insert(
+        "spread".to_string(),
+        vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 1 },
+    );
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert("b/y".to_string(), measured(100, 10));
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_strategies(strategies)
+            .with_measured(stats),
+    );
+    let affinity = Arc::new(crate::affinity::AffinityStore::new(16));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        Policy {
+            combo_latency_ordering: true,
+            ..quick_policy()
+        },
+    )
+    .with_affinity_store(affinity);
+    // Rotation order stands despite b/y's faster p50.
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "a/x");
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "b/y");
+    // An affinity marker does not engage on a round-robin
+    // combo: no pin promotion, no affinity explanation.
+    let mut body = rr_body();
+    body["_vibe_affinity"] =
+        serde_json::json!(format!("{}:session_header:spread", "07".repeat(16)));
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, UpstreamOperation::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.candidate.model, "a/x", "rotation, not the pin");
+    assert!(explain.unwrap().affinity.is_none());
+}
+
+#[tokio::test]
+async fn round_robin_inside_model_list_keeps_declared_order() {
+    // A client models[] list never rotates, even when its
+    // sole entry is a round-robin combo: list order is the
+    // client's stated ranking.
+    let r = rr_router(&["a/x", "b/y"], 1, ok_scripts(&["x", "y"]), list_policy());
+    for _ in 0..3 {
+        let routed = r.route(list_body(&["spread"])).await.unwrap();
+        assert_eq!(routed.candidate.model, "a/x");
+    }
+    // And no rotation state was recorded by the list path.
+    assert_eq!(r.rotation_store().cursor("spread"), None);
+    // A direct combo request still rotates from the start.
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "a/x");
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "b/y");
+}
+
+#[tokio::test]
+async fn round_robin_capability_demotion_still_applies() {
+    // Rotation is the base order; a stated-incapable cursor
+    // member still demotes behind a capable one for a tool
+    // request, and the capable server becomes current.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "spread".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut strategies = HashMap::new();
+    strategies.insert(
+        "spread".to_string(),
+        vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 3 },
+    );
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let r = Router::new(
+        Arc::new(
+            MapRegistry::new(chains)
+                .with_strategies(strategies)
+                .with_metadata(metadata),
+        ),
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        quick_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "spread",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    });
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "b/y");
+    assert_eq!(
+        r.rotation_store().cursor("spread"),
+        Some(("b/y".to_string(), 1))
+    );
+}
+
+#[tokio::test]
+async fn round_robin_count_tokens_head_follows_cursor_without_moving_it() {
+    // The count head is the candidate a generating request
+    // would try first — the cursor member — and counting
+    // records no success.
+    let r = rr_router(&["a/x", "b/y"], 1, ok_scripts(&["x", "y"]), quick_policy());
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "a/x");
+    // Cursor now on b/y.
+    let outcome = r
+        .count_tokens(
+            serde_json::json!({
+                "model": "spread",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        super::CountTokensOutcome::Counted { candidate, .. } => {
+            assert_eq!(candidate, "b/y", "count head follows the cursor");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    // The count moved nothing: the next generating request
+    // still starts on b/y.
+    assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "b/y");
 }

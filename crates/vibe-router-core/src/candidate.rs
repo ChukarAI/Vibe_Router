@@ -211,6 +211,13 @@ impl Candidate {
         self
     }
 
+    /// Attach the originating combo's selection strategy
+    /// (fallback for direct candidates and generated chains).
+    pub fn with_strategy(mut self, strategy: ComboStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
     /// True when this candidate is not the first in its chain.
     pub fn is_fallback(&self) -> bool {
         self.index > 0

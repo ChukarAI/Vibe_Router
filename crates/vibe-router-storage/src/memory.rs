@@ -243,6 +243,7 @@ mod tests {
             models: vec!["a/x".into()],
             created_at: None,
             updated_at: None,
+            ..Default::default()
         };
         s.upsert_combo(&c).unwrap();
         assert_eq!(s.list_combos().unwrap().len(), 1);
@@ -296,6 +297,7 @@ mod tests {
             models: vec!["a/x".into()],
             created_at: Some(1000),
             updated_at: None,
+            ..Default::default()
         };
         s.upsert_combo(&c).unwrap();
         c.created_at = None;

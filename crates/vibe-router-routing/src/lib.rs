@@ -22,6 +22,7 @@ mod affinity;
 mod budget;
 mod driver;
 mod policy;
+mod rotation;
 
 pub use affinity::{
     AffinityCounters, AffinityExplanation, AffinityOutcome, AffinitySource, AffinityStore,
@@ -32,3 +33,4 @@ pub use driver::{
     VerdictCode, MAX_EXPLAINED_ATTEMPTS, MODEL_LIST_DISABLED_MESSAGE,
 };
 pub use policy::Policy;
+pub use rotation::{ComboRotationStore, MAX_ROTATION_ENTRIES};

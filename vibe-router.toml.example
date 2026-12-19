@@ -653,6 +653,23 @@ models = [
     "ollama/qwen2.5-coder:7b"
 ]
 
+# A combo is a fallback ladder by default. With
+# strategy = "round_robin" the starting member rotates
+# across requests so load spreads over the members: the
+# current member serves sticky_limit consecutive successes
+# (default 3; 1 rotates per successful request), then
+# rotation advances, wrapping. Failures never consume the
+# batch — the walk fails over to the next eligible member
+# and whichever member serves becomes current. Rotation
+# state is in-memory only: a restart starts again at the
+# first member. Uncomment to use:
+# [[combos]]
+# name = "spread"
+# description = "Rotate load across equivalent endpoints"
+# models = ["openai/gpt-4o-mini", "gemini/gemini-2.0-flash"]
+# strategy = "round_robin"
+# sticky_limit = 3
+
 # ============================================================================
 # Role Assignments (orchestration roles, e.g. for Vibe Assembly)
 # ============================================================================

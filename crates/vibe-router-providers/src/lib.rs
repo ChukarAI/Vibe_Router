@@ -341,13 +341,28 @@ impl Registry {
             .combos
             .iter()
             .map(|c| {
+                // Config validation rejects an unparseable
+                // strategy at load; a programmatically built
+                // config that bypassed it warns loudly here
+                // and routes fallback rather than panicking a
+                // reload.
+                let strategy = match c.combo_strategy() {
+                    Ok(strategy) => strategy,
+                    Err(detail) => {
+                        tracing::warn!(
+                            combo = %c.name,
+                            "invalid combo strategy ({detail}); routing fallback"
+                        );
+                        Default::default()
+                    }
+                };
                 (
                     c.name.clone(),
                     Combo {
                         name: c.name.clone(),
                         description: c.description.clone(),
                         models: c.models.clone(),
-                        strategy: Default::default(),
+                        strategy,
                     },
                 )
             })
@@ -1834,6 +1849,7 @@ impl ModelRegistry for Registry {
                     );
                     let cand = Candidate::combo(&combo.name, m)
                         .with_index(i)
+                        .with_strategy(combo.strategy)
                         .with_data_policy(provider_policy)
                         .with_persisted_rate(persisted);
                     match declared_spec(&data, m) {
@@ -2173,6 +2189,7 @@ mod tests {
                 name: "cheap-first".into(),
                 description: None,
                 models: vec!["b/y".into(), "a/x".into()],
+                ..Default::default()
             }],
         ));
         let res = r.resolve("cheap-first").unwrap();
@@ -2184,6 +2201,38 @@ mod tests {
         assert_eq!(cands[0].model, "b/y");
         assert_eq!(cands[1].model, "a/x");
         assert_eq!(cands[0].combo.as_deref(), Some("cheap-first"));
+        // No stated strategy: fallback on every candidate.
+        assert!(cands
+            .iter()
+            .all(|c| c.strategy == vibe_router_core::ComboStrategy::Fallback));
+    }
+
+    #[test]
+    fn resolves_round_robin_combo_strategy_onto_candidates() {
+        let r = Registry::from_config(&cfg(
+            vec![
+                provider("a", vec!["x"], false),
+                provider("b", vec!["y"], false),
+            ],
+            vec![ComboConfig {
+                name: "spread".into(),
+                description: None,
+                models: vec!["a/x".into(), "b/y".into()],
+                strategy: Some("round_robin".into()),
+                sticky_limit: Some(2),
+            }],
+        ));
+        let cands = match r.resolve("spread").unwrap() {
+            Resolution::Chain(c) => c,
+            _ => panic!("expected chain"),
+        };
+        // Declared order is preserved at resolve; rotation is
+        // the driver's per-request ordering over this chain.
+        assert_eq!(cands[0].model, "a/x");
+        assert_eq!(cands[1].model, "b/y");
+        assert!(cands.iter().all(|c| {
+            c.strategy == vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 2 }
+        }));
     }
 
     #[test]
@@ -2209,6 +2258,7 @@ mod tests {
                 name: "chain".into(),
                 description: None,
                 models: vec!["a/shared-model".into(), "b/shared-model".into()],
+                ..Default::default()
             }],
         ));
         let base = r.identity_fingerprint();
@@ -2274,6 +2324,7 @@ mod tests {
                 name: "chain".into(),
                 description: None,
                 models: vec!["a/shared-model".into(), "b/shared-model".into()],
+                ..Default::default()
             }],
         ));
         assert_ne!(
@@ -2359,6 +2410,7 @@ mod tests {
                     name: "chain".into(),
                     description: None,
                     models: models.into_iter().map(str::to_string).collect(),
+                    ..Default::default()
                 }],
             ))
             .identity_fingerprint()
@@ -2411,6 +2463,7 @@ mod tests {
                 name: "c1".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                ..Default::default()
             }],
         ));
         let ids: Vec<_> = r.list().into_iter().map(|m| m.id).collect();
@@ -2452,6 +2505,7 @@ mod tests {
                 name: "chain".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                ..Default::default()
             }],
         ));
         assert_eq!(r.combo("chain").unwrap().models, vec!["a/x"]);
@@ -2470,6 +2524,7 @@ mod tests {
                 name: "chain".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                ..Default::default()
             }],
         ));
         r.set_runtime_combo(Combo::new("chain", vec!["a/y".into()]));
@@ -2522,6 +2577,7 @@ mod tests {
                 name: "file-chain".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                ..Default::default()
             }],
         );
         let r = Registry::from_config(&c);
@@ -2543,6 +2599,7 @@ mod tests {
                 name: "smart-chain".into(),
                 description: None,
                 models: vec!["openai/gpt-4o-mini".into()],
+                ..Default::default()
             }],
         ));
 
@@ -2594,6 +2651,7 @@ mod tests {
                 name: "chain".into(),
                 description: None,
                 models: vec!["openai/gpt-x".into()],
+                ..Default::default()
             }],
         ));
         let list = r.list();
@@ -2631,11 +2689,13 @@ mod tests {
                     name: "both".into(),
                     description: None,
                     models: vec!["a/big".into(), "b/small:free".into()],
+                    ..Default::default()
                 },
                 ComboConfig {
                     name: "only-a".into(),
                     description: None,
                     models: vec!["a/big".into()],
+                    ..Default::default()
                 },
             ],
         ));
@@ -2743,6 +2803,7 @@ mod tests {
                 name: "deepseek-chat".into(),
                 description: None,
                 models: vec!["deepseek/deepseek-chat".into()],
+                ..Default::default()
             }],
         ));
         assert_eq!(
@@ -3512,6 +3573,7 @@ mod tests {
                 name: "existing".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                ..Default::default()
             }],
         ));
         r.set_alias("fast", "a/x");
@@ -3551,6 +3613,7 @@ mod tests {
                 name: "chain".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                ..Default::default()
             }],
         ));
         // Shadowing a combo name.
@@ -3577,6 +3640,7 @@ mod tests {
                 name: "good".into(),
                 description: None,
                 models: vec!["a/x".into()],
+                ..Default::default()
             }],
         ));
         // Stored combo whose only member is another combo: 404

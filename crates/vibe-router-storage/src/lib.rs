@@ -191,13 +191,23 @@ pub struct RuntimeModel {
 }
 
 /// A combo authored at runtime, keyed by name.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeCombo {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
     /// `provider/model` strings in priority order.
     pub models: Vec<String>,
+    /// Selection strategy (`"round_robin"`; absent =
+    /// fallback). Stored as stated; parsed/validated by
+    /// core's `ComboStrategy::parse` at the API boundary and
+    /// again on restore. Absent in older stored JSON reads
+    /// back as fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    /// Round-robin sticky batch (absent = default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_limit: Option<u32>,
     /// Epoch seconds. `None` on upsert preserves the stored
     /// `created_at` (or stamps it for a new combo) instead of
     /// resetting it on every edit.
@@ -298,6 +308,8 @@ impl From<RuntimeCombo> for types::Combo {
             name: c.name,
             description: c.description,
             models: c.models,
+            strategy: c.strategy,
+            sticky_limit: c.sticky_limit,
             created_at: c.created_at,
             updated_at: c.updated_at,
         }
@@ -310,6 +322,8 @@ impl From<types::Combo> for RuntimeCombo {
             name: c.name,
             description: c.description,
             models: c.models,
+            strategy: c.strategy,
+            sticky_limit: c.sticky_limit,
             created_at: c.created_at,
             updated_at: c.updated_at,
         }
@@ -500,6 +514,7 @@ mod tests {
             models: vec!["a/x".into()],
             created_at: Some(100),
             updated_at: Some(200),
+            ..Default::default()
         };
         let full: types::Combo = c.clone().into();
         assert_eq!(full.created_at, Some(100));

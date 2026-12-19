@@ -30,7 +30,7 @@ use vibe_router_config::{
 use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
 use vibe_router_health::{FixedWindowRpm, HealthState, RateLimiter, Usability};
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyOrigin, ProxyTag, Registry};
-use vibe_router_routing::{AffinityStore, BudgetGate, Policy, Router};
+use vibe_router_routing::{AffinityStore, BudgetGate, ComboRotationStore, Policy, Router};
 use vibe_router_storage::{
     CostBreakdown, ModelUsageAggregate, ProxyRecord, Rates, SqliteStore, StorageBackend, Store,
     Totals, UsageMetricsSummary, UsageRecord,
@@ -93,6 +93,13 @@ pub struct AppState {
     /// traffic, like health), a restart forgets them.
     /// Aggregate counters only — entries are never listed.
     pub affinity: Arc<AffinityStore>,
+    /// Round-robin combo rotation cursors, in-memory only
+    /// and shared across router generations: a reload keeps
+    /// rotation position (member identity, so a member
+    /// reorder keeps the cursor and a removal clamps to the
+    /// first member), a restart starts again at the first
+    /// declared member.
+    pub rotation: Arc<ComboRotationStore>,
     /// Whether the cache is consulted at all (`[cache] enabled = true`).
     /// Atomic: a config reload updates it in place, so toggling the
     /// cache in the TOML takes effect without a restart.
@@ -1809,6 +1816,7 @@ impl AppState {
         let budget = Arc::new(DailyBudget::new(cfg.limits.daily_budget_micros));
         let allow_local_upstreams = Arc::new(AtomicBool::new(cfg.server.allow_local_upstreams));
         let affinity = Arc::new(AffinityStore::new(cfg.strategy.affinity.max_entries));
+        let rotation = Arc::new(ComboRotationStore::new());
         let router = Arc::new(build_router(
             cfg,
             registry.clone(),
@@ -1816,6 +1824,7 @@ impl AppState {
             budget.clone(),
             allow_local_upstreams.clone(),
             affinity.clone(),
+            rotation.clone(),
         ));
 
         // An explicit `cache.max_memory_mb` always wins; `None` defers to
@@ -1858,6 +1867,7 @@ impl AppState {
             roles: RwLock::new(cfg.roles.clone()),
             cache,
             affinity,
+            rotation,
             cache_enabled: AtomicBool::new(cfg.cache.enabled),
             stream_cache_enabled: AtomicBool::new(cfg.cache.stream_cache),
             caveman_state: AtomicU8::new(pack_caveman(&cfg.caveman)),
@@ -1919,11 +1929,25 @@ async fn restore_runtime_state(
         .list_combos()
         .map_err(|e| format!("restoring runtime combos: {e}"))?
     {
+        // A stored strategy that no longer parses (hand-edited
+        // store) warns loudly and routes fallback; it must
+        // not fail startup and take every other combo down.
+        let strategy =
+            match vibe_router_core::ComboStrategy::parse(rc.strategy.as_deref(), rc.sticky_limit) {
+                Ok(strategy) => strategy,
+                Err(detail) => {
+                    tracing::warn!(
+                        combo = %rc.name,
+                        "stored combo strategy is invalid ({detail}); routing fallback"
+                    );
+                    Default::default()
+                }
+            };
         registry.set_runtime_combo(vibe_router_core::Combo {
             name: rc.name,
             description: rc.description,
             models: rc.models,
-            strategy: Default::default(),
+            strategy,
         });
     }
     for rp in store
@@ -2675,6 +2699,7 @@ impl AppState {
             self.budget.clone(),
             self.allow_local_upstreams.clone(),
             self.affinity.clone(),
+            self.rotation.clone(),
         ));
 
         // Restart-only fields a reload cannot rewire: warn, naming
@@ -2871,6 +2896,7 @@ fn build_router(
     budget: Arc<DailyBudget>,
     allow_local_upstreams: Arc<AtomicBool>,
     affinity: Arc<AffinityStore>,
+    rotation: Arc<ComboRotationStore>,
 ) -> AppRouter {
     let classifier = Arc::new(ConfigClassifier::new(
         &cfg.limits,
@@ -2894,6 +2920,7 @@ fn build_router(
     )
     .with_budget_gate(budget)
     .with_affinity_store(affinity)
+    .with_rotation_store(rotation)
 }
 
 fn policy_from_config(cfg: &AppConfig) -> Policy {
@@ -4204,6 +4231,7 @@ mod tests {
                 models: vec!["a/x".into()],
                 created_at: None,
                 updated_at: None,
+                ..Default::default()
             })
             .unwrap();
         }
