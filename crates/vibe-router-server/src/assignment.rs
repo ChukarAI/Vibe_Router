@@ -1040,6 +1040,10 @@ mod tests {
             success_rate,
             samples: 10,
             success_samples: 10,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
         }
     }
 
@@ -1195,6 +1199,10 @@ mod tests {
                 success_rate: 1.0,
                 samples: 1,
                 success_samples: 1,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
             },
         );
         for role in [Role::Boss, Role::Debug, Role::Chat] {
@@ -1242,6 +1250,10 @@ mod tests {
                 success_rate: 0.2,
                 samples: 5,
                 success_samples: 1,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
             },
         );
         // Tier evidence activates ranking for both equally; only

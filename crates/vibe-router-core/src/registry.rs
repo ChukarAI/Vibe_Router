@@ -28,6 +28,25 @@ pub struct MeasuredStats {
     /// count this, not `samples`: four failures plus one fast
     /// success is one latency sample, not five.
     pub success_samples: u64,
+    /// Median measured time to first content-bearing streamed
+    /// chunk (wave 63 batch B), milliseconds from the serving
+    /// attempt's dispatch. `None` = no TTFT samples in the
+    /// window, never zero and never the total latency dressed
+    /// as TTFT: non-streaming serves, cache hits, and attempts
+    /// that never produced content contribute no sample.
+    pub ttft_p50_ms: Option<u64>,
+    /// Streamed rows behind `ttft_p50_ms` (a client disconnect
+    /// after the first token still counts: the TTFT was real).
+    pub ttft_samples: u64,
+    /// Median measured decode throughput in milli-tokens per
+    /// second (tokens/sec x 1000, exact integer), over streamed
+    /// rows with *reported* completion tokens whose decode
+    /// window (`latency - ttft`) and token count clear the
+    /// honesty floors in storage. `None` = no qualifying
+    /// sample, never zero.
+    pub throughput_p50_tps_milli: Option<u64>,
+    /// Rows behind `throughput_p50_tps_milli`.
+    pub throughput_samples: u64,
 }
 
 /// One model as advertised by `GET /v1/models`.

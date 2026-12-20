@@ -2,7 +2,8 @@
 //! `require_parameters` wave 47 batch B; `data_collection`,
 //! `zdr`, and `quantizations` wave 49 batch B;
 //! `preferred_max_latency` / `preferred_min_throughput`
-//! wave 61 batch B).
+//! wave 61 batch B; measured throughput judging both
+//! throughput surfaces wave 63 batch B).
 //!
 //! OpenRouter-compatible `provider: {order, only, ignore,
 //! allow_fallbacks, sort, require_parameters, data_collection,
@@ -23,14 +24,22 @@
 //! - `ignore`: denylist — these providers never serve.
 //! - `allow_fallbacks: false`: never leave the `order` list
 //!   (or the `only` list when no order is given).
-//! - `sort`: `"price"` or `"latency"`, or the object form
-//!   `{"by": ..., "partition": "model" | "none"}`. Sorting
-//!   uses stated data only (see [`sort_candidates`]): an
-//!   unknown price/latency is never treated as zero/free or
-//!   fast — it sorts last, in chain order. `"throughput"` is
-//!   a loud error: no stated throughput figure exists in the
-//!   catalog/config vocabulary, and a fabricated sort would
-//!   be worse than a visible refusal.
+//! - `sort`: `"price"`, `"latency"`, or `"throughput"`, or
+//!   the object form `{"by": ..., "partition": "model" |
+//!   "none"}`. Price/latency sorting uses stated data only
+//!   (see [`sort_candidates`]): an unknown price/latency is
+//!   never treated as zero/free or fast — it sorts last, in
+//!   chain order. `"throughput"` (wave 63 batch B) sorts by
+//!   the router's own measured decode throughput p50,
+//!   descending: a candidate needs at least
+//!   [`MEASURED_THROUGHPUT_MIN_SAMPLES`] qualifying samples
+//!   to move, unknown/below-floor sorts last in chain order,
+//!   and a known-bad candidate (measured success below 0.5
+//!   on at least that many total samples) demotes behind
+//!   unknown — a fast decoder that usually fails must not
+//!   win. No stated throughput figure exists in the
+//!   catalog/config vocabulary and none is fabricated; with
+//!   no measurements the sort is inert, never an error.
 //! - `require_parameters: true`: a candidate that cannot
 //!   honor a request parameter *per stated metadata* is
 //!   excluded instead of demoted or served with the parameter
@@ -66,13 +75,20 @@
 //!   segments as `sort`, so it never defeats an explicit
 //!   `order`, a demotion, or the client's `models[]`
 //!   ranking. Everyone remains reachable as fallback.
-//! - `preferred_min_throughput`: any stated threshold is a
-//!   loud error, like `sort: "throughput"` — no stated
-//!   throughput figure exists, and deprioritising by a
-//!   fabricated one would be worse than a visible refusal.
+//! - `preferred_min_throughput`: a soft preference, never
+//!   an exclusion, mirroring `preferred_max_latency`. A
+//!   number is a p50 floor in tokens per second; the object
+//!   form accepts `p50` only — no measured p75/p90/p99
+//!   throughput exists to judge those cutoffs by, so stating
+//!   one is a loud error. Judged by measured decode
+//!   throughput p50 (same evidence floor as the sort):
+//!   measured at/above the floor first, unknown (or
+//!   below-floor) next, measured below it last, known-bad
+//!   behind all — stable within tiers, inside the same
+//!   segments as `sort`. Everyone remains reachable.
 //!   `null` and `{}` spell unset.
-//! - `quantizations`: a non-empty list is a loud error, like
-//!   `sort: "throughput"` — no stated quantization data
+//! - `quantizations`: a non-empty list is a loud error —
+//!   no stated quantization data
 //!   exists in the registry/catalog/config vocabulary to
 //!   filter by, and guessing one from a model id (or keeping
 //!   unknown candidates, the `require_parameters` rule, which
@@ -90,18 +106,20 @@
 
 use serde_json::Value;
 
-use crate::{judged_price, Candidate, DataPolicyRequirement, Retention};
+use crate::{judged_price, Candidate, DataPolicyRequirement, MeasuredStats, Retention};
 
 /// Bounds on client-supplied preference lists.
 pub const MAX_PREFERENCE_SLUGS: usize = 64;
 pub const MAX_PREFERENCE_SLUG_BYTES: usize = 128;
 
-/// What `provider.sort` orders by. Throughput is deliberately
-/// absent: it is rejected at parse time (no stated data).
+/// What `provider.sort` orders by. Price/latency judge
+/// stated data; throughput judges the router's own measured
+/// decode throughput (wave 63 batch B).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderSortBy {
     Price,
     Latency,
+    Throughput,
 }
 
 impl ProviderSortBy {
@@ -109,9 +127,16 @@ impl ProviderSortBy {
         match self {
             Self::Price => "price",
             Self::Latency => "latency",
+            Self::Throughput => "throughput",
         }
     }
 }
+
+/// Minimum qualifying measured samples before a throughput
+/// figure may move a candidate (sort or preference tier),
+/// mirroring the measured-latency ordering floor: below it
+/// the figure is anecdote and the candidate ranks unknown.
+pub const MEASURED_THROUGHPUT_MIN_SAMPLES: u64 = 5;
 
 /// How `provider.sort` partitions the candidate segment it is
 /// applied to. OpenRouter's default is `model` (sort providers
@@ -176,6 +201,10 @@ pub struct ProviderPreference {
     /// `provider.preferred_max_latency` p50 ceiling in
     /// milliseconds (wave 61 batch B), parsed from seconds.
     pub preferred_max_latency_p50_ms: Option<u64>,
+    /// `provider.preferred_min_throughput` p50 floor in
+    /// milli-tokens per second (wave 63 batch B), parsed
+    /// from tokens per second.
+    pub preferred_min_throughput_p50_tps_milli: Option<u64>,
 }
 
 impl ProviderPreference {
@@ -189,6 +218,7 @@ impl ProviderPreference {
             && self.data_collection.is_none()
             && self.zdr.is_none()
             && self.preferred_max_latency_p50_ms.is_none()
+            && self.preferred_min_throughput_p50_tps_milli.is_none()
     }
 
     /// The data-policy tightening this preference states
@@ -277,7 +307,10 @@ impl ProviderPreference {
                 "preferred_max_latency" => {
                     pref.preferred_max_latency_p50_ms = parse_preferred_max_latency(value)?;
                 }
-                "preferred_min_throughput" => parse_preferred_min_throughput(value)?,
+                "preferred_min_throughput" => {
+                    pref.preferred_min_throughput_p50_tps_milli =
+                        parse_preferred_min_throughput(value)?;
+                }
                 other => {
                     return Err(format!(
                         "`provider.{other}` is not supported (supported: order, only, \
@@ -337,6 +370,12 @@ impl ProviderPreference {
             "preferred_max_latency": self
                 .preferred_max_latency_p50_ms
                 .map(|ms| serde_json::json!({ "p50": ms as f64 / 1000.0 })),
+            // Tokens/sec at milli precision, like the latency
+            // ceiling: number/object spellings share one
+            // identity and the form round-trips exactly.
+            "preferred_min_throughput": self
+                .preferred_min_throughput_p50_tps_milli
+                .map(|milli| serde_json::json!({ "p50": milli as f64 / 1000.0 })),
         })
         .to_string()
     }
@@ -431,16 +470,48 @@ fn stated_price_key(cand: &Candidate) -> Option<(u64, u64)> {
     }
 }
 
-/// Sort one candidate segment per `provider.sort`, stated data
-/// only, stable (equal and unknown keys keep chain order;
-/// unknown sorts last, never first). The driver calls this
-/// per (demotion-tier, order-rank) segment, so explicit
-/// `order` and safety demotions are never defeated by sort;
-/// `partition: "model"` further groups by upstream model id
-/// (groups in first-appearance order) and sorts inside each
-/// group only.
-pub fn sort_candidates(sort: ProviderSort, candidates: Vec<Candidate>) -> Vec<Candidate> {
-    fn sort_group(sort: ProviderSort, mut group: Vec<Candidate>) -> Vec<Candidate> {
+/// Measured decode throughput p50 (milli-tokens/sec) as
+/// ordering evidence: present only with at least
+/// [`MEASURED_THROUGHPUT_MIN_SAMPLES`] qualifying samples.
+/// Below the floor the candidate is unknown, never slow.
+fn measured_throughput_milli(stats: Option<MeasuredStats>) -> Option<u64> {
+    stats
+        .filter(|s| s.throughput_samples >= MEASURED_THROUGHPUT_MIN_SAMPLES)
+        .and_then(|s| s.throughput_p50_tps_milli)
+}
+
+/// Known-bad measured evidence: success below 0.5 on at
+/// least [`MEASURED_THROUGHPUT_MIN_SAMPLES`] total samples,
+/// mirroring measured-latency ordering. A fast decoder that
+/// usually fails demotes behind unknown on the measured
+/// throughput surfaces; below the floor the rate is anecdote
+/// and does not demote.
+fn measured_known_bad(stats: Option<MeasuredStats>) -> bool {
+    stats.is_some_and(|s| s.samples >= MEASURED_THROUGHPUT_MIN_SAMPLES && s.success_rate < 0.5)
+}
+
+/// Sort one candidate segment per `provider.sort`, stable
+/// (equal and unknown keys keep chain order; unknown sorts
+/// last, never first). Price/latency judge stated data only;
+/// throughput judges measured decode throughput via
+/// `measured` (the registry's trailing-window stats by
+/// candidate model id), descending, with the evidence floor
+/// and known-bad demotion above. The driver calls this per
+/// (demotion-tier, order-rank, list-rank) segment, so
+/// explicit `order` and safety demotions are never defeated
+/// by sort; `partition: "model"` further groups by upstream
+/// model id (groups in first-appearance order) and sorts
+/// inside each group only.
+pub fn sort_candidates(
+    sort: ProviderSort,
+    candidates: Vec<Candidate>,
+    measured: impl Fn(&str) -> Option<MeasuredStats>,
+) -> Vec<Candidate> {
+    fn sort_group(
+        sort: ProviderSort,
+        mut group: Vec<Candidate>,
+        measured: &impl Fn(&str) -> Option<MeasuredStats>,
+    ) -> Vec<Candidate> {
         // `sort_by_key` is stable; `None` (unknown) after every
         // stated key via the leading bool.
         match sort.by {
@@ -456,11 +527,29 @@ pub fn sort_candidates(sort: ProviderSort, candidates: Vec<Candidate>) -> Vec<Ca
                     None => (true, 0),
                 });
             }
+            ProviderSortBy::Throughput => {
+                // Class: measured (descending p50), unknown,
+                // known-bad (descending p50, unknown figure
+                // last inside the class). Reverse the figure
+                // for descending order inside an ascending key.
+                group.sort_by_key(|cand| {
+                    let stats = measured(&cand.model);
+                    let figure = measured_throughput_milli(stats);
+                    let class = if measured_known_bad(stats) {
+                        2u8
+                    } else if figure.is_some() {
+                        0
+                    } else {
+                        1
+                    };
+                    (class, std::cmp::Reverse(figure))
+                });
+            }
         }
         group
     }
     match sort.partition {
-        ProviderSortPartition::None => sort_group(sort, candidates),
+        ProviderSortPartition::None => sort_group(sort, candidates, &measured),
         ProviderSortPartition::Model => {
             // Groups keyed by upstream model id (after the
             // first slash), in first-appearance order; a
@@ -479,7 +568,7 @@ pub fn sort_candidates(sort: ProviderSort, candidates: Vec<Candidate>) -> Vec<Ca
             }
             groups
                 .into_iter()
-                .flat_map(|(_, group)| sort_group(sort, group))
+                .flat_map(|(_, group)| sort_group(sort, group, &measured))
                 .collect()
         }
     }
@@ -503,6 +592,39 @@ pub fn apply_preferred_max_latency(
         Some(p50) if p50 <= ceiling_p50_ms => 0u8,
         None => 1,
         Some(_) => 2,
+    };
+    let mut candidates = candidates;
+    candidates.sort_by_key(tier);
+    candidates
+}
+
+/// Stable tier partition for
+/// `provider.preferred_min_throughput` (wave 63 batch B),
+/// judged by measured decode throughput p50 with the sort's
+/// evidence floor: measured at/above the floor first,
+/// unknown (or below-floor) next, measured below it after,
+/// known-bad last. Nobody is excluded — a soft preference.
+/// The driver calls this per segment after any sort /
+/// measured-latency ordering and the stated-latency ceiling
+/// tiers, so that ordering survives inside each tier and
+/// explicit `order`, demotions, and `models[]` rank are
+/// never defeated.
+pub fn apply_preferred_min_throughput(
+    floor_p50_tps_milli: u64,
+    candidates: Vec<Candidate>,
+    measured: impl Fn(&str) -> Option<MeasuredStats>,
+) -> Vec<Candidate> {
+    let tier = |cand: &Candidate| {
+        let stats = measured(&cand.model);
+        if measured_known_bad(stats) {
+            3u8
+        } else {
+            match measured_throughput_milli(stats) {
+                Some(p50) if p50 >= floor_p50_tps_milli => 0,
+                None => 1,
+                Some(_) => 2,
+            }
+        }
     };
     let mut candidates = candidates;
     candidates.sort_by_key(tier);
@@ -578,49 +700,58 @@ fn parse_preferred_max_latency(value: &Value) -> Result<Option<u64>, String> {
     Ok(ceiling)
 }
 
-/// `provider.preferred_min_throughput` (wave 61 batch B):
-/// `null` / `{}` spell unset; malformed shapes are loud; a
-/// stated threshold (number, or any percentile entry) is a
-/// loud refusal — no stated throughput data exists to
-/// deprioritise by (the `sort: "throughput"` precedent).
-fn parse_preferred_min_throughput(value: &Value) -> Result<(), String> {
+/// `provider.preferred_min_throughput` (wave 61 batch B
+/// refusal; wave 63 batch B measured judging): `null` /
+/// `{}` / `{"p50": null}` spell unset, as does a `null`
+/// p75/p90/p99 beside or without a stated p50; a number is
+/// the p50 floor in tokens per second; the object form
+/// judges `p50` only. A stated p75/p90/p99 cutoff is a loud
+/// refusal — no measured percentile beyond p50 exists to
+/// judge it by, and silently ignoring it would serve under
+/// a preference the client stated and the router never
+/// applied. Converted to milli-tokens/sec at milli
+/// precision (nearest milli).
+fn parse_preferred_min_throughput(value: &Value) -> Result<Option<u64>, String> {
     if value.is_null() {
-        return Ok(());
+        return Ok(None);
     }
     if value.is_number() {
-        parse_threshold("provider.preferred_min_throughput", value)?;
-    } else if let Some(obj) = value.as_object() {
-        for (key, entry) in obj {
-            match key.as_str() {
-                "p50" | "p75" | "p90" | "p99" if entry.is_null() => {}
-                "p50" | "p75" | "p90" | "p99" => {
-                    parse_threshold(&format!("provider.preferred_min_throughput.{key}"), entry)?;
-                }
-                other => {
-                    return Err(format!(
-                        "`provider.preferred_min_throughput.{other}` is not \
-                         supported (supported: p50, p75, p90, p99)"
-                    ));
-                }
-            }
-        }
-        if obj.values().all(Value::is_null) {
-            return Ok(());
-        }
-    } else {
+        let tps = parse_threshold("provider.preferred_min_throughput", value)?;
+        return Ok(Some((tps * 1000.0).round() as u64));
+    }
+    let Some(obj) = value.as_object() else {
         return Err(
             "`provider.preferred_min_throughput` must be a number of tokens per \
-             second or an object of percentile thresholds"
+             second or an object {\"p50\": tokens-per-second}"
                 .to_string(),
         );
+    };
+    let mut floor = None;
+    for (key, entry) in obj {
+        match key.as_str() {
+            "p50" if entry.is_null() => {}
+            "p50" => {
+                let tps = parse_threshold("provider.preferred_min_throughput.p50", entry)?;
+                floor = Some((tps * 1000.0).round() as u64);
+            }
+            "p75" | "p90" | "p99" if entry.is_null() => {}
+            "p75" | "p90" | "p99" => {
+                return Err(format!(
+                    "`provider.preferred_min_throughput.{key}` is not supported: only \
+                     measured p50 throughput exists to judge a floor by, and the \
+                     router does not fabricate percentiles; use a number or \
+                     {{\"p50\": tokens-per-second}}"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "`provider.preferred_min_throughput.{other}` is not supported \
+                     (supported: p50)"
+                ));
+            }
+        }
     }
-    Err(
-        "`provider.preferred_min_throughput` is not supported: no stated \
-         throughput data exists to deprioritise by, and the router does not \
-         fabricate one; drop it (null/{} spell unset) or use \
-         `preferred_max_latency` / `sort: \"latency\"`"
-            .to_string(),
-    )
+    Ok(floor)
 }
 
 fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
@@ -628,15 +759,11 @@ fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "price" => Ok(ProviderSortBy::Price),
             "latency" => Ok(ProviderSortBy::Latency),
-            "throughput" => Err(
-                "`provider.sort: \"throughput\"` is not supported: no stated throughput \
-                 data exists to sort by, and the router does not fabricate one; use \
-                 \"price\" or \"latency\""
-                    .to_string(),
-            ),
+            "throughput" => Ok(ProviderSortBy::Throughput),
             _ => Err(
-                "`provider.sort` must be \"price\" or \"latency\" (or an object \
-                 {\"by\": \"price\"|\"latency\", \"partition\": \"model\"|\"none\"})"
+                "`provider.sort` must be \"price\", \"latency\", or \"throughput\" (or \
+                 an object {\"by\": \"price\"|\"latency\"|\"throughput\", \
+                 \"partition\": \"model\"|\"none\"})"
                     .to_string(),
             ),
         }
@@ -649,8 +776,9 @@ fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
     }
     let Some(obj) = value.as_object() else {
         return Err(
-            "`provider.sort` must be \"price\" or \"latency\" (or an object \
-             {\"by\": \"price\"|\"latency\", \"partition\": \"model\"|\"none\"})"
+            "`provider.sort` must be \"price\", \"latency\", or \"throughput\" (or an \
+             object {\"by\": \"price\"|\"latency\"|\"throughput\", \
+             \"partition\": \"model\"|\"none\"})"
                 .to_string(),
         );
     };
@@ -660,7 +788,8 @@ fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
         match key.as_str() {
             "by" => {
                 let raw = entry.as_str().ok_or_else(|| {
-                    "`provider.sort.by` must be \"price\" or \"latency\"".to_string()
+                    "`provider.sort.by` must be \"price\", \"latency\", or \"throughput\""
+                        .to_string()
                 })?;
                 by = Some(parse_by(raw)?);
             }
@@ -694,7 +823,7 @@ fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
 /// spell unset; malformed shapes are loud; a non-empty list
 /// is a loud refusal — no stated quantization data exists in
 /// the registry/catalog/config vocabulary to filter by (the
-/// `sort: "throughput"` precedent), and the router neither
+/// stated-data precedent), and the router neither
 /// guesses a quantization from a model id nor silently
 /// serves any quantization under a filter it cannot judge.
 fn parse_quantizations(value: &Value) -> Result<(), String> {
@@ -806,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_sort_forms_and_reject_throughput_loudly() {
+    fn parse_sort_forms_including_measured_throughput() {
         let p = pref(json!({"provider": {"sort": "price"}}));
         assert_eq!(
             p.sort,
@@ -826,9 +955,14 @@ mod tests {
         // Object without partition defaults like the string form.
         let p = pref(json!({"provider": {"sort": {"by": "price"}}}));
         assert_eq!(p.sort.unwrap().partition, ProviderSortPartition::None);
+        // Throughput sorts by measured decode throughput
+        // (wave 63 batch B): both spellings parse.
+        let p = pref(json!({"provider": {"sort": "throughput"}}));
+        assert_eq!(p.sort.unwrap().by, ProviderSortBy::Throughput);
+        let p = pref(json!({"provider": {"sort": {"by": "Throughput", "partition": "model"}}}));
+        assert_eq!(p.sort.unwrap().by, ProviderSortBy::Throughput);
+        assert_eq!(p.sort.unwrap().partition, ProviderSortPartition::Model);
         for bad in [
-            json!({"provider": {"sort": "throughput"}}),
-            json!({"provider": {"sort": {"by": "throughput"}}}),
             json!({"provider": {"sort": "quality"}}),
             json!({"provider": {"sort": {"partition": "model"}}}),
             json!({"provider": {"sort": {"by": "price", "partition": "provider"}}}),
@@ -838,9 +972,8 @@ mod tests {
         ] {
             assert!(ProviderPreference::parse_body_field(&bad).is_err(), "{bad}");
         }
-        let err =
-            ProviderPreference::parse_body_field(&json!({"provider": {"sort": "throughput"}}))
-                .unwrap_err();
+        let err = ProviderPreference::parse_body_field(&json!({"provider": {"sort": "quality"}}))
+            .unwrap_err();
         assert!(err.contains("throughput"), "{err}");
         let p = pref(json!({"provider": {"require_parameters": true}}));
         assert_eq!(p.require_parameters, Some(true));
@@ -897,7 +1030,7 @@ mod tests {
             assert!(ProviderPreference::parse_body_field(&bad).is_err(), "{bad}");
         }
         // Non-empty quantizations: loud refusal naming the
-        // missing stated data (the throughput precedent), not
+        // missing stated data, not
         // a silent any-quantization serve.
         let err = ProviderPreference::parse_body_field(
             &json!({"provider": {"quantizations": ["fp8", "int4"]}}),
@@ -988,7 +1121,7 @@ mod tests {
             Candidate::direct("sub/m").with_price(None, true),
             Candidate::direct("unknown2/m"),
         ];
-        let sorted = sort_candidates(sort, cands);
+        let sorted = sort_candidates(sort, cands, |_| None);
         // Known-free/subscription state zero marginal price and
         // lead (stable between themselves); stated prices
         // ascend; unknown price is last, never first/free.
@@ -1017,7 +1150,7 @@ mod tests {
             Candidate::direct("fast/m").with_stated_latency_p50_ms(Some(100)),
         ];
         assert_eq!(
-            models(&sort_candidates(sort, cands)),
+            models(&sort_candidates(sort, cands, |_| None)),
             ["fast/m", "slow/m", "unknown/m"]
         );
 
@@ -1034,7 +1167,7 @@ mod tests {
             priced("b/big", 1_000_000, 1_000_000),
         ];
         assert_eq!(
-            models(&sort_candidates(sort, cands)),
+            models(&sort_candidates(sort, cands, |_| None)),
             ["b/big", "a/big", "a/small"]
         );
     }
@@ -1126,8 +1259,8 @@ mod tests {
         ] {
             assert!(ProviderPreference::parse_body_field(&bad).is_err(), "{bad}");
         }
-        // Stated p75/p90/p99 and any throughput threshold:
-        // loud refusals naming the missing stated data, never
+        // Stated p75/p90/p99 cutoffs on either field: loud
+        // refusals naming the missing percentile data, never
         // silently ignored (quantizations precedent).
         // A null percentile beside a stated p50 leaves the
         // p50 ceiling standing.
@@ -1144,13 +1277,29 @@ mod tests {
             assert!(err.contains("p50"), "{err}");
         }
         for body in [
-            json!({"provider": {"preferred_min_throughput": 100}}),
+            json!({"provider": {"preferred_min_throughput": {"p75": 50}}}),
             json!({"provider": {"preferred_min_throughput": {"p50": 100, "p90": 50}}}),
+            json!({"provider": {"preferred_min_throughput": {"p99": 10}}}),
         ] {
             let err = ProviderPreference::parse_body_field(&body).unwrap_err();
-            assert!(err.contains("no stated"), "{err}");
+            assert!(err.contains("only"), "{err}");
             assert!(err.contains("throughput"), "{err}");
         }
+        // Throughput floor: number/object p50 spellings parse
+        // to milli-tokens/sec and share one canonical identity;
+        // a different floor never does; round-trip exact.
+        let number = pref(json!({"provider": {"preferred_min_throughput": 42.5}}));
+        let object = pref(json!({"provider": {"preferred_min_throughput": {"p50": 42.5}}}));
+        assert_eq!(number.preferred_min_throughput_p50_tps_milli, Some(42_500));
+        assert_eq!(number.canonical(), object.canonical());
+        assert_eq!(
+            ProviderPreference::parse_canonical(&number.canonical()),
+            Some(number.clone())
+        );
+        let other = pref(json!({"provider": {"preferred_min_throughput": 42.501}}));
+        assert_ne!(number.canonical(), other.canonical());
+        let zero = pref(json!({"provider": {"preferred_min_throughput": 0}}));
+        assert_eq!(zero.preferred_min_throughput_p50_tps_milli, Some(0));
         // Canonical marker: number/object spellings share one
         // identity, different ceilings never do, round-trip
         // exact at millisecond precision (incl. values whose
@@ -1199,5 +1348,102 @@ mod tests {
             ["a/m", "b/m"]
         );
         assert!(apply_preferred_max_latency(1, Vec::new()).is_empty());
+    }
+
+    fn measured_stats(
+        success_rate: f64,
+        samples: u64,
+        throughput_milli: Option<u64>,
+        throughput_samples: u64,
+    ) -> MeasuredStats {
+        MeasuredStats {
+            success_rate,
+            latency_p50_ms: None,
+            samples,
+            success_samples: samples,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: throughput_milli,
+            throughput_samples,
+        }
+    }
+
+    #[test]
+    fn sort_throughput_measured_descending_unknown_last_known_bad_demoted() {
+        let stats = |model: &str| match model {
+            "slow/m" => Some(measured_stats(1.0, 10, Some(20_000), 10)),
+            "fast/m" => Some(measured_stats(1.0, 10, Some(80_000), 10)),
+            // Below the 5-sample floor: anecdote, ranks unknown
+            // however fast the one sample was.
+            "anecdote/m" => Some(measured_stats(1.0, 4, Some(500_000), 4)),
+            // Known-bad: fastest figure, demoted behind unknown.
+            "flaky/m" => Some(measured_stats(0.2, 10, Some(900_000), 10)),
+            _ => None,
+        };
+        let sort = ProviderSort {
+            by: ProviderSortBy::Throughput,
+            partition: ProviderSortPartition::None,
+        };
+        let cands = vec![
+            Candidate::direct("unknown/m"),
+            Candidate::direct("slow/m"),
+            Candidate::direct("flaky/m"),
+            Candidate::direct("anecdote/m"),
+            Candidate::direct("fast/m"),
+            Candidate::direct("unknown2/m"),
+        ];
+        assert_eq!(
+            models(&sort_candidates(sort, cands, stats)),
+            [
+                "fast/m",
+                "slow/m",
+                "unknown/m",
+                "anecdote/m",
+                "unknown2/m",
+                "flaky/m"
+            ]
+        );
+        // No measurements at all: inert, chain order stands.
+        let cands = vec![Candidate::direct("a/m"), Candidate::direct("b/m")];
+        assert_eq!(
+            models(&sort_candidates(sort, cands, |_| None)),
+            ["a/m", "b/m"]
+        );
+    }
+
+    #[test]
+    fn preferred_min_throughput_tiers_meets_unknown_misses_known_bad() {
+        let stats = |model: &str| match model {
+            "meet/m" => Some(measured_stats(1.0, 10, Some(50_000), 10)),
+            "edge/m" => Some(measured_stats(1.0, 10, Some(49_999), 10)),
+            "meet2/m" => Some(measured_stats(1.0, 10, Some(120_000), 10)),
+            "anecdote/m" => Some(measured_stats(1.0, 10, Some(500_000), 3)),
+            "flaky/m" => Some(measured_stats(0.1, 10, Some(900_000), 10)),
+            _ => None,
+        };
+        let cands = vec![
+            Candidate::direct("edge/m"),
+            Candidate::direct("unknown/m"),
+            Candidate::direct("meet/m"),
+            Candidate::direct("flaky/m"),
+            Candidate::direct("anecdote/m"),
+            Candidate::direct("meet2/m"),
+        ];
+        // Floor inclusive; unknown/below-floor between meets
+        // and misses; known-bad last; nobody excluded; stable
+        // within tiers (meet before meet2: tiering, not sort).
+        let ordered = apply_preferred_min_throughput(50_000, cands, stats);
+        assert_eq!(
+            models(&ordered),
+            [
+                "meet/m",
+                "meet2/m",
+                "unknown/m",
+                "anecdote/m",
+                "edge/m",
+                "flaky/m"
+            ]
+        );
+        assert!(apply_preferred_min_throughput(1, Vec::new(), stats).is_empty());
     }
 }

@@ -206,11 +206,18 @@ pub struct AppState {
     /// bounded delivery queue, cooldowns, counters. Reload
     /// swaps the snapshot; queued jobs keep theirs.
     pub alerts: Arc<crate::alerts::AlertSink>,
-    /// Whether the periodic measured-stats feed should run:
-    /// `server.combo_latency_ordering` or `server.auto_combos`
-    /// (both order by measured stats; with both off the feed is
-    /// pure waste). Updated on config reload so toggling either
-    /// switch takes effect without a restart.
+    /// Whether the periodic measured-stats feed should run.
+    /// Always on since wave 63 batch B: combo latency
+    /// ordering and auto-combo ordering consume measured
+    /// stats when enabled, and the per-request
+    /// `provider.sort: "throughput"` /
+    /// `preferred_min_throughput` surfaces judge measured
+    /// throughput whenever a client states them — with the
+    /// feed gated on the operator switches those surfaces
+    /// would silently stay inert in a deployment where
+    /// nobody lists `/v1/models`. The refresh is throttled
+    /// (60s) over the TTL-cached aggregates. Kept as a flag
+    /// so tests can still prove the disabled path.
     measured_stats_feed_enabled: AtomicBool,
     /// Bound on in-flight deferred usage records (cache-hit and
     /// error paths; see [`AppState::record_usage_deferred`]).
@@ -1953,9 +1960,7 @@ impl AppState {
             allow_local_upstreams,
             budget,
             alerts,
-            measured_stats_feed_enabled: AtomicBool::new(
-                cfg.server.combo_latency_ordering || cfg.server.auto_combos,
-            ),
+            measured_stats_feed_enabled: AtomicBool::new(true),
             deferred_records: Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_RECORDS)),
             deferred_records_dropped: AtomicU64::new(0),
             failed_auth: FailedAuthAtomics::default(),
@@ -2581,6 +2586,10 @@ impl AppState {
                             latency_p50_ms: a.latency_p50_ms,
                             samples: a.samples,
                             success_samples: a.success_samples,
+                            ttft_p50_ms: a.ttft_p50_ms,
+                            ttft_samples: a.ttft_samples,
+                            throughput_p50_tps_milli: a.throughput_p50_tps_milli,
+                            throughput_samples: a.throughput_samples,
                         },
                     )
                 })
@@ -2701,12 +2710,13 @@ impl AppState {
 
     /// Periodic measured-stats refresh for the serve loop.
     /// Without it, enabling `combo_latency_ordering` (or relying
-    /// on auto-combo member ordering) in a deployment where
+    /// on auto-combo member ordering, or a client stating
+    /// `provider.sort: "throughput"`) in a deployment where
     /// nobody lists `/v1/models` or reads `/v1/assignment` was a
     /// permanent no-op: the stats were only ever fed as a side
-    /// effect of those reads. No-op unless ordering or
-    /// auto-combos is enabled; a storage error is non-fatal
-    /// (logged, previous stats stand until they expire).
+    /// effect of those reads. Always on (wave 63 batch B); a
+    /// storage error is non-fatal (logged, previous stats
+    /// stand until they expire).
     pub async fn refresh_measured_stats(&self) {
         if !self.measured_stats_feed_enabled.load(Ordering::Relaxed) {
             return;
@@ -2848,10 +2858,11 @@ impl AppState {
         *self.roles.write() = cfg.roles.clone();
         self.allow_local_upstreams
             .store(cfg.server.allow_local_upstreams, Ordering::Relaxed);
-        self.measured_stats_feed_enabled.store(
-            cfg.server.combo_latency_ordering || cfg.server.auto_combos,
-            Ordering::Relaxed,
-        );
+        // Always on (wave 63 batch B): per-request measured
+        // throughput surfaces need the feed regardless of the
+        // operator ordering switches.
+        self.measured_stats_feed_enabled
+            .store(true, Ordering::Relaxed);
         self.budget.set_cap(cfg.limits.daily_budget_micros);
         // Webhook alerts apply live: the next emitted event
         // uses the reloaded target/secret/threshold.
@@ -5245,12 +5256,17 @@ mod tests {
                 success_rate: 0.8,
                 samples: 10,
                 success_samples: 8,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
             },
         );
         let state = state_with_stub(&stub).await;
-        // Minimal config: auto_combos defaults on, so the feed is
-        // enabled and the periodic refresh populates the registry
-        // with no /v1/models or /v1/assignment read involved.
+        // The feed is always on (wave 63 batch B: per-request
+        // measured throughput surfaces), so the periodic refresh
+        // populates the registry with no /v1/models or
+        // /v1/assignment read involved.
         state.refresh_measured_stats().await;
         let stats = state
             .registry
@@ -5259,8 +5275,8 @@ mod tests {
         assert_eq!(stats.success_samples, 8);
         assert_eq!(stats.latency_p50_ms, Some(90));
 
-        // Both switches off: the refresh is a no-op and does not
-        // clear or replace existing stats.
+        // Feed flag off (test-only path): the refresh is a
+        // no-op and does not clear or replace existing stats.
         let stub2 = StubBackend::new(vec![]);
         let state2 = state_with_stub(&stub2).await;
         state2
@@ -5274,6 +5290,10 @@ mod tests {
                 success_rate: 1.0,
                 samples: 5,
                 success_samples: 5,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
             },
         );
         state2.refresh_measured_stats().await;

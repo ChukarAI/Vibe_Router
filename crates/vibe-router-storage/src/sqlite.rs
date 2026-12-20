@@ -178,7 +178,8 @@ CREATE TABLE IF NOT EXISTS usage (
     speech_input_chars INTEGER,
     transcription_millis INTEGER,
     search_units_micro INTEGER,
-    request_id         TEXT
+    request_id         TEXT,
+    ttft_ms            INTEGER
 );
 CREATE TABLE IF NOT EXISTS usage_rollup (
     day                INTEGER NOT NULL,
@@ -201,6 +202,10 @@ CREATE TABLE IF NOT EXISTS usage_rollup (
     streamed_sum       INTEGER NOT NULL DEFAULT 0,
     failovers          INTEGER NOT NULL DEFAULT 0,
     latency_sum_ms     INTEGER NOT NULL DEFAULT 0,
+    ttft_sum_ms        INTEGER NOT NULL DEFAULT 0,
+    ttft_count         INTEGER NOT NULL DEFAULT 0,
+    throughput_milli_sum INTEGER NOT NULL DEFAULT 0,
+    throughput_count   INTEGER NOT NULL DEFAULT 0,
     h0 INTEGER NOT NULL DEFAULT 0,
     h1 INTEGER NOT NULL DEFAULT 0,
     h2 INTEGER NOT NULL DEFAULT 0,
@@ -289,6 +294,15 @@ CREATE INDEX IF NOT EXISTS idx_usage_request_id ON usage (request_id)
 /// (additive, usage table only) plus its partial index:
 /// pre-existing rows read as NULL, which is exactly what
 /// they recorded — no correlation id was minted for them.
+/// Version 8 adds the nullable `usage.ttft_ms` column
+/// (measured time to first content-bearing streamed chunk;
+/// NULL = unknown, never zero) and the rollup's
+/// `ttft_sum_ms`/`ttft_count`/`throughput_milli_sum`/
+/// `throughput_count` sums, all additive: pre-existing rows
+/// read as no TTFT sample, which is exactly what they
+/// recorded, and folded history keeps exact TTFT/throughput
+/// means forever (percentiles stay a trailing-window,
+/// raw-rows figure).
 /// Bump when
 /// a future migration
 /// must run once. (The
@@ -297,7 +311,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_request_id ON usage (request_id)
 /// not bump the version: an older build opening a newer file
 /// ignores the extra table, and this build creates it on any
 /// database it opens.)
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Default raw-usage retention: rows older than this are folded
 /// into the rollup by the writer thread.
@@ -394,6 +408,41 @@ const LATENCY_BUCKET_BOUNDS_MS: [i64; 23] = [
     1, 2, 5, 10, 25, 50, 100, 150, 250, 400, 600, 1_000, 1_500, 2_500, 4_000, 6_000, 10_000,
     15_000, 25_000, 40_000, 60_000, 120_000, 300_000,
 ];
+
+/// Decode-throughput histogram bucket upper bounds in
+/// milli-tokens/sec (1k = 1 token/sec), log-spaced like the
+/// latency bounds; the final bucket is the overflow above
+/// 5,000 tokens/sec. Only the trailing-window aggregate's
+/// beyond-exact-cap fallback reads it — percentiles are
+/// exact from samples while the window fits the cap.
+const THROUGHPUT_BUCKET_BOUNDS_MILLI: [i64; 15] = [
+    1_000, 2_000, 5_000, 10_000, 20_000, 35_000, 50_000, 75_000, 100_000, 150_000, 250_000,
+    500_000, 1_000_000, 2_500_000, 5_000_000,
+];
+
+/// SQL mirror of [`UsageRecord::ttft_sample_ms`]: streamed,
+/// not cached, stamped, and no larger than the row's total
+/// latency. The Rust predicate and this string must agree
+/// or exact and grouped aggregates would count different
+/// sample sets.
+const TTFT_SAMPLE_COND: &str = "streamed != 0 AND cached = 0 AND ttft_ms IS NOT NULL \
+     AND ttft_ms >= 0 AND ttft_ms <= latency_ms";
+
+/// SQL mirror of [`UsageRecord::throughput_sample_tps_milli`]'s
+/// qualifying predicate (floors from `crate::types`).
+const THROUGHPUT_SAMPLE_COND: &str = "streamed != 0 AND cached = 0 AND ttft_ms IS NOT NULL \
+     AND ttft_ms >= 0 AND ttft_ms <= latency_ms AND usage_estimated = 0 \
+     AND completion_tokens BETWEEN 16 AND 1000000000 \
+     AND latency_ms - ttft_ms >= 500 \
+     AND (status BETWEEN 200 AND 299 \
+          OR (status = 499 AND error_code = 'client_disconnected'))";
+
+/// One qualifying row's throughput sample in milli-tokens/
+/// sec, integer division exactly as the Rust predicate.
+/// Only evaluated under [`THROUGHPUT_SAMPLE_COND`] (decode
+/// window >= 500, completion bounded), so no overflow or
+/// division by zero.
+const THROUGHPUT_SAMPLE_MILLI_EXPR: &str = "(completion_tokens * 1000000) / (latency_ms - ttft_ms)";
 
 /// Outcome of one retention prune.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1792,12 +1841,22 @@ fn model_usage_aggregates_conn(
     let now = now_secs();
     let cutoff = now.saturating_sub(window.as_secs() as i64);
     // One lock across both queries (held by the caller): the
-    // exact-latency pass is sized from the grouped pass, and a
+    // exact-sample pass is sized from the grouped pass, and a
     // writer slipping rows between them would break that bound.
     // Grouped in SQL: one row per distinct key crosses into
-    // Rust, never every usage row in the window. Counts and
-    // success counts are exact; success latencies ride the
-    // same fixed-bucket histogram as `usage_metrics_conn`.
+    // Rust, never every usage row in the window. Counts are
+    // exact; success latencies, TTFTs, and throughputs ride
+    // fixed-bucket histograms as the beyond-cap fallback.
+    struct Group {
+        model: String,
+        samples: u64,
+        successes: u64,
+        hist: [u64; 24],
+        ttft_samples: u64,
+        throughput_samples: u64,
+        ttft_hist: [u64; 24],
+        throughput_hist: [u64; 16],
+    }
     let sql = model_aggregates_sql();
     let mut stmt = conn
         .prepare(&sql)
@@ -1808,36 +1867,61 @@ fn model_usage_aggregates_conn(
             for (i, bucket) in hist.iter_mut().enumerate() {
                 *bucket = saturating_u64(r.get::<_, f64>(3 + i)?);
             }
-            Ok((
-                r.get::<_, String>(0)?,
-                clamped_u64(r.get::<_, i64>(1)?),
-                saturating_u64(r.get::<_, f64>(2)?),
+            let mut ttft_hist = [0u64; 24];
+            for (i, bucket) in ttft_hist.iter_mut().enumerate() {
+                *bucket = saturating_u64(r.get::<_, f64>(29 + i)?);
+            }
+            let mut throughput_hist = [0u64; 16];
+            for (i, bucket) in throughput_hist.iter_mut().enumerate() {
+                *bucket = saturating_u64(r.get::<_, f64>(53 + i)?);
+            }
+            Ok(Group {
+                model: r.get::<_, String>(0)?,
+                samples: saturating_u64(r.get::<_, f64>(1)?),
+                successes: saturating_u64(r.get::<_, f64>(2)?),
                 hist,
-            ))
+                ttft_samples: saturating_u64(r.get::<_, f64>(27)?),
+                throughput_samples: saturating_u64(r.get::<_, f64>(28)?),
+                ttft_hist,
+                throughput_hist,
+            })
         })
         .map_err(|e| BackendError::Query(e.to_string()))?;
-    let mut groups: Vec<(String, u64, u64, [u64; 24])> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
     for row in mapped {
         groups.push(row.map_err(|e| BackendError::Query(e.to_string()))?);
     }
     drop(stmt);
 
-    // Exact p50 while the window's success samples (counted
-    // per key, so combo-addressed rows count twice — exactly
-    // the vectors the fold below builds) fit the same cap
-    // `usage_metrics_conn` uses; beyond it the histogram
-    // bucket bound stands, so a busy 24h window never
-    // materializes per-key latency vectors without bound.
-    let total_success_samples: u64 = groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.2));
-    let mut exact: HashMap<String, Vec<u64>> = HashMap::new();
-    if total_success_samples > 0 && total_success_samples <= EXACT_LATENCY_MAX_ROWS {
+    // Exact p50s while the window's success + TTFT samples
+    // (counted per key, so combo-addressed rows count twice
+    // — exactly the vectors the fold below builds;
+    // throughput samples are a subset of TTFT samples) fit
+    // the same cap `usage_metrics_conn` uses; beyond it the
+    // histogram bucket bound stands, so a busy 24h window
+    // never materializes per-key sample vectors without
+    // bound.
+    let total_exact_samples: u64 = groups.iter().fold(0u64, |acc, g| {
+        acc.saturating_add(g.successes)
+            .saturating_add(g.ttft_samples)
+    });
+    // Per key: (success latencies, TTFTs, throughputs).
+    type ExactSamples = HashMap<String, (Vec<u64>, Vec<u64>, Vec<u64>)>;
+    let mut exact: ExactSamples = HashMap::new();
+    if total_exact_samples > 0 && total_exact_samples <= EXACT_LATENCY_MAX_ROWS {
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT requested_model, served_model, provider, latency_ms
+                "SELECT requested_model, served_model, provider, status, streamed,
+                        usage_estimated, completion_tokens, latency_ms, ttft_ms,
+                        error_code
                      FROM usage
                      WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
-                       AND (error_code IS NULL OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))
-                       AND status BETWEEN 200 AND 299"
+                       AND (error_code IS NULL
+                            OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT}))
+                       AND ((status BETWEEN 200 AND 299
+                             AND (error_code IS NULL
+                                  OR error_code != 'client_disconnected'))
+                            OR ({TTFT_SAMPLE_COND}))"
             ))
             .map_err(|e| BackendError::Query(e.to_string()))?;
         let mapped = stmt
@@ -1847,42 +1931,124 @@ fn model_usage_aggregates_conn(
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
         // Streaming fold: rows are consumed one at a time and
-        // only the (cap-bounded) latency samples are kept.
+        // only the (cap-bounded) samples are kept. The Rust
+        // sample predicates judge each row, mirroring the
+        // grouped SQL conditions.
         for row in mapped {
-            let (requested, served, provider, latency_ms) =
-                row.map_err(|e| BackendError::Query(e.to_string()))?;
-            let latency = latency_ms.max(0) as u64;
+            let (
+                requested,
+                served,
+                provider,
+                status,
+                streamed,
+                estimated,
+                completion,
+                latency_ms,
+                ttft_ms,
+                error_code,
+            ) = row.map_err(|e| BackendError::Query(e.to_string()))?;
+            let record = UsageRecord {
+                status: status.clamp(0, u16::MAX as i64) as u16,
+                streamed: streamed != 0,
+                completion_tokens: completion.clamp(0, u32::MAX as i64) as u32,
+                usage_estimated: estimated != 0,
+                latency: Duration::from_millis(latency_ms.max(0) as u64),
+                error_code,
+                ttft_ms: ttft_ms.and_then(|v| u64::try_from(v).ok()),
+                ..UsageRecord::default()
+            };
+            let counted_success = (200..300).contains(&record.status)
+                && record.error_code.as_deref() != Some("client_disconnected");
+            let latency = counted_success.then_some(latency_ms.max(0) as u64);
+            let ttft = record.ttft_sample_ms();
+            let throughput = record.throughput_sample_tps_milli();
             let served_key = served_aggregate_key(&provider, served);
+            let mut push = |key: String| {
+                let entry = exact.entry(key).or_default();
+                if let Some(latency) = latency {
+                    entry.0.push(latency);
+                }
+                if let Some(ttft) = ttft {
+                    entry.1.push(ttft);
+                }
+                if let Some(throughput) = throughput {
+                    entry.2.push(throughput);
+                }
+            };
             if !requested.is_empty() && requested != served_key {
-                exact.entry(requested).or_default().push(latency);
+                push(requested);
             }
-            exact.entry(served_key).or_default().push(latency);
+            push(served_key);
         }
     }
 
     Ok(groups
         .into_iter()
-        .map(|(model, samples, successes, hist)| {
-            let latency_p50_ms = if successes == 0 {
-                None
-            } else if let Some(latencies) = exact.get_mut(&model) {
-                latencies.sort_unstable();
-                Some(percentile(latencies, 0.50))
-            } else {
-                Some(hist_percentile(&hist, successes, 0.50))
+        .map(|group| {
+            // Exact samples when the pass ran and holds this
+            // kind for the key; the histogram bound otherwise.
+            // No samples is `None`, never a fabricated zero.
+            fn p50_of(
+                samples: u64,
+                values: Option<&mut Vec<u64>>,
+                hist: &[u64],
+                bounds: &[i64],
+            ) -> Option<u64> {
+                if samples == 0 {
+                    return None;
+                }
+                match values {
+                    Some(values) if !values.is_empty() => {
+                        values.sort_unstable();
+                        Some(percentile(values, 0.50))
+                    }
+                    _ => Some(hist_percentile_bounds(hist, bounds, samples, 0.50)),
+                }
+            }
+            let (latencies, ttfts, throughputs) = match exact.get_mut(&group.model) {
+                Some((a, b, c)) => (Some(a), Some(b), Some(c)),
+                None => (None, None, None),
             };
+            let latency_p50_ms = p50_of(
+                group.successes,
+                latencies,
+                &group.hist,
+                &LATENCY_BUCKET_BOUNDS_MS,
+            );
+            let ttft_p50_ms = p50_of(
+                group.ttft_samples,
+                ttfts,
+                &group.ttft_hist,
+                &LATENCY_BUCKET_BOUNDS_MS,
+            );
+            let throughput_p50_tps_milli = p50_of(
+                group.throughput_samples,
+                throughputs,
+                &group.throughput_hist,
+                &THROUGHPUT_BUCKET_BOUNDS_MILLI,
+            );
             let aggregate = ModelUsageAggregate {
-                model: model.clone(),
+                model: group.model.clone(),
                 latency_p50_ms,
-                success_rate: successes as f64 / samples as f64,
-                samples,
-                success_samples: successes,
+                success_rate: group.successes as f64 / group.samples as f64,
+                samples: group.samples,
+                success_samples: group.successes,
+                ttft_p50_ms,
+                ttft_samples: group.ttft_samples,
+                throughput_p50_tps_milli,
+                throughput_samples: group.throughput_samples,
             };
-            (model, aggregate)
+            (group.model, aggregate)
         })
         .collect())
 }
@@ -2028,11 +2194,19 @@ impl SqliteStore {
 /// table is small (see the module docs), and otherwise report
 /// the histogram bucket bound containing the rank.
 fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetricsSummary> {
-    let sql = usage_metrics_sql(has_cache_columns(conn));
+    let sql = usage_metrics_sql(has_cache_columns(conn), has_ttft_columns(conn));
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| BackendError::Query(e.to_string()))?;
-    let (mut summary, latency_sum, raw_requests, rollup_requests, hist) = stmt
+    let (
+        mut summary,
+        latency_sum,
+        raw_requests,
+        rollup_requests,
+        hist,
+        ttft_sum,
+        throughput_milli_sum,
+    ) = stmt
         .query_row([], |r| {
             let mut hist = [0u64; 24];
             for (i, bucket) in hist.iter_mut().enumerate() {
@@ -2058,16 +2232,27 @@ fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetrics
                     p50_latency_ms: 0,
                     p95_latency_ms: 0,
                     p99_latency_ms: 0,
+                    // TTFT/throughput sums ride after the cache
+                    // sums (indices 38..42), exact raw + rollup.
+                    ttft_samples: saturating_u64(r.get::<_, f64>(39)?),
+                    avg_ttft_ms: None,
+                    throughput_samples: saturating_u64(r.get::<_, f64>(41)?),
+                    avg_throughput_tps_milli: None,
                 },
                 saturating_u64(r.get::<_, f64>(9)?),
                 saturating_u64(r.get::<_, f64>(10)?),
                 saturating_u64(r.get::<_, f64>(11)?),
                 hist,
+                saturating_u64(r.get::<_, f64>(38)?),
+                saturating_u64(r.get::<_, f64>(40)?),
             ))
         })
         .map_err(|e| BackendError::Query(e.to_string()))?;
     drop(stmt);
     summary.avg_latency_ms = latency_sum.checked_div(summary.requests).unwrap_or(0);
+    // Means over samples only; no sample is unknown, never 0.
+    summary.avg_ttft_ms = ttft_sum.checked_div(summary.ttft_samples);
+    summary.avg_throughput_tps_milli = throughput_milli_sum.checked_div(summary.throughput_samples);
     if rollup_requests == 0 && raw_requests > 0 && raw_requests <= EXACT_LATENCY_MAX_ROWS {
         // Exact percentiles from the samples, bounded by
         // EXACT_LATENCY_MAX_ROWS so the vector stays small.
@@ -2179,6 +2364,28 @@ fn aliases_conn(conn: &rusqlite::Connection) -> BackendResult<HashMap<String, St
 /// read-only; the shared aggregate queries then sum literal zeros
 /// for the cache shares (that database recorded none) instead of
 /// failing on a missing column.
+/// Whether `usage` carries the version-8 `ttft_ms` column
+/// and `usage_rollup` its TTFT/throughput sums. Same
+/// read-only-old-database discipline as
+/// [`has_cache_columns`]: a pre-v8 file opened read-only
+/// sums literal zeros (no samples recorded) instead of
+/// failing on missing columns.
+fn has_ttft_columns(conn: &rusqlite::Connection) -> bool {
+    let usage_ok = table_columns(conn, "usage")
+        .is_ok_and(|columns| columns.iter().any(|c| c.name == "ttft_ms"));
+    let rollup_ok = table_columns(conn, "usage_rollup").is_ok_and(|columns| {
+        [
+            "ttft_sum_ms",
+            "ttft_count",
+            "throughput_milli_sum",
+            "throughput_count",
+        ]
+        .iter()
+        .all(|col| columns.iter().any(|c| c.name == *col))
+    });
+    usage_ok && rollup_ok
+}
+
 fn has_cache_columns(conn: &rusqlite::Connection) -> bool {
     ["usage", "usage_rollup"].iter().all(|table| {
         table_columns(conn, table).is_ok_and(|columns| {
@@ -2818,7 +3025,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id
+                        transcription_millis, search_units_micro, request_id, ttft_ms
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
@@ -2841,7 +3048,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id
+                        transcription_millis, search_units_micro, request_id, ttft_ms
                  FROM usage WHERE request_id = ?1
                  ORDER BY id DESC LIMIT ?2",
             )
@@ -2874,7 +3081,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id
+                        transcription_millis, search_units_micro, request_id, ttft_ms
                  FROM usage
                  WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts <= ?2)
                  ORDER BY id ASC LIMIT ?3",
@@ -3837,15 +4044,6 @@ fn served_aggregate_key(provider: &str, served: String) -> String {
     }
 }
 
-/// Trailing-window per-model aggregates, grouped in SQL. Each
-/// qualifying row contributes to its served key and — when the
-/// client addressed something else (combo/alias) — to the
-/// requested id as a second key, via the `UNION ALL`. Column
-/// order is the contract `model_usage_aggregates` reads: key,
-/// samples, successes, then the 24 success-latency histogram
-/// buckets. `?1` is the window cutoff and `?2` is now (the
-/// window end: future-dated rows are excluded), bound once
-/// and reused by both UNION arms.
 /// Error codes for outcomes the model never caused: client
 /// disconnects, local budget/overload gates, unknown-model and
 /// malformed-request rejections. Excluded from measured model
@@ -3854,21 +4052,85 @@ fn served_aggregate_key(provider: &str, served: String) -> String {
 const NON_UPSTREAM_ERROR_CODES: &str =
     "'client_disconnected','daily_budget_exceeded','model_not_found','overloaded','invalid_request'";
 
+/// [`NON_UPSTREAM_ERROR_CODES`] without the disconnect code:
+/// a disconnect after the first token is not success/latency
+/// evidence, but its TTFT (and a reported-usage throughput)
+/// is real upstream evidence, so disconnect rows enter the
+/// keyed set and count only toward those samples.
+const NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT: &str =
+    "'daily_budget_exceeded','model_not_found','overloaded','invalid_request'";
+
+/// SQL condition for histogram bucket `i` over an expression
+/// against fixed bounds.
+fn bucket_condition(expr: &str, bounds: &[i64], bucket: usize) -> String {
+    match bucket {
+        0 => format!("({expr}) <= {}", bounds[0]),
+        i if i < bounds.len() => {
+            format!("({expr}) > {} AND ({expr}) <= {}", bounds[i - 1], bounds[i])
+        }
+        _ => format!("({expr}) > {}", bounds[bounds.len() - 1]),
+    }
+}
+
+/// Trailing-window per-model aggregates, grouped in SQL. Each
+/// qualifying row contributes to its served key and — when the
+/// client addressed something else (combo/alias) — to the
+/// requested id as a second key, via the `UNION ALL`. Column
+/// order is the contract `model_usage_aggregates` reads: key,
+/// samples, successes, the 24 success-latency histogram
+/// buckets, TTFT samples, throughput samples, the 24 TTFT
+/// histogram buckets, then the 16 throughput histogram
+/// buckets. Samples/successes/latency exclude every
+/// non-upstream error code; TTFT/throughput samples also
+/// count client-disconnect rows (see
+/// [`NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT`]). A key needs
+/// at least one counted sample to appear — TTFT evidence
+/// rides a counted aggregate, never invents a success rate.
+/// `?1` is the window cutoff and `?2` is now (the window
+/// end: future-dated rows are excluded), bound once and
+/// reused by both UNION arms.
 fn model_aggregates_sql() -> String {
+    let counted = format!("(error_code IS NULL OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))");
     let hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
         .map(|bucket| {
             format!(
-                "COALESCE(total(CASE WHEN status BETWEEN 200 AND 299 AND ({}) \
+                "COALESCE(total(CASE WHEN {counted} AND status BETWEEN 200 AND 299 AND ({}) \
                  THEN 1 ELSE 0 END), 0)",
                 latency_bucket_condition(bucket)
             )
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let ttft_hist = (0..=LATENCY_BUCKET_BOUNDS_MS.len())
+        .map(|bucket| {
+            format!(
+                "COALESCE(total(CASE WHEN ({TTFT_SAMPLE_COND}) AND ({}) \
+                 THEN 1 ELSE 0 END), 0)",
+                bucket_condition("ttft_ms", &LATENCY_BUCKET_BOUNDS_MS, bucket)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let throughput_hist = (0..=THROUGHPUT_BUCKET_BOUNDS_MILLI.len())
+        .map(|bucket| {
+            format!(
+                "COALESCE(total(CASE WHEN ({THROUGHPUT_SAMPLE_COND}) AND ({}) \
+                 THEN 1 ELSE 0 END), 0)",
+                bucket_condition(
+                    THROUGHPUT_SAMPLE_MILLI_EXPR,
+                    &THROUGHPUT_BUCKET_BOUNDS_MILLI,
+                    bucket
+                )
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     // The qualifying rows with their served key derived once;
-    // used by both UNION arms.
+    // used by both UNION arms. Every column the sample
+    // predicates read rides along.
     let keyed = format!(
-        "SELECT requested_model, status, latency_ms,
+        "SELECT requested_model, status, streamed, usage_estimated,
+                        completion_tokens, latency_ms, ttft_ms, cached, error_code,
                         CASE WHEN provider = ''
                                   OR substr(served_model, 1, length(provider) + 1)
                                      = provider || '/'
@@ -3878,18 +4140,30 @@ fn model_aggregates_sql() -> String {
                  FROM usage
                  WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
                    AND (error_code IS NULL
-                        OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))"
+                        OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT}))"
+    );
+    let arms = format!(
+        "SELECT served_key AS k, status, streamed, usage_estimated,
+                completion_tokens, latency_ms, ttft_ms, cached, error_code
+         FROM ({keyed})
+         UNION ALL
+         SELECT requested_model AS k, status, streamed, usage_estimated,
+                completion_tokens, latency_ms, ttft_ms, cached, error_code
+         FROM ({keyed})
+         WHERE requested_model != '' AND requested_model != served_key"
     );
     format!(
-        "SELECT k, COUNT(*),
-                COALESCE(total(status BETWEEN 200 AND 299), 0), {hist}
-         FROM (
-            SELECT served_key AS k, status, latency_ms FROM ({keyed})
-            UNION ALL
-            SELECT requested_model AS k, status, latency_ms FROM ({keyed})
-            WHERE requested_model != '' AND requested_model != served_key
-         )
-         GROUP BY k"
+        "SELECT k,
+                COALESCE(total({counted}), 0) AS samples,
+                COALESCE(total({counted} AND status BETWEEN 200 AND 299), 0),
+                {hist},
+                COALESCE(total({TTFT_SAMPLE_COND}), 0),
+                COALESCE(total({THROUGHPUT_SAMPLE_COND}), 0),
+                {ttft_hist},
+                {throughput_hist}
+         FROM ({arms})
+         GROUP BY k
+         HAVING samples > 0"
     )
 }
 
@@ -3898,10 +4172,12 @@ fn model_aggregates_sql() -> String {
 /// requests, succeeded, failed, prompt, completion, cost,
 /// estimated_sum, streamed_sum, failovers, latency_sum,
 /// raw_requests, rollup_requests, then the 24 histogram buckets,
-/// then the cache-read / cache-creation sums. `cache` is false
-/// only for a pre-version-3 database opened read-only, which
-/// recorded no cache tokens and sums literal zeros.
-fn usage_metrics_sql(cache: bool) -> String {
+/// then the cache-read / cache-creation sums, then the
+/// TTFT sum/count and throughput milli-sum/count. `cache` is
+/// false only for a pre-version-3 database opened read-only,
+/// which recorded no cache tokens and sums literal zeros;
+/// `ttft` likewise for a pre-version-8 database.
+fn usage_metrics_sql(cache: bool, ttft: bool) -> String {
     let (raw_read, raw_creation, rollup_read, rollup_creation) = if cache {
         (
             "COALESCE(total(cache_read_input_tokens), 0)",
@@ -3911,6 +4187,33 @@ fn usage_metrics_sql(cache: bool) -> String {
         )
     } else {
         ("0", "0", "0", "0")
+    };
+    let (raw_ttft, rollup_ttft) = if ttft {
+        (
+            format!(
+                "COALESCE(total(CASE WHEN {TTFT_SAMPLE_COND} THEN ttft_ms ELSE 0 END), 0) \
+                 AS ttft_sum_ms,
+                   COALESCE(total({TTFT_SAMPLE_COND}), 0) AS ttft_count,
+                   COALESCE(total(CASE WHEN {THROUGHPUT_SAMPLE_COND} \
+                                       THEN {THROUGHPUT_SAMPLE_MILLI_EXPR} ELSE 0 END), 0) \
+                 AS throughput_milli_sum,
+                   COALESCE(total({THROUGHPUT_SAMPLE_COND}), 0) AS throughput_count"
+            ),
+            "COALESCE(total(ttft_sum_ms), 0) AS ttft_sum_ms,
+                   COALESCE(total(ttft_count), 0) AS ttft_count,
+                   COALESCE(total(throughput_milli_sum), 0) AS throughput_milli_sum,
+                   COALESCE(total(throughput_count), 0) AS throughput_count"
+                .to_string(),
+        )
+    } else {
+        (
+            "0 AS ttft_sum_ms, 0 AS ttft_count, \
+             0 AS throughput_milli_sum, 0 AS throughput_count"
+                .to_string(),
+            "0 AS ttft_sum_ms, 0 AS ttft_count, \
+             0 AS throughput_milli_sum, 0 AS throughput_count"
+                .to_string(),
+        )
     };
     let raw_hist = latency_hist_raw_exprs()
         .iter()
@@ -3935,7 +4238,11 @@ fn usage_metrics_sql(cache: bool) -> String {
                 COALESCE(total(raw_requests), 0), COALESCE(total(rollup_requests), 0),
                 {outer_hist},
                 COALESCE(total(cache_read_input_tokens), 0),
-                COALESCE(total(cache_creation_input_tokens), 0)
+                COALESCE(total(cache_creation_input_tokens), 0),
+                COALESCE(total(ttft_sum_ms), 0),
+                COALESCE(total(ttft_count), 0),
+                COALESCE(total(throughput_milli_sum), 0),
+                COALESCE(total(throughput_count), 0)
          FROM (
             SELECT COUNT(*) AS requests,
                    COALESCE(total(status BETWEEN 200 AND 299), 0) AS succeeded,
@@ -3952,7 +4259,8 @@ fn usage_metrics_sql(cache: bool) -> String {
                    0 AS rollup_requests,
                    {raw_hist},
                    {raw_read} AS cache_read_input_tokens,
-                   {raw_creation} AS cache_creation_input_tokens
+                   {raw_creation} AS cache_creation_input_tokens,
+                   {raw_ttft}
             FROM usage
             UNION ALL
             SELECT COALESCE(total(requests), 0), COALESCE(total(succeeded), 0),
@@ -3964,17 +4272,23 @@ fn usage_metrics_sql(cache: bool) -> String {
                    0, COALESCE(total(requests), 0),
                    {rollup_hist},
                    {rollup_read},
-                   {rollup_creation}
+                   {rollup_creation},
+                   {rollup_ttft}
             FROM usage_rollup
          )"
     )
 }
 
-/// Nearest-rank percentile from the latency histogram: the upper
-/// bound of the bucket containing the rank (the last bound for the
-/// overflow bucket). Same rank rule as the exact [`percentile`]:
-/// `round((n - 1) * p)`, zero-based.
+/// Nearest-rank percentile from a fixed-bucket histogram:
+/// the upper bound of the bucket containing the rank (the
+/// last bound for the overflow bucket). Same rank rule as
+/// the exact [`percentile`]: `round((n - 1) * p)`,
+/// zero-based.
 fn hist_percentile(hist: &[u64; 24], total: u64, p: f64) -> u64 {
+    hist_percentile_bounds(hist, &LATENCY_BUCKET_BOUNDS_MS, total, p)
+}
+
+fn hist_percentile_bounds(hist: &[u64], bounds: &[i64], total: u64, p: f64) -> u64 {
     if total == 0 {
         return 0;
     }
@@ -3983,17 +4297,17 @@ fn hist_percentile(hist: &[u64; 24], total: u64, p: f64) -> u64 {
     for (bucket, count) in hist.iter().enumerate() {
         cumulative = cumulative.saturating_add(*count);
         if cumulative > rank {
-            let bound = LATENCY_BUCKET_BOUNDS_MS
+            let bound = bounds
                 .get(bucket)
                 .copied()
-                .unwrap_or(LATENCY_BUCKET_BOUNDS_MS[LATENCY_BUCKET_BOUNDS_MS.len() - 1]);
+                .unwrap_or(bounds[bounds.len() - 1]);
             return bound.max(0) as u64;
         }
     }
     // Histogram counts sum to `total` by construction; reaching
     // here means corrupt rollup data. Report the overflow bound
     // rather than fabricating a sample.
-    LATENCY_BUCKET_BOUNDS_MS[LATENCY_BUCKET_BOUNDS_MS.len() - 1] as u64
+    bounds[bounds.len() - 1] as u64
 }
 
 /// Fold-then-delete SQL for one prune batch: aggregate the batch
@@ -4070,6 +4384,10 @@ fn prune_fold_sql() -> String {
         "streamed_sum",
         "failovers",
         "latency_sum_ms",
+        "ttft_sum_ms",
+        "ttft_count",
+        "throughput_milli_sum",
+        "throughput_count",
     ];
     let outer_sums = sum_cols
         .iter()
@@ -4097,6 +4415,10 @@ fn prune_fold_sql() -> String {
         "streamed_sum",
         "failovers",
         "latency_sum_ms",
+        "ttft_sum_ms",
+        "ttft_count",
+        "throughput_milli_sum",
+        "throughput_count",
     ]
     .iter()
     .map(|col| sat_add(col))
@@ -4123,6 +4445,10 @@ fn prune_fold_sql() -> String {
                    {streamed_sum} AS streamed_sum,
                    {failovers} AS failovers,
                    {latency_sum_ms} AS latency_sum_ms,
+                   {ttft_sum_ms} AS ttft_sum_ms,
+                   {ttft_count} AS ttft_count,
+                   {throughput_milli_sum} AS throughput_milli_sum,
+                   {throughput_count} AS throughput_count,
                    {hist}
             FROM usage
             WHERE id IN (SELECT id FROM usage
@@ -4166,7 +4492,9 @@ fn prune_fold_sql() -> String {
             failed, prompt_tokens, completion_tokens, cache_read_input_tokens,
             cache_creation_input_tokens, cost_micros,
             priced_cost_micros, estimated_sum, estimated_rows, unpriced_rows,
-            streamed_sum, failovers, latency_sum_ms, {hist_cols})
+            streamed_sum, failovers, latency_sum_ms,
+            ttft_sum_ms, ttft_count, throughput_milli_sum, throughput_count,
+            {hist_cols})
          SELECT day, provider,
                 CASE WHEN served_model = ''
                           OR served_model = '{ROLLUP_OVERFLOW_MODEL}'
@@ -4199,6 +4527,15 @@ fn prune_fold_sql() -> String {
         streamed_sum = sat("streamed != 0"),
         failovers = sat("failovers"),
         latency_sum_ms = sat("MAX(latency_ms, 0)"),
+        ttft_sum_ms = sat(&format!(
+            "CASE WHEN {TTFT_SAMPLE_COND} THEN ttft_ms ELSE 0 END"
+        )),
+        ttft_count = sat(TTFT_SAMPLE_COND),
+        throughput_milli_sum = sat(&format!(
+            "CASE WHEN {THROUGHPUT_SAMPLE_COND} \
+             THEN {THROUGHPUT_SAMPLE_MILLI_EXPR} ELSE 0 END"
+        )),
+        throughput_count = sat(THROUGHPUT_SAMPLE_COND),
     )
 }
 
@@ -4545,6 +4882,10 @@ const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
             // Request correlation id (wave 60 batch B):
             // nullable, NULL = pre-v7 row / no id recorded.
             ("request_id", "TEXT", "TEXT"),
+            // Measured TTFT (wave 63 batch B): nullable,
+            // NULL = unknown (non-streaming / cache / side /
+            // pre-v8 row), never a stated zero.
+            ("ttft_ms", "INTEGER", "INTEGER"),
         ],
     ),
     (
@@ -4560,6 +4901,18 @@ const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
                 "INTEGER NOT NULL DEFAULT 0",
                 "INTEGER",
             ),
+            // Measured TTFT / decode-throughput sums (wave 63
+            // batch B): folded means stay exact; pre-v8
+            // rollup rows read zero samples, which is what
+            // they recorded.
+            ("ttft_sum_ms", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
+            ("ttft_count", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
+            (
+                "throughput_milli_sum",
+                "INTEGER NOT NULL DEFAULT 0",
+                "INTEGER",
+            ),
+            ("throughput_count", "INTEGER NOT NULL DEFAULT 0", "INTEGER"),
         ],
     ),
     (
@@ -4904,8 +5257,8 @@ fn write_usage(
                             cache_read_input_tokens, cache_creation_input_tokens,
                             route_explanation, operation,
                             images_returned, speech_input_chars,
-                            transcription_millis, search_units_micro, request_id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+                            transcription_millis, search_units_micro, request_id, ttft_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -4945,6 +5298,8 @@ fn write_usage(
             // Only a well-formed server id is stored; anything
             // else is NULL, never an unbounded lookup key.
             crate::types::capped_request_id(&record.request_id),
+            // NULL = TTFT unknown, never zero.
+            record.ttft_ms.map(saturating_i64),
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -5024,6 +5379,13 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
             .ok()
             .flatten()
             .filter(|v| crate::types::is_valid_request_id(v)),
+        // NULL (pre-v8 rows, non-streaming, cache hits) and a
+        // corrupt negative both read as unknown TTFT.
+        ttft_ms: r
+            .get::<_, Option<i64>>(27)
+            .ok()
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok()),
     };
     Ok(StoredUsage {
         id: r.get(0)?,
@@ -6246,7 +6608,6 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
         assert_eq!(version, SCHEMA_VERSION);
         let index: i64 = store
             .conn
@@ -6294,6 +6655,196 @@ mod tests {
         assert_eq!(store.recent(1).unwrap()[0].record.request_id, None);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn v7_database_migrates_ttft_additively() {
+        // Wave 63 batch B: schema v8 adds nullable
+        // `usage.ttft_ms` + rollup TTFT/throughput sum/count.
+        // A v7 file (columns dropped back off a current
+        // database, version restamped 7, one old row) opens,
+        // migrates, and the old row reads NULL — unknown,
+        // never zero — while a new row's TTFT round-trips.
+        let (path, dir) = temp_db("v7-to-v8");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.flush().await.unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE usage DROP COLUMN ttft_ms;
+                 ALTER TABLE usage_rollup DROP COLUMN ttft_sum_ms;
+                 ALTER TABLE usage_rollup DROP COLUMN ttft_count;
+                 ALTER TABLE usage_rollup DROP COLUMN throughput_milli_sum;
+                 ALTER TABLE usage_rollup DROP COLUMN throughput_count;
+                 INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros)
+                 VALUES (1700000001, 'paid/m', 'paid/m', 'paid', 200, 1, 10, 5, 0, 42, 0, 500);
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).await.unwrap();
+        let version: i64 = store
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        assert_eq!(version, SCHEMA_VERSION);
+        let old = &store.recent(1).unwrap()[0].record;
+        assert_eq!(old.ttft_ms, None, "pre-v8 row reads null, never zero");
+        let mut rec = record("paid/m");
+        rec.streamed = true;
+        rec.ttft_ms = Some(123);
+        store.append(rec);
+        store.flush().await.unwrap();
+        assert_eq!(store.recent(1).unwrap()[0].record.ttft_ms, Some(123));
+        // A row without TTFT stays NULL through the round-trip.
+        store.append(record("paid/m"));
+        store.flush().await.unwrap();
+        assert_eq!(store.recent(1).unwrap()[0].record.ttft_ms, None);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ttft_and_throughput_aggregate_floors() {
+        // Wave 63 batch B honesty floors: TTFT samples are
+        // streamed, non-cached, stamped, ttft <= latency;
+        // throughput additionally needs reported usage,
+        // >= 16 completion tokens, >= 500ms decode window,
+        // and a completed serve (2xx, or disconnect with
+        // reported usage). Disconnect rows feed TTFT/
+        // throughput evidence only, never samples/success.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let base = |ttft: Option<u64>, latency: u64, completion: u32| {
+            let mut r = record("fast/m");
+            r.served_model = "fast/m".into();
+            r.combo = None;
+            r.streamed = true;
+            r.ttft_ms = ttft;
+            r.latency = Duration::from_millis(latency);
+            r.completion_tokens = completion;
+            r
+        };
+        // Qualifying: ttft 200, decode 1000ms, 50 tokens = 50 tps.
+        store.append(base(Some(200), 1200, 50));
+        // Estimated usage: TTFT counts, throughput does not.
+        let mut est = base(Some(300), 1300, 50);
+        est.usage_estimated = true;
+        store.append(est);
+        // Short decode (499ms): TTFT only.
+        store.append(base(Some(400), 899, 50));
+        // Too few completion tokens (15): TTFT only.
+        store.append(base(Some(500), 1500, 15));
+        // Non-streamed stamped row: neither.
+        let mut nonstream = base(Some(100), 1100, 50);
+        nonstream.streamed = false;
+        store.append(nonstream);
+        // Cached stamped row: neither.
+        let mut cached = base(Some(100), 1100, 50);
+        cached.cached = true;
+        store.append(cached);
+        // ttft past latency (corrupt): neither.
+        store.append(base(Some(2000), 1100, 50));
+        // Disconnect with reported usage: TTFT + throughput
+        // (decode 1000ms, 100 tokens = 100 tps), but no
+        // sample/success/latency evidence.
+        let mut disc = base(Some(100), 1100, 100);
+        disc.status = 499;
+        disc.error_code = Some("client_disconnected".into());
+        store.append(disc);
+        // Mid-stream failure after content: TTFT stands,
+        // throughput does not (not a completed serve).
+        let mut failed = base(Some(600), 1600, 50);
+        failed.status = 502;
+        failed.error_code = Some("upstream_error".into());
+        store.append(failed);
+        store.flush().await.unwrap();
+        let aggregates = store
+            .get_model_usage_aggregates(Duration::from_secs(86_400))
+            .await
+            .unwrap();
+        let a = &aggregates["fast/m"];
+        // Counted samples: every non-cached, non-disconnect
+        // row above (7); successes: the six 200s.
+        assert_eq!(a.samples, 7, "{a:?}");
+        assert_eq!(a.success_samples, 6, "{a:?}");
+        // TTFT samples: 200,300,400,500 + disconnect 100 +
+        // failed 600 = 6; p50 of [100,200,300,400,500,600]
+        // under the existing upper-median percentile
+        // convention = 400.
+        assert_eq!(a.ttft_samples, 6, "{a:?}");
+        assert_eq!(a.ttft_p50_ms, Some(400), "{a:?}");
+        // Throughput samples: 50 tps + disconnect 100 tps;
+        // upper-median p50 of [50_000, 100_000] milli.
+        assert_eq!(a.throughput_samples, 2, "{a:?}");
+        assert_eq!(a.throughput_p50_tps_milli, Some(100_000), "{a:?}");
+        // Summary means over the same sample sets.
+        let metrics = store.get_usage_metrics().await.unwrap();
+        assert_eq!(metrics.ttft_samples, 6);
+        assert_eq!(metrics.avg_ttft_ms, Some(350));
+        assert_eq!(metrics.throughput_samples, 2);
+        assert_eq!(metrics.avg_throughput_tps_milli, Some(75_000));
+    }
+
+    #[tokio::test]
+    async fn rollup_fold_preserves_ttft_and_throughput_totals() {
+        // TTFT/throughput sum/count fold into the rollup:
+        // summary sample counts and means are identical
+        // before and after the retention prune deletes the
+        // raw row.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let day = 86_400i64;
+        {
+            let conn = store.conn.lock();
+            // Expired qualifying row: ttft 200, decode
+            // 1000ms, 50 reported tokens = 50 tps.
+            conn.execute(
+                "INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros, ttft_ms)
+                 VALUES (?1, 'paid/m', 'paid/m', 'paid', 200, 1, 10, 50, 0, 1200, 0, 0, 200)",
+                [now - 100 * day],
+            )
+            .unwrap();
+            // Enough fresh rows to push it out of the
+            // keep-newest window.
+            conn.execute(
+                "WITH RECURSIVE seq(n) AS (
+                    SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000
+                 )
+                 INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros)
+                 SELECT ?1, 'paid/m', 'paid/m', 'paid', 200, 0, 10, 5, 0, 42, 0, 100
+                 FROM seq",
+                [now],
+            )
+            .unwrap();
+        }
+        let before = store.get_usage_metrics().await.unwrap();
+        assert_eq!(before.ttft_samples, 1);
+        assert_eq!(before.avg_ttft_ms, Some(200));
+        assert_eq!(before.throughput_samples, 1);
+        assert_eq!(before.avg_throughput_tps_milli, Some(50_000));
+        store.set_usage_retention_days(Some(90));
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 1);
+        let after = store.get_usage_metrics().await.unwrap();
+        assert_eq!(after.ttft_samples, 1, "folded, not lost");
+        assert_eq!(after.avg_ttft_ms, Some(200));
+        assert_eq!(after.throughput_samples, 1);
+        assert_eq!(after.avg_throughput_tps_milli, Some(50_000));
+        assert_eq!(
+            store.recent(6000).unwrap().len(),
+            5000,
+            "raw row folded away"
+        );
     }
 
     #[tokio::test]
@@ -9454,8 +10005,8 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 8);
         let rows = store.recent(10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].record.operation, "chat", "pre-v5 row reads chat");

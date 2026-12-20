@@ -269,9 +269,13 @@ mod tests {
     fn usage_round_trips_newest_first() {
         let s = MemoryStore::default();
         s.append(record("a"));
-        s.append(record("b"));
+        let mut b = record("b");
+        b.ttft_ms = Some(77);
+        s.append(b);
         let rows = s.recent(10).unwrap();
         assert_eq!(rows[0].record.requested_model, "b");
+        assert_eq!(rows[0].record.ttft_ms, Some(77), "ttft round-trips");
+        assert_eq!(rows[1].record.ttft_ms, None, "unknown stays null");
         assert_eq!(s.totals().unwrap().requests, 2);
     }
 

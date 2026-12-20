@@ -10,7 +10,7 @@ use vibe_router_config::schema::{AuthConfig, ModelConfig, ProviderConfig};
 use vibe_router_config::AppConfig;
 use vibe_router_core::{
     Auth, ContactSignal, KeyPool, SecretRef, StreamEvent, Transport, TransportErrorKind,
-    UpstreamClient, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    TtftSignal, UpstreamClient, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 
 fn provider(id: &str, base_url: &str, secret: &str) -> ProviderConfig {
@@ -117,6 +117,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         require_anthropic_format: false,
         prewarm: false,
         contact: ContactSignal::new(),
+        ttft: TtftSignal::new(),
     }
 }
 

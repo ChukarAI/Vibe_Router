@@ -21,8 +21,8 @@ use tokio::time::sleep;
 use vibe_router_core::{
     Candidate, ComboStrategy, ContactSignal, DataPolicyExclusion, ErrorClassifier, ModelRegistry,
     MultipartPart, Outcome, PriceCeilingExclusion, Resolution, RouterError, RouterResult,
-    TransportErrorKind, UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse,
-    Usage,
+    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
+    UpstreamResponse, Usage,
 };
 use vibe_router_health::{HealthView, Usability};
 
@@ -50,6 +50,13 @@ pub struct Routed {
     /// `UpstreamResponse::Json::dropped_fields`). The server
     /// signals them as `x-vibe-dropped-fields`.
     pub dropped_fields: Vec<String>,
+    /// Measured-TTFT cell of the serving send (wave 63 batch
+    /// B): the transport stamps it at the first
+    /// content-bearing streamed chunk, timed from that
+    /// send's dispatch. The server reads it when booking the
+    /// usage row; unstamped (non-streaming serve, no content)
+    /// books NULL, never zero.
+    pub ttft: TtftSignal,
 }
 
 /// The answer to a `POST /v1/messages/count_tokens` count:
@@ -1296,6 +1303,9 @@ where
         let pref_latency = provider_pref
             .as_ref()
             .and_then(|pref| pref.preferred_max_latency_p50_ms);
+        let pref_throughput = provider_pref
+            .as_ref()
+            .and_then(|pref| pref.preferred_min_throughput_p50_tps_milli);
         // Round-robin combos are latency-exempt in the walk,
         // so they are here too — the count head must be the
         // candidate the walk would try first.
@@ -1306,6 +1316,7 @@ where
         if eligible.len() > 1
             && (pref_sort.is_some()
                 || pref_latency.is_some()
+                || pref_throughput.is_some()
                 || (self.policy.combo_latency_ordering && !latency_exempt))
         {
             // Order within (demotion-tier, explicit
@@ -1346,15 +1357,21 @@ where
                 // then tiers the segment (meets / unknown /
                 // misses) without excluding anyone.
                 let segment = match pref_sort {
-                    Some(sort) => vibe_router_core::sort_candidates(sort, segment),
+                    Some(sort) => vibe_router_core::sort_candidates(sort, segment, stats),
                     None if self.policy.combo_latency_ordering && !latency_exempt => {
                         order_by_measured_latency(segment, stats)
                     }
                     None => segment,
                 };
-                match pref_latency {
+                let segment = match pref_latency {
                     Some(ceiling) => {
                         vibe_router_core::apply_preferred_max_latency(ceiling, segment)
+                    }
+                    None => segment,
+                };
+                match pref_throughput {
+                    Some(floor) => {
+                        vibe_router_core::apply_preferred_min_throughput(floor, segment, stats)
                     }
                     None => segment,
                 }
@@ -1427,6 +1444,7 @@ where
                 require_anthropic_format: true,
                 prewarm: false,
                 contact: ContactSignal::new(),
+                ttft: vibe_router_core::TtftSignal::new(),
             })
             .await;
         match response {
@@ -2020,6 +2038,7 @@ where
         let mut pref_order: Vec<String> = Vec::new();
         let mut pref_sort: Option<vibe_router_core::ProviderSort> = None;
         let mut pref_latency: Option<u64> = None;
+        let mut pref_throughput: Option<u64> = None;
         let mut require_parameters = false;
         if let Some(pref) = &provider_pref {
             match pref.apply(candidates, |cand| {
@@ -2045,6 +2064,7 @@ where
                     pref_order = pref.order.clone();
                     pref_sort = pref.sort;
                     pref_latency = pref.preferred_max_latency_p50_ms;
+                    pref_throughput = pref.preferred_min_throughput_p50_tps_milli;
                     require_parameters = pref.require_parameters == Some(true);
                     candidates = kept;
                 }
@@ -2434,8 +2454,25 @@ where
             && is_chain
             && !latency_exempt;
         if candidates.len() > 1
-            && (pref_sort.is_some() || pref_latency.is_some() || measured_ordering)
+            && (pref_sort.is_some()
+                || pref_latency.is_some()
+                || pref_throughput.is_some()
+                || measured_ordering)
         {
+            // Measured throughput is a chat-stream figure:
+            // side endpoints carry no TTFT/decode samples of
+            // their own, so the throughput sort/preference is
+            // inert there (every candidate unknown, chain
+            // order stands) rather than judging an embeddings
+            // chain by chat decode speed. Measured-latency
+            // ordering keeps its existing side behaviour.
+            let throughput_stats = |model: &str| {
+                if operation == UpstreamOperation::Chat {
+                    self.registry.measured_stats(model)
+                } else {
+                    None
+                }
+            };
             let stats = |model: &str| self.registry.measured_stats(model);
             // Consecutive (tier, order-rank, list-rank)
             // segments: the chain is monotonic in all three
@@ -2445,14 +2482,27 @@ where
             // intervening one regardless.
             let order_segment = |segment: Vec<Candidate>| {
                 let segment = match pref_sort {
-                    Some(sort) => vibe_router_core::sort_candidates(sort, segment),
+                    Some(sort) => {
+                        vibe_router_core::sort_candidates(sort, segment, throughput_stats)
+                    }
                     None if measured_ordering => order_by_measured_latency(segment, stats),
                     None => segment,
                 };
-                match pref_latency {
+                let segment = match pref_latency {
                     Some(ceiling) => {
                         vibe_router_core::apply_preferred_max_latency(ceiling, segment)
                     }
+                    None => segment,
+                };
+                // Throughput tiers outermost of the two soft
+                // preferences (documented): each tier keeps
+                // the ordering the earlier stages produced.
+                match pref_throughput {
+                    Some(floor) => vibe_router_core::apply_preferred_min_throughput(
+                        floor,
+                        segment,
+                        throughput_stats,
+                    ),
                     None => segment,
                 }
             };
@@ -2500,7 +2550,7 @@ where
                     // A pin left behind the head is merely
                     // blocked and kept, never overwritten by
                     // whoever was put first.
-                    if pref_sort.is_some() || pref_latency.is_some() {
+                    if pref_sort.is_some() || pref_latency.is_some() || pref_throughput.is_some() {
                         if pos > 0 {
                             plan.prior_blocked = true;
                         }
@@ -3773,6 +3823,7 @@ where
             // Replaced with a fresh signal per send below; the
             // guard holds the same signal to decide refunds.
             contact: ContactSignal::new(),
+            ttft: vibe_router_core::TtftSignal::new(),
         };
 
         let mut failures = 0u32;
@@ -3948,6 +3999,12 @@ where
             let contact = ContactSignal::new();
             req.contact = contact.clone();
             guard.contact = Some(contact);
+            // Fresh TTFT cell per send, like the contact
+            // signal: a retry/failover serve is timed from
+            // its own dispatch, never from an earlier
+            // candidate's attempt.
+            let ttft = TtftSignal::new();
+            req.ttft = ttft.clone();
             let response = self.upstream.execute(req.clone()).await;
             match classify_response(&response) {
                 ResponseClass::Ok => {
@@ -4019,6 +4076,7 @@ where
                             usage,
                             fell_back_past: 0,
                             dropped_fields,
+                            ttft,
                         },
                         explanation,
                     ));
@@ -4939,14 +4997,22 @@ fn request_has_image(body: &serde_json::Value) -> bool {
 /// this the figure is anecdote, not evidence.
 const LATENCY_ORDER_MIN_SUCCESS_SAMPLES: u64 = 5;
 
-/// Stable latency ordering: healthy measured candidates (enough
-/// success samples and a p50) first by ascending p50 — equal
-/// p50s keep declared order — then every unmeasured candidate in
-/// its original relative order, then known-bad candidates by
-/// ascending p50 (no p50 last). Known-bad mirrors the
-/// assignment chat ranking: a success rate below 0.5 on at
-/// least [`LATENCY_ORDER_MIN_SUCCESS_SAMPLES`] total samples,
-/// and known-bad ranks below unknown — a fast p50 must not
+/// Stable latency ordering (wave 63 batch B TTFT classes):
+/// healthy candidates with measured TTFT evidence (at least
+/// [`LATENCY_ORDER_MIN_SUCCESS_SAMPLES`] TTFT samples and a
+/// p50) first by ascending TTFT p50, then healthy candidates
+/// with only total-latency evidence (enough success samples
+/// and a p50) by ascending total p50 — a thinking model's
+/// long total duration no longer penalises it once its
+/// first-token speed is measured, and a candidate without
+/// TTFT evidence keeps today's total-latency tiering behind
+/// the TTFT-measured ones — then every unmeasured candidate
+/// in its original relative order, then known-bad candidates
+/// by ascending total p50 (no p50 last). Equal figures keep
+/// declared order. Known-bad mirrors the assignment chat
+/// ranking: a success rate below 0.5 on at least
+/// [`LATENCY_ORDER_MIN_SUCCESS_SAMPLES`] total samples, and
+/// known-bad ranks below unknown — a fast TTFT/p50 must not
 /// promote a candidate that usually fails, and the demotion
 /// does not wait for latency evidence: a candidate failing
 /// most of the time has few success samples and maybe no p50
@@ -4956,6 +5022,7 @@ fn order_by_measured_latency(
     candidates: Vec<Candidate>,
     stats: impl Fn(&str) -> Option<vibe_router_core::MeasuredStats>,
 ) -> Vec<Candidate> {
+    let mut ttft_measured: Vec<(u64, Candidate)> = Vec::new();
     let mut measured: Vec<(u64, Candidate)> = Vec::new();
     let mut unmeasured: Vec<Candidate> = Vec::new();
     let mut unhealthy: Vec<(u64, Candidate)> = Vec::new();
@@ -4963,6 +5030,12 @@ fn order_by_measured_latency(
         match stats(&cand.model) {
             Some(s) if s.samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES && s.success_rate < 0.5 => {
                 unhealthy.push((s.latency_p50_ms.unwrap_or(u64::MAX), cand))
+            }
+            Some(s)
+                if s.ttft_samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES
+                    && s.ttft_p50_ms.is_some() =>
+            {
+                ttft_measured.push((s.ttft_p50_ms.unwrap_or(u64::MAX), cand))
             }
             Some(s) if s.success_samples >= LATENCY_ORDER_MIN_SUCCESS_SAMPLES => {
                 match s.latency_p50_ms {
@@ -4973,12 +5046,14 @@ fn order_by_measured_latency(
             _ => unmeasured.push(cand),
         }
     }
-    // `sort_by_key` is stable: equal latencies keep declared order.
+    // `sort_by_key` is stable: equal figures keep declared order.
+    ttft_measured.sort_by_key(|(p50, _)| *p50);
     measured.sort_by_key(|(p50, _)| *p50);
     unhealthy.sort_by_key(|(p50, _)| *p50);
-    measured
+    ttft_measured
         .into_iter()
         .map(|(_, cand)| cand)
+        .chain(measured.into_iter().map(|(_, cand)| cand))
         .chain(unmeasured)
         .chain(unhealthy.into_iter().map(|(_, cand)| cand))
         .collect()

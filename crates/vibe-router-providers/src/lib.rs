@@ -2286,6 +2286,10 @@ mod tests {
                 latency_p50_ms: Some(10),
                 samples: 50,
                 success_samples: 50,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
             },
         );
         stats.insert(
@@ -2295,6 +2299,10 @@ mod tests {
                 latency_p50_ms: Some(900),
                 samples: 50,
                 success_samples: 25,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
             },
         );
         r.refresh_measured_stats(stats);
@@ -3744,6 +3752,10 @@ mod tests {
                 latency_p50_ms: Some(50),
                 samples: 10,
                 success_samples: 10,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
             },
         )]
         .into();
@@ -3797,6 +3809,10 @@ mod tests {
                     latency_p50_ms: Some(50),
                     samples,
                     success_samples: samples,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
                 },
             )])
         };

@@ -6,6 +6,48 @@ such change is called out below.
 
 ## Unreleased
 
+- **Measured TTFT + decode throughput, throughput
+  sort/preference** (wave 63 batch B). Usage rows gain a
+  nullable `ttft_ms` (schema v8, additive migration):
+  time from the serving send's dispatch to its first
+  content-bearing streamed chunk (content/reasoning/tool
+  deltas count; role-only, keep-alive, and usage-only
+  chunks do not; a reasoning-only stream's first reasoning
+  delta is its TTFT). Non-streaming serves, cache hits,
+  and failed attempts book null, never zero or total
+  latency dressed as TTFT; a client disconnect after the
+  first token keeps its TTFT sample. Trailing-24h measured
+  aggregates gain `ttft_p50_ms`/`ttft_samples` and
+  `throughput_p50_tps_milli`/`throughput_samples`:
+  throughput samples come only from streamed serves with
+  reported (non-estimated) completion tokens, at least 16
+  tokens over a decode window (`latency_ms - ttft_ms`) of
+  at least 500 ms, completed serves only (a disconnect
+  with reported usage counts; estimated usage never
+  does). Rollups keep TTFT/throughput sum/count so
+  all-history means stay exact after folding. Combo
+  latency ordering and `auto/fast` order by TTFT p50 when
+  a candidate has at least 5 TTFT samples, falling back
+  to total-duration tiering behind TTFT-measured
+  candidates; known-bad demotion unchanged.
+  `provider.sort: "throughput"` and
+  `provider.preferred_min_throughput` (number or
+  `{"p50": n}` tokens/sec) are no longer loud 400s: they
+  judge measured decode p50 inside the existing
+  (demotion-tier, order-rank, list-rank) segments, at
+  least 5 throughput samples to move, unknown last/middle,
+  nobody excluded, affinity never defeating them, inert
+  on side endpoints; stated p75/p90/p99 throughput
+  cutoffs stay loud 400. The measured-stats feed now runs
+  always so the per-request throughput surfaces work
+  without anyone listing models. `/v1/models` entries and
+  the health measured block expose the four measured
+  fields (null for stated figures); usage rows/export
+  carry `ttft_ms`; costs JSON/human output carries TTFT/
+  throughput sample counts and means. Dashboard display
+  of the new figures is deferred; assignment chat ranking
+  still orders by total latency.
+
 - **Wave 62 numbers sync** (batch C). README/ARCHITECTURE
   and the introduction brief/demo synced; unauthenticated
   health probes (`/health/live`+`/healthz`,

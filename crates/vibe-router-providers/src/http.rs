@@ -48,7 +48,7 @@ use vibe_router_core::{
     anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
     ollama_body_usable, openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme,
     MultipartPart, Outcome, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
-    StreamEvent, TransportError, TransportErrorKind, UpstreamClient, UpstreamOperation,
+    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
     UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
@@ -1175,6 +1175,8 @@ impl HttpUpstream {
                 deadline: StreamDeadline::from_timeout(req.stream_total_timeout),
                 format,
                 model: req.model.clone(),
+                attempt_started: started,
+                ttft: req.ttft.clone(),
             },
             completion,
         ));
@@ -2293,6 +2295,37 @@ struct PumpParams {
     deadline: StreamDeadline,
     format: WireFormat,
     model: String,
+    /// Dispatch instant of this send (the same `started` the
+    /// first-chunk budget is charged from): TTFT is timed
+    /// from here, so key rotation and failover time before
+    /// the serving send never enter the figure.
+    attempt_started: Instant,
+    /// Measured-TTFT cell stamped at the first
+    /// content-bearing canonical chunk (wave 63 batch B).
+    ttft: TtftSignal,
+}
+
+/// Stamp measured TTFT when a canonical chunk first carries
+/// content: non-empty content/reasoning/refusal or a tool
+/// delta (core's usable-payload predicate — the same one the
+/// stream verdict uses). Role-only, keep-alive, usage-only,
+/// finish-only, error, and `[DONE]` chunks do not stamp; a
+/// reasoning-only stream stamps at its first reasoning
+/// delta. Checked only until stamped, so the parse cost is
+/// bounded by the envelope chunks before first content.
+fn stamp_ttft(ttft: &TtftSignal, attempt_started: Instant, chunk: &str) {
+    if ttft.is_stamped() || chunk.trim() == "[DONE]" {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) else {
+        return;
+    };
+    if value.get("error").is_some_and(|e| !e.is_null()) {
+        return;
+    }
+    if openai_body_usable(&value) {
+        ttft.stamp(attempt_started.elapsed());
+    }
 }
 
 async fn pump_stream(
@@ -2747,6 +2780,8 @@ async fn pump_stream_inner(
         deadline,
         format,
         model,
+        attempt_started,
+        ttft,
     } = params;
     let mut decoder = PumpDecoder::new(format);
     let mut converter = UpstreamStream::new(format, model);
@@ -2820,6 +2855,7 @@ async fn pump_stream_inner(
                 return PumpOutcome::Failed { timeout: false };
             }
             for chunk in converter.push(&data) {
+                stamp_ttft(&ttft, attempt_started, &chunk);
                 match forward(&tx, chunk, deadline).await {
                     Ok(()) => {}
                     Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
@@ -2887,6 +2923,7 @@ async fn pump_stream_inner(
             "upstream stream truncated: EOF without terminal marker"
         );
         for chunk in converter.finish() {
+            stamp_ttft(&ttft, attempt_started, &chunk);
             match forward(&tx, chunk, deadline).await {
                 Ok(()) => {}
                 Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
@@ -2907,6 +2944,7 @@ async fn pump_stream_inner(
     }
     if format == WireFormat::Anthropic && verdict.usable_chunks > 0 && !verdict.saw_error {
         for chunk in converter.finish() {
+            stamp_ttft(&ttft, attempt_started, &chunk);
             match forward(&tx, chunk, deadline).await {
                 Ok(()) => {}
                 Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
@@ -4185,6 +4223,49 @@ pub fn default_client() -> reqwest::Client {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ttft_stamps_only_on_first_content_bearing_chunk() {
+        // Wave 63 batch B: role-only, usage-only, finish-only,
+        // error, and [DONE] chunks never stamp; content,
+        // reasoning, and tool deltas do. First stamp wins.
+        let started = Instant::now();
+        let ttft = TtftSignal::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0}}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"error":{"message":"boom"}}"#,
+            "[DONE]",
+            "not json",
+        ] {
+            stamp_ttft(&ttft, started, chunk);
+            assert!(!ttft.is_stamped(), "must not stamp: {chunk}");
+        }
+        // Reasoning-only stream: first reasoning delta is TTFT.
+        stamp_ttft(
+            &ttft,
+            started,
+            r#"{"choices":[{"delta":{"reasoning_content":"thinking"}}]}"#,
+        );
+        assert!(ttft.is_stamped(), "reasoning delta stamps");
+        let first = ttft.get_ms();
+        stamp_ttft(
+            &ttft,
+            started,
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+        );
+        assert_eq!(ttft.get_ms(), first, "first stamp wins");
+
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"no"}}]}"#,
+        ] {
+            let signal = TtftSignal::new();
+            stamp_ttft(&signal, started, chunk);
+            assert!(signal.is_stamped(), "must stamp: {chunk}");
+        }
+    }
     use super::*;
 
     #[test]

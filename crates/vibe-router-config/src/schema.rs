@@ -1883,12 +1883,18 @@ pub struct ServerConfig {
     /// would silently spend past a cheaper tier. Capability
     /// demotion and the daily-budget gate still apply to them.
     ///
-    /// Feed: while this or `auto_combos` is enabled, the server
-    /// refreshes the measured aggregates into the registry every
-    /// 60s in the background (and on `GET /v1/models` /
-    /// `GET /v1/assignment` reads), so ordering works without
-    /// anyone listing models. Stats not refreshed for over 2h are
-    /// treated as absent and declared order stands.
+    /// Ordering is by measured TTFT p50 when a candidate has
+    /// at least 5 TTFT samples (wave 63 batch B), falling back
+    /// to total-duration p50 tiering behind TTFT-measured
+    /// candidates; known-bad demotion unchanged.
+    ///
+    /// Feed: the server refreshes the measured aggregates into
+    /// the registry every 60s in the background (and on
+    /// `GET /v1/models` / `GET /v1/assignment` reads), so
+    /// ordering and the per-request measured-throughput
+    /// surfaces work without anyone listing models. Stats not
+    /// refreshed for over 2h are treated as absent and
+    /// declared order stands.
     #[serde(default)]
     pub combo_latency_ordering: bool,
     /// Deadline for collecting one request body on the inference

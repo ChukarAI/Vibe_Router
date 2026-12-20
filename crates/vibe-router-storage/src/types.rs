@@ -370,6 +370,80 @@ pub struct UsageRecord {
     /// payloads read `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Measured time to first content-bearing streamed chunk
+    /// (wave 63 batch B), milliseconds from the serving
+    /// attempt's dispatch. `None` = unknown: non-streaming
+    /// serves, cache hits, side operations, failed attempts,
+    /// and rows written before schema v8 — never zero and
+    /// never total latency dressed as TTFT. A reasoning-only
+    /// stream stamps at its first reasoning delta; a client
+    /// disconnect after the first token keeps the sample.
+    /// Additive: old payloads read `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+}
+
+/// Decode-window floor for a throughput sample: below
+/// 500 ms the window is mostly chunk-boundary noise, so the
+/// row contributes no sample (not a zero, not a guess).
+pub const THROUGHPUT_MIN_DECODE_MS: u64 = 500;
+/// Completion-token floor for a throughput sample: below
+/// 16 reported tokens the rate is anecdote.
+pub const THROUGHPUT_MIN_COMPLETION_TOKENS: u32 = 16;
+/// Reported completion ceiling for a throughput sample: a
+/// larger count is a corrupt/hostile usage report, and
+/// excluding it keeps the sample arithmetic (and its SQL
+/// mirror) far from overflow.
+pub const THROUGHPUT_MAX_COMPLETION_TOKENS: u32 = 1_000_000_000;
+
+impl UsageRecord {
+    /// Whether this row carries a TTFT sample: streamed, not
+    /// cached, with a stamped figure no larger than the
+    /// row's total latency (a larger value is corrupt — the
+    /// first token cannot arrive after the row ended).
+    pub fn ttft_sample_ms(&self) -> Option<u64> {
+        if !self.streamed || self.cached {
+            return None;
+        }
+        self.ttft_ms
+            .filter(|ttft| *ttft <= self.latency.as_millis() as u64)
+    }
+
+    /// This row's measured decode throughput sample in
+    /// milli-tokens per second, when it qualifies: streamed,
+    /// not cached, *reported* (non-estimated) completion
+    /// tokens within the floors above, a TTFT sample, a
+    /// decode window (`latency - ttft`) of at least
+    /// [`THROUGHPUT_MIN_DECODE_MS`], and a completed serve —
+    /// 2xx, or a client disconnect (499 /
+    /// `client_disconnected`) after reported usage arrived
+    /// (the usage chunk is terminal-shaped, so its decode
+    /// window is real; an estimated disconnect row never
+    /// qualifies). `None` = no sample, never zero.
+    pub fn throughput_sample_tps_milli(&self) -> Option<u64> {
+        if self.usage_estimated
+            || !(THROUGHPUT_MIN_COMPLETION_TOKENS..=THROUGHPUT_MAX_COMPLETION_TOKENS)
+                .contains(&self.completion_tokens)
+        {
+            return None;
+        }
+        let completed = (200..300).contains(&self.status)
+            || (self.status == 499 && self.error_code.as_deref() == Some("client_disconnected"));
+        if !completed {
+            return None;
+        }
+        let ttft = self.ttft_sample_ms()?;
+        let decode_ms = (self.latency.as_millis() as u64).checked_sub(ttft)?;
+        if decode_ms < THROUGHPUT_MIN_DECODE_MS {
+            return None;
+        }
+        // tokens / (decode_ms / 1000) x 1000 milli = tokens
+        // x 1_000_000 / decode_ms, exact integer division.
+        Some(
+            (u128::from(self.completion_tokens) * 1_000_000 / u128::from(decode_ms))
+                .min(u128::from(u64::MAX)) as u64,
+        )
+    }
 }
 
 /// True when `value` is a well-formed server request id:
@@ -531,6 +605,7 @@ impl Default for UsageRecord {
             transcription_millis: None,
             search_units_micro: None,
             request_id: None,
+            ttft_ms: None,
         }
     }
 }
@@ -587,6 +662,25 @@ pub struct UsageMetricsSummary {
     pub p50_latency_ms: u64,
     pub p95_latency_ms: u64,
     pub p99_latency_ms: u64,
+    /// Rows carrying a measured TTFT sample (wave 63 batch
+    /// B), raw plus rollup. `#[serde(default)]` keeps older
+    /// summaries readable as zero samples.
+    #[serde(default)]
+    pub ttft_samples: u64,
+    /// Mean measured TTFT across `ttft_samples`, exact after
+    /// retention folding (rollup sum/count). `None` when no
+    /// sample exists — unknown, never zero.
+    #[serde(default)]
+    pub avg_ttft_ms: Option<u64>,
+    /// Rows carrying a qualifying measured decode-throughput
+    /// sample, raw plus rollup.
+    #[serde(default)]
+    pub throughput_samples: u64,
+    /// Mean measured decode throughput in milli-tokens/sec
+    /// across `throughput_samples`, exact after folding.
+    /// `None` when no sample exists.
+    #[serde(default)]
+    pub avg_throughput_tps_milli: Option<u64>,
 }
 
 impl UsageMetricsSummary {
@@ -620,6 +714,29 @@ pub struct ModelUsageAggregate {
     /// (as zero successes: no latency evidence, never invented).
     #[serde(default)]
     pub success_samples: u64,
+    /// Median measured TTFT (wave 63 batch B) over the
+    /// window's TTFT samples, nearest-rank exact while the
+    /// window fits the exact-sample cap, histogram bucket
+    /// bound beyond it (the latency discipline). `None` =
+    /// no TTFT sample in the window, never zero.
+    /// `#[serde(default)]` keeps older aggregates readable.
+    #[serde(default)]
+    pub ttft_p50_ms: Option<u64>,
+    /// TTFT samples behind `ttft_p50_ms` (disconnects after
+    /// the first token included; see
+    /// [`UsageRecord::ttft_sample_ms`]).
+    #[serde(default)]
+    pub ttft_samples: u64,
+    /// Median measured decode throughput in milli-tokens/sec
+    /// over qualifying samples (see
+    /// [`UsageRecord::throughput_sample_tps_milli`]), same
+    /// exact/histogram discipline. `None` = no qualifying
+    /// sample, never zero.
+    #[serde(default)]
+    pub throughput_p50_tps_milli: Option<u64>,
+    /// Qualifying throughput samples behind the p50.
+    #[serde(default)]
+    pub throughput_samples: u64,
 }
 
 /// Cost for one dimension of a breakdown.

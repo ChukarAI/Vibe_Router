@@ -63,8 +63,9 @@ pub use provider::{
 };
 pub use provider_event::{ProviderEvent, ProviderEventKind, ProviderEventSink};
 pub use provider_preference::{
-    apply_preferred_max_latency, sort_candidates, ProviderDataCollection, ProviderPreference,
-    ProviderSort, ProviderSortBy, ProviderSortPartition,
+    apply_preferred_max_latency, apply_preferred_min_throughput, sort_candidates,
+    ProviderDataCollection, ProviderPreference, ProviderSort, ProviderSortBy,
+    ProviderSortPartition,
 };
 pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
 pub use runtime::{
@@ -73,6 +74,6 @@ pub use runtime::{
 };
 pub use upstream::{
     BinaryResponse, ContactSignal, FinishLockedChoice, MultipartPart, StreamEvent, TransportError,
-    TransportErrorKind, UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse,
-    Usage,
+    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
+    UpstreamResponse, Usage,
 };

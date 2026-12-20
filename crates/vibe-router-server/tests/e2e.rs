@@ -434,6 +434,16 @@ async fn models_stated_latency_advertised_until_measured_wins_e2e() {
         entry["success_samples"].is_null(),
         "never derived from a stated rate: {entry}"
     );
+    // Measured TTFT/throughput are measured-only (wave 63
+    // batch B): stated figures never fill them.
+    for field in [
+        "ttft_p50_ms",
+        "ttft_samples",
+        "throughput_p50_tps_milli",
+        "throughput_samples",
+    ] {
+        assert!(entry[field].is_null(), "{field} null for stated: {entry}");
+    }
 
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
@@ -461,6 +471,12 @@ async fn models_stated_latency_advertised_until_measured_wins_e2e() {
     assert_eq!(entry["samples"], 1, "measured block wins");
     assert_eq!(entry["success_rate"], 1.0);
     assert_eq!(entry["success_samples"], 1);
+    // One non-streaming sample: no TTFT/throughput evidence,
+    // counts are honest zeros, p50s null.
+    assert!(entry["ttft_p50_ms"].is_null(), "{entry}");
+    assert_eq!(entry["ttft_samples"], 0);
+    assert!(entry["throughput_p50_tps_milli"].is_null(), "{entry}");
+    assert_eq!(entry["throughput_samples"], 0);
     assert!(entry["latency_p50_ms"].is_number(), "{entry}");
     assert_ne!(entry["latency_p50_ms"], 450, "not the stated figure");
 }
@@ -537,6 +553,88 @@ async fn streaming_relay_produces_well_formed_sse() {
     assert_eq!(frames.last().unwrap(), &"[DONE]");
     // The model echo: chunks carry the client's requested string.
     assert!(frames[0].contains("\"model\":\"good/m\""), "{body}");
+}
+
+#[tokio::test]
+async fn measured_ttft_booked_on_stream_null_elsewhere_e2e() {
+    // Wave 63 batch B: a role-only first chunk does not
+    // stamp TTFT; the content chunk 50ms later does. The
+    // usage row carries ttft_ms; non-streaming and cache-hit
+    // rows carry null, never zero/total dressed as TTFT.
+    let chunks = vec![
+        r#"data: {"id":"s1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#
+            .to_string() + "\n\n",
+        r#"data: {"id":"s1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#
+            .to_string() + "\n\n",
+        r#"data: {"id":"s1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#
+            .to_string() + "\n\n",
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let mock = MockUpstream::sse_trickle(chunks, Duration::from_millis(50)).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(5).unwrap();
+    let streamed = rows
+        .iter()
+        .find(|r| r.record.streamed)
+        .expect("streamed row booked");
+    let ttft = streamed.record.ttft_ms.expect("ttft stamped");
+    assert!(
+        ttft >= 40,
+        "role-only chunk must not stamp; content at ~50ms, got {ttft}"
+    );
+    // /api/usage/recent exposes ttft_ms beside latency_ms.
+    let recent: serde_json::Value = c
+        .get(format!("{base}/api/usage/recent?limit=5"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(recent[0]["ttft_ms"].is_number(), "{recent}");
+
+    // Non-streaming: null.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "cache me"}],
+        "temperature": 0.0
+    });
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await.unwrap();
+    }
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(5).unwrap();
+    assert_eq!(rows.len(), 2, "miss + hit rows");
+    assert!(
+        rows.iter().all(|r| r.record.ttft_ms.is_none()),
+        "non-streaming and cache-hit ttft stay null: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.record.cached),
+        "second row is the hit"
+    );
 }
 
 #[tokio::test]
@@ -15410,11 +15508,14 @@ async fn provider_preference_only_order_ignore_and_loud_errors_e2e() {
     assert_eq!(v["choices"][0]["message"]["content"], "from-good");
     assert_eq!(bad.request_count(), bad_before, "unknown price sorts last");
 
-    // sort:throughput: loud 400 (no stated throughput data to
-    // sort by), never a fabricated sort or silent drop.
+    // sort:throughput (wave 63 batch B): measured decode
+    // throughput descending; neither candidate has measured
+    // throughput samples here, so both are unknown-tier and
+    // chain order stands (bad head serves), never a
+    // fabricated figure.
     let (status, v) = ask(serde_json::json!({"sort": "throughput"})).await;
-    assert_eq!(status, 400, "{v}");
-    assert!(v.to_string().contains("throughput"), "{v}");
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
 
     // preferred_max_latency (wave 61): soft stated-p50
     // ceiling; neither candidate states latency here, so
@@ -15423,12 +15524,20 @@ async fn provider_preference_only_order_ignore_and_loud_errors_e2e() {
     let (status, v) = ask(serde_json::json!({"preferred_max_latency": 0.5})).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
-    // Stated p90 cutoff / throughput threshold: loud 400s
-    // naming the missing stated data.
+    // Stated p90 latency cutoff: loud 400 naming the missing
+    // stated data.
     let (status, v) = ask(serde_json::json!({"preferred_max_latency": {"p90": 3}})).await;
     assert_eq!(status, 400, "{v}");
     assert!(v.to_string().contains("preferred_max_latency"), "{v}");
+    // preferred_min_throughput (wave 63 batch B): soft
+    // measured-decode floor; no measured samples here, so
+    // both unknown-tier and chain order stands. Stated
+    // p75/p90/p99 throughput cutoffs stay loud 400 (no
+    // stated throughput data exists).
     let (status, v) = ask(serde_json::json!({"preferred_min_throughput": 100})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+    let (status, v) = ask(serde_json::json!({"preferred_min_throughput": {"p75": 100}})).await;
     assert_eq!(status, 400, "{v}");
     assert!(v.to_string().contains("preferred_min_throughput"), "{v}");
     // Unset spellings pass.
@@ -15924,15 +16033,24 @@ async fn count_tokens_honours_provider_preference_e2e() {
     assert_eq!(openai.request_count(), 0, "excluded provider untouched");
     assert_eq!(anthropic.request_count(), 1);
 
-    // Unknown only slug and sort:throughput: loud 400s in the
-    // Anthropic envelope, no silent estimate.
+    // Unknown only slug: loud 400 in the Anthropic envelope,
+    // no silent estimate.
     let (status, _, v) = count(serde_json::json!({"only": ["nope"]})).await;
     assert_eq!(status, 400, "{v}");
     assert!(v.to_string().contains("nope"), "{v}");
-    let (status, _, v) = count(serde_json::json!({"sort": "throughput"})).await;
-    assert_eq!(status, 400, "{v}");
-    assert!(v.to_string().contains("throughput"), "{v}");
     assert_eq!(anthropic.request_count(), 1, "no count sent on error");
+    // sort:throughput (wave 63 batch B) binds count head
+    // selection like the latency ceiling; no measured
+    // throughput samples here, so chain order stands and
+    // the head (bad, OpenAI dialect) estimates locally.
+    let (status, native, v) = count(serde_json::json!({"sort": "throughput"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(native.as_deref(), Some("estimate"), "{v}");
+    assert_eq!(
+        anthropic.request_count(),
+        1,
+        "sort did not invent throughput"
+    );
 
     // sort:price is honoured on count selection too: good
     // states a price in this config? No — both unknown, so
@@ -18152,8 +18270,8 @@ async fn request_id_lookup_filter_and_export_round_trip_e2e() {
         .unwrap();
     let header = text.lines().next().unwrap();
     assert!(
-        header.ends_with(",request_id"),
-        "csv appends request_id column: {header}"
+        header.ends_with(",request_id,ttft_ms"),
+        "csv appends request_id then ttft_ms columns: {header}"
     );
     for id in &ids {
         assert!(text.contains(id), "csv export carries {id}: {text}");

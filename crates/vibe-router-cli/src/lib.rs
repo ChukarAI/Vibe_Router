@@ -1427,16 +1427,15 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         }
 
         // Measured-stats feed: refresh trailing-window aggregates
-        // into the registry every 60s so combo latency ordering
-        // and auto-combo member ordering work without anyone
+        // into the registry every 60s so combo latency ordering,
+        // auto-combo member ordering, and the per-request
+        // measured-throughput surfaces work without anyone
         // listing /v1/models or reading /v1/assignment (the reads
-        // also feed, opportunistically). The refresh itself is a
-        // no-op unless combo_latency_ordering or auto_combos is
-        // enabled — checked per tick, so a config reload toggling
-        // either switch takes effect without a restart — and a
-        // storage error is non-fatal (previous stats stand until
-        // they expire at 2h). First tick is immediate: ordering
-        // should not wait a minute after startup for its feed.
+        // also feed, opportunistically). Always on since wave 63
+        // batch B; a storage error is non-fatal (previous stats
+        // stand until they expire at 2h). First tick is
+        // immediate: ordering should not wait a minute after
+        // startup for its feed.
         {
             let stats_state = state.clone();
             background_tasks.push(tokio::spawn(async move {
@@ -3666,6 +3665,12 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
                 "p50_latency_ms": metrics.p50_latency_ms,
                 "p95_latency_ms": metrics.p95_latency_ms,
                 "p99_latency_ms": metrics.p99_latency_ms,
+                // Measured TTFT/decode throughput (wave 63
+                // batch B): null means no qualifying sample.
+                "ttft_samples": metrics.ttft_samples,
+                "avg_ttft_ms": metrics.avg_ttft_ms,
+                "throughput_samples": metrics.throughput_samples,
+                "avg_throughput_tps_milli": metrics.avg_throughput_tps_milli,
                 "estimated_rows": metrics.estimated_rows,
             },
             "by_provider": breakdown.by_provider,
@@ -3702,6 +3707,21 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
         metrics.p95_latency_ms,
         metrics.p99_latency_ms
     ));
+    if let (Some(ttft), Some(tps_milli)) = (metrics.avg_ttft_ms, metrics.avg_throughput_tps_milli) {
+        out.push_str(&format!(
+            "TTFT:       avg {}ms ({} samples) | decode avg {}.{:03} tok/s ({} samples)\n",
+            ttft,
+            metrics.ttft_samples,
+            tps_milli / 1000,
+            tps_milli % 1000,
+            metrics.throughput_samples
+        ));
+    } else if let Some(ttft) = metrics.avg_ttft_ms {
+        out.push_str(&format!(
+            "TTFT:       avg {}ms ({} samples)\n",
+            ttft, metrics.ttft_samples
+        ));
+    }
     if breakdown.unpriced_rows > 0 {
         out.push_str(&format!(
             "Unpriced:   {} requests served without declared pricing rate\n",

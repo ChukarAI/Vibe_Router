@@ -554,7 +554,7 @@ fn generate_auto_models(
         ),
         (
             AUTO_MODELS[2],
-            "every declared model, lowest measured/stated latency first, known-unreliable last",
+            "every declared model, lowest measured TTFT/total/stated latency first, known-unreliable last",
             fast_order,
         ),
         (
@@ -637,6 +637,19 @@ fn measured_p50(member: &AutoMember, measured: &HashMap<String, MeasuredStats>) 
         .get(&member.qualified)
         .filter(|s| s.success_samples >= MIN_SAMPLES)
         .and_then(|s| s.latency_p50_ms)
+}
+
+/// Measured TTFT p50 as ordering evidence (wave 63 batch
+/// B): at least [`MIN_SAMPLES`] TTFT samples, mirroring the
+/// driver's combo latency ordering.
+fn measured_ttft_p50(
+    member: &AutoMember,
+    measured: &HashMap<String, MeasuredStats>,
+) -> Option<u64> {
+    measured
+        .get(&member.qualified)
+        .filter(|s| s.ttft_samples >= MIN_SAMPLES)
+        .and_then(|s| s.ttft_p50_ms)
 }
 
 /// Stated p50 as ordering evidence: a stated sample count below
@@ -751,8 +764,11 @@ fn coding_order(
 /// The `auto/fast` ordering: known-bad last (measured success
 /// below 0.5 on ≥5 total samples — a fast p50 must not promote a
 /// candidate that usually fails); then latency class (measured
-/// p50 ascending, stated-only p50 ascending, unknown latency);
-/// then tier standard → weak → strong, unknown last; qualified id.
+/// TTFT p50 ascending, measured total p50 ascending,
+/// stated-only p50 ascending, unknown latency — wave 63
+/// batch B, so a thinking model's long total duration stops
+/// penalising it once first-token speed is measured); then
+/// tier standard → weak → strong, unknown last; qualified id.
 fn fast_order(
     a: &AutoMember,
     b: &AutoMember,
@@ -761,17 +777,21 @@ fn fast_order(
     fn known_bad(member: &AutoMember, measured: &HashMap<String, MeasuredStats>) -> u8 {
         u8::from(measured_success_rate(member, measured).is_some_and(|rate| rate < 0.5))
     }
-    /// (latency class, p50): measured evidence outranks stated,
-    /// stated outranks unknown, whatever the figures say — a
-    /// stated 100 ms is a claim, a measured 900 ms is a fact
-    /// about this deployment.
+    /// (latency class, p50): measured TTFT evidence first,
+    /// then measured total latency, then stated, then
+    /// unknown, whatever the figures say — a stated 100 ms
+    /// is a claim, a measured 900 ms is a fact about this
+    /// deployment, and a measured first token is the speed
+    /// a streaming client actually feels.
     fn latency(member: &AutoMember, measured: &HashMap<String, MeasuredStats>) -> (u8, u64) {
-        if let Some(p50) = measured_p50(member, measured) {
+        if let Some(p50) = measured_ttft_p50(member, measured) {
             (0, p50)
-        } else if let Some(p50) = stated_p50(member) {
+        } else if let Some(p50) = measured_p50(member, measured) {
             (1, p50)
+        } else if let Some(p50) = stated_p50(member) {
+            (2, p50)
         } else {
-            (2, u64::MAX)
+            (3, u64::MAX)
         }
     }
     fn fast_tier_rank(tier: Option<QualityTier>) -> u8 {
@@ -989,6 +1009,10 @@ mod tests {
             latency_p50_ms: p50,
             samples,
             success_samples: success,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
         }
     }
 
@@ -1190,6 +1214,10 @@ mod tests {
                     latency_p50_ms: Some(100),
                     samples: 10,
                     success_samples: 10,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
                 },
             ),
             (
@@ -1199,6 +1227,10 @@ mod tests {
                     latency_p50_ms: Some(900),
                     samples: 10,
                     success_samples: 10,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
                 },
             ),
             (
@@ -1208,6 +1240,10 @@ mod tests {
                     latency_p50_ms: Some(50),
                     samples: 10,
                     success_samples: 10,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
                 },
             ),
         ]
@@ -1248,6 +1284,10 @@ mod tests {
                     latency_p50_ms: Some(10),
                     samples: 1,
                     success_samples: 1,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
                 },
             ),
             (
@@ -1257,6 +1297,10 @@ mod tests {
                     latency_p50_ms: Some(500),
                     samples: 10,
                     success_samples: 9,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
                 },
             ),
             (
@@ -1266,6 +1310,10 @@ mod tests {
                     latency_p50_ms: Some(10),
                     samples: 10,
                     success_samples: 1,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
                 },
             ),
         ]
@@ -1370,6 +1418,47 @@ mod tests {
                 "b/m", // tools unknown (after known-capable)
                 "a/m", // known-incapable last despite strong/990 (demoted, not dropped)
             ]
+        );
+    }
+
+    #[test]
+    fn auto_fast_ttft_class_beats_measured_total() {
+        // Wave 63 batch B: b thinks long (total p50 5000) but
+        // TTFT p50 50 on 5 samples orders ahead of a's proven
+        // total p50 100. c's TTFT 10 on 4 samples is below
+        // the floor: total class. d known-bad with fast TTFT
+        // stays last.
+        let members = vec![
+            member("a", "m"),
+            member("b", "m"),
+            member("c", "m"),
+            member("d", "m"),
+        ];
+        let ttft = |total: u64, ttft: u64, ttft_samples: u64| MeasuredStats {
+            ttft_p50_ms: Some(ttft),
+            ttft_samples,
+            ..stats(1.0, Some(total), 10, 10)
+        };
+        let measured: HashMap<String, MeasuredStats> = [
+            ("a/m".into(), stats(1.0, Some(100), 10, 10)),
+            ("b/m".into(), ttft(5000, 50, 5)),
+            ("c/m".into(), ttft(60, 10, 4)),
+            (
+                "d/m".into(),
+                MeasuredStats {
+                    success_rate: 0.2,
+                    samples: 10,
+                    success_samples: 2,
+                    ..ttft(5000, 10, 8)
+                },
+            ),
+        ]
+        .into();
+        let (combos, _) = gen(&members, &HashSet::new(), &measured);
+        assert_eq!(
+            combo(&combos, "auto/fast").models,
+            vec!["b/m", "c/m", "a/m", "d/m"],
+            "TTFT class, then total class by p50, known-bad last"
         );
     }
 

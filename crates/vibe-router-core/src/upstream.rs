@@ -72,6 +72,61 @@ impl ContactSignal {
     }
 }
 
+/// Shared measured-TTFT cell for one attempt (wave 63 batch
+/// B). The driver mints a fresh signal per send (failover and
+/// same-candidate retries each get their own, so a serving
+/// attempt's figure never includes time spent on candidates
+/// before it); the transport stamps it once, when the first
+/// content-bearing streamed chunk arrives, with the elapsed
+/// time from that send's dispatch. The server reads it when
+/// booking the usage row. Unstamped = unknown (non-streaming
+/// serve, cache hit, no content ever arrived) — never zero,
+/// never total latency. First stamp wins; clones share the
+/// cell.
+#[derive(Debug, Clone)]
+pub struct TtftSignal {
+    /// Elapsed milliseconds, `u64::MAX` = unstamped.
+    millis: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for TtftSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TtftSignal {
+    pub fn new() -> Self {
+        Self {
+            millis: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        }
+    }
+
+    /// Record the first content-bearing chunk's arrival.
+    /// Later calls are ignored: TTFT is the first token.
+    pub fn stamp(&self, elapsed: Duration) {
+        let ms = u64::try_from(elapsed.as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .min(u64::MAX - 1);
+        let _ = self
+            .millis
+            .compare_exchange(u64::MAX, ms, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// Whether a content-bearing chunk has been stamped.
+    pub fn is_stamped(&self) -> bool {
+        self.millis.load(Ordering::SeqCst) != u64::MAX
+    }
+
+    /// The measured TTFT in milliseconds, when stamped.
+    pub fn get_ms(&self) -> Option<u64> {
+        match self.millis.load(Ordering::SeqCst) {
+            u64::MAX => None,
+            ms => Some(ms),
+        }
+    }
+}
+
 /// Which OpenAI-compatible surface one attempt serves. `Chat` is
 /// the canonical completion path (all wire formats, translation,
 /// streaming). Every other variant is a *side endpoint*: it is
@@ -312,6 +367,13 @@ pub struct UpstreamRequest {
     /// fresh one per `execute` and consults it when deciding
     /// whether a cancelled/refused attempt may refund its slot.
     pub contact: ContactSignal,
+    /// Measured-TTFT cell for this send (see [`TtftSignal`]):
+    /// the transport stamps it at the first content-bearing
+    /// streamed chunk, timed from this send's dispatch (key
+    /// rotation re-times from the serving key's dispatch).
+    /// The driver creates a fresh one per `execute` and hands
+    /// the clone to the server on the routed outcome.
+    pub ttft: TtftSignal,
 }
 
 /// Token accounting extracted from a completed response.
@@ -561,7 +623,8 @@ pub trait UpstreamClient: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::ContactSignal;
+    use super::{ContactSignal, TtftSignal};
+    use std::time::Duration;
 
     #[test]
     fn child_mark_marks_parent_but_not_siblings() {
@@ -579,5 +642,16 @@ mod tests {
             !second.is_contacted(),
             "a sibling send that never dispatched stays refundable"
         );
+    }
+
+    #[test]
+    fn ttft_signal_first_stamp_wins_and_unstamped_is_unknown() {
+        let signal = TtftSignal::new();
+        assert_eq!(signal.get_ms(), None, "unstamped is unknown, never zero");
+        let clone = signal.clone();
+        clone.stamp(Duration::from_millis(250));
+        signal.stamp(Duration::from_millis(900));
+        assert_eq!(signal.get_ms(), Some(250), "first content chunk wins");
+        assert!(signal.is_stamped());
     }
 }

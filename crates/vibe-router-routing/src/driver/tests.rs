@@ -328,6 +328,10 @@ impl UpstreamClient for ScriptedUpstream {
                 }
             }
             Script::Stream => {
+                // Mirror the real transport's TTFT stamp at
+                // the first content-bearing chunk (wave 63
+                // batch B): a fixed 10ms first-token time.
+                req.ttft.stamp(Duration::from_millis(10));
                 let (_tx, events) = tokio::sync::mpsc::channel(1);
                 UpstreamResponse::Stream {
                     status: 200,
@@ -1332,6 +1336,26 @@ fn measured(p50: u64, samples: u64) -> MeasuredStats {
         latency_p50_ms: Some(p50),
         samples,
         success_samples: samples,
+        ttft_p50_ms: None,
+        ttft_samples: 0,
+        throughput_p50_tps_milli: None,
+        throughput_samples: 0,
+    }
+}
+
+fn measured_ttft(total_p50: u64, ttft_p50: u64, ttft_samples: u64) -> MeasuredStats {
+    MeasuredStats {
+        ttft_p50_ms: Some(ttft_p50),
+        ttft_samples,
+        ..measured(total_p50, 10)
+    }
+}
+
+fn measured_tps(tps_milli: u64, samples: u64) -> MeasuredStats {
+    MeasuredStats {
+        throughput_p50_tps_milli: Some(tps_milli),
+        throughput_samples: samples,
+        ..measured(1000, 10)
     }
 }
 
@@ -1455,6 +1479,10 @@ async fn latency_ordering_counts_success_samples_not_total_samples() {
             latency_p50_ms: Some(10),
             samples: 5,
             success_samples: 1,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
         },
     );
     let r = latency_router(&["a/x", "b/y"], stats, true);
@@ -2461,6 +2489,10 @@ async fn latency_ordering_demotes_known_unhealthy_candidates() {
             latency_p50_ms: Some(10),
             samples: 20,
             success_samples: 8,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
         },
     );
     stats.insert("b/y".to_string(), measured(900, 10));
@@ -2484,6 +2516,10 @@ async fn latency_ordering_demotes_known_unhealthy_candidates() {
             latency_p50_ms: Some(10),
             samples: 10,
             success_samples: 5,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
         },
     );
     stats.insert("b/y".to_string(), measured(900, 10));
@@ -3044,12 +3080,20 @@ async fn latency_ordering_demotes_known_bad_without_latency_evidence() {
             latency_p50_ms: None,
             samples: 10,
             success_samples: 2,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
         },
         MeasuredStats {
             success_rate: 0.4,
             latency_p50_ms: Some(10),
             samples: 10,
             success_samples: 4,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
         },
     ] {
         let mut stats = HashMap::new();
@@ -6866,6 +6910,299 @@ async fn preferred_max_latency_binds_count_tokens_head() {
         }
         other => panic!("expected counted, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn latency_ordering_ttft_class_beats_total_latency_fallback() {
+    // Wave 63 batch B: b/y thinks long (total p50 5000) but
+    // first token is fast (TTFT p50 50 on 5 samples); a/x has
+    // only total evidence (100). TTFT class orders first.
+    // c/z TTFT is faster still but on 4 samples: below the
+    // evidence floor it falls back to its total tier behind
+    // the TTFT-measured candidate.
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(100, 10));
+    stats.insert("b/y".to_string(), measured_ttft(5000, 50, 5));
+    stats.insert("c/z".to_string(), measured_ttft(60, 10, 4));
+    let r = latency_router(&["a/x", "b/y", "c/z"], stats, true);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b", "TTFT-measured first");
+
+    // Known-bad demotion unchanged: a fast TTFT must not
+    // promote a candidate that usually fails.
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured(900, 10));
+    stats.insert(
+        "b/y".to_string(),
+        MeasuredStats {
+            success_rate: 0.2,
+            samples: 10,
+            success_samples: 2,
+            ..measured_ttft(5000, 10, 8)
+        },
+    );
+    let r = latency_router(&["a/x", "b/y"], stats, true);
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a", "known-bad stays demoted");
+}
+
+#[tokio::test]
+async fn sort_throughput_measured_descending_unknown_last_segment_respect() {
+    // Wave 63 batch B: sort:"throughput" judges measured
+    // decode p50 descending; unknown/below-floor last in
+    // chain order. Failovers prove the full order.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "slow/a".to_string(),
+            "unknown/b".to_string(),
+            "fast/c".to_string(),
+            "thin/d".to_string(),
+        ],
+    );
+    let mut stats = HashMap::new();
+    stats.insert("slow/a".to_string(), measured_tps(10_000, 5));
+    stats.insert("fast/c".to_string(), measured_tps(50_000, 5));
+    // 100 tps on 4 samples is anecdote: unknown class.
+    stats.insert("thin/d".to_string(), measured_tps(100_000, 4));
+    let registry = Arc::new(MapRegistry::new(chains).with_measured(stats));
+    let mut scripts = HashMap::new();
+    for m in ["c", "a", "b"] {
+        scripts.insert(m.to_string(), vec![Script::Json(503, err_body("down"))]);
+    }
+    scripts.insert("d".to_string(), vec![Script::Json(200, ok_body("d"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "throughput"})));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "thin/d");
+    let tried: Vec<String> = upstream
+        .seen_bodies
+        .lock()
+        .iter()
+        .filter_map(|b| b["model"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        tried,
+        ["c", "a", "b", "d"],
+        "fast, slow, unknown chain order"
+    );
+
+    // Explicit order is a segment boundary the sort must not
+    // defeat: ordered slow a serves before unlisted fast c.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "c/z".to_string()],
+    );
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured_tps(10_000, 5));
+    stats.insert("c/z".to_string(), measured_tps(50_000, 5));
+    let registry = Arc::new(MapRegistry::new(chains).with_measured(stats));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "z"]))),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"order": ["a"], "sort": "throughput"}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "a/x", "order beats throughput sort");
+}
+
+#[tokio::test]
+async fn preferred_min_throughput_tiers_and_never_excludes() {
+    // Wave 63 batch B: chain miss -> unknown -> meet under a
+    // 20 tps floor tries meet, unknown, miss; nobody is
+    // excluded. Explicit order stays a segment boundary.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "miss/a".to_string(),
+            "unknown/b".to_string(),
+            "meet/c".to_string(),
+        ],
+    );
+    let mut stats = HashMap::new();
+    stats.insert("miss/a".to_string(), measured_tps(10_000, 5));
+    stats.insert("meet/c".to_string(), measured_tps(50_000, 5));
+    let registry = Arc::new(MapRegistry::new(chains).with_measured(stats));
+    let mut scripts = HashMap::new();
+    for m in ["c", "b"] {
+        scripts.insert(m.to_string(), vec![Script::Json(503, err_body("down"))]);
+    }
+    scripts.insert("a".to_string(), vec![Script::Json(200, ok_body("a"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"preferred_min_throughput": {"p50": 20}}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "miss/a", "miss still serves");
+    let tried: Vec<String> = upstream
+        .seen_bodies
+        .lock()
+        .iter()
+        .filter_map(|b| b["model"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(tried, ["c", "b", "a"], "meet, unknown, miss");
+
+    // Order boundary: ordered miss a serves before meet c.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "c/z".to_string()],
+    );
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured_tps(10_000, 5));
+    stats.insert("c/z".to_string(), measured_tps(50_000, 5));
+    let registry = Arc::new(MapRegistry::new(chains).with_measured(stats));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "z"]))),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"order": ["a"], "preferred_min_throughput": 20}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "a/x", "order beats floor");
+}
+
+#[tokio::test]
+async fn throughput_sort_inert_on_side_endpoints() {
+    use vibe_router_core::Capability;
+    // Side endpoints carry no TTFT/decode samples: the
+    // throughput sort must not judge an embeddings chain by
+    // chat decode speed. Chain order stands.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured_tps(10_000, 5));
+    stats.insert("b/y".to_string(), measured_tps(50_000, 5));
+    let mut capabilities = HashMap::new();
+    capabilities.insert("a/x".to_string(), vec![Capability::Embeddings]);
+    capabilities.insert("b/y".to_string(), vec![Capability::Embeddings]);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_measured(stats)
+            .with_capabilities(capabilities),
+    );
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        quick_policy(),
+    );
+    let mut body = serde_json::json!({"model": "chain", "input": "hi"});
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "throughput"})));
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, UpstreamOperation::Embeddings, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "side sort inert, chain order stands");
+}
+
+#[tokio::test]
+async fn affinity_pin_not_promoted_past_throughput_sort() {
+    // An explicit throughput sort is a stated ordering:
+    // affinity must not promote the pin past it (same rule
+    // as price/latency sort and the latency ceiling).
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut stats = HashMap::new();
+    stats.insert("a/x".to_string(), measured_tps(50_000, 5));
+    stats.insert("b/y".to_string(), measured_tps(10_000, 5));
+    let registry = Arc::new(MapRegistry::new(chains).with_measured(stats));
+    let store = affinity_store_with(Some("b/y"));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        quick_policy(),
+    )
+    .with_affinity_store(store);
+    let mut body = affinity_body("chain");
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"sort": "throughput"})));
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "sort head serves, pin not promoted");
+}
+
+#[tokio::test]
+async fn failover_ttft_excludes_prior_attempt_time() {
+    // Wave 63 batch B: a/x burns 300ms then 503s; b/y
+    // streams with a 10ms first token. The serving send's
+    // TTFT cell must read ~10ms, never 310ms: each send
+    // gets a fresh cell timed from its own dispatch.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_millis(300),
+            503,
+            err_body("down"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Stream]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["stream"] = serde_json::json!(true);
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(routed.ttft.get_ms(), Some(10), "prior attempt excluded");
 }
 
 #[tokio::test]

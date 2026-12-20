@@ -38,7 +38,8 @@ pub use types::{
     capped_request_id, capped_route_explanation, is_valid_request_id, CatalogSnapshot, Combo,
     CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros, Provider, ProxyRecord,
     Rates, UnitQuantity, UsageMetricsSummary, UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES,
-    MAX_RATE_MICROS, MAX_ROUTE_EXPLANATION_BYTES,
+    MAX_RATE_MICROS, MAX_ROUTE_EXPLANATION_BYTES, THROUGHPUT_MAX_COMPLETION_TOKENS,
+    THROUGHPUT_MIN_COMPLETION_TOKENS, THROUGHPUT_MIN_DECODE_MS,
 };
 
 use std::path::Path;

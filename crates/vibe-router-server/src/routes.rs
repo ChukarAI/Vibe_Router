@@ -2469,6 +2469,7 @@ pub async fn chat_completions(
             let state2 = state.clone();
             let started2 = started;
             let failovers = routed.fell_back_past as u32;
+            let ttft = routed.ttft.clone();
             let request_model = requested_model.clone();
             let role_clone = role.clone();
             let explanation = explanation_json(&explain);
@@ -2494,6 +2495,7 @@ pub async fn chat_completions(
                         explanation.clone(),
                         started,
                         request_id.clone(),
+                        ttft.clone(),
                     )
                 }),
             };
@@ -2566,6 +2568,7 @@ pub async fn chat_completions(
                     if outcome.client_disconnected && !outcome.completed {
                         rec.error_code = Some("client_disconnected".to_string());
                     }
+                    rec.ttft_ms = ttft.get_ms();
                     rec.route_explanation = explanation;
                     let _ = state2.record_usage(rec).await;
                 }
@@ -3193,6 +3196,7 @@ pub async fn anthropic_messages(
                     let state2 = state.clone();
                     let started2 = started;
                     let failovers = routed.fell_back_past as u32;
+                    let ttft = routed.ttft.clone();
                     let request_model = requested_model.clone();
                     let request_stops = requested_stops.clone();
                     let role_clone = role.clone();
@@ -3211,6 +3215,7 @@ pub async fn anthropic_messages(
                         explanation.clone(),
                         started,
                         request_id.clone(),
+                        ttft.clone(),
                     );
                     tokio::spawn(async move {
                         // Hold the concurrency slot until the
@@ -3244,6 +3249,7 @@ pub async fn anthropic_messages(
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
                             }
+                            rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation;
                             let _ = state2.record_usage(rec).await;
                         }
@@ -3969,6 +3975,7 @@ pub async fn responses(
                     let state2 = state.clone();
                     let started2 = started;
                     let failovers = routed.fell_back_past as u32;
+                    let ttft = routed.ttft.clone();
                     let request_model = requested_model.clone();
                     let role_clone = role.clone();
                     let explanation = explanation_json(&explain);
@@ -3986,6 +3993,7 @@ pub async fn responses(
                         explanation.clone(),
                         started,
                         request_id.clone(),
+                        ttft.clone(),
                     );
                     tokio::spawn(async move {
                         // Hold the concurrency slot until the
@@ -4018,6 +4026,7 @@ pub async fn responses(
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
                             }
+                            rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation;
                             let _ = state2.record_usage(rec).await;
                         }
@@ -6434,6 +6443,7 @@ fn openai_committed_stream(
                 let candidate = routed.candidate;
                 let provider = routed.provider;
                 let failovers = routed.fell_back_past as u32;
+                let ttft = routed.ttft.clone();
                 match routed.response {
                     UpstreamResponse::Stream { .. } => {
                         let combo = candidate.combo.clone();
@@ -6466,6 +6476,7 @@ fn openai_committed_stream(
                                     explanation_json(&explain),
                                     started,
                                     request_id.clone(),
+                                    ttft.clone(),
                                 )
                             }),
                         };
@@ -6508,6 +6519,7 @@ fn openai_committed_stream(
                             if outcome.client_disconnected && !outcome.completed {
                                 rec.error_code = Some("client_disconnected".to_string());
                             }
+                            rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
                             let _ = state.record_usage(rec).await;
                         }
@@ -6692,6 +6704,7 @@ fn anthropic_committed_stream(
                 let candidate = routed.candidate;
                 let provider = routed.provider;
                 let failovers = routed.fell_back_past as u32;
+                let ttft = routed.ttft.clone();
                 match routed.response {
                     UpstreamResponse::Stream { events, .. } => {
                         let combo = candidate.combo.clone();
@@ -6708,6 +6721,7 @@ fn anthropic_committed_stream(
                             explanation_json(&explain),
                             started,
                             request_id.clone(),
+                            ttft.clone(),
                         );
                         let (completed, client_disconnected, final_usage, usage_recorded) =
                             anthropic_stream_task(
@@ -6737,6 +6751,7 @@ fn anthropic_committed_stream(
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
                             }
+                            rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
                             let _ = state.record_usage(rec).await;
                         }
@@ -6920,6 +6935,7 @@ fn responses_committed_stream(
                 let candidate = routed.candidate;
                 let provider = routed.provider;
                 let failovers = routed.fell_back_past as u32;
+                let ttft = routed.ttft.clone();
                 match routed.response {
                     UpstreamResponse::Stream { events, .. } => {
                         let combo = candidate.combo.clone();
@@ -6936,6 +6952,7 @@ fn responses_committed_stream(
                             explanation_json(&explain),
                             started,
                             request_id.clone(),
+                            ttft.clone(),
                         );
                         let (completed, client_disconnected, final_usage, usage_recorded) =
                             responses_stream_task(
@@ -6964,6 +6981,7 @@ fn responses_committed_stream(
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
                             }
+                            rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
                             let _ = state.record_usage(rec).await;
                         }
@@ -8312,6 +8330,7 @@ fn stream_cost_resolver(
     explanation: Option<String>,
     started: Instant,
     request_id: String,
+    ttft: vibe_router_core::TtftSignal,
 ) -> sse::CostResolver {
     Box::new(move |info: sse::TerminalStreamInfo| {
         Box::pin(async move {
@@ -8330,6 +8349,10 @@ fn stream_cost_resolver(
             if info.client_disconnected && !info.completed {
                 rec.error_code = Some("client_disconnected".to_string());
             }
+            // Measured TTFT (wave 63 batch B): the serving
+            // send's first content-bearing chunk, stamped by
+            // the transport. Unstamped books NULL.
+            rec.ttft_ms = ttft.get_ms();
             rec.route_explanation = explanation;
             state.record_usage(rec).await
         })
@@ -8917,7 +8940,11 @@ mod model_filter_tests {
 /// are advertised in `latency_p50_ms` / `success_rate` / `samples`
 /// instead — measured always wins, whole-block, never merged
 /// field-by-field; `success_samples` is measured-only and stays
-/// null for stated figures), and
+/// null for stated figures), `ttft_p50_ms` / `ttft_samples` /
+/// `throughput_p50_tps_milli` / `throughput_samples` (measured
+/// only, wave 63 batch B: first content-bearing streamed chunk
+/// and reported-token decode rate; null for stated figures and
+/// whenever no qualifying sample exists — never zero), and
 /// `rpm_used` / `rpm_limit` / `rpm_reset_after_ms` / `observed_limit`
 /// (live rate-limit state,
 /// previously admin-only). `effort_levels` and combo `models` keep their
@@ -9098,6 +9125,20 @@ async fn models_data(
                     None,
                 ),
             };
+            // Measured TTFT/decode throughput (wave 63 batch
+            // B): measured-only, never merged with stated
+            // figures; null counts when no measured aggregate
+            // exists, like `success_samples`.
+            let (ttft_p50_ms, ttft_samples, throughput_p50_tps_milli, throughput_samples) =
+                match aggregate {
+                    Some(a) => (
+                        a.ttft_p50_ms,
+                        Some(a.ttft_samples),
+                        a.throughput_p50_tps_milli,
+                        Some(a.throughput_samples),
+                    ),
+                    None => (None, None, None, None),
+                };
             // Rate-limit state is per concrete model. Combos advertise
             // null here — member quotas are separate and a summed figure
             // would promise capacity failover cannot guarantee; members
@@ -9151,6 +9192,14 @@ async fn models_data(
                 // router does. Measured-only: deriving it from a
                 // stated rate would fabricate a count.
                 "success_samples": success_samples,
+                // Measured TTFT p50 + decode-throughput p50
+                // (milli-tokens/sec) with sample counts, so a
+                // client can apply the same >=5 evidence floor
+                // the throughput sort/preference do.
+                "ttft_p50_ms": ttft_p50_ms,
+                "ttft_samples": ttft_samples,
+                "throughput_p50_tps_milli": throughput_p50_tps_milli,
+                "throughput_samples": throughput_samples,
                 // Concrete models always report a number: 0 when
                 // untracked (no health entry yet, or no configured
                 // limit — the unbounded tracker's raw count is not
@@ -11187,6 +11236,10 @@ pub async fn api_usage_recent(
                         // estimates with a ~, and this field is why it can.
                         "usage_estimated": r.record.usage_estimated,
                         "latency_ms": r.record.latency.as_millis() as u64,
+                        // Measured time to first content-bearing
+                        // streamed chunk (wave 63 batch B); null
+                        // when unknown, never zero.
+                        "ttft_ms": r.record.ttft_ms,
                         "failovers": r.record.failovers,
                         "error_code": r.record.error_code,
                         "cached": r.record.cached,
@@ -11215,7 +11268,7 @@ pub async fn api_usage_recent(
 /// No prompt/response content exists in a usage row, so
 /// none can leak; the full route trail stays on
 /// `/api/usage/recent`.
-const USAGE_EXPORT_FIELDS: [&str; 28] = [
+const USAGE_EXPORT_FIELDS: [&str; 29] = [
     "id",
     "ts_ms",
     "requested_model",
@@ -11247,6 +11300,9 @@ const USAGE_EXPORT_FIELDS: [&str; 28] = [
     // positions never move: the correlation id, empty/
     // null on pre-v7 rows.
     "request_id",
+    // Appended (wave 63 batch B): measured TTFT, empty/
+    // null when unknown or on pre-v8 rows.
+    "ttft_ms",
 ];
 
 /// One export row as a JSON object over
@@ -11269,6 +11325,7 @@ fn usage_export_row(row: &vibe_router_storage::StoredUsage) -> Value {
         "cache_creation_input_tokens": r.cache_creation_input_tokens,
         "usage_estimated": r.usage_estimated,
         "latency_ms": r.latency.as_millis() as u64,
+        "ttft_ms": r.ttft_ms,
         "failovers": r.failovers,
         "cost_micros": r.cost_micros,
         "unpriced": r.unpriced,
@@ -11768,6 +11825,10 @@ fn measured_model_json(aggregate: Option<&vibe_router_storage::ModelUsageAggrega
             "success_samples": a.success_samples,
             "success_rate": a.success_rate,
             "latency_p50_ms": a.latency_p50_ms,
+            "ttft_p50_ms": a.ttft_p50_ms,
+            "ttft_samples": a.ttft_samples,
+            "throughput_p50_tps_milli": a.throughput_p50_tps_milli,
+            "throughput_samples": a.throughput_samples,
         }),
         None => Value::Null,
     }
