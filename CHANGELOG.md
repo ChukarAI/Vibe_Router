@@ -6,6 +6,18 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 56 numbers sync** (batch C). README/ARCHITECTURE
+  numbers sync to wave 56; introduction brief/demo numbers
+  updated to match. Numbers (wave 56, batches A–C): binary
+  13,249,272 bytes (13.25 MB / 12.64 MiB), 1873 tests
+  (1872 pass / 1 sandbox UDP fail), 56 waves, sampler 1941
+  assignment-200 one-minute samples (mean RSS 13.89 MiB,
+  median 13.48 MiB, range 7.6–20.6 MiB,
+  2026-12-18T15:05Z–2026-12-20T01:37Z; 2 redeploy-moment
+  000 rows, 16 pid-0 rows), live models 55 entries (17
+  with stated tier, 38 with a latency figure,
+  feed-dependent), assignment 200.
+
 - **Wave 56 provider webhook events** (batch B). The
   `[alerts]` webhook gains the two provider transition
   events, emitted by the transport where the key-pool mark
