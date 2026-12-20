@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 64 numbers sync** (batch D). README/ARCHITECTURE
+  and the introduction brief/demo synced; dashboard
+  TTFT/decode display and assignment chat TTFT ranking
+  stated (no longer deferred), recorded latency/TTFT/
+  throughput series enumerated in ARCHITECTURE, optional
+  wave-64 demo beat added. Numbers (wave 64, batches
+  B-C): binary 13,556,504 bytes (13.56 MB / 12.93 MiB),
+  1965 tests (1964 pass / 1 sandbox UDP fail; recount:
+  `cargo test -- --list` lists 1965 and the batch C full
+  run sums to the same, so the wave-63 1963 total was a
+  one-test undercount), 64 waves, sampler 2411 live
+  samples assignment 200, RSS mean 13.95 MiB, median
+  13.52 MiB, demo 12 beats exit 0 in 3.7 s, live catalog
+  52 entries (17 stated tier, 39 latency), recorded live
+  totals 10 succeeded of 170 requests, TTFT/throughput
+  still null/0 samples live (no qualifying streamed
+  sample yet). Batch A audit found no proven bug, no
+  commit.
+
+- **Dashboard TTFT/decode-speed display, assignment chat
+  TTFT ranking** (wave 64 batch B). The dashboard gains
+  Avg TTFT and Avg Decode Speed cards (Status and Costs,
+  English/Persian) fed by the all-history means, always
+  showing the sample count behind each average and
+  `n/a` with 0 samples when unknown, never zero; the
+  model list shows per-model 24h TTFT/decode (or an
+  honest no-samples line) and the usage log shows
+  per-request TTFT when stamped. Assignment chat ranking
+  now orders by proven TTFT p50 first (at least 5 TTFT
+  samples), total-duration p50 behind every
+  TTFT-measured candidate, unknown last — the wave-63
+  `auto/fast` tiering; TTFT evidence alone activates
+  chat ranking, and known-bad demotion is unchanged.
+  This closes the wave-63 deferral of both surfaces.
+
 - **Prometheus recorded latency/TTFT/throughput series**
   (wave 64 batch C). `/api/metrics` gains unlabelled
   sum+count counters over retained recorded history:

@@ -503,7 +503,9 @@ with older stored payloads reading back as unknown.
 ranked from the same stated metadata plus measured aggregates and
 live health — boss/debug by tier then score then success rate, code
 with stated tool support first, chat preferring standard tier then
-lowest measured p50 — with ready candidates preferred within a rank
+lowest measured speed p50 — a proven TTFT p50 (at least 5 TTFT
+samples, wave 64 batch B) ranks ahead of every total-duration
+p50, which ranks ahead of unknown, mirroring `auto/fast` — with ready candidates preferred within a rank
 class. The old name heuristic remains only as the final tiebreak,
 and a setup with no usable metadata falls back to it entirely, so
 metadata-free deployments behave exactly as before.
@@ -531,7 +533,11 @@ fallback default from a stated window.
 
 A single static HTML/CSS/JS bundle embedded with `rust-embed`, served from the
 same port. It shows: endpoint + key, provider status, model list, combo
-editor, usage log, costs, quota/health cards, a Free Tiers tab
+editor, usage log, costs (with Avg TTFT / Avg Decode Speed
+cards on Status and Costs, wave 64 batch B: all-history means
+with the sample count always shown, `n/a` and 0 samples when
+unknown, English/Persian; per-model 24h TTFT/decode in the
+model list and per-request TTFT in the usage log), quota/health cards, a Free Tiers tab
 (catalog-stated limits only), a Connect tab (per-tool connection snippets,
 the same renderer as `vibe-router env`), and an API playground — in English
 and Persian, with RTL layout for Persian (numbers/ids stay LTR). No build step, no
@@ -656,7 +662,14 @@ gate rejections, RTK saved bytes, guardrails, deferred-record
 drops), while `vibe_router_recorded_*` counters read persisted
 usage only, through `AppState::costs_cached()` (the dashboard
 costs TTL cache), with HELP text stating the recorded-rows and
-lag caveats. A storage failure degrades: process metrics and
+lag caveats. The recorded families include unlabelled
+latency/TTFT/decode-throughput sum+count pairs (wave 64
+batch C: `recorded_latency_milliseconds_total` over every
+recorded row, `recorded_ttft_milliseconds_total` +
+`recorded_ttft_samples_total`, `recorded_throughput_milli_tps_total`
++ `recorded_throughput_samples_total`), so `rate(sum)/rate(count)`
+is the windowed mean; throughput is a mean of per-request
+rates, and zero samples emit 0 + 0 (unknown, never fabricated). A storage failure degrades: process metrics and
 gauges render, `vibe_router_usage_metrics_available` is 0, and
 the recorded families are omitted rather than zeroed. Gauges
 cover build/start, registry counts, cache, gates (including
@@ -921,7 +934,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
 - Webhook alerts (opt-in `[alerts]`): operator webhook for `budget.threshold_crossed` / `budget.exhausted` (once per UTC day each), `provider.auth_failed` / `provider.exhausted` / `provider.secret_unresolvable` (key-pool transitions and unresolvable-secret attempts emitted by the transport where they happen, through core's non-blocking `ProviderEventSink` trait — the server alert sink implements it, wired in `build_router` beside `with_health`; credential faults (auth failure, unresolvable secret) pace at one per provider per 30 minutes, exhaustion until the earliest reopen clamped to 60s–24h, a dropped alert rolls its cooldown back under the 60s negative cooldown; `alerts.provider_events` default `true`, hot-reload toggle, no URL = nothing spawns; payloads carry provider id / upstream status / healthy+total counts / reopen seconds / timestamp, never key index, identity, secret, model, or prompt; pool-less paths record no mark and emit nothing except a configured header secret that cannot resolve; an unresolvable secret records no mark either but emits its own warning event with counts as-is (0/0 pool-less)) and `test.ping` (`POST /api/alerts/test`); HMAC-SHA256 signed, bounded queue (64, drop+count), 4 attempts, no redirects, at-least-once in-process; SSRF policy — public `https` by default, private/loopback only with `allow_private_targets`, metadata/link-local/credentialed/fragment URLs always rejected, DNS answers checked and pinned at delivery; `GET /api/status` reports delivery counters (never URL/secret); the webhook secret resolves at construction/reload and is cached for enqueue, so the provider-event path does no synchronous secret-file read, and budget cooldowns scope by day plus cap (plus threshold percent for the threshold event)
 - Unauthenticated health probes (wave 62): `GET /health/live` (+`/healthz`) liveness `200 {"status":"ok"}` while the process serves, no dependency checks and no inventory/config/version detail; `GET /health/ready` (+`/readyz`) readiness `200` only when config is loaded, storage answers a cheap bounded ping, and the shutdown drain has not begun, else `503` with a fixed-vocabulary reason (`storage_unavailable`/`draining`) — readiness never claims upstream/provider health; loopback binds keep the DNS-rebinding Host guard on the probes even when keyed; the Dockerfile `HEALTHCHECK` curls `/health/ready`. `GET /v1/models/{id}` (rest-of-path id) returns exactly the listing entry under the same read-only auth, unlisted ids an honest `404` (`model_not_found`)
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 13.55 MB / 12.92 MiB (13,551,608 bytes) stripped x86_64 as measured 2026-12-20 (wave 63), ~14 MiB typical live RSS — mean 13.92 MiB, median 13.50 MiB, range 7.6–20.6 MiB over 2372 live one-minute sampler samples with assignment 200, 2026-12-18T15:05Z–2026-12-20T09:09Z (22 further non-200 redeploy/VM-restart rows, 20 of them pid 0))
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 13.56 MB / 12.93 MiB (13,556,504 bytes) stripped x86_64 as measured 2026-12-20 (wave 64), ~14 MiB typical live RSS — mean 13.95 MiB, median 13.52 MiB, range 7.6–21.0 MiB over 2411 live one-minute sampler samples with assignment 200, 2026-12-18T15:05Z–2026-12-20T09:49Z (22 further non-200 redeploy/VM-restart rows, 20 of them pid 0))
 
 ### Explicitly postponed (and why)
 
