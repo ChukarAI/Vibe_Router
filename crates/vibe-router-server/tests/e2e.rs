@@ -4285,8 +4285,8 @@ fn anthropic_frame(event: &str, data: &str) -> String {
 }
 
 /// Drive one Anthropic-upstream stream scenario on `/v1/messages`
-/// and return (stream body, usage-row statuses).
-async fn anthropic_upstream_stream_scenario(chunks: Vec<String>) -> (String, Vec<u16>) {
+/// and return (HTTP status, body, usage-row statuses).
+async fn anthropic_upstream_stream_scenario(chunks: Vec<String>) -> (u16, String, Vec<u16>) {
     let mock = MockUpstream::sse(chunks).await;
     let mut cfg = combo_cfg(&mock.url(), &mock.url());
     // `good` (providers[1]) speaks Anthropic upstream.
@@ -4303,7 +4303,7 @@ async fn anthropic_upstream_stream_scenario(chunks: Vec<String>) -> (String, Vec
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
+    let status = resp.status().as_u16();
     let body = resp.text().await.unwrap();
     // Usage is recorded by the stream task when the stream ends.
     let mut rows = Vec::new();
@@ -4314,7 +4314,7 @@ async fn anthropic_upstream_stream_scenario(chunks: Vec<String>) -> (String, Vec
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    (body, rows.iter().map(|r| r.record.status).collect())
+    (status, body, rows.iter().map(|r| r.record.status).collect())
 }
 
 #[tokio::test]
@@ -4322,7 +4322,7 @@ async fn anthropic_upstream_shapeless_stream_is_error_event_and_502_row() {
     // A clean empty Anthropic message — start, garbage delta,
     // message_delta(end_turn, 0 output), stop, zero usable blocks —
     // used to surface as a clean empty success with a 200 row.
-    let (body, statuses) = anthropic_upstream_stream_scenario(vec![
+    let (status, body, statuses) = anthropic_upstream_stream_scenario(vec![
         anthropic_frame(
             "message_start",
             r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":3,"output_tokens":0}}}"#,
@@ -4342,15 +4342,21 @@ async fn anthropic_upstream_shapeless_stream_is_error_event_and_502_row() {
         anthropic_frame("message_stop", r#"{"type":"message_stop"}"#),
     ])
     .await;
-    assert!(
-        body.contains("event: error"),
-        "shapeless stream must surface an error event: {body}"
+    // Gate: no usable content ever arrived, so the attempt
+    // fails uncommitted and the client gets a real 502.
+    assert_eq!(
+        status, 503,
+        "shapeless stream fails at the gate (502 attempt, all-unavailable client status): {body}"
     );
     assert!(
         !body.contains("event: message_delta"),
         "shapeless stream must not report a clean stop: {body}"
     );
-    assert_eq!(statuses, vec![502], "shapeless stream books 502, not 200");
+    assert_eq!(
+        statuses,
+        vec![503],
+        "shapeless stream books the terminal status, not 200"
+    );
 }
 
 #[tokio::test]
@@ -4358,7 +4364,7 @@ async fn anthropic_upstream_bare_message_stop_is_error_event_and_502_row() {
     // message_start + message_stop only: health booked a failure
     // while the client got [DONE]/clean stop and a 200 row. The
     // client verdict and the row must agree with health now.
-    let (body, statuses) = anthropic_upstream_stream_scenario(vec![
+    let (status, body, statuses) = anthropic_upstream_stream_scenario(vec![
         anthropic_frame(
             "message_start",
             r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":3,"output_tokens":0}}}"#,
@@ -4366,15 +4372,16 @@ async fn anthropic_upstream_bare_message_stop_is_error_event_and_502_row() {
         anthropic_frame("message_stop", r#"{"type":"message_stop"}"#),
     ])
     .await;
-    assert!(
-        body.contains("event: error"),
-        "bare message_stop must surface an error event: {body}"
-    );
+    assert_eq!(status, 503, "bare message_stop fails at the gate: {body}");
     assert!(
         !body.contains("event: message_delta"),
         "bare message_stop must not report a clean stop: {body}"
     );
-    assert_eq!(statuses, vec![502], "bare message_stop books 502, not 200");
+    assert_eq!(
+        statuses,
+        vec![503],
+        "bare message_stop books the terminal status, not 200"
+    );
 }
 
 #[tokio::test]
@@ -4396,6 +4403,17 @@ async fn openai_garbage_stream_is_not_cached_and_records_502() {
     cfg.router.cache.stream_cache = true;
     cfg.limits.cooldown.transient_ms = 1;
     cfg.router.limits.cooldown.transient_ms = 1;
+    cfg.limits.backoff.base_ms = 1;
+    cfg.router.limits.backoff.base_ms = 1;
+    // The gate failure is a 502 attempt; its default rule cools
+    // 3s, which would hide round 2 from the upstream entirely.
+    cfg.router.error_rules = vec![ErrorRule {
+        match_: ErrorRuleMatch::Status(502),
+        fallback: true,
+        backoff: false,
+        cooldown_ms: Some(1),
+        failover_without_cooldown: false,
+    }];
     let (base, state) = spawn_server(&cfg).await;
     let c = client();
     let payload = serde_json::json!({
@@ -4412,10 +4430,18 @@ async fn openai_garbage_stream_is_not_cached_and_records_502() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200);
+        // Gate: shapeless chunks never commit, so each round is
+        // a real error status and nothing enters the stream cache.
         assert_eq!(
-            resp.headers().get("x-vr-cache").unwrap(),
-            "MISS",
+            resp.status(),
+            503,
+            "round {round}: gate failure, all-unavailable"
+        );
+        assert_ne!(
+            resp.headers()
+                .get("x-vr-cache")
+                .map(|v| v.to_str().unwrap_or("")),
+            Some("HIT"),
             "round {round}: garbage stream must never replay from cache"
         );
         let body = resp.text().await.unwrap();
@@ -4435,8 +4461,8 @@ async fn openai_garbage_stream_is_not_cached_and_records_502() {
     let rows = state.store.recent(10).unwrap();
     assert_eq!(rows.len(), 2, "one usage row per round: {rows:?}");
     assert!(
-        rows.iter().all(|r| r.record.status == 502),
-        "garbage stream books 502 rows, not 200: {rows:?}"
+        rows.iter().all(|r| r.record.status == 503),
+        "garbage stream books terminal-status rows, not 200: {rows:?}"
     );
 }
 
@@ -7428,6 +7454,294 @@ async fn early_commit_anthropic_slow_error_and_success() {
     assert_eq!(rows[0].record.status, 200);
 }
 
+// --------------------------------------- commit gate (wave 69 batch B)
+
+fn gate_error_chunks() -> Vec<String> {
+    vec![
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n".into(),
+        "data: {\"error\":{\"message\":\"overloaded\",\"type\":\"overloaded_error\"}}\n\n".into(),
+    ]
+}
+
+#[tokio::test]
+async fn gate_in_stream_error_fails_over_before_commit() {
+    // 200 headers, envelope, then an in-stream error with zero
+    // content delivered: the attempt is still uncommitted, so
+    // the combo fails over and the client sees only the
+    // healthy stream (pre-gate this was a committed 200 SSE
+    // stream carrying the error frame).
+    let bad = MockUpstream::sse(gate_error_chunks()).await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-failovers"], "1");
+    assert_eq!(resp.headers()["x-vibe-router-served-model"], "good/m");
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Hel") && body.contains("[DONE]"), "{body}");
+    assert!(
+        !body.contains("overloaded"),
+        "gated error never reaches client: {body}"
+    );
+    assert_eq!(bad.request_count(), 1);
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows.len(), 1, "terminal row only, no gated-attempt row");
+    assert_eq!(rows[0].record.status, 200);
+    assert_eq!(rows[0].record.failovers, 1);
+    assert_eq!(rows[0].record.served_model, "good/m");
+    let stored = rows[0]
+        .record
+        .route_explanation
+        .as_deref()
+        .expect("trail stored");
+    let route: serde_json::Value = serde_json::from_str(stored).unwrap();
+    assert_eq!(route["attempts"][0]["candidate"], "bad/m");
+    assert_eq!(route["attempts"][0]["outcome"], "failed");
+    assert_eq!(
+        route["attempts"][0]["status"], 529,
+        "overloaded_error classified: {route}"
+    );
+    assert_eq!(route["attempts"][1]["candidate"], "good/m");
+    assert_eq!(route["attempts"][1]["outcome"], "served");
+}
+
+#[tokio::test]
+async fn gate_empty_stream_fails_over() {
+    let bad = MockUpstream::sse(vec!["data: [DONE]\n\n".into()]).await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Hel") && body.contains("[DONE]"), "{body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.failovers, 1);
+    assert_eq!(rows[0].record.served_model, "good/m");
+}
+
+#[tokio::test]
+async fn gate_stall_before_content_fails_over() {
+    // Envelope, then silence past the stall timeout: timeout
+    // class gate failure, failover to the healthy candidate.
+    let bad = MockUpstream::sse_then_silence(
+        vec!["data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n".into()],
+        Duration::from_secs(5),
+    )
+    .await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    cfg.strategy.first_chunk_timeout_ms = 200;
+    cfg.router.strategy.first_chunk_timeout_ms = 200;
+    cfg.strategy.stall_timeout_ms = 200;
+    cfg.router.strategy.stall_timeout_ms = 200;
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Hel") && body.contains("[DONE]"), "{body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.failovers, 1);
+    assert_eq!(rows[0].record.served_model, "good/m");
+}
+
+#[tokio::test]
+async fn gate_refusal_commits_without_failover() {
+    // A refusal is an answer: the gate commits on it and the
+    // healthy candidate is never contacted.
+    let bad = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"refusal\":\"I cannot help\"},\"finish_reason\":\"content_filter\"}]}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ])
+    .await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("I cannot help"), "{body}");
+    assert_eq!(good.request_count(), 0, "refusal commits, no failover");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 200);
+    assert_eq!(rows[0].record.failovers, 0);
+    assert_eq!(rows[0].record.served_model, "bad/m");
+}
+
+#[tokio::test]
+async fn gate_failure_inside_early_commit_grace_keeps_real_status() {
+    // Gate failure resolves inside the grace: real HTTP
+    // status, no committed SSE. Past the grace the same
+    // failure is an in-stream error frame under a committed
+    // 200, with the real status on the usage row.
+    let bad = MockUpstream::sse(gate_error_chunks()).await;
+    let (base, state) = spawn_server(&early_cfg(&bad.url(), &bad.url(), 5_000)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        503,
+        "gate failure inside grace = real status (529 overload maps to 503, as pre-stream)"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 503);
+
+    let bad = MockUpstream::sequence(vec![Reply::DelayedSse {
+        chunks: gate_error_chunks(),
+        header_delay: Duration::from_millis(400),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let (base, state) = spawn_server(&early_cfg(&bad.url(), &bad.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "grace expiry commits before the gate resolves"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("keep-alive"), "{body}");
+    assert!(
+        body.contains(r#"data: {"error""#),
+        "in-stream error frame: {body}"
+    );
+    assert!(!body.contains("[DONE]"), "{body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 503, "row keeps the real status");
+}
+
+#[tokio::test]
+async fn gate_disconnect_books_499_without_health_failure_or_failover() {
+    // Client hangs up while the gate holds the first
+    // candidate (envelope, then silence): abandon, book 499,
+    // never fail over, and book no health failure against
+    // the candidate.
+    let bad = MockUpstream::sse_then_silence(
+        vec!["data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n".into()],
+        Duration::from_secs(30),
+    )
+    .await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let client_task = tokio::spawn(async move {
+        let _ = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+            .send()
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    client_task.abort();
+    let _ = client_task.await;
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 499);
+    assert_eq!(
+        rows[0].record.error_code.as_deref(),
+        Some("client_disconnected")
+    );
+    assert_eq!(good.request_count(), 0, "disconnect never fails over");
+    // The pump abandons neutrally: in-flight released, no
+    // failure verdict against bad/m.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let entry = state
+            .health
+            .snapshot()
+            .into_iter()
+            .find(|m| m.model == "bad/m");
+        if entry.as_ref().is_some_and(|m| m.in_flight == 0) {
+            assert!(
+                entry.unwrap().last_error.is_none(),
+                "disconnect during gate is not a health failure"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "in-flight never released"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn gate_fails_over_on_anthropic_and_responses_surfaces() {
+    // The gate judges converted canonical chunks, so every
+    // client surface inherits pre-first-content failover.
+    let bad = MockUpstream::sse(gate_error_chunks()).await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "resilient", "max_tokens": 16, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("message_start") && body.contains("Hel"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("event: error"),
+        "gated error never surfaces: {body}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.failovers, 1);
+    assert_eq!(rows[0].record.served_model, "good/m");
+
+    let bad = MockUpstream::sse(gate_error_chunks()).await;
+    let good = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({"model": "resilient", "input": "hi", "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("response.completed"), "{body}");
+    assert!(
+        !body.contains("response.failed"),
+        "gated error never surfaces: {body}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.failovers, 1);
+    assert_eq!(rows[0].record.served_model, "good/m");
+}
+
 /// Default path (no early commit): a client disconnect while
 /// `route()` is still awaited inline cancels the handler, and
 /// the request must still book exactly one 499
@@ -8094,17 +8408,23 @@ async fn stream_permit_held_until_stream_ends() {
     .await;
     let (base, _state) = spawn_server(&concurrency_cfg(&mock.url(), &mock.url(), 1)).await;
 
-    let resp = client()
-        .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({
-            "model": "good/m",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200, "stream committed");
+    // The gate holds the response uncommitted until first
+    // content (700ms), so the stream request runs in a task
+    // while the probe fires.
+    let stream_base = base.clone();
+    let stream_task = tokio::spawn(async move {
+        client()
+            .post(format!("{stream_base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // While the stream body is still pending upstream, the only
     // slot is held: a second inference request is rejected.
@@ -8120,6 +8440,8 @@ async fn stream_permit_held_until_stream_ends() {
     assert_eq!(probe.status(), 503, "slot held for the whole stream");
     assert_eq!(probe.headers().get("retry-after").unwrap(), "1");
 
+    let resp = stream_task.await.unwrap();
+    assert_eq!(resp.status(), 200, "stream committed");
     let text = resp.text().await.unwrap();
     assert!(text.contains("[DONE]"), "full stream delivered: {text}");
 

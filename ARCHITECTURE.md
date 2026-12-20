@@ -156,8 +156,17 @@ POST /v1/chat/completions  { model: "fast-cheap", stream: true }
 The candidate list is materialised **before** execution. Failover is then a loop
 over an already-decided list, which keeps the hot path free of policy lookups.
 
-Streaming response headers normally wait for step 5 to resolve, so a terminal
-failure is a real HTTP status with an error envelope. The opt-in
+Streaming chat attempts are held uncommitted behind a pre-first-content
+commit gate in the transport: envelope chunks (role/ping/usage-only, bounded
+count/bytes) buffer until the first usable converted chunk, so an upstream
+`200` that then errors, ends empty, or stalls before content returns as an
+ordinary attempt failure (error payload classified by derived status, e.g.
+`overloaded_error` = 529) and the walk retries/fails over before any byte
+reaches the client; health is booked once, by the driver's classifier
+verdict, never also by the stream pump. Side operations, cache replays, and
+pre-warms are not gated. Streaming response headers therefore normally wait
+for first content (bounded by the first-chunk/stall timeouts and the request
+budget), so a terminal failure is a real HTTP status with an error envelope. The opt-in
 `strategy.stream_early_commit_ms` grace changes only that timing: routing that
 outlives the grace commits the response to `200` SSE with an immediate
 keep-alive and 15s heartbeats while failover continues; a terminal failure

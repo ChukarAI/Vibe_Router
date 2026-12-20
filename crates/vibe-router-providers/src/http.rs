@@ -1159,6 +1159,17 @@ impl HttpUpstream {
                 observed,
             );
         }
+        // Pre-first-content commit gate (wave 69 batch B):
+        // streaming chat (never side operations, never a
+        // cache pre-warm) holds the attempt uncommitted until
+        // the first usable converted chunk. A terminal
+        // failure before it — in-stream error payload, empty
+        // stream, stall — returns as an ordinary attempt
+        // failure the driver can retry/fail over on, instead
+        // of a committed 200 SSE stream carrying an error
+        // frame for content that never arrived.
+        let gate = req.operation == UpstreamOperation::Chat && !req.prewarm;
+        let gate_completion = completion.clone();
         let (tx, rx) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(pump_stream(
             response,
@@ -1166,6 +1177,7 @@ impl HttpUpstream {
             PumpParams {
                 first_chunk_timeout: first_chunk_budget,
                 stall_timeout: req.chunk_stall_timeout,
+                gate,
                 // The total cap runs from stream open (headers just
                 // received), not from request start: header wait is
                 // already bounded by connect/first-chunk/request
@@ -1180,15 +1192,311 @@ impl HttpUpstream {
             },
             completion,
         ));
-        (
-            UpstreamResponse::Stream {
-                status,
-                events: rx,
-                dropped_fields: dropped_fields.to_vec(),
-            },
-            observed,
-        )
+        if !gate {
+            return (
+                UpstreamResponse::Stream {
+                    status,
+                    events: rx,
+                    dropped_fields: dropped_fields.to_vec(),
+                },
+                observed,
+            );
+        }
+        // The pump owns in-flight/claim release while the
+        // gate holds (a client disconnect cancelling this
+        // future drops the gate receiver; the pump abandons
+        // neutrally). A gate failure hands ownership back
+        // to the driver before returning.
+        contact.mark_pump_owns();
+        match gate_stream(rx, req.deadline, gate_completion.as_ref(), dropped_fields).await {
+            Ok(events) => (
+                UpstreamResponse::Stream {
+                    status,
+                    events,
+                    dropped_fields: dropped_fields.to_vec(),
+                },
+                observed,
+            ),
+            Err(resp) => {
+                contact.clear_pump_owns();
+                (*resp, observed)
+            }
+        }
     }
+}
+
+/// Envelope chunks the commit gate buffers before the first
+/// usable chunk: role/ping/usage-only frames are a handful in
+/// every real protocol; a flood past these bounds is a
+/// malformed attempt, not a slow first token.
+const GATE_MAX_ENVELOPE_CHUNKS: usize = 1024;
+const GATE_MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
+
+/// Hold a just-opened chat stream uncommitted until its first
+/// usable converted chunk (core's `openai_body_usable`, so
+/// Anthropic/Gemini/Ollama upstreams are judged on the same
+/// canonical chunks the client surfaces consume; a refusal is
+/// an answer and commits). Envelope chunks buffer in order
+/// and replay intact ahead of the live stream on release.
+///
+/// A terminal failure before release returns the ordinary
+/// attempt failure the driver already knows how to retry,
+/// fail over, classify, and book: an in-stream error payload
+/// as a JSON error carrying its derived status, an
+/// empty/closed stream as a 502, a stall/first-chunk/total
+/// timeout (or the request/member deadline expiring with no
+/// usable content) as a transport timeout. Health is booked
+/// exactly once, by the driver's classifier verdict on that
+/// failure — the pump suppresses its own verdict for a
+/// gated-out stream (see `PumpOutcome::Failed::gated`), so
+/// cooldown/backoff/retry semantics match a pre-stream error
+/// of the same status instead of a generic stream death.
+async fn gate_stream(
+    mut events: mpsc::Receiver<StreamEvent>,
+    deadline: Option<Instant>,
+    completion: Option<&Arc<StreamCompletion>>,
+    dropped_fields: &[String],
+) -> Result<mpsc::Receiver<StreamEvent>, Box<UpstreamResponse>> {
+    let mut buffered: Vec<StreamEvent> = Vec::new();
+    let mut buffered_bytes = 0usize;
+    loop {
+        let next = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    if let Some(c) = completion {
+                        c.suppress_neutral_release();
+                    }
+                    return Err(Box::new(UpstreamResponse::Transport(transport(
+                        TransportErrorKind::Timeout,
+                        "upstream sent no usable content before the request budget expired",
+                    ))));
+                }
+                match tokio::time::timeout(remaining, events.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        if let Some(c) = completion {
+                            c.suppress_neutral_release();
+                        }
+                        return Err(Box::new(UpstreamResponse::Transport(transport(
+                            TransportErrorKind::Timeout,
+                            "upstream sent no usable content before the request budget expired",
+                        ))));
+                    }
+                }
+            }
+            None => events.recv().await,
+        };
+        match next {
+            Some(StreamEvent::Chunk(data)) => {
+                if data.trim() == "[DONE]" {
+                    return Err(Box::new(gate_json_failure(
+                        502,
+                        "upstream stream ended without any content",
+                        dropped_fields,
+                    )));
+                }
+                let parsed = serde_json::from_str::<serde_json::Value>(&data).ok();
+                if let Some(value) = &parsed {
+                    if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+                        let (status, retry_after) = in_stream_error_status(error);
+                        let mut body = value.clone();
+                        // Carry the type as the code when the
+                        // payload states no code, so the
+                        // driver's classifier text rules see
+                        // `overloaded_error` & friends exactly
+                        // as they would on a pre-stream error.
+                        if body.pointer("/error/code").is_none() {
+                            if let Some(err_type) =
+                                error.get("type").and_then(serde_json::Value::as_str)
+                            {
+                                body["error"]["code"] =
+                                    serde_json::Value::String(err_type.to_string());
+                            }
+                        }
+                        return Err(Box::new(UpstreamResponse::Json {
+                            status,
+                            body,
+                            usage: None,
+                            retry_after,
+                            dropped_fields: dropped_fields.to_vec(),
+                        }));
+                    }
+                    if openai_body_usable(value) {
+                        // Release: replay the buffered envelope
+                        // and this chunk ahead of the live
+                        // stream, preserving backpressure and
+                        // the disconnect signal (a dropped
+                        // receiver fails the forwarder's send,
+                        // which drops the pump's receiver).
+                        buffered.push(StreamEvent::Chunk(data));
+                        let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+                        tokio::spawn(async move {
+                            for event in buffered {
+                                if tx.send(event).await.is_err() {
+                                    return;
+                                }
+                            }
+                            loop {
+                                // A dropped receiver tears the
+                                // pump down at once (dropping
+                                // `events`), even while the
+                                // upstream is silent.
+                                let event = tokio::select! {
+                                    biased;
+                                    event = events.recv() => event,
+                                    _ = tx.closed() => return,
+                                };
+                                match event {
+                                    Some(event) => {
+                                        if tx.send(event).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    None => return,
+                                }
+                            }
+                        });
+                        return Ok(rx);
+                    }
+                }
+                buffered_bytes = buffered_bytes.saturating_add(data.len());
+                buffered.push(StreamEvent::Chunk(data));
+                if buffered.len() > GATE_MAX_ENVELOPE_CHUNKS
+                    || buffered_bytes > GATE_MAX_ENVELOPE_BYTES
+                {
+                    // Cutting the stream here abandons the
+                    // pump; its neutral release must not run —
+                    // the driver's verdict on this failure
+                    // owns the in-flight/claim release.
+                    if let Some(c) = completion {
+                        c.suppress_neutral_release();
+                    }
+                    return Err(Box::new(gate_json_failure(
+                        502,
+                        "upstream stream sent only envelope chunks before the commit gate bound",
+                        dropped_fields,
+                    )));
+                }
+            }
+            Some(StreamEvent::Done) => {
+                return Err(Box::new(gate_json_failure(
+                    502,
+                    "upstream stream ended without any content",
+                    dropped_fields,
+                )));
+            }
+            Some(StreamEvent::Error(message)) => {
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("timeout") || lower.contains("stalled") {
+                    return Err(Box::new(UpstreamResponse::Transport(transport(
+                        TransportErrorKind::Timeout,
+                        message,
+                    ))));
+                }
+                return Err(Box::new(gate_json_failure(502, &message, dropped_fields)));
+            }
+            None => {
+                return Err(Box::new(gate_json_failure(
+                    502,
+                    "upstream stream ended without any content",
+                    dropped_fields,
+                )));
+            }
+        }
+    }
+}
+
+fn gate_json_failure(status: u16, message: &str, dropped_fields: &[String]) -> UpstreamResponse {
+    UpstreamResponse::Json {
+        status,
+        body: serde_json::json!({"error": {"message": message, "type": "api_error", "code": "api_error"}}),
+        usage: None,
+        retry_after: None,
+        dropped_fields: dropped_fields.to_vec(),
+    }
+}
+
+/// The HTTP status an in-stream error payload stands for, so
+/// the driver's classifier (text rules, retry table, terminal
+/// ranking) judges it exactly like the same error returned
+/// pre-stream: an explicit numeric `code`/`status` wins, then
+/// the known type/code vocabulary (Anthropic `overloaded_error`
+/// is 529, Gemini `RESOURCE_EXHAUSTED` is 429, …), then the
+/// message's own rate-limit/overload wording, else 502. A
+/// stated `retry_after` (seconds) rides along for the retry
+/// floor / terminal `Retry-After`.
+fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duration>) {
+    let retry_after = error
+        .get("retry_after")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(Duration::from_secs_f64);
+    for field in ["code", "status"] {
+        let numeric = error.get(field).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+        if let Some(code) = numeric {
+            if (400..=599).contains(&code) {
+                return (code as u16, retry_after);
+            }
+        }
+    }
+    let vocabulary = ["type", "code", "status"]
+        .iter()
+        .filter_map(|field| error.get(field).and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let status = if vocabulary.contains("rate_limit")
+        || vocabulary.contains("too_many_requests")
+        || vocabulary.contains("resource_exhausted")
+        || vocabulary.contains("quota")
+    {
+        429
+    } else if vocabulary.contains("overloaded") {
+        529
+    } else if vocabulary.contains("authentication")
+        || vocabulary.contains("invalid_api_key")
+        || vocabulary.contains("unauthenticated")
+    {
+        401
+    } else if vocabulary.contains("permission") {
+        403
+    } else if vocabulary.contains("billing") || vocabulary.contains("payment") {
+        402
+    } else if vocabulary.contains("not_found") {
+        404
+    } else if vocabulary.contains("invalid_request") || vocabulary.contains("invalid_argument") {
+        400
+    } else if vocabulary.contains("unavailable") {
+        503
+    } else if vocabulary.contains("deadline") || vocabulary.contains("timeout") {
+        504
+    } else if message.contains("rate limit")
+        || message.contains("too many requests")
+        || message.contains("quota")
+    {
+        429
+    } else if message.contains("overloaded") {
+        529
+    } else {
+        // Includes `api_error`/`server_error`/`internal` and a
+        // provider content block (`content_filter`): a
+        // candidate-scoped 502 the chain can fail over from,
+        // never a client-error verdict on the request itself.
+        502
+    };
+    (status, retry_after)
 }
 
 /// A 2xx JSON body is a usable completion only when it carries
@@ -1877,6 +2185,7 @@ impl UpstreamClient for HttpUpstream {
                     provider_id: req.provider_id.clone(),
                     provider_events: self.provider_events.clone(),
                     failure_cooldown: Duration::from_secs(60),
+                    suppress_neutral: AtomicBool::new(false),
                 }))
             } else {
                 None
@@ -2088,6 +2397,7 @@ impl UpstreamClient for HttpUpstream {
                         provider_id: req.provider_id.clone(),
                         provider_events: self.provider_events.clone(),
                         failure_cooldown: provider.key_pool.default_cooldown(),
+                        suppress_neutral: AtomicBool::new(false),
                     })),
                     None,
                 )
@@ -2292,6 +2602,11 @@ impl HttpUpstream {
 struct PumpParams {
     first_chunk_timeout: Duration,
     stall_timeout: Duration,
+    /// The pre-first-content commit gate holds this stream:
+    /// a failure with zero usable chunks is the gate's to
+    /// return and the driver's to book, so the pump must not
+    /// book its own generic verdict for it.
+    gate: bool,
     deadline: StreamDeadline,
     format: WireFormat,
     model: String,
@@ -2338,7 +2653,14 @@ async fn pump_stream(
     if let Some(c) = &completion {
         match outcome {
             PumpOutcome::Done => c.success(),
-            PumpOutcome::Failed { timeout } => c.failure(timeout),
+            PumpOutcome::Failed {
+                timeout: _,
+                gated: true,
+            } => c.gate_failure(),
+            PumpOutcome::Failed {
+                timeout,
+                gated: false,
+            } => c.failure(timeout),
             // Client went away: no health verdict — but a half-open
             // canary claim must not strand, so release it neutrally.
             PumpOutcome::Abandoned => c.neutral(),
@@ -2777,12 +3099,16 @@ async fn pump_stream_inner(
     let PumpParams {
         first_chunk_timeout,
         stall_timeout,
+        gate,
         deadline,
         format,
         model,
         attempt_started,
         ttft,
     } = params;
+    // A failure before any usable chunk on a gated stream
+    // books no pump verdict (see `gate`).
+    let gated = |verdict: &StreamVerdict| gate && verdict.usable_chunks == 0;
     let mut decoder = PumpDecoder::new(format);
     let mut converter = UpstreamStream::new(format, model);
     let mut verdict = StreamVerdict::default();
@@ -2799,11 +3125,20 @@ async fn pump_stream_inner(
         } else {
             stall_timeout
         });
-        let next = tokio::time::timeout(budget, response.chunk()).await;
+        // A dropped receiver (client disconnect, gate cut)
+        // tears the upstream down at once instead of at the
+        // next chunk or stall timeout: the neutral release
+        // (in-flight, canary claim, key slot) must not wait
+        // out a silent upstream.
+        let next = tokio::select! {
+            biased;
+            next = tokio::time::timeout(budget, response.chunk()) => next,
+            _ = tx.closed() => return PumpOutcome::Abandoned,
+        };
         let (frames, eof) = match next {
             Err(_) => {
                 if deadline.expired() {
-                    return total_timeout_kill(&tx, deadline).await;
+                    return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
                 }
                 send_terminal(
                     &tx,
@@ -2815,7 +3150,10 @@ async fn pump_stream_inner(
                     deadline,
                 )
                 .await;
-                return PumpOutcome::Failed { timeout: true };
+                return PumpOutcome::Failed {
+                    timeout: true,
+                    gated: gated(&verdict),
+                };
             }
             Ok(Err(e)) => {
                 send_terminal(
@@ -2824,7 +3162,10 @@ async fn pump_stream_inner(
                     deadline,
                 )
                 .await;
-                return PumpOutcome::Failed { timeout: false };
+                return PumpOutcome::Failed {
+                    timeout: false,
+                    gated: gated(&verdict),
+                };
             }
             Ok(Ok(None)) => (decoder.finish(), true),
             Ok(Ok(Some(bytes))) => {
@@ -2852,7 +3193,10 @@ async fn pump_stream_inner(
                     deadline,
                 )
                 .await;
-                return PumpOutcome::Failed { timeout: false };
+                return PumpOutcome::Failed {
+                    timeout: false,
+                    gated: gated(&verdict),
+                };
             }
             for chunk in converter.push(&data) {
                 stamp_ttft(&ttft, attempt_started, &chunk);
@@ -2860,7 +3204,7 @@ async fn pump_stream_inner(
                     Ok(()) => {}
                     Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
                     Err(ForwardError::TotalTimeout) => {
-                        return total_timeout_kill(&tx, deadline).await;
+                        return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
                     }
                 }
             }
@@ -2871,7 +3215,10 @@ async fn pump_stream_inner(
                     // however much content preceded it. The client
                     // already has the (converted) error payload.
                     send_terminal(&tx, StreamEvent::Done, deadline).await;
-                    return PumpOutcome::Failed { timeout: false };
+                    return PumpOutcome::Failed {
+                        timeout: false,
+                        gated: gated(&verdict),
+                    };
                 }
                 FrameTerminal::Finish => {
                     // The stream is complete now, even if the
@@ -2887,7 +3234,8 @@ async fn pump_stream_inner(
                                     return PumpOutcome::Abandoned;
                                 }
                                 Err(ForwardError::TotalTimeout) => {
-                                    return total_timeout_kill(&tx, deadline).await;
+                                    return total_timeout_kill(&tx, deadline, gated(&verdict))
+                                        .await;
                                 }
                             }
                         }
@@ -2901,7 +3249,10 @@ async fn pump_stream_inner(
         }
         if decoder.overflowed() {
             send_terminal(&tx, StreamEvent::Error(decoder.failure_message()), deadline).await;
-            return PumpOutcome::Failed { timeout: false };
+            return PumpOutcome::Failed {
+                timeout: false,
+                gated: gated(&verdict),
+            };
         }
         if eof {
             break 'read;
@@ -2928,7 +3279,7 @@ async fn pump_stream_inner(
                 Ok(()) => {}
                 Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
                 Err(ForwardError::TotalTimeout) => {
-                    return total_timeout_kill(&tx, deadline).await;
+                    return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
                 }
             }
         }
@@ -2940,7 +3291,10 @@ async fn pump_stream_inner(
             deadline,
         )
         .await;
-        return PumpOutcome::Failed { timeout: false };
+        return PumpOutcome::Failed {
+            timeout: false,
+            gated: gated(&verdict),
+        };
     }
     if format == WireFormat::Anthropic && verdict.usable_chunks > 0 && !verdict.saw_error {
         for chunk in converter.finish() {
@@ -2949,7 +3303,7 @@ async fn pump_stream_inner(
                 Ok(()) => {}
                 Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
                 Err(ForwardError::TotalTimeout) => {
-                    return total_timeout_kill(&tx, deadline).await;
+                    return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
                 }
             }
         }
@@ -2975,7 +3329,10 @@ async fn pump_stream_inner(
         } else {
             send_terminal(&tx, StreamEvent::Done, deadline).await;
         }
-        return PumpOutcome::Failed { timeout: false };
+        return PumpOutcome::Failed {
+            timeout: false,
+            gated: gated(&verdict),
+        };
     }
     send_terminal(&tx, StreamEvent::Done, deadline).await;
     PumpOutcome::Done
@@ -3083,6 +3440,7 @@ async fn send_terminal(
 async fn total_timeout_kill(
     tx: &mpsc::Sender<StreamEvent>,
     deadline: StreamDeadline,
+    gated: bool,
 ) -> PumpOutcome {
     send_terminal(
         tx,
@@ -3090,7 +3448,10 @@ async fn total_timeout_kill(
         deadline,
     )
     .await;
-    PumpOutcome::Failed { timeout: true }
+    PumpOutcome::Failed {
+        timeout: true,
+        gated,
+    }
 }
 
 /// Set a header fallibly. `RequestBuilder::header` panics on an
@@ -3664,7 +4025,12 @@ enum PumpOutcome {
     Done,
     /// Mid-stream failure: first-chunk timeout, stall, read error, or SSE
     /// overflow. `timeout` distinguishes a stall from other failures.
-    Failed { timeout: bool },
+    /// `gated` marks a failure before any usable chunk on a
+    /// commit-gated stream: the gate returns it as an ordinary
+    /// attempt failure and the driver books the classifier
+    /// verdict, so the pump books nothing (exactly one health
+    /// record, with the error's real status/cooldown).
+    Failed { timeout: bool, gated: bool },
     /// The client went away mid-stream (a send failed). Not the upstream's
     /// fault: no health verdict is recorded.
     Abandoned,
@@ -3708,6 +4074,12 @@ struct StreamCompletion {
     provider_id: String,
     provider_events: Option<Arc<dyn ProviderEventSink>>,
     failure_cooldown: Duration,
+    /// The commit gate cut this stream itself (envelope
+    /// flood / gate deadline) and returns the failure to the
+    /// driver, whose verdict record owns the in-flight/claim
+    /// release: the pump's abandoned-neutral release must not
+    /// also run and eat a sibling attempt's count.
+    suppress_neutral: AtomicBool,
 }
 
 impl StreamCompletion {
@@ -3763,6 +4135,22 @@ impl StreamCompletion {
         }
     }
 
+    /// A gated-out stream: the gate returned the failure to
+    /// the driver, which books the classifier verdict (real
+    /// status, cooldown, backoff) exactly once. The pump
+    /// books nothing here — no health record, no key pacing
+    /// (a 429/401 gate failure paces/rotates through the
+    /// execute loop like a pre-stream error); dropping the
+    /// completion still releases the key's in-flight slot.
+    fn gate_failure(&self) {}
+
+    /// The commit gate is cutting this stream and returning
+    /// the failure to the driver: suppress the abandoned
+    /// neutral release (see `suppress_neutral`).
+    fn suppress_neutral_release(&self) {
+        self.suppress_neutral.store(true, Ordering::SeqCst);
+    }
+
     /// Client disconnected: no success/failure verdict, but release
     /// a half-open canary claim so the provider is not stranded in
     /// HalfOpen until the probe lease expires, and release the
@@ -3770,6 +4158,9 @@ impl StreamCompletion {
     /// decrement it, so without this it leaked prune protection
     /// forever.
     fn neutral(&self) {
+        if self.suppress_neutral.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(health) = &self.health {
             health.release_probe_claim(&self.model, self.probe_claim);
             health.release_in_flight(&self.model);

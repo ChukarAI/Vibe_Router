@@ -540,18 +540,21 @@ async fn stream_forwards_decoded_chunks_then_done() {
 }
 
 #[tokio::test]
-async fn stream_stalled_before_first_chunk_yields_error_event() {
+async fn stream_stalled_before_first_chunk_is_a_gate_timeout() {
     // Headers arrive, no body bytes ever do within the budget.
+    // Wave 69 batch B: the commit gate holds the attempt
+    // uncommitted, so the stall returns as a transport timeout
+    // the driver can fail over on — not a committed stream
+    // whose first event is an error.
     let mock = MockUpstream::sse_then_silence(vec![], Duration::from_millis(400)).await;
     let resp = upstream_for(&mock)
         .execute(req("mock", true, Duration::from_millis(150)))
         .await;
-    let UpstreamResponse::Stream { mut events, .. } = resp else {
-        panic!("expected Stream, got {resp:?}");
-    };
-    match events.recv().await {
-        Some(StreamEvent::Error(_)) => {}
-        other => panic!("expected Error, got {other:?}"),
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::Timeout, "{}", e.message);
+        }
+        other => panic!("expected Transport timeout, got {other:?}"),
     }
 }
 
@@ -1989,10 +1992,15 @@ async fn header_wait_charged_against_first_chunk_budget() {
     r.first_chunk_timeout = Duration::from_millis(350);
     let started = std::time::Instant::now();
     let resp = upstream.execute(r).await;
-    let UpstreamResponse::Stream { mut events, .. } = resp else {
-        panic!("expected Stream, got {resp:?}");
-    };
-    assert!(matches!(events.recv().await, Some(StreamEvent::Error(_))));
+    // Gate: the stall lands before any content, so execute
+    // itself returns the timeout (no stream is handed out).
+    assert!(
+        matches!(
+            resp,
+            UpstreamResponse::Transport(ref e) if e.kind == TransportErrorKind::Timeout
+        ),
+        "expected gate Timeout, got {resp:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_millis(550),
         "first-chunk budget runs from request start, not from headers: {:?}",
@@ -2090,7 +2098,11 @@ async fn missing_secret_key_rotates_to_good_key() {
     assert!(mock.request_text(0).await.contains("Bearer sk-good"));
 }
 
-/// M3: EOF with zero chunks is a failure verdict, not a success.
+/// M3 + wave 69 batch B: EOF with zero chunks is a gate
+/// failure (502 JSON for the driver to classify/fail over),
+/// not a committed stream and not a success. The pump books
+/// no health verdict for it — the driver's classifier record
+/// is the single booking, so health stays untouched here.
 #[tokio::test]
 async fn empty_stream_is_failure_not_success() {
     use vibe_router_health::HealthState;
@@ -2104,27 +2116,25 @@ async fn empty_stream_is_failure_not_success() {
     let resp = upstream
         .execute(req("mock", true, Duration::from_secs(5)))
         .await;
-    let UpstreamResponse::Stream { mut events, .. } = resp else {
-        panic!("expected Stream, got {resp:?}");
-    };
-    let seen = drain_stream(&mut events).await;
     assert!(
-        matches!(seen.last(), Some(StreamEvent::Error(_))),
-        "empty stream must error, got {seen:?}"
+        matches!(resp, UpstreamResponse::Json { status: 502, .. }),
+        "empty stream must gate-fail as 502, got {resp:?}"
     );
-    wait_until(
-        || {
-            health.snapshot().iter().any(|m| {
-                m.model == "mock/m1" && m.last_error.as_ref().is_some_and(|e| e.status == 502)
-            })
-        },
-        "failure recorded in health",
-    )
-    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        health
+            .snapshot()
+            .iter()
+            .all(|m| m.model != "mock/m1" || m.last_error.is_none()),
+        "pump must not book a gated-out stream: {:?}",
+        health.snapshot()
+    );
 }
 
-/// M3: an in-stream error event is a failure verdict even when a
-/// [DONE] follows it.
+/// M3 + wave 69 batch B: an in-stream error before any
+/// content is a gate failure carrying its derived status
+/// (overloaded wording = 529), even when a [DONE] follows it;
+/// the pump books no health verdict (the driver does, once).
 #[tokio::test]
 async fn in_stream_error_event_is_failure() {
     use vibe_router_health::HealthState;
@@ -2142,19 +2152,99 @@ async fn in_stream_error_event_is_failure() {
     let resp = upstream
         .execute(req("mock", true, Duration::from_secs(5)))
         .await;
-    let UpstreamResponse::Stream { mut events, .. } = resp else {
-        panic!("expected Stream, got {resp:?}");
-    };
-    drain_stream(&mut events).await;
-    wait_until(
-        || {
-            health.snapshot().iter().any(|m| {
-                m.model == "mock/m1" && m.last_error.as_ref().is_some_and(|e| e.status == 502)
-            })
-        },
-        "failure recorded in health",
-    )
+    match resp {
+        UpstreamResponse::Json { status, body, .. } => {
+            assert_eq!(status, 529, "{body}");
+            assert_eq!(body["error"]["message"], "overloaded");
+        }
+        other => panic!("expected Json 529 gate failure, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        health
+            .snapshot()
+            .iter()
+            .all(|m| m.model != "mock/m1" || m.last_error.is_none()),
+        "pump must not book a gated-out stream: {:?}",
+        health.snapshot()
+    );
+}
+
+/// Wave 69 batch B: envelope chunks buffer behind the gate
+/// and replay intact, in order, ahead of the first usable
+/// chunk; a refusal delta is usable content and commits.
+#[tokio::test]
+async fn gate_buffers_envelope_then_replays_on_first_content() {
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n".into(),
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0}}\n\n".into(),
+        "data: {\"choices\":[{\"delta\":{\"refusal\":\"no\"}}]}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ])
     .await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("refusal must commit the gate, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    let chunks: Vec<&str> = seen
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Chunk(d) => Some(d.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunks.len(), 4, "{seen:?}");
+    assert!(
+        chunks[0].contains("assistant"),
+        "role envelope first: {chunks:?}"
+    );
+    assert!(
+        chunks[1].contains("prompt_tokens"),
+        "usage envelope second: {chunks:?}"
+    );
+    assert!(chunks[2].contains("refusal"), "refusal third: {chunks:?}");
+    assert_eq!(chunks[3], "[DONE]");
+}
+
+/// Wave 69 batch B: an in-stream 429 rotates to the next key
+/// inside the same execute, exactly like a pre-stream 429.
+#[tokio::test]
+async fn gate_429_rotates_key() {
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Sse {
+            chunks: vec![
+                "data: {\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\"}}\n\n"
+                    .into(),
+            ],
+            silence: None,
+        },
+        crate::mock::Reply::Sse {
+            chunks: vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+                "data: [DONE]\n\n".into(),
+            ],
+            silence: None,
+        },
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry);
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream after key rotation, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, StreamEvent::Chunk(d) if d.contains("hi"))),
+        "{seen:?}"
+    );
+    assert_eq!(mock.request_count(), 2, "both keys were tried");
 }
 
 /// M3 (documented decision): content chunks then EOF without
@@ -2556,9 +2646,10 @@ async fn anthropic_data_only_message_stop_terminates() {
 #[tokio::test]
 async fn anthropic_bare_start_stop_is_failure_verdict() {
     // Item 8: message_start + message_stop with no content booked
-    // as health success before. The client side now agrees: an
-    // Error terminal, not [DONE] + Done over an empty success
-    // (which also booked a 200 usage row).
+    // as health success before. The commit gate now fails the
+    // attempt outright (502, failover-eligible) and the pump
+    // books no verdict: the driver's classifier owns health
+    // for a gated-out attempt.
     let health = Arc::new(vibe_router_health::HealthState::default());
     let mock = MockUpstream::sse(vec![
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
@@ -2570,32 +2661,19 @@ async fn anthropic_bare_start_stop_is_failure_verdict() {
     let resp = upstream
         .execute(req("mock", true, Duration::from_secs(5)))
         .await;
-    let UpstreamResponse::Stream { mut events, .. } = resp else {
-        panic!("expected Stream, got {resp:?}");
-    };
-    let seen = drain_stream(&mut events).await;
     assert!(
-        matches!(seen.last(), Some(StreamEvent::Error(_))),
-        "bare start/stop must end in Error, not Done: {seen:?}"
+        matches!(resp, UpstreamResponse::Json { status: 502, .. }),
+        "bare start/stop is a gate failure: {resp:?}"
     );
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
-        !seen
-            .iter()
-            .any(|e| matches!(e, StreamEvent::Chunk(d) if d.trim() == "[DONE]")),
-        "no [DONE] over an empty completion: {seen:?}"
+        health
+            .snapshot()
+            .into_iter()
+            .find(|h| h.model == "mock/m1")
+            .is_none_or(|h| h.last_error.is_none()),
+        "pump must not book a gated-out attempt"
     );
-    let mut verdict = None;
-    for _ in 0..100 {
-        if let Some(h) = health.snapshot().into_iter().find(|h| h.model == "mock/m1") {
-            if h.last_error.is_some() {
-                verdict = Some(h);
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let verdict = verdict.expect("bare stream must record a failure verdict");
-    assert!(verdict.is_cooling(), "failure verdict cools the model");
 }
 
 #[tokio::test]
@@ -2638,9 +2716,15 @@ async fn anthropic_deltas_after_error_are_not_forwarded() {
     let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
         .execute(req("mock", true, Duration::from_secs(5)))
         .await;
-    let datas = drain_chunks(resp).await;
-    assert!(datas.iter().any(|d| d.contains("boom")), "{datas:?}");
-    assert!(!datas.iter().any(|d| d.contains("late")), "{datas:?}");
+    // The error lands before any content: the gate returns it
+    // as the attempt failure and the late delta never reaches
+    // a client.
+    let UpstreamResponse::Json { status, body, .. } = resp else {
+        panic!("expected gate Json failure, got {resp:?}");
+    };
+    assert_eq!(status, 502);
+    assert!(body.to_string().contains("boom"), "{body}");
+    assert!(!body.to_string().contains("late"), "{body}");
 }
 
 #[tokio::test]

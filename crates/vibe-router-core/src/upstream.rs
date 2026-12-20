@@ -37,6 +37,18 @@ use crate::Capability;
 pub struct ContactSignal {
     own: Arc<AtomicBool>,
     parents: Vec<Arc<AtomicBool>>,
+    /// A stream pump owns this send's health bookkeeping
+    /// (in-flight count + canary claim) while set: the pump's
+    /// terminal/neutral path releases them, so the driver's
+    /// reservation guard must not release them a second time
+    /// when the route future is cancelled during the
+    /// pre-first-content commit gate (wave 69 batch B). The
+    /// transport sets it when the pump spawns behind the gate
+    /// and clears it when the gate returns a failure to the
+    /// driver — from there the driver's own verdict record
+    /// owns the release again, exactly like a JSON failure.
+    pump_own: Arc<AtomicBool>,
+    pump_parents: Vec<Arc<AtomicBool>>,
 }
 
 impl ContactSignal {
@@ -51,9 +63,14 @@ impl ContactSignal {
         let mut parents = Vec::with_capacity(self.parents.len() + 1);
         parents.push(Arc::clone(&self.own));
         parents.extend(self.parents.iter().cloned());
+        let mut pump_parents = Vec::with_capacity(self.pump_parents.len() + 1);
+        pump_parents.push(Arc::clone(&self.pump_own));
+        pump_parents.extend(self.pump_parents.iter().cloned());
         Self {
             own: Arc::new(AtomicBool::new(false)),
             parents,
+            pump_own: Arc::new(AtomicBool::new(false)),
+            pump_parents,
         }
     }
 
@@ -69,6 +86,32 @@ impl ContactSignal {
     /// its children) was dispatched.
     pub fn is_contacted(&self) -> bool {
         self.own.load(Ordering::SeqCst)
+    }
+
+    /// Hand this send's health bookkeeping to the stream pump
+    /// (see `pump_own`): marking a child marks the parent the
+    /// driver holds, like [`Self::mark_contacted`].
+    pub fn mark_pump_owns(&self) {
+        self.pump_own.store(true, Ordering::SeqCst);
+        for parent in &self.pump_parents {
+            parent.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Take the bookkeeping back: the commit gate failed and
+    /// the attempt returns to the driver as an ordinary
+    /// failure, whose verdict record releases in-flight/claim.
+    pub fn clear_pump_owns(&self) {
+        self.pump_own.store(false, Ordering::SeqCst);
+        for parent in &self.pump_parents {
+            parent.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a stream pump currently owns this send's health
+    /// bookkeeping release.
+    pub fn pump_owns(&self) -> bool {
+        self.pump_own.load(Ordering::SeqCst)
     }
 }
 
@@ -274,10 +317,12 @@ pub struct UpstreamRequest {
     /// first streamed chunk) at the time remaining until this
     /// instant, so one `execute` cannot overrun the budget by
     /// multiplying per-attempt timeouts. `None` = only the
-    /// per-phase timeouts above apply. A stream that has *opened*
-    /// inside the budget is not killed at the deadline — the
-    /// deadline bounds getting to first byte, not generation time
-    /// (the stall timeout governs that).
+    /// per-phase timeouts above apply. A gated chat stream that
+    /// has produced its first usable chunk inside the budget is
+    /// not killed at the deadline — the deadline bounds getting
+    /// to first content, not generation time (the stall timeout
+    /// governs that); no usable content by the deadline is a
+    /// timeout attempt failure the driver can fail over on.
     pub deadline: Option<Instant>,
     /// Opt-in cap on the stream's total lifetime, measured from
     /// when the stream opens (2xx headers received). `None` (the

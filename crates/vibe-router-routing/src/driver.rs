@@ -805,10 +805,23 @@ impl<H: HealthView> Drop for ReservationGuard<H> {
                 }
             }
         }
-        if self.in_flight_owned && !in_flight_released {
+        // A stream pump behind the commit gate owns the
+        // in-flight/claim release while the gate holds the
+        // attempt uncommitted (wave 69 batch B): cancelling
+        // the route future there drops the gate's receiver,
+        // the pump abandons neutrally and releases both —
+        // releasing here too would eat a sibling attempt's
+        // in-flight count. The transport clears the flag when
+        // the gate returns a failure, handing ownership back
+        // to this guard / the verdict record.
+        let pump_owns = self
+            .contact
+            .as_ref()
+            .is_some_and(|signal| signal.pump_owns());
+        if self.in_flight_owned && !in_flight_released && !pump_owns {
             self.health.release_in_flight(&self.candidate);
         }
-        if self.release_claim {
+        if self.release_claim && !pump_owns {
             self.health.release_probe_claim(&self.candidate, self.claim);
         }
     }

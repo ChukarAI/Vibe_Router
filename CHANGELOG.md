@@ -6,6 +6,40 @@ such change is called out below.
 
 ## Unreleased
 
+- **Stream commit gate** (wave 69 batch B, part 1).
+  Streaming chat (all three client surfaces, every upstream
+  wire format) is now held uncommitted until the first
+  usable content chunk: envelope chunks buffer (bounded)
+  and replay in order, and a refusal commits as the answer
+  it is. An upstream `200` followed by an in-stream error,
+  an empty stream, or a stall before any content is an
+  ordinary attempt failure instead of a committed `200`
+  SSE stream carrying an error frame: the error payload is
+  classified by its derived status (`overloaded_error`
+  529, `rate_limit_error` 429, auth/permission/not-found/
+  invalid-request and Gemini status vocabulary likewise),
+  same-candidate retry, key rotation, failover,
+  `max_attempts`, request budget, and per-member caps all
+  apply unchanged, the attempt trail records it, health is
+  booked exactly once (the driver's classifier verdict;
+  the pump suppresses its generic verdict for a gated-out
+  stream), no usage row is written for the gated attempt
+  (the terminal row's failover count includes it), and a
+  gated-out attempt neither records nor overwrites a
+  session-affinity pin. After the first usable chunk,
+  behaviour is unchanged: mid-stream failure is terminal
+  with an error frame, no continuation. Client disconnect
+  during the gate abandons the attempt (499, no failover,
+  no health failure). Caveat: response headers now wait
+  for first content, bounded by the first-chunk/stall
+  timeouts and the request budget;
+  `strategy.stream_early_commit_ms` remains the escape
+  hatch for header-timeout proxies — grace expiry commits
+  `200` + keep-alives as before (forfeiting gate failover
+  after commit), while a gate failure inside the grace
+  answers its real HTTP status. No new config knob; side
+  operations, cache replays, and pre-warms are not gated.
+
 - **Wave 69 audit fixes** (batch A). Four proven
   findings: (1) Modality PDF detection copied and
   lowercased whole payload strings (up to the body cap)
