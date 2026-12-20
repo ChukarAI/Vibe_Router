@@ -6,6 +6,18 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 61 numbers sync** (batch C). README/ARCHITECTURE
+  and the introduction brief/demo synced;
+  `preferred_max_latency` soft stated-p50 tiering and the
+  honest `preferred_min_throughput` / p75+ refusal stated,
+  finish-lock choice-identity, multipart bracket-index
+  spellings, and null rerank `search_units` honesty
+  stated. Numbers (wave 61, batches A-B): binary
+  13,401,464 bytes (13.40 MB / 12.78 MiB), 1931 tests
+  (1930 pass / 1 sandbox UDP fail), 61 waves, sampler
+  2272 live samples assignment 200, RSS mean 13.91 MiB,
+  median 13.48 MiB, demo 12 beats exit 0 in 1.6 s.
+
 - **Soft latency preference** (wave 61 batch B).
   `provider.preferred_max_latency` (OpenRouter spelling: a
   number of seconds, or `{"p50": seconds}`) tiers each
