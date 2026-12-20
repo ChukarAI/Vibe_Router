@@ -2350,9 +2350,12 @@ fn cache_bypass_requested(headers: &axum::http::HeaderMap) -> bool {
 /// became a fabricated 4096 or uncapped, `tools: "bogus"`
 /// dropped) instead of the loud 400 an OpenAI upstream would
 /// have given. `null` means unset for these fields, as the
-/// converters already read it. Deeper shape (role/content
-/// dialects) stays the upstream's call: this is a passthrough
-/// gateway. An empty `messages` array is accepted, as before;
+/// converters already read it. Wave 77 batch A extends the
+/// same rule to the role allowlist, known content parts,
+/// the legacy `function_call`, `stop`, `response_format`,
+/// and tool-call `arguments` shapes. Unknown fields/parts
+/// stay forwarded verbatim: this is a passthrough gateway.
+/// An empty `messages` array is accepted, as before;
 /// some upstreams serve it.
 fn validate_chat_shape(body: &Value) -> Option<String> {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
@@ -2391,6 +2394,70 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     if present("tools").is_some_and(|v| !v.is_array()) {
         return Some("`tools` must be an array".into());
     }
+    // Wave 77 batch A: `stop: 42` and a non-string member
+    // dropped toward Anthropic (the converter filtered
+    // members), and a malformed `response_format`
+    // (`type: 42`, `{}`, a json_schema name/strict of the
+    // wrong type) vanished toward native upstreams, which
+    // read only the schema. Loud, naming the entry; valid
+    // shapes (including an unknown future type spelling,
+    // which native converters already refuse loudly and
+    // an OpenAI upstream judges itself) are unchanged.
+    if let Some(stop) = present("stop") {
+        match stop {
+            Value::String(_) => {}
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if !item.is_string() {
+                        return Some(format!("`stop[{i}]` must be a string"));
+                    }
+                }
+            }
+            _ => return Some("`stop` must be a string or an array of strings".into()),
+        }
+    }
+    if let Some(format) = present("response_format") {
+        if !format.is_object() {
+            return Some("`response_format` must be an object".into());
+        }
+        match format.get("type").and_then(Value::as_str) {
+            None => return Some("`response_format.type` must be a string".into()),
+            Some("json_schema") => {
+                let Some(schema) = format.get("json_schema").filter(|v| !v.is_null()) else {
+                    return Some("`response_format.json_schema` must be an object".into());
+                };
+                if !schema.is_object() {
+                    return Some("`response_format.json_schema` must be an object".into());
+                }
+                for field in ["name", "description"] {
+                    if schema
+                        .get(field)
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| !v.is_string())
+                    {
+                        return Some(format!(
+                            "`response_format.json_schema.{field}` must be a string"
+                        ));
+                    }
+                }
+                if schema
+                    .get("strict")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_boolean())
+                {
+                    return Some("`response_format.json_schema.strict` must be a boolean".into());
+                }
+                if schema
+                    .get("schema")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_object())
+                {
+                    return Some("`response_format.json_schema.schema` must be an object".into());
+                }
+            }
+            Some(_) => {}
+        }
+    }
     // Wave 76 batch B (hostile hunt): nested known fields
     // defaulted silently toward Anthropic/Gemini/Ollama
     // upstreams — `content: 42` became an empty turn, a
@@ -2398,12 +2465,19 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     // dropped. Wrong types are loud, naming the entry;
     // unknown fields/parts stay forwarded verbatim.
     for (i, message) in messages.iter().enumerate() {
-        if !message
-            .get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|role| !role.is_empty())
-        {
-            return Some(format!("`messages[{i}].role` must be a non-empty string"));
+        // Wave 77 batch A: an unknown, padded, or
+        // case-variant role demoted to `user` toward
+        // Anthropic. Allowlist exactly the roles every
+        // converter (Anthropic/Gemini/Ollama) and the
+        // OpenAI shape support.
+        match message.get("role").and_then(Value::as_str) {
+            Some("system" | "developer" | "user" | "assistant" | "tool" | "function") => {}
+            _ => {
+                return Some(format!(
+                    "`messages[{i}].role` must be one of \
+                     `system`/`developer`/`user`/`assistant`/`tool`/`function`"
+                ));
+            }
         }
         match message.get("content") {
             None | Some(Value::Null) | Some(Value::String(_)) => {}
@@ -2412,12 +2486,53 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                     if !part.is_object() {
                         return Some(format!("`messages[{i}].content[{j}]` must be an object"));
                     }
-                    if part.get("type").and_then(Value::as_str) == Some("text")
-                        && !part.get("text").is_some_and(Value::is_string)
-                    {
-                        return Some(format!(
-                            "`messages[{i}].content[{j}].text` must be a string"
-                        ));
+                    // Wave 77 batch A: the same silent drop
+                    // for `input_text`/`output_text` text and
+                    // `refusal` parts, and an `input_audio`
+                    // format/data of the wrong type (Gemini
+                    // fabricated a `wav` default).
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("text" | "input_text" | "output_text")
+                            if !part.get("text").is_some_and(Value::is_string) =>
+                        {
+                            return Some(format!(
+                                "`messages[{i}].content[{j}].text` must be a string"
+                            ));
+                        }
+                        Some("refusal") if !part.get("refusal").is_some_and(Value::is_string) => {
+                            return Some(format!(
+                                "`messages[{i}].content[{j}].refusal` must be a string"
+                            ));
+                        }
+                        Some("input_audio") => {
+                            let label = format!("messages[{i}].content[{j}]");
+                            let Some(audio) = part.get("input_audio").filter(|v| !v.is_null())
+                            else {
+                                return Some(format!("`{label}.input_audio` must be an object"));
+                            };
+                            if !audio.is_object() {
+                                return Some(format!("`{label}.input_audio` must be an object"));
+                            }
+                            for field in ["data", "format"] {
+                                if !audio.get(field).is_some_and(Value::is_string) {
+                                    return Some(format!(
+                                        "`{label}.input_audio.{field}` must be a string"
+                                    ));
+                                }
+                                // The flat Responses spelling
+                                // beside a nested object is a
+                                // known field too: a wrong type
+                                // must not vanish.
+                                if part
+                                    .get(field)
+                                    .filter(|v| !v.is_null())
+                                    .is_some_and(|v| !v.is_string())
+                                {
+                                    return Some(format!("`{label}.{field}` must be a string"));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     if part.get("type").and_then(Value::as_str) == Some("image_url")
                         && part
@@ -2444,6 +2559,43 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
             return Some(format!(
                 "`messages[{i}].reasoning_content` must be a string"
             ));
+        }
+        if message
+            .get("refusal")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_string())
+        {
+            return Some(format!("`messages[{i}].refusal` must be a string"));
+        }
+        // Wave 77 batch A: the legacy `function_call` of
+        // the wrong type (or with a wrong-typed name)
+        // vanished toward native upstreams, and a scalar/
+        // array/bool `arguments` was wrapped as a
+        // fabricated `{"value": …}` input. String and
+        // object arguments stay accepted (object tolerance
+        // is by design).
+        if let Some(call) = message.get("function_call").filter(|v| !v.is_null()) {
+            if !call.is_object() {
+                return Some(format!("`messages[{i}].function_call` must be an object"));
+            }
+            if !call
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+            {
+                return Some(format!(
+                    "`messages[{i}].function_call.name` must be a non-empty string"
+                ));
+            }
+            if call
+                .get("arguments")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_string() && !v.is_object())
+            {
+                return Some(format!(
+                    "`messages[{i}].function_call.arguments` must be a string or an object"
+                ));
+            }
         }
         if let Some(tool_calls) = message.get("tool_calls").filter(|v| !v.is_null()) {
             let Some(tool_calls) = tool_calls.as_array() else {
@@ -2475,6 +2627,19 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                     {
                         return Some(format!(
                             "`messages[{i}].tool_calls[{j}].function.name` must be a string"
+                        ));
+                    }
+                    // Wave 77 batch A: scalar/array/bool
+                    // arguments fabricated a `{"value": …}`
+                    // input toward native upstreams.
+                    if function
+                        .get("arguments")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| !v.is_string() && !v.is_object())
+                    {
+                        return Some(format!(
+                            "`messages[{i}].tool_calls[{j}].function.arguments` \
+                             must be a string or an object"
                         ));
                     }
                 }
@@ -2619,23 +2784,178 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
 /// block with `text: 42` vanished, `messages: [42]` became
 /// an empty user turn, a bogus role forwarded, one bad text
 /// block in a mixed turn dropped — so each is a loud 400
-/// naming its entry. Valid shapes keep working, including
-/// verbatim-preserved non-text blocks (only `text` blocks
-/// are inspected). Shared by `/v1/messages` (via
+/// naming its entry. Wave 77 batch A extends this to
+/// image/document `source` shapes (a `data: 42` became an
+/// empty file, a missing media_type a fabricated
+/// `image/png`), recursing into `tool_result.content`, a
+/// content-source document's nested blocks, and `system[]`.
+/// Valid shapes keep working, including verbatim-preserved
+/// unknown blocks and future source types with a sane shape
+/// (a source object with a string `type`); a wrong-typed
+/// known field is loud even on a future source type.
+/// Shared by `/v1/messages` (via
 /// [`validate_anthropic_shape`]) and `count_tokens`.
 fn validate_anthropic_nested(body: &Value) -> Option<String> {
-    fn bad_text_block(blocks: &[Value], label: &str) -> Option<String> {
-        for (i, block) in blocks.iter().enumerate() {
-            if block.get("type").and_then(Value::as_str) == Some("text")
-                && !block.get("text").is_some_and(Value::is_string)
+    fn validate_media_block(block: &Value, label: &str) -> Option<String> {
+        for field in ["title", "context"] {
+            if block
+                .get(field)
+                .is_some_and(|v| !v.is_string() && !v.is_null())
             {
-                return Some(format!("`{label}[{i}].text` must be a string"));
+                return Some(format!("`{label}.{field}` must be a string"));
+            }
+        }
+        let Some(source) = block.get("source").filter(|v| !v.is_null()) else {
+            return Some(format!("`{label}.source` must be an object"));
+        };
+        if !source.is_object() {
+            return Some(format!("`{label}.source` must be an object"));
+        }
+        let Some(kind) = source.get("type").and_then(Value::as_str) else {
+            return Some(format!("`{label}.source.type` must be a string"));
+        };
+        // Known fields of the wrong type are loud on every
+        // source type, future ones included: the translator
+        // reads them with `as_str` and would drop them.
+        for field in ["media_type", "data", "url", "file_id", "text"] {
+            if source
+                .get(field)
+                .is_some_and(|v| !v.is_string() && !v.is_null())
+            {
+                return Some(format!("`{label}.source.{field}` must be a string"));
+            }
+        }
+        if source
+            .get("content")
+            .is_some_and(|v| !v.is_array() && !v.is_null())
+        {
+            return Some(format!(
+                "`{label}.source.content` must be an array of content blocks"
+            ));
+        }
+        // Required fields per known source type. A `text`
+        // document source carries its text in `data`
+        // (Anthropic's spelling); `media_type` there is
+        // optional and defaults in translation, unlike
+        // `base64`, where a missing media type fabricated
+        // one. An unknown future type requires nothing
+        // beyond the sane shape checked above.
+        let required: &[&str] = match kind {
+            "base64" => &["media_type", "data"],
+            "url" => &["url"],
+            "text" => &["data"],
+            "file" => &["file_id"],
+            "content" => &["content"],
+            _ => &[],
+        };
+        for field in required {
+            let valid = if *field == "content" {
+                source.get(field).is_some_and(Value::is_array)
+            } else {
+                source.get(field).is_some_and(Value::is_string)
+            };
+            if !valid {
+                let shape = if *field == "content" {
+                    "an array of content blocks"
+                } else {
+                    "a string"
+                };
+                return Some(format!("`{label}.source.{field}` must be {shape}"));
+            }
+        }
+        if kind == "content" {
+            if let Some(blocks) = source.get("content").and_then(Value::as_array) {
+                return validate_blocks(blocks, &format!("{label}.source.content"));
+            }
+        }
+        None
+    }
+    fn validate_blocks(blocks: &[Value], label: &str) -> Option<String> {
+        for (i, block) in blocks.iter().enumerate() {
+            let label = format!("{label}[{i}]");
+            let bad = match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if !block.get("text").is_some_and(Value::is_string) {
+                        Some(format!("`{label}.text` must be a string"))
+                    } else {
+                        None
+                    }
+                }
+                Some("image" | "document") => validate_media_block(block, &label),
+                Some("thinking") => {
+                    if !block.get("thinking").is_some_and(Value::is_string) {
+                        Some(format!("`{label}.thinking` must be a string"))
+                    } else if block
+                        .get("signature")
+                        .is_some_and(|v| !v.is_string() && !v.is_null())
+                    {
+                        Some(format!("`{label}.signature` must be a string"))
+                    } else {
+                        None
+                    }
+                }
+                Some("tool_use") => {
+                    if !block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                    {
+                        Some(format!("`{label}.id` must be a non-empty string"))
+                    } else if !block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty())
+                    {
+                        Some(format!("`{label}.name` must be a non-empty string"))
+                    } else if block
+                        .get("input")
+                        .is_some_and(|v| !v.is_object() && !v.is_null())
+                    {
+                        Some(format!("`{label}.input` must be an object"))
+                    } else {
+                        None
+                    }
+                }
+                Some("tool_result") => {
+                    if !block
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
+                    {
+                        Some(format!("`{label}.tool_use_id` must be a non-empty string"))
+                    } else if block
+                        .get("is_error")
+                        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+                    {
+                        Some(format!("`{label}.is_error` must be a boolean"))
+                    } else if block
+                        .get("content")
+                        .is_some_and(|v| !v.is_string() && !v.is_array() && !v.is_null())
+                    {
+                        Some(format!(
+                            "`{label}.content` must be a string or an array \
+                             of content blocks"
+                        ))
+                    } else if let Some(nested) = block.get("content").and_then(Value::as_array) {
+                        validate_blocks(nested, &format!("{label}.content"))
+                    } else {
+                        None
+                    }
+                }
+                Some("search_result") => block
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|nested| validate_blocks(nested, &format!("{label}.content"))),
+                _ => None,
+            };
+            if let Some(message) = bad {
+                return Some(message);
             }
         }
         None
     }
     if let Some(system) = body.get("system").and_then(Value::as_array) {
-        if let Some(message) = bad_text_block(system, "system") {
+        if let Some(message) = validate_blocks(system, "system") {
             return Some(message);
         }
     }
@@ -2661,77 +2981,10 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
             match message.get("content") {
                 Some(Value::String(_)) | None => {}
                 Some(Value::Array(blocks)) => {
-                    if let Some(message) = bad_text_block(blocks, &format!("messages[{i}].content"))
+                    if let Some(message) =
+                        validate_blocks(blocks, &format!("messages[{i}].content"))
                     {
                         return Some(message);
-                    }
-                    for (j, block) in blocks.iter().enumerate() {
-                        let label = format!("messages[{i}].content[{j}]");
-                        let bad = match block.get("type").and_then(Value::as_str) {
-                            Some("thinking") => {
-                                if !block.get("thinking").is_some_and(Value::is_string) {
-                                    Some(format!("`{label}.thinking` must be a string"))
-                                } else if block
-                                    .get("signature")
-                                    .is_some_and(|v| !v.is_string() && !v.is_null())
-                                {
-                                    Some(format!("`{label}.signature` must be a string"))
-                                } else {
-                                    None
-                                }
-                            }
-                            Some("tool_use") => {
-                                if !block
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|id| !id.is_empty())
-                                {
-                                    Some(format!("`{label}.id` must be a non-empty string"))
-                                } else if !block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|name| !name.is_empty())
-                                {
-                                    Some(format!("`{label}.name` must be a non-empty string"))
-                                } else if block
-                                    .get("input")
-                                    .is_some_and(|v| !v.is_object() && !v.is_null())
-                                {
-                                    Some(format!("`{label}.input` must be an object"))
-                                } else {
-                                    None
-                                }
-                            }
-                            Some("tool_result") => {
-                                if !block
-                                    .get("tool_use_id")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|id| !id.is_empty())
-                                {
-                                    Some(format!(
-                                        "`{label}.tool_use_id` must be a non-empty string"
-                                    ))
-                                } else if block
-                                    .get("is_error")
-                                    .is_some_and(|v| !v.is_boolean() && !v.is_null())
-                                {
-                                    Some(format!("`{label}.is_error` must be a boolean"))
-                                } else if block.get("content").is_some_and(|v| {
-                                    !v.is_string() && !v.is_array() && !v.is_null()
-                                }) {
-                                    Some(format!(
-                                        "`{label}.content` must be a string or an array \
-                                         of content blocks"
-                                    ))
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        };
-                        if let Some(message) = bad {
-                            return Some(message);
-                        }
                     }
                 }
                 Some(_) => {
@@ -20593,5 +20846,440 @@ mod wave28_quota_tests {
             false,
             "unknown is ineligible under a requirement: {body}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave77_batch_a_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    fn anthropic_with_block(block: Value) -> Value {
+        json!({"model": "a/m", "max_tokens": 16,
+               "messages": [{"role": "user", "content": [
+                   {"type": "text", "text": "hi"}, block]}]})
+    }
+
+    #[test]
+    fn anthropic_image_document_source_wrong_types_are_loud() {
+        // Wave 77 batch A: image/document `source` nested
+        // wrong types silently dropped or fabricated
+        // (`data: 42` became an empty file, a missing
+        // media_type became image/png, a url `42` became
+        // an empty file_data). Each names its entry,
+        // including nested in tool_result.content, in a
+        // content-source document, and in system[].
+        let valid = json!({
+            "model": "a/m", "max_tokens": 16,
+            "system": [
+                {"type": "text", "text": "be nice"},
+                {"type": "document", "title": "sys.pdf", "context": "ctx",
+                 "source": {"type": "base64", "media_type": "application/pdf",
+                            "data": "AA=="}},
+            ],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64",
+                        "media_type": "image/png", "data": "AA=="}},
+                    {"type": "image", "source": {"type": "url",
+                        "url": "https://example.test/i.png"}},
+                    {"type": "image", "source": {"type": "file",
+                        "file_id": "file_1"}},
+                    {"type": "document", "title": "a.pdf", "context": "c",
+                     "source": {"type": "text", "data": "hello"}},
+                    {"type": "document", "source": {"type": "content",
+                        "content": [
+                            {"type": "text", "text": "inner"},
+                            {"type": "image", "source": {"type": "base64",
+                                "media_type": "image/png", "data": "AA=="}},
+                        ]}},
+                    // A future source type with a sane shape
+                    // stays verbatim-preserved, not rejected.
+                    {"type": "image", "source": {"type": "hologram",
+                        "payload": {"depth": 3}}},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "shot",
+                     "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1",
+                     "content": [
+                         {"type": "image", "source": {"type": "url",
+                             "url": "https://example.test/s.png"}},
+                         {"type": "document", "source": {"type": "base64",
+                             "media_type": "application/pdf",
+                             "data": "AA=="}},
+                     ]}]},
+            ],
+        });
+        assert_eq!(validate_anthropic_shape(&valid), None, "{valid}");
+        assert_eq!(validate_anthropic_nested(&valid), None, "{valid}");
+
+        for (body, needle) in [
+            (
+                anthropic_with_block(json!({"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png",
+                    "data": 42}})),
+                "messages[0].content[1].source.data",
+            ),
+            (
+                anthropic_with_block(json!({"type": "image", "source": {
+                    "type": "base64", "data": "AA=="}})),
+                "messages[0].content[1].source.media_type",
+            ),
+            (
+                anthropic_with_block(json!({"type": "document", "source": {
+                    "type": "base64", "media_type": 42, "data": "AA=="}})),
+                "messages[0].content[1].source.media_type",
+            ),
+            (
+                anthropic_with_block(json!({"type": "image",
+                    "source": "https://example.test/i.png"})),
+                "messages[0].content[1].source",
+            ),
+            (
+                anthropic_with_block(json!({"type": "image"})),
+                "messages[0].content[1].source",
+            ),
+            (
+                anthropic_with_block(json!({"type": "image", "source": {
+                    "type": 42, "data": "AA=="}})),
+                "messages[0].content[1].source.type",
+            ),
+            (
+                anthropic_with_block(json!({"type": "image", "source": {
+                    "data": "AA=="}})),
+                "messages[0].content[1].source.type",
+            ),
+            (
+                anthropic_with_block(json!({"type": "document", "source": {
+                    "type": "url", "url": 42}})),
+                "messages[0].content[1].source.url",
+            ),
+            (
+                anthropic_with_block(json!({"type": "document", "source": {
+                    "type": "url"}})),
+                "messages[0].content[1].source.url",
+            ),
+            (
+                anthropic_with_block(json!({"type": "document", "source": {
+                    "type": "text", "data": 42}})),
+                "messages[0].content[1].source.data",
+            ),
+            (
+                anthropic_with_block(json!({"type": "image", "source": {
+                    "type": "file", "file_id": 42}})),
+                "messages[0].content[1].source.file_id",
+            ),
+            (
+                anthropic_with_block(json!({"type": "document", "source": {
+                    "type": "content", "content": 42}})),
+                "messages[0].content[1].source.content",
+            ),
+            (
+                anthropic_with_block(json!({"type": "document", "source": {
+                    "type": "content", "content": [
+                        {"type": "image", "source": {"type": "base64",
+                            "media_type": "image/png", "data": 42}}]}})),
+                "messages[0].content[1].source.content[0].source.data",
+            ),
+            (
+                anthropic_with_block(json!({"type": "document", "title": 42,
+                    "source": {"type": "text", "data": "x"}})),
+                "messages[0].content[1].title",
+            ),
+            (
+                anthropic_with_block(json!({"type": "document",
+                    "context": 42,
+                    "source": {"type": "text", "data": "x"}})),
+                "messages[0].content[1].context",
+            ),
+            // A future source type does not excuse a
+            // wrong-typed known field.
+            (
+                anthropic_with_block(json!({"type": "image", "source": {
+                    "type": "hologram", "data": 42}})),
+                "messages[0].content[1].source.data",
+            ),
+            (
+                json!({"model": "a/m", "max_tokens": 16,
+                       "messages": [{"role": "user", "content": [
+                           {"type": "tool_result", "tool_use_id": "t1",
+                            "content": [
+                                {"type": "image", "source": {
+                                    "type": "url", "url": 42}}]}]}]}),
+                "messages[0].content[0].content[0].source.url",
+            ),
+            (
+                json!({"model": "a/m", "max_tokens": 16,
+                       "system": [{"type": "document", "source": {
+                           "type": "base64",
+                           "media_type": "application/pdf", "data": 42}}],
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                "system[0].source.data",
+            ),
+        ] {
+            let message = validate_anthropic_shape(&body)
+                .unwrap_or_else(|| panic!("{needle} wrong type accepted: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+            // count_tokens shares the nested validator.
+            let message = validate_anthropic_nested(&body)
+                .unwrap_or_else(|| panic!("{needle} accepted by nested: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_bad_media_source_is_400_on_messages_and_count_tokens() {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let body = anthropic_with_block(json!({"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": 42}}));
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router(state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let value: Value = serde_json::from_slice(&bytes).expect("json body");
+            let message = value["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("messages[0].content[1].source.data"),
+                "{path}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_unknown_or_padded_role_is_loud() {
+        // Wave 77 batch A: an unknown/padded/case-variant
+        // role demoted to `user` toward Anthropic (and
+        // errored only toward Gemini/Ollama). The roles
+        // every converter supports keep working.
+        for role in [
+            "system",
+            "developer",
+            "user",
+            "assistant",
+            "tool",
+            "function",
+        ] {
+            let body = json!({"model": "a/m",
+                              "messages": [{"role": role, "content": "hi"}]});
+            assert_eq!(validate_chat_shape(&body), None, "{role}");
+        }
+        for role in ["bogus", " user", "user ", "User", "SYSTEM", "model", ""] {
+            let body = json!({"model": "a/m",
+                              "messages": [{"role": "user", "content": "hi"},
+                                           {"role": role, "content": "hi"}]});
+            let message =
+                validate_chat_shape(&body).unwrap_or_else(|| panic!("role {role:?} accepted"));
+            assert!(message.contains("messages[1].role"), "{role:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn chat_known_part_and_legacy_call_wrong_types_are_loud() {
+        // Wave 77 batch A: input_text/refusal parts, the
+        // legacy function_call, and input_audio format
+        // vanished or defaulted toward native upstreams.
+        let valid = json!({"model": "a/m", "messages": [
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "hi"},
+                {"type": "input_audio", "input_audio": {
+                    "data": "AA==", "format": "wav"}}]},
+            {"role": "assistant", "content": [
+                {"type": "refusal", "refusal": "no"}],
+             "function_call": {"name": "f", "arguments": "{}"}},
+        ]});
+        assert_eq!(validate_chat_shape(&valid), None, "{valid}");
+        for (body, needle) in [
+            (
+                json!({"model": "a/m", "messages": [{"role": "user",
+                    "content": [{"type": "input_text", "text": 42}]}]}),
+                "messages[0].content[0].text",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "assistant",
+                    "content": [{"type": "refusal", "refusal": 42}]}]}),
+                "messages[0].content[0].refusal",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "assistant",
+                    "content": [{"type": "output_text", "text": 42}]}]}),
+                "messages[0].content[0].text",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "assistant",
+                    "content": "x", "refusal": 42}]}),
+                "messages[0].refusal",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "assistant",
+                    "content": null, "function_call": "f"}]}),
+                "messages[0].function_call",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "assistant",
+                    "content": null,
+                    "function_call": {"name": 42, "arguments": "{}"}}]}),
+                "messages[0].function_call.name",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "assistant",
+                    "content": null, "function_call": {}}]}),
+                "messages[0].function_call.name",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "assistant",
+                    "content": null,
+                    "function_call": {"name": "f", "arguments": 42}}]}),
+                "messages[0].function_call.arguments",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {
+                        "data": "AA==", "format": 42}}]}]}),
+                "messages[0].content[0].input_audio.format",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {
+                        "data": 42, "format": "wav"}}]}]}),
+                "messages[0].content[0].input_audio.data",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "user",
+                    "content": [{"type": "input_audio",
+                                 "input_audio": "wav"}]}]}),
+                "messages[0].content[0].input_audio",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {
+                        "data": "AA=="}}]}]}),
+                "messages[0].content[0].input_audio.format",
+            ),
+        ] {
+            let message = validate_chat_shape(&body)
+                .unwrap_or_else(|| panic!("{needle} wrong type accepted: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+        }
+    }
+
+    #[test]
+    fn chat_stop_and_response_format_wrong_shapes_are_loud() {
+        // Wave 77 batch A: `stop: 42` / `stop: ["END", 42]`
+        // dropped toward Anthropic, and a malformed
+        // response_format (`type: 42`, `{}`, a json_schema
+        // name/strict of the wrong type) vanished toward
+        // native upstreams. Valid shapes are unchanged.
+        let base = json!({"model": "a/m",
+                          "messages": [{"role": "user", "content": "hi"}]});
+        for (field, value) in [
+            ("stop", json!("END")),
+            ("stop", json!(["END", "STOP"])),
+            ("stop", json!([])),
+            ("stop", Value::Null),
+            ("response_format", json!({"type": "text"})),
+            ("response_format", json!({"type": "json_object"})),
+            (
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {
+                    "name": "r", "description": "d", "strict": true,
+                    "schema": {"type": "object"}}}),
+            ),
+            ("response_format", Value::Null),
+        ] {
+            let mut body = base.clone();
+            body[field] = value;
+            assert_eq!(validate_chat_shape(&body), None, "{body}");
+        }
+        for (field, value, needle) in [
+            ("stop", json!(42), "stop"),
+            ("stop", json!(true), "stop"),
+            ("stop", json!(["END", 42]), "stop[1]"),
+            ("response_format", json!(42), "response_format"),
+            ("response_format", json!("json"), "response_format"),
+            ("response_format", json!({}), "response_format.type"),
+            (
+                "response_format",
+                json!({"type": 42}),
+                "response_format.type",
+            ),
+            (
+                "response_format",
+                json!({"type": "json_schema", "json_schema": 42}),
+                "response_format.json_schema",
+            ),
+            (
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {
+                    "name": 42, "schema": {"type": "object"}}}),
+                "response_format.json_schema.name",
+            ),
+            (
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {
+                    "name": "r", "strict": "yes",
+                    "schema": {"type": "object"}}}),
+                "response_format.json_schema.strict",
+            ),
+            (
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {
+                    "name": "r", "description": 42,
+                    "schema": {"type": "object"}}}),
+                "response_format.json_schema.description",
+            ),
+            (
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {
+                    "name": "r", "schema": "object"}}),
+                "response_format.json_schema.schema",
+            ),
+        ] {
+            let mut body = base.clone();
+            body[field] = value;
+            let message = validate_chat_shape(&body)
+                .unwrap_or_else(|| panic!("{needle} wrong shape accepted: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+        }
+    }
+
+    #[test]
+    fn chat_tool_call_arguments_scalar_array_bool_are_loud() {
+        // Wave 77 batch A: `arguments: 42` / `[1]` / `true`
+        // was wrapped as a fabricated `{"value": …}` input
+        // toward native upstreams. String and object
+        // (tolerated by design) stay accepted.
+        let with_arguments = |arguments: Value| {
+            json!({"model": "a/m", "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {
+                        "name": "f", "arguments": arguments}}]}]})
+        };
+        for arguments in [json!("{\"x\":1}"), json!({"x": 1}), Value::Null] {
+            let body = with_arguments(arguments);
+            assert_eq!(validate_chat_shape(&body), None, "{body}");
+        }
+        for arguments in [json!(42), json!([1]), json!(true)] {
+            let body = with_arguments(arguments);
+            let message = validate_chat_shape(&body)
+                .unwrap_or_else(|| panic!("arguments wrong type accepted: {body}"));
+            assert!(
+                message.contains("messages[0].tool_calls[0].function.arguments"),
+                "{message}"
+            );
+        }
     }
 }

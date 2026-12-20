@@ -1206,7 +1206,18 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
                     match item_obj.get("arguments") {
                         None | Some(Value::Null) => "{}".to_string(),
                         Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
+                        // Object tolerance is by design (the
+                        // chat surface accepts it too); a
+                        // scalar/array/bool was stringified
+                        // into a fabricated argument string
+                        // (wave 77 batch A).
+                        Some(other @ Value::Object(_)) => other.to_string(),
+                        Some(_) => {
+                            return Err(ResponsesError::new(
+                                format!("`input[{i}].arguments` must be a string or an object"),
+                                format!("input[{i}].arguments"),
+                            ));
+                        }
                     }
                 } else {
                     let input = match item_obj.get("input") {
@@ -4253,5 +4264,30 @@ mod tests {
             assert_eq!(event["sequence_number"], i);
         }
         assert_eq!(events.last().unwrap()["response"], resp);
+    }
+    #[test]
+    fn function_call_arguments_scalar_array_bool_are_loud() {
+        // Wave 77 batch A: a non-string non-object
+        // `arguments` was stringified into a fabricated
+        // callable argument string. String and object
+        // (tolerated by design) stay accepted.
+        for arguments in [json!(42), json!([1]), json!(true)] {
+            let err = reject(json!({"model": "m", "input": [
+                {"type": "function_call", "call_id": "c1", "name": "f",
+                 "arguments": arguments}]}));
+            assert_eq!(
+                err.param.as_deref(),
+                Some("input[0].arguments"),
+                "{}",
+                err.message
+            );
+        }
+        for arguments in [json!("{\"x\":1}"), json!({"x": 1}), Value::Null] {
+            let (canonical, _) = translate(json!({"model": "m", "input": [
+                {"type": "function_call", "call_id": "c1", "name": "f",
+                 "arguments": arguments}]}));
+            let rendered = &canonical["messages"][0]["tool_calls"][0]["function"]["arguments"];
+            assert!(rendered.is_string(), "{canonical}");
+        }
     }
 }
