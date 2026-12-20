@@ -6,6 +6,21 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 54 numbers sync** (batch C). README/ARCHITECTURE
+  numbers sync to wave 54 and ARCHITECTURE gains the
+  webhook-alerts operational bullet (README/CHANGELOG
+  already carried it from batch B); introduction
+  brief/demo numbers updated to match. Numbers (wave 54,
+  batches A–C): binary 13,211,384 bytes (13.21 MB /
+  12.60 MiB), 1849 tests (1848 pass / 1 sandbox UDP
+  fail), 54 waves, sampler 1875 assignment-200
+  one-minute samples (mean RSS 13.87 MiB, median
+  13.48 MiB, range 7.6–20.6 MiB,
+  2026-12-18T15:05Z–2026-12-20T00:31Z; 2
+  redeploy-moment 000 rows, 16 pid-0 rows), live
+  models 55 entries (17 with stated tier, 38 with a
+  latency figure, feed-dependent), assignment 200.
+
 - **Wave 54 webhook alerts** (batch B). Opt-in `[alerts]`
   operator webhook: `budget.threshold_crossed` /
   `budget.exhausted` (once per UTC day each, threshold
