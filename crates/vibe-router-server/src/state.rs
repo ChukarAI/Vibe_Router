@@ -242,6 +242,14 @@ pub struct AppState {
     /// every call, so every model looked newly created on each
     /// listing.
     pub started_at_unix: u64,
+    /// Shutdown drain has begun (Ctrl-C / SIGTERM received):
+    /// set once by the serve loop's shutdown signal, never
+    /// cleared. `GET /health/ready` reads it so an
+    /// orchestrator probing during the drain sees
+    /// `503 draining` instead of a ready verdict from a
+    /// process that is leaving; liveness stays `200` while
+    /// the process still serves.
+    draining: AtomicBool,
     /// TTL cache for the trailing-24h per-model usage aggregates
     /// behind `GET /v1/models`, `GET /v1/assignment`, and the
     /// measured-stats feed. The aggregate scan is O(rows in
@@ -1929,6 +1937,7 @@ impl AppState {
             failed_auth: FailedAuthAtomics::default(),
             admin_mutations: tokio::sync::Mutex::new(()),
             started_at_unix: now_unix_secs().max(0) as u64,
+            draining: AtomicBool::new(false),
             aggregates_cache: tokio::sync::Mutex::new(None),
             costs_cache: tokio::sync::Mutex::new(None),
             totals_cache: tokio::sync::Mutex::new(None),
@@ -2037,6 +2046,18 @@ impl AppState {
 
     pub fn router(&self) -> Arc<AppRouter> {
         self.router.read().clone()
+    }
+
+    /// Mark shutdown drain as begun. Called by the serve
+    /// loop the moment Ctrl-C / SIGTERM resolves, before
+    /// connections drain; one-way, idempotent.
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether shutdown drain has begun (readiness probe).
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
     }
 
     /// Whether inference keys are configured. Read from the same

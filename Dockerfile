@@ -29,7 +29,11 @@ USER vibe
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 20128
+# Readiness, not /v1/models: the probe is unauthenticated, so the
+# healthcheck keeps working when server.api_keys/admin_keys are set
+# (the keyed listing 401'd forever and restart-looped a healthy
+# gateway). Readiness = process + storage + not draining only.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:20128/v1/models >/dev/null || exit 1
+  CMD curl -fsS http://127.0.0.1:20128/health/ready >/dev/null || exit 1
 ENTRYPOINT ["vibe-router"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "20128", "--config", "/data/vibe-router.toml"]

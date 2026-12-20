@@ -42,7 +42,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
-use crate::routes::{surface_of, Surface};
+use crate::routes::{is_health_probe_path, surface_of, Surface};
 use crate::state::{bind_is_loopback, AppState};
 
 /// Strict Content-Security-Policy for the embedded dashboard. Scripts load only
@@ -337,6 +337,10 @@ fn vary_origin(resp: &mut Response) {
 ///   another hostname once a key protects the surface. (The
 ///   dashboard HTML itself stays guarded while inference is
 ///   open — it is the open surface's front door.)
+/// * The health probes (`/health/live`, `/healthz`,
+///   `/health/ready`, `/readyz`) are unauthenticated on
+///   every configuration, so they are guarded whenever the
+///   bind is loopback, keys or not.
 /// * A non-loopback bind is a deliberate LAN/VPS deployment
 ///   whose clients legitimately arrive under other hostnames —
 ///   untouched on every surface.
@@ -360,10 +364,13 @@ fn host_guard_failure(state: &Arc<AppState>, req: &Request) -> Option<Response> 
         return None;
     }
     let (inference_keyed, admin_keyed) = state.auth_flags();
-    if inference_keyed {
+    if inference_keyed && !is_health_probe_path(req.uri().path()) {
         // Inference keyed: /v1/* and the dashboard are behind
         // the key, and /api/* falls back to it when no admin
-        // keys are set. Nothing unauthenticated to rebind to.
+        // keys are set. Nothing unauthenticated to rebind to
+        // — except the health probes, which answer without a
+        // key by design and so keep the loopback Host
+        // allowlist even on a keyed server.
         return None;
     }
     if surface_of(req.uri().path()) == Surface::Admin && admin_keyed {

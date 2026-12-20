@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Unauthenticated health probes, models retrieve**
+  (wave 62 batch B). `GET /health/live` (alias
+  `/healthz`) answers `200 {"status":"ok"}` while the
+  process serves, with no auth, no dependency checks,
+  and no inventory/config/version detail;
+  `GET /health/ready` (alias `/readyz`) answers `200`
+  only when config is loaded, storage answers a cheap
+  bounded ping (writer liveness plus `SELECT 1` under a
+  500 ms lock bound), and the shutdown drain has not
+  begun, else `503` with a fixed-vocabulary reason
+  (`storage_unavailable` / `draining`). Readiness never
+  claims upstream/provider health. On a loopback bind
+  the probes keep the DNS-rebinding Host guard even on a
+  keyed server. The Dockerfile `HEALTHCHECK` now curls
+  `/health/ready` instead of the keyed `/v1/models`,
+  which 401'd forever once `server.api_keys` /
+  `admin_keys` were set and restart-looped a healthy
+  gateway. `GET /v1/models/{id}` (OpenAI
+  models.retrieve, rest-of-path id) returns exactly the
+  listing entry for that id under the same read-only
+  auth, combos and auto models included; unlisted ids
+  are an honest `404` (`model_not_found`).
+
 - **Wave 61 numbers sync** (batch C). README/ARCHITECTURE
   and the introduction brief/demo synced;
   `preferred_max_latency` soft stated-p50 tiering and the

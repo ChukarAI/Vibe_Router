@@ -3022,6 +3022,29 @@ impl ProviderStore for SqliteStore {
 
 #[async_trait]
 impl StorageBackend for SqliteStore {
+    /// Readiness ping: the writer must be alive (a dead
+    /// writer means accepted usage rows may not commit) and
+    /// the connection must answer `SELECT 1` within a
+    /// bounded lock wait. `try_lock_for`, not `lock`: a
+    /// dashboard scan holding the connection mutex must make
+    /// the probe fail fast (storage not answering cheaply
+    /// right now) rather than queue the probe behind the
+    /// scan and stall the orchestrator's health check.
+    async fn ping(&self) -> BackendResult<()> {
+        self.check_writer_alive()?;
+        let conn = self
+            .conn
+            .try_lock_for(Duration::from_millis(500))
+            .ok_or_else(|| {
+                BackendError::Unavailable(
+                    "storage connection busy beyond the readiness ping bound".into(),
+                )
+            })?;
+        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        Ok(())
+    }
+
     async fn get_providers(&self) -> BackendResult<Vec<Provider>> {
         let conn = self.conn.lock();
         let mut stmt = conn
@@ -5060,6 +5083,18 @@ mod tests {
             failovers: 0,
             ..UsageRecord::default()
         }
+    }
+
+    /// Readiness ping (wave 62 batch B): a live store
+    /// answers; it is a `SELECT 1` plus writer liveness,
+    /// never a scan or a write, so repeated pings leave
+    /// the store untouched.
+    #[tokio::test]
+    async fn ping_answers_on_live_store() {
+        let store = SqliteStore::open_sync(":memory:").unwrap();
+        store.ping().await.expect("live store pings");
+        store.ping().await.expect("ping is repeatable");
+        assert_eq!(store.totals().unwrap().requests, 0, "ping wrote nothing");
     }
 
     #[tokio::test]

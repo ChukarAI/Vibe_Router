@@ -48,6 +48,19 @@ pub type BackendResult<T> = Result<T, BackendError>;
 /// caller learns which it is holding.
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
+    /// Cheap bounded liveness ping for readiness probes
+    /// (`GET /health/ready`): `Ok` only when the store can
+    /// answer now. The default delegates to
+    /// [`Self::get_rates`], a small read every backend
+    /// implements; the SQLite backend overrides it with a
+    /// writer-liveness check plus `SELECT 1` under a bounded
+    /// lock wait, so a long scan holding the connection
+    /// mutex makes readiness fail fast instead of queueing
+    /// behind it. Never a scan, never a write.
+    async fn ping(&self) -> BackendResult<()> {
+        self.get_rates().await.map(|_| ())
+    }
+
     // -- providers ---------------------------------------------------------
     async fn get_providers(&self) -> BackendResult<Vec<Provider>>;
     async fn save_provider(&self, provider: &Provider) -> BackendResult<()>;

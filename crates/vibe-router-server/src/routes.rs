@@ -8936,7 +8936,25 @@ pub async fn models(
         Ok(filters) => filters,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
-    let registry = router_registry(&state);
+    match models_data(&state, &filters).await {
+        Ok(data) => Json(json!({"object": "list", "data": data})).into_response(),
+        Err(resp) => *resp,
+    }
+}
+
+/// The advertised model entries behind `GET /v1/models`,
+/// shared verbatim with `GET /v1/models/{id}` (models
+/// retrieve) so the single-model answer can never drift
+/// from the listing: same stated fields, same persisted
+/// rates, combo aggregation, alias targets, measured /
+/// stated latency block, and rate-limit state. `filters`
+/// is the listing's query filter set; retrieve passes the
+/// empty filter and picks its entry out of the full list.
+async fn models_data(
+    state: &Arc<AppState>,
+    filters: &ModelFilters,
+) -> Result<Vec<Value>, Box<Response>> {
+    let registry = router_registry(state);
     let mut list = registry.list();
 
     // Explicitly persisted rates are the operator's current stated price
@@ -8948,7 +8966,7 @@ pub async fn models(
     // misstate what every model costs.
     let rates = match state.backend.get_rates().await {
         Ok(rates) => rates,
-        Err(e) => return openai_persistence_error(&e.to_string()),
+        Err(e) => return Err(Box::new(openai_persistence_error(&e.to_string()))),
     };
     for info in list
         .iter_mut()
@@ -9031,7 +9049,7 @@ pub async fn models(
         Ok(aggregates) => aggregates,
         // Never feed an error-shaped empty map into the registry:
         // it would wipe the measured stats ordering relies on.
-        Err(e) => return openai_persistence_error(&e),
+        Err(e) => return Err(Box::new(openai_persistence_error(&e))),
     };
     // Offer the measured aggregates to the registry for auto-combo
     // member ordering and combo latency ordering (throttled
@@ -9156,7 +9174,167 @@ pub async fn models(
             entry
         })
         .collect();
-    Json(json!({"object": "list", "data": data})).into_response()
+    Ok(data)
+}
+
+/// `GET /v1/models/{id}` — OpenAI models.retrieve. Ids
+/// contain slashes (`provider/model`, `auto/fast`), so the
+/// route captures the rest of the path and the id is
+/// everything after `/v1/models/`, percent-decoded as one
+/// piece (`p%2Fm` and `p/m` name the same model; a `+`
+/// stays a literal plus, as in any path segment). Same
+/// read-only auth as the listing, checked before the id is
+/// even decoded, so an unauthenticated caller learns
+/// nothing about which ids exist. The answer is exactly
+/// the entry `GET /v1/models` shows for that id — the same
+/// [`models_data`] build, unfiltered — so combos, auto
+/// models, and aliases retrieve exactly when (and as) the
+/// listing shows them, and anything the listing does not
+/// show is an honest OpenAI-shaped 404, never fabricated.
+pub async fn model_retrieve(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = check_auth_readonly(&state, &headers) {
+        return err;
+    }
+    let raw = uri.path().strip_prefix("/v1/models/").unwrap_or_default();
+    let id = match String::from_utf8(percent_decode_segment(raw)) {
+        Ok(id) => id,
+        Err(_) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid model id in path (not valid UTF-8)",
+            )
+        }
+    };
+    let data = match models_data(&state, &ModelFilters::default()).await {
+        Ok(data) => data,
+        Err(resp) => return *resp,
+    };
+    match data.into_iter().find(|entry| entry["id"] == id.as_str()) {
+        Some(entry) => Json(entry).into_response(),
+        None => openai_error_code(
+            StatusCode::NOT_FOUND,
+            &format!("The model `{id}` does not exist"),
+            "model_not_found",
+        ),
+    }
+}
+
+/// The unauthenticated probe paths, exactly as routed.
+/// Shared with the host guard: these surfaces answer
+/// without a key even on a keyed server, so on a loopback
+/// bind they keep the DNS-rebinding Host allowlist that
+/// keyed surfaces are exempt from.
+pub(crate) fn is_health_probe_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/health/live" | "/healthz" | "/health/ready" | "/readyz"
+    )
+}
+
+/// Probe answers are for orchestrators, not caches: a
+/// stored `200` replayed after the process died would
+/// defeat the probe.
+fn probe_response(status: StatusCode, body: Value) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// `GET /health/live` (alias `/healthz`) — liveness: the
+/// process is up and serving HTTP. No auth (an
+/// orchestrator health check carries no API key; the
+/// Dockerfile HEALTHCHECK used to curl the keyed
+/// `/v1/models` and restart-loop a healthy gateway
+/// whenever keys were configured), no dependency checks,
+/// and no inventory, config, or version detail — the
+/// answer is the fixed body below and nothing else. The
+/// loopback Host-rebinding guard still applies (see
+/// [`is_health_probe_path`]). A storage failure or a
+/// shutdown drain does not flip liveness: the process is
+/// still alive, and killing it would not fix either.
+pub async fn health_live() -> Response {
+    probe_response(StatusCode::OK, json!({"status": "ok"}))
+}
+
+/// Why readiness failed, in the fixed vocabulary the
+/// probe body carries. Nothing else is ever stated: no
+/// storage error text (it can carry store paths), no
+/// upstream or provider verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotReady {
+    Draining,
+    StorageUnavailable,
+}
+
+impl NotReady {
+    fn reason(self) -> &'static str {
+        match self {
+            NotReady::Draining => "draining",
+            NotReady::StorageUnavailable => "storage_unavailable",
+        }
+    }
+}
+
+/// The readiness verdict as a value: ready only when the
+/// shutdown drain has not begun and storage answered its
+/// bounded ping. Config is loaded by construction — the
+/// router only exists after `AppState::build` succeeded —
+/// so there is no separate config check to fail. Drain
+/// wins over storage: a leaving process is not ready
+/// whatever storage says. Upstream/provider health is
+/// deliberately not judged here; a dead provider is a
+/// routing fact, not a reason to pull this gateway out
+/// of rotation.
+fn readiness(draining: bool, storage_ok: bool) -> Result<(), NotReady> {
+    if draining {
+        Err(NotReady::Draining)
+    } else if !storage_ok {
+        Err(NotReady::StorageUnavailable)
+    } else {
+        Ok(())
+    }
+}
+
+/// Bound on the readiness storage ping. The SQLite ping
+/// already bounds its lock wait at 500 ms; this caps any
+/// backend whose ping waits longer, so the probe answers
+/// inside ordinary orchestrator timeouts instead of
+/// hanging behind storage.
+const READINESS_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `GET /health/ready` (alias `/readyz`) — readiness:
+/// `200 {"status":"ok"}` only when config is loaded (by
+/// construction, above), storage answers a cheap bounded
+/// ping, and the shutdown drain has not begun; otherwise
+/// `503` with a fixed-vocabulary `reason`
+/// (`storage_unavailable` / `draining`). No auth, same
+/// reasoning and same Host guard as liveness. Readiness
+/// means process + storage + not-draining only — it never
+/// claims any upstream or provider is healthy.
+pub async fn health_ready(State(state): State<Arc<AppState>>) -> Response {
+    // Drain first: a leaving process answers without
+    // touching storage at all.
+    let verdict = if state.is_draining() {
+        readiness(true, false)
+    } else {
+        let storage_ok = matches!(
+            tokio::time::timeout(READINESS_PING_TIMEOUT, state.backend.ping()).await,
+            Ok(Ok(()))
+        );
+        readiness(false, storage_ok)
+    };
+    match verdict {
+        Ok(()) => probe_response(StatusCode::OK, json!({"status": "ok"})),
+        Err(not_ready) => probe_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status": "not_ready", "reason": not_ready.reason()}),
+        ),
+    }
 }
 
 /// Tri-state combo aggregation: true only when all members are
@@ -13187,7 +13365,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/images/generations", post(images_generations))
         .route("/v1/images/edits", post(images_edits))
         .route("/v1/models", get(models))
+        .route("/v1/models/*id", get(model_retrieve))
         .route("/v1/assignment", get(get_assignment))
+        // Unauthenticated orchestrator probes (wave 62 batch
+        // B). Wrong methods land in the same JSON 405
+        // fallback as every other known path; the loopback
+        // Host guard still applies via `is_health_probe_path`.
+        .route("/health/live", get(health_live))
+        .route("/healthz", get(health_live))
+        .route("/health/ready", get(health_ready))
+        .route("/readyz", get(health_ready))
         .nest("/api", api)
         .route("/", get(dashboard))
         // Wrong method on any known /v1 or dashboard path: JSON
@@ -14135,6 +14322,287 @@ mod storage_error_tests {
     async fn record_usage_failure_is_unknown_cost_not_zero() {
         let state = failing_state().await;
         assert_eq!(state.record_usage(UsageRecord::default()).await, None);
+    }
+}
+
+#[cfg(test)]
+mod health_probe_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    /// Keyed server (inference + admin keys) with one
+    /// declared model and one combo, on `host`.
+    async fn keyed_state(host: &str) -> Arc<AppState> {
+        let cfg = vibe_router_config::AppConfig::parse_str(&format!(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nhost = \"{host}\"\n\
+             api_keys = [\"inference-secret\"]\n\
+             admin_keys = [\"admin-secret\"]\n\
+             auto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"Em Model\"\n\
+             [[combos]]\nname = \"resilient\"\nmodels = [\"p/m\"]\n"
+        ))
+        .expect("fixture config");
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn request(
+        state: Arc<AppState>,
+        method: &str,
+        path: &str,
+        host: &str,
+        key: Option<&str>,
+    ) -> Response {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host);
+        if let Some(key) = key {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        router(state)
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    /// Wave 62 batch B: the probes answer without any key
+    /// on a keyed server — the Dockerfile HEALTHCHECK used
+    /// to curl the keyed `/v1/models`, which 401'd forever
+    /// once keys were set and restart-looped a healthy
+    /// gateway. The body is the fixed status and nothing
+    /// else (no version, inventory, or config detail).
+    #[tokio::test]
+    async fn keyed_probes_answer_without_auth() {
+        let state = keyed_state("127.0.0.1").await;
+        // The server really is keyed.
+        let resp = request(state.clone(), "GET", "/v1/models", "127.0.0.1", None).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "keyed listing");
+        for path in ["/health/live", "/healthz", "/health/ready", "/readyz"] {
+            let resp = request(state.clone(), "GET", path, "127.0.0.1", None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{path}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(body, json!({"status": "ok"}), "{path}: {body}");
+        }
+        // Wrong method: the same JSON 405 as every known path.
+        let resp = request(state, "POST", "/health/live", "127.0.0.1", None).await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "method_not_allowed", "{body}");
+    }
+
+    /// Storage failure flips readiness only; drain flips
+    /// readiness only; liveness stays up through both. The
+    /// 503 body carries the fixed reason and never the
+    /// storage error text.
+    #[tokio::test]
+    async fn readiness_storage_failure_and_drain() {
+        // Decision function, all four combinations: drain
+        // wins over storage.
+        assert_eq!(readiness(false, true), Ok(()));
+        assert_eq!(readiness(false, false), Err(NotReady::StorageUnavailable));
+        assert_eq!(readiness(true, true), Err(NotReady::Draining));
+        assert_eq!(readiness(true, false), Err(NotReady::Draining));
+
+        // Failing storage (the storage_error_tests seam):
+        // ready 503 storage_unavailable, live 200.
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        let mut failing = AppState::build(&cfg, None).await.unwrap();
+        failing.backend = Arc::new(super::storage_error_tests::FailingBackend);
+        let failing = Arc::new(failing);
+        let resp = request(failing.clone(), "GET", "/health/ready", "127.0.0.1", None).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(resp).await;
+        assert_eq!(
+            body,
+            json!({"status": "not_ready", "reason": "storage_unavailable"}),
+            "{body}"
+        );
+        assert!(
+            !body.to_string().contains("stub storage down"),
+            "storage error text leaked: {body}"
+        );
+        let resp = request(failing, "GET", "/health/live", "127.0.0.1", None).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "live through storage failure"
+        );
+
+        // Drain begun: ready 503 draining, live still 200.
+        let state = keyed_state("127.0.0.1").await;
+        state.begin_drain();
+        let resp = request(state.clone(), "GET", "/readyz", "127.0.0.1", None).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(resp).await;
+        assert_eq!(
+            body,
+            json!({"status": "not_ready", "reason": "draining"}),
+            "{body}"
+        );
+        let resp = request(state, "GET", "/healthz", "127.0.0.1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "live through drain");
+    }
+
+    /// The probes are unauthenticated even when keyed, so
+    /// on a loopback bind they keep the DNS-rebinding Host
+    /// allowlist keyed surfaces are exempt from; a
+    /// non-loopback bind serves them under any Host, like
+    /// every other surface there.
+    #[tokio::test]
+    async fn probes_keep_host_guard_when_keyed() {
+        let state = keyed_state("127.0.0.1").await;
+        for path in ["/health/live", "/healthz", "/health/ready", "/readyz"] {
+            let resp = request(state.clone(), "GET", path, "evil.example", None).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "host_not_allowed", "{path}: {body}");
+            let resp = request(state.clone(), "GET", path, "localhost:20128", None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path} loopback Host");
+        }
+        let lan = keyed_state("0.0.0.0").await;
+        let resp = request(lan, "GET", "/health/ready", "router.lan:20128", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "non-loopback bind");
+    }
+
+    /// Models retrieve returns exactly the listing entry —
+    /// concrete slash id, percent-encoded slash, combo, and
+    /// auto model alike — 404s honestly for anything the
+    /// listing does not show, and shares the listing's
+    /// read-only auth (inference or admin key; neither
+    /// learns whether an id exists).
+    #[tokio::test]
+    async fn models_retrieve_matches_listing_and_auth_parity() {
+        let state = keyed_state("127.0.0.1").await;
+        let listing = body_json(
+            request(
+                state.clone(),
+                "GET",
+                "/v1/models",
+                "127.0.0.1",
+                Some("inference-secret"),
+            )
+            .await,
+        )
+        .await;
+        let entry = |id: &str| {
+            listing["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("{id} listed in {listing}"))
+                .clone()
+        };
+        for (path, id) in [
+            ("/v1/models/p/m", "p/m"),
+            ("/v1/models/p%2Fm", "p/m"),
+            ("/v1/models/resilient", "resilient"),
+            ("/v1/models/auto/fast", "auto/fast"),
+        ] {
+            let resp = request(
+                state.clone(),
+                "GET",
+                path,
+                "127.0.0.1",
+                Some("inference-secret"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(body_json(resp).await, entry(id), "{path} == listing entry");
+        }
+        // Admin key: read-only parity with the listing.
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/v1/models/p/m",
+            "127.0.0.1",
+            Some("admin-secret"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "admin key retrieves");
+        // No key / wrong key: 401, hit or miss alike.
+        for (path, key) in [
+            ("/v1/models/p/m", None),
+            ("/v1/models/nope/m", None),
+            ("/v1/models/p/m", Some("wrong-secret")),
+        ] {
+            let resp = request(state.clone(), "GET", path, "127.0.0.1", key).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} key={key:?}"
+            );
+        }
+        // Unknown id: honest OpenAI-shaped 404.
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/v1/models/nope/m",
+            "127.0.0.1",
+            Some("inference-secret"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "model_not_found", "{body}");
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+        assert!(body["error"]["param"].is_null(), "{body}");
+        // Whatever the listing does not show 404s — the bare
+        // upstream id is not an advertised entry.
+        if !listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "m")
+        {
+            let resp = request(
+                state,
+                "GET",
+                "/v1/models/m",
+                "127.0.0.1",
+                Some("inference-secret"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "unlisted bare id");
+        }
+    }
+
+    /// The image healthcheck probes readiness, not the
+    /// keyed listing, with a tool the image installs.
+    #[test]
+    fn dockerfile_healthcheck_uses_readiness_probe() {
+        let dockerfile = include_str!("../../../Dockerfile");
+        assert!(dockerfile.contains("HEALTHCHECK"), "healthcheck declared");
+        assert!(
+            dockerfile.contains("curl -fsS http://127.0.0.1:20128/health/ready"),
+            "healthcheck must curl the unauthenticated readiness probe"
+        );
+        assert!(
+            !dockerfile.contains("20128/v1/models"),
+            "healthcheck must not curl the keyed model listing"
+        );
+        assert!(
+            dockerfile.contains("ca-certificates curl"),
+            "curl must stay installed in the runtime image"
+        );
     }
 }
 

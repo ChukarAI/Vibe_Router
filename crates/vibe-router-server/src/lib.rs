@@ -102,7 +102,13 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
 
-    let shutdown = async {
+    // Readiness flips to `503 draining` the moment the
+    // shutdown signal resolves, before the accept loop
+    // stops and connections drain, so a probe that still
+    // reaches this process during the drain is told the
+    // truth. Liveness is unaffected while it serves.
+    let drain_state = state.clone();
+    let shutdown = async move {
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
@@ -120,6 +126,7 @@ pub async fn serve(
                 _ = ctrl_c => tracing::info!("ctrl-c received, shutting down"),
             }
         }
+        drain_state.begin_drain();
     };
 
     let connections = state.connections.clone();
