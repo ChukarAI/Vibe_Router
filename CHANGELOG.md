@@ -40,6 +40,18 @@ such change is called out below.
   canonical host, and base selection dedupes on that
   canonical form before the cap.
 
+- **Wave 67 numbers sync** (batch C). README/ARCHITECTURE
+  and the introduction brief/demo synced. Numbers
+  (wave 67, batches A-B): binary 13,630,328 bytes
+  (13.63 MB / 13.00 MiB), 1985 tests (1984 pass / 1
+  sandbox UDP fail), 67 waves, sampler 2523 live
+  samples assignment 200, RSS mean 14.01 MiB, median
+  13.58 MiB, demo 12 beats exit 0 in 2.0 s, live catalog
+  49 entries (17 stated tier, 37 latency), recorded live
+  totals 10 succeeded of 172 requests (daily series sums
+  agree: 172/10/162), TTFT/throughput still null/0
+  samples live (no qualifying streamed sample yet).
+
 - **Model sort suffixes `:nitro` / `:floor`** (wave 66
   batch B). A trailing `:nitro` or `:floor` on the
   requested model is the OpenRouter slug shorthand for
