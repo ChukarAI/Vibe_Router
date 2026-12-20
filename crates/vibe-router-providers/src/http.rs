@@ -47,8 +47,9 @@ use tokio::sync::mpsc;
 use vibe_router_core::{
     anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
     ollama_body_usable, openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme,
-    MultipartPart, Outcome, SecretRef, StreamEvent, TransportError, TransportErrorKind,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    MultipartPart, Outcome, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
+    StreamEvent, TransportError, TransportErrorKind, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -197,6 +198,13 @@ pub struct HttpUpstream {
     /// (`ObservedLimit`) and proactive pacing cooldowns. Optional so the
     /// transport stays usable standalone (tests, tooling).
     health: Option<Arc<HealthState>>,
+    /// Sink for provider transition events (key retired on
+    /// an auth fault, pool left with no healthy keys),
+    /// emitted where the mark happens. Optional so the
+    /// transport stays usable standalone; emission is
+    /// non-blocking by trait contract and never affects the
+    /// request outcome.
+    provider_events: Option<Arc<dyn ProviderEventSink>>,
     /// When true, runtime-authored providers/proxies may target
     /// loopback/link-local/private networks (operator opt-in for
     /// trusted local upstreams). Shared with the server state so
@@ -216,6 +224,7 @@ impl HttpUpstream {
             registry,
             proxy_clients: Mutex::new(ProxyClientCache::default()),
             health: None,
+            provider_events: None,
             allow_local_upstreams: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -225,6 +234,43 @@ impl HttpUpstream {
     pub fn with_health(mut self, health: Arc<HealthState>) -> Self {
         self.health = Some(health);
         self
+    }
+
+    /// Wire the provider-event sink (the server's alert
+    /// sink): key-pool transition marks are reported to it
+    /// inline, non-blocking, exactly where they happen.
+    pub fn with_provider_event_sink(mut self, sink: Arc<dyn ProviderEventSink>) -> Self {
+        self.provider_events = Some(sink);
+        self
+    }
+
+    /// Report the transition(s) one pool mark caused,
+    /// snapshotting the pool after the mark: an auth
+    /// retirement always reports `provider.auth_failed`,
+    /// and any mark (auth, 429 cooldown, proactive pacing)
+    /// that leaves zero healthy keys also reports
+    /// `provider.exhausted`. Called only after a mark was
+    /// actually recorded — pool-less attempts and
+    /// missing-secret rotations record no mark and emit
+    /// nothing, and `count_tokens` records nothing at all.
+    /// The payload carries counts and the earliest reopen
+    /// only: never a key index, identity, or secret.
+    fn emit_after_mark(
+        &self,
+        provider: &ConfigProvider,
+        upstream_status: Option<u16>,
+        auth_failed: bool,
+    ) {
+        let Some(sink) = &self.provider_events else {
+            return;
+        };
+        emit_pool_transition(
+            sink,
+            &provider.id,
+            &provider.key_pool,
+            upstream_status,
+            auth_failed,
+        );
     }
 
     /// Allow runtime-authored providers to target loopback/link-local/
@@ -1321,6 +1367,58 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
     )
 }
 
+/// The upstream HTTP status of a response, when it has one
+/// (a stream has opened; a transport error never arrived).
+fn response_status(resp: &UpstreamResponse) -> Option<u16> {
+    match resp {
+        UpstreamResponse::Json { status, .. } => Some(*status),
+        UpstreamResponse::Binary(binary) => Some(binary.status),
+        UpstreamResponse::Stream { .. } | UpstreamResponse::Transport(_) => None,
+    }
+}
+
+/// Shared emission for the rotation loop and the stream
+/// pump: snapshot the pool once after the mark, then report
+/// the auth transition (when the mark was a retirement)
+/// and/or exhaustion (when no healthy key remains). A pool
+/// observed empty is the only exhaustion there is — a mark
+/// that leaves a healthy key reports no exhaustion, and a
+/// pool-less attempt never reaches here.
+fn emit_pool_transition(
+    sink: &Arc<dyn ProviderEventSink>,
+    provider_id: &str,
+    pool: &crate::ProviderKeyPool,
+    upstream_status: Option<u16>,
+    auth_failed: bool,
+) {
+    let healthy_keys = pool.healthy_keys();
+    let total_keys = pool.total_keys();
+    if total_keys == 0 {
+        return;
+    }
+    let reopen_after = pool.earliest_cooldown();
+    if auth_failed {
+        sink.provider_event(ProviderEvent {
+            kind: ProviderEventKind::AuthFailed,
+            provider_id: provider_id.to_string(),
+            upstream_status,
+            healthy_keys,
+            total_keys,
+            reopen_after,
+        });
+    }
+    if healthy_keys == 0 {
+        sink.provider_event(ProviderEvent {
+            kind: ProviderEventKind::Exhausted,
+            provider_id: provider_id.to_string(),
+            upstream_status,
+            healthy_keys,
+            total_keys,
+            reopen_after,
+        });
+    }
+}
+
 /// A key whose secret cannot be resolved or cannot be sent
 /// (missing env var, unreadable file, invalid header bytes).
 fn is_no_credential(resp: &UpstreamResponse) -> bool {
@@ -1746,6 +1844,8 @@ impl UpstreamClient for HttpUpstream {
                     guard: None,
                     health: self.health.clone(),
                     model: format!("{}/{}", req.provider_id, req.model),
+                    provider_id: req.provider_id.clone(),
+                    provider_events: self.provider_events.clone(),
                     failure_cooldown: Duration::from_secs(60),
                 }))
             } else {
@@ -1945,6 +2045,8 @@ impl UpstreamClient for HttpUpstream {
                         guard: Some(guard),
                         health: self.health.clone(),
                         model: format!("{}/{}", req.provider_id, req.model),
+                        provider_id: req.provider_id.clone(),
+                        provider_events: self.provider_events.clone(),
                         failure_cooldown: provider.key_pool.default_cooldown(),
                     })),
                     None,
@@ -1995,6 +2097,7 @@ impl UpstreamClient for HttpUpstream {
                     .map(Duration::from_millis);
                 if record_key_state {
                     provider.key_pool.mark_cooldown_hinted(idx, hint);
+                    self.emit_after_mark(&provider, Some(429), false);
                 }
                 tracing::warn!(
                     provider = %provider.id,
@@ -2011,6 +2114,7 @@ impl UpstreamClient for HttpUpstream {
                 // only the key index — never the key material.
                 if record_key_state {
                     provider.key_pool.mark_auth_fault(idx);
+                    self.emit_after_mark(&provider, response_status(&resp), true);
                 }
                 tracing::warn!(
                     provider = %provider.id,
@@ -2060,6 +2164,7 @@ impl UpstreamClient for HttpUpstream {
                     if provider.key_pool.has_healthy_except(&[idx]) {
                         if record_key_state {
                             provider.key_pool.mark_proactive_cooldown(idx, cooldown);
+                            self.emit_after_mark(&provider, response_status(&resp), false);
                         }
                         tracing::info!(
                             provider = %provider.id,
@@ -3367,6 +3472,12 @@ struct StreamCompletion {
     guard: Option<InFlightGuard>,
     health: Option<Arc<HealthState>>,
     model: String,
+    /// Provider id and event sink for the exhaustion
+    /// transition a stream-failure pacing mark can cause.
+    /// The pool-less completion has no guard and emits
+    /// nothing (no mark was recorded).
+    provider_id: String,
+    provider_events: Option<Arc<dyn ProviderEventSink>>,
     failure_cooldown: Duration,
 }
 
@@ -3413,6 +3524,13 @@ impl StreamCompletion {
             guard
                 .pool()
                 .mark_proactive_cooldown(guard.idx(), self.failure_cooldown);
+            // A pacing mark like any other: if it leaves the
+            // pool with no healthy keys, that is the
+            // exhaustion transition (no upstream status — the
+            // stream died, it did not answer).
+            if let Some(sink) = &self.provider_events {
+                emit_pool_transition(sink, &self.provider_id, guard.pool(), None, false);
+            }
         }
     }
 

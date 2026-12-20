@@ -25,6 +25,7 @@ pub mod model_list;
 pub mod payload;
 pub mod price_ceiling;
 pub mod provider;
+pub mod provider_event;
 pub mod provider_preference;
 pub mod registry;
 pub mod runtime;
@@ -60,6 +61,7 @@ pub use provider::{
     parse_secret_reference, redact_url_for_log, Auth, HeaderScheme, KeyPool, KeySelectionStrategy,
     Provider, ProviderKind, SecretRef, Transport,
 };
+pub use provider_event::{ProviderEvent, ProviderEventKind, ProviderEventSink};
 pub use provider_preference::{
     sort_candidates, ProviderDataCollection, ProviderPreference, ProviderSort, ProviderSortBy,
     ProviderSortPartition,

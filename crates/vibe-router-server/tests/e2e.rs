@@ -16669,3 +16669,159 @@ async fn exact_cache_semantics_are_pinned() {
     assert_eq!(resp.headers().get("x-vibe-router-cache").unwrap(), "MISS");
     assert_eq!(mock.request_count(), 2);
 }
+
+/// Wave 56 batch B, full stack: provider transition events
+/// travel transport -> alert sink -> signed webhook
+/// delivery, and the `alerts.provider_events` hot-reload
+/// toggle gates them live. Starts toggled off (a 401
+/// retirement queues nothing), swaps the config on, and the
+/// remaining key's 401 then delivers exactly one
+/// `provider.auth_failed` + one `provider.exhausted`.
+#[tokio::test]
+async fn provider_webhook_events_end_to_end_with_hot_reload_toggle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Webhook receiver: captures two sequential deliveries.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = listener.local_addr().unwrap();
+    let receiver = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept webhook");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+                    .await
+                    .expect("webhook read timeout")
+                    .expect("webhook read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(split) = text.find("\r\n\r\n") {
+                    let len: usize = text[..split]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if text.len() >= split + 4 + len {
+                        break;
+                    }
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await
+                .expect("webhook respond");
+            captured.push(String::from_utf8_lossy(&raw).to_string());
+        }
+        captured
+    });
+
+    // Upstream: first key 401s, second serves; after the
+    // toggle swap the remaining key 401s too.
+    let mock = MockUpstream::sequence(vec![
+        Reply::Json(401, r#"{"error":{"message":"invalid key"}}"#.into()),
+        Reply::Json(200, OK_BODY.into()),
+        Reply::Json(401, r#"{"error":{"message":"invalid key"}}"#.into()),
+    ])
+    .await;
+    let mut p = provider("mockp", &mock.url());
+    p.auth = AuthConfig {
+        secrets: vec!["sk-first-secret".into(), "sk-second-secret".into()],
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    cfg.storage.sqlite_path = String::new();
+    cfg.server.auto_discover_proxies = false;
+    cfg.providers = vec![p];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.alerts = vibe_router_config::AlertsConfig {
+        webhook_url: Some(format!("http://{hook_addr}/hook")),
+        webhook_secret: Some("e2e-webhook-secret".to_string()),
+        allow_private_targets: true,
+        budget_threshold_pct: 80,
+        budget_events: true,
+        provider_events: false,
+    };
+    let (base, state) = spawn_server(&cfg).await;
+    let chat = |base: String| async move {
+        client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "mockp/m",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+    };
+
+    // Toggled off: the 401 retirement + rotate-success
+    // queues no webhook.
+    let resp = chat(base.clone()).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(state.alerts.counters().queued_total, 0);
+
+    // Hot-reload the toggle on; the remaining key's 401
+    // retires it and exhausts the pool.
+    let mut on = cfg.clone();
+    on.alerts.provider_events = true;
+    state.swap_config(&on).expect("swap applies");
+    let resp = chat(base).await;
+    assert_eq!(resp.status(), 401);
+    assert_eq!(state.alerts.counters().queued_total, 2);
+
+    let raws = receiver.await.expect("receiver task");
+    let mut events = Vec::new();
+    for raw in &raws {
+        let (head, body) = raw.split_once("\r\n\r\n").expect("head/body split");
+        let head_lc = head.to_ascii_lowercase();
+        let timestamp: i64 = head_lc
+            .lines()
+            .find_map(|l| l.strip_prefix("x-webhook-timestamp:"))
+            .map(|v| v.trim().parse().expect("timestamp"))
+            .expect("timestamp header");
+        let expected = format!(
+            "sha256={}",
+            vibe_router_server::alerts::sign(b"e2e-webhook-secret", timestamp, body.as_bytes())
+        );
+        assert!(
+            head_lc.contains(&format!("x-webhook-signature: {expected}")),
+            "signature must verify: {head}"
+        );
+        let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(payload["data"]["provider"], "mockp");
+        assert_eq!(payload["data"]["upstream_status"], 401);
+        assert_eq!(payload["data"]["total_keys"], 2);
+        assert!(payload["data"]["reopen_after_secs"].as_u64().is_some());
+        assert!(payload["timestamp"].is_i64());
+        for forbidden in [
+            "sk-first-secret",
+            "sk-second-secret",
+            "e2e-webhook-secret",
+            "key_index",
+            "\"model\"",
+        ] {
+            assert!(!raw.contains(forbidden), "{forbidden} leaked: {raw}");
+        }
+        events.push((
+            payload["event"].as_str().expect("event").to_string(),
+            payload["data"]["healthy_keys"].as_u64().expect("healthy"),
+        ));
+    }
+    assert_eq!(
+        events,
+        vec![
+            ("provider.auth_failed".to_string(), 0),
+            ("provider.exhausted".to_string(), 0),
+        ]
+    );
+}

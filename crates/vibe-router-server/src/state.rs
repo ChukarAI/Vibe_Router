@@ -1832,6 +1832,11 @@ impl AppState {
         let allow_local_upstreams = Arc::new(AtomicBool::new(cfg.server.allow_local_upstreams));
         let affinity = Arc::new(AffinityStore::new(cfg.strategy.affinity.max_entries));
         let rotation = Arc::new(ComboRotationStore::new());
+        // Created before the router: the transport reports
+        // provider transitions (key retired, pool exhausted)
+        // into this sink, and the same Arc serves budget
+        // alerts and the admin test ping.
+        let alerts = crate::alerts::AlertSink::new(cfg.alerts.clone());
         let router = Arc::new(build_router(
             cfg,
             registry.clone(),
@@ -1840,6 +1845,7 @@ impl AppState {
             allow_local_upstreams.clone(),
             affinity.clone(),
             rotation.clone(),
+            alerts.clone(),
         ));
 
         // An explicit `cache.max_memory_mb` always wins; `None` defers to
@@ -1904,7 +1910,7 @@ impl AppState {
             hardware_profile,
             allow_local_upstreams,
             budget,
-            alerts: crate::alerts::AlertSink::new(cfg.alerts.clone()),
+            alerts,
             measured_stats_feed_enabled: AtomicBool::new(
                 cfg.server.combo_latency_ordering || cfg.server.auto_combos,
             ),
@@ -2738,6 +2744,7 @@ impl AppState {
             self.allow_local_upstreams.clone(),
             self.affinity.clone(),
             self.rotation.clone(),
+            self.alerts.clone(),
         ));
 
         // Restart-only fields a reload cannot rewire: warn, naming
@@ -2930,6 +2937,10 @@ fn apply_rate_limits(health: &HealthState, cfg: &AppConfig) {
     health.replace_rate_limits(&desired);
 }
 
+// Eight distinct shared Arcs, each wired into a different
+// part of the router; bundling them would only rename the
+// parameter list.
+#[allow(clippy::too_many_arguments)]
 fn build_router(
     cfg: &AppConfig,
     registry: Arc<Registry>,
@@ -2938,6 +2949,7 @@ fn build_router(
     allow_local_upstreams: Arc<AtomicBool>,
     affinity: Arc<AffinityStore>,
     rotation: Arc<ComboRotationStore>,
+    alerts: Arc<crate::alerts::AlertSink>,
 ) -> AppRouter {
     let classifier = Arc::new(ConfigClassifier::new(
         &cfg.limits,
@@ -2950,6 +2962,7 @@ fn build_router(
     let upstream = Arc::new(
         HttpUpstream::new(registry.clone())
             .with_health(health.clone())
+            .with_provider_event_sink(alerts)
             .with_allow_local_upstreams_shared(allow_local_upstreams),
     );
     Router::new(

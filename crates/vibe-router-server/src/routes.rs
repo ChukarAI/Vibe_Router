@@ -8014,6 +8014,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     let alerts_status = json!({
         "configured": alerts_cfg.enabled(),
         "budget_events": alerts_cfg.budget_events,
+        "provider_events": alerts_cfg.provider_events,
         "budget_threshold_pct": alerts_cfg.budget_threshold_pct,
         "queued_total": alerts_counters.queued_total,
         "delivered_total": alerts_counters.delivered_total,
@@ -14723,6 +14724,7 @@ mod wave28_quota_tests {
         let body = body_json(api_status(State(state.clone())).await).await;
         assert_eq!(body["alerts"]["configured"], true, "{body}");
         assert_eq!(body["alerts"]["budget_threshold_pct"], 80, "{body}");
+        assert_eq!(body["alerts"]["provider_events"], true, "{body}");
         assert_eq!(body["alerts"]["queued_total"], 1, "{body}");
         let text = body.to_string();
         assert!(!text.contains("SENTINEL_ALERT_SECRET"), "{text}");

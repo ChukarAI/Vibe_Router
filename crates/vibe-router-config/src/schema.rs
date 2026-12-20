@@ -2464,6 +2464,14 @@ pub struct AlertsConfig {
     /// `test.ping` via `POST /api/alerts/test` is unaffected.
     #[serde(default = "default_true")]
     pub budget_events: bool,
+    /// Emit the provider transition events
+    /// (`provider.auth_failed`, `provider.exhausted`) the
+    /// transport observes in the key pools. Default `true`
+    /// (they still need a webhook URL to fire; with no URL
+    /// nothing spawns and nothing is emitted).
+    /// `test.ping` via `POST /api/alerts/test` is unaffected.
+    #[serde(default = "default_true")]
+    pub provider_events: bool,
 }
 
 fn default_budget_threshold_pct() -> u32 {
@@ -2478,6 +2486,7 @@ impl Default for AlertsConfig {
             allow_private_targets: false,
             budget_threshold_pct: default_budget_threshold_pct(),
             budget_events: true,
+            provider_events: true,
         }
     }
 }
@@ -2499,6 +2508,7 @@ impl std::fmt::Debug for AlertsConfig {
             .field("allow_private_targets", &self.allow_private_targets)
             .field("budget_threshold_pct", &self.budget_threshold_pct)
             .field("budget_events", &self.budget_events)
+            .field("provider_events", &self.provider_events)
             .finish()
     }
 }
@@ -4503,6 +4513,7 @@ id = "gpt-plain:free"
         assert!(!cfg.alerts.enabled(), "absent webhook_url = off");
         assert_eq!(cfg.alerts.budget_threshold_pct, 80);
         assert!(cfg.alerts.budget_events);
+        assert!(cfg.alerts.provider_events);
         assert!(!cfg.alerts.allow_private_targets);
         let toml = format!(
             "[alerts]\nwebhook_url = \"https://hooks.example.com/vibe\"\n\

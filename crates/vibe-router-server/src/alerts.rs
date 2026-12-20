@@ -1,14 +1,18 @@
 //! Operator webhook alerts (wave 54 batch B): minimal v1.
 //!
 //! Events shipped: `budget.threshold_crossed` and
-//! `budget.exhausted` (the existing daily spend cap) plus
-//! `test.ping` (`POST /api/alerts/test`). Provider
-//! exhausted/auth-failed events are deliberately NOT shipped
-//! in v1: per-attempt classification lives inside the routing
-//! driver, and the server only sees the final request outcome,
-//! so there is no clean hook that would not mean plumbing a
-//! callback through the routing crate. Fewer honest events
-//! beat faked ones.
+//! `budget.exhausted` (the existing daily spend cap),
+//! `provider.auth_failed` and `provider.exhausted` (wave 56
+//! batch B: key-pool transitions the transport observes
+//! where the mark happens, reported through core's
+//! `ProviderEventSink` trait — this sink is the
+//! implementation), plus `test.ping`
+//! (`POST /api/alerts/test`). Provider events are
+//! transitions, never per-request: a key retired on a
+//! 401/403 auth fault, and a pool mark that leaves zero
+//! healthy keys (429 cooldown marks included). Pool-less
+//! attempts and missing-secret rotations record no mark and
+//! emit nothing.
 //!
 //! Semantics, stated plainly: delivery is at-least-once
 //! *within this process*. Events go through a bounded
@@ -19,8 +23,9 @@
 //! retry after a receiver-side timeout can deliver twice.
 //!
 //! Payloads are operator facts only (event, severity, budget
-//! figures). Never prompts, never keys, never upstream
-//! bodies. Signing is HMAC-SHA256 over
+//! figures, provider id, upstream status, pool counts,
+//! reopen). Never prompts, never keys or key indices, never
+//! models, never upstream bodies. Signing is HMAC-SHA256 over
 //! `"{timestamp}.{raw_body}"` with the attempt's unix
 //! timestamp in `X-Webhook-Timestamp` and
 //! `X-Webhook-Signature: sha256=<hex>`.
@@ -40,13 +45,14 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use vibe_router_config::{alert_ip_always_blocked, alert_ip_non_public_resolved, AlertsConfig};
+use vibe_router_core::{ProviderEvent, ProviderEventKind, ProviderEventSink};
 
 /// Bounded queue depth. Alerts are rare operator events; 64
 /// queued while a receiver is down (each taking up to ~4
@@ -70,6 +76,22 @@ const TEST_PING_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// stays unconsumed, and a config change (the operator
 /// fixing the secret) clears the window at once.
 const DROP_NEGATIVE_COOLDOWN: Duration = Duration::from_secs(60);
+/// `provider.auth_failed` pacing: at most one queued alert
+/// per provider per 30 minutes (the default auth-retirement
+/// window). A pool of dead keys retiring one by one is one
+/// operator fact, not one alert per key; repeats inside the
+/// window are suppressed and counted.
+const AUTH_FAILED_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// `provider.exhausted` pacing bounds: the cooldown runs
+/// until the pool's earliest reopen (the next exhaustion
+/// after a key returns is a new transition and fires),
+/// clamped to [60s, 24h] — the floor stops a sub-minute
+/// pacing window from re-alerting on every mark, the
+/// ceiling stops an absurd configured auth cooldown (up to
+/// 7 days) from suppressing a genuinely new episode for
+/// most of a week.
+const EXHAUSTED_COOLDOWN_MIN: Duration = Duration::from_secs(60);
+const EXHAUSTED_COOLDOWN_MAX: Duration = Duration::from_secs(24 * 3600);
 /// Total delivery attempts per event (1 initial + 3 retries).
 const MAX_ATTEMPTS: u32 = 4;
 /// Per-attempt wall-clock bound (connect + send + capped read).
@@ -148,6 +170,11 @@ pub enum TestPingOutcome {
 /// reload can enable alerts on a server that started without
 /// them, and a server with alerts off never spawns anything).
 pub struct AlertSink {
+    /// Weak self-reference so the `ProviderEventSink`
+    /// implementation (called with `&self` inline on the
+    /// request path) can reach the worker-spawning enqueue
+    /// path, which needs an `Arc` for the worker task.
+    self_weak: Weak<AlertSink>,
     config: RwLock<AlertsConfig>,
     sender: tokio::sync::mpsc::Sender<Job>,
     receiver: Mutex<Option<tokio::sync::mpsc::Receiver<Job>>>,
@@ -177,7 +204,8 @@ pub struct AlertSink {
 impl AlertSink {
     pub fn new(config: AlertsConfig) -> Arc<Self> {
         let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_CAPACITY);
-        Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
+            self_weak: self_weak.clone(),
             config: RwLock::new(config),
             sender,
             receiver: Mutex::new(Some(receiver)),
@@ -209,6 +237,7 @@ impl AlertSink {
                 || current.allow_private_targets != config.allow_private_targets
                 || current.budget_threshold_pct != config.budget_threshold_pct
                 || current.budget_events != config.budget_events
+                || current.provider_events != config.provider_events
         };
         *self.config.write() = config;
         if changed {
@@ -292,24 +321,26 @@ impl AlertSink {
         false
     }
 
-    /// Reserve-then-enqueue for one budget event: the day
-    /// cooldown is consumed only by an alert that queued.
-    /// A drop rolls the day reservation back and starts the
-    /// negative cooldown instead (recorded before the
-    /// rollback, so no instant has neither gate held).
-    fn enqueue_budget_event(
-        self: &Arc<Self>,
+    /// Reserve-then-enqueue for one cooled event (budget or
+    /// provider): the cooldown is consumed only by an alert
+    /// that queued. A drop rolls the reservation back and
+    /// starts the negative cooldown instead (recorded before
+    /// the rollback, so no instant has neither gate held),
+    /// so the event can refire once the cause clears, paced
+    /// by the negative window.
+    fn enqueue_cooled_event(
+        &self,
         event: &'static str,
         severity: &'static str,
         message: String,
         data: Value,
         scope: &str,
+        cooldown: Duration,
     ) {
         if self.drop_cooldown_active(event, scope) {
             return;
         }
-        let Some(reserved_at) = self.cooldown_reserve(event, scope, Duration::from_secs(24 * 3600))
-        else {
+        let Some(reserved_at) = self.cooldown_reserve(event, scope, cooldown) else {
             return;
         };
         if self.enqueue(event, severity, message, data).is_none() {
@@ -326,7 +357,7 @@ impl AlertSink {
     /// unsigned when a secret is configured), or the queue is
     /// full (drop + count). Never blocks, never awaits.
     fn enqueue(
-        self: &Arc<Self>,
+        &self,
         event: &'static str,
         severity: &'static str,
         message: String,
@@ -389,7 +420,7 @@ impl AlertSink {
     /// only by a ping that actually queues, so a dropped
     /// ping (full queue, unresolvable secret) does not lock
     /// the operator out of retrying.
-    pub fn enqueue_test_ping(self: &Arc<Self>) -> TestPingOutcome {
+    pub fn enqueue_test_ping(&self) -> TestPingOutcome {
         // Held across the enqueue so concurrent test calls
         // cannot both pass the spacing check; enqueue never
         // blocks or re-enters this lock.
@@ -424,7 +455,7 @@ impl AlertSink {
     /// (a jump straight past the threshold does not also
     /// fire the warning). Below the cap but at/past the
     /// threshold percent: `budget.threshold_crossed`.
-    pub fn check_budget(self: &Arc<Self>, cap_micros: u64, spent_micros: u64, day_start: i64) {
+    pub fn check_budget(&self, cap_micros: u64, spent_micros: u64, day_start: i64) {
         let cfg = self.config_snapshot();
         if !cfg.enabled() || !cfg.budget_events || cap_micros == 0 {
             return;
@@ -438,12 +469,13 @@ impl AlertSink {
             "day_start_unix": day_start,
         });
         if spent_micros >= cap_micros {
-            self.enqueue_budget_event(
+            self.enqueue_cooled_event(
                 "budget.exhausted",
                 "critical",
                 "Daily budget exhausted: routing is restricted to known-free models".to_string(),
                 data,
                 &scope,
+                Duration::from_secs(24 * 3600),
             );
             return;
         }
@@ -452,7 +484,7 @@ impl AlertSink {
         let crossed = (spent_micros as u128) * 100
             >= (cap_micros as u128) * (cfg.budget_threshold_pct as u128);
         if crossed {
-            self.enqueue_budget_event(
+            self.enqueue_cooled_event(
                 "budget.threshold_crossed",
                 "warning",
                 format!(
@@ -461,11 +493,64 @@ impl AlertSink {
                 ),
                 data,
                 &scope,
+                Duration::from_secs(24 * 3600),
             );
         }
     }
 
-    fn ensure_worker(self: &Arc<Self>) {
+    /// One provider transition from the transport (wave 56
+    /// batch B). Gated on the webhook being configured and
+    /// `alerts.provider_events` — both read from the live
+    /// config snapshot, so a hot-reload toggle applies to
+    /// the next transition and an off period consumes no
+    /// cooldown. Cooldown per (event, provider): auth
+    /// failures pace at 30 minutes, exhaustion until the
+    /// earliest reopen clamped to [60s, 24h] (see the
+    /// constants). The payload is operator facts only:
+    /// provider id, upstream status, pool counts, reopen
+    /// seconds — never a key index/identity/secret, model,
+    /// or prompt (the core event type cannot carry them).
+    fn handle_provider_event(&self, event: ProviderEvent) {
+        let cfg = self.config_snapshot();
+        if !cfg.enabled() || !cfg.provider_events {
+            return;
+        }
+        let (severity, message, cooldown) = match event.kind {
+            ProviderEventKind::AuthFailed => (
+                "warning",
+                match event.upstream_status {
+                    Some(status) => format!(
+                        "Provider `{}` key authentication failed (upstream {status}): key retired",
+                        event.provider_id
+                    ),
+                    None => format!(
+                        "Provider `{}` key authentication failed: key retired",
+                        event.provider_id
+                    ),
+                },
+                AUTH_FAILED_COOLDOWN,
+            ),
+            ProviderEventKind::Exhausted => (
+                "critical",
+                format!(
+                    "Provider `{}` exhausted: no healthy keys remain",
+                    event.provider_id
+                ),
+                exhausted_cooldown(event.reopen_after),
+            ),
+        };
+        let data = json!({
+            "provider": event.provider_id,
+            "upstream_status": event.upstream_status,
+            "healthy_keys": event.healthy_keys,
+            "total_keys": event.total_keys,
+            "reopen_after_secs": event.reopen_after.map(ceil_secs),
+        });
+        let scope = format!("provider:{}", event.provider_id);
+        self.enqueue_cooled_event(event.kind.name(), severity, message, data, &scope, cooldown);
+    }
+
+    fn ensure_worker(&self) {
         let mut started = self.worker_started.lock();
         if *started {
             return;
@@ -481,8 +566,14 @@ impl AlertSink {
             *self.receiver.lock() = Some(receiver);
             return;
         }
+        let Some(sink) = self.self_weak.upgrade() else {
+            // The sink is being dropped; nothing can queue
+            // behind this call. Leave the receiver in place
+            // rather than spawning a worker for a dead sink.
+            *self.receiver.lock() = Some(receiver);
+            return;
+        };
         *started = true;
-        let sink = self.clone();
         tokio::spawn(async move {
             while let Some(job) = receiver.recv().await {
                 sink.deliver(job).await;
@@ -593,6 +684,32 @@ impl AlertSink {
         }
         classify_status(status)
     }
+}
+
+/// The transport's provider-transition hook. Called inline
+/// on the request path: everything here is a config read, a
+/// cooldown-table lock, and a bounded `try_send` — never
+/// blocking, never failing the request.
+impl ProviderEventSink for AlertSink {
+    fn provider_event(&self, event: ProviderEvent) {
+        self.handle_provider_event(event);
+    }
+}
+
+/// `provider.exhausted` cooldown for one transition: until
+/// the earliest reopen, clamped to the stated bounds; an
+/// unknown reopen (a race emptied the snapshot) paces at
+/// the floor.
+fn exhausted_cooldown(reopen_after: Option<Duration>) -> Duration {
+    reopen_after
+        .unwrap_or(EXHAUSTED_COOLDOWN_MIN)
+        .clamp(EXHAUSTED_COOLDOWN_MIN, EXHAUSTED_COOLDOWN_MAX)
+}
+
+/// Whole seconds, ceiling: a reopen 59.9s out stated as 59
+/// would tell the operator to retry inside the window.
+fn ceil_secs(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
 }
 
 enum AttemptOutcome {
@@ -953,6 +1070,7 @@ mod tests {
             allow_private_targets: true,
             budget_threshold_pct: 80,
             budget_events: true,
+            provider_events: true,
         }
     }
 
@@ -961,47 +1079,71 @@ mod tests {
     /// because a blocking join on the test's current-thread
     /// runtime starves the delivery worker it is waiting for.
     async fn mock_receiver(status: u16) -> (String, tokio::task::JoinHandle<String>) {
+        let (url, handle) = mock_receiver_n(status, 1).await;
+        let handle = tokio::spawn(async move {
+            handle
+                .await
+                .expect("receiver task")
+                .into_iter()
+                .next()
+                .expect("one request")
+        });
+        (url, handle)
+    }
+
+    /// Like `mock_receiver`, capturing `count` sequential
+    /// deliveries (the worker delivers one at a time, each
+    /// attempt on its own connection).
+    async fn mock_receiver_n(
+        status: u16,
+        count: usize,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock");
         let addr = listener.local_addr().expect("mock addr");
         let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-                    .await
-                    .expect("read timeout")
-                    .expect("read request");
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&raw).to_string();
-                if let Some(split) = text.find("\r\n\r\n") {
-                    let head = &text[..split];
-                    let len: usize = head
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap_or(0))
-                        })
-                        .unwrap_or(0);
-                    if text.len() >= split + 4 + len {
+            let mut captured = Vec::new();
+            for _ in 0..count {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                        .await
+                        .expect("read timeout")
+                        .expect("read request");
+                    if n == 0 {
                         break;
                     }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let head = &text[..split];
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if text.len() >= split + 4 + len {
+                            break;
+                        }
+                    }
                 }
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("respond");
+                captured.push(String::from_utf8_lossy(&raw).to_string());
             }
-            let response =
-                format!("HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .expect("respond");
-            String::from_utf8_lossy(&raw).to_string()
+            captured
         });
         (format!("http://{addr}/hook"), handle)
     }
@@ -1193,6 +1335,241 @@ mod tests {
             TestPingOutcome::Queued(_)
         ));
         let _ = receiver.await.expect("receiver task");
+    }
+
+    fn provider_event(
+        kind: ProviderEventKind,
+        upstream_status: Option<u16>,
+        healthy_keys: usize,
+        reopen_after: Option<Duration>,
+    ) -> ProviderEvent {
+        ProviderEvent {
+            kind,
+            provider_id: "mockp".to_string(),
+            upstream_status,
+            healthy_keys,
+            total_keys: 2,
+            reopen_after,
+        }
+    }
+
+    #[test]
+    fn exhausted_cooldown_is_reopen_clamped_to_stated_bounds() {
+        // Wave 56 batch B: until the earliest reopen,
+        // clamped to [60s, 24h]; unknown paces at the floor.
+        assert_eq!(exhausted_cooldown(None), Duration::from_secs(60));
+        assert_eq!(
+            exhausted_cooldown(Some(Duration::from_millis(100))),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            exhausted_cooldown(Some(Duration::from_secs(300))),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            exhausted_cooldown(Some(Duration::from_secs(7 * 24 * 3600))),
+            Duration::from_secs(24 * 3600)
+        );
+        assert_eq!(ceil_secs(Duration::from_millis(59_900)), 60);
+        assert_eq!(ceil_secs(Duration::from_secs(60)), 60);
+    }
+
+    /// Wave 56 batch B e2e at the sink: an all-keys-401
+    /// transition sequence (auth, auth, exhausted from the
+    /// transport) delivers exactly one `provider.auth_failed`
+    /// and one `provider.exhausted` webhook — the repeat
+    /// inside the cooldown is suppressed and counted — each
+    /// HMAC-signed, payloads carrying operator facts only.
+    #[tokio::test]
+    async fn provider_events_deliver_once_each_signed_without_secrets() {
+        let (url, receiver) = mock_receiver_n(200, 2).await;
+        let sink = AlertSink::new(alerts_cfg(url));
+        let reopen = Some(Duration::from_secs(1800));
+        sink.provider_event(provider_event(
+            ProviderEventKind::AuthFailed,
+            Some(401),
+            1,
+            reopen,
+        ));
+        sink.provider_event(provider_event(
+            ProviderEventKind::AuthFailed,
+            Some(401),
+            0,
+            reopen,
+        ));
+        sink.provider_event(provider_event(
+            ProviderEventKind::Exhausted,
+            Some(401),
+            0,
+            reopen,
+        ));
+        // Repeats of both inside their cooldowns: suppressed.
+        sink.provider_event(provider_event(
+            ProviderEventKind::AuthFailed,
+            Some(403),
+            0,
+            reopen,
+        ));
+        sink.provider_event(provider_event(
+            ProviderEventKind::Exhausted,
+            Some(429),
+            0,
+            reopen,
+        ));
+        assert_eq!(sink.counters().queued_total, 2);
+        assert_eq!(sink.counters().suppressed_total, 3);
+
+        let raws = receiver.await.expect("receiver task");
+        wait_for(|| sink.counters().delivered_total == 2).await;
+        let mut seen = Vec::new();
+        for raw in &raws {
+            let (head, body) = raw.split_once("\r\n\r\n").expect("head/body split");
+            let head_lc = head.to_ascii_lowercase();
+            let timestamp: i64 = head_lc
+                .lines()
+                .find_map(|l| l.strip_prefix("x-webhook-timestamp:"))
+                .map(|v| v.trim().parse().expect("timestamp"))
+                .expect("timestamp header");
+            let expected = format!(
+                "sha256={}",
+                sign(b"test-secret", timestamp, body.as_bytes())
+            );
+            assert!(
+                head_lc.contains(&format!("x-webhook-signature: {expected}")),
+                "signature must verify over the raw body: {head}"
+            );
+            let payload: Value = serde_json::from_str(body).expect("json body");
+            assert!(payload["timestamp"].is_i64());
+            assert_eq!(payload["data"]["provider"], "mockp");
+            assert_eq!(payload["data"]["upstream_status"], 401);
+            assert_eq!(payload["data"]["total_keys"], 2);
+            assert_eq!(payload["data"]["reopen_after_secs"], 1800);
+            assert!(
+                head_lc.contains(&format!(
+                    "x-webhook-event: {}",
+                    payload["event"].as_str().expect("event name")
+                )),
+                "{head}"
+            );
+            seen.push((
+                payload["event"].as_str().expect("event").to_string(),
+                payload["severity"].as_str().expect("severity").to_string(),
+                payload["data"]["healthy_keys"].as_u64().expect("healthy"),
+            ));
+            // Operator facts only: no secret, no key
+            // identity/index, no model, no prompt.
+            for forbidden in [
+                "test-secret",
+                "key_index",
+                "sk-",
+                "\"model\"",
+                "prompt",
+                "messages",
+            ] {
+                assert!(!raw.contains(forbidden), "{forbidden} leaked: {raw}");
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("provider.auth_failed".to_string(), "warning".to_string(), 1),
+                ("provider.exhausted".to_string(), "critical".to_string(), 0),
+            ]
+        );
+    }
+
+    /// Wave 56 batch B: `provider_events = false` and no
+    /// webhook URL emit nothing (and consume no cooldown),
+    /// and the hot-reload toggle applies to the next
+    /// transition in both directions.
+    #[tokio::test]
+    async fn provider_events_toggle_and_no_url_emit_nothing() {
+        let reopen = Some(Duration::from_secs(1800));
+        // No URL: nothing queued, dropped, or suppressed.
+        let sink = AlertSink::new(AlertsConfig::default());
+        sink.provider_event(provider_event(
+            ProviderEventKind::AuthFailed,
+            Some(401),
+            1,
+            reopen,
+        ));
+        assert_eq!(sink.counters().queued_total, 0);
+        assert_eq!(sink.counters().dropped_total, 0);
+        assert_eq!(sink.counters().suppressed_total, 0);
+
+        // Configured but toggled off: nothing, and the off
+        // period consumes no cooldown.
+        let (url, receiver) = mock_receiver(200).await;
+        let mut cfg = alerts_cfg(url.clone());
+        cfg.provider_events = false;
+        let sink = AlertSink::new(cfg);
+        sink.provider_event(provider_event(
+            ProviderEventKind::AuthFailed,
+            Some(401),
+            1,
+            reopen,
+        ));
+        assert_eq!(sink.counters().queued_total, 0);
+        assert_eq!(sink.counters().suppressed_total, 0);
+
+        // Hot-reload on: the same transition now delivers.
+        sink.set_config(alerts_cfg(url.clone()));
+        sink.provider_event(provider_event(
+            ProviderEventKind::AuthFailed,
+            Some(401),
+            1,
+            reopen,
+        ));
+        assert_eq!(sink.counters().queued_total, 1);
+        let raw = receiver.await.expect("receiver task");
+        assert!(raw.contains("provider.auth_failed"), "{raw}");
+
+        // Hot-reload off again: exhaustion emits nothing.
+        let mut cfg = alerts_cfg(url);
+        cfg.provider_events = false;
+        sink.set_config(cfg);
+        sink.provider_event(provider_event(
+            ProviderEventKind::Exhausted,
+            Some(401),
+            0,
+            reopen,
+        ));
+        assert_eq!(sink.counters().queued_total, 1);
+    }
+
+    /// Wave 56 batch B: a provider alert dropped at enqueue
+    /// (unresolvable secret) rolls its cooldown back and is
+    /// paced by the negative cooldown — one counted drop,
+    /// not one per transition — and refires once the
+    /// operator fixes the config.
+    #[tokio::test]
+    async fn dropped_provider_alert_rolls_back_and_negative_cools_down() {
+        let mut cfg = alerts_cfg("https://hooks.example.com/x".to_string());
+        cfg.webhook_secret = Some("env:VIBE_ROUTER_TEST_UNSET_PROVIDER_SECRET".to_string());
+        cfg.allow_private_targets = false;
+        let sink = AlertSink::new(cfg);
+        for _ in 0..100 {
+            sink.provider_event(provider_event(
+                ProviderEventKind::AuthFailed,
+                Some(401),
+                1,
+                Some(Duration::from_secs(1800)),
+            ));
+        }
+        assert_eq!(sink.counters().dropped_total, 1);
+        assert_eq!(sink.counters().queued_total, 0);
+
+        let (url, receiver) = mock_receiver(200).await;
+        sink.set_config(alerts_cfg(url));
+        sink.provider_event(provider_event(
+            ProviderEventKind::AuthFailed,
+            Some(401),
+            1,
+            Some(Duration::from_secs(1800)),
+        ));
+        assert_eq!(sink.counters().queued_total, 1);
+        let raw = receiver.await.expect("receiver task");
+        assert!(raw.contains("provider.auth_failed"), "{raw}");
     }
 
     #[tokio::test]

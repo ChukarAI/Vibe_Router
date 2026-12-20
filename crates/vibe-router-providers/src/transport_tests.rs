@@ -1066,6 +1066,182 @@ async fn all_keys_auth_fault_surfaces_fast() {
     );
 }
 
+/// Recording `ProviderEventSink` for the wave 56 batch B
+/// transition tests.
+#[derive(Default)]
+struct RecordingSink {
+    events: std::sync::Mutex<Vec<vibe_router_core::ProviderEvent>>,
+}
+
+impl RecordingSink {
+    fn events(&self) -> Vec<vibe_router_core::ProviderEvent> {
+        self.events.lock().expect("sink lock").clone()
+    }
+}
+
+impl vibe_router_core::ProviderEventSink for RecordingSink {
+    fn provider_event(&self, event: vibe_router_core::ProviderEvent) {
+        self.events.lock().expect("sink lock").push(event);
+    }
+}
+
+/// Wave 56 batch B: a 401 that retires one pooled key and
+/// rotates to a success emits exactly one
+/// `provider.auth_failed` — no exhaustion (a healthy key
+/// remains), no per-request repeats on later successes, and
+/// nothing in the event can name the key.
+#[tokio::test]
+async fn auth_fault_rotate_success_emits_one_auth_failed_event() {
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(401, r#"{"error":{"message":"invalid key"}}"#.into()),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let p = pooled_provider("mock", &mock.url(), vec!["sk-bad-secret", "sk-ok-secret"]);
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry_for(p)).with_provider_event_sink(sink.clone());
+
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    // A later success on the healthy key emits nothing.
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+
+    let events = sink.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.kind, vibe_router_core::ProviderEventKind::AuthFailed);
+    assert_eq!(event.kind.name(), "provider.auth_failed");
+    assert_eq!(event.provider_id, "mock");
+    assert_eq!(event.upstream_status, Some(401));
+    assert_eq!(event.healthy_keys, 1);
+    assert_eq!(event.total_keys, 2);
+    let reopen = event.reopen_after.expect("retired key reopens");
+    assert!(
+        reopen >= Duration::from_secs(1700) && reopen <= Duration::from_secs(1800),
+        "auth reopen ~30m, got {reopen:?}"
+    );
+    let debug = format!("{event:?}");
+    assert!(!debug.contains("sk-bad-secret"), "{debug}");
+    assert!(!debug.contains("sk-ok-secret"), "{debug}");
+}
+
+/// Wave 56 batch B: when every key 401s, the transport
+/// reports each retirement and the exhaustion transition
+/// that empties the pool. Pacing those into one
+/// `auth_failed` + one `exhausted` webhook is the alert
+/// sink's cooldown job (tested there).
+#[tokio::test]
+async fn all_keys_auth_fault_emits_auth_failed_and_exhausted() {
+    let mock = MockUpstream::json(
+        401,
+        "Unauthorized",
+        r#"{"error":{"message":"invalid key"}}"#,
+    )
+    .await;
+    let p = pooled_provider("mock", &mock.url(), vec!["bad1", "bad2"]);
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry_for(p)).with_provider_event_sink(sink.clone());
+
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 401, .. }));
+
+    let events = sink.events();
+    let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            vibe_router_core::ProviderEventKind::AuthFailed,
+            vibe_router_core::ProviderEventKind::AuthFailed,
+            vibe_router_core::ProviderEventKind::Exhausted,
+        ],
+        "{events:?}"
+    );
+    let exhausted = events.last().expect("exhausted event");
+    assert_eq!(exhausted.kind.name(), "provider.exhausted");
+    assert_eq!(exhausted.upstream_status, Some(401));
+    assert_eq!(exhausted.healthy_keys, 0);
+    assert_eq!(exhausted.total_keys, 2);
+    assert!(exhausted.reopen_after.is_some());
+}
+
+/// Wave 56 batch B: 429 cooldown marks exhaust too — the
+/// mark that leaves zero healthy keys emits
+/// `provider.exhausted` (status 429), the earlier mark
+/// that leaves a healthy key emits nothing.
+#[tokio::test]
+async fn rate_limit_marks_emit_exhausted_when_pool_empties() {
+    let mock = MockUpstream::json(
+        429,
+        "Too Many Requests",
+        r#"{"error":{"message":"rate limit"}}"#,
+    )
+    .await;
+    let p = pooled_provider("mock", &mock.url(), vec!["k1", "k2"]);
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry_for(p)).with_provider_event_sink(sink.clone());
+
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 429, .. }));
+
+    let events = sink.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0].kind,
+        vibe_router_core::ProviderEventKind::Exhausted
+    );
+    assert_eq!(events[0].upstream_status, Some(429));
+    assert_eq!(events[0].healthy_keys, 0);
+    assert_eq!(events[0].total_keys, 2);
+    assert!(events[0].reopen_after.is_some());
+}
+
+/// Wave 56 batch B: paths that record no pool mark emit no
+/// provider events — a pool-less (no-credential) provider
+/// answering 401 retired no key, and a missing-secret key
+/// rotating to a healthy one observed no auth fault.
+#[tokio::test]
+async fn pool_less_and_missing_secret_paths_emit_nothing() {
+    // Pool-less: Auth::None, upstream 401.
+    let mock = MockUpstream::json(
+        401,
+        "Unauthorized",
+        r#"{"error":{"message":"invalid key"}}"#,
+    )
+    .await;
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .with_provider_event_sink(sink.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 401, .. }));
+    assert!(sink.events().is_empty(), "{:?}", sink.events());
+
+    // Missing secret: first key unresolvable, second serves.
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let p = pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["env:VIBE_ROUTER_TEST_UNSET_PROVIDER_EVENT_KEY", "sk-ok"],
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry_for(p)).with_provider_event_sink(sink.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert!(sink.events().is_empty(), "{:?}", sink.events());
+}
+
 /// Request-scoped errors (400/422) fail fast without rotating keys.
 #[tokio::test]
 async fn request_error_does_not_rotate_keys() {

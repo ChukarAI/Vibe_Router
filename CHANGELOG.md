@@ -6,6 +6,34 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 56 provider webhook events** (batch B). The
+  `[alerts]` webhook gains the two provider transition
+  events, emitted by the transport where the key-pool mark
+  happens through core's non-blocking `ProviderEventSink`
+  trait (the server alert sink implements it, wired in
+  `build_router` like `with_health`; emission never blocks
+  or fails the request path): `provider.auth_failed` when
+  a pooled key is retired on a 401/403 key fault, and
+  `provider.exhausted` when a mark (auth retirement, 429
+  cooldown, proactive/stream-failure pacing) leaves zero
+  healthy keys. No per-request events; pool-less attempts
+  and missing-secret rotations record no mark and emit
+  nothing. Cooldown per (event, provider): auth failures
+  at most once per 30 minutes, exhaustion until the
+  earliest reopen clamped to [60s, 24h]; repeats are
+  suppressed and counted, and a dropped alert (full queue,
+  unresolvable secret) rolls its cooldown back under the
+  60s negative cooldown so it can refire. New
+  `alerts.provider_events` toggle (default `true`,
+  mirroring `budget_events`; the webhook itself stays
+  opt-in — no URL, nothing spawns; hot-reload applies
+  live). Payloads carry provider id, upstream status,
+  healthy/total key counts, reopen seconds, and timestamp
+  — never a key index, identity, secret, model, or prompt.
+  `GET /api/status` reports the `provider_events` toggle
+  beside `budget_events`. No dashboard surface lists alert
+  events, so no UI change.
+
 - **Wave 56 audit fixes** (batch A). Guardrails: the
   multipart `file` audio-bytes exemption is scoped to
   transcriptions/translations, so an undefined `file` part
