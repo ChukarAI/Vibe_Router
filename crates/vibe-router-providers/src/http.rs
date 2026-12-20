@@ -3358,26 +3358,43 @@ fn usage_tokens_unreadable(usage: &serde_json::Value) -> bool {
             })
 }
 
+/// Whether a `meta.billed_units` value states a bill at
+/// all: at least one of `input_tokens` / `output_tokens` /
+/// `search_units` stated non-null. `null`, `{}`, and the
+/// all-null object state nothing (wave 62 audit) and are
+/// not authoritative over `meta.tokens` or a stated
+/// explicit-zero `usage`.
+fn rerank_billed_units_authoritative(units: &serde_json::Value) -> bool {
+    ["input_tokens", "output_tokens", "search_units"]
+        .iter()
+        .any(|field| units.get(field).is_some_and(|value| !value.is_null()))
+}
+
 /// Cohere-shape rerank token usage: the answer carries no
 /// `usage` object; token counts live under
 /// `meta.billed_units` (`input_tokens` / `output_tokens`, the
 /// billed spelling) or `meta.tokens` (same field names).
-/// `billed_units` present is authoritative (wave 52 audit):
-/// it states what was charged, so `meta.tokens` raw counts
-/// beside a billed search-unit bill never invent a token
-/// price; `meta.tokens` prices only when `billed_units` is
-/// absent entirely. Since wave 58 batch B a stated
-/// `search_units` bill is a priced component beside any
-/// billed tokens (summed in storage, unpriced when no
-/// search-unit rate is stated) instead of forcing the whole
-/// row unpriced. `Err` = a stated-but-unreadable token bill:
-/// the whole row stays unpriced, unit component included.
+/// A `billed_units` that states a bill is authoritative
+/// (wave 52 audit, narrowed wave 62): it states what was
+/// charged, so `meta.tokens` raw counts beside a billed
+/// search-unit bill never invent a token price;
+/// `meta.tokens` prices when `billed_units` is absent or
+/// states nothing (`null` / `{}` / all-null). Since wave
+/// 58 batch B a stated `search_units` bill is a priced
+/// component beside any billed tokens (summed in storage,
+/// unpriced when no search-unit rate is stated) instead of
+/// forcing the whole row unpriced. `Err` = a
+/// stated-but-unreadable token bill: the whole row stays
+/// unpriced, unit component included.
 fn extract_rerank_meta_usage(body: &serde_json::Value) -> Result<Option<Usage>, ()> {
     let Some(meta) = body.get("meta") else {
         return Ok(None);
     };
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-    if let Some(units) = meta.get("billed_units") {
+    if let Some(units) = meta
+        .get("billed_units")
+        .filter(|units| rerank_billed_units_authoritative(units))
+    {
         if token_field_unreadable(units.get("input_tokens"))
             || token_field_unreadable(units.get("output_tokens"))
         {
@@ -3570,9 +3587,12 @@ fn extract_token_usage_for(
     // Explicit-zero rerank usage beside a stated meta bill:
     // the bill is authoritative (see above). Wave 54 audit:
     // `meta.tokens` stating token counts is the same
-    // authoritative statement when `billed_units` is absent
-    // — the meta tokens price, not a priced $0. Without a
-    // meta bill the stated zero stands as reported.
+    // authoritative statement when `billed_units` states
+    // nothing — the meta tokens price, not a priced $0.
+    // Wave 62 audit: an empty `billed_units` (`null` /
+    // `{}` / all-null) and all-null `meta.tokens` state
+    // nothing either. Without a meta bill the stated zero
+    // stands as reported.
     if operation == UpstreamOperation::Rerank
         && p.unwrap_or(0) == 0
         && c.unwrap_or(0) == 0
@@ -3580,9 +3600,12 @@ fn extract_token_usage_for(
         && read_anthropic == 0
         && read_openai == 0
         && body.get("meta").is_some_and(|meta| {
-            meta.get("billed_units").is_some()
+            meta.get("billed_units")
+                .is_some_and(rerank_billed_units_authoritative)
                 || meta.get("tokens").is_some_and(|tokens| {
-                    tokens.get("input_tokens").is_some() || tokens.get("output_tokens").is_some()
+                    ["input_tokens", "output_tokens"]
+                        .iter()
+                        .any(|field| tokens.get(field).is_some_and(|value| !value.is_null()))
                 })
         })
     {
@@ -4370,6 +4393,89 @@ mod tests {
         });
         let usage = extract_usage_for(UpstreamOperation::Rerank, &zero_usage_tokens).unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (12, 3));
+    }
+
+    #[test]
+    fn rerank_empty_billed_units_does_not_shadow_meta_tokens() {
+        // Wave 62 audit: a `meta.billed_units` that states
+        // nothing — `null`, `{}`, or every billable field
+        // `null` — is not an authoritative bill, yet its mere
+        // presence shadowed the stated `meta.tokens` counts
+        // and the row priced as no usage at all. It is
+        // authoritative only when it states at least one of
+        // `input_tokens` / `output_tokens` / `search_units`
+        // non-null; a stated search-unit bill still
+        // suppresses the raw token counts beside it.
+        for billed in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!({
+                "input_tokens": null,
+                "output_tokens": null,
+                "search_units": null
+            }),
+            serde_json::json!({"search_units": null}),
+        ] {
+            let body = serde_json::json!({
+                "results": [{"index": 0, "relevance_score": 0.9}],
+                "meta": {
+                    "billed_units": billed,
+                    "tokens": {"input_tokens": 40, "output_tokens": 2}
+                }
+            });
+            let usage = extract_usage_for(UpstreamOperation::Rerank, &body)
+                .unwrap_or_else(|| panic!("meta.tokens prices beside {billed}"));
+            assert_eq!(
+                (usage.prompt_tokens, usage.completion_tokens),
+                (40, 2),
+                "{billed}"
+            );
+            assert!(!usage.estimated, "{billed}");
+            // The explicit-zero `usage` placeholder beside
+            // the same shapes: the meta tokens price, not a
+            // priced $0 (the zero-usage gate must not treat
+            // an empty billed_units as the authoritative
+            // statement either).
+            let body = serde_json::json!({
+                "results": [{"index": 0, "relevance_score": 0.9}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "meta": {
+                    "billed_units": billed,
+                    "tokens": {"input_tokens": 40, "output_tokens": 2}
+                }
+            });
+            let usage = extract_usage_for(UpstreamOperation::Rerank, &body)
+                .unwrap_or_else(|| panic!("meta.tokens prices beside zero usage + {billed}"));
+            assert_eq!(
+                (usage.prompt_tokens, usage.completion_tokens),
+                (40, 2),
+                "zero usage + {billed}"
+            );
+        }
+        // Guard: a stated search-unit bill is authoritative
+        // and still suppresses `meta.tokens`.
+        let body = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "meta": {
+                "billed_units": {"search_units": 1},
+                "tokens": {"input_tokens": 40, "output_tokens": 2}
+            }
+        });
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &body).unwrap();
+        assert_eq!(usage.search_units_micro, Some(1_000_000));
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 0));
+        assert!(usage.estimated, "token counts unreported");
+        // Explicit zero with an empty billed_units and no
+        // meta tokens: the stated zero stands as reported,
+        // never swallowed into no-usage.
+        let body = serde_json::json!({
+            "results": [{"index": 0, "relevance_score": 0.9}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "meta": {"billed_units": {}}
+        });
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &body).unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 0));
+        assert!(!usage.estimated, "stated zero is reported");
     }
 
     #[test]

@@ -410,6 +410,16 @@ enum TopClass {
     /// A router-internal `_vibe_*` marker, stripped before
     /// forwarding; neither key nor value goes upstream.
     Internal,
+    /// A top-level router-enforced routing field
+    /// (`provider` / `models`, wave 62 audit): parsed and
+    /// enforced by the router, stripped before any
+    /// upstream send on every surface (chat, Anthropic,
+    /// Responses, side) — neither key nor value goes
+    /// upstream, so an email-shaped provider id in
+    /// `provider.only` is not outbound text. Nested
+    /// copies (in `metadata`, the Anthropic
+    /// preserved-fields bag, …) are ordinary carriers.
+    Routing,
 }
 
 fn top_class(key: &str) -> TopClass {
@@ -421,6 +431,7 @@ fn top_class(key: &str) -> TopClass {
         // A beta flag list is not instruction text; PII only.
         "_vibe_anthropic_beta" => TopClass::Carrier { injection: false },
         "model" => TopClass::Model,
+        "provider" | "models" => TopClass::Routing,
         "stop" | "user" | "safety_identifier" | "prompt_cache_key" => {
             TopClass::Carrier { injection: false }
         }
@@ -467,8 +478,10 @@ fn scan_model_value(value: &Value, cfg: &GuardrailsConfig, found: &mut Vec<Found
 /// verbatim (`metadata`, `user`, `response_format` schema
 /// text, unknown fields) plus the restored Anthropic
 /// carriers and the preserved-fields bag. Only
-/// router-internal `_vibe_*` markers are exempt from the
-/// counted scan; the model value scans PII-only (see
+/// router-internal `_vibe_*` markers and the top-level
+/// routing fields (`provider` / `models`, stripped before
+/// forwarding) are exempt from the counted scan; the
+/// model value scans PII-only (see
 /// [`scan_model_value`]). Identifier-shaped fields (`user`, `stop`,
 /// …) scan PII only: an override phrase there is data, not
 /// instruction text the model reads. Under `block` the body
@@ -496,7 +509,8 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
                 | TopClass::Tools
                 | TopClass::VerbatimSystem
                 | TopClass::Model
-                | TopClass::Internal => {}
+                | TopClass::Internal
+                | TopClass::Routing => {}
             }
             match class {
                 TopClass::Messages => match value.as_array() {
@@ -550,7 +564,7 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
                 TopClass::Model => {
                     model_pii = scan_model_value(value, cfg, &mut found);
                 }
-                TopClass::Internal => {}
+                TopClass::Internal | TopClass::Routing => {}
             }
         }
     }
@@ -587,7 +601,7 @@ pub fn apply_guardrails(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsS
                     TopClass::VerbatimSystem => {
                         redact_value(value, cfg, ScanMode::Verbatim, ScanCtx::Content)
                     }
-                    TopClass::Model | TopClass::Internal => 0,
+                    TopClass::Model | TopClass::Internal | TopClass::Routing => 0,
                 };
             }
             redacted += rename_redacted_keys(obj, cfg, |key| {
@@ -682,7 +696,8 @@ fn redact_message(msg: &mut Value, cfg: &GuardrailsConfig) -> usize {
 /// Side-endpoint variant (embeddings / moderations / rerank /
 /// speech / images / transcriptions): scan the **whole
 /// forwarded body** (wave 33 audit H1 — `side_route` forwards
-/// every field but `_vibe_*`, so unknown fields and
+/// every field but `_vibe_*` and the routing fields
+/// (`provider` / `models`), so unknown fields and
 /// `metadata` are outbound exactly like `input`; top-level
 /// keys included, wave 34 audit H2), **PII only** — the
 /// injection scanner never runs here, whatever `cfg` says.
@@ -692,9 +707,11 @@ fn redact_message(msg: &mut Value, cfg: &GuardrailsConfig) -> usize {
 /// through to the classifier, not be refused by a chat-shaped
 /// heuristic. A leaked secret or PII in that same text is
 /// still outbound, so the PII action (warn/redact/block)
-/// applies exactly as on chat. Only `_vibe_*` markers are
-/// exempt (stripped before forwarding); the model value
-/// scans PII-only like chat (see [`scan_model_value`] —
+/// applies exactly as on chat. Only `_vibe_*` markers and
+/// the top-level routing fields (`provider` / `models`,
+/// wave 62 audit — router-enforced, stripped before
+/// forwarding on side surfaces too) are exempt; the model
+/// value scans PII-only like chat (see [`scan_model_value`] —
 /// passthrough suffixes forward verbatim, and `redact`
 /// refuses rather than rewriting the id).
 pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsStats {
@@ -706,7 +723,7 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
     let mut model_pii = false;
     if let Some(obj) = body.as_object() {
         for (key, value) in obj {
-            if key.starts_with("_vibe_") {
+            if key.starts_with("_vibe_") || matches!(key.as_str(), "provider" | "models") {
                 continue;
             }
             if key == "model" {
@@ -735,13 +752,19 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
         if let Some(obj) = body.as_object_mut() {
             let mut redacted = 0usize;
             for (key, value) in obj.iter_mut() {
-                if key == "model" || key.starts_with("_vibe_") {
+                if key == "model"
+                    || key.starts_with("_vibe_")
+                    || matches!(key.as_str(), "provider" | "models")
+                {
                     continue;
                 }
                 redacted += redact_value(value, cfg, ScanMode::Carrier, ScanCtx::Generic);
             }
-            redacted +=
-                rename_redacted_keys(obj, cfg, |key| key != "model" && !key.starts_with("_vibe_"));
+            redacted += rename_redacted_keys(obj, cfg, |key| {
+                key != "model"
+                    && !key.starts_with("_vibe_")
+                    && !matches!(key, "provider" | "models")
+            });
             stats.redacted = redacted;
         }
     }
@@ -2629,6 +2652,84 @@ mod tests {
             assert_eq!(stats.total(), 0, "{model}: {stats:?}");
             assert!(!stats.blocked, "{model}");
         }
+    }
+
+    #[test]
+    fn top_level_routing_fields_are_not_guardrail_carriers() {
+        // Wave 62 audit: top-level `provider` / `models`
+        // are router-enforced routing fields, stripped
+        // before any upstream send on every surface — yet
+        // guardrails scanned them as forwarded carriers, so
+        // an email-shaped provider id in `provider.only`
+        // counted, blocked, or was redacted into a slug
+        // that routes nowhere. They are exempt exactly
+        // like `_vibe_*` markers, in the chat classifier
+        // (which the Anthropic/Responses routed bodies
+        // share) and on side endpoints. Nested copies are
+        // ordinary carriers and still scan: the exemption
+        // is the top-level routing position only.
+        for action in [PiiAction::Warn, PiiAction::Block, PiiAction::Redact] {
+            let mut body = json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "provider": {"only": ["jane@company.com"],
+                             "ignore": ["bob@company.com"]},
+                "models": ["jane@company.com/m", "good/m"]
+            });
+            let before = body.clone();
+            let stats = apply_guardrails(&mut body, &cfg(action, InjectionAction::Block));
+            assert_eq!(stats.total(), 0, "chat {action:?}: {stats:?}");
+            assert!(!stats.blocked, "chat {action:?}");
+            assert_eq!(body, before, "chat {action:?}: routing fields untouched");
+
+            let mut body = json!({
+                "model": "emb-combo",
+                "input": "hello",
+                "provider": {"only": ["jane@company.com"]},
+                "models": ["jane@company.com/m"]
+            });
+            let before = body.clone();
+            let stats = apply_guardrails_side(&mut body, &cfg(action, InjectionAction::Warn));
+            assert_eq!(stats.total(), 0, "side {action:?}: {stats:?}");
+            assert!(!stats.blocked, "side {action:?}");
+            assert_eq!(body, before, "side {action:?}: routing fields untouched");
+        }
+        // No scan bypass for actual content carriers: the
+        // same shapes nested in `metadata`, in the
+        // Anthropic preserved-fields bag, or as side input
+        // still count and redact.
+        let mut body = json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"provider": {"only": ["jane@company.com"]},
+                         "models": ["bob@company.com/m"]}
+        });
+        let stats = apply_guardrails(&mut body, &cfg(PiiAction::Redact, InjectionAction::Warn));
+        assert_eq!(stats.email, 2, "nested carriers scan: {stats:?}");
+        assert!(!body.to_string().contains("@company.com"), "{body}");
+
+        let mut body = json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "_vibe_anthropic_fields": {"provider": {"only": ["jane@company.com"]}}
+        });
+        let stats = apply_guardrails(&mut body, &cfg(PiiAction::Redact, InjectionAction::Warn));
+        assert_eq!(stats.email, 1, "anthropic bag scans: {stats:?}");
+        assert!(!body.to_string().contains("@company.com"), "{body}");
+
+        let mut body = json!({
+            "model": "emb/m",
+            "input": "mail jane@company.com",
+            "provider": {"only": ["bob@company.com"]}
+        });
+        let stats =
+            apply_guardrails_side(&mut body, &cfg(PiiAction::Redact, InjectionAction::Warn));
+        assert_eq!(
+            stats.email, 1,
+            "side input scans, routing exempt: {stats:?}"
+        );
+        assert_eq!(body["input"], "mail [REDACTED:email]", "{body}");
+        assert_eq!(body["provider"]["only"][0], "bob@company.com", "{body}");
     }
 
     #[test]

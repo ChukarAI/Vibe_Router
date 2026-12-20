@@ -525,7 +525,9 @@ fn parse_threshold(field: &str, value: &Value) -> Result<f64, String> {
 }
 
 /// `provider.preferred_max_latency` (wave 61 batch B):
-/// `null` / `{}` / `{"p50": null}` spell unset; a number is
+/// `null` / `{}` / `{"p50": null}` spell unset, as does a
+/// `null` p75/p90/p99 beside or without a stated p50
+/// (wave 62 audit — the throughput spelling); a number is
 /// the p50 ceiling in seconds; the object form judges
 /// `p50` only. A stated p75/p90/p99 cutoff is a loud
 /// refusal — no stated percentile beyond p50 exists to
@@ -556,6 +558,7 @@ fn parse_preferred_max_latency(value: &Value) -> Result<Option<u64>, String> {
                 let seconds = parse_threshold("provider.preferred_max_latency.p50", entry)?;
                 ceiling = Some((seconds * 1000.0).round() as u64);
             }
+            "p75" | "p90" | "p99" if entry.is_null() => {}
             "p75" | "p90" | "p99" => {
                 return Err(format!(
                     "`provider.preferred_max_latency.{key}` is not supported: only \
@@ -1091,6 +1094,13 @@ mod tests {
             json!({"provider": {"preferred_max_latency": null}}),
             json!({"provider": {"preferred_max_latency": {}}}),
             json!({"provider": {"preferred_max_latency": {"p50": null}}}),
+            // Wave 62 audit: a `null` p75/p90/p99 states no
+            // cutoff (the throughput spelling), beside a
+            // stated p50 or alone — only a stated percentile
+            // beyond p50 refuses.
+            json!({"provider": {"preferred_max_latency": {"p75": null}}}),
+            json!({"provider": {"preferred_max_latency": {"p90": null}}}),
+            json!({"provider": {"preferred_max_latency": {"p99": null}}}),
             json!({"provider": {"preferred_min_throughput": null}}),
             json!({"provider": {"preferred_min_throughput": {}}}),
             json!({"provider": {"preferred_min_throughput": {"p90": null}}}),
@@ -1119,7 +1129,13 @@ mod tests {
         // Stated p75/p90/p99 and any throughput threshold:
         // loud refusals naming the missing stated data, never
         // silently ignored (quantizations precedent).
+        // A null percentile beside a stated p50 leaves the
+        // p50 ceiling standing.
+        let p = pref(json!({"provider": {"preferred_max_latency":
+            {"p50": 0.5, "p75": null, "p90": null, "p99": null}}}));
+        assert_eq!(p.preferred_max_latency_p50_ms, Some(500));
         for body in [
+            json!({"provider": {"preferred_max_latency": {"p75": 2}}}),
             json!({"provider": {"preferred_max_latency": {"p90": 3}}}),
             json!({"provider": {"preferred_max_latency": {"p50": 1, "p99": 2}}}),
         ] {

@@ -11262,6 +11262,101 @@ async fn embeddings_route_to_stated_capable_model() {
 }
 
 #[tokio::test]
+async fn guardrails_never_scan_routing_fields_on_embeddings_e2e() {
+    // Wave 62 audit: `provider` / `models` are
+    // router-enforced and stripped before upstream, yet
+    // side guardrails scanned them as forwarded carriers —
+    // under `redact` an email-shaped provider id in
+    // `provider.only` was rewritten into a slug that
+    // routes nowhere (and counted as a match). It must
+    // route clean with zero guardrail matches, while the
+    // actual input still scans.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )
+    .await;
+    let mut cfg = side_cfg(
+        vec![capable_provider(
+            "jane@company.com",
+            &mock.url(),
+            &["embeddings"],
+        )],
+        vec![ComboConfig {
+            name: "emb-combo".into(),
+            description: None,
+            models: vec!["jane@company.com/m".into()],
+            ..Default::default()
+        }],
+    );
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Redact,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({
+            "model": "emb-combo",
+            "input": "hello",
+            "provider": {"only": ["jane@company.com"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "email-shaped provider id routes");
+    assert_eq!(
+        resp.headers().get("x-vibe-guardrails-matches").unwrap(),
+        "0",
+        "zero guardrail matches for the routing field"
+    );
+    assert_eq!(
+        resp.headers().get("x-vibe-guardrails-action").unwrap(),
+        "none"
+    );
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await;
+    assert!(
+        !sent.contains("provider"),
+        "routing field stripped before upstream: {sent}"
+    );
+    assert!(
+        !sent.contains("jane@company.com"),
+        "provider id never forwarded: {sent}"
+    );
+
+    // The input itself is still a carrier: an email there
+    // counts and redacts exactly as before.
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({
+            "model": "emb-combo",
+            "input": "mail jane@company.com",
+            "provider": {"only": ["jane@company.com"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-guardrails-matches").unwrap(),
+        "1",
+        "only the input email counts"
+    );
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(1).await;
+    assert!(sent.contains("[REDACTED:email]"), "input redacted: {sent}");
+    assert!(
+        !sent.contains("jane@company.com"),
+        "neither copy forwarded: {sent}"
+    );
+}
+
+#[tokio::test]
 async fn side_endpoint_never_routes_to_chat_only_model() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     // Model id *looks* like an embedding model; nothing states it.
@@ -14074,6 +14169,10 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 204);
+    // A preflight is not an inference request: no minted
+    // request-id headers (wave 60 batch B, wave 62 audit).
+    assert!(resp.headers().get("x-vibe-request-id").is_none());
+    assert!(resp.headers().get("x-request-id").is_none());
     assert_eq!(
         resp.headers()["access-control-allow-origin"],
         "https://app.example.com"
@@ -14215,6 +14314,30 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         resp.headers()["vary"].to_str().unwrap().contains("Origin"),
         "Vary: Origin on the refused preflight too"
     );
+    // Wave 62 audit: the refused preflight fell through to
+    // the request-id layer and minted correlation headers,
+    // unlike the allowlisted preflight answered by CORS.
+    // A preflight mints nothing either way.
+    assert!(
+        resp.headers().get("x-vibe-request-id").is_none(),
+        "refused preflight mints no request id"
+    );
+    assert!(resp.headers().get("x-request-id").is_none());
+
+    // Plain OPTIONS (no Access-Control-Request-Method) is
+    // not a preflight: the wrong-method verdict on an
+    // inference path still mints, unchanged.
+    let resp = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/v1/chat/completions"),
+        )
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    let _ = header_request_id(&resp);
 }
 
 // ------------------------------------------------- usage.cost (wave 38 batch B)
@@ -15816,6 +15939,78 @@ async fn count_tokens_honours_provider_preference_e2e() {
     assert_eq!(status, 200, "{v}");
     assert_eq!(native.as_deref(), Some("estimate"), "{v}");
     assert_eq!(anthropic.request_count(), 1, "sort did not invent a price");
+}
+
+#[tokio::test]
+async fn count_tokens_malformed_price_ceiling_is_loud_e2e() {
+    // Wave 62 audit: count_tokens never parsed the price
+    // ceiling (a count spends nothing, so a well-formed
+    // ceiling stays inert) — but a malformed carrier
+    // (`provider.max_price` garbage or an
+    // `x-vibe-max-price` header garbage) was silently
+    // swallowed instead of the loud 400 every other
+    // surface gives. Malformed rejects in the Anthropic
+    // envelope; well-formed still counts.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let url = format!("{base}/v1/messages/count_tokens");
+    let payload = |provider: serde_json::Value| {
+        serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hello"}],
+            "provider": provider
+        })
+    };
+    for provider in [
+        serde_json::json!({"max_price": "cheap"}),
+        serde_json::json!({"max_price": {"prompt": "cheap"}}),
+        serde_json::json!({"max_price": {"prompt": -1}}),
+        serde_json::json!({"max_price": {"bogus": 1}}),
+    ] {
+        let resp = c
+            .post(&url)
+            .json(&payload(provider.clone()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{provider}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["type"], "error", "{v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    }
+    // Garbage header spelling: same loud 400.
+    let resp = c
+        .post(&url)
+        .header("x-vibe-max-price", "banana")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert_eq!(mock.request_count(), 0, "no count sent on error");
+
+    // Well-formed ceilings (body and header) stay inert:
+    // the count answers exactly as without them.
+    for (provider, header) in [
+        (serde_json::json!({"max_price": {"prompt": 0.000001}}), None),
+        (serde_json::json!({}), Some("prompt=0.000001")),
+    ] {
+        let mut req = c.post(&url).json(&payload(provider));
+        if let Some(header) = header {
+            req = req.header("x-vibe-max-price", header);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 200, "well-formed ceiling inert");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert!(v["input_tokens"].as_u64().unwrap() > 0, "{v}");
+    }
 }
 
 // ------------------------------------------- `models[]` fallback list (wave 48)

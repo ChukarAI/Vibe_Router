@@ -985,7 +985,8 @@ fn merge_guardrails_stats(
 
 /// Side-endpoint guardrails (wave 32 audit M1, widened waves
 /// 33/34): PII only, over the whole forwarded body —
-/// `side_route` forwards every field but `_vibe_*`, so
+/// `side_route` forwards every field but `_vibe_*` and the
+/// routing fields (`provider` / `models`), so
 /// `metadata` and unknown fields are outbound exactly like
 /// each operation's named input — plus every multipart
 /// carrier (transcriptions, translations, image edits): part name, filename, and content-type
@@ -3402,8 +3403,14 @@ pub async fn anthropic_count_tokens(
     // other surface (wave 46 audit): parse it loud before
     // stripping — a native count sends the prompt upstream,
     // so `only`/`ignore` must never be silently dropped.
-    // (`provider.max_price` alone stays inert: a count
-    // spends nothing.)
+    // The price ceiling stays inert (a count spends
+    // nothing), but its carrier is still parsed loud
+    // (wave 62 audit): a malformed `provider.max_price` or
+    // `x-vibe-max-price` header is the same 400 every
+    // other surface gives, never silently swallowed.
+    if let Err(message) = parse_client_price_ceiling(&headers, &body) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
     let provider_pref = match vibe_router_core::ProviderPreference::parse_body_field(&body) {
         Ok(pref) => pref,
         Err(message) => {
@@ -4908,7 +4915,10 @@ fn is_multipart_routing_part(name: &str) -> bool {
 /// bracket-parsing upstream to reinterpret while the
 /// duplicate singular was a loud 400). Unknown
 /// provider-extension parts still pass verbatim however
-/// often they repeat, and
+/// often they repeat. Singular + `[]` spellings of an
+/// audio array field must not mix (wave 59, speaker
+/// fields wave 62), a filename-bearing known singleton
+/// text field rejects (wave 62), and
 /// `stream` must state false (these surfaces do not stream
 /// through the router, the JSON side rule in multipart
 /// spelling).
@@ -5059,15 +5069,56 @@ fn validate_multipart_shape(
             }
         }
     }
-    // Wave 59 audit: singular + array spellings of the
-    // audio array fields must not mix either (the image
-    // rule, wave 58): both forwarded and the upstream
-    // parser chose between them.
+    // Wave 62 audit (defensive): a filename-bearing known
+    // singleton text field rejects naming the field — the
+    // `model`/`stream`/`prompt`/`n` rule extended to every
+    // other known singleton (`language`, `size`, `user`,
+    // …), where a form parser may read the part as an
+    // uploaded file instead of the field value the router
+    // checked. The genuine file fields (`file`, `mask`,
+    // `image`) keep their filenames; unknown extension
+    // parts are the upstream's schema and pass as before.
+    // One exception: the audio `prompt` part with a
+    // filename is an established scanned text carrier
+    // (wave 34 audit — guardrails redact it like any text
+    // part), so it stays accepted; the edits `prompt`
+    // keeps its plain-field rule.
+    for (field, array_field) in known_fields {
+        // The singular spelling of an array field that is
+        // itself a singleton (`timestamp_granularities`,
+        // `include`) counts too; `any` matches the exact
+        // singular name, never the `[]` spelling.
+        let audio_prompt_carrier = *field == "prompt"
+            && matches!(
+                operation,
+                UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations
+            );
+        if (!array_field || singletons.contains(field))
+            && !matches!(*field, "file" | "mask")
+            && !audio_prompt_carrier
+            && any(field).iter().any(|part| part.filename.is_some())
+        {
+            return Some(format!(
+                "at most one `{field}` form field (without a filename) is allowed on {}",
+                operation.name()
+            ));
+        }
+    }
+    // Wave 59 audit, widened wave 62 to the speaker fields:
+    // singular + array spellings of the audio array fields
+    // must not mix either (the image rule, wave 58): both
+    // forwarded and the upstream parser chose between
+    // them. Repeated `[]` parts stay accepted.
     if matches!(
         operation,
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations
     ) {
-        for field in ["timestamp_granularities", "include"] {
+        for field in [
+            "timestamp_granularities",
+            "include",
+            "known_speaker_names",
+            "known_speaker_references",
+        ] {
             if !any(field).is_empty() && !any(&format!("{field}[]")).is_empty() {
                 return Some(format!(
                     "use a single `{field}` spelling on {}: one `{field}` part, \
@@ -5852,6 +5903,156 @@ mod multipart_part_tests {
             let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &edits(images))
                 .expect("mixed/repeated image spelling rejected");
             assert!(message.contains("image"), "{message}");
+        }
+    }
+
+    #[test]
+    fn known_speaker_singular_and_array_spellings_must_not_mix() {
+        // Wave 62 audit: wave 59 rejected singular + `[]`
+        // mixing for `timestamp_granularities` / `include`,
+        // but the other audio array fields
+        // (`known_speaker_names`, `known_speaker_references`)
+        // still forwarded both spellings for the upstream
+        // parser to choose between. Mixing rejects naming
+        // the field; repeated `[]` parts (the array
+        // spelling) and a lone singular stay accepted.
+        let part = |name: &str, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: None,
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let audio = vec![part("model", "stt/m"), part("file", "WAV")];
+        for field in ["known_speaker_names", "known_speaker_references"] {
+            let mut parts = audio.clone();
+            parts.push(part(field, "alice"));
+            parts.push(part(&format!("{field}[]"), "bob"));
+            for operation in [
+                UpstreamOperation::AudioTranscriptions,
+                UpstreamOperation::AudioTranslations,
+            ] {
+                let message =
+                    validate_multipart_shape(operation, &parts).expect("mixed spellings rejected");
+                assert!(message.contains(field), "{field}: {message}");
+            }
+            // Repeated `[]` is the array spelling: accepted.
+            let mut parts = audio.clone();
+            parts.push(part(&format!("{field}[]"), "alice"));
+            parts.push(part(&format!("{field}[]"), "bob"));
+            assert_eq!(
+                validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts),
+                None,
+                "{field}[] repeated"
+            );
+            // A lone singular stays accepted.
+            let mut parts = audio.clone();
+            parts.push(part(field, "alice"));
+            assert_eq!(
+                validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts),
+                None,
+                "{field} singular alone"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_bearing_known_singleton_fields_are_rejected() {
+        // Wave 62 audit (defensive): only `model` / `stream`
+        // / `prompt` / `n` rejected a filename; every other
+        // known singleton text field (`language`, `size`,
+        // `user`, …) forwarded filename-bearing, where a
+        // form parser may read it as an uploaded file
+        // instead of the field value the router checked.
+        // All known singletons reject a filename naming
+        // the field (the audio `prompt` carrier excepted,
+        // below); the genuine file fields (`file`,
+        // `image`, `mask`) keep theirs.
+        let part = |name: &str, filename: Option<&str>, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let audio = vec![
+            part("model", None, "stt/m"),
+            part("file", Some("a.wav"), "WAV"),
+        ];
+        for field in [
+            "model",
+            "stream",
+            "language",
+            "response_format",
+            "temperature",
+            "chunking_strategy",
+            "timestamp_granularities",
+            "include",
+        ] {
+            let mut parts = audio.clone();
+            if field == "stream" {
+                parts.push(part(field, Some("x.txt"), "false"));
+            } else if field == "model" {
+                parts[0] = part(field, Some("x.txt"), "stt/m");
+            } else {
+                parts.push(part(field, Some("x.txt"), "one"));
+            }
+            for operation in [
+                UpstreamOperation::AudioTranscriptions,
+                UpstreamOperation::AudioTranslations,
+            ] {
+                let message = validate_multipart_shape(operation, &parts)
+                    .expect("filename-bearing singleton rejected");
+                assert!(message.contains(field), "{field}: {message}");
+                assert!(message.contains("filename"), "{field}: {message}");
+            }
+        }
+        // The audio `prompt` with a filename is the wave
+        // 34 scanned text carrier: still accepted here
+        // (guardrails redact it), unlike the edits prompt.
+        let mut parts = audio.clone();
+        parts.push(part("prompt", Some("p.txt"), "names: alice"));
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts),
+            None,
+            "audio prompt filename carrier stays"
+        );
+        let edits = vec![
+            part("model", None, "img/m"),
+            part("image", Some("a.png"), "PNG"),
+            part("mask", Some("mask.png"), "PNG"),
+            part("prompt", None, "edit it"),
+        ];
+        // Genuine file fields keep their filenames.
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::ImagesEdits, &edits),
+            None
+        );
+        for field in [
+            "model",
+            "stream",
+            "prompt",
+            "n",
+            "size",
+            "quality",
+            "response_format",
+            "user",
+            "background",
+            "input_fidelity",
+            "output_format",
+            "output_compression",
+            "partial_images",
+        ] {
+            let mut parts = edits.clone();
+            match field {
+                "model" => parts[0] = part(field, Some("x.txt"), "img/m"),
+                "prompt" => parts[3] = part(field, Some("x.txt"), "edit it"),
+                "stream" => parts.push(part(field, Some("x.txt"), "false")),
+                "n" => parts.push(part(field, Some("x.txt"), "1")),
+                _ => parts.push(part(field, Some("x.txt"), "one")),
+            }
+            let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &parts)
+                .expect("filename-bearing singleton rejected");
+            assert!(message.contains(field), "{field}: {message}");
+            assert!(message.contains("filename"), "{field}: {message}");
         }
     }
 }

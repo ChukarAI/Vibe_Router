@@ -41,7 +41,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::Request;
-use axum::http::HeaderValue;
+use axum::http::{header, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::Response;
 use sha2::{Digest, Sha256};
@@ -140,8 +140,28 @@ pub fn generate() -> String {
 /// preflight — not an inference request — mints nothing).
 /// Handler-set values are overwritten: the header the
 /// client reads is always the id the row stores.
+///
+/// A CORS preflight (`OPTIONS` +
+/// `Access-Control-Request-Method`) mints nothing (wave
+/// 62 audit): an allowlisted preflight is answered by the
+/// CORS layer before this one, but a refused preflight
+/// (foreign origin, or CORS disabled) fell through and
+/// minted correlation headers for a request that is not
+/// inference. Plain `OPTIONS` without the preflight
+/// header is an ordinary wrong-method verdict and still
+/// mints.
 pub async fn request_id_layer(mut req: Request, next: Next) -> Response {
     if !is_inference_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    if req.method() == Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+    {
+        // Still never adopt or forward a client-minted id.
+        req.headers_mut().remove("x-request-id");
+        req.headers_mut().remove("x-vibe-request-id");
         return next.run(req).await;
     }
     let id = generate();
