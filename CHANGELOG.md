@@ -6,6 +6,38 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 77 audit fixes + numbers sync** (batches A-D).
+  Proof-and-launch focus continues: no new features.
+  Anthropic media `source` shapes, chat role allowlist,
+  known part/`function_call`/`input_audio` wrong types,
+  `stop`/`response_format` shapes, and scalar tool
+  arguments are loud instead of tolerated; garbage query
+  parameters on POST inference endpoints, Responses nested
+  unknown keys, `reasoning.context`, zero-message bodies,
+  and duplicate `call_id`s are loud `400`s; `count_tokens`
+  shape parity, moderations multimodal input accepted,
+  embeddings token-id validation, duplicate-header
+  merge/loudness, and capped error echoes. Mid-stream
+  typed errors now classify with full parity to the
+  pre-stream verdict (closing the wave-75 deferred item),
+  a stated `Retry-After` floors the health cooldown,
+  unpresentable server keys and invalid DNS bind labels
+  fail validation, reload refusal logs once per file
+  content, `config validate` mirrors serve warnings with
+  env/file secrets counted separately, Anthropic
+  `thinking`/`tool_choice`/`service_tier`/`allowed_callers`
+  shapes are loud or Anthropic-gated, and duplicate JSON
+  keys in request bodies are a loud `400` at any level.
+  Numbers (wave 77): binary 14,169,304 bytes (14.17 MB /
+  13.51 MiB), 2183 tests (2182 pass / 1 sandbox UDP fail),
+  77 waves, sampler 3115 one-minute samples
+  (3087 assignment 200, 28 non-200 rows, VM reaps
+  recovered by watchdog; 2026-12-18T15:05Z to
+  2026-12-20T21:31Z), RSS mean 14.27 MiB, median
+  13.82 MiB, range 7.6-22.5 MiB, live catalog 50 entries
+  (15 stated tier strong 4/standard 8/weak 3, 42 latency),
+  zero-key demo 12 beats exit 0.
+
 - **Wave 76 audit fixes + release rehearsal** (batches A-C).
   Proof-and-launch focus continues: no new features. Typed
   mid-stream upstream errors now classify for health, key
