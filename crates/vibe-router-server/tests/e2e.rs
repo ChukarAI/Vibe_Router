@@ -19352,3 +19352,354 @@ async fn request_id_concurrent_uniqueness_e2e() {
     }
     assert_eq!(seen.len(), 40);
 }
+
+// ---------------------------------------------------------------- response healing (wave 70 batch B)
+
+/// Canonical answer whose content is fenced JSON with a
+/// trailing comma and whose tool arguments carry one too.
+const HEAL_BODY: &str = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"```json\n{\"a\":1,}\n```","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"x\":2,}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":5}}"#;
+
+fn heal_chat_payload() -> serde_json::Value {
+    serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"},
+        "tools": [{"type": "function",
+                   "function": {"name": "f",
+                                "parameters": {"type": "object"}}}],
+        "plugins": [{"id": "response-healing"}]
+    })
+}
+
+#[tokio::test]
+async fn response_healing_chat_plugins_cache_bypass_and_counters_e2e() {
+    // Cache enabled: healing must bypass get AND put, so two
+    // identical healing requests are two upstream calls and
+    // both state MISS.
+    let mut mock = MockUpstream::json(200, "OK", HEAL_BODY).await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&heal_chat_payload())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-vibe-response-healed"], "true");
+        assert_eq!(
+            resp.headers()["x-vibe-response-healed-kinds"],
+            "fence,trailing_comma"
+        );
+        assert_eq!(resp.headers()["x-vibe-router-cache"], "MISS");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "{\"a\":1}", "{v}");
+        assert_eq!(
+            v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"x\":2}",
+            "{v}"
+        );
+    }
+    assert_eq!(mock.request_count(), 2, "healing bypasses the prompt cache");
+    // `plugins` is consumed by the Router, never forwarded.
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains("plugins"), "plugins leaked upstream: {sent}");
+    assert!(
+        !sent.contains("response-healing"),
+        "plugin leaked upstream: {sent}"
+    );
+
+    // Cumulative counters: content + arguments per request.
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["response_healing"]["enabled"], false, "{status}");
+    assert_eq!(status["response_healing"]["attempted"], 4, "{status}");
+    assert_eq!(status["response_healing"]["healed"], 4, "{status}");
+    assert_eq!(status["response_healing"]["unrepairable"], 0, "{status}");
+}
+
+#[tokio::test]
+async fn response_healing_anthropic_and_responses_e2e() {
+    let c = client();
+
+    // Anthropic: header opt-in, `output_config.format`
+    // content eligibility; text block and `tool_use.input`
+    // derive from the healed canonical text.
+    let mock = MockUpstream::json(200, "OK", HEAL_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-response-healing", "on")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"format": {"type": "json_schema",
+                                         "schema": {"type": "object"}}},
+            "tools": [{"name": "f", "description": "f",
+                       "input_schema": {"type": "object"}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-response-healed"], "true");
+    assert_eq!(
+        resp.headers()["x-vibe-response-healed-kinds"],
+        "fence,trailing_comma"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let blocks = v["content"].as_array().unwrap();
+    let text = blocks.iter().find(|b| b["type"] == "text").unwrap();
+    assert_eq!(text["text"], "{\"a\":1}", "{v}");
+    let tool_use = blocks.iter().find(|b| b["type"] == "tool_use").unwrap();
+    assert_eq!(tool_use["input"], serde_json::json!({"x": 2}), "{v}");
+
+    // Responses: body plugin (underscore spelling), text
+    // format eligibility; message text and
+    // `function_call.arguments` heal, `plugins` never
+    // reaches the upstream.
+    let mut mock = MockUpstream::json(200, "OK", HEAL_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "input": "hi",
+            "text": {"format": {"type": "json_object"}},
+            "tools": [{"type": "function", "name": "f",
+                       "parameters": {"type": "object"}}],
+            "plugins": [{"id": "response_healing"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-response-healed"], "true");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let output = v["output"].as_array().unwrap();
+    let message = output.iter().find(|i| i["type"] == "message").unwrap();
+    assert_eq!(message["content"][0]["text"], "{\"a\":1}", "{v}");
+    let call = output
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call["arguments"], "{\"x\":2}", "{v}");
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains("plugins"), "plugins leaked upstream: {sent}");
+}
+
+#[tokio::test]
+async fn response_healing_rejections_are_loud_and_local_e2e() {
+    let mock = MockUpstream::json(200, "OK", HEAL_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+
+    // Unknown plugin id: 400 naming the id, zero contact.
+    let mut payload = heal_chat_payload();
+    payload["plugins"] = serde_json::json!([{"id": "web-search"}]);
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("web-search"),
+        "{v}"
+    );
+
+    // Malformed plugins on Responses: 400 naming `plugins`.
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m", "input": "hi", "plugins": "response-healing"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["param"], "plugins", "{v}");
+
+    // Healing with stream:true: loud 400 naming the plugin,
+    // never a silent no-op.
+    let mut payload = heal_chat_payload();
+    payload["stream"] = serde_json::json!(true);
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("plugins"),
+        "{v}"
+    );
+
+    // Streaming + header on Anthropic: 400 in its envelope.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-response-healing", "on")
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 256, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("x-vibe-response-healing"),
+        "{v}"
+    );
+
+    // Invalid header value: loud 400.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-response-healing", "maybe")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    assert_eq!(mock.request_count(), 0, "no rejection contacted upstream");
+}
+
+#[tokio::test]
+async fn response_healing_precedence_plain_text_and_truncation_e2e() {
+    // Operator default on; header still wins either way.
+    let length_body = r#"{"id":"c2","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"{\"a\":1"},"finish_reason":"length"}],"usage":{"prompt_tokens":7,"completion_tokens":5}}"#;
+    let valid_body = r#"{"id":"c3","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"{\"a\":1}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":5}}"#;
+    let mock = MockUpstream::sequence(vec![
+        Reply::Json(200, HEAL_BODY.to_string()),
+        Reply::Json(200, HEAL_BODY.to_string()),
+        Reply::Json(200, length_body.to_string()),
+        Reply::Json(200, valid_body.to_string()),
+    ])
+    .await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.response_healing.enabled = true;
+    cfg.router.response_healing.enabled = true;
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Plain-text request under the config default: content
+    // is never touched, tool arguments still heal.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-response-healed"], "true");
+    assert_eq!(
+        resp.headers()["x-vibe-response-healed-kinds"],
+        "trailing_comma"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["content"], "```json\n{\"a\":1,}\n```",
+        "plain-text content untouched: {v}"
+    );
+    assert_eq!(
+        v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"x\":2}",
+        "{v}"
+    );
+
+    // Header `off` beats both the body plugin and config.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-response-healing", "off")
+        .json(&heal_chat_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-response-healed").is_none());
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["content"], "```json\n{\"a\":1,}\n```",
+        "{v}"
+    );
+    assert_eq!(
+        v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"x\":2,}",
+        "{v}"
+    );
+
+    // Finish `length` with a missing brace: truncated
+    // output is never healed into apparent completeness.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-response-healed"], "false");
+    assert!(resp.headers().get("x-vibe-response-healed-kinds").is_none());
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "{\"a\":1", "{v}");
+
+    // Valid JSON: opted in, checked, byte-identical, false.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-response-healed"], "false");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "{\"a\":1}", "{v}");
+
+    // Counters: tool heal + truncation attempt only; the
+    // header-off and valid answers attempt nothing.
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["response_healing"]["enabled"], true, "{status}");
+    assert_eq!(status["response_healing"]["attempted"], 2, "{status}");
+    assert_eq!(status["response_healing"]["healed"], 1, "{status}");
+    assert_eq!(status["response_healing"]["unrepairable"], 1, "{status}");
+}

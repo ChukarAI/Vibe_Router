@@ -273,6 +273,29 @@ scan_injection = true
 injection_action = "warn"
 allow_header_override = false
 
+[response_healing]
+# Opt-in bounded, syntax-only repair of JSON answers on the
+# way out. Default off. Precedence per request: header
+# `x-vibe-response-healing: on|off` (every surface) > body
+# `plugins: [{"id": "response-healing"}]` (chat/Responses,
+# consumed by the Router and never forwarded; an unknown
+# plugin id is a loud 400) > this section. Non-streaming
+# only: healing with stream:true is a loud 400. Healing
+# requests bypass the prompt cache get and put (cache
+# header states MISS). Only message content when JSON was
+# requested (response_format / text.format /
+# output_config.format) and tool-call argument strings are
+# eligible; plain text is never touched. The repair list
+# is closed: strip one markdown fence, extract one
+# balanced top-level value from prose, remove trailing
+# commas, escape raw control characters in strings, append
+# missing closers (never on a truncation finish). Anything
+# else passes verbatim; valid JSON passes byte-identical.
+# Opted-in answers carry x-vibe-response-healed: true|false
+# (plus -kinds when true); GET /api/status reports
+# cumulative response_healing counters. Hot-reload live.
+enabled = false
+
 [alerts]
 # Operator webhook alerts (opt-in; omit webhook_url = off, no
 # worker runs). Events: budget.threshold_crossed (once per UTC

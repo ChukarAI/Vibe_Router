@@ -144,6 +144,14 @@ pub struct AppState {
     /// counts and kinds only — a matched value is never
     /// recorded anywhere.
     guardrails_counters: GuardrailsCounterAtomics,
+    /// Response healing operator default
+    /// (`[response_healing] enabled`), reload-updated. A
+    /// per-request header / body plugin overrides it.
+    response_healing_enabled: AtomicBool,
+    /// Cumulative response-healing counters since process
+    /// start (per eligible string; counts only — healed
+    /// content is never recorded anywhere).
+    response_healing_counters: HealingCounterAtomics,
     /// Opt-in pre-header stream early-commit grace
     /// (`strategy.stream_early_commit_ms`), reload-updated.
     /// `0` = disabled (config validation rejects an explicit 0,
@@ -1797,6 +1805,43 @@ impl GuardrailsCounterAtomics {
     }
 }
 
+/// Cumulative response-healing counters since process
+/// start, as reported on `GET /api/status`. Per eligible
+/// string: `attempted == healed + unrepairable` (valid
+/// strings are never attempted). Counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HealingCounters {
+    pub attempted: u64,
+    pub healed: u64,
+    pub unrepairable: u64,
+}
+
+#[derive(Default)]
+struct HealingCounterAtomics {
+    attempted: AtomicU64,
+    healed: AtomicU64,
+    unrepairable: AtomicU64,
+}
+
+impl HealingCounterAtomics {
+    fn record(&self, stats: &vibe_router_translate::HealingStats) {
+        self.attempted
+            .fetch_add(stats.attempted as u64, Ordering::Relaxed);
+        self.healed
+            .fetch_add(stats.healed as u64, Ordering::Relaxed);
+        self.unrepairable
+            .fetch_add(stats.unrepairable as u64, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> HealingCounters {
+        HealingCounters {
+            attempted: self.attempted.load(Ordering::Relaxed),
+            healed: self.healed.load(Ordering::Relaxed),
+            unrepairable: self.unrepairable.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Publish a routing-identity change bracketed by cache
 /// purges: purge, publish, purge (wave 40 audit A2).
 ///
@@ -1947,6 +1992,8 @@ impl AppState {
             guardrails: RwLock::new(cfg.guardrails.clone()),
             cors_allowed_origins: RwLock::new(cfg.server.cors_allowed_origins.clone()),
             guardrails_counters: GuardrailsCounterAtomics::default(),
+            response_healing_enabled: AtomicBool::new(cfg.response_healing.enabled),
+            response_healing_counters: HealingCounterAtomics::default(),
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
@@ -2260,6 +2307,27 @@ impl AppState {
     /// Cumulative guardrails counters since process start.
     pub fn guardrails_counters(&self) -> GuardrailsCounters {
         self.guardrails_counters.snapshot()
+    }
+
+    /// The `[response_healing] enabled` operator default
+    /// (reload-updated); a per-request header / body plugin
+    /// overrides it either way.
+    pub fn response_healing_enabled(&self) -> bool {
+        self.response_healing_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Book one healed answer's stats into the cumulative
+    /// counters reported on `GET /api/status`. Called once
+    /// per opted-in non-streaming answer. Counts only —
+    /// healed content is never recorded.
+    pub fn record_response_healing(&self, stats: &vibe_router_translate::HealingStats) {
+        self.response_healing_counters.record(stats);
+    }
+
+    /// Cumulative response-healing counters since process
+    /// start.
+    pub fn response_healing_counters(&self) -> HealingCounters {
+        self.response_healing_counters.snapshot()
     }
 
     /// How connection snippets refer to the inference key: the
@@ -2896,6 +2964,10 @@ impl AppState {
         // Guardrails likewise; the cumulative counters are
         // facts about traffic since start and survive reloads.
         *self.guardrails.write() = cfg.guardrails.clone();
+        // Response healing likewise; the cumulative counters
+        // survive reloads like the guardrails counters.
+        self.response_healing_enabled
+            .store(cfg.response_healing.enabled, Ordering::Relaxed);
         *self.cors_allowed_origins.write() = cfg.server.cors_allowed_origins.clone();
         self.stream_early_commit_ms.store(
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
@@ -3871,6 +3943,60 @@ mod tests {
     /// layer) and the catalog's daily-free combo must survive it
     /// with membership intact, not vanish until the next
     /// catalog/discovery refresh tick.
+    #[tokio::test]
+    async fn response_healing_reload_and_counters() {
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert!(!state.response_healing_enabled(), "off by default");
+        assert_eq!(
+            state.response_healing_counters(),
+            HealingCounters::default()
+        );
+        let mut body = serde_json::json!({
+            "choices": [{
+                "message": {"role": "assistant",
+                            "content": "{\"a\":1,}",
+                            "tool_calls": [
+                                {"id": "c1", "type": "function",
+                                 "function": {"name": "f",
+                                              "arguments": "{\"x\":1,}"}},
+                                {"id": "c2", "type": "function",
+                                 "function": {"name": "g",
+                                              "arguments": "[1]"}}
+                            ]},
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let stats = vibe_router_translate::heal_canonical_response(
+            &mut body,
+            Some(vibe_router_translate::HealingContentMode::JsonObject),
+        );
+        state.record_response_healing(&stats);
+        // Hot reload toggles the operator default live; the
+        // cumulative counters are traffic facts and survive.
+        let mut c2 = c.clone();
+        c2.response_healing.enabled = true;
+        c2.router.response_healing.enabled = true;
+        state.swap_config(&c2).unwrap();
+        assert!(state.response_healing_enabled());
+        assert_eq!(
+            state.response_healing_counters(),
+            HealingCounters {
+                attempted: 3,
+                healed: 2,
+                unrepairable: 1
+            }
+        );
+        state.swap_config(&c).unwrap();
+        assert!(!state.response_healing_enabled());
+    }
+
     #[tokio::test]
     async fn swap_config_preserves_runtime_and_discovered_providers() {
         let mut c = cfg();

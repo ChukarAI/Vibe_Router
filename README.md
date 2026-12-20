@@ -339,6 +339,7 @@ the combo failed over), alongside `x-vibe-router-cache:` and
   - **Tool Connection Snippets**: `vibe-router env <tool>` (`claude-code`, `codex`, `cursor`, `cline`, `opencode`, `openai`) and the dashboard Connect tab (`GET /api/connect`, admin-guarded) render the same server-side snippet for your endpoint, key reference, and first combo/model. Keys are referenced by `$ENV_NAME` or placeholder — a literal configured key (and never the admin key) is never printed. Codex's snippet points `wire_api = "responses"` at the Router's `/v1/responses` endpoint.
   - **RTK Tool-Result Compression (opt-in)**: `[rtk] enabled = true` shrinks oversized tool results (over `min_bytes`, default 16384, and at least 50 lines) on every surface before the cache key: consecutive duplicate-line runs (≥4) collapse behind an exact-count marker, then the middle is omitted behind a marker stating exactly how many bytes/lines were dropped, keeping whole head/tail lines (`head_bytes`/`tail_bytes`, default 6144 each). Only `tool`/`function` text is touched; `cache_control`-bearing and already-marked results skip, and with `keep_latest` (default) the newest results after the last assistant message stay whole. A per-request `x-vibe-rtk: off|on` header overrides the config either way (invalid = 400); responses that saved bytes carry `x-vibe-router-rtk-saved-bytes` (alias `x-vr-rtk-saved-bytes`) on success, stream, and cache hit; `GET /api/status` reports the `[rtk]` config plus cumulative exact `saved_bytes_total`; hot reload applies live. Savings are exact bytes only — no token or dollar figure is derived.
   - **Guardrails (opt-in)**: `[guardrails] enabled = true` scans outbound request text on every surface (after Caveman/RTK, before the cache key) for PII/secret patterns — the model id included, PII-only, since a passthrough provider forwards its suffix verbatim (under `redact` a matching id refuses locally rather than being rewritten, which would break routing) — email, phone, Luhn-valid card-like numbers, well-known API-key prefixes (`sk-…`, `ghp_…`, `AKIA…`), mod-97 IBANs — and conservative prompt-injection override phrases in user/tool text and tool/function definitions (quoted or discussed phrases do not match). Side endpoints (embeddings, moderations, rerank, speech, images, transcription `prompt`) scan **PII only** over their outbound text — injection phrases there are data to classify/embed, and moderations input must reach the classifier — with the same header rules (invalid `x-vibe-guardrails` = 400) and transparency headers on success and error; binary side responses carry an allowlisted `Content-Type` (speech `audio/*`, transcription `text/plain`/`text/vtt`/SRT, else `application/octet-stream`) plus `X-Content-Type-Options: nosniff` on every side success. `pii_action = "warn"` (default; report only) `| "redact"` (replace with `[REDACTED:<kind>]`; the redacted form is cached and sent) `| "block"` (local 400, no upstream contact); `injection_action = "warn"` (default) `| "block"`. A per-request `x-vibe-guardrails: on` header opts a request in; `off` disables scanning only when the operator sets `allow_header_override = true` (default `false`) or every action is `warn` — an inference client cannot switch off operator block/redact (invalid value = 400); scanned responses carry `x-vibe-guardrails-action` / `-matches` / `-kinds` (plus `x-vr-` aliases) — counts and kinds only, a matched value is never logged or reported; `GET /api/status` and the dashboard report the config plus cumulative counters; hot reload applies live.
+  - **Response Healing (opt-in)**: bounded, syntax-only repair of JSON answers on the way out, off by default. Precedence per request is header `x-vibe-response-healing: on|off` (every surface) > body `plugins: [{"id": "response-healing"}]` (OpenRouter-compatible, chat/Responses; consumed by the Router and stripped before the cache key and any upstream send — an unknown plugin id is a loud `400` naming it, zero upstream contact) > `[response_healing] enabled` (hot-reloadable). Non-streaming only: healing with `stream: true` is a loud `400` naming the stating surface, never a silent no-op; healing requests bypass the prompt cache get and put (the cache header states `MISS`), so a healed answer is never replayed as if the model produced it. Eligible text is message string content only when JSON was requested (`response_format` / `text.format` `json_object|json_schema`, Anthropic `output_config.format`) plus tool-call argument strings whenever healing is on; content-part arrays, refusals, reasoning, and plain-text answers are never touched. The repair list is closed — strip one surrounding markdown fence, extract a single balanced top-level `{...}`/`[...]` from prose (two candidate values are unrepairable), remove trailing commas outside strings, escape raw control characters inside strings, append missing closers in stack order (never on a truncation finish, never mid-string/mid-number/mid-literal) — and nothing else: no single quotes, unquoted keys, comments, `NaN`/`Infinity`, coercion, or schema repair. A repair is accepted only when the result parses (top-level object for `json_object` and tool arguments); otherwise the original passes verbatim, valid JSON passes byte-identical, and healing never fails a request. Opted-in non-streaming answers carry `x-vibe-response-healed: true|false` plus `x-vibe-response-healed-kinds` when true (both CORS-exposed); `GET /api/status` reports cumulative `response_healing.{attempted,healed,unrepairable}` counters; usage/cost/health accounting is unchanged and content is never logged.
   - **Webhook Alerts (opt-in)**: `[alerts] webhook_url = "https://…"` posts operator events to your receiver: `budget.threshold_crossed` (once per UTC day at `budget_threshold_pct`, default 80, of `limits.daily_budget_micros`), `budget.exhausted` (once per UTC day at the cap), `provider.auth_failed` (a pooled key retired on an upstream 401/403; at most once per provider per 30 minutes), `provider.exhausted` (a key-pool mark — auth retirement, 429 cooldown, pacing — left zero healthy keys; paced until the earliest reopen, clamped to 60s–24h), `provider.secret_unresolvable` (a configured secret could not be resolved for one attempt — a pooled key rotating on, or a pool-less configured header secret; warning, at most once per provider per 30 minutes, no upstream status, never the env var name or file path), and `test.ping` via admin `POST /api/alerts/test`. Provider events are transitions observed where the pool mark (or unresolvable-secret attempt) happens, never per-request; other pool-less attempts emit nothing, and `alerts.provider_events = false` (default `true`) turns them off, hot-reload included. Payloads are operator facts only (event/severity/budget figures; for provider events: provider id, upstream status, healthy/total key counts, reopen seconds, timestamp) — never prompts, keys or key indices, models, or upstream bodies. Signed with HMAC-SHA256 over `{timestamp}.{raw_body}` (`X-Webhook-Id`/`-Event`/`-Timestamp`/`-Signature: sha256=<hex>`; secret is a literal or `env:`/`file:` reference, resolved at startup/reload and never read on the request path, unsigned only if omitted; blank literals are a config error and `config validate` resolves the reference). Delivery is at-least-once within the process: bounded queue (64, drop+count when full), 4 attempts with backoff (408/429/5xx/transport retry; other 4xx and redirects do not), 10s per attempt, queued alerts lost on restart — dedupe on the event id. Target policy: public `https` by default; loopback/private targets and plain `http` to them require `allow_private_targets = true`; cloud-metadata/link-local targets, URL credentials, and fragments are always rejected; DNS answers are checked and pinned at delivery so the checked address is the dialed address. `GET /api/status` reports `alerts` counters (never the URL or secret); hot reload applies live.
   - **Caveman Mode (opt-in)**: `[caveman] enabled = true` with `level = "light" | "medium" | "full"` appends a terse-style directive to the system prompt on every surface (before the cache key, so caveman and plain answers never share a cache entry); a per-request `x-vibe-caveman: off|light|medium|full` header overrides the config either way, and an invalid value is a 400. Applied responses carry `x-vibe-router-caveman: <level>` (plus `x-vr-caveman` alias) on success, stream, and cache hit; `GET /api/status` reports `caveman.{enabled,level}`; hot reload applies live. The directive keeps code, JSON, tool arguments, errors, and numbers exact — and no token-savings figure is claimed anywhere: compliance is the model's behaviour, not a measured Router property.
 - **Native `Vibe-Link` Synergy Protocol (with Vibe Assembly)**:
@@ -720,6 +721,91 @@ since start, and the dashboard Status page shows the same
 toggle state and counters (Persian/English). Counts and
 kinds are the only output anywhere: a matched value is never
 logged, headed, counted by value, or shown.
+
+---
+
+## Response Healing
+
+Opt-in, bounded, syntax-only repair of JSON text a model
+was asked to produce. Enable per request or in config
+(hot-reloadable):
+
+```toml
+[response_healing]
+enabled = false  # operator default; header/body override either way
+```
+
+```bash
+curl http://localhost:20128/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"smart-fallback","response_format":{"type":"json_object"},
+       "plugins":[{"id":"response-healing"}],
+       "messages":[{"role":"user","content":"..."}]}'
+# or: -H 'x-vibe-response-healing: on'  (every surface)
+```
+
+Precedence is header > body plugin > config. The body
+`plugins` field is consumed by the Router — stripped
+before the cache key and before any upstream send, never
+forwarded verbatim; an unknown plugin id is a loud `400`
+naming the id and a malformed field is a `400`, both with
+zero upstream contact. Healing is non-streaming only:
+combining it with `stream: true` is a loud `400` naming
+the stating surface (`plugins`, the header, or the
+config), never a silent no-op. Healing requests bypass
+the prompt cache get and put, like a cache pre-warm, and
+the cache header states `MISS`.
+
+What heals: message string content only when JSON was
+requested (chat `response_format.type`
+`json_object|json_schema`, Responses `text.format.type`
+likewise, Anthropic `output_config.format` present), and
+tool-call argument strings whenever healing is on (chat
+`tool_calls[].function.arguments` and legacy
+`function_call.arguments`; Responses
+`function_call.arguments` and Anthropic `tool_use.input`
+derive from the healed canonical arguments — an
+already-object `input` is never touched). Content-part
+arrays, refusals, and reasoning are untouched, and
+plain-text requests are never touched. Guardrails scan
+the request as usual; healing applies to the egress body
+after finish-reason normalization and before cost
+injection.
+
+The repair list is closed, exactly five repairs: strip
+one surrounding markdown fence; extract a single balanced
+top-level `{...}`/`[...]` when prose surrounds it (two
+candidate values, an extra closer, or a comment in the
+prose is unrepairable); remove trailing commas outside
+strings; escape raw control characters (U+0000–U+001F)
+inside strings; append missing closing `]`/`}` in stack
+order, only when the finish is not truncation
+(`length`/`max_tokens`/`incomplete`) and the text does
+not end mid-string, mid-number, or mid-literal. Never
+repaired: single quotes, unquoted keys, comments,
+`NaN`/`Infinity`, type coercion, added or removed fields,
+duplicate-key removal, schema or semantic repair. A
+candidate is accepted only when the repaired text parses
+and is a top-level object where `json_object` or tool
+arguments require one; otherwise the original returns
+unchanged. Valid JSON passes byte-identical (no
+reserialization) and healed text is the repaired text
+itself, so key order and number formatting survive.
+Healing never fails a request, and truncated output is
+never healed into apparent completeness.
+
+Every opted-in non-streaming answer carries
+`x-vibe-response-healed: true|false`, plus
+`x-vibe-response-healed-kinds: fence,extract,trailing_comma,control_char,missing_close`
+(the kinds that applied, closed vocabulary) when true;
+both headers are CORS-exposed. `GET /api/status` reports
+the config state plus cumulative
+`response_healing.{attempted,healed,unrepairable}`
+counters (per eligible string; valid strings are never
+attempted, so `attempted == healed + unrepairable`).
+Usage, cost, health, affinity, and budget accounting are
+unchanged, and no content is logged — counts and kinds
+only.
 
 ---
 

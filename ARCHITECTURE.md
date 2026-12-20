@@ -242,6 +242,37 @@ multi-member combo requests skip the combo prompt cache, and the
 outcome (`hit|promoted|failed|miss|blocked`) rides the response headers and
 the route explanation.
 
+Response healing (`[response_healing]`, opt-in, default
+off, wave 70 batch B) is the egress counterpart of the
+ingress transforms: bounded, syntax-only repair of JSON
+text in `vibe-router-translate::healing` (pure, closed
+repair list — one fence strip, one balanced-value prose
+extract, trailing-comma removal, raw-control escaping in
+strings, missing-closer append gated on a non-truncation
+finish and a finished final token). Resolution precedence
+is header (`x-vibe-response-healing`, every surface) >
+body `plugins` (chat/Responses, consumed and stripped at
+ingress before the cache key and any upstream send;
+unknown ids are a loud local 400) > config (hot-reloadable
+atomic in `AppState`, cumulative counters beside it).
+Healing is non-streaming only (stream combination is a
+loud 400 naming the stating surface) and bypasses the
+prompt cache get and put like a pre-warm. It applies to
+the canonical egress body after finish-reason
+normalization and before cost injection / surface
+conversion, so Anthropic `tool_use.input` and Responses
+`function_call.arguments` derive from the same healed
+canonical arguments; eligible slots are JSON-requested
+message string content and tool-argument strings only.
+Acceptance requires the repaired text to parse (top-level
+object for `json_object` / tool arguments); anything else
+passes verbatim and valid JSON passes byte-identical, so
+healing can never fabricate completeness or fail a
+request. Transparency is the `x-vibe-response-healed`
+(+ `-kinds`) headers and the `response_healing` status
+counters; accounting and logging carry counts/kinds only,
+never content.
+
 On the client edge, request-body collection (the three strict-JSON
 extractors, 32 MiB limit) runs under `server.body_read_timeout_ms`
 (default 60s, hot-reloadable, no off switch): a trickling or unfinished

@@ -1143,6 +1143,233 @@ fn attach_guardrails_headers(
     }
 }
 
+/// Resolved response healing for one request (wave 70
+/// batch B): whether it applies, how JSON content was
+/// requested (message-content eligibility), and which
+/// surface stated it (for the streaming refusal's param).
+struct HealingRequest {
+    enabled: bool,
+    content_mode: Option<vibe_router_translate::HealingContentMode>,
+    source: &'static str,
+}
+
+/// Parse and consume the OpenRouter-compatible body
+/// `plugins` field (chat / Responses): the Router owns this
+/// field, so it is stripped here — before the cache key,
+/// before guardrails, and before any upstream send, never
+/// forwarded verbatim. `{"id": "response-healing"}` (the
+/// `response_healing` spelling also accepted) requests
+/// healing; there is no body "off" spelling, so an absent
+/// field, an empty array, or `null` states nothing
+/// (`Ok(None)`) and the config decides. An unknown plugin
+/// id is a loud 400 naming the id — silently ignoring a
+/// plugin the client believes is running would be lossy —
+/// and a malformed field is a 400. Zero upstream contact
+/// either way: this runs at ingress.
+fn parse_plugins(body: &mut Value) -> Result<Option<bool>, String> {
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(plugins) = obj.remove("plugins") else {
+        return Ok(None);
+    };
+    if plugins.is_null() {
+        return Ok(None);
+    }
+    let Some(entries) = plugins.as_array() else {
+        return Err(
+            "`plugins` must be an array of plugin objects, e.g. [{\"id\": \"response-healing\"}]`"
+                .into(),
+        );
+    };
+    let mut requested = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            return Err(format!(
+                "`plugins[{index}]` must be an object with a string `id`"
+            ));
+        };
+        match id {
+            "response-healing" | "response_healing" => requested = Some(true),
+            other => {
+                // Name the id, bounded and control-free: it
+                // is client text headed for an error body.
+                let shown: String = other
+                    .chars()
+                    .take(64)
+                    .map(|c| if c.is_control() { '?' } else { c })
+                    .collect();
+                return Err(format!(
+                    "unknown plugin `{shown}` in `plugins`: the only plugin                      this router runs is `response-healing`"
+                ));
+            }
+        }
+    }
+    Ok(requested)
+}
+
+/// Resolve response healing for one request, in precedence
+/// order: the `x-vibe-response-healing: on|off` header
+/// (every surface), then body `plugins` (chat / Responses;
+/// `None` on Anthropic), then the `[response_healing]
+/// enabled` operator default. An
+/// unrecognized header value is `Err(message)` — the caller
+/// answers its surface's 400 rather than silently serving
+/// healed or unhealed text the client did not ask for.
+fn resolve_response_healing(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    body_plugins: Option<bool>,
+    content_mode: Option<vibe_router_translate::HealingContentMode>,
+) -> Result<HealingRequest, String> {
+    let (enabled, source) = match headers.get("x-vibe-response-healing") {
+        Some(value) => {
+            let raw = value.to_str().map_err(|_| {
+                "`x-vibe-response-healing` header must be one of off|on".to_string()
+            })?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "on" => (true, "x-vibe-response-healing"),
+                "off" => (false, "x-vibe-response-healing"),
+                _ => return Err("`x-vibe-response-healing` header must be one of off|on".into()),
+            }
+        }
+        None => match body_plugins {
+            Some(requested) => (requested, "plugins"),
+            None => (state.response_healing_enabled(), "response_healing"),
+        },
+    };
+    Ok(HealingRequest {
+        enabled,
+        content_mode,
+        source,
+    })
+}
+
+/// Local 400 message for healing combined with
+/// `stream: true`: healing is non-streaming only, and the
+/// refusal names the stating surface (`plugins`, the
+/// header, or the operator config) instead of silently
+/// no-oping on a stream the client believes is healed.
+fn healing_stream_message(healing: &HealingRequest) -> String {
+    match healing.source {
+        "plugins" => "response healing (`plugins` `response-healing`) is                       non-streaming only: `stream: true` cannot be combined                       with healing; remove `stream` or drop the plugin"
+            .into(),
+        "x-vibe-response-healing" => "response healing                       (`x-vibe-response-healing: on`) is non-streaming only:                       `stream: true` cannot be combined with healing; remove                       `stream` or send `x-vibe-response-healing: off`"
+            .into(),
+        _ => "response healing (`[response_healing] enabled`) is               non-streaming only: `stream: true` cannot be combined with               healing; remove `stream` or send               `x-vibe-response-healing: off`"
+            .into(),
+    }
+}
+
+/// Message-content healing eligibility from the chat
+/// `response_format` spelling.
+fn chat_healing_content_mode(body: &Value) -> Option<vibe_router_translate::HealingContentMode> {
+    match body
+        .get("response_format")
+        .and_then(|format| format.get("type"))
+        .and_then(Value::as_str)
+    {
+        Some("json_object") => Some(vibe_router_translate::HealingContentMode::JsonObject),
+        Some("json_schema") => Some(vibe_router_translate::HealingContentMode::JsonAny),
+        _ => None,
+    }
+}
+
+/// Message-content healing eligibility from the Responses
+/// `text.format` spelling.
+fn responses_healing_content_mode(
+    body: &Value,
+) -> Option<vibe_router_translate::HealingContentMode> {
+    match body
+        .get("text")
+        .and_then(|text| text.get("format"))
+        .and_then(|format| format.get("type"))
+        .and_then(Value::as_str)
+    {
+        Some("json_object") => Some(vibe_router_translate::HealingContentMode::JsonObject),
+        Some("json_schema") => Some(vibe_router_translate::HealingContentMode::JsonAny),
+        _ => None,
+    }
+}
+
+/// Message-content healing eligibility on the Anthropic
+/// surface: a stated `output_config.format` is a structured
+/// -output request, so its text content is JSON the client
+/// will parse. Any top-level shape the format admits may
+/// heal (syntax only; the schema is never judged here).
+fn anthropic_healing_content_mode(
+    body: &Value,
+) -> Option<vibe_router_translate::HealingContentMode> {
+    body.get("output_config")
+        .and_then(|config| config.get("format"))
+        .filter(|format| !format.is_null())
+        .map(|_| vibe_router_translate::HealingContentMode::JsonAny)
+}
+
+/// Apply response healing to a canonical non-streaming
+/// egress body — after finish-reason normalization, before
+/// cost injection and surface conversion, so every surface
+/// serves the same healed text — and book the cumulative
+/// counters. Usage/cost/health/affinity/budget accounting
+/// is untouched, and content is never logged: counts and
+/// kinds only. `None` stats when healing is off.
+fn apply_response_healing(
+    state: &AppState,
+    body: &mut Value,
+    healing: &HealingRequest,
+) -> Option<vibe_router_translate::HealingStats> {
+    if !healing.enabled {
+        return None;
+    }
+    let stats = vibe_router_translate::heal_canonical_response(body, healing.content_mode);
+    state.record_response_healing(&stats);
+    if stats.attempted > 0 {
+        tracing::info!(
+            healing_attempted = stats.attempted,
+            healing_healed = stats.healed,
+            healing_unrepairable = stats.unrepairable,
+            healing_kinds = %stats.kinds_summary(),
+            "response healing applied"
+        );
+    }
+    Some(stats)
+}
+
+/// Transparency headers for an opted-in non-streaming
+/// answer: `x-vibe-response-healed: true|false` always
+/// (so "checked, nothing to repair" never reads as "not
+/// opted in"), plus the closed-vocabulary
+/// `x-vibe-response-healed-kinds` when something healed.
+/// `None` (healing off, or a stream) attaches nothing.
+fn attach_healing_headers(
+    resp: &mut Response,
+    stats: Option<&vibe_router_translate::HealingStats>,
+) {
+    let Some(stats) = stats else {
+        return;
+    };
+    resp.headers_mut().insert(
+        "x-vibe-response-healed",
+        HeaderValue::from_static(if stats.healed_any() { "true" } else { "false" }),
+    );
+    if stats.healed_any() {
+        if let Ok(kinds) = HeaderValue::from_str(&stats.kinds_summary()) {
+            resp.headers_mut()
+                .insert("x-vibe-response-healed-kinds", kinds);
+        }
+    }
+}
+
+/// The `healed: false` stats for an opted-in answer that
+/// never reached egress healing (guardrails block, routed
+/// error): the header still states healing ran and
+/// repaired nothing, and no counter moves.
+fn healing_not_attempted(healing: &HealingRequest) -> Option<vibe_router_translate::HealingStats> {
+    healing
+        .enabled
+        .then(vibe_router_translate::HealingStats::default)
+}
+
 /// Resolve cache-aware session affinity for one chat
 /// request and derive its internal transport marker, or
 /// `None` when affinity does not engage. The
@@ -2083,6 +2310,14 @@ pub async fn chat_completions(
     let mut body = body;
     vibe_router_translate::strip_canonical_extensions(&mut body);
     apply_model_list_ingress(&mut body, &model_list);
+    // Response healing body plugin: consumed and stripped
+    // here, before the cache key and any upstream send; an
+    // unknown plugin id or malformed field is a loud 400
+    // with zero upstream contact.
+    let body_plugins = match parse_plugins(&mut body) {
+        Ok(requested) => requested,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
 
     // Price ceiling: parse the client's cap (body
     // `provider.max_price` / `x-vibe-max-price` header) at
@@ -2152,6 +2387,23 @@ pub async fn chat_completions(
             ));
         }
     };
+    // Response healing: header > body plugin > config.
+    // Non-streaming only — healing with `stream: true` is a
+    // loud 400 naming the stating surface, never a silent
+    // no-op. Resolved before the guardrails scan so the
+    // blocked answer below can carry the healed header.
+    let healing = match resolve_response_healing(
+        &state,
+        &headers,
+        body_plugins,
+        chat_healing_content_mode(&body),
+    ) {
+        Ok(healing) => healing,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
+    if healing.enabled && body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return error_response(&RouterError::BadRequest(healing_stream_message(&healing)));
+    }
     let guardrails_stats = apply_guardrails_config(&state, &mut body, guardrails.as_ref());
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = error_response(&RouterError::BadRequest(guardrails_blocked_message(
@@ -2159,6 +2411,7 @@ pub async fn chat_completions(
             guardrails.as_ref().is_some_and(|c| c.allow_header_override),
         )));
         attach_guardrails_headers(&mut resp, guardrails_stats);
+        attach_healing_headers(&mut resp, healing_not_attempted(&healing).as_ref());
         return resp;
     }
 
@@ -2224,7 +2477,13 @@ pub async fn chat_completions(
             vibe_router_routing::MODEL_LIST_DISABLED_MESSAGE.into(),
         ));
     }
-    let bypass_cache = retry_ordinal.is_some()
+    // Healing bypasses the prompt cache get AND put (the
+    // pre-warm precedent): a healed answer must never be
+    // replayed as if the model produced it, and an
+    // unhealed cached answer must never serve a healing
+    // request. The cache header states MISS.
+    let bypass_cache = healing.enabled
+        || retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
         // Affinity promotion inside a later list entry's
@@ -2553,6 +2812,12 @@ pub async fn chat_completions(
                 let finish_report =
                     vibe_router_translate::normalize_tool_finish_reason_report(&mut resp_body);
                 let finish_normalized = finish_report.promoted;
+                // Response healing on the egress body, after
+                // finish-reason normalization and before cost
+                // injection. The cache put below cannot store
+                // a healed body: healing bypassed the cache,
+                // so `cache_key` is `None`.
+                let healing_stats = apply_response_healing(&state, &mut resp_body, &healing);
                 // No usage from the upstream is an *estimated* zero, not a
                 // reported zero: the old default recorded it as reported
                 // 0/0, understating cost and hiding the gap.
@@ -2628,6 +2893,7 @@ pub async fn chat_completions(
                 attach_caveman_headers(&mut resp, caveman);
                 attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                 attach_guardrails_headers(&mut resp, guardrails_stats);
+                attach_healing_headers(&mut resp, healing_stats.as_ref());
                 attach_affinity_headers(&mut resp, &explain);
                 return resp;
             }
@@ -2803,6 +3069,7 @@ pub async fn chat_completions(
                 combo_strategy_header,
             );
             attach_guardrails_headers(&mut resp, guardrails_stats);
+            attach_healing_headers(&mut resp, healing_not_attempted(&healing).as_ref());
             attach_affinity_headers(&mut resp, &explain);
             resp
         }
@@ -2927,6 +3194,29 @@ pub async fn anthropic_messages(
             );
         }
     };
+    // Response healing: header > config on this surface
+    // (the body `plugins` spelling is chat / Responses).
+    // Content eligibility is read from the Anthropic-shaped
+    // original before translation drops it. Non-streaming
+    // only, loud 400 in the Anthropic envelope.
+    let healing = match resolve_response_healing(
+        &state,
+        &headers,
+        None,
+        anthropic_healing_content_mode(&body),
+    ) {
+        Ok(healing) => healing,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
+    if healing.enabled && body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &healing_stream_message(&healing),
+        );
+    }
 
     let openai_body = match vibe_router_translate::anthropic_to_openai_request(&body) {
         Ok(v) => v,
@@ -2995,6 +3285,7 @@ pub async fn anthropic_messages(
             ),
         );
         attach_guardrails_headers(&mut resp, guardrails_stats);
+        attach_healing_headers(&mut resp, healing_not_attempted(&healing).as_ref());
         return resp;
     }
     // A beta value guardrails redacted is no longer a beta
@@ -3045,7 +3336,10 @@ pub async fn anthropic_messages(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
-    let bypass_cache = prewarm
+    // Healing bypasses the prompt cache get AND put, like
+    // the pre-warm beside it; the cache header states MISS.
+    let bypass_cache = healing.enabled
+        || prewarm
         || retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
@@ -3289,6 +3583,14 @@ pub async fn anthropic_messages(
                         &mut final_openai,
                     );
                     let finish_normalized = finish_report.promoted;
+                    // Response healing on the canonical egress
+                    // body, after finish-reason normalization
+                    // and before conversion / cost injection:
+                    // Anthropic text blocks and `tool_use.input`
+                    // derive from the healed canonical text.
+                    // Healing bypassed the cache, so the put
+                    // below cannot store a healed body.
+                    let healing_stats = apply_response_healing(&state, &mut final_openai, &healing);
                     // Absent usage stays unknown (estimated
                     // flag), never reported zeros — for a
                     // pre-warm that is the difference between
@@ -3377,6 +3679,7 @@ pub async fn anthropic_messages(
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
+                    attach_healing_headers(&mut resp, healing_stats.as_ref());
                     attach_affinity_headers(&mut resp, &explain);
                     resp
                 }
@@ -3519,6 +3822,7 @@ pub async fn anthropic_messages(
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
             let mut resp = anthropic_error_for(&err);
+            attach_healing_headers(&mut resp, healing_not_attempted(&healing).as_ref());
             attach_route_headers(
                 &mut resp,
                 route_failovers,
@@ -3798,6 +4102,21 @@ pub async fn responses(
     // materialises as `models[0]` when only the list was
     // sent).
     apply_model_list_ingress(&mut body, &model_list);
+    // Response healing body plugin: consumed and stripped
+    // here, before translation (whose allowlist would
+    // reject it), the cache key, and any upstream send; an
+    // unknown plugin id or malformed field is a loud 400
+    // naming `plugins`, with zero upstream contact.
+    let body_plugins = match parse_plugins(&mut body) {
+        Ok(requested) => requested,
+        Err(message) => {
+            return responses_error(&vibe_router_translate::ResponsesError {
+                message,
+                param: Some("plugins".into()),
+                code: Some("invalid_request".into()),
+            })
+        }
+    };
     // `:nitro` / `:floor` model suffix (wave 66 batch B),
     // before translation so the canonical body carries the
     // base model.
@@ -3845,6 +4164,33 @@ pub async fn responses(
             );
         }
     };
+    // Response healing: header > body plugin > config.
+    // Content eligibility is read from the Responses-shaped
+    // original before translation. Non-streaming only: the
+    // loud 400 names the stating surface as its `param`.
+    let healing = match resolve_response_healing(
+        &state,
+        &headers,
+        body_plugins,
+        responses_healing_content_mode(&body),
+    ) {
+        Ok(healing) => healing,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
+    if healing.enabled && body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return responses_error(&vibe_router_translate::ResponsesError {
+            message: healing_stream_message(&healing),
+            param: Some(
+                match healing.source {
+                    "plugins" => "plugins",
+                    "x-vibe-response-healing" => "x-vibe-response-healing",
+                    _ => "stream",
+                }
+                .into(),
+            ),
+            code: Some("invalid_request".into()),
+        });
+    }
 
     let (openai_body, ctx) = match vibe_router_translate::responses_to_openai_request(&body) {
         Ok(pair) => pair,
@@ -3882,6 +4228,7 @@ pub async fn responses(
             code: Some("guardrails_blocked".into()),
         });
         attach_guardrails_headers(&mut resp, guardrails_stats);
+        attach_healing_headers(&mut resp, healing_not_attempted(&healing).as_ref());
         return resp;
     }
     if effective_model != requested_model {
@@ -3908,7 +4255,10 @@ pub async fn responses(
         Ok(marker) => marker,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
-    let bypass_cache = retry_ordinal.is_some()
+    // Healing bypasses the prompt cache get AND put (the
+    // pre-warm precedent); the cache header states MISS.
+    let bypass_cache = healing.enabled
+        || retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
         || (model_list
@@ -4135,6 +4485,14 @@ pub async fn responses(
                         &mut final_openai,
                     );
                     let finish_normalized = finish_report.promoted;
+                    // Response healing on the canonical egress
+                    // body, after finish-reason normalization
+                    // and before conversion / cost injection:
+                    // message text and `function_call.arguments`
+                    // derive from the healed canonical text.
+                    // Healing bypassed the cache, so the put
+                    // below cannot store a healed body.
+                    let healing_stats = apply_response_healing(&state, &mut final_openai, &healing);
                     let usage = routed
                         .usage
                         .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
@@ -4191,6 +4549,7 @@ pub async fn responses(
                     attach_caveman_headers(&mut resp, caveman);
                     attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
                     attach_guardrails_headers(&mut resp, guardrails_stats);
+                    attach_healing_headers(&mut resp, healing_stats.as_ref());
                     attach_affinity_headers(&mut resp, &explain);
                     resp
                 }
@@ -4333,6 +4692,7 @@ pub async fn responses(
                 combo_strategy_header,
             );
             attach_guardrails_headers(&mut resp, guardrails_stats);
+            attach_healing_headers(&mut resp, healing_not_attempted(&healing).as_ref());
             attach_affinity_headers(&mut resp, &explain);
             resp
         }
@@ -10123,6 +10483,18 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
                 "iban": state.guardrails_counters().iban,
                 "injection": state.guardrails_counters().injection,
             },
+        },
+        // Response healing (`[response_healing]`): config
+        // state plus cumulative counters since process start
+        // (per eligible string; attempted == healed +
+        // unrepairable). Counts only — healed content is
+        // never reported. A per-request header / body plugin
+        // can still override the config either way.
+        "response_healing": {
+            "enabled": state.response_healing_enabled(),
+            "attempted": state.response_healing_counters().attempted,
+            "healed": state.response_healing_counters().healed,
+            "unrepairable": state.response_healing_counters().unrepairable,
         },
     });
     status["alerts"] = alerts_status;

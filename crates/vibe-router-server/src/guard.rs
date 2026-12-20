@@ -161,7 +161,7 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
     x-api-key, anthropic-version, anthropic-beta, openai-beta, \
     openai-organization, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
     x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry, \
-    x-vibe-data-policy, x-vibe-max-price";
+    x-vibe-data-policy, x-vibe-max-price, x-vibe-response-healing";
 
 /// Response headers browser JS may read cross-origin: the
 /// request correlation id (both spellings, wave 60 batch
@@ -181,7 +181,8 @@ const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-request-id, \
     x-vibe-finish-reason-normalized, \
     x-vibe-router-caveman, x-vibe-router-rtk-saved-bytes, \
     x-vibe-guardrails-action, x-vibe-guardrails-matches, \
-    x-vibe-guardrails-kinds, x-vr-provider, x-vr-served-model, \
+    x-vibe-guardrails-kinds, x-vibe-response-healed, \
+    x-vibe-response-healed-kinds, x-vr-provider, x-vr-served-model, \
     x-vr-failovers, x-vr-latency-ms, x-vr-cache, x-vr-cost-micros, \
     x-vr-affinity, x-vr-caveman, x-vr-rtk-saved-bytes, \
     x-vr-guardrails-action, x-vr-guardrails-matches, \

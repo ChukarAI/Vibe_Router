@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **Bounded response healing** (wave 70 batch B). Opt-in,
+  syntax-only, non-streaming-only repair of JSON answers,
+  off by default: precedence header
+  `x-vibe-response-healing: on|off` (every surface) >
+  OpenRouter-compatible body
+  `plugins: [{"id": "response-healing"}]` (chat/Responses;
+  consumed and stripped before the cache key and any
+  upstream send, unknown plugin ids a loud 400 naming the
+  id with zero upstream contact) > `[response_healing]
+  enabled` (hot-reloadable). Healing with `stream: true`
+  is a loud 400 naming the stating surface; healing
+  requests bypass the prompt cache get and put (cache
+  header `MISS`). Eligible: message string content only
+  when JSON was requested (`response_format` /
+  `text.format` `json_object|json_schema`, Anthropic
+  `output_config.format`) and tool-call argument strings;
+  plain text, content-part arrays, refusals, and reasoning
+  untouched. Closed repair list only: strip one markdown
+  fence, extract one balanced top-level value from prose
+  (two candidates unrepairable), remove trailing commas
+  outside strings, escape raw control characters inside
+  strings, append missing closers (never on a truncation
+  finish, never mid-string/mid-number/mid-literal). No
+  single quotes, unquoted keys, comments, `NaN`/
+  `Infinity`, coercion, or schema repair; a repair is
+  accepted only when the result parses (top-level object
+  for `json_object` and tool arguments), otherwise the
+  original passes verbatim and valid JSON passes
+  byte-identical. Opted-in answers carry
+  `x-vibe-response-healed: true|false` plus
+  `-kinds` when true (CORS-exposed); `/api/status` gains
+  cumulative `response_healing.{attempted,healed,
+  unrepairable}` counters. Accounting unchanged, no
+  content logged, no storage schema change.
+
 - **Wave 69 numbers sync** (batch C).
   README/ARCHITECTURE and the introduction brief/demo
   synced. Numbers (wave 69, batches A-B): binary

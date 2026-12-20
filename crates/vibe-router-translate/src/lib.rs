@@ -96,6 +96,7 @@ pub mod effort;
 pub mod finish;
 pub mod gemini_upstream;
 pub mod guardrails;
+pub mod healing;
 pub mod ndjson;
 pub mod ollama_upstream;
 pub mod responses;
@@ -128,6 +129,10 @@ pub use gemini_upstream::{
 pub use guardrails::{
     apply_guardrails, apply_guardrails_bytes, apply_guardrails_side, apply_guardrails_text,
     GuardrailKind, GuardrailsConfig, GuardrailsStats, InjectionAction, PiiAction,
+};
+pub use healing::{
+    heal_canonical_response, heal_json_text, HealKind, HealOutcome, HealingContentMode,
+    HealingStats,
 };
 pub use ndjson::{NdjsonDecoder, NdjsonFailure};
 pub use ollama_upstream::{

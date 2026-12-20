@@ -57,6 +57,10 @@ pub struct RouterConfig {
     /// Guardrails: opt-in PII / prompt-injection scanning.
     #[serde(default)]
     pub guardrails: GuardrailsConfig,
+    /// Response healing: opt-in bounded syntax repair of
+    /// JSON answers / tool arguments (`[response_healing]`).
+    #[serde(default)]
+    pub response_healing: ResponseHealingConfig,
     /// Operator webhook alerts (`[alerts]`): opt-in, off by
     /// default (no `webhook_url` = no alerts, no worker).
     #[serde(default)]
@@ -85,6 +89,7 @@ impl Default for RouterConfig {
             caveman: CavemanConfig::default(),
             rtk: RtkConfig::default(),
             guardrails: GuardrailsConfig::default(),
+            response_healing: ResponseHealingConfig::default(),
             alerts: AlertsConfig::default(),
             replace_default_error_rules: false,
         }
@@ -247,6 +252,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("caveman", &self.caveman)
             .field("rtk", &self.rtk)
             .field("guardrails", &self.guardrails)
+            .field("response_healing", &self.response_healing)
             .field("alerts", &self.alerts)
             .field(
                 "replace_default_error_rules",
@@ -2419,6 +2425,34 @@ impl Default for GuardrailsConfig {
             allow_header_override: false,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Response healing: opt-in bounded syntax repair (wave 70 batch B)
+// ---------------------------------------------------------------------------
+
+/// `[response_healing]` — bounded, syntax-only repair of
+/// JSON text on the way out (see
+/// `vibe-router-translate::healing` for the closed repair
+/// list): message content when JSON was requested, and
+/// tool-call argument strings. Off by default. Precedence
+/// per request is header > body > config: an
+/// `x-vibe-response-healing: on|off` header (every surface)
+/// wins, then the OpenRouter-compatible body
+/// `plugins: [{"id": "response-healing"}]` (chat /
+/// Responses), then this section. Healing is non-streaming
+/// only — a healing request with `stream: true` is a loud
+/// 400, never a silent no-op — and healing requests bypass
+/// the prompt cache get and put, so a healed answer is
+/// never replayed as if the model had produced it.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseHealingConfig {
+    /// Operator default for requests that state neither the
+    /// header nor the body plugin. Default `false`.
+    /// Hot-reloadable like the other opt-in sections.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -5075,6 +5109,16 @@ id = "gpt-x"
             RouterConfig::parse_str("[guardrails]\nscan_pii = false\nscan_injection = false\n")
                 .expect_err("must reject");
         assert!(err.to_string().contains("guardrails.scan_pii"), "{err}");
+    }
+
+    #[test]
+    fn response_healing_config_defaults_and_parse() {
+        let cfg = RouterConfig::parse_str("").unwrap();
+        assert!(!cfg.response_healing.enabled, "off by default");
+        let cfg = RouterConfig::parse_str("[response_healing]\nenabled = true\n").unwrap();
+        assert!(cfg.response_healing.enabled);
+        // Unknown keys are parse errors, never silent.
+        assert!(RouterConfig::parse_str("[response_healing]\nstrict = true\n").is_err());
     }
 
     #[test]

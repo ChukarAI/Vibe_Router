@@ -22,9 +22,9 @@ pub use schema::{
     AffinityConfig, AlertsConfig, AuthConfig, AuthScheme, CacheConfig, CavemanConfig, CavemanLevel,
     ComboConfig, ErrorRule, ErrorRuleMatch, GuardrailsConfig, GuardrailsInjectionAction,
     GuardrailsPiiAction, LimitsConfig, ModelConfig, PerApiKeyConfig, ProviderBilling,
-    ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry, RoleConfig,
-    RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig, StrategyConfig,
-    WireFormatSerde, MAX_CONFIG_BYTES,
+    ProviderConfig, RateLimitConfig, RateLimitScope, ResponseHealingConfig, RetryConfig,
+    RetryEntry, RoleConfig, RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig,
+    StrategyConfig, WireFormatSerde, MAX_CONFIG_BYTES,
 };
 
 /// A fully loaded, validated configuration plus the secret environment.
@@ -44,6 +44,7 @@ pub struct AppConfig {
     pub caveman: CavemanConfig,
     pub rtk: RtkConfig,
     pub guardrails: GuardrailsConfig,
+    pub response_healing: ResponseHealingConfig,
     pub alerts: AlertsConfig,
     pub providers: Vec<ProviderConfig>,
     pub combos: Vec<ComboConfig>,
@@ -67,6 +68,7 @@ impl AppConfig {
             caveman: router.caveman.clone(),
             rtk: router.rtk.clone(),
             guardrails: router.guardrails.clone(),
+            response_healing: router.response_healing.clone(),
             alerts: router.alerts.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
@@ -88,6 +90,7 @@ impl AppConfig {
             caveman: router.caveman.clone(),
             rtk: router.rtk.clone(),
             guardrails: router.guardrails.clone(),
+            response_healing: router.response_healing.clone(),
             alerts: router.alerts.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
@@ -109,6 +112,7 @@ impl AppConfig {
             caveman: CavemanConfig::default(),
             rtk: RtkConfig::default(),
             guardrails: GuardrailsConfig::default(),
+            response_healing: ResponseHealingConfig::default(),
             alerts: AlertsConfig::default(),
             providers: Vec::new(),
             combos: Vec::new(),
@@ -199,6 +203,7 @@ impl std::fmt::Debug for AppConfig {
             .field("caveman", &self.caveman)
             .field("rtk", &self.rtk)
             .field("guardrails", &self.guardrails)
+            .field("response_healing", &self.response_healing)
             .field("alerts", &self.alerts)
             .field("providers", &self.providers)
             .field("combos", &self.combos)
