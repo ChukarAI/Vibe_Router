@@ -206,6 +206,20 @@ mod tests {
             "r.ttft_ms",
             "usage_ttft",
             "TTFT n/a",
+            // Wave 65 batch B: daily usage trend. Zero
+            // window is the empty state (no fake bars),
+            // today hatched/partial, exact numbers in the
+            // bar title, cost a floor with unpriced rows,
+            // failure clears the chart and says so.
+            "/api/usage/daily?days=30",
+            "loadDailyUsage",
+            "daily_empty",
+            "daily_note",
+            "daily_bar_title",
+            "daily_unpriced_note",
+            "daily-bar-partial",
+            "could_not_daily",
+            "fmtUsdFloor(d.cost_micros",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
@@ -447,6 +461,10 @@ mod tests {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
         assert!(html.contains("id=\"per-api-key-strip\""));
+        // Wave 65 batch B: daily chart mount + axis.
+        assert!(html.contains("id=\"daily-chart\""));
+        assert!(html.contains("data-i18n=\"daily_usage_title\""));
+        assert!(html.contains("id=\"daily-chart-note\""));
         // Wave 52 dashboard strategy picker: badge, edit
         // population, explicit strategy/sticky save payload,
         // shadows-file warning, usage operation + strategy.

@@ -119,8 +119,8 @@ use crate::types::{
     Rates, UsageMetricsSummary, UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
 };
 use crate::{
-    ComboStore, ProviderStore, RuntimeCombo, RuntimeProvider, StorageError, StorageResult,
-    StoredUsage, Totals, UsageStore,
+    ComboStore, DailyUsage, ProviderStore, RuntimeCombo, RuntimeProvider, StorageError,
+    StorageResult, StoredUsage, Totals, UsageStore,
 };
 
 const SCHEMA: &str = r#"
@@ -2466,6 +2466,88 @@ fn totals_conn(conn: &rusqlite::Connection) -> BackendResult<Totals> {
     .map_err(|e| BackendError::Query(e.to_string()))
 }
 
+/// Per-UTC-day recorded usage over
+/// `[from_day_start_ts, to_day_start_ts_exclusive)`:
+/// raw rows grouped by their UTC day UNION ALL the
+/// retention rollup (already keyed by UTC day start),
+/// re-aggregated per day. Every summed field exists in
+/// both sources with the same meaning (the rollup fold
+/// stores `succeeded`/`failed` under the `totals`
+/// classification, token sums as recorded,
+/// `priced_cost_micros` as the positive-cost sum, and
+/// `unpriced_rows`/`estimated_rows` counts), so a day's
+/// figures are identical before and after it folds.
+/// Sparse: days with no recorded rows do not appear.
+fn daily_usage_conn(
+    conn: &rusqlite::Connection,
+    from_day_start_ts: i64,
+    to_day_start_ts_exclusive: i64,
+) -> BackendResult<Vec<DailyUsage>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT day,
+                    COALESCE(total(requests), 0),
+                    COALESCE(total(succeeded), 0),
+                    COALESCE(total(failed), 0),
+                    COALESCE(total(prompt_tokens), 0),
+                    COALESCE(total(completion_tokens), 0),
+                    COALESCE(total(estimated_rows), 0),
+                    COALESCE(total(cost_micros), 0),
+                    COALESCE(total(unpriced_rows), 0)
+             FROM (
+                SELECT ts - ((ts % 86400) + 86400) % 86400 AS day,
+                       COUNT(*) AS requests,
+                       COALESCE(total(status BETWEEN 200 AND 299), 0) AS succeeded,
+                       COALESCE(total(status >= 400 AND status != 499), 0) AS failed,
+                       COALESCE(total(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(total(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(total(usage_estimated != 0), 0) AS estimated_rows,
+                       COALESCE(total(CASE WHEN cost_micros > 0 \
+                                        THEN cost_micros ELSE 0 END), 0) AS cost_micros,
+                       COALESCE(total(unpriced != 0), 0) AS unpriced_rows
+                FROM usage
+                WHERE ts >= ?1 AND ts < ?2
+                GROUP BY day
+                UNION ALL
+                SELECT day,
+                       COALESCE(total(requests), 0),
+                       COALESCE(total(succeeded), 0),
+                       COALESCE(total(failed), 0),
+                       COALESCE(total(prompt_tokens), 0),
+                       COALESCE(total(completion_tokens), 0),
+                       COALESCE(total(estimated_rows), 0),
+                       COALESCE(total(priced_cost_micros), 0),
+                       COALESCE(total(unpriced_rows), 0)
+                FROM usage_rollup
+                WHERE day >= ?1 AND day < ?2
+                GROUP BY day
+             )
+             GROUP BY day
+             ORDER BY day",
+        )
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![from_day_start_ts, to_day_start_ts_exclusive],
+            |r| {
+                Ok(DailyUsage {
+                    day_start_ts: r.get(0)?,
+                    requests: saturating_u64(r.get::<_, f64>(1)?),
+                    succeeded: saturating_u64(r.get::<_, f64>(2)?),
+                    failed: saturating_u64(r.get::<_, f64>(3)?),
+                    prompt_tokens: saturating_u64(r.get::<_, f64>(4)?),
+                    completion_tokens: saturating_u64(r.get::<_, f64>(5)?),
+                    estimated_rows: saturating_u64(r.get::<_, f64>(6)?),
+                    cost_micros: saturating_u64(r.get::<_, f64>(7)?),
+                    unpriced_rows: saturating_u64(r.get::<_, f64>(8)?),
+                })
+            },
+        )
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| BackendError::Query(e.to_string()))
+}
+
 /// Runtime providers in id order, in the synchronous
 /// [`RuntimeProvider`] shape (the payload's own shape).
 fn list_providers_conn(conn: &rusqlite::Connection) -> BackendResult<Vec<RuntimeProvider>> {
@@ -3124,6 +3206,20 @@ impl UsageStore for SqliteStore {
     fn totals(&self) -> StorageResult<Totals> {
         self.check_writer_alive().map_err(StorageError::from)?;
         totals_conn(&self.conn.lock()).map_err(StorageError::from)
+    }
+
+    fn daily_usage(
+        &self,
+        from_day_start_ts: i64,
+        to_day_start_ts_exclusive: i64,
+    ) -> StorageResult<Vec<DailyUsage>> {
+        self.check_writer_alive().map_err(StorageError::from)?;
+        daily_usage_conn(
+            &self.conn.lock(),
+            from_day_start_ts,
+            to_day_start_ts_exclusive,
+        )
+        .map_err(StorageError::from)
     }
 }
 
@@ -7350,6 +7446,9 @@ mod tests {
             .await
             .unwrap();
         let recent_before: Vec<i64> = store.recent(500).unwrap().iter().map(|r| r.id).collect();
+        let daily_before = store
+            .daily_usage(day_start - 101 * day, day_start + day)
+            .unwrap();
         assert_eq!(metrics_before.requests, 10_600);
         assert!(spend_before > 0, "today's spend is recorded");
 
@@ -7364,6 +7463,13 @@ mod tests {
             "raw table drops to the keep-newest window"
         );
         assert_eq!(totals_tuple(&store.totals().unwrap()), totals_before);
+        assert_eq!(
+            store
+                .daily_usage(day_start - 101 * day, day_start + day)
+                .unwrap(),
+            daily_before,
+            "per-day series identical after folding (wave 65 batch B)"
+        );
         assert_eq!(store.get_usage_metrics().await.unwrap(), metrics_before);
         assert_eq!(store.get_cost_breakdown().await.unwrap(), breakdown_before);
         assert_eq!(
@@ -7389,6 +7495,181 @@ mod tests {
         assert_eq!(report.pruned_rows, 0);
         assert_eq!(store.get_usage_metrics().await.unwrap(), metrics_before);
         assert!(store.is_dirty(), "prune marks portable state dirty");
+    }
+
+    #[tokio::test]
+    async fn daily_usage_unions_raw_rows_and_rollup_exactly() {
+        // Wave 65 batch B: a day split between raw rows and
+        // an already-folded rollup row sums both; statuses
+        // classify like `totals` (302/499 in requests
+        // only); a corrupt negative cost never cancels
+        // priced spend; the range is [from, to).
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let day = 1_700_006_400; // a UTC day start
+                                 // Raw: success (estimated), failure, 302, 499,
+                                 // unpriced success, negative-cost success.
+        insert_raw_row(
+            &store,
+            day + 10,
+            0,
+            200,
+            10,
+            5,
+            true,
+            100,
+            0,
+            500,
+            false,
+            false,
+        );
+        insert_raw_row(
+            &store,
+            day + 20,
+            1,
+            500,
+            20,
+            0,
+            false,
+            100,
+            0,
+            300,
+            false,
+            false,
+        );
+        insert_raw_row(
+            &store,
+            day + 30,
+            2,
+            302,
+            1,
+            1,
+            false,
+            100,
+            0,
+            0,
+            false,
+            false,
+        );
+        insert_raw_row(
+            &store,
+            day + 40,
+            3,
+            499,
+            2,
+            2,
+            false,
+            100,
+            0,
+            0,
+            false,
+            false,
+        );
+        insert_raw_row(
+            &store,
+            day + 50,
+            0,
+            200,
+            7,
+            3,
+            false,
+            100,
+            0,
+            0,
+            false,
+            true,
+        );
+        insert_raw_row(
+            &store,
+            day + 60,
+            1,
+            200,
+            1,
+            1,
+            false,
+            100,
+            0,
+            -50,
+            false,
+            false,
+        );
+        // Outside the range on both sides.
+        insert_raw_row(
+            &store,
+            day - 1,
+            0,
+            200,
+            99,
+            99,
+            false,
+            100,
+            0,
+            99,
+            false,
+            false,
+        );
+        insert_raw_row(
+            &store,
+            day + 2 * 86_400,
+            0,
+            200,
+            99,
+            99,
+            false,
+            100,
+            0,
+            99,
+            false,
+            false,
+        );
+        // Folded history: same day plus the next day.
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO usage_rollup (day, provider, served_model, requests, succeeded,
+                                           failed, prompt_tokens, completion_tokens,
+                                           priced_cost_micros, estimated_rows, unpriced_rows)
+                 VALUES (?1, 'p1', 'p1/m1', 4, 3, 1, 40, 9, 700, 2, 1),
+                        (?2, 'p2', 'p2/m2', 2, 2, 0, 8, 4, 0, 0, 2)",
+                rusqlite::params![day, day + 86_400],
+            )
+            .unwrap();
+        }
+
+        let daily = store.daily_usage(day, day + 2 * 86_400).unwrap();
+        assert_eq!(daily.len(), 2);
+        assert_eq!(
+            daily[0],
+            DailyUsage {
+                day_start_ts: day,
+                requests: 10,
+                succeeded: 6,
+                failed: 2,
+                prompt_tokens: 81,
+                completion_tokens: 21,
+                estimated_rows: 3,
+                cost_micros: 1_500,
+                unpriced_rows: 2,
+            }
+        );
+        assert_eq!(
+            daily[1],
+            DailyUsage {
+                day_start_ts: day + 86_400,
+                requests: 2,
+                succeeded: 2,
+                failed: 0,
+                prompt_tokens: 8,
+                completion_tokens: 4,
+                estimated_rows: 0,
+                cost_micros: 0,
+                unpriced_rows: 2,
+            },
+            "rollup-only day: zero priced cost with unpriced rows is a floor"
+        );
+        assert!(
+            store.daily_usage(day, day).unwrap().is_empty(),
+            "empty range is empty, not an error"
+        );
     }
 
     #[tokio::test]

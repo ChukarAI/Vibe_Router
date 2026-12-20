@@ -3333,6 +3333,14 @@ mod tests {
             fn totals(&self) -> vibe_router_storage::StorageResult<vibe_router_storage::Totals> {
                 Err(StorageError::Backend("down".into()))
             }
+            fn daily_usage(
+                &self,
+                _f: i64,
+                _t: i64,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::DailyUsage>>
+            {
+                Err(StorageError::Backend("down".into()))
+            }
         }
         impl ProviderStore for FailingStore {
             fn list_providers(

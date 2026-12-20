@@ -537,7 +537,11 @@ editor, usage log, costs (with Avg TTFT / Avg Decode Speed
 cards on Status and Costs, wave 64 batch B: all-history means
 with the sample count always shown, `n/a` and 0 samples when
 unknown, English/Persian; per-model 24h TTFT/decode in the
-model list and per-request TTFT in the usage log), quota/health cards, a Free Tiers tab
+model list and per-request TTFT in the usage log; and a daily
+usage trend, wave 65 batch B: last-30-UTC-day recorded-request
+bars from `GET /api/usage/daily`, today hatched as partial,
+exact per-day numbers in bar tooltips, honest empty state),
+quota/health cards, a Free Tiers tab
 (catalog-stated limits only), a Connect tab (per-tool connection snippets,
 the same renderer as `vibe-router env`), and an API playground — in English
 and Persian, with RTL layout for Persian (numbers/ids stay LTR). No build step, no
@@ -645,6 +649,16 @@ everywhere: `cache_read_input_tokens` / `cache_creation_input_tokens`
 each `GET /api/usage/recent` row, and the `GET /api/costs` metrics
 and breakdown lines; the dashboard's Recent Request Log shows them
 per request when nonzero.
+`GET /api/usage/daily?days=N` (wave 65 batch B, admin guard,
+default 30, cap 366, invalid is a loud `400`) is the per-UTC-day
+time series behind the Costs trend: zero-filled days, today
+`partial`, `succeeded` 200-299 / `failed` >=400 except 499 (the
+`totals` classification), tokens as recorded with
+`estimated_rows`, priced `cost_micros` plus `unpriced_rows` /
+`cost_is_floor`. Storage unions raw rows grouped by UTC day with
+the per-day retention rollup, which already stores every summed
+field, so the series is exact before and after folding; no
+schema change was needed.
 
 ### Prometheus metrics
 

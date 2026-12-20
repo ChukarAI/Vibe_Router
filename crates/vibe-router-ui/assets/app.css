@@ -985,3 +985,49 @@ input, select { unicode-bidi: plaintext; }
   gap: 3px;
 }
 [dir="rtl"] .route-trail { direction: ltr; unicode-bidi: isolate; text-align: left; }
+
+/* Daily usage trend (wave 65 batch B): one flex bar per
+   UTC day; wrappers are full-height so zero days keep a
+   hoverable title above the axis. Today (partial) is
+   hatched so it never reads as a complete day. */
+.daily-chart {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 120px;
+  padding: 10px 12px 0;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.daily-bar-wrap {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  border-bottom: 1px solid var(--border);
+}
+.daily-bar {
+  background: var(--accent);
+  border-radius: 2px 2px 0 0;
+  min-height: 0;
+}
+.daily-bar-partial {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--accent) 0 4px,
+    var(--accent-subtle) 4px 8px
+  );
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.daily-axis {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 2px 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  unicode-bidi: isolate;
+}

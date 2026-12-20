@@ -5802,6 +5802,35 @@ async fn distinct_admin_key_reads_but_cannot_spend_inference() {
         .unwrap();
     assert_eq!(r.status(), 401, "/api/assignment is admin-surface");
 
+    // Wave 65 batch B: the daily series sits behind the
+    // same admin guard as the sibling usage endpoints.
+    let r = c
+        .get(format!("{base}/api/usage/daily?days=7"))
+        .bearer_auth("sk-admin-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "/api/usage/daily with admin key");
+    let daily: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(daily["days"], 7);
+    assert_eq!(daily["timezone"], "UTC");
+    assert_eq!(daily["today_partial"], true);
+    assert_eq!(daily["series"].as_array().unwrap().len(), 7);
+    let r = c
+        .get(format!("{base}/api/usage/daily?days=7"))
+        .bearer_auth("sk-inference")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "/api/usage/daily is admin-surface");
+    let r = c
+        .get(format!("{base}/api/usage/daily?days=367"))
+        .bearer_auth("sk-admin-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "over-cap days is a loud 400");
+
     // Inference still requires the inference key.
     let body = serde_json::json!({
         "model": "good/m",

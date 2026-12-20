@@ -6,6 +6,25 @@ such change is called out below.
 
 ## Unreleased
 
+- **Daily usage time-series API + dashboard chart** (wave
+  65 batch B). `GET /api/usage/daily?days=N` behind the
+  `/api/*` admin guard returns one zero-filled entry per
+  UTC day for the last `days` days (default 30, hard cap
+  366; invalid/duplicate/unknown parameters are loud
+  `400`s), today flagged `partial`. Per day: requests,
+  succeeded (200-299), failed (>=400 except 499, the
+  `totals` classification), prompt/completion/total
+  tokens as recorded with `estimated_rows`, priced
+  `cost_micros`, and `unpriced_rows` with `cost_is_floor`
+  (cost is a floor, not exact, when unpriced rows ride
+  the day). Exact across raw rows and the retention
+  rollup, which already stored every summed field per
+  UTC day, so no schema change and a folded day reads
+  identically. The dashboard Costs tab charts the last
+  30 UTC days as recorded-request bars (today hatched as
+  partial, exact numbers in bar tooltips, honest empty
+  state with no fake bars, English/Persian).
+
 - **Wave 65 audit: CLI zero-evidence honesty** (batch A).
   `vibe-router costs` on an empty database printed
   `avg 0ms | p50: 0ms | p95: 0ms | p99: 0ms` (and JSON

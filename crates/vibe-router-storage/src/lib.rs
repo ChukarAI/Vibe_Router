@@ -357,6 +357,32 @@ pub struct Totals {
     pub estimated_usage_rows: u64,
 }
 
+/// Recorded usage aggregated over one UTC day (wave 65
+/// batch B): raw rows plus the retention rollup, so the
+/// figures are identical before and after a prune folds
+/// the day. `succeeded` is status 200-299 and `failed` is
+/// status >= 400 except 499 (client disconnect), the same
+/// classification `totals` uses; rows in neither class
+/// (3xx, 499) count only in `requests`. `cost_micros` is
+/// the priced sum (positive stored costs only): when
+/// `unpriced_rows` is nonzero it is a floor, not the
+/// day's true cost. Token sums are as recorded, estimates
+/// included; `estimated_rows` says how many rows carried
+/// estimated token counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DailyUsage {
+    /// UTC day start, epoch seconds.
+    pub day_start_ts: i64,
+    pub requests: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub estimated_rows: u64,
+    pub cost_micros: u64,
+    pub unpriced_rows: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("sqlite: {0}")]
@@ -423,6 +449,19 @@ pub trait UsageStore: Send + Sync {
         Ok(false)
     }
     fn totals(&self) -> StorageResult<Totals>;
+    /// Per-UTC-day recorded usage for day starts in
+    /// `[from_day_start_ts, to_day_start_ts_exclusive)`
+    /// (both UTC day starts, epoch seconds), ascending,
+    /// sparse: only days with recorded rows appear; the
+    /// caller zero-fills gaps. Exact across raw rows and
+    /// the retention rollup (see [`DailyUsage`]); the
+    /// memory ring covers only rows it still holds, like
+    /// its `totals`.
+    fn daily_usage(
+        &self,
+        from_day_start_ts: i64,
+        to_day_start_ts_exclusive: i64,
+    ) -> StorageResult<Vec<DailyUsage>>;
 }
 
 /// Runtime-authored providers, keyed by id.

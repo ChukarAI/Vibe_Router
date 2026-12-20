@@ -265,6 +265,14 @@ const I18N_EN = {
   costs_p50: "p50 Latency",
   costs_p95_p99: "p95 / p99 Latency",
   costs_cache_note: "Cache read/creation tokens are subsets of prompt tokens, priced at cache rates — not additional tokens.",
+  daily_usage_title: "Daily Usage — Last 30 UTC Days",
+  daily_chart_aria: "Bar chart of recorded requests per UTC day",
+  daily_empty: "No recorded requests in the last 30 UTC days.",
+  daily_note: "Recorded rows only, grouped by UTC day. The last bar is today (partial, still accumulating); hover a bar for exact numbers.",
+  daily_bar_title: "{date}: {requests} requests ({succeeded} succeeded, {failed} failed), {tokens} tokens, cost {cost}",
+  daily_unpriced_note: "{n} unpriced rows in this window — daily cost is a floor, not exact.",
+  daily_max_label: "peak {n} requests/day",
+  could_not_daily: "Could not load daily usage (unavailable): {msg}",
   spend_by_provider: "Spend by Provider",
   spend_by_model: "Spend by Model",
   th_provider: "Provider",
@@ -739,6 +747,14 @@ const I18N_FA = {
   costs_p50: "تأخیر p50",
   costs_p95_p99: "تأخیر p95 / p99",
   costs_cache_note: "توکن‌های خواندن/ساختن کش زیرمجموعه توکن‌های پرامپت‌اند و با نرخ کش حساب می‌شوند — توکن اضافه نیستند.",
+  daily_usage_title: "مصرف روزانه — ۳۰ روز اخیر (UTC)",
+  daily_chart_aria: "نمودار میله‌ای درخواست‌های ثبت‌شده در هر روز UTC",
+  daily_empty: "در ۳۰ روز اخیر (UTC) درخواستی ثبت نشده است.",
+  daily_note: "فقط ردیف‌های ثبت‌شده، گروه‌بندی‌شده بر اساس روز UTC. میله آخر امروز است (ناتمام، هنوز در حال افزایش)؛ برای اعداد دقیق روی میله نگه دارید.",
+  daily_bar_title: "{date}: {requests} درخواست ({succeeded} موفق، {failed} ناموفق)، {tokens} توکن، هزینه {cost}",
+  daily_unpriced_note: "{n} ردیف بدون قیمت در این بازه — هزینه روزانه کف است، نه دقیق.",
+  daily_max_label: "اوج {n} درخواست در روز",
+  could_not_daily: "مصرف روزانه بارگذاری نشد (در دسترس نیست): {msg}",
   spend_by_provider: "هزینه به تفکیک ارائه‌دهنده",
   spend_by_model: "هزینه به تفکیک مدل",
   th_provider: "ارائه‌دهنده",
@@ -2845,7 +2861,77 @@ $("btn-copy-worker-script")?.addEventListener("click", async () => {
 
 // ---------------------------------------------------------------- COSTS & LATENCY
 
+// Daily usage trend (wave 65 batch B), fed by
+// /api/usage/daily?days=30: one bar per UTC day of
+// recorded requests, zero days included by the API.
+// Honesty: an all-zero window renders the empty state
+// with no bars (never a fake baseline bar), today is
+// hatched and labelled partial, and each bar's title
+// carries the exact requests/succeeded/failed/tokens
+// and the priced cost (a floor when unpriced rows ride
+// that day, via fmtUsdFloor). A failed load clears the
+// chart and says so instead of leaving stale bars.
+async function loadDailyUsage() {
+  const chart = $("daily-chart");
+  const note = $("daily-chart-note");
+  try {
+    const data = await api("/api/usage/daily?days=30");
+    const series = Array.isArray(data.series) ? data.series : [];
+    chart.replaceChildren();
+    const max = series.reduce((m, d) => Math.max(m, d.requests || 0), 0);
+    $("daily-axis-from").textContent = series.length ? series[0].date : "";
+    $("daily-axis-to").textContent = series.length
+      ? series[series.length - 1].date
+      : "";
+    $("daily-axis-max").textContent =
+      max > 0 ? t("daily_max_label", { n: fmtCount(max) }) : "";
+    if (max === 0) {
+      note.textContent = t("daily_empty");
+      return;
+    }
+    for (const d of series) {
+      const wrap = el("div", "daily-bar-wrap");
+      wrap.title = t("daily_bar_title", {
+        date: ltr(d.date),
+        requests: fmtCount(d.requests || 0),
+        succeeded: fmtCount(d.succeeded || 0),
+        failed: fmtCount(d.failed || 0),
+        tokens: fmtCount(d.total_tokens || 0),
+        cost: fmtUsdFloor(d.cost_micros || 0, d.unpriced_rows || 0),
+      });
+      const bar = el(
+        "div",
+        "daily-bar" + (d.partial ? " daily-bar-partial" : "")
+      );
+      // A nonzero day always shows at least a sliver; a
+      // zero day shows nothing above the axis.
+      bar.style.height =
+        d.requests > 0
+          ? Math.max(2, ((d.requests || 0) / max) * 100) + "%"
+          : "0";
+      wrap.appendChild(bar);
+      chart.appendChild(wrap);
+    }
+    const unpriced = series.reduce((sum, d) => sum + (d.unpriced_rows || 0), 0);
+    note.textContent =
+      t("daily_note") +
+      (unpriced > 0
+        ? " " + t("daily_unpriced_note", { n: fmtCount(unpriced) })
+        : "");
+  } catch (e) {
+    console.error("Failed to load daily usage:", e);
+    chart.replaceChildren();
+    $("daily-axis-from").textContent = "";
+    $("daily-axis-to").textContent = "";
+    $("daily-axis-max").textContent = "";
+    note.textContent = t("could_not_daily", { msg: ltr(e.message) });
+  }
+}
+
 async function loadCosts() {
+  // The trend loads independently: a costs failure must
+  // not hide it, nor its failure the costs tables.
+  loadDailyUsage();
   try {
     const data = await api("/api/costs");
     const m = data.metrics || {};

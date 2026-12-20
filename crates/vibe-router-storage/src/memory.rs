@@ -17,8 +17,8 @@ use std::collections::VecDeque;
 use parking_lot::Mutex;
 
 use crate::{
-    ComboStore, ProviderStore, RuntimeCombo, RuntimeProvider, StorageResult, StoredUsage, Totals,
-    UsageRecord, UsageStore,
+    ComboStore, DailyUsage, ProviderStore, RuntimeCombo, RuntimeProvider, StorageResult,
+    StoredUsage, Totals, UsageRecord, UsageStore,
 };
 
 /// Ring buffer of recent rows: bounded by construction, so a long-running
@@ -171,6 +171,54 @@ impl UsageStore for MemoryStore {
         }
         Ok(t)
     }
+
+    fn daily_usage(
+        &self,
+        from_day_start_ts: i64,
+        to_day_start_ts_exclusive: i64,
+    ) -> StorageResult<Vec<DailyUsage>> {
+        // Same day key and outcome classification as the
+        // SQLite raw+rollup query; `record.ts` is the
+        // stored timestamp there, so it keys the day here
+        // too. Ring-evicted rows are simply absent, like
+        // `totals` (see the module docs).
+        let g = self.rows.lock();
+        let mut by_day: std::collections::BTreeMap<i64, DailyUsage> =
+            std::collections::BTreeMap::new();
+        for row in g.iter() {
+            let r = &row.record;
+            if r.ts < from_day_start_ts || r.ts >= to_day_start_ts_exclusive {
+                continue;
+            }
+            let day = r.ts - r.ts.rem_euclid(86_400);
+            let d = by_day.entry(day).or_insert(DailyUsage {
+                day_start_ts: day,
+                ..DailyUsage::default()
+            });
+            d.requests = d.requests.saturating_add(1);
+            if (200..300).contains(&r.status) {
+                d.succeeded = d.succeeded.saturating_add(1);
+            }
+            if r.status >= 400 && r.status != 499 {
+                d.failed = d.failed.saturating_add(1);
+            }
+            d.prompt_tokens = d.prompt_tokens.saturating_add(r.prompt_tokens as u64);
+            d.completion_tokens = d
+                .completion_tokens
+                .saturating_add(r.completion_tokens as u64);
+            if r.usage_estimated {
+                d.estimated_rows = d.estimated_rows.saturating_add(1);
+            }
+            // Priced sum only, matching the SQLite
+            // `cost_micros > 0` case (a u64 here is never
+            // negative, so this is the stored value).
+            d.cost_micros = d.cost_micros.saturating_add(r.cost_micros);
+            if r.unpriced {
+                d.unpriced_rows = d.unpriced_rows.saturating_add(1);
+            }
+        }
+        Ok(by_day.into_values().collect())
+    }
 }
 
 impl ComboStore for MemoryStore {
@@ -277,6 +325,53 @@ mod tests {
         assert_eq!(rows[0].record.ttft_ms, Some(77), "ttft round-trips");
         assert_eq!(rows[1].record.ttft_ms, None, "unknown stays null");
         assert_eq!(s.totals().unwrap().requests, 2);
+    }
+
+    #[test]
+    fn daily_usage_groups_by_utc_day_with_totals_classification() {
+        // Wave 65 batch B: day key is the UTC day of
+        // `record.ts`; 302/499 count in requests only;
+        // cost is the priced sum and unpriced rows ride
+        // along so the caller can label it a floor.
+        let s = MemoryStore::default();
+        let day = 1_700_006_400; // a UTC day start
+        let mut ok = record("ok");
+        ok.ts = day + 3_600;
+        ok.cost_micros = 250;
+        ok.usage_estimated = true;
+        s.append(ok);
+        let mut disconnect = record("disconnect");
+        disconnect.ts = day + 86_399;
+        disconnect.status = 499;
+        s.append(disconnect);
+        let mut failed = record("failed");
+        failed.ts = day + 86_400;
+        failed.status = 500;
+        failed.unpriced = true;
+        s.append(failed);
+        let mut outside = record("outside");
+        outside.ts = day - 1;
+        s.append(outside);
+
+        let daily = s.daily_usage(day, day + 2 * 86_400).unwrap();
+        assert_eq!(daily.len(), 2, "sparse, ascending, range-bounded");
+        assert_eq!(daily[0].day_start_ts, day);
+        assert_eq!(
+            (daily[0].requests, daily[0].succeeded, daily[0].failed),
+            (2, 1, 0),
+            "499 is neither succeeded nor failed"
+        );
+        assert_eq!((daily[0].prompt_tokens, daily[0].completion_tokens), (6, 8));
+        assert_eq!(daily[0].estimated_rows, 1);
+        assert_eq!(daily[0].cost_micros, 250);
+        assert_eq!(daily[0].unpriced_rows, 0);
+        assert_eq!(daily[1].day_start_ts, day + 86_400);
+        assert_eq!(
+            (daily[1].requests, daily[1].succeeded, daily[1].failed),
+            (1, 0, 1)
+        );
+        assert_eq!(daily[1].unpriced_rows, 1);
+        assert!(s.daily_usage(day, day).unwrap().is_empty(), "empty range");
     }
 
     #[test]

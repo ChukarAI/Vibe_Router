@@ -11558,6 +11558,155 @@ pub async fn api_usage_totals(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// Default and hard cap for `GET /api/usage/daily?days=N`
+/// (wave 65 batch B): a year of daily bars is the most a
+/// trend view can usefully state, and the bound keeps the
+/// zero-filled response small whatever the client asks.
+const USAGE_DAILY_DEFAULT_DAYS: u32 = 30;
+const USAGE_DAILY_MAX_DAYS: u32 = 366;
+
+/// Parse the `/api/usage/daily` query: only `days`, at most
+/// once, an integer in `1..=366`. Anything else is a loud
+/// 400, like the sibling usage endpoints — a silently
+/// clamped or defaulted window would state a trend over a
+/// different span than the caller asked for.
+fn parse_usage_daily_days(pairs: &[(String, String)]) -> Result<u32, String> {
+    let mut days = None;
+    for (key, value) in pairs {
+        match key.as_str() {
+            "days" => {
+                if days.is_some() {
+                    return Err("duplicate query parameter: `days`".to_string());
+                }
+                days = Some(value.clone());
+            }
+            unknown => {
+                return Err(format!(
+                    "unknown query parameter: `{unknown}` (expected `days`)"
+                ));
+            }
+        }
+    }
+    match days {
+        None => Ok(USAGE_DAILY_DEFAULT_DAYS),
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if (1..=i64::from(USAGE_DAILY_MAX_DAYS)).contains(&n) => Ok(n as u32),
+            _ => Err(format!(
+                "invalid `days` query parameter: `{raw}` \
+                 (expected an integer between 1 and {USAGE_DAILY_MAX_DAYS})"
+            )),
+        },
+    }
+}
+
+/// `YYYY-MM-DD` for a UTC day start (epoch seconds), via
+/// the civil-from-days algorithm — no date crate for one
+/// label. Exact for any day the series can contain.
+fn utc_date_label(day_start_ts: i64) -> String {
+    let z = day_start_ts.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Zero-fill the sparse per-day aggregates into the full
+/// `days`-long UTC series ending today: explicit zero
+/// days, no gaps, today flagged `partial` (it is still
+/// accumulating). `cost_is_floor` states per day whether
+/// `cost_micros` understates the true cost because some
+/// rows were unpriced.
+fn usage_daily_series(
+    days: u32,
+    today_start_ts: i64,
+    sparse: &[vibe_router_storage::DailyUsage],
+) -> Vec<Value> {
+    let by_day: std::collections::HashMap<i64, &vibe_router_storage::DailyUsage> =
+        sparse.iter().map(|d| (d.day_start_ts, d)).collect();
+    (0..i64::from(days))
+        .map(|back| {
+            let day_start_ts = today_start_ts - (i64::from(days) - 1 - back) * 86_400;
+            let d = by_day.get(&day_start_ts).copied();
+            let get = |f: fn(&vibe_router_storage::DailyUsage) -> u64| d.map_or(0, f);
+            let prompt = get(|d| d.prompt_tokens);
+            let completion = get(|d| d.completion_tokens);
+            let unpriced = get(|d| d.unpriced_rows);
+            json!({
+                "date": utc_date_label(day_start_ts),
+                "day_start_ts": day_start_ts,
+                "partial": day_start_ts == today_start_ts,
+                "requests": get(|d| d.requests),
+                "succeeded": get(|d| d.succeeded),
+                "failed": get(|d| d.failed),
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt.saturating_add(completion),
+                "estimated_rows": get(|d| d.estimated_rows),
+                "cost_micros": get(|d| d.cost_micros),
+                "unpriced_rows": unpriced,
+                "cost_is_floor": unpriced > 0,
+            })
+        })
+        .collect()
+}
+
+/// `GET /api/usage/daily?days=N` (wave 65 batch B) — the
+/// recorded-usage time series: one entry per UTC day for
+/// the last `days` days (default 30, max 366; invalid is
+/// a loud 400), zero-filled, today partial. Behind the
+/// same `/api/*` admin guard as the sibling usage
+/// endpoints. Figures are exact across raw rows and the
+/// retention rollup (see `DailyUsage`): `succeeded` is
+/// 200-299, `failed` is >=400 except 499, token sums are
+/// as recorded (estimates included, counted in
+/// `estimated_rows`), and `cost_micros` is the priced sum
+/// — a floor whenever `unpriced_rows` is nonzero.
+pub async fn api_usage_daily(
+    State(state): State<Arc<AppState>>,
+    EnvelopeQuery(pairs): EnvelopeQuery<Vec<(String, String)>>,
+) -> Response {
+    let days = match parse_usage_daily_days(&pairs) {
+        Ok(days) => days,
+        Err(message) => return bad_request(&message),
+    };
+    // A flush error means accepted rows were dropped:
+    // report it instead of serving a series that silently
+    // omits them (the `/api/usage/recent` rule).
+    if let Err(e) = state.sqlite.flush().await {
+        return persistence_error(&e.to_string());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let today_start_ts = now - now.rem_euclid(86_400);
+    let from = today_start_ts - (i64::from(days) - 1) * 86_400;
+    // The grouped scan holds the connection mutex like the
+    // other dashboard scans: blocking pool, not a worker.
+    let store = state.store.clone();
+    let sparse =
+        match tokio::task::spawn_blocking(move || store.daily_usage(from, today_start_ts + 86_400))
+            .await
+        {
+            Ok(Ok(sparse)) => sparse,
+            Ok(Err(e)) => return persistence_error(&e.to_string()),
+            Err(e) => return persistence_error(&format!("usage daily scan task failed: {e}")),
+        };
+    Json(json!({
+        "days": days,
+        "timezone": "UTC",
+        "today_partial": true,
+        "series": usage_daily_series(days, today_start_ts, &sparse),
+    }))
+    .into_response()
+}
+
 /// `GET /api/costs` — cost breakdown and usage metrics (including p50/p95/p99 latency).
 pub async fn api_costs(State(state): State<Arc<AppState>>) -> Response {
     // TTL-cached (10s) + single-flight: breakdown+metrics scan
@@ -13408,6 +13557,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/usage/recent", get(api_usage_recent))
         .route("/usage/export", get(api_usage_export))
         .route("/usage/totals", get(api_usage_totals))
+        .route("/usage/daily", get(api_usage_daily))
         .route("/cache/stats", get(api_cache_stats))
         .route("/cache/purge", post(api_cache_purge))
         .route("/alerts/test", post(api_alerts_test))
@@ -14250,6 +14400,13 @@ mod storage_error_tests {
             store_err()
         }
         fn totals(&self) -> StorageResult<Totals> {
+            store_err()
+        }
+        fn daily_usage(
+            &self,
+            _f: i64,
+            _t: i64,
+        ) -> StorageResult<Vec<vibe_router_storage::DailyUsage>> {
             store_err()
         }
     }
@@ -16394,6 +16551,137 @@ mod wave24_admin_tests {
         assert_eq!(body["outcome"], "updated", "{body}");
         assert_eq!(body["proxy"]["enabled"], false, "{body}");
         assert_eq!(body["proxy"]["weight"], 7, "{body}");
+    }
+
+    /// Wave 65 batch B: `days` bounds are loud, never
+    /// clamped or defaulted past a typo.
+    #[test]
+    fn usage_daily_days_parse_is_bounded_and_loud() {
+        let pairs = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(k, val)| (k.to_string(), val.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parse_usage_daily_days(&pairs(&[])).unwrap(), 30);
+        assert_eq!(parse_usage_daily_days(&pairs(&[("days", "1")])).unwrap(), 1);
+        assert_eq!(
+            parse_usage_daily_days(&pairs(&[("days", "366")])).unwrap(),
+            366
+        );
+        for bad in [
+            "0",
+            "367",
+            "-1",
+            "abc",
+            "1.5",
+            "",
+            " 7",
+            "99999999999999999999",
+        ] {
+            assert!(
+                parse_usage_daily_days(&pairs(&[("days", bad)])).is_err(),
+                "days={bad:?} must be a loud error"
+            );
+        }
+        assert!(parse_usage_daily_days(&pairs(&[("days", "7"), ("days", "7")])).is_err());
+        assert!(parse_usage_daily_days(&pairs(&[("day", "7")])).is_err());
+    }
+
+    #[test]
+    fn utc_date_label_is_exact_across_leap_rules() {
+        assert_eq!(utc_date_label(0), "1970-01-01");
+        assert_eq!(utc_date_label(-86_400), "1969-12-31");
+        assert_eq!(utc_date_label(951_782_400), "2000-02-29", "leap day");
+        assert_eq!(utc_date_label(1_700_006_400), "2023-11-15");
+        assert_eq!(utc_date_label(4_102_444_800), "2100-01-01", "2100 not leap");
+    }
+
+    #[test]
+    fn usage_daily_series_zero_fills_and_flags_partial_and_floor() {
+        let today = 1_700_006_400;
+        let sparse = vec![vibe_router_storage::DailyUsage {
+            day_start_ts: today,
+            requests: 3,
+            succeeded: 2,
+            failed: 1,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            estimated_rows: 1,
+            cost_micros: 0,
+            unpriced_rows: 2,
+        }];
+        let series = usage_daily_series(3, today, &sparse);
+        assert_eq!(series.len(), 3);
+        assert_eq!(series[0]["date"], "2023-11-13");
+        assert_eq!(series[0]["requests"], 0, "explicit zero day, no gap");
+        assert_eq!(series[0]["partial"], false);
+        assert_eq!(series[0]["cost_is_floor"], false);
+        assert_eq!(series[1]["date"], "2023-11-14");
+        assert_eq!(series[2]["date"], "2023-11-15");
+        assert_eq!(series[2]["partial"], true, "today is still accumulating");
+        assert_eq!(series[2]["total_tokens"], 15);
+        assert_eq!(
+            series[2]["cost_is_floor"], true,
+            "unpriced rows make the priced sum a floor"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_daily_handler_serves_zero_filled_series_and_400s() {
+        let state = state_from(EMPTY).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        state.store.append(vibe_router_storage::UsageRecord {
+            status: 200,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cost_micros: 700,
+            ts: now,
+            ..Default::default()
+        });
+        state.store.append(vibe_router_storage::UsageRecord {
+            status: 500,
+            ts: now - 2 * 86_400,
+            unpriced: true,
+            ..Default::default()
+        });
+
+        let resp = api_usage_daily(
+            State(state.clone()),
+            EnvelopeQuery(vec![("days".to_string(), "3".to_string())]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["days"], 3);
+        assert_eq!(body["timezone"], "UTC");
+        assert_eq!(body["today_partial"], true);
+        let series = body["series"].as_array().expect("series array");
+        assert_eq!(series.len(), 3);
+        assert_eq!(series[0]["requests"], 1);
+        assert_eq!(series[0]["failed"], 1);
+        assert_eq!(series[0]["unpriced_rows"], 1);
+        assert_eq!(series[1]["requests"], 0, "gap day is an explicit zero");
+        assert_eq!(series[2]["requests"], 1);
+        assert_eq!(series[2]["succeeded"], 1);
+        assert_eq!(series[2]["cost_micros"], 700);
+        assert_eq!(series[2]["partial"], true);
+
+        // Default window and loud invalid values.
+        let resp = api_usage_daily(State(state.clone()), EnvelopeQuery(vec![])).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(resp).await["series"].as_array().unwrap().len(),
+            30
+        );
+        let resp = api_usage_daily(
+            State(state),
+            EnvelopeQuery(vec![("days".to_string(), "367".to_string())]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     /// Wave 24 optional: unknown `usage/recent` query params

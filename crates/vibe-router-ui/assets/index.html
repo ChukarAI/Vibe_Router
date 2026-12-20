@@ -476,6 +476,15 @@
       </div>
     </div>
 
+    <h3 data-i18n="daily_usage_title">Daily Usage — Last 30 UTC Days</h3>
+    <div id="daily-chart" class="daily-chart" role="img" data-i18n-aria-label="daily_chart_aria" aria-label="Bar chart of recorded requests per UTC day"></div>
+    <div class="daily-axis mono">
+      <span id="daily-axis-from" dir="ltr"></span>
+      <span id="daily-axis-max"></span>
+      <span id="daily-axis-to" dir="ltr"></span>
+    </div>
+    <p class="muted" id="daily-chart-note" data-i18n="loading">loading…</p>
+
     <p class="muted" id="costs-unpriced-note" hidden></p>
     <p class="muted" data-i18n="costs_cache_note">Cache read/creation tokens are subsets of prompt tokens, priced at cache rates — not additional tokens.</p>
     <h3 data-i18n="spend_by_provider">Spend by Provider</h3>
