@@ -1039,7 +1039,15 @@ What is exported:
   requests by outcome (`succeeded` 2xx / `failed` 400+ except
   499 / `other`), prompt/completion/cache-read/cache-creation
   tokens as separate series, estimated-usage rows, streamed
-  requests, failovers, priced cost in micro-dollars, and
+  requests, failovers, latency/TTFT/decode-throughput sum+count
+  pairs (`recorded_latency_milliseconds_total` over every
+  recorded row, `recorded_ttft_milliseconds_total` +
+  `recorded_ttft_samples_total`, and
+  `recorded_throughput_milli_tps_total` +
+  `recorded_throughput_samples_total` — unlabelled, so
+  `rate(sum)/rate(count)` is the windowed mean; the throughput
+  mean is a mean of per-request rates, not aggregate tok/s, and
+  zero samples means unknown), priced cost in micro-dollars, and
   unpriced rows (whose cost is unknown, not zero — so the cost
   series is a floor while unpriced rows exist). These read the
   usage store (raw rows plus the retention rollup) over all

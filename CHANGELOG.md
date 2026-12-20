@@ -6,6 +6,23 @@ such change is called out below.
 
 ## Unreleased
 
+- **Prometheus recorded latency/TTFT/throughput series**
+  (wave 64 batch C). `/api/metrics` gains unlabelled
+  sum+count counters over retained recorded history:
+  `vibe_router_recorded_latency_milliseconds_total` (count is
+  `recorded_requests_total` summed over outcomes),
+  `vibe_router_recorded_ttft_milliseconds_total` +
+  `vibe_router_recorded_ttft_samples_total`, and
+  `vibe_router_recorded_throughput_milli_tps_total` +
+  `vibe_router_recorded_throughput_samples_total`, so
+  `rate(sum)/rate(count)` alerts on windowed mean TTFT or
+  decode speed. Sums are exact after retention folding
+  (raw + rollup, the same sums behind the summary means);
+  throughput is a mean of per-request rates, not aggregate
+  tok/s, and zero samples emit 0 + 0 (unknown, never
+  fabricated). Recorded-rows-only and TTL-cached like the
+  sibling `recorded_*` counters.
+
 - **Wave 63 numbers sync** (batch C). README/ARCHITECTURE
   and the introduction brief/demo synced; measured TTFT +
   decode throughput and throughput sort/preference stated,

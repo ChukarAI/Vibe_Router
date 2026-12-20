@@ -2198,15 +2198,7 @@ fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetrics
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| BackendError::Query(e.to_string()))?;
-    let (
-        mut summary,
-        latency_sum,
-        raw_requests,
-        rollup_requests,
-        hist,
-        ttft_sum,
-        throughput_milli_sum,
-    ) = stmt
+    let (mut summary, raw_requests, rollup_requests, hist) = stmt
         .query_row([], |r| {
             let mut hist = [0u64; 24];
             for (i, bucket) in hist.iter_mut().enumerate() {
@@ -2238,21 +2230,31 @@ fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetrics
                     avg_ttft_ms: None,
                     throughput_samples: saturating_u64(r.get::<_, f64>(41)?),
                     avg_throughput_tps_milli: None,
+                    // Exact sums behind the means, kept on the
+                    // summary for Prometheus sum/count series:
+                    // latency at index 9, TTFT/throughput sums
+                    // at 38/40. All raw + rollup, so identical
+                    // after retention folding.
+                    latency_sum_ms: saturating_u64(r.get::<_, f64>(9)?),
+                    ttft_sum_ms: saturating_u64(r.get::<_, f64>(38)?),
+                    throughput_milli_sum: saturating_u64(r.get::<_, f64>(40)?),
                 },
-                saturating_u64(r.get::<_, f64>(9)?),
                 saturating_u64(r.get::<_, f64>(10)?),
                 saturating_u64(r.get::<_, f64>(11)?),
                 hist,
-                saturating_u64(r.get::<_, f64>(38)?),
-                saturating_u64(r.get::<_, f64>(40)?),
             ))
         })
         .map_err(|e| BackendError::Query(e.to_string()))?;
     drop(stmt);
-    summary.avg_latency_ms = latency_sum.checked_div(summary.requests).unwrap_or(0);
+    summary.avg_latency_ms = summary
+        .latency_sum_ms
+        .checked_div(summary.requests)
+        .unwrap_or(0);
     // Means over samples only; no sample is unknown, never 0.
-    summary.avg_ttft_ms = ttft_sum.checked_div(summary.ttft_samples);
-    summary.avg_throughput_tps_milli = throughput_milli_sum.checked_div(summary.throughput_samples);
+    summary.avg_ttft_ms = summary.ttft_sum_ms.checked_div(summary.ttft_samples);
+    summary.avg_throughput_tps_milli = summary
+        .throughput_milli_sum
+        .checked_div(summary.throughput_samples);
     if rollup_requests == 0 && raw_requests > 0 && raw_requests <= EXACT_LATENCY_MAX_ROWS {
         // Exact percentiles from the samples, bounded by
         // EXACT_LATENCY_MAX_ROWS so the vector stays small.
@@ -6789,6 +6791,13 @@ mod tests {
         assert_eq!(metrics.avg_ttft_ms, Some(350));
         assert_eq!(metrics.throughput_samples, 2);
         assert_eq!(metrics.avg_throughput_tps_milli, Some(75_000));
+        // Exact sums behind the means (Prometheus sum/count
+        // series): latency over every recorded row, TTFT over
+        // its 6 samples (200+300+400+500+100+600), throughput
+        // over its 2 samples (50k + 100k milli-tps).
+        assert_eq!(metrics.latency_sum_ms, 10_899);
+        assert_eq!(metrics.ttft_sum_ms, 2_100);
+        assert_eq!(metrics.throughput_milli_sum, 150_000);
     }
 
     #[tokio::test]
@@ -6832,6 +6841,10 @@ mod tests {
         assert_eq!(before.avg_ttft_ms, Some(200));
         assert_eq!(before.throughput_samples, 1);
         assert_eq!(before.avg_throughput_tps_milli, Some(50_000));
+        // Exact sums: latency 1200 + 5000 fresh rows at 42ms.
+        assert_eq!(before.latency_sum_ms, 211_200);
+        assert_eq!(before.ttft_sum_ms, 200);
+        assert_eq!(before.throughput_milli_sum, 50_000);
         store.set_usage_retention_days(Some(90));
         let report = store.prune_expired_usage_at(now).unwrap();
         assert_eq!(report.pruned_rows, 1);
@@ -6840,6 +6853,10 @@ mod tests {
         assert_eq!(after.avg_ttft_ms, Some(200));
         assert_eq!(after.throughput_samples, 1);
         assert_eq!(after.avg_throughput_tps_milli, Some(50_000));
+        // Sums fold exactly too: identical after the prune.
+        assert_eq!(after.latency_sum_ms, before.latency_sum_ms);
+        assert_eq!(after.ttft_sum_ms, before.ttft_sum_ms);
+        assert_eq!(after.throughput_milli_sum, before.throughput_milli_sum);
         assert_eq!(
             store.recent(6000).unwrap().len(),
             5000,

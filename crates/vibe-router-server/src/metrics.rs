@@ -740,6 +740,67 @@ async fn render(state: &Arc<AppState>) -> String {
                 "Candidates skipped via failover across all recorded requests.",
                 &[(&[], summary.failovers)],
             );
+            // Sum/count pairs (no labels: cardinality) so
+            // rate(sum)/rate(count) is the windowed mean an
+            // operator can alert on. Latency's count is the
+            // recorded_requests_total sum over outcomes (every
+            // recorded row contributes its latency); TTFT and
+            // throughput carry their own sample counts because
+            // only qualifying rows contribute. Zero samples
+            // emit 0 sum + 0 count: unknown, never fabricated.
+            enc.counter(
+                "vibe_router_recorded_latency_milliseconds_total",
+                "Sum of recorded request latency in milliseconds over all \
+                 retained history (raw rows plus the retention rollup). \
+                 Every recorded row contributes, so rate() of this divided \
+                 by rate() of vibe_router_recorded_requests_total summed \
+                 over outcomes is the windowed mean latency. Recorded rows \
+                 only and TTL-cached like the other recorded_* counters: \
+                 dropped deferred records and crashes can lose rows, and \
+                 the read can lag the newest rows.",
+                &[(&[], summary.latency_sum_ms)],
+            );
+            enc.counter(
+                "vibe_router_recorded_ttft_milliseconds_total",
+                "Sum of measured time-to-first-token in milliseconds over \
+                 recorded TTFT samples (streamed, non-cached rows with a \
+                 stamped TTFT no greater than their latency) over all \
+                 retained history. Pair with \
+                 vibe_router_recorded_ttft_samples_total: rate(sum) divided \
+                 by rate(samples) is the windowed mean TTFT. Rows without \
+                 a sample contribute nothing; zero samples means TTFT is \
+                 unknown, not zero. Recorded rows only and TTL-cached like \
+                 the other recorded_* counters.",
+                &[(&[], summary.ttft_sum_ms)],
+            );
+            enc.counter(
+                "vibe_router_recorded_ttft_samples_total",
+                "Recorded rows carrying a measured TTFT sample, the count \
+                 behind vibe_router_recorded_ttft_milliseconds_total.",
+                &[(&[], summary.ttft_samples)],
+            );
+            enc.counter(
+                "vibe_router_recorded_throughput_milli_tps_total",
+                "Sum of per-request measured decode-throughput samples in \
+                 milli-tokens per second over all retained history. A \
+                 sample needs a streamed, completed serve with reported \
+                 (non-estimated) completion tokens, at least 16 tokens \
+                 over a decode window of at least 500 milliseconds. Pair \
+                 with vibe_router_recorded_throughput_samples_total: \
+                 rate(sum) divided by rate(samples) divided by 1000 is the \
+                 windowed mean-of-rates in tokens per second, not the \
+                 aggregate tokens per second across requests. Zero samples \
+                 means throughput is unknown, not zero. Recorded rows only \
+                 and TTL-cached like the other recorded_* counters.",
+                &[(&[], summary.throughput_milli_sum)],
+            );
+            enc.counter(
+                "vibe_router_recorded_throughput_samples_total",
+                "Recorded rows carrying a qualifying measured decode-\
+                 throughput sample, the count behind \
+                 vibe_router_recorded_throughput_milli_tps_total.",
+                &[(&[], summary.throughput_samples)],
+            );
             enc.counter(
                 "vibe_router_recorded_cost_micros_total",
                 "Priced recorded cost in micro-dollars over all retained \

@@ -12418,6 +12418,22 @@ async fn metrics_auth_matrix_open_inference_only_distinct_admin() {
         metric_value(&body, "vibe_router_build_info{version=\"0.1.0\"}"),
         1
     );
+    // Latency/TTFT/throughput sum+count series exist from the
+    // first scrape, unlabelled, at honest 0 sum + 0 samples
+    // while nothing is recorded (unknown, never fabricated).
+    for name in [
+        "vibe_router_recorded_latency_milliseconds_total",
+        "vibe_router_recorded_ttft_milliseconds_total",
+        "vibe_router_recorded_ttft_samples_total",
+        "vibe_router_recorded_throughput_milli_tps_total",
+        "vibe_router_recorded_throughput_samples_total",
+    ] {
+        assert_eq!(metric_value(&body, name), 0, "{name} on empty store");
+        assert!(
+            !body.contains(&format!("{name}{{")),
+            "{name} must carry no labels:\n{body}"
+        );
+    }
     // No top-level scrape endpoint.
     let resp = client()
         .get(format!("{base}/metrics"))
@@ -12772,6 +12788,28 @@ async fn metrics_recorded_counters_reflect_scripted_traffic() {
     assert_eq!(
         metric_value(&body, "vibe_router_recorded_streamed_requests_total"),
         1
+    );
+    // Sum/count pairs: the one streamed success is the only
+    // TTFT sample; its 2 completion tokens are under the
+    // 16-token throughput floor, so throughput stays an
+    // honest 0 sum + 0 samples. Latency sums every recorded
+    // row, so it covers at least the TTFT sum.
+    assert_eq!(
+        metric_value(&body, "vibe_router_recorded_ttft_samples_total"),
+        1
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_recorded_throughput_samples_total"),
+        0
+    );
+    assert_eq!(
+        metric_value(&body, "vibe_router_recorded_throughput_milli_tps_total"),
+        0
+    );
+    assert!(
+        metric_value(&body, "vibe_router_recorded_latency_milliseconds_total")
+            >= metric_value(&body, "vibe_router_recorded_ttft_milliseconds_total"),
+        "latency sum covers TTFT sum: {body}"
     );
     assert!(
         metric_value(&body, "vibe_router_recorded_failovers_total") >= 1,

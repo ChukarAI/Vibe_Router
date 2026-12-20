@@ -681,6 +681,27 @@ pub struct UsageMetricsSummary {
     /// `None` when no sample exists.
     #[serde(default)]
     pub avg_throughput_tps_milli: Option<u64>,
+    /// Exact sum of recorded request latency in milliseconds
+    /// over all retained history (raw rows plus the rollup;
+    /// every recorded row contributes, so the sample count
+    /// behind it is `requests`). Exported for Prometheus
+    /// sum/count windowed means; exact after retention
+    /// folding. `#[serde(default)]` keeps older summaries
+    /// readable as zero.
+    #[serde(default)]
+    pub latency_sum_ms: u64,
+    /// Exact sum of measured TTFT in milliseconds over
+    /// `ttft_samples`, raw plus rollup. Zero with zero
+    /// samples means unknown, never a measured zero TTFT.
+    #[serde(default)]
+    pub ttft_sum_ms: u64,
+    /// Exact sum of per-request measured decode-throughput
+    /// samples in milli-tokens/sec over
+    /// `throughput_samples`, raw plus rollup. This is a sum
+    /// of per-request rates (its mean is a mean-of-rates),
+    /// not an aggregate tokens/sec across requests.
+    #[serde(default)]
+    pub throughput_milli_sum: u64,
 }
 
 impl UsageMetricsSummary {
