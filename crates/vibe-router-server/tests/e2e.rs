@@ -14164,6 +14164,9 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         // Wave 57 batch B: finish-reason normalization signal.
         "x-vibe-dropped-fields",
         "x-vibe-finish-reason-normalized",
+        // Wave 60 batch B: correlation id, both spellings.
+        "x-vibe-request-id",
+        "x-request-id",
     ] {
         assert!(expose.contains(name), "expose missing {name}: {expose}");
     }
@@ -17504,4 +17507,468 @@ async fn cache_partition_cross_surface_and_hot_reload_toggle_e2e() {
         .await,
         "HIT"
     );
+}
+
+// ------------------------------------------------- request-id correlation
+// Wave 60 batch B: every inference response carries the
+// server-minted id on x-vibe-request-id + x-request-id, and
+// the same value lands on the usage row.
+
+fn header_request_id(resp: &reqwest::Response) -> String {
+    let vibe = resp
+        .headers()
+        .get("x-vibe-request-id")
+        .expect("x-vibe-request-id header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let alias = resp
+        .headers()
+        .get("x-request-id")
+        .expect("x-request-id alias header")
+        .to_str()
+        .unwrap();
+    assert_eq!(vibe, alias, "both spellings carry the same id");
+    assert!(
+        vibe_router_storage::is_valid_request_id(&vibe),
+        "well-formed id: {vibe}"
+    );
+    vibe
+}
+
+#[tokio::test]
+async fn request_id_success_cache_hit_and_spoof_ignored_e2e() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let spoof = "vr_00000000000000000000000000000000";
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // Success: header id == stored row id; the spoofed
+    // inbound ids are neither adopted nor forwarded.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-request-id", spoof)
+        .header("x-vibe-request-id", spoof)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let first_id = header_request_id(&resp);
+    assert_ne!(first_id, spoof, "inbound id never adopted");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(
+        rows[0].record.request_id.as_deref(),
+        Some(first_id.as_str())
+    );
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(!sent.contains("x-request-id"), "never forwarded: {sent}");
+    assert!(!sent.contains(spoof), "spoof never forwarded: {sent}");
+    assert!(
+        !sent.contains(&first_id),
+        "minted id never forwarded upstream: {sent}"
+    );
+
+    // Identical second request (different spoof): cache HIT
+    // proves the id is not in the prompt-cache key, and the
+    // hit books its own row under its own fresh id.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-request-id", "vr_11111111111111111111111111111111")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+    let second_id = header_request_id(&resp);
+    assert_ne!(second_id, first_id, "each request mints its own id");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 2).await;
+    assert_eq!(
+        rows[0].record.request_id.as_deref(),
+        Some(second_id.as_str()),
+        "cache-hit row carries the hit's id"
+    );
+    assert!(rows[0].record.cached);
+    assert_eq!(mock.request_count(), 1, "second request never routed");
+}
+
+#[tokio::test]
+async fn request_id_stream_anthropic_responses_side_e2e() {
+    // Chat stream.
+    let mock = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let stream_id = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(
+        rows[0].record.request_id.as_deref(),
+        Some(stream_id.as_str())
+    );
+    assert!(rows[0].record.streamed);
+
+    // Anthropic messages + Responses + embeddings on one
+    // JSON mock: each surface's header equals its row.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let anthropic_id = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({"model": "good/m", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let responses_id = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+
+    let rows = wait_rows(&state, 2).await;
+    let row_ids: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r.record.request_id.as_deref())
+        .collect();
+    assert!(row_ids.contains(&anthropic_id.as_str()), "{row_ids:?}");
+    assert!(row_ids.contains(&responses_id.as_str()), "{row_ids:?}");
+
+    // Side endpoint (embeddings-shaped upstream).
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "emb/m", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let side_id = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.request_id.as_deref(), Some(side_id.as_str()));
+    assert_eq!(rows[0].record.operation, "embeddings");
+}
+
+#[tokio::test]
+async fn request_id_rejections_routed_error_and_count_tokens_e2e() {
+    let bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"overloaded"}}"#,
+    )
+    .await;
+    let mut cfg = combo_cfg(&bad.url(), &bad.url());
+    cfg.server.api_keys = vec!["sk-secret".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Pre-routing rejection: 401 before auth passes still
+    // carries a minted id (and books no row).
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let _ = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+
+    // Pre-routing rejection: 400 shape verdict, same.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-secret")
+        .json(&serde_json::json!({"model": "", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let _ = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+
+    // Wrong method on an inference path: 405 + id. Models
+    // is a read, not inference: no id minted.
+    let resp = c
+        .get(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    let _ = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .get(format!("{base}/v1/models"))
+        .bearer_auth("sk-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-vibe-request-id").is_none());
+    let _ = resp.text().await.unwrap();
+
+    // Routed error: header id == the error row's id.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-secret")
+        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let error_id = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows.len(), 1, "rejections above booked no rows");
+    assert_eq!(rows[0].record.status, 503);
+    assert_eq!(
+        rows[0].record.request_id.as_deref(),
+        Some(error_id.as_str())
+    );
+
+    // count_tokens: header-only correlation, no row.
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-api-key", "sk-secret")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+    state.sqlite.flush().await.unwrap();
+    assert_eq!(
+        state.store.recent(10).unwrap().len(),
+        1,
+        "count_tokens books no row"
+    );
+}
+
+#[tokio::test]
+async fn request_id_early_commit_and_disconnect_499_e2e() {
+    // Early-commit: the id is on the committed 200 headers
+    // and equals the terminal row's id.
+    let good = MockUpstream::sse_delayed(sse_chunks(), Duration::from_millis(600)).await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let committed_id = header_request_id(&resp);
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(
+        rows[0].record.request_id.as_deref(),
+        Some(committed_id.as_str())
+    );
+
+    // Disconnect during committed silence: the 499 row
+    // carries the id the client saw on the headers.
+    let good = MockUpstream::blackhole().await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let mut resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let disconnect_id = header_request_id(&resp);
+    let _first = resp.chunk().await.unwrap().expect("keep-alive chunk");
+    drop(resp);
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 499);
+    assert_eq!(
+        rows[0].record.request_id.as_deref(),
+        Some(disconnect_id.as_str()),
+        "499 disconnect row correlates to the header id"
+    );
+}
+
+#[tokio::test]
+async fn request_id_lookup_filter_and_export_round_trip_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        ids.push(header_request_id(&resp));
+        let _ = resp.text().await.unwrap();
+    }
+    let _ = wait_rows(&state, 2).await;
+
+    // Recent rows carry request_id; exact-match filter
+    // returns only the asked row.
+    let v: serde_json::Value = c
+        .get(format!("{base}/api/usage/recent?limit=5"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let recent_ids: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["request_id"].as_str())
+        .collect();
+    assert_eq!(recent_ids.len(), 2, "{v}");
+    let v: serde_json::Value = c
+        .get(format!("{base}/api/usage/recent?request_id={}", ids[0]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = v.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(rows[0]["request_id"], ids[0]);
+
+    // Well-formed but unknown: empty list, not an error.
+    let resp = c
+        .get(format!(
+            "{base}/api/usage/recent?request_id=vr_ffffffffffffffffffffffffffffffff"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 0, "{v}");
+
+    // Malformed and duplicate filters are loud 400s.
+    for query in [
+        "request_id=client-minted".to_string(),
+        "request_id=vr_0123".to_string(),
+        "request_id=VR_0123456789abcdef0123456789abcdef".to_string(),
+        format!("request_id={0}&request_id={0}", ids[0]),
+        "limit=5&limit=6".to_string(),
+    ] {
+        let resp = c
+            .get(format!("{base}/api/usage/recent?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{query}");
+        let _ = resp.text().await.unwrap();
+    }
+
+    // Export round-trip: JSONL rows and the CSV column
+    // carry both ids.
+    let text = c
+        .get(format!("{base}/api/usage/export?format=jsonl"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for id in &ids {
+        assert!(text.contains(id), "jsonl export carries {id}: {text}");
+    }
+    let text = c
+        .get(format!("{base}/api/usage/export?format=csv"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let header = text.lines().next().unwrap();
+    assert!(
+        header.ends_with(",request_id"),
+        "csv appends request_id column: {header}"
+    );
+    for id in &ids {
+        assert!(text.contains(id), "csv export carries {id}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn request_id_concurrent_uniqueness_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let mut tasks = Vec::new();
+    for _ in 0..40 {
+        let c = c.clone();
+        let base = base.clone();
+        tasks.push(tokio::spawn(async move {
+            let resp = c
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&serde_json::json!({
+                    "model": "good/m",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let id = header_request_id(&resp);
+            let _ = resp.text().await.unwrap();
+            id
+        }));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for task in tasks {
+        let id = task.await.unwrap();
+        assert!(seen.insert(id), "duplicate id under concurrency");
+    }
+    assert_eq!(seen.len(), 40);
 }

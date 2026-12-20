@@ -589,6 +589,36 @@ failover count on failed rows, and returns it sanitized to known
 fields as `route` (plus `error_code` / `cached`) on
 `GET /api/usage/recent`; the dashboard renders a failovers badge and
 expandable trail with `textContent` only.
+Request-id correlation (wave 60 batch B,
+`crates/vibe-router-server/src/request_id.rs`): a middleware
+inside CORS and outside the panic guard and host guard mints
+`vr_` + 32 lowercase hex chars at ingress for the twelve
+inference paths (exact match; `/v1/models` and
+`/v1/assignment` mint nothing, a CORS preflight mints
+nothing), strips any inbound `x-request-id` /
+`x-vibe-request-id` so a client-minted value is never
+adopted or forwarded, inserts the id as a request
+extension, and stamps both response headers on whatever
+comes back — handler, extractor/guard rejection, 405, or
+panic 500. Generation is zero-dependency: SHA-256 over a
+per-process seed (OS randomness where available, process
+start, pid) and an atomic counter, truncated to 128 bits.
+Handlers read the extension (`InferenceRequestId`) and
+thread the id through every booking path — `record_for`,
+cache hits, the stream cost resolver, early-committed
+streams, side routes, and the disconnect booking — into
+the nullable `usage.request_id` column (schema v7 additive
+migration plus a partial index; pre-v7 rows read `null`,
+the rollup never carries ids; storage refuses a malformed
+value at the boundary). The id never enters the
+prompt-cache key and is never sent upstream.
+`count_tokens` is header-only (no row). Lookup is
+`request_id` on `GET /api/usage/recent` rows, an
+exact-match `?request_id=` filter there (malformed or
+duplicate parameters are loud `400`s), the appended
+`request_id` export column (CSV/JSONL), and the dashboard
+Recent log's id line with copy affordance (fa/en); both
+header spellings are in the CORS expose list.
 Admin errors share one envelope: `{"error": {"message", "type", "code"}}`.
 Usage aggregates carry the prompt-cache subsets under the same names
 everywhere: `cache_read_input_tokens` / `cache_creation_input_tokens`

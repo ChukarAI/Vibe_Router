@@ -6,6 +6,32 @@ such change is called out below.
 
 ## Unreleased
 
+- **End-to-end request-id correlation** (wave 60 batch B).
+  Every inference request (chat, Anthropic messages,
+  `count_tokens`, Responses, and the side endpoints) is
+  minted a server-generated id at ingress (`vr_` + 32
+  lowercase hex chars) before auth, permits, body parsing,
+  or routing, and every outcome carries it on both
+  `x-vibe-request-id` and the `x-request-id` alias:
+  success, stream, early-commit, cache hit, routed error,
+  pre-routing rejection, wrong method, even a caught
+  panic 500 (CORS preflights and non-inference reads mint
+  nothing; both spellings are CORS-exposed). An inbound
+  `x-request-id` is never adopted, stored, or forwarded
+  upstream, and the id is never part of the prompt-cache
+  key. The same value is stored on the usage row
+  (schema v7: nullable `usage.request_id` plus a partial
+  index, additive migration; pre-v7 rows read `null`),
+  including cache-hit, routed-error, and 499 disconnect
+  rows; `count_tokens` is header-only and books no row.
+  Lookup: `request_id` on every `GET /api/usage/recent`
+  row, an exact-match `?request_id=` filter there
+  (malformed or duplicate parameters are loud `400`s; a
+  well-formed unknown id is an empty list), a `request_id`
+  column appended to the usage export (CSV/JSONL), and
+  the dashboard Recent Request Log shows the id with a
+  copy affordance (English/Persian).
+
 - **Wave 60 audit fixes** (batch A). The finish lock now
   holds through every egress and the cache: Anthropic and
   Responses converters (JSON and stream) honor the

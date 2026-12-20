@@ -359,6 +359,38 @@ pub struct UsageRecord {
     pub transcription_millis: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_units_micro: Option<u64>,
+    /// Server-generated request correlation id
+    /// (`vr_` + 32 lowercase hex chars, wave 60 batch B):
+    /// the same value the client saw on the response's
+    /// `x-vibe-request-id` / `x-request-id` headers, so a
+    /// header can be matched to exactly this row. `None`
+    /// for rows written before schema v7 and for rows
+    /// whose stored value is not a well-formed id (never
+    /// echoed back as if it were one). Additive: old
+    /// payloads read `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// True when `value` is a well-formed server request id:
+/// `vr_` followed by exactly 32 lowercase hex characters.
+/// The one format definition shared by generation (server),
+/// storage-boundary validation, and the exact-match lookup
+/// filter — a value that fails this is never stored or
+/// echoed as a request id.
+pub fn is_valid_request_id(value: &str) -> bool {
+    value.len() == 35
+        && value.starts_with("vr_")
+        && value[3..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The request id as stored: itself when well-formed,
+/// `None` otherwise — a corrupt or foreign value stores
+/// NULL rather than minting an unbounded lookup key.
+pub fn capped_request_id(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|v| is_valid_request_id(v))
 }
 
 /// One stated/known unit-billing quantity on a side-operation
@@ -498,6 +530,7 @@ impl Default for UsageRecord {
             speech_input_chars: None,
             transcription_millis: None,
             search_units_micro: None,
+            request_id: None,
         }
     }
 }

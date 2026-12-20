@@ -535,6 +535,7 @@ const I18N_EN = {
   duplicates_counted_once: " · duplicate registrations counted once: {names}",
   could_not_free_tiers: "Could not load free tiers (unavailable): {msg}",
   copy: "Copy",
+  copy_request_id: "Copy request ID",
   copied: "✓ Copied",
   copy_failed_manual: "Copy failed — select manually",
   no_snippets: "No snippets returned by the server.",
@@ -1002,6 +1003,7 @@ const I18N_FA = {
   duplicates_counted_once: " · ثبت‌های تکراری یک بار حساب شده‌اند: {names}",
   could_not_free_tiers: "سهمیه‌های رایگان بارگذاری نشدند (در دسترس نیست): {msg}",
   copy: "کپی",
+  copy_request_id: "کپی شناسه درخواست",
   copied: "✓ کپی شد",
   copy_failed_manual: "کپی نشد — دستی انتخاب کنید",
   no_snippets: "سرور قطعه‌کدی برنگرداند.",
@@ -3275,6 +3277,29 @@ async function loadUsage() {
           meta.appendChild(toggle);
         }
         if (meta.childNodes.length > 0) servedCell.appendChild(meta);
+      }
+      // Correlation id (wave 60 batch B): the same value
+      // the client saw on x-vibe-request-id, with a copy
+      // affordance for quoting it back in a lookup.
+      // Pre-v7 rows carry null and show nothing.
+      if (r.request_id) {
+        const idLine = el("div", "request-id-line");
+        const idText = el("span", "mono muted font-xs", r.request_id);
+        idText.dir = "ltr";
+        idLine.appendChild(idText);
+        const copyBtn = el("button", "route-toggle", t("copy_request_id"));
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(r.request_id);
+            copyBtn.textContent = t("copied");
+          } catch {
+            copyBtn.textContent = t("copy_failed_manual");
+          }
+          setTimeout(() => { copyBtn.textContent = t("copy_request_id"); }, 2500);
+        });
+        idLine.appendChild(copyBtn);
+        servedCell.appendChild(idLine);
       }
       tr.appendChild(servedCell);
       const statusCell = td("", badge(r.status, r.status < 300 ? "ok" : "err"));

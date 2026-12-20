@@ -164,11 +164,15 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
     x-vibe-data-policy, x-vibe-max-price";
 
 /// Response headers browser JS may read cross-origin: the
+/// request correlation id (both spellings, wave 60 batch
+/// B — a browser client must be able to read the id it
+/// would quote back for lookup), the
 /// router's own transparency headers (long names, the short
 /// `x-vr-` aliases, and the guardrails trio) plus
 /// `Retry-After` (wave 37 audit: the aliases and guardrails
 /// headers were set but unreadable cross-origin).
-const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-router-provider, \
+const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-request-id, \
+    x-request-id, x-vibe-router-provider, \
     x-vibe-router-served-model, x-vibe-router-failovers, \
     x-vibe-router-latency-ms, x-vibe-router-cache, \
     x-vibe-router-cost-micros, x-vibe-router-affinity, \

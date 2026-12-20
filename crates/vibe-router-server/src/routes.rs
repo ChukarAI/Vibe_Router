@@ -571,6 +571,37 @@ impl FromRequestParts<Arc<AppState>> for AnthropicPermit {
     }
 }
 
+/// The server-minted correlation id for this inference
+/// request (wave 60 batch B), read from the extension the
+/// request-id middleware inserted at ingress — before
+/// auth, permits, and body parsing, so the id the handler
+/// threads into the usage row is the id on the response
+/// headers whatever the outcome. The fallback mint covers
+/// direct handler calls outside the production layer
+/// stack (tests); in production the middleware always ran
+/// first. An inbound `x-request-id` is never read here:
+/// the middleware stripped it, and this extractor only
+/// ever sees the server's own value.
+pub struct InferenceRequestId(pub String);
+
+#[async_trait]
+impl<S> FromRequestParts<S> for InferenceRequestId
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(InferenceRequestId(
+            parts
+                .extensions
+                .get::<crate::request_id::RequestId>()
+                .map(|id| id.0.clone())
+                .unwrap_or_else(crate::request_id::generate),
+        ))
+    }
+}
+
 /// Unix seconds, for synthesizing the `created` field OpenAI clients expect
 /// on chat completions, chunks, and model-list entries when the upstream
 /// omitted it. Never overwrites an upstream-provided value.
@@ -1847,6 +1878,7 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -2090,6 +2122,7 @@ pub async fn chat_completions(
                 role.clone(),
                 started.elapsed(),
                 hit_combo,
+                &request_id,
             );
             // Cached bodies are stored serialized with no router
             // cost (the put precedes recording/injection on a
@@ -2145,6 +2178,7 @@ pub async fn chat_completions(
                 role.clone(),
                 started.elapsed(),
                 hit_combo,
+                &request_id,
             );
             // Recorded frames are pre-injection; the replay
             // states the hit's true 0 in the terminal usage
@@ -2206,6 +2240,7 @@ pub async fn chat_completions(
         started,
         streamed: streaming,
         operation: "chat",
+        request_id: request_id.clone(),
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -2230,6 +2265,7 @@ pub async fn chat_completions(
                         started,
                         streamed: true,
                         operation: "chat",
+                        request_id: request_id.clone(),
                     },
                 )
                 .await
@@ -2242,6 +2278,7 @@ pub async fn chat_completions(
                             started,
                             streamed: true,
                             operation: "chat",
+                            request_id: request_id.clone(),
                         });
                         explain = filled;
                         routed
@@ -2260,6 +2297,7 @@ pub async fn chat_completions(
                             rtk_stats.saved_bytes,
                             guardrails_stats,
                             hold_usage_chunk,
+                            request_id,
                         )
                     }
                 }
@@ -2370,6 +2408,7 @@ pub async fn chat_completions(
                     started,
                     routed.fell_back_past as u32,
                     role,
+                    &request_id,
                 );
                 rec.route_explanation = explanation_json(&explain);
                 let cost = state.record_usage(rec).await;
@@ -2447,6 +2486,7 @@ pub async fn chat_completions(
                         role_clone.clone(),
                         explanation.clone(),
                         started,
+                        request_id.clone(),
                     )
                 }),
             };
@@ -2514,6 +2554,7 @@ pub async fn chat_completions(
                         started2,
                         failovers,
                         role_clone,
+                        &request_id,
                     );
                     if outcome.client_disconnected && !outcome.completed {
                         rec.error_code = Some("client_disconnected".to_string());
@@ -2557,6 +2598,7 @@ pub async fn chat_completions(
                 started,
                 route_failovers,
                 role,
+                &request_id,
             );
             // Tag the row with the router error code so measured
             // aggregates can exclude non-upstream evidence
@@ -2586,6 +2628,7 @@ pub async fn anthropic_messages(
     State(state): State<Arc<AppState>>,
     auth: AnthropicAuth,
     AnthropicPermit(permit): AnthropicPermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
@@ -2891,6 +2934,7 @@ pub async fn anthropic_messages(
                 role.clone(),
                 started.elapsed(),
                 hit_combo,
+                &request_id,
             );
             // Cached bodies are stored serialized; parse for translation.
             // Wave 60 audit: reapply the entry's finish-lock
@@ -2934,6 +2978,7 @@ pub async fn anthropic_messages(
         started,
         streamed: streaming,
         operation: "chat",
+        request_id: request_id.clone(),
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -2954,6 +2999,7 @@ pub async fn anthropic_messages(
                         started,
                         streamed: true,
                         operation: "chat",
+                        request_id: request_id.clone(),
                     },
                 )
                 .await
@@ -2966,6 +3012,7 @@ pub async fn anthropic_messages(
                             started,
                             streamed: true,
                             operation: "chat",
+                            request_id: request_id.clone(),
                         });
                         explain = filled;
                         routed
@@ -2982,6 +3029,7 @@ pub async fn anthropic_messages(
                             caveman,
                             rtk_stats.saved_bytes,
                             guardrails_stats,
+                            request_id,
                         )
                     }
                 }
@@ -3074,6 +3122,7 @@ pub async fn anthropic_messages(
                         started,
                         routed.fell_back_past as u32,
                         role,
+                        &request_id,
                     );
                     rec.route_explanation = explanation_json(&explain);
                     let cost = state.record_usage(rec).await;
@@ -3154,6 +3203,7 @@ pub async fn anthropic_messages(
                         role_clone.clone(),
                         explanation.clone(),
                         started,
+                        request_id.clone(),
                     );
                     tokio::spawn(async move {
                         // Hold the concurrency slot until the
@@ -3182,6 +3232,7 @@ pub async fn anthropic_messages(
                                 started2,
                                 failovers,
                                 role_clone,
+                                &request_id,
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -3250,6 +3301,7 @@ pub async fn anthropic_messages(
                 started,
                 route_failovers,
                 role,
+                &request_id,
             );
             rec.error_code = Some(err.code().to_string());
             rec.route_explanation = explanation_json(&explain);
@@ -3460,6 +3512,7 @@ pub async fn responses(
     State(state): State<Arc<AppState>>,
     auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     OpenAiJson(mut body): OpenAiJson,
 ) -> Response {
@@ -3686,6 +3739,7 @@ pub async fn responses(
                 role.clone(),
                 started.elapsed(),
                 hit_combo,
+                &request_id,
             );
             // Cached bodies are stored serialized; parse for translation.
             // Wave 60 audit: reapply the entry's finish-lock
@@ -3726,6 +3780,7 @@ pub async fn responses(
         started,
         streamed: streaming,
         operation: "chat",
+        request_id: request_id.clone(),
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -3746,6 +3801,7 @@ pub async fn responses(
                         started,
                         streamed: true,
                         operation: "chat",
+                        request_id: request_id.clone(),
                     },
                 )
                 .await
@@ -3758,6 +3814,7 @@ pub async fn responses(
                             started,
                             streamed: true,
                             operation: "chat",
+                            request_id: request_id.clone(),
                         });
                         explain = filled;
                         routed
@@ -3774,6 +3831,7 @@ pub async fn responses(
                             caveman,
                             rtk_stats.saved_bytes,
                             guardrails_stats,
+                            request_id,
                         )
                     }
                 }
@@ -3861,6 +3919,7 @@ pub async fn responses(
                         started,
                         routed.fell_back_past as u32,
                         role,
+                        &request_id,
                     );
                     rec.route_explanation = explanation_json(&explain);
                     let cost = state.record_usage(rec).await;
@@ -3913,6 +3972,7 @@ pub async fn responses(
                         role_clone.clone(),
                         explanation.clone(),
                         started,
+                        request_id.clone(),
                     );
                     tokio::spawn(async move {
                         // Hold the concurrency slot until the
@@ -3940,6 +4000,7 @@ pub async fn responses(
                                 started2,
                                 failovers,
                                 role_clone,
+                                &request_id,
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -4003,6 +4064,7 @@ pub async fn responses(
                 started,
                 route_failovers,
                 role,
+                &request_id,
             );
             rec.error_code = Some(err.code().to_string());
             rec.route_explanation = explanation_json(&explain);
@@ -4281,6 +4343,7 @@ async fn side_route(
     mut multipart: Option<Vec<MultipartPart>>,
     guardrails: Option<vibe_router_config::GuardrailsConfig>,
     model_list: Option<vibe_router_core::ModelList>,
+    request_id: String,
 ) -> Response {
     // Held until the response is built, exactly like chat.
     let _permit = permit;
@@ -4396,6 +4459,7 @@ async fn side_route(
         started,
         streamed: false,
         operation: operation.name(),
+        request_id: request_id.clone(),
     });
     state.refresh_budget().await;
     let mut explain = None;
@@ -4431,6 +4495,7 @@ async fn side_route(
                 started,
                 routed.fell_back_past as u32,
                 role,
+                &request_id,
             );
             rec.route_explanation = explanation_json(&explain);
             rec.operation = operation.name().to_string();
@@ -4512,6 +4577,7 @@ async fn side_route(
                 started,
                 route_failovers,
                 role,
+                &request_id,
             );
             rec.error_code = Some(err.code().to_string());
             rec.route_explanation = explanation_json(&explain);
@@ -4539,6 +4605,7 @@ async fn side_json(
     headers: axum::http::HeaderMap,
     body: Value,
     operation: UpstreamOperation,
+    request_id: String,
 ) -> Response {
     // An invalid guardrails header is a 400 on side surfaces
     // exactly as on chat (resolved before shape checks so the
@@ -4573,6 +4640,7 @@ async fn side_json(
         None,
         guardrails,
         model_list,
+        request_id,
     )
     .await
 }
@@ -4581,46 +4649,83 @@ pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
-    side_json(state, permit, headers, body, UpstreamOperation::Embeddings).await
+    side_json(
+        state,
+        permit,
+        headers,
+        body,
+        UpstreamOperation::Embeddings,
+        request_id,
+    )
+    .await
 }
 
 pub async fn rerank(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
-    side_json(state, permit, headers, body, UpstreamOperation::Rerank).await
+    side_json(
+        state,
+        permit,
+        headers,
+        body,
+        UpstreamOperation::Rerank,
+        request_id,
+    )
+    .await
 }
 
 pub async fn moderations(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
-    side_json(state, permit, headers, body, UpstreamOperation::Moderations).await
+    side_json(
+        state,
+        permit,
+        headers,
+        body,
+        UpstreamOperation::Moderations,
+        request_id,
+    )
+    .await
 }
 
 pub async fn audio_speech(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
-    side_json(state, permit, headers, body, UpstreamOperation::AudioSpeech).await
+    side_json(
+        state,
+        permit,
+        headers,
+        body,
+        UpstreamOperation::AudioSpeech,
+        request_id,
+    )
+    .await
 }
 
 pub async fn images_generations(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -4630,6 +4735,7 @@ pub async fn images_generations(
         headers,
         body,
         UpstreamOperation::ImagesGenerations,
+        request_id,
     )
     .await
 }
@@ -4653,6 +4759,7 @@ async fn side_multipart(
     headers: axum::http::HeaderMap,
     req: Request,
     operation: UpstreamOperation,
+    request_id: String,
 ) -> Response {
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
@@ -4764,6 +4871,7 @@ async fn side_multipart(
         Some(parts),
         guardrails,
         None,
+        request_id,
     )
     .await
 }
@@ -5004,6 +5112,7 @@ pub async fn audio_transcriptions(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
@@ -5013,6 +5122,7 @@ pub async fn audio_transcriptions(
         headers,
         req,
         UpstreamOperation::AudioTranscriptions,
+        request_id,
     )
     .await
 }
@@ -5021,6 +5131,7 @@ pub async fn audio_translations(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
@@ -5030,6 +5141,7 @@ pub async fn audio_translations(
         headers,
         req,
         UpstreamOperation::AudioTranslations,
+        request_id,
     )
     .await
 }
@@ -5038,10 +5150,19 @@ pub async fn images_edits(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
+    InferenceRequestId(request_id): InferenceRequestId,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
-    side_multipart(state, permit, headers, req, UpstreamOperation::ImagesEdits).await
+    side_multipart(
+        state,
+        permit,
+        headers,
+        req,
+        UpstreamOperation::ImagesEdits,
+        request_id,
+    )
+    .await
 }
 
 /// The `boundary` parameter of a `multipart/form-data`
@@ -5606,6 +5727,11 @@ struct DisconnectBooking {
     /// operation's name) — a side disconnect must not book
     /// as chat traffic.
     operation: &'static str,
+    /// The request's correlation id: the 499 row carries
+    /// the same id the response headers carried (or would
+    /// have, on a pre-headers disconnect), so the client
+    /// can still find its row.
+    request_id: String,
 }
 
 impl DisconnectBooking {
@@ -5632,6 +5758,7 @@ impl DisconnectBooking {
                 self.started,
                 self.streamed,
                 self.operation,
+                &self.request_id,
             );
         }
     }
@@ -5840,6 +5967,7 @@ fn record_committed_disconnect(
     started: Instant,
     streamed: bool,
     operation: &str,
+    request_id: &str,
 ) {
     let mut rec = record_for(
         requested_model,
@@ -5851,6 +5979,7 @@ fn record_committed_disconnect(
         started,
         0,
         role,
+        request_id,
     );
     rec.error_code = Some("client_disconnected".to_string());
     rec.operation = operation.to_string();
@@ -5868,6 +5997,7 @@ async fn record_committed_error(
     started: Instant,
     err: &RouterError,
     explain: &Option<vibe_router_routing::RouteExplanation>,
+    request_id: &str,
 ) {
     let mut rec = record_for(
         requested_model,
@@ -5879,6 +6009,7 @@ async fn record_committed_error(
         started,
         explanation_failovers(explain),
         role,
+        request_id,
     );
     rec.route_explanation = explanation_json(explain);
     rec.error_code = Some(err.code().to_string());
@@ -5905,6 +6036,7 @@ fn openai_committed_stream(
     rtk_saved_bytes: usize,
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
     hold_usage_chunk: bool,
+    request_id: String,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -5913,7 +6045,15 @@ fn openai_committed_stream(
         let _permit = permit;
         let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started, true, "chat");
+                record_committed_disconnect(
+                    &state,
+                    &requested_model,
+                    role,
+                    started,
+                    true,
+                    "chat",
+                    &request_id,
+                );
                 return;
             }
             CommittedWait::Routed(boxed) => *boxed,
@@ -5922,8 +6062,16 @@ fn openai_committed_stream(
             Err(err) => {
                 let frame = format!("data: {}\n\n", err.to_json());
                 let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE).await;
-                record_committed_error(&state, &requested_model, role, started, &err, &explain)
-                    .await;
+                record_committed_error(
+                    &state,
+                    &requested_model,
+                    role,
+                    started,
+                    &err,
+                    &explain,
+                    &request_id,
+                )
+                .await;
             }
             Ok(routed) => {
                 let candidate = routed.candidate;
@@ -5960,6 +6108,7 @@ fn openai_committed_stream(
                                     role.clone(),
                                     explanation_json(&explain),
                                     started,
+                                    request_id.clone(),
                                 )
                             }),
                         };
@@ -5997,6 +6146,7 @@ fn openai_committed_stream(
                                 started,
                                 failovers,
                                 role,
+                                &request_id,
                             );
                             if outcome.client_disconnected && !outcome.completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -6044,6 +6194,7 @@ fn openai_committed_stream(
                             started,
                             failovers,
                             role,
+                            &request_id,
                         );
                         rec.route_explanation = explanation_json(&explain);
                         let cost = state.record_usage(rec).await;
@@ -6080,6 +6231,7 @@ fn openai_committed_stream(
                             started,
                             &err,
                             &explain,
+                            &request_id,
                         )
                         .await;
                     }
@@ -6098,6 +6250,7 @@ fn openai_committed_stream(
                             started,
                             &err,
                             &explain,
+                            &request_id,
                         )
                         .await;
                     }
@@ -6130,6 +6283,7 @@ fn anthropic_committed_stream(
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
+    request_id: String,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -6138,7 +6292,15 @@ fn anthropic_committed_stream(
         let _permit = permit;
         let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started, true, "chat");
+                record_committed_disconnect(
+                    &state,
+                    &requested_model,
+                    role,
+                    started,
+                    true,
+                    "chat",
+                    &request_id,
+                );
                 return;
             }
             CommittedWait::Routed(boxed) => *boxed,
@@ -6158,8 +6320,16 @@ fn anthropic_committed_stream(
                         break;
                     }
                 }
-                record_committed_error(&state, &requested_model, role, started, &err, &explain)
-                    .await;
+                record_committed_error(
+                    &state,
+                    &requested_model,
+                    role,
+                    started,
+                    &err,
+                    &explain,
+                    &request_id,
+                )
+                .await;
             }
             Ok(routed) => {
                 let candidate = routed.candidate;
@@ -6180,6 +6350,7 @@ fn anthropic_committed_stream(
                             role.clone(),
                             explanation_json(&explain),
                             started,
+                            request_id.clone(),
                         );
                         let (completed, client_disconnected, final_usage, usage_recorded) =
                             anthropic_stream_task(
@@ -6204,6 +6375,7 @@ fn anthropic_committed_stream(
                                 started,
                                 failovers,
                                 role,
+                                &request_id,
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -6259,6 +6431,7 @@ fn anthropic_committed_stream(
                             started,
                             failovers,
                             role,
+                            &request_id,
                         );
                         rec.route_explanation = explanation_json(&explain);
                         let cost = state.record_usage(rec).await;
@@ -6305,6 +6478,7 @@ fn anthropic_committed_stream(
                             started,
                             &err,
                             &explain,
+                            &request_id,
                         )
                         .await;
                     }
@@ -6337,6 +6511,7 @@ fn responses_committed_stream(
     caveman: Option<vibe_router_config::CavemanLevel>,
     rtk_saved_bytes: usize,
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
+    request_id: String,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -6345,7 +6520,15 @@ fn responses_committed_stream(
         let _permit = permit;
         let (routed, explain) = match wait_committed(&mut task, &tx).await {
             CommittedWait::Disconnected => {
-                record_committed_disconnect(&state, &requested_model, role, started, true, "chat");
+                record_committed_disconnect(
+                    &state,
+                    &requested_model,
+                    role,
+                    started,
+                    true,
+                    "chat",
+                    &request_id,
+                );
                 return;
             }
             CommittedWait::Routed(boxed) => *boxed,
@@ -6365,8 +6548,16 @@ fn responses_committed_stream(
                         break;
                     }
                 }
-                record_committed_error(&state, &requested_model, role, started, &err, &explain)
-                    .await;
+                record_committed_error(
+                    &state,
+                    &requested_model,
+                    role,
+                    started,
+                    &err,
+                    &explain,
+                    &request_id,
+                )
+                .await;
             }
             Ok(routed) => {
                 let candidate = routed.candidate;
@@ -6387,6 +6578,7 @@ fn responses_committed_stream(
                             role.clone(),
                             explanation_json(&explain),
                             started,
+                            request_id.clone(),
                         );
                         let (completed, client_disconnected, final_usage, usage_recorded) =
                             responses_stream_task(
@@ -6410,6 +6602,7 @@ fn responses_committed_stream(
                                 started,
                                 failovers,
                                 role,
+                                &request_id,
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -6464,6 +6657,7 @@ fn responses_committed_stream(
                             started,
                             failovers,
                             role,
+                            &request_id,
                         );
                         rec.route_explanation = explanation_json(&explain);
                         let cost = state.record_usage(rec).await;
@@ -6511,6 +6705,7 @@ fn responses_committed_stream(
                             started,
                             &err,
                             &explain,
+                            &request_id,
                         )
                         .await;
                     }
@@ -6671,6 +6866,7 @@ fn cache_hit_combo(
 /// spawn): the response's cost header is hardcoded 0, so awaiting
 /// storage would only put store latency on the cache-hit path —
 /// the fastest path there is.
+#[allow(clippy::too_many_arguments)]
 fn record_cache_hit(
     state: &Arc<AppState>,
     requested: &str,
@@ -6679,6 +6875,7 @@ fn record_cache_hit(
     role: Option<String>,
     latency: std::time::Duration,
     combo: Option<CacheHitCombo>,
+    request_id: &str,
 ) {
     let usage = usage.unwrap_or_default();
     let route_explanation = combo.as_ref().map(|combo| {
@@ -6720,6 +6917,9 @@ fn record_cache_hit(
         latency,
         role,
         route_explanation,
+        // The hit's own id, not the miss's: each request
+        // correlates to its own row.
+        request_id: Some(request_id.to_string()),
         ..vibe_router_storage::UsageRecord::default()
     };
     state.record_usage_deferred(rec);
@@ -6750,6 +6950,7 @@ fn record_for(
     started: Instant,
     failovers: u32,
     role: Option<String>,
+    request_id: &str,
 ) -> vibe_router_storage::UsageRecord {
     // Cost is priced once by the storage owner against the persisted rate
     // table (see `AppState::record_usage`); the row starts unpriced here.
@@ -6779,6 +6980,9 @@ fn record_for(
         latency: started.elapsed(),
         failovers,
         role,
+        // The id minted at ingress for this request — the
+        // same value on the response headers.
+        request_id: Some(request_id.to_string()),
         ..vibe_router_storage::UsageRecord::default()
     }
 }
@@ -7750,6 +7954,7 @@ fn stream_cost_resolver(
     role: Option<String>,
     explanation: Option<String>,
     started: Instant,
+    request_id: String,
 ) -> sse::CostResolver {
     Box::new(move |info: sse::TerminalStreamInfo| {
         Box::pin(async move {
@@ -7763,6 +7968,7 @@ fn stream_cost_resolver(
                 started,
                 failovers,
                 role,
+                &request_id,
             );
             if info.client_disconnected && !info.completed {
                 rec.error_code = Some("client_disconnected".to_string());
@@ -10335,18 +10541,47 @@ fn route_explanation_value(stored: Option<&str>) -> Value {
     out
 }
 
-/// `GET /api/usage/recent?limit=N`
+/// `GET /api/usage/recent?limit=N&request_id=vr_…`
+///
+/// `request_id` (wave 60 batch B) is an exact-match filter
+/// on the server-minted correlation id — the header-to-row
+/// lookup. A malformed id is a loud 400 (it can never match
+/// a row, and answering an empty list would read as "no
+/// such request" for what is really a typo); a well-formed
+/// id with no row is an empty list. Duplicate parameters
+/// are loud too, like the export.
 pub async fn api_usage_recent(
     State(state): State<Arc<AppState>>,
-    EnvelopeQuery(params): EnvelopeQuery<std::collections::HashMap<String, String>>,
+    EnvelopeQuery(pairs): EnvelopeQuery<Vec<(String, String)>>,
 ) -> Response {
+    // Pairs, not a map: a duplicate parameter must be a
+    // loud 400, never last-one-wins silently.
+    let mut params: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (key, value) in pairs {
+        if params.insert(key.clone(), value).is_some() {
+            return bad_request(&format!("duplicate query parameter: `{key}`"));
+        }
+    }
     // Unknown params are a client error, not silently ignored:
     // `limt=5` used to return the default 50 rows as if asked.
-    if let Some(unknown) = params.keys().find(|k| k.as_str() != "limit") {
+    if let Some(unknown) = params
+        .keys()
+        .find(|k| !matches!(k.as_str(), "limit" | "request_id"))
+    {
         return bad_request(&format!(
-            "unknown query parameter: `{unknown}` (expected `limit`)"
+            "unknown query parameter: `{unknown}` (expected `limit`, `request_id`)"
         ));
     }
+    let request_id = match params.get("request_id") {
+        None => None,
+        Some(raw) if vibe_router_storage::is_valid_request_id(raw) => Some(raw.clone()),
+        Some(raw) => {
+            return bad_request(&format!(
+                "invalid `request_id` query parameter: `{raw}` \
+                 (expected `vr_` followed by 32 lowercase hex characters)"
+            ))
+        }
+    };
     // An unparsable limit is a client error, not a silent
     // default: `limit=abc` used to return 50 rows as if asked.
     let limit = match params.get("limit") {
@@ -10366,13 +10601,21 @@ pub async fn api_usage_recent(
     if let Err(e) = state.sqlite.flush().await {
         return persistence_error(&e.to_string());
     }
-    match state.store.recent(limit) {
+    let rows = match &request_id {
+        Some(id) => state.store.recent_by_request_id(id, limit),
+        None => state.store.recent(limit),
+    };
+    match rows {
         Ok(rows) => {
             let data: Vec<Value> = rows
                 .into_iter()
                 .map(|r| {
                     json!({
                         "id": r.id,
+                        // Correlation id minted at ingress (the
+                        // response headers' value), or null on
+                        // pre-v7 rows.
+                        "request_id": r.record.request_id,
                         "ts_ms": r.ts_ms,
                         "requested_model": r.record.requested_model,
                         "served_model": r.record.served_model,
@@ -10424,7 +10667,7 @@ pub async fn api_usage_recent(
 /// No prompt/response content exists in a usage row, so
 /// none can leak; the full route trail stays on
 /// `/api/usage/recent`.
-const USAGE_EXPORT_FIELDS: [&str; 27] = [
+const USAGE_EXPORT_FIELDS: [&str; 28] = [
     "id",
     "ts_ms",
     "requested_model",
@@ -10452,6 +10695,10 @@ const USAGE_EXPORT_FIELDS: [&str; 27] = [
     "speech_input_chars",
     "transcription_millis",
     "search_units_micro",
+    // Appended (wave 60 batch B) so existing column
+    // positions never move: the correlation id, empty/
+    // null on pre-v7 rows.
+    "request_id",
 ];
 
 /// One export row as a JSON object over
@@ -10487,6 +10734,7 @@ fn usage_export_row(row: &vibe_router_storage::StoredUsage) -> Value {
         "speech_input_chars": r.speech_input_chars,
         "transcription_millis": r.transcription_millis,
         "search_units_micro": r.search_units_micro,
+        "request_id": r.request_id,
     })
 }
 
@@ -12610,6 +12858,13 @@ fn outer_layers(app: Router<Arc<AppState>>, state: &Arc<AppState>) -> Router<Arc
         // fallback — answers a 500 envelope instead of dropping
         // the connection.
         .layer(middleware::from_fn(catch_panics))
+        // Request-id correlation (wave 60 batch B): mint at
+        // ingress for every inference path and stamp both id
+        // headers on whatever comes back. Outside catch_panics
+        // and the host guard so panic 500s and host rejections
+        // carry the id too; inside CORS so a preflight (not an
+        // inference request) mints nothing.
+        .layer(middleware::from_fn(crate::request_id::request_id_layer))
         // Opt-in exact-origin CORS for /v1/*, OUTSIDE both the
         // host guard (an allowlisted preflight, sent without
         // credentials, can answer; actual requests still pass
@@ -13350,6 +13605,9 @@ mod storage_error_tests {
         fn recent(&self, _l: u32) -> StorageResult<Vec<StoredUsage>> {
             store_err()
         }
+        fn recent_by_request_id(&self, _id: &str, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+            store_err()
+        }
         fn export_range(
             &self,
             _f: Option<i64>,
@@ -13575,6 +13833,7 @@ mod batch3_tests {
         // disconnect), so threading here threads everywhere; the
         // zero-usage paths book zero cache tokens.
         let usage = vibe_router_core::Usage::reported_with_cache(1_000, 50, 100, 800);
+        let request_id = "vr_0123456789abcdef0123456789abcdef";
         for (status, streamed) in [(200, false), (200, true), (502, true)] {
             let rec = record_for(
                 "paid/m",
@@ -13586,8 +13845,10 @@ mod batch3_tests {
                 Instant::now(),
                 0,
                 None,
+                request_id,
             );
             assert_eq!(rec.prompt_tokens, 1_000);
+            assert_eq!(rec.request_id.as_deref(), Some(request_id));
             assert_eq!(rec.cache_read_input_tokens, 800);
             assert_eq!(rec.cache_creation_input_tokens, 100);
         }
@@ -13603,6 +13864,7 @@ mod batch3_tests {
             Instant::now(),
             0,
             None,
+            request_id,
         );
         assert_eq!(rec.cache_read_input_tokens, 0);
         assert_eq!(rec.cache_creation_input_tokens, 0);
@@ -13638,14 +13900,9 @@ mod batch3_tests {
         assert_eq!(totals["cache_read_input_tokens"], 800, "{totals}");
         assert_eq!(totals["cache_creation_input_tokens"], 100, "{totals}");
 
-        let recent = body_json(
-            api_usage_recent(
-                State(state.clone()),
-                EnvelopeQuery(std::collections::HashMap::new()),
-            )
-            .await,
-        )
-        .await;
+        let recent =
+            body_json(api_usage_recent(State(state.clone()), EnvelopeQuery(Vec::new())).await)
+                .await;
         let rows = recent.as_array().expect("recent rows array");
         assert_eq!(rows.len(), 1, "{recent}");
         assert_eq!(rows[0]["cache_read_input_tokens"], 800, "{recent}");
@@ -14388,6 +14645,7 @@ mod early_commit_guard_tests {
             started: Instant::now(),
             streamed: false,
             operation: "chat",
+            request_id: "vr_0123456789abcdef0123456789abcdef".into(),
         }
     }
 
@@ -15154,16 +15412,10 @@ mod wave24_admin_tests {
     #[tokio::test]
     async fn usage_recent_rejects_unknown_params() {
         let state = state_from(EMPTY).await;
-        let params: std::collections::HashMap<String, String> =
-            [("limt".to_string(), "5".to_string())]
-                .into_iter()
-                .collect();
+        let params = vec![("limt".to_string(), "5".to_string())];
         let resp = api_usage_recent(State(state.clone()), EnvelopeQuery(params)).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let params: std::collections::HashMap<String, String> =
-            [("limit".to_string(), "5".to_string())]
-                .into_iter()
-                .collect();
+        let params = vec![("limit".to_string(), "5".to_string())];
         let resp = api_usage_recent(State(state), EnvelopeQuery(params)).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }

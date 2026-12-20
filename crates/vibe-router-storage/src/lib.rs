@@ -35,10 +35,10 @@ pub use sqlite::{
     UsagePruneReport, DEFAULT_USAGE_RETENTION_DAYS,
 };
 pub use types::{
-    capped_route_explanation, CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelRecord,
-    ModelUsageAggregate, PriceMicros, Provider, ProxyRecord, Rates, UnitQuantity,
-    UsageMetricsSummary, UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
-    MAX_ROUTE_EXPLANATION_BYTES,
+    capped_request_id, capped_route_explanation, is_valid_request_id, CatalogSnapshot, Combo,
+    CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros, Provider, ProxyRecord,
+    Rates, UnitQuantity, UsageMetricsSummary, UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES,
+    MAX_RATE_MICROS, MAX_ROUTE_EXPLANATION_BYTES,
 };
 
 use std::path::Path;
@@ -381,6 +381,16 @@ pub trait UsageStore: Send + Sync {
     /// or read — never lose it silently.
     fn append(&self, record: UsageRecord);
     fn recent(&self, limit: u32) -> StorageResult<Vec<StoredUsage>>;
+    /// Newest-first rows whose stored request id equals
+    /// `request_id` exactly (wave 60 batch B), at most
+    /// `limit` — the header-to-row lookup behind
+    /// `GET /api/usage/recent?request_id=`. The caller
+    /// validates the id's format first; a well-formed id
+    /// with no row is an empty result, never an error.
+    /// Rows written before schema v7 carry no id and
+    /// never match.
+    fn recent_by_request_id(&self, request_id: &str, limit: u32)
+        -> StorageResult<Vec<StoredUsage>>;
     /// Chronological (oldest first) rows whose `ts_ms`
     /// lies in the inclusive `[from_ms, to_ms]` range
     /// (either bound open when `None`), at most `limit`

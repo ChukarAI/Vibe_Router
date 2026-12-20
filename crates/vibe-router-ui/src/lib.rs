@@ -185,6 +185,10 @@ mod tests {
             "open-auth-badge",
             "admin_auth_required === false",
             "statusData.version",
+            // Wave 60 batch B: the Recent log shows each
+            // row's correlation id with a copy affordance.
+            "r.request_id",
+            "copy_request_id",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }

@@ -64,6 +64,10 @@ impl UsageStore for MemoryStore {
         if crate::types::capped_route_explanation(&record.route_explanation).is_none() {
             record.route_explanation = None;
         }
+        // Same request-id validation as the SQLite boundary.
+        if crate::types::capped_request_id(&record.request_id).is_none() {
+            record.request_id = None;
+        }
         let row = self.next_row(record);
         let mut g = self.rows.lock();
         g.push_front(row);
@@ -83,6 +87,21 @@ impl UsageStore for MemoryStore {
             .rows
             .lock()
             .iter()
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    fn recent_by_request_id(
+        &self,
+        request_id: &str,
+        limit: u32,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        Ok(self
+            .rows
+            .lock()
+            .iter()
+            .filter(|row| row.record.request_id.as_deref() == Some(request_id))
             .take(limit as usize)
             .cloned()
             .collect())
@@ -277,6 +296,29 @@ mod tests {
             .export_range(Some(mid + 60_000), None, 10)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn recent_by_request_id_is_exact_and_validates_at_boundary() {
+        let s = MemoryStore::default();
+        let mut a = record("a");
+        a.request_id = Some("vr_0123456789abcdef0123456789abcdef".into());
+        s.append(a);
+        s.append(record("b")); // no id: never matches
+        let mut bad = record("c");
+        bad.request_id = Some("client-minted".into());
+        s.append(bad);
+        let found = s
+            .recent_by_request_id("vr_0123456789abcdef0123456789abcdef", 10)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].record.requested_model, "a");
+        assert!(s
+            .recent_by_request_id("vr_0123456789abcdef", 10)
+            .unwrap()
+            .is_empty());
+        // Malformed id refused at the boundary, like SQLite.
+        assert_eq!(s.recent(1).unwrap()[0].record.request_id, None);
     }
 
     #[test]

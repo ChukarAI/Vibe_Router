@@ -177,7 +177,8 @@ CREATE TABLE IF NOT EXISTS usage (
     images_returned    INTEGER,
     speech_input_chars INTEGER,
     transcription_millis INTEGER,
-    search_units_micro INTEGER
+    search_units_micro INTEGER,
+    request_id         TEXT
 );
 CREATE TABLE IF NOT EXISTS usage_rollup (
     day                INTEGER NOT NULL,
@@ -240,6 +241,9 @@ CREATE TABLE IF NOT EXISTS catalog_snapshot (
 /// migration problem is named by the migration instead of surfacing
 /// as a bare index error.
 ///
+/// The partial `request_id` index (schema v7) serves exactly
+/// one query — the exact-match header-to-row lookup — and
+/// stays small because pre-v7 rows (NULL) never enter it.
 /// One index serves every raw-window query: `ts` for the budget
 /// spend, trailing-window aggregates, and retention prune, with
 /// `cost_micros` riding along so the spend sum is a covering-index
@@ -249,6 +253,8 @@ CREATE TABLE IF NOT EXISTS catalog_snapshot (
 /// version 2 drops them.
 const SCHEMA_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
+CREATE INDEX IF NOT EXISTS idx_usage_request_id ON usage (request_id)
+    WHERE request_id IS NOT NULL;
 "#;
 
 /// Schema version stamped into `PRAGMA user_version` once the
@@ -279,6 +285,10 @@ CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 /// columns on `usage` (`images_returned`, `speech_input_chars`,
 /// `transcription_millis`, `search_units_micro`; NULL = absent/
 /// unknown, never zero), all additive via the migration below.
+/// Version 7 adds the nullable `usage.request_id` column
+/// (additive, usage table only) plus its partial index:
+/// pre-existing rows read as NULL, which is exactly what
+/// they recorded — no correlation id was minted for them.
 /// Bump when
 /// a future migration
 /// must run once. (The
@@ -287,7 +297,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 /// not bump the version: an older build opening a newer file
 /// ignores the extra table, and this build creates it on any
 /// database it opens.)
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Default raw-usage retention: rows older than this are folded
 /// into the rollup by the writer thread.
@@ -2808,11 +2818,37 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro
+                        transcription_millis, search_units_micro, request_id
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
         let rows = stmt.query_map([limit], row_to_stored).map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
+    fn recent_by_request_id(
+        &self,
+        request_id: &str,
+        limit: u32,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        self.check_writer_alive().map_err(StorageError::from)?;
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, ts, requested_model, served_model, provider, combo,
+                        status, streamed, prompt_tokens, completion_tokens,
+                        usage_estimated, latency_ms, failovers, cost_micros, role, cached,
+                        error_code, unpriced, cache_read_input_tokens,
+                        cache_creation_input_tokens, route_explanation, operation,
+                        images_returned, speech_input_chars,
+                        transcription_millis, search_units_micro, request_id
+                 FROM usage WHERE request_id = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params![request_id, limit], row_to_stored)
+            .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
@@ -2838,7 +2874,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro
+                        transcription_millis, search_units_micro, request_id
                  FROM usage
                  WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts <= ?2)
                  ORDER BY id ASC LIMIT ?3",
@@ -4484,6 +4520,9 @@ const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
             ("speech_input_chars", "INTEGER", "INTEGER"),
             ("transcription_millis", "INTEGER", "INTEGER"),
             ("search_units_micro", "INTEGER", "INTEGER"),
+            // Request correlation id (wave 60 batch B):
+            // nullable, NULL = pre-v7 row / no id recorded.
+            ("request_id", "TEXT", "TEXT"),
         ],
     ),
     (
@@ -4843,8 +4882,8 @@ fn write_usage(
                             cache_read_input_tokens, cache_creation_input_tokens,
                             route_explanation, operation,
                             images_returned, speech_input_chars,
-                            transcription_millis, search_units_micro)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+                            transcription_millis, search_units_micro, request_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -4881,6 +4920,9 @@ fn write_usage(
             record.speech_input_chars.map(i64::from),
             record.transcription_millis.map(saturating_i64),
             record.search_units_micro.map(saturating_i64),
+            // Only a well-formed server id is stored; anything
+            // else is NULL, never an unbounded lookup key.
+            crate::types::capped_request_id(&record.request_id),
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -4953,6 +4995,13 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
             .ok()
             .flatten()
             .and_then(|v| u64::try_from(v).ok()),
+        // NULL (pre-v7 rows) and a corrupt/foreign stored
+        // value both read as no correlation id.
+        request_id: r
+            .get::<_, Option<String>>(26)
+            .ok()
+            .flatten()
+            .filter(|v| crate::types::is_valid_request_id(v)),
     };
     Ok(StoredUsage {
         id: r.get(0)?,
@@ -6094,6 +6143,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v6_database_migrates_request_id_additively() {
+        // Wave 60 batch B: schema v7 adds nullable
+        // `usage.request_id` + its partial index. A v6 file
+        // (column and index dropped back off a current
+        // database, version restamped 6, one old row) opens,
+        // migrates, and the old row reads NULL — no id was
+        // minted for it — while a new row's id round-trips
+        // and the exact-match lookup finds only it.
+        let (path, dir) = temp_db("v6-to-v7");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.flush().await.unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_usage_request_id;
+                 ALTER TABLE usage DROP COLUMN request_id;
+                 INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros)
+                 VALUES (1700000001, 'paid/m', 'paid/m', 'paid', 200, 0, 10, 5, 0, 42, 0, 500);
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).await.unwrap();
+        let version: i64 = store
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+        assert_eq!(version, SCHEMA_VERSION);
+        let index: i64 = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_usage_request_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "partial request_id index created");
+        let old = &store.recent(1).unwrap()[0].record;
+        assert_eq!(old.request_id, None, "pre-v7 row reads null");
+        assert!(
+            store
+                .recent_by_request_id("vr_0123456789abcdef0123456789abcdef", 10)
+                .unwrap()
+                .is_empty(),
+            "old rows never match a lookup"
+        );
+        let mut rec = priced_record("paid", "paid/m");
+        rec.request_id = Some("vr_0123456789abcdef0123456789abcdef".into());
+        store.record_usage(&rec).await.unwrap();
+        store.flush().await.unwrap();
+        let found = store
+            .recent_by_request_id("vr_0123456789abcdef0123456789abcdef", 10)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].record.request_id.as_deref(),
+            Some("vr_0123456789abcdef0123456789abcdef")
+        );
+        // Exact match only: a prefix or a different id finds
+        // nothing, and a malformed stored value is refused at
+        // the boundary (stored NULL, reads None).
+        assert!(store
+            .recent_by_request_id("vr_0123456789abcdef", 10)
+            .unwrap()
+            .is_empty());
+        let mut bad = priced_record("paid", "paid/m");
+        bad.request_id = Some("client-minted".into());
+        store.record_usage(&bad).await.unwrap();
+        store.flush().await.unwrap();
+        assert_eq!(store.recent(1).unwrap()[0].record.request_id, None);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn rollup_fold_preserves_cache_token_totals() {
         // Cache sums fold into the rollup with the other token
         // sums: totals/metrics/breakdown are identical before and
@@ -7170,7 +7302,16 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(indexes, vec!["idx_usage_ts_cost".to_string()]);
+        // The covering ts/cost index plus the partial
+        // request_id lookup index (schema v7); the old
+        // per-dimension indexes stay dropped.
+        assert_eq!(
+            indexes,
+            vec![
+                "idx_usage_request_id".to_string(),
+                "idx_usage_ts_cost".to_string()
+            ]
+        );
         drop(stmt);
         let rollup_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM usage_rollup", [], |r| r.get(0))
@@ -9242,8 +9383,8 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
-        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(version, 7);
+        assert_eq!(SCHEMA_VERSION, 7);
         let rows = store.recent(10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].record.operation, "chat", "pre-v5 row reads chat");
@@ -9252,6 +9393,7 @@ mod tests {
             "pre-v6 quantity absent"
         );
         assert_eq!(rows[0].record.search_units_micro, None);
+        assert_eq!(rows[0].record.request_id, None, "pre-v7 id absent");
         let rates = store.get_rates().await.unwrap();
         assert_eq!(
             rates["paid/m"].image_micros, None,

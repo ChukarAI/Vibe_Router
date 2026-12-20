@@ -3257,6 +3257,14 @@ mod tests {
             {
                 Err(StorageError::Backend("down".into()))
             }
+            fn recent_by_request_id(
+                &self,
+                _id: &str,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Err(StorageError::Backend("down".into()))
+            }
             fn export_range(
                 &self,
                 _f: Option<i64>,

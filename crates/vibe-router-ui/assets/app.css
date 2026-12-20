@@ -955,6 +955,17 @@ input, select { unicode-bidi: plaintext; }
 }
 .route-toggle:hover { border-color: var(--accent); color: var(--accent); }
 .route-meta .badge { white-space: nowrap; }
+/* Request correlation id under the served-by cell: wraps
+   anywhere so the 35-char id cannot widen the 390px
+   phone layout; the copy button reuses .route-toggle. */
+.request-id-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
 .route-trail-cell { white-space: normal; overflow-wrap: anywhere; }
 .route-trail-cell > * { max-width: calc(100vw - 88px); }
 .route-trail {
