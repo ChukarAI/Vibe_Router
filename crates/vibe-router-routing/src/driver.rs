@@ -1166,6 +1166,7 @@ where
             model_list,
             None,
             None,
+            0,
         )
         .await
     }
@@ -1175,6 +1176,11 @@ where
     /// forward carries the same outbound `traceparent` /
     /// `tracestate` a generating request would. Still books
     /// nothing — the trace id is propagated, not recorded.
+    /// `retry_ordinal` is the judge-retry rotation (wave
+    /// 78 batch B): applied to the fully ordered eligible
+    /// chain exactly as the generating walk rotates it, so
+    /// the count head is the candidate a generating retry
+    /// call would try first.
     #[allow(clippy::too_many_arguments)]
     pub async fn count_tokens_traced(
         &self,
@@ -1186,6 +1192,7 @@ where
         model_list: Option<vibe_router_core::ModelList>,
         trace: Option<TraceContext>,
         deadline: Option<ClientDeadline>,
+        retry_ordinal: usize,
     ) -> RouterResult<CountTokensOutcome> {
         let requested = body
             .get("model")
@@ -1490,6 +1497,13 @@ where
             }
             ordered.extend(order_segment(segment));
             eligible = ordered;
+        }
+        // Judge-retry rotation, as in the generating walk:
+        // rotate the ordered chain by the ordinal
+        // (wrapping) before the head is picked.
+        if retry_ordinal > 0 && eligible.len() > 1 {
+            let shift = retry_ordinal % eligible.len();
+            eligible.rotate_left(shift);
         }
         let Some(selected) = eligible.into_iter().next() else {
             // No eligible candidate: estimate locally without

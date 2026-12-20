@@ -230,6 +230,12 @@ enum StrictJsonError {
     /// `{"provider":{"only":["a"]},"provider":{}}` erased the
     /// restriction it stated (wave 77 batch C).
     DuplicateKey(String),
+    /// Duplicate `Content-Type` header lines: first-wins
+    /// silently served the first stated type while a
+    /// second line stated another (wave 78 batch B; the
+    /// wave-77 duplicate-header discipline is loud even
+    /// when the duplicates agree).
+    DuplicateContentType,
 }
 
 impl StrictJsonError {
@@ -272,6 +278,13 @@ impl StrictJsonError {
                 format!("invalid JSON body: Failed to parse the request body as JSON: {e}"),
                 "invalid_request",
             ),
+            StrictJsonError::DuplicateContentType => (
+                StatusCode::BAD_REQUEST,
+                "`Content-Type` header must appear exactly once; \
+                 duplicate or multiple values are not merged"
+                    .to_string(),
+                "invalid_request",
+            ),
             StrictJsonError::DuplicateKey(key) => (
                 StatusCode::BAD_REQUEST,
                 format!(
@@ -287,6 +300,11 @@ impl StrictJsonError {
 /// `application/json` or `application/*+json`, parameters allowed —
 /// the same rule axum's `Json` extractor applies.
 fn has_json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    // A duplicate is never a JSON content type the caller
+    // may first-win (`strict_json` answers the loud 400).
+    if headers.get_all(header::CONTENT_TYPE).iter().count() > 1 {
+        return false;
+    }
     let Some(raw) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -336,6 +354,9 @@ async fn strict_json<T>(req: Request, state: &Arc<AppState>) -> Result<T, Strict
 where
     T: serde::de::DeserializeOwned,
 {
+    if req.headers().get_all(header::CONTENT_TYPE).iter().count() > 1 {
+        return Err(StrictJsonError::DuplicateContentType);
+    }
     if !has_json_content_type(req.headers()) {
         return Err(StrictJsonError::MissingContentType);
     }
@@ -1112,6 +1133,21 @@ fn capped_role(headers: &axum::http::HeaderMap) -> Result<Option<String>, String
         ));
     }
     Ok(Some(role.to_string()))
+}
+
+/// Duplicate affinity/session headers are loud even on
+/// surfaces where affinity never engages (side endpoints,
+/// count_tokens — wave 78 batch B: first-wins silently
+/// dropped the second stated value there, while the
+/// generating surfaces already rejected it via
+/// [`resolve_affinity_marker`]). A single valid (or even
+/// garbage) affinity value stays inert on those surfaces,
+/// exactly as on a generating request where affinity
+/// cannot engage.
+fn check_affinity_duplicates(headers: &axum::http::HeaderMap) -> Result<(), String> {
+    single_header_value(headers, "x-vibe-affinity")?;
+    single_header_value(headers, "x-vibe-session")?;
+    Ok(())
 }
 
 /// Judge-retry ordinal from `x-vibe-retry`: `"1"`/`"true"`
@@ -2641,6 +2677,36 @@ fn cache_bypass_requested(headers: &axum::http::HeaderMap) -> bool {
     })
 }
 
+/// Range verdict for one stated sampling field (wave 78
+/// batch B): the ingress validators were type-only, so a
+/// value invalid in the source dialect (`temperature:
+/// -5`, `top_p: 7`) clamped silently toward Anthropic or
+/// forwarded raw to burn attempts on OpenAI/Gemini/Ollama
+/// candidates. `None` when absent/null (unset) or inside
+/// `lo..=hi`; the documented cross-dialect clamp (chat
+/// temperature 1..=2 toward Anthropic's 1.0) stays.
+fn sampling_range_error(body: &Value, field: &str, lo: f64, hi: f64) -> Option<String> {
+    let value = body.get(field).filter(|v| !v.is_null())?;
+    let Some(number) = value.as_f64() else {
+        return Some(format!("`{field}` must be a number"));
+    };
+    if !(lo..=hi).contains(&number) {
+        let bound = |b: f64| {
+            if b.fract() == 0.0 {
+                format!("{}", b as i64)
+            } else {
+                format!("{b}")
+            }
+        };
+        return Some(format!(
+            "`{field}` must be a number between {} and {}",
+            bound(lo),
+            bound(hi)
+        ));
+    }
+    None
+}
+
 /// Local shape check for an OpenAI chat body, before routing: the
 /// fields the router itself interprets (`messages`, `stream`) must
 /// have the types every dialect agrees on. Anything else used to be
@@ -2668,7 +2734,13 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     if let Some(i) = messages.iter().position(|m| !m.is_object()) {
         return Some(format!("`messages[{i}]` must be an object"));
     }
-    if body.get("stream").is_some_and(|v| !v.is_boolean()) {
+    // `stream: null` spells unset (wave 78 batch B, the
+    // Responses reading on every surface; the driver
+    // reads it as false).
+    if body
+        .get("stream")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
         return Some("`stream` must be a boolean".into());
     }
     // Wrong-typed consumed fields: loud, naming the field.
@@ -2678,16 +2750,28 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
             return Some(format!("`{field}` must be a non-negative integer"));
         }
     }
-    for field in [
-        "temperature",
-        "top_p",
-        "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
+    // Source-dialect ranges (wave 78 batch B): OpenAI
+    // chat temperature 0..=2, top_p 0..=1, penalties
+    // -2..=2. `repetition_penalty` has no single
+    // source-dialect range, so it stays type-only.
+    for (field, lo, hi) in [
+        ("temperature", 0.0, 2.0),
+        ("top_p", 0.0, 1.0),
+        ("frequency_penalty", -2.0, 2.0),
+        ("presence_penalty", -2.0, 2.0),
     ] {
-        if present(field).is_some_and(|v| !v.is_number()) {
-            return Some(format!("`{field}` must be a number"));
+        if let Some(message) = sampling_range_error(body, field, lo, hi) {
+            return Some(message);
         }
+    }
+    if present("repetition_penalty").is_some_and(|v| !v.is_number()) {
+        return Some("`repetition_penalty` must be a number".into());
+    }
+    // Chat `n` was unvalidated (wave 78 batch B): `n: 0`,
+    // `n: -1`, and `n: "2"` forwarded for an upstream to
+    // reject or reinterpret.
+    if present("n").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+        return Some("`n` must be a positive integer".into());
     }
     if present("parallel_tool_calls").is_some_and(|v| !v.is_boolean()) {
         return Some("`parallel_tool_calls` must be a boolean".into());
@@ -3021,10 +3105,18 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
 /// forced-tool-choice pre-warms refuse locally here, before any
 /// candidate is contacted.
 fn validate_anthropic_shape(body: &Value) -> Option<String> {
-    if body.get("stream").is_some_and(|v| !v.is_boolean()) {
+    // Null spells unset for the known fields below (wave
+    // 78 batch B: `max_tokens` / sampling /
+    // `stop_sequences` / `tool_choice` nulls were 400s
+    // while missing was allowed and the translator reads
+    // them as absent; `stream: null` likewise).
+    if body
+        .get("stream")
+        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+    {
         return Some("`stream` must be a boolean".into());
     }
-    if let Some(max_tokens) = body.get("max_tokens") {
+    if let Some(max_tokens) = body.get("max_tokens").filter(|v| !v.is_null()) {
         match max_tokens.as_u64() {
             None => return Some("`max_tokens` must be a positive integer".into()),
             Some(0) => {
@@ -3044,7 +3136,7 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
             return Some("`system` must be a string or an array of content blocks".into());
         }
     }
-    if let Some(choice) = body.get("tool_choice") {
+    if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
         // The translator also accepts the string spellings
         // (`auto`/`any`/`required`/`none`); anything else it would
         // drop to auto, so reject it here instead.
@@ -3067,15 +3159,23 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
             );
         }
     }
+    // Anthropic ranges are 0..=1 for both (wave 78 batch
+    // B); a chat temperature of 1..=2 still clamps toward
+    // Anthropic in the converter, but a value stated in
+    // Anthropic dialect outside 0..=1 is loud here.
     for field in ["temperature", "top_p"] {
-        if body.get(field).is_some_and(|v| !v.is_number()) {
-            return Some(format!("`{field}` must be a number"));
+        if let Some(message) = sampling_range_error(body, field, 0.0, 1.0) {
+            return Some(message);
         }
     }
-    if body.get("top_k").is_some_and(|v| v.as_u64().is_none()) {
+    if body
+        .get("top_k")
+        .filter(|v| !v.is_null())
+        .is_some_and(|v| v.as_u64().is_none())
+    {
         return Some("`top_k` must be a non-negative integer".into());
     }
-    if let Some(stop) = body.get("stop_sequences") {
+    if let Some(stop) = body.get("stop_sequences").filter(|v| !v.is_null()) {
         let valid = stop
             .as_array()
             .is_some_and(|items| items.iter().all(Value::is_string));
@@ -3498,12 +3598,9 @@ fn validate_responses_shape(body: &Value) -> Option<(String, &'static str)> {
             ));
         }
     }
-    for field in ["temperature", "top_p"] {
-        if body
-            .get(field)
-            .is_some_and(|v| !v.is_number() && !v.is_null())
-        {
-            return Some((format!("`{field}` must be a number"), field));
+    for (field, lo, hi) in [("temperature", 0.0, 2.0), ("top_p", 0.0, 1.0)] {
+        if let Some(message) = sampling_range_error(body, field, lo, hi) {
+            return Some((message, field));
         }
     }
     if body
@@ -5316,6 +5413,22 @@ pub async fn anthropic_count_tokens(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
+    // Judge-retry ordinal (wave 78 batch B): resolved loud
+    // here and threaded into head selection, so the count
+    // describes the candidate a generating retry call
+    // would try first; garbage/duplicate is the same 400
+    // as on `/v1/messages`. Duplicate affinity/session
+    // headers are loud too; a valid affinity value stays
+    // inert on a count by design.
+    let retry_ordinal = match retry_ordinal(&headers) {
+        Ok(ordinal) => ordinal,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
+    if let Err(message) = check_affinity_duplicates(&headers) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
     // `models[]` fallback list (wave 48), as on chat, or
     // the `fallbacks` spelling (wave 67 batch B): the
     // count selects from the concatenated chain either way.
@@ -5376,7 +5489,21 @@ pub async fn anthropic_count_tokens(
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
     }
     if let Some(obj) = body.as_object_mut() {
-        for field in ["tools", "system"] {
+        // Wave 78 batch B extends the null strip to every
+        // known field whose null now spells unset, so a
+        // native count forward never carries a null the
+        // generating translation would have dropped.
+        for field in [
+            "tools",
+            "system",
+            "stream",
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "top_k",
+            "stop_sequences",
+            "tool_choice",
+        ] {
             if obj.get(field).is_some_and(Value::is_null) {
                 obj.remove(field);
             }
@@ -5503,6 +5630,7 @@ pub async fn anthropic_count_tokens(
             model_list,
             trace,
             deadline,
+            retry_ordinal.unwrap_or(0),
         )
         .await
     {
@@ -6318,7 +6446,8 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
         return Some("request body must be a JSON object".into());
     }
     match body.get("stream") {
-        None | Some(Value::Bool(false)) => {}
+        // `stream: null` spells unset (wave 78 batch B).
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
         Some(Value::Bool(true)) => {
             return Some(format!(
                 "streaming is not supported on POST /v1/{}",
@@ -6405,10 +6534,12 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
                         for (i, item) in items.iter().enumerate() {
                             let counted = match item {
                                 Value::String(text) => text.chars().count(),
-                                // A bare number counted as one
-                                // before the multimodal shape
-                                // existed; keep accepting it.
-                                Value::Number(_) => 1,
+                                // A bare number is not a
+                                // moderations input (wave 78
+                                // batch B: `[123]` was accepted
+                                // and forwarded while `123`
+                                // was rejected); it falls to
+                                // the loud arm below.
                                 Value::Object(_) => {
                                     match item.get("type").and_then(Value::as_str) {
                                         Some("text") => item
@@ -6534,7 +6665,8 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
                 }
                 _ => return Some("`prompt` is required and must be a non-empty string".into()),
             }
-            if let Some(n) = body.get("n") {
+            // `n: null` spells unset (wave 78 batch B).
+            if let Some(n) = body.get("n").filter(|v| !v.is_null()) {
                 match n.as_u64() {
                     Some(n) if (1..=10).contains(&n) => {}
                     _ => return Some("`n` must be an integer between 1 and 10".into()),
@@ -6648,6 +6780,29 @@ async fn side_route(
     if let Err(message) = resolve_response_healing(&state, headers, None, None) {
         return side_bad_request(message);
     }
+    // Carrier discipline (wave 78 batch B): the
+    // judge-retry ordinal resolves loud here and rotates
+    // the side chain through the driver exactly as on a
+    // generating surface (it was inert, garbage and
+    // duplicates included); caveman/RTK headers validate
+    // loud like the healing header above (their effect
+    // stays inert: side inputs carry no chat prompt to
+    // style or compress); duplicate affinity/session
+    // headers are loud while a valid affinity value
+    // stays inert by design.
+    let retry_ordinal = match retry_ordinal(headers) {
+        Ok(ordinal) => ordinal,
+        Err(message) => return side_bad_request(message),
+    };
+    if let Err(message) = resolve_caveman(&state, headers) {
+        return side_bad_request(message);
+    }
+    if let Err(message) = resolve_rtk(&state, headers) {
+        return side_bad_request(message);
+    }
+    if let Err(message) = check_affinity_duplicates(headers) {
+        return side_bad_request(message);
+    }
     // PII-only guardrails over the outbound text, before
     // routing: a block refuses locally, no upstream contact.
     let guardrails_stats = apply_side_guardrails(
@@ -6705,6 +6860,14 @@ async fn side_route(
             }
         };
     inject_data_policy_marker(&mut body, &data_policy_marker);
+    // The server-derived retry marker, injected after
+    // the forged-marker strip above (the data-policy
+    // pattern); the driver rotates by it and strips it
+    // before any upstream send, multipart included (the
+    // marker rides the JSON body, never a form part).
+    if let Some(ordinal) = retry_ordinal {
+        body["_vibe_retry"] = Value::from(ordinal);
+    }
     // Price ceiling applies to side endpoints too: the
     // header always works; a JSON body's `provider.max_price`
     // is honoured and stripped (multipart bodies carry no
@@ -7188,6 +7351,15 @@ async fn side_multipart(
         Ok(cfg) => cfg,
         Err(message) => return side_bad_request(message),
     };
+    // Duplicate Content-Type is loud, not first-wins
+    // (wave 78 batch B, the JSON ingress discipline).
+    if req.headers().get_all(header::CONTENT_TYPE).iter().count() > 1 {
+        return side_bad_request(
+            "`Content-Type` header must appear exactly once; \
+             duplicate or multiple values are not merged"
+                .into(),
+        );
+    }
     let boundary = match multipart_boundary(req.headers()) {
         Some(boundary) => boundary,
         None => {
@@ -7559,6 +7731,17 @@ fn validate_multipart_shape(
             if file_parts.len() != 1 || file_parts[0].data.is_empty() {
                 return Some("exactly one non-empty `file` form part is required".into());
             }
+            // The temperature part is parsed loud (wave 78
+            // batch B: garbage and out-of-range values
+            // forwarded for the upstream to reject). The
+            // transcription dialect range is 0..=1.
+            if let Some(part) = any("temperature").first() {
+                let value = String::from_utf8_lossy(&part.data);
+                let parsed = value.trim().parse::<f64>();
+                if !parsed.is_ok_and(|t| t.is_finite() && (0.0..=1.0).contains(&t)) {
+                    return Some("`temperature` must be a number between 0 and 1".into());
+                }
+            }
             None
         }
         UpstreamOperation::ImagesEdits => {
@@ -7722,6 +7905,9 @@ pub async fn images_edits(
 /// content type, when present and sane (1..=70 chars, no
 /// whitespace/controls — RFC 2046 bchars, conservatively).
 fn multipart_boundary(headers: &axum::http::HeaderMap) -> Option<String> {
+    if headers.get_all(header::CONTENT_TYPE).iter().count() > 1 {
+        return None;
+    }
     let raw = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
     let mut segments = raw.split(';');
     if !segments
@@ -7841,20 +8027,83 @@ fn split_disposition_segments(value: &str) -> Vec<&str> {
     segments
 }
 
+/// Decode an RFC 5987 extended parameter value
+/// (`charset'lang'percent-encoded`, wave 78 batch B):
+/// UTF-8 and ISO-8859-1 charsets, percent-decoding
+/// strict (a malformed `%` escape, an unknown charset,
+/// or bytes invalid in the stated charset are loud,
+/// never a silently dropped or mangled name).
+fn decode_rfc5987(raw: &str, param: &str) -> Result<String, String> {
+    let malformed = || format!("multipart `{param}` parameter is malformed");
+    let raw = raw
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut pieces = raw.splitn(3, '\'');
+    let charset = pieces.next().unwrap_or_default();
+    let lang = pieces.next().ok_or_else(malformed)?;
+    let encoded = pieces.next().ok_or_else(malformed)?;
+    if !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(malformed());
+    }
+    let bytes = encoded.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = encoded.get(i + 1..i + 3).ok_or_else(malformed)?;
+            decoded.push(u8::from_str_radix(hex, 16).map_err(|_| malformed())?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if charset.eq_ignore_ascii_case("utf-8") {
+        String::from_utf8(decoded).map_err(|_| malformed())
+    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+        Ok(decoded.iter().map(|b| char::from(*b)).collect())
+    } else {
+        Err(format!(
+            "multipart `{param}` charset is not supported: send UTF-8"
+        ))
+    }
+}
+
 /// One part's headers: `Content-Disposition: form-data;
 /// name="…"; filename="…"` plus an optional `Content-Type`.
-/// Unknown headers are ignored; a missing disposition or name
-/// is malformed.
+/// Unknown headers are ignored; a missing disposition or
+/// name is malformed. Duplicates are loud (wave 78 batch
+/// B: a second disposition line, a repeated
+/// `name=`/`filename=`/`name*=`/`filename*=` parameter, a
+/// second `Content-Type`, or a parameter without `=` used
+/// to merge/skip silently, so the part the router checked
+/// was not necessarily the part an upstream parser read).
+/// `name*`/`filename*` (RFC 5987) decode and win over the
+/// plain spelling when both are sent (the decoded value
+/// is the real name; the plain one is the ASCII fallback
+/// for parsers without RFC 5987). A non-identity
+/// `Content-Transfer-Encoding` (base64,
+/// quoted-printable, …) is loud: the encoded bytes are
+/// not the file, and forwarding them as one corrupts it.
 fn parse_multipart_part(header_text: &str, data: Vec<u8>) -> Result<MultipartPart, String> {
     let mut name: Option<String> = None;
+    let mut name_star: Option<String> = None;
     let mut filename: Option<String> = None;
+    let mut filename_star: Option<String> = None;
     let mut content_type: Option<String> = None;
+    let mut seen_disposition = false;
+    let mut seen_transfer_encoding = false;
     for line in header_text.lines() {
         let Some((field, value)) = line.split_once(':') else {
             return Err("malformed multipart part header".into());
         };
         let value = value.trim();
         if field.trim().eq_ignore_ascii_case("content-disposition") {
+            if seen_disposition {
+                return Err("multipart part carries duplicate Content-Disposition headers".into());
+            }
+            seen_disposition = true;
             let mut segments = split_disposition_segments(value).into_iter();
             if !segments
                 .next()
@@ -7863,27 +8112,73 @@ fn parse_multipart_part(header_text: &str, data: Vec<u8>) -> Result<MultipartPar
                 return Err("multipart part is not form-data".into());
             }
             for segment in segments {
-                let Some((param, raw)) = segment.split_once('=') else {
+                if segment.trim().is_empty() {
+                    // A trailing `;` states no parameter.
                     continue;
-                };
-                let raw = raw.trim();
-                let unquoted = raw
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .unwrap_or(raw)
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\");
-                match param.trim().to_ascii_lowercase().as_str() {
-                    "name" => name = Some(unquoted),
-                    "filename" => filename = Some(unquoted),
-                    _ => {}
                 }
+                let Some((param, raw)) = segment.split_once('=') else {
+                    return Err("malformed multipart Content-Disposition parameter".into());
+                };
+                let param = param.trim().to_ascii_lowercase();
+                let raw = raw.trim();
+                let slot = match param.as_str() {
+                    "name" => &mut name,
+                    "name*" => &mut name_star,
+                    "filename" => &mut filename,
+                    "filename*" => &mut filename_star,
+                    // Unknown parameters stay ignored (an
+                    // upstream extension), as before.
+                    _ => continue,
+                };
+                if slot.is_some() {
+                    return Err(format!(
+                        "multipart part carries duplicate `{param}` parameters"
+                    ));
+                }
+                *slot = Some(if param.ends_with('*') {
+                    decode_rfc5987(raw, &param)?
+                } else {
+                    raw.strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(raw)
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                });
             }
         } else if field.trim().eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err("multipart part carries duplicate Content-Type headers".into());
+            }
             content_type = Some(value.to_string());
+        } else if field
+            .trim()
+            .eq_ignore_ascii_case("content-transfer-encoding")
+        {
+            if seen_transfer_encoding {
+                return Err(
+                    "multipart part carries duplicate Content-Transfer-Encoding headers".into(),
+                );
+            }
+            seen_transfer_encoding = true;
+            // 7bit/8bit/binary are the identity encodings;
+            // anything else means the bytes on the wire are
+            // an encoding of the part, not the part.
+            if !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "7bit" | "8bit" | "binary"
+            ) {
+                return Err(
+                    "multipart part Content-Transfer-Encoding is not supported: \
+                     send the part bytes unencoded (7bit, 8bit, or binary)"
+                        .into(),
+                );
+            }
         }
     }
-    let name = name.ok_or_else(|| "multipart part carries no name".to_string())?;
+    let name = name_star
+        .or(name)
+        .ok_or_else(|| "multipart part carries no name".to_string())?;
+    let filename = filename_star.or(filename);
     if name.is_empty() || name.len() > 128 || name.contains(['\r', '\n']) {
         return Err("multipart part name is empty or too long".into());
     }
@@ -8031,8 +8326,11 @@ mod multipart_part_tests {
             "timestamp_granularities",
             "include",
         ] {
+            // A valid stated value per field (`temperature`
+            // parses loud since wave 78 batch B).
+            let value = if field == "temperature" { "0.5" } else { "one" };
             let mut parts = audio.clone();
-            parts.push(part(field, None, "one"));
+            parts.push(part(field, None, value));
             parts.push(part(field, None, "two"));
             for operation in [
                 UpstreamOperation::AudioTranscriptions,
@@ -8044,7 +8342,7 @@ mod multipart_part_tests {
             }
             // A single copy is fine.
             let mut parts = audio.clone();
-            parts.push(part(field, None, "one"));
+            parts.push(part(field, None, value));
             assert_eq!(
                 validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts),
                 None,
@@ -22296,5 +22594,538 @@ mod wave77_batch_b_tests {
             "bounded echo: {} chars",
             message.chars().count()
         );
+    }
+
+    #[tokio::test]
+    async fn side_and_count_carrier_discipline_wave78() {
+        // Wave 78 batch B: `x-vibe-retry` was inert on side
+        // endpoints and count_tokens (garbage/duplicate
+        // silently meant no rotation), duplicate
+        // affinity/session headers were first-wins there,
+        // and garbage/duplicate caveman/RTK were inert on
+        // side surfaces while the healing header was loud.
+        let state = open_state().await;
+        let side = json!({"model": "a/m", "input": "hi"});
+        for (case_headers, needle) in [
+            (vec![("x-vibe-retry", "banana")], "x-vibe-retry"),
+            (vec![("x-vibe-retry", "-1")], "x-vibe-retry"),
+            (
+                vec![("x-vibe-retry", "1"), ("x-vibe-retry", "2")],
+                "x-vibe-retry",
+            ),
+            (
+                vec![("x-vibe-affinity", "on"), ("x-vibe-affinity", "off")],
+                "x-vibe-affinity",
+            ),
+            (
+                vec![("x-vibe-session", "a"), ("x-vibe-session", "b")],
+                "x-vibe-session",
+            ),
+            (vec![("x-vibe-caveman", "banana")], "x-vibe-caveman"),
+            (
+                vec![("x-vibe-caveman", "off"), ("x-vibe-caveman", "full")],
+                "x-vibe-caveman",
+            ),
+            (vec![("x-vibe-rtk", "maybe")], "x-vibe-rtk"),
+            (
+                vec![("x-vibe-rtk", "off"), ("x-vibe-rtk", "on")],
+                "x-vibe-rtk",
+            ),
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/embeddings",
+                &case_headers,
+                side.clone(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "side {case_headers:?}"
+            );
+            let body = body_json(resp).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "side {case_headers:?}: {body}"
+            );
+        }
+        // Valid carriers stay valid on side (affinity inert
+        // by design; the unknown model answers, not a 400).
+        for case_headers in [
+            vec![("x-vibe-retry", "1")],
+            vec![("x-vibe-affinity", "on")],
+            vec![("x-vibe-session", "sess-1")],
+            vec![("x-vibe-caveman", "full")],
+            vec![("x-vibe-rtk", "on")],
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/embeddings",
+                &case_headers,
+                side.clone(),
+            )
+            .await;
+            assert_ne!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "side {case_headers:?} stays valid"
+            );
+        }
+        let count = json!({"model": "a/m", "max_tokens": 16,
+                           "messages": [{"role": "user", "content": "hi"}]});
+        for (case_headers, needle) in [
+            (vec![("x-vibe-retry", "banana")], "x-vibe-retry"),
+            (
+                vec![("x-vibe-retry", "1"), ("x-vibe-retry", "2")],
+                "x-vibe-retry",
+            ),
+            (
+                vec![("x-vibe-affinity", "on"), ("x-vibe-affinity", "off")],
+                "x-vibe-affinity",
+            ),
+            (
+                vec![("x-vibe-session", "a"), ("x-vibe-session", "b")],
+                "x-vibe-session",
+            ),
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/messages/count_tokens",
+                &case_headers,
+                count.clone(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "count {case_headers:?}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(body["type"], "error", "count {case_headers:?}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "count {case_headers:?}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn count_tokens_retry_rotates_head_wave78() {
+        // Wave 78 batch B: a judge retry on count_tokens
+        // must count against the candidate a generating
+        // retry call would try first.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nhost = \"127.0.0.1\"\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m1\"\n\
+             [[providers.models]]\nid = \"m2\"\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m1\", \"p/m2\"]\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let body = json!({"model": "chain", "max_tokens": 16,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        for (case_headers, served) in [
+            (vec![], "p/m1"),
+            (vec![("x-vibe-retry", "1")], "p/m2"),
+            (vec![("x-vibe-retry", "true")], "p/m2"),
+            (vec![("x-vibe-retry", "2")], "p/m1"),
+            (vec![("x-vibe-affinity", "on")], "p/m1"),
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/messages/count_tokens",
+                &case_headers,
+                body.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{case_headers:?}");
+            assert_eq!(
+                resp.headers()
+                    .get("x-vibe-router-served-model")
+                    .and_then(|v| v.to_str().ok()),
+                Some(served),
+                "{case_headers:?} head"
+            );
+        }
+    }
+
+    #[test]
+    fn sampling_ranges_and_chat_n_wave78() {
+        // Wave 78 batch B: sampling validators were
+        // type-only, so out-of-dialect values clamped
+        // silently toward Anthropic or forwarded raw to
+        // burn attempts elsewhere; chat `n` was unchecked.
+        let chat = |extra: Value| {
+            let mut body = json!({"model": "a/m",
+                                  "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        for (extra, needle) in [
+            (json!({"temperature": -5}), "temperature"),
+            (json!({"temperature": 999}), "temperature"),
+            (json!({"temperature": 2.5}), "temperature"),
+            (json!({"top_p": 7}), "top_p"),
+            (json!({"top_p": -1}), "top_p"),
+            (json!({"presence_penalty": 2.5}), "presence_penalty"),
+            (json!({"presence_penalty": -2.5}), "presence_penalty"),
+            (json!({"frequency_penalty": 3}), "frequency_penalty"),
+            (json!({"frequency_penalty": -3}), "frequency_penalty"),
+            (json!({"n": 0}), "`n`"),
+            (json!({"n": -1}), "`n`"),
+            (json!({"n": "2"}), "`n`"),
+            (json!({"n": 1.5}), "`n`"),
+        ] {
+            let message = validate_chat_shape(&chat(extra.clone()))
+                .unwrap_or_else(|| panic!("chat {extra} accepted"));
+            assert!(message.contains(needle), "chat {extra}: {message}");
+        }
+        for extra in [
+            json!({"temperature": 0}),
+            json!({"temperature": 2}),
+            json!({"temperature": 1.5}),
+            json!({"top_p": 0}),
+            json!({"top_p": 1}),
+            json!({"presence_penalty": -2}),
+            json!({"frequency_penalty": 2}),
+            json!({"n": 1}),
+            json!({"n": 3}),
+            json!({"n": null}),
+            json!({"temperature": null}),
+        ] {
+            assert_eq!(
+                validate_chat_shape(&chat(extra.clone())),
+                None,
+                "chat {extra}"
+            );
+        }
+        let anthropic = |extra: Value| {
+            let mut body = json!({"model": "a/m", "max_tokens": 16,
+                                  "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        for (extra, needle) in [
+            (json!({"temperature": -0.1}), "temperature"),
+            (json!({"temperature": 1.5}), "temperature"),
+            (json!({"top_p": 1.1}), "top_p"),
+            (json!({"top_p": -0.1}), "top_p"),
+            (json!({"top_k": -1}), "top_k"),
+            (json!({"top_k": 1.5}), "top_k"),
+        ] {
+            let message = validate_anthropic_shape(&anthropic(extra.clone()))
+                .unwrap_or_else(|| panic!("anthropic {extra} accepted"));
+            assert!(message.contains(needle), "anthropic {extra}: {message}");
+        }
+        for extra in [
+            json!({"temperature": 0}),
+            json!({"temperature": 1}),
+            json!({"top_p": 1}),
+            json!({"top_k": 0}),
+            json!({"top_k": 40}),
+        ] {
+            assert_eq!(
+                validate_anthropic_shape(&anthropic(extra.clone())),
+                None,
+                "anthropic {extra}"
+            );
+        }
+        let responses = |extra: Value| {
+            let mut body = json!({"model": "a/m", "input": "hi"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        for (extra, needle) in [
+            (json!({"temperature": -1}), "temperature"),
+            (json!({"temperature": 2.5}), "temperature"),
+            (json!({"top_p": 7}), "top_p"),
+            (json!({"top_p": -1}), "top_p"),
+        ] {
+            let (message, _) = validate_responses_shape(&responses(extra.clone()))
+                .unwrap_or_else(|| panic!("responses {extra} accepted"));
+            assert!(message.contains(needle), "responses {extra}: {message}");
+        }
+        for extra in [json!({"temperature": 2}), json!({"top_p": 1})] {
+            assert_eq!(
+                validate_responses_shape(&responses(extra.clone())),
+                None,
+                "responses {extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_temperature_range_wave78() {
+        // Wave 78 batch B: the transcription temperature
+        // part was never parsed, so garbage/out-of-range
+        // forwarded for the upstream to reject.
+        let part = |name: &str, filename: Option<&str>, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        for value in ["banana", "-1", "1.5", "nan", "inf", ""] {
+            let parts = vec![
+                part("model", None, "a/m"),
+                part("file", Some("a.wav"), "WAV"),
+                part("temperature", None, value),
+            ];
+            let message = validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts)
+                .unwrap_or_else(|| panic!("temperature {value:?} accepted"));
+            assert!(message.contains("temperature"), "{value:?}: {message}");
+        }
+        for value in ["0", "0.5", "1", " 0.25 "] {
+            let parts = vec![
+                part("model", None, "a/m"),
+                part("file", Some("a.wav"), "WAV"),
+                part("temperature", None, value),
+            ];
+            assert_eq!(
+                validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts),
+                None,
+                "temperature {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_part_duplicates_rfc5987_and_cte_wave78() {
+        // Wave 78 batch B: duplicate disposition lines /
+        // name / filename / content-type merged last-wins,
+        // a parameter without `=` was skipped,
+        // `filename*`/`name*` were dropped, and a base64
+        // Content-Transfer-Encoding forwarded encoded
+        // bytes as the file.
+        for header in [
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+             Content-Disposition: form-data; name=\"other\"",
+            "Content-Disposition: form-data; name=\"file\"; name=\"other\"",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"; filename=\"b.wav\"",
+            "Content-Disposition: form-data; name=\"file\"\r\n\
+             Content-Type: audio/wav\r\nContent-Type: text/plain",
+            "Content-Disposition: form-data; name=\"file\"; stray",
+            "Content-Disposition: form-data; name=\"file\"; filename*=caf%C3%A9.png",
+            "Content-Disposition: form-data; name=\"file\"; filename*=UTF-8''caf%ZZ.png",
+            "Content-Disposition: form-data; name=\"file\"; filename*=UTF-8''%FF.png",
+            "Content-Disposition: form-data; name=\"file\"; filename*=KOI8-R''abc.png",
+            "Content-Disposition: form-data; name*=UTF-8''file; name*=UTF-8''a; name*=UTF-8''b",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+             Content-Transfer-Encoding: base64",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+             Content-Transfer-Encoding: quoted-printable",
+            "Content-Disposition: form-data; name=\"file\"\r\n\
+             Content-Transfer-Encoding: binary\r\nContent-Transfer-Encoding: binary",
+        ] {
+            assert!(
+                parse_multipart_part(header, b"DATA".to_vec()).is_err(),
+                "must reject: {header:?}"
+            );
+        }
+        // Only-filename* decodes; both spellings prefer the
+        // decoded real name.
+        let part = parse_multipart_part(
+            "Content-Disposition: form-data; name=\"image\"; \
+             filename*=UTF-8''caf%C3%A9.png",
+            b"PNG".to_vec(),
+        )
+        .expect("filename* parses");
+        assert_eq!(part.filename.as_deref(), Some("café.png"));
+        let part = parse_multipart_part(
+            "Content-Disposition: form-data; name=\"image\"; filename=\"cafe.png\"; \
+             filename*=UTF-8'en'caf%C3%A9.png",
+            b"PNG".to_vec(),
+        )
+        .expect("both spellings parse");
+        assert_eq!(part.filename.as_deref(), Some("café.png"));
+        // name* likewise.
+        let part = parse_multipart_part(
+            "Content-Disposition: form-data; name*=UTF-8''prom%70t",
+            b"hi".to_vec(),
+        )
+        .expect("name* parses");
+        assert_eq!(part.name, "prompt");
+        // Identity transfer encodings stay accepted.
+        for cte in ["7bit", "8bit", "binary", "BINARY"] {
+            let header = format!(
+                "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+                 Content-Transfer-Encoding: {cte}"
+            );
+            assert!(
+                parse_multipart_part(&header, b"WAV".to_vec()).is_ok(),
+                "identity CTE {cte}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_content_type_is_loud_wave78() {
+        // Wave 78 batch B: duplicate top-level
+        // Content-Type was first-wins at JSON and
+        // multipart ingress (wave-77 discipline: a
+        // duplicate is loud even when identical).
+        let state = open_state().await;
+        let raw = |path: &'static str, content_types: Vec<&'static str>, body: &'static str| {
+            let state = state.clone();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::HOST, "127.0.0.1");
+                for content_type in content_types {
+                    req = req.header(header::CONTENT_TYPE, content_type);
+                }
+                router(state)
+                    .oneshot(req.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        let chat = r#"{"model":"a/m","messages":[{"role":"user","content":"hi"}]}"#;
+        for content_types in [
+            vec!["application/json", "application/json"],
+            vec!["application/json", "text/plain"],
+            vec!["text/plain", "application/json"],
+        ] {
+            let resp = raw("/v1/chat/completions", content_types.clone(), chat).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{content_types:?}");
+            let body = body_json(resp).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Content-Type"),
+                "{content_types:?}: {body}"
+            );
+        }
+        let form = "--abc\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\
+                    a/m\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"; \
+                    filename=\"a.wav\"\r\n\r\nWAV\r\n--abc--\r\n";
+        let resp = raw(
+            "/v1/audio/transcriptions",
+            vec![
+                "multipart/form-data; boundary=abc",
+                "multipart/form-data; boundary=abc",
+            ],
+            form,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "multipart duplicate CT"
+        );
+        let body = body_json(resp).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Content-Type"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn null_means_unset_wave78() {
+        // Wave 78 batch B: `stream: null` was a 400 on
+        // chat/Anthropic/side but unset on Responses;
+        // Anthropic sampling/tool_choice nulls and images
+        // `n: null` were 400s while missing was fine.
+        assert_eq!(
+            validate_chat_shape(&json!({"model": "a/m", "stream": null,
+                "messages": [{"role": "user", "content": "hi"}]})),
+            None
+        );
+        assert_eq!(
+            validate_anthropic_shape(&json!({"model": "a/m", "stream": null,
+                "max_tokens": null, "temperature": null, "top_p": null,
+                "top_k": null, "stop_sequences": null, "tool_choice": null,
+                "messages": [{"role": "user", "content": "hi"}]})),
+            None
+        );
+        assert_eq!(
+            validate_side_shape(
+                UpstreamOperation::Embeddings,
+                &json!({"model": "a/m", "input": "hi", "stream": null}),
+            ),
+            None
+        );
+        assert_eq!(
+            validate_side_shape(
+                UpstreamOperation::ImagesGenerations,
+                &json!({"model": "a/m", "prompt": "a cat", "n": null, "stream": null}),
+            ),
+            None
+        );
+        // A count carrying those nulls counts (and strips
+        // them from any native forward, like tools/system).
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nhost = \"127.0.0.1\"\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let resp = request(
+            state,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[],
+            json!({"model": "p/m", "stream": null, "max_tokens": null,
+                   "temperature": null, "top_p": null, "top_k": null,
+                   "stop_sequences": null, "tool_choice": null,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "null count fields");
+    }
+
+    #[test]
+    fn moderations_bare_number_rejected_wave78() {
+        // Wave 78 batch B: `input: [123]` was accepted
+        // and forwarded while `input: 123` was rejected
+        // and the error message itself said strings or
+        // parts.
+        for bad in [
+            json!({"model": "a/m", "input": [123]}),
+            json!({"model": "a/m", "input": ["hi", 123]}),
+            json!({"model": "a/m", "input": 123}),
+        ] {
+            assert!(
+                validate_side_shape(UpstreamOperation::Moderations, &bad).is_some(),
+                "moderations {bad} must be loud"
+            );
+        }
+        for good in [
+            json!({"model": "a/m", "input": "hi"}),
+            json!({"model": "a/m", "input": ["hi", "there"]}),
+            json!({"model": "a/m", "input": [{"type": "text", "text": "hi"}]}),
+        ] {
+            assert_eq!(
+                validate_side_shape(UpstreamOperation::Moderations, &good),
+                None,
+                "moderations {good}"
+            );
+        }
     }
 }
